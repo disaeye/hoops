@@ -83,6 +83,82 @@ actions = [
   [2, 2, 1, 1, 0.0, 0.0, 0.96],
 ]
 
+# Opt-in V2 branch graph. The legacy V1 phases above remain intact for old
+# specs; new MatchInitSpecV2 writers carry this graph in the PGB2 suffix.
+[graph]
+initial_node = 0
+
+[[graph.nodes]]
+node_id = 0
+max_duration_ds = 18
+fallback_node = 1
+actions = [
+  { action_kind = "dribble_hold", anchor_kind = 3, side_tag = 2, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.95 },
+  { action_kind = "space_anchor", anchor_kind = 7, side_tag = 1, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.98 },
+  { action_kind = "space_anchor", anchor_kind = 1, side_tag = 2, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.86 },
+  { action_kind = "space_anchor", anchor_kind = 5, side_tag = 1, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.95 },
+  { action_kind = "set_screen", anchor_kind = 5, side_tag = 1, target_role = 1, dx_m = -1.2, dy_m = 0.8, tempo = 0.95, screen_angle_rad = 0.20 },
+]
+
+[[graph.edges]]
+from_node = 0
+to_node = 1
+priority = 0
+condition = { kind = "after_ds", ds = 12 }
+
+[[graph.nodes]]
+node_id = 1
+max_duration_ds = 22
+fallback_node = 3
+actions = [
+  { action_kind = "dribble_hold", anchor_kind = 4, side_tag = 0, target_role = 1, dx_m = -0.2, dy_m = 0.0, tempo = 0.96 },
+  { action_kind = "offball_cut", anchor_kind = 2, side_tag = 1, target_role = 0, dx_m = -0.3, dy_m = 0.0, tempo = 1.00, cut_kind = 4 },
+  { action_kind = "space_anchor", anchor_kind = 1, side_tag = 2, target_role = 0, dx_m = 0.0, dy_m = 0.0, tempo = 0.86 },
+  { action_kind = "set_screen", anchor_kind = 3, side_tag = 1, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.96, screen_angle_rad = -0.35 },
+  { action_kind = "set_screen", anchor_kind = 2, side_tag = 1, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.96, screen_angle_rad = 0.35 },
+]
+
+[[graph.edges]]
+from_node = 1
+to_node = 2
+priority = 0
+condition = { kind = "defender_overplays_screen", side_tag = 0, min_cosine = 0.70 }
+
+[[graph.edges]]
+from_node = 1
+to_node = 3
+priority = 1
+condition = { kind = "observed_coverage", coverage = "Blitz" }
+
+[[graph.nodes]]
+node_id = 2
+max_duration_ds = 35
+fallback_node = 3
+actions = [
+  { action_kind = "space_anchor", anchor_kind = 3, side_tag = 2, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.90 },
+  { action_kind = "dribble_hold", anchor_kind = 2, side_tag = 1, target_role = 4, dx_m = 0.0, dy_m = 0.0, tempo = 0.96 },
+  { action_kind = "roll_to_rim", anchor_kind = 1, side_tag = 2, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.90 },
+  { action_kind = "space_anchor", anchor_kind = 4, side_tag = 0, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.94 },
+  { action_kind = "roll_to_rim", anchor_kind = 0, side_tag = 0, target_role = 1, dx_m = -0.7, dy_m = 0.0, tempo = 0.98 },
+]
+
+[[graph.edges]]
+from_node = 2
+to_node = 3
+priority = 0
+condition = { kind = "target_advantage", role = 4, min_separation_m = 2.25 }
+
+[[graph.nodes]]
+node_id = 3
+max_duration_ds = 35
+actions = [
+  { action_kind = "space_anchor", anchor_kind = 1, side_tag = 2, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.90 },
+  { action_kind = "dribble_hold", anchor_kind = 2, side_tag = 1, target_role = 4, dx_m = 0.0, dy_m = 0.0, tempo = 0.96 },
+  { action_kind = "space_anchor", anchor_kind = 2, side_tag = 2, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.90 },
+  { action_kind = "space_anchor", anchor_kind = 4, side_tag = 0, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.94 },
+  { action_kind = "space_anchor", anchor_kind = 7, side_tag = 0, target_role = 1, dx_m = 0.0, dy_m = 0.0, tempo = 0.98 },
+]
+
 # Phase 3: Slip counter if 3PT denied (Role 4 rolls downhill, Role 3 pops to TopKey)
 [[phases]]
 base_epv = 1.13

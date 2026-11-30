@@ -18,6 +18,6 @@ pub enum ConfigError {
     Validation(String),
     #[error("unknown reference '{kind}' = '{id}'")]
     UnknownRef { kind: &'static str, id: String },
-    #[error("compiled MatchInitSpecV1 size {bytes} exceeds {limit} bytes")]
+    #[error("compiled MatchInitSpecV2 size {bytes} exceeds {limit} bytes")]
     InitSpecTooLarge { bytes: usize, limit: usize },
 }

@@ -1,7 +1,7 @@
 team_id = "boston_five_out"
 
 [tactics]
-pace = 58
+pace = 12
 transition_push = 56
 default_spacing = 85
 primary_handlers = [0, 1, 2]

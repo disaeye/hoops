@@ -48,7 +48,7 @@ fn test_load_all_workspace_configs_and_deterministic_hashes() {
     assert_eq!(spec1.config_hashes, spec2.config_hashes);
     assert!(spec1.to_canonical_le_bytes().len() <= MAX_INIT_SPEC_BYTES);
 
-    // Run a short 50-tick simulation from compiled MatchInitSpecV1
+    // Run a short 50-tick simulation from compiled MatchInitSpecV2
     let mut sink = VecSimSink::default();
     let mut eng = SimulationEngine::new(&spec1, &mut sink).unwrap();
     let mut cmds = Vec::new();
@@ -59,13 +59,155 @@ fn test_load_all_workspace_configs_and_deterministic_hashes() {
 }
 
 #[test]
+fn compiled_play_graph_reaches_the_init_spec_and_the_engine() {
+    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    // The ATO quick-three playbook carries the opt-in V2 branch graph.
+    let ato = bundle
+        .playbook_graphs
+        .iter()
+        .find(|graph| graph.play_id.as_str() == "ato_quick_three")
+        .expect("the ATO playbook must declare a V2 graph");
+    assert_eq!(ato.initial_node, 0);
+    assert!(
+        ato.nodes.len() >= 2,
+        "the ATO graph needs at least two nodes"
+    );
+    assert!(
+        !ato.edges.is_empty(),
+        "the ATO graph must declare conditional edges"
+    );
+    // Every node must be reachable and the graph must be a DAG.
+    ato.validate()
+        .expect("the compiled ATO graph must be valid");
+
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    assert!(
+        spec.playbook_graphs
+            .iter()
+            .any(|graph| graph.play_id.as_str() == "ato_quick_three"),
+        "the compiled graph must be carried into the init spec"
+    );
+    // The graph must survive the canonical init-spec encoding.
+    let bytes = spec.to_canonical_le_bytes();
+    assert!(bytes.len() <= MAX_INIT_SPEC_BYTES);
+    let decoded = MatchInitSpecV2::from_canonical_le_bytes(&bytes).expect("init spec round trip");
+    assert_eq!(decoded, spec);
+    assert_eq!(decoded.playbook_graphs.len(), spec.playbook_graphs.len());
+
+    // The engine must accept the graph and use it at runtime.
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut cmds = Vec::new();
+    for _ in 0..50 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+    }
+    assert!(sink.public_frames.len() >= 50);
+}
+
+#[test]
+fn compiled_defense_strategy_reaches_the_init_spec_and_the_engine() {
+    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    // The away team declares the P1.6 defense strategy extension.
+    let strategy = bundle
+        .team_defense_strategies
+        .get("mile_high_hub")
+        .expect("the away team must declare a defense strategy");
+    assert_eq!(
+        strategy.domino_rotation,
+        [1, 2, 3, 4, 0],
+        "the domino rotation must compile from the TOML"
+    );
+    assert_eq!(strategy.opponent_adjustments.len(), 4);
+    assert_eq!(strategy.closing_lineup_ranks, Some([0, 5, 6, 7, 8]));
+    assert_eq!(strategy.stagger_groups, vec![[0, 1], [5, 6]]);
+    assert!(strategy.sideline_trap_enabled);
+    assert_eq!(strategy.possession_platoons, vec![[1, 6]]);
+    assert_eq!(
+        strategy.lineup_constraints.min_primary_creators, 1,
+        "the lineup constraints must compile from the TOML"
+    );
+    strategy.validate().expect("the strategy must be valid");
+
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    let defense_strategy = spec
+        .defense_strategy
+        .as_ref()
+        .expect("the strategy must be carried into the init spec");
+    // Index 0 is Home, index 1 is Away; only the away team plays one here.
+    assert!(defense_strategy.teams[0].is_none());
+    assert!(defense_strategy.teams[1].is_some());
+
+    // The strategy must survive the canonical init-spec encoding.
+    let bytes = spec.to_canonical_le_bytes();
+    assert!(bytes.len() <= MAX_INIT_SPEC_BYTES);
+    let decoded = MatchInitSpecV2::from_canonical_le_bytes(&bytes).expect("strategy round trip");
+    assert_eq!(decoded, spec);
+    assert_eq!(
+        decoded.defense_strategy.as_ref().unwrap().teams[1]
+            .as_ref()
+            .unwrap()
+            .domino_rotation,
+        [1, 2, 3, 4, 0]
+    );
+    let decoded_strategy = decoded.defense_strategy.as_ref().unwrap().teams[1]
+        .as_ref()
+        .unwrap();
+    assert_eq!(decoded_strategy.closing_lineup_ranks, Some([0, 5, 6, 7, 8]));
+    assert_eq!(decoded_strategy.stagger_groups, vec![[0, 1], [5, 6]]);
+    assert!(decoded_strategy.sideline_trap_enabled);
+    assert_eq!(decoded_strategy.possession_platoons, vec![[1, 6]]);
+    assert!(decoded_strategy
+        .opponent_adjustments
+        .iter()
+        .any(|adjustment| {
+            adjustment.adjustment == OpponentAdjustmentV2::DoubleOnCatch
+                && adjustment.target == Some(0)
+        }));
+    assert!(decoded_strategy
+        .opponent_adjustments
+        .iter()
+        .any(|adjustment| { adjustment.adjustment == OpponentAdjustmentV2::HackTarget }));
+
+    // The engine must accept the strategy.
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut cmds = Vec::new();
+    for _ in 0..50 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+    }
+    assert!(sink.public_frames.len() >= 50);
+}
+
+#[test]
 fn attribute_keys_follow_wire_order_and_bind_real_playbook_roles() {
     use hoops_core::tactics::{assign_playbook_roles, eval_role_weight_metric, eval_slot_metric};
 
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
-    let spec = bundle.build_match_init_spec(
-        "nba", "mile_high_hub", "twin_towers_grit", 42, StateHashMode::Disabled,
-    ).unwrap();
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "mile_high_hub",
+            "twin_towers_grit",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
     let hub = &spec.home_team.players[4];
     let mut probe = hub.clone();
     for (i, attr) in AttrIdx::ALL.into_iter().enumerate() {
@@ -75,17 +217,84 @@ fn attribute_keys_follow_wire_order_and_bind_real_playbook_roles() {
         assert_eq!(AttrIdx::from_metric_key(attr.metric_key()), Some(attr));
         assert_eq!(eval_slot_metric(&probe, attr.metric_key()), i as f64);
     }
-    assert_eq!(probe.attributes.to_canonical_le_bytes(), (0_u8..38).collect::<Vec<_>>());
+    assert_eq!(
+        probe.attributes.to_canonical_le_bytes(),
+        (0_u8..38).collect::<Vec<_>>()
+    );
     for key in 0..=6 {
         assert!((0.0..=100.0).contains(&eval_role_weight_metric(hub, key)));
     }
     assert_eq!(eval_slot_metric(hub, 1), hub.physical.wingspan_cm);
 
-    let play = bundle.playbooks.iter().find(|p| p.play_id.as_str() == "high_post_hub").unwrap();
-    let players = spec.home_team.players[..5].iter().enumerate()
-        .map(|(slot, player)| (slot as u8, player)).collect::<Vec<_>>();
+    let play = bundle
+        .playbooks
+        .iter()
+        .find(|p| p.play_id.as_str() == "high_post_hub")
+        .unwrap();
+    let players = spec.home_team.players[..5]
+        .iter()
+        .enumerate()
+        .map(|(slot, player)| (slot as u8, player))
+        .collect::<Vec<_>>();
     assert_eq!(assign_playbook_roles(play, &players)[4], 4);
     assert!(hub.display_name.contains("Jokic"));
+}
+
+#[test]
+fn slot_metric_keys_use_single_wire_namespace_and_normalize_physical_roles() {
+    use hoops_core::tactics::{eval_role_weight_metric, eval_slot_metric};
+
+    assert_eq!(AttrIdx::FIRST_METRIC_KEY, 7);
+    assert_eq!(AttrIdx::LAST_METRIC_KEY, 44);
+    for (index, attr) in AttrIdx::ALL.into_iter().enumerate() {
+        let key = 7 + index as u16;
+        assert_eq!(attr.metric_key(), key);
+        assert_eq!(resolve_metric_key(&RawMetricKey::Id(key)).unwrap(), key);
+        assert_eq!(
+            resolve_metric_key(&RawMetricKey::Name(attr.name().to_owned())).unwrap(),
+            key
+        );
+    }
+    assert_eq!(metric_key_from_name("height_cm"), Some(0));
+    assert_eq!(metric_key_from_name("wingspan_cm"), Some(1));
+    assert_eq!(metric_key_from_name("standing_reach_cm"), Some(2));
+    assert_eq!(metric_key_from_name("not_a_metric"), None);
+    assert!(resolve_metric_key(&RawMetricKey::Id(70)).is_err());
+
+    let mut player = ConfigBundle::load_from_dir(&configs_dir())
+        .unwrap()
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            7,
+            StateHashMode::Disabled,
+        )
+        .unwrap()
+        .home_team
+        .players[0]
+        .clone();
+    player.physical.height_cm = 180.0;
+    player.physical.wingspan_cm = 175.0;
+    player.physical.standing_reach_cm = 235.0;
+    player.physical.weight_kg = 78.0;
+    player.physical.age = 18;
+    assert_eq!(eval_slot_metric(&player, 0), 180.0);
+    assert_eq!(eval_role_weight_metric(&player, 0), 0.0);
+    assert_eq!(eval_role_weight_metric(&player, 1), 0.0);
+    assert_eq!(eval_role_weight_metric(&player, 2), 0.0);
+    assert_eq!(eval_role_weight_metric(&player, 3), 0.0);
+    assert_eq!(eval_role_weight_metric(&player, 4), 0.0);
+    player.physical.height_cm = 218.0;
+    player.physical.wingspan_cm = 235.0;
+    player.physical.standing_reach_cm = 290.0;
+    player.physical.weight_kg = 128.0;
+    player.physical.age = 42;
+    assert_eq!(eval_role_weight_metric(&player, 0), 100.0);
+    assert_eq!(eval_role_weight_metric(&player, 1), 100.0);
+    assert_eq!(eval_role_weight_metric(&player, 2), 100.0);
+    assert_eq!(eval_role_weight_metric(&player, 3), 100.0);
+    assert_eq!(eval_role_weight_metric(&player, 4), 100.0);
 }
 
 #[derive(Default)]
@@ -118,32 +327,49 @@ impl SimSink for FullGameChecks {
     fn on_game_event(&mut self, event: &GameRecordEventV1) {
         match &event.payload {
             GameRecordEventPayload::ClockAdjusted {
-                delta_game_clock_ds_signed, affected_slot_mask, affected_roster_indices, ..
+                delta_game_clock_ds_signed,
+                affected_slot_mask,
+                affected_roster_indices,
+                ..
             } => {
                 for (slot, &r) in affected_roster_indices.iter().enumerate() {
                     if affected_slot_mask & (1 << slot) != 0 {
-                        self.clock_adjustments_ds[usize::from(r) / 15] -= i32::from(*delta_game_clock_ds_signed);
+                        self.clock_adjustments_ds[usize::from(r) / 15] -=
+                            i32::from(*delta_game_clock_ds_signed);
                     }
                 }
             }
             GameRecordEventPayload::FoulAssessedRecord {
-                offender_roster_idx, ejected_or_fouled_out_flags, ..
+                offender_roster_idx,
+                ejected_or_fouled_out_flags,
+                ..
             } if ejected_or_fouled_out_flags & 1 != 0 => {
                 let r = usize::from(*offender_roster_idx);
-                assert!(!self.disqualified[r], "disqualified player {r} fouled again at tick {}", event.tick);
+                assert!(
+                    !self.disqualified[r],
+                    "disqualified player {r} fouled again at tick {}",
+                    event.tick
+                );
                 self.disqualified[r] = true;
             }
-            GameRecordEventPayload::SubstitutionApplied { out_roster_idx, sub_priority_tier: 0, .. }
-                if self.disqualified[usize::from(*out_roster_idx)] =>
-            {
+            GameRecordEventPayload::SubstitutionApplied {
+                out_roster_idx,
+                sub_priority_tier: 0,
+                ..
+            } if self.disqualified[usize::from(*out_roster_idx)] => {
                 self.forced_substitutions += 1;
             }
-            GameRecordEventPayload::ViolationTriggered { rule_code, team_side, .. }
-                if *rule_code == RuleCode::VIO_DEF_3S as u16 =>
-            {
+            GameRecordEventPayload::ViolationTriggered {
+                rule_code,
+                team_side,
+                ..
+            } if *rule_code == RuleCode::VIO_DEF_3S as u16 => {
                 self.defensive_three_seconds[usize::from(*team_side)] += 1;
             }
-            GameRecordEventPayload::GameEnded { final_court_time_ds, .. } => {
+            GameRecordEventPayload::GameEnded {
+                final_court_time_ds,
+                ..
+            } => {
                 self.final_minutes_ds = Some([
                     final_court_time_ds.0[..15].iter().sum(),
                     final_court_time_ds.0[15..].iter().sum(),
@@ -158,10 +384,30 @@ impl SimSink for FullGameChecks {
 fn full_games_count_minutes_once_and_replace_disqualified_players() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     let mut forced_substitutions = 0;
-    for rule in ["nba", "fiba"] {
-        let spec = bundle.build_match_init_spec(
-            rule, "boston_five_out", "twin_towers_grit", 42, StateHashMode::Disabled,
-        ).unwrap();
+    for (rule, seed) in [
+        ("nba", 42_u64),
+        ("fiba", 1),
+        ("fiba", 2),
+        ("fiba", 3),
+        ("fiba", 4),
+        ("fiba", 5),
+        ("fiba", 6),
+        ("fiba", 7),
+        ("fiba", 8),
+        ("fiba", 9),
+        ("fiba", 10),
+        ("fiba", 11),
+        ("fiba", 12),
+    ] {
+        let spec = bundle
+            .build_match_init_spec(
+                rule,
+                "boston_five_out",
+                "twin_towers_grit",
+                seed,
+                StateHashMode::Disabled,
+            )
+            .unwrap();
         let mut sink = FullGameChecks::default();
         let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
         let mut commands = Vec::new();
@@ -172,26 +418,119 @@ fn full_games_count_minutes_once_and_replace_disqualified_players() {
                 break step;
             }
         };
-        assert!(matches!(end, StepStatus::Finished { .. }), "{rule}: {end:?}");
-        assert_eq!(engine.state.end_reason, Some(GameEndReason::Normal), "{rule}");
+        assert!(
+            matches!(end, StepStatus::Finished { .. }),
+            "{rule}: {end:?}"
+        );
+        assert_eq!(
+            engine.state.end_reason,
+            Some(GameEndReason::Normal),
+            "{rule}"
+        );
         let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
-        let ot_ds = u32::from(engine.state.quarter.saturating_sub(4)) * u32::from(spec.ruleset.clocks.ot_sec) * 10;
+        let ot_ds = u32::from(engine.state.quarter.saturating_sub(4))
+            * u32::from(spec.ruleset.clocks.ot_sec)
+            * 10;
         let expected = (period_ds + ot_ds) * 5;
         assert_eq!(sink.final_minutes_ds, Some([expected; 2]), "{rule}");
         for team in 0..2 {
-            assert_eq!(sink.frame_minutes_ds[team].saturating_add_signed(sink.clock_adjustments_ds[team]), expected, "{rule} team {team}");
+            assert_eq!(
+                sink.frame_minutes_ds[team].saturating_add_signed(sink.clock_adjustments_ds[team]),
+                expected,
+                "{rule} team {team}"
+            );
         }
         forced_substitutions += sink.forced_substitutions;
     }
     assert!(forced_substitutions > 0);
 }
 
+/// Overtime is a real period: a regulation tie at the buzzer must lead to an
+/// OT period that completes normally, and the court-minute accounting must
+/// follow it (240/200 regulation minutes plus 25 per OT, five players each).
+#[test]
+fn tied_regulation_goes_to_overtime_and_minutes_follow() {
+    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    for (rule, seed) in [("nba", 42_u64), ("fiba", 7_u64)] {
+        let spec = bundle
+            .build_match_init_spec(
+                rule,
+                "boston_five_out",
+                "twin_towers_grit",
+                seed,
+                StateHashMode::Disabled,
+            )
+            .unwrap();
+        let mut sink = FullGameChecks::default();
+        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+        let mut commands = Vec::new();
+        let mut ot_ticks = 0_u32;
+        let end = loop {
+            commands.clear();
+            if engine.state.quarter == 4 {
+                // Force a regulation tie on every Q4 tick so the buzzer must
+                // send the game to overtime; OT itself is left alone.
+                let hi = engine.state.team_states[0]
+                    .score_on_court
+                    .max(engine.state.team_states[1].score_on_court);
+                for ts in engine.state.team_states.iter_mut() {
+                    ts.score_on_court = hi;
+                    ts.score_official_override = None;
+                }
+            } else if engine.state.quarter > 4 {
+                ot_ticks += 1;
+            }
+            let step = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
+            if !matches!(step, StepStatus::TickCompleted { .. }) {
+                break step;
+            }
+        };
+        assert!(
+            matches!(end, StepStatus::Finished { .. }),
+            "{rule}: {end:?}"
+        );
+        assert_eq!(
+            engine.state.end_reason,
+            Some(GameEndReason::Normal),
+            "{rule}"
+        );
+        let ot_periods = usize::from(engine.state.quarter.saturating_sub(4));
+        assert!(
+            ot_periods >= 1,
+            "{rule}: the forced tie must produce overtime"
+        );
+        println!("{rule} seed={seed}: {ot_periods} OT period(s), {ot_ticks} OT ticks, minutes per team = {} ds", (u32::from(spec.ruleset.clocks.quarter_sec) * 40 + ot_periods as u32 * u32::from(spec.ruleset.clocks.ot_sec) * 10) * 5);
+        assert!(ot_ticks > 0, "{rule}: overtime must actually be played");
+        let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
+        let ot_ds = ot_periods as u32 * u32::from(spec.ruleset.clocks.ot_sec) * 10;
+        let expected = (period_ds + ot_ds) * 5;
+        assert_eq!(
+            sink.final_minutes_ds,
+            Some([expected; 2]),
+            "{rule}: {ot_periods} OT period(s), minutes must follow them"
+        );
+        for team in 0..2 {
+            assert_eq!(
+                sink.frame_minutes_ds[team].saturating_add_signed(sink.clock_adjustments_ds[team]),
+                expected,
+                "{rule} team {team}"
+            );
+        }
+    }
+}
+
 #[test]
 fn nba_zone_defense_clears_the_lane() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
-    let mut spec = bundle.build_match_init_spec(
-        "nba", "boston_five_out", "twin_towers_grit", 42, StateHashMode::Disabled,
-    ).unwrap();
+    let mut spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "twin_towers_grit",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
     spec.away_team.tactics.defensive_gameplan_id = GameplanId::new("zone_2_3").unwrap();
     let mut sink = FullGameChecks::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
@@ -206,7 +545,50 @@ fn nba_zone_defense_clears_the_lane() {
     }
     assert_eq!(engine.state.end_reason, Some(GameEndReason::Normal));
     println!("defensive_three_seconds={:?}", sink.defensive_three_seconds);
-    assert!(sink.defensive_three_seconds[1] <= 10, "{} away defensive three-second violations", sink.defensive_three_seconds[1]);
+    assert!(
+        sink.defensive_three_seconds[1] <= 10,
+        "{} away defensive three-second violations",
+        sink.defensive_three_seconds[1]
+    );
+}
+
+#[test]
+fn validate_tunables_rejects_unsafe_physics_parameters() {
+    let defaults = EngineTunables::default();
+    assert!(hoops_config::compiler::validate_tunables(&defaults).is_ok());
+
+    // Legacy V1 records are accepted with their documented safe fallback arrays.
+    let mut legacy = defaults.clone();
+    legacy.tunables_schema_version = 1;
+    assert!(hoops_config::compiler::validate_tunables(&legacy).is_ok());
+
+    let mut bad = defaults.clone();
+    bad.ball_ground_params[0] = 1.01;
+    assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
+
+    let mut bad = defaults.clone();
+    bad.ball_ground_params[1] = f64::NAN;
+    assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
+
+    let mut bad = defaults.clone();
+    bad.contact_params[0] = 2.5; // Contact recovery is an integral tick count.
+    assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
+
+    let mut bad = defaults.clone();
+    bad.contact_params[3] = 1.01; // Anchor inverse-mass ratio must remain normalized.
+    assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
+
+    let mut bad = defaults.clone();
+    bad.locomotion_params[5] = 1.01; // Recovery turn penalty is a ratio.
+    assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
+
+    let mut bad = defaults.clone();
+    bad.shot_windup_params[0] = 2.5; // Wind-up must not silently truncate fractional ticks.
+    assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
+
+    let mut bad = defaults;
+    bad.shot_windup_params[3] = f64::INFINITY;
+    assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 }
 
 #[test]

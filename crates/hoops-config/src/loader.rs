@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5,8 +6,8 @@ use hoops_core::*;
 use serde::Deserialize;
 
 use crate::compiler::{
-    compile_defense, compile_playbook, compile_team, validate_badges, validate_ruleset,
-    validate_tunables,
+    compile_defense, compile_playbook, compile_playbook_graph, compile_team,
+    compile_team_defense_strategy, validate_badges, validate_ruleset, validate_tunables,
 };
 use crate::error::ConfigError;
 use crate::hasher::compute_config_hashes;
@@ -48,6 +49,38 @@ pub struct RawPlayPhase {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct RawPlayActionV2 {
+    pub action_kind: PlayActionKindV2,
+    pub anchor_kind: u8,
+    pub side_tag: u8,
+    pub target_role: u8,
+    pub dx_m: f64,
+    pub dy_m: f64,
+    pub tempo: f64,
+    #[serde(default)]
+    pub screen_angle_rad: f64,
+    #[serde(default)]
+    pub cut_kind: u8,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RawPlayNodeV2 {
+    pub node_id: u8,
+    pub max_duration_ds: u16,
+    #[serde(default)]
+    pub fallback_node: Option<u8>,
+    pub actions: Vec<RawPlayActionV2>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RawPlayGraphV2 {
+    pub initial_node: u8,
+    pub nodes: Vec<RawPlayNodeV2>,
+    #[serde(default)]
+    pub edges: Vec<CompiledPlayEdgeV2>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct RawPlaybookFile {
     pub play_id: String,
     pub min_shot_clock_ds: u16,
@@ -56,14 +89,22 @@ pub struct RawPlaybookFile {
     pub slot_weights: Vec<RawSlotWeights>,
     pub initial_positions: Vec<RawAnchorPos>,
     pub phases: Vec<RawPlayPhase>,
+    #[serde(default)]
+    pub graph: Option<RawPlayGraphV2>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind")]
 pub enum RawPredicateExpr {
-    All { items: Vec<RawPredicateExpr> },
-    Any { items: Vec<RawPredicateExpr> },
-    Not { inner: Box<RawPredicateExpr> },
+    All {
+        items: Vec<RawPredicateExpr>,
+    },
+    Any {
+        items: Vec<RawPredicateExpr>,
+    },
+    Not {
+        inner: Box<RawPredicateExpr>,
+    },
     Cmp {
         subject: u8,
         metric_key: RawMetricKey,
@@ -139,6 +180,80 @@ pub struct RawRotationScript {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct RawOpponentAdjustment {
+    pub adjustment: OpponentAdjustmentV2,
+    pub opponent_team_id: String,
+    #[serde(default)]
+    pub target: Option<u8>,
+    #[serde(default = "one_f64")]
+    pub strength: f64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RawLineupConstraints {
+    #[serde(default)]
+    pub min_primary_creators: u8,
+    #[serde(default)]
+    pub min_spacers: u8,
+    #[serde(default)]
+    pub min_point_of_attack: u8,
+    #[serde(default)]
+    pub min_rim_protectors: u8,
+    #[serde(default)]
+    pub closing_five_small_ball_exempt: bool,
+}
+
+/// The identity domino rotation: every defensive slot keeps its own
+/// assignment. Used as the default when a strategy omits `domino_rotation`,
+/// because an all-zero array is not a valid permutation.
+pub const IDENTITY_DOMINO_ROTATION: [u8; 5] = [0, 1, 2, 3, 4];
+
+#[derive(Debug, Deserialize)]
+pub struct RawDefenseStrategy {
+    /// Domino rotation: defensive slot -> the slot it rotates into.
+    #[serde(default = "default_domino_rotation")]
+    pub domino_rotation: [u8; 5],
+    #[serde(default)]
+    pub opponent_adjustments: Vec<RawOpponentAdjustment>,
+    #[serde(default)]
+    pub lineup_constraints: RawLineupConstraints,
+    /// Optional closing five, by team roster rank.
+    #[serde(default)]
+    pub closing_lineup_ranks: Option<[u8; 5]>,
+    /// Pairs of roster ranks to stagger across substitutions.
+    #[serde(default)]
+    pub stagger_groups: Vec<[u8; 2]>,
+    #[serde(default)]
+    pub sideline_trap_enabled: bool,
+    /// Offense/defense platoon pairs `[offense_rank, defense_rank]` by team
+    /// roster rank, swapped by the upcoming possession side in the clutch.
+    #[serde(default)]
+    pub possession_platoons: Vec<[u8; 2]>,
+}
+
+fn default_domino_rotation() -> [u8; 5] {
+    IDENTITY_DOMINO_ROTATION
+}
+
+impl Default for RawDefenseStrategy {
+    fn default() -> Self {
+        Self {
+            domino_rotation: IDENTITY_DOMINO_ROTATION,
+            opponent_adjustments: Vec::new(),
+            lineup_constraints: RawLineupConstraints::default(),
+            closing_lineup_ranks: None,
+            stagger_groups: Vec::new(),
+            sideline_trap_enabled: false,
+            possession_platoons: Vec::new(),
+        }
+    }
+}
+
+fn one_f64() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Deserialize)]
 pub struct RawTeamTactics {
     pub pace: u8,
     pub transition_push: u8,
@@ -154,6 +269,8 @@ pub struct RawTeamTactics {
     pub full_court_press_clutch: bool,
     #[serde(default)]
     pub rotation_script: RawRotationScript,
+    #[serde(default)]
+    pub defense_strategy: Option<RawDefenseStrategy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +321,10 @@ pub struct ConfigBundle {
     pub tunables: EngineTunables,
     pub badges: Vec<BadgeDef>,
     pub playbooks: Vec<CompiledPlaybook>,
+    pub playbook_graphs: Vec<CompiledPlaybookGraphV2>,
+    /// Per-team defense strategies, keyed by team id. The Home/Away slots are
+    /// resolved when the match init spec is built.
+    pub team_defense_strategies: BTreeMap<String, CompiledTeamDefenseStrategyV2>,
     pub defenses: Vec<CompiledDefenseGameplan>,
     pub teams: Vec<CompiledTeamSnapshot>,
 }
@@ -246,18 +367,28 @@ impl ConfigBundle {
         let fiba_ruleset: RuleSet = read_toml(&root.join("rules/fiba.toml"))?;
         validate_ruleset(&fiba_ruleset)?;
 
-        let tunables: EngineTunables = read_toml(&root.join("tunables/default_v1.toml"))?;
+        let mut tunables: EngineTunables = read_toml(&root.join("tunables/default_v1.toml"))?;
         validate_tunables(&tunables)?;
+        // Revision 1 tunables carry no physics parameter arrays; upgrade so the
+        // canonical payload and the engine always use the current revision.
+        tunables.upgrade_wire_version();
 
         let badges_file: BadgesFile = read_toml(&root.join("badges/default.toml"))?;
         let badge_map = validate_badges(&badges_file.badges)?;
 
         let mut playbooks = Vec::new();
+        let mut playbook_graphs = Vec::new();
         for p in sorted_toml_files(&root.join("playbooks"))? {
-            let raw: RawPlaybookFile = read_toml(&p)?;
+            let mut raw: RawPlaybookFile = read_toml(&p)?;
+            let play_id = PlayId::new(&raw.play_id)
+                .map_err(|error| ConfigError::Validation(format!("invalid play_id: {error}")))?;
+            if let Some(graph) = raw.graph.take() {
+                playbook_graphs.push(compile_playbook_graph(play_id, graph)?);
+            }
             playbooks.push(compile_playbook(raw)?);
         }
         playbooks.sort_by(|a, b| a.play_id.as_str().cmp(b.play_id.as_str()));
+        playbook_graphs.sort_by(|a, b| a.play_id.as_str().cmp(b.play_id.as_str()));
         if playbooks.len() > 32 {
             return Err(ConfigError::Validation(format!(
                 "playbook count {} exceeds maximum 32",
@@ -292,9 +423,23 @@ impl ConfigBundle {
 
         // Validate teams against the stricter NBA/FIBA roster limits? Use nba_ruleset (15) or slice for FIBA (12) on MatchInitSpec build
         let mut teams = Vec::new();
+        let mut team_defense_strategies: BTreeMap<String, CompiledTeamDefenseStrategyV2> =
+            BTreeMap::new();
         for p in sorted_toml_files(&root.join("teams"))? {
-            let raw: RawTeamFile = read_toml(&p)?;
-            teams.push(compile_team(raw, &nba_ruleset, &badge_map, &playbooks, &defenses)?);
+            let mut raw: RawTeamFile = read_toml(&p)?;
+            if let Some(strategy) = raw.tactics.defense_strategy.take() {
+                team_defense_strategies.insert(
+                    raw.team_id.clone(),
+                    compile_team_defense_strategy(strategy)?,
+                );
+            }
+            teams.push(compile_team(
+                raw,
+                &nba_ruleset,
+                &badge_map,
+                &playbooks,
+                &defenses,
+            )?);
         }
         teams.sort_by(|a, b| a.team_id.cmp(&b.team_id));
 
@@ -304,6 +449,8 @@ impl ConfigBundle {
             tunables,
             badges: badges_file.badges,
             playbooks,
+            playbook_graphs,
+            team_defense_strategies,
             defenses,
             teams,
         })
@@ -316,7 +463,7 @@ impl ConfigBundle {
         away_team_id: &str,
         seed: u64,
         state_hash_mode: StateHashMode,
-    ) -> Result<MatchInitSpecV1, ConfigError> {
+    ) -> Result<MatchInitSpecV2, ConfigError> {
         let ruleset = match rule_id {
             "nba" | "nba_2023_24" => self.nba_ruleset.clone(),
             "fiba" | "fiba_2024" => self.fiba_ruleset.clone(),
@@ -355,18 +502,32 @@ impl ConfigBundle {
             away_team.players.truncate(max_p);
         }
 
+        // The per-team defense strategies travel in the DEF2 suffix; only the
+        // teams that actually play in this match carry one.
+        let home_strategy = self.team_defense_strategies.get(home_team_id).cloned();
+        let away_strategy = self.team_defense_strategies.get(away_team_id).cloned();
+        let defense_strategy = if home_strategy.is_none() && away_strategy.is_none() {
+            None
+        } else {
+            Some(CompiledDefenseStrategyV2 {
+                teams: [home_strategy, away_strategy],
+            })
+        };
+
         let config_hashes = compute_config_hashes(
             &ruleset,
             &self.tunables,
             &self.playbooks,
+            &self.playbook_graphs,
             &self.defenses,
             &self.badges,
             &home_team,
             &away_team,
+            defense_strategy.as_ref(),
         );
 
-        let spec = MatchInitSpecV1 {
-            schema_version: 1,
+        let spec = MatchInitSpecV2 {
+            schema_version: 2,
             engine_semver: env!("CARGO_PKG_VERSION").to_owned(),
             engine_git_sha: "workspace-v1".to_owned(),
             rustc_version_sha256: sha256_bytes(b"rustc-1.99.0-stable"),
@@ -384,6 +545,8 @@ impl ConfigBundle {
             home_team,
             away_team,
             state_hash_mode,
+            playbook_graphs: self.playbook_graphs.clone(),
+            defense_strategy,
         };
 
         let size = spec.to_canonical_le_bytes().len();

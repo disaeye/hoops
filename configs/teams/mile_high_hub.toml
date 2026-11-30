@@ -19,6 +19,45 @@ foul_up_three_policy = "Under6sIfBonus"
 matchup_overrides = []
 full_court_press_clutch = false
 
+# P1.6 defense strategy extension (§9). The domino rotation shifts the
+# defense one link along the chain when the ball changes hands; the opponent
+# adjustments react to the *observed* opponent lineup only.
+[tactics.defense_strategy]
+domino_rotation = [1, 2, 3, 4, 0]
+closing_lineup_ranks = [0, 5, 6, 7, 8]
+stagger_groups = [[0, 1], [5, 6]]
+sideline_trap_enabled = true
+# 攻防换人: rank 1 (shooter) on offense, rank 6 (stopper) on defense in the clutch.
+possession_platoons = [[1, 6]]
+
+[[tactics.defense_strategy.opponent_adjustments]]
+adjustment = "per_opp_sag"
+opponent_team_id = "boston_five_out"
+strength = 0.8
+
+[[tactics.defense_strategy.opponent_adjustments]]
+adjustment = "mismatch_hunt"
+opponent_team_id = "boston_five_out"
+strength = 0.7
+
+[[tactics.defense_strategy.opponent_adjustments]]
+adjustment = "double_on_catch"
+opponent_team_id = "boston_five_out"
+target = 0
+strength = 0.75
+
+[[tactics.defense_strategy.opponent_adjustments]]
+adjustment = "hack_target"
+opponent_team_id = "boston_five_out"
+strength = 0.9
+
+[tactics.defense_strategy.lineup_constraints]
+min_primary_creators = 1
+min_spacers = 2
+min_point_of_attack = 1
+min_rim_protectors = 1
+closing_five_small_ball_exempt = false
+
 [[tactics.rotation_script.stints]]
 quarter_mask = 15
 start_game_clock_ds = 7200

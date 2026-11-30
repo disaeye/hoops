@@ -1,4 +1,6 @@
-use hoops_core::{AttrIdx, PhysicalProfile, PlayerAttributes38, PlayerFunctionalProfile, PlayerTendencies};
+use hoops_core::{
+    AttrIdx, PhysicalProfile, PlayerAttributes38, PlayerFunctionalProfile, PlayerTendencies,
+};
 
 /// 身高对应的自然对位档位（§4.5）。
 pub fn natural_tier(height_cm: f64) -> usize {
@@ -65,7 +67,7 @@ pub fn derive_functional_profile(
             + 0.14 * norm(ScreenSetting)
             + 0.12 * norm(Vertical)
             + 0.12 * s_n))
-    .clamp(0.0, 100.0);
+        .clamp(0.0, 100.0);
 
     let post_hub = (100.0
         * (0.32 * norm(PostControl)
@@ -73,7 +75,7 @@ pub fn derive_functional_profile(
             + 0.18 * norm(Strength)
             + 0.14 * norm(PassVision)
             + 0.14 * w_n))
-    .clamp(0.0, 100.0);
+        .clamp(0.0, 100.0);
 
     let point_of_attack = (100.0
         * (0.32 * norm(PerimeterDefense)
@@ -127,5 +129,8 @@ pub fn derive_functional_profile(
         guard_tiers[natural_tier(physical.height_cm)] = true;
     }
 
-    PlayerFunctionalProfile { scores, guard_tiers }
+    PlayerFunctionalProfile {
+        scores,
+        guard_tiers,
+    }
 }
