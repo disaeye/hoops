@@ -26,3 +26,22 @@ npx playwright install chromium
 cargo run --release -p hoops-server -- --bind 127.0.0.1:38110 --data-dir data/viewer-verification/standalone
 node --max-old-space-size=160 scripts/verify_viewer_browser.mjs http://127.0.0.1:38110/
 ```
+
+## 己方教练 Sidecar 与战术图层（P2.2）
+
+以“主队教练/客队教练”身份观看直播时，服务器只向本方推送 `0x03` 合成消息（45 B 己方 Sidecar + 124 B 公开帧）；观战者只收公开帧。完赛后勾选“战术复盘叠加层”会额外读取己方 Sidecar 段包（`frames?stream=coach`，仅教练/管理员可用，观战者 403）。
+
+- **临场执教控制台**下方的“己方 Sidecar”实时显示：拍与回合、持球槽位、最近决策（持球/传球/出手/突破/中枢步/跟随战术/假投）与 EPV、对方覆盖、掩护就位拍数、单打窗口、战术阶段、Top-2 传球候选（槽位、价值、拦截率）、己方对位。
+- **战术图层**（可逐层开关）：朝向/封堵锥、掩护质量、对位/多米诺（发生轮转时橙色虚线）、1.5 s 轨迹、射手引力/EPV、Top-2 传球候选与拦截风险；持球人上方的黑板显示最近决策、EPV 与对方覆盖。
+- **叙述复盘**（完赛）：30 ds 段落列表，按主队回合/客队回合/死球/掩护就位/EPV 筛选，点击跳转到段首拍；“收藏本拍”保存到浏览器本地书签。
+
+验证（真实 Chromium）：
+
+```bash
+npm install --no-save --no-package-lock playwright
+export PLAYWRIGHT_CHROMIUM_EXECUTABLE=/path/to/chrome   # 或 npx playwright install chromium
+cargo run --release -p hoops-server -- --bind 127.0.0.1:38110 --data-dir data/viewer-verification/standalone
+node --max-old-space-size=160 scripts/verify_viewer_browser.mjs http://127.0.0.1:38110/   # 回归（含 0x03）
+node --max-old-space-size=160 scripts/verify_viewer_p22.mjs http://127.0.0.1:38110/       # Sidecar/七层/复盘/书签，截图写入 target/verify/viewer/
+node scripts/verify_viewer_codec.mjs                                                     # v1/v2 归档、0x03、SCD1 编解码
+```
