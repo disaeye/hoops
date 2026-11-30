@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::auth::Role;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -30,6 +31,22 @@ use crate::routes::AppState;
 pub const WS_TAG_HPS1: u8 = 0x01;
 pub const WS_TAG_PUBLIC_FRAME: u8 = 0x02;
 pub const WS_TAG_GAME_EVENT: u8 = 0x04;
+/// Own-side coach composite: `0x03 || SelfCoachFrameSidecar (45 B) || PublicFrameV1 (124 B)`.
+pub const WS_TAG_SELF_COACH: u8 = 0x03;
+pub const SELF_COACH_COMPOSITE_BYTES: usize = 1 + 45 + 124;
+
+/// Encode the own-side coach composite message for a sidecar and its frame (170 bytes).
+pub fn encode_coach_composite_ws(
+    sidecar: &hoops_core::SelfCoachFrameSidecar,
+    frame: &PublicFrameV1,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SELF_COACH_COMPOSITE_BYTES);
+    out.push(WS_TAG_SELF_COACH);
+    out.extend_from_slice(&sidecar.to_bytes());
+    out.extend_from_slice(&frame.to_bytes());
+    debug_assert_eq!(out.len(), SELF_COACH_COMPOSITE_BYTES);
+    out
+}
 
 #[derive(Debug, Deserialize)]
 pub struct WsConnectQuery {
@@ -172,6 +189,24 @@ async fn send_close_out_of_band(
     )
     .await;
     let _ = sink.close().await;
+}
+
+/// Send a held frame as a plain 0x02 message; returns false when the session must close.
+async fn flush_pending_frame(
+    queue: &mut BoundedWsQueue,
+    pending: &mut Option<PublicFrameV1>,
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) -> bool {
+    if let Some(p) = pending.take() {
+        if let Err((c, r)) = queue.push(OutgoingItem {
+            is_binary: true,
+            payload: encode_frame_ws(&p),
+        }) {
+            send_close_out_of_band(ws_tx, c, r).await;
+            return false;
+        }
+    }
+    true
 }
 
 async fn run_ws_session(
@@ -355,6 +390,15 @@ async fn run_ws_session(
     let mut queue = BoundedWsQueue::new();
     let mut stall_check = tokio::time::interval(Duration::from_millis(250));
     stall_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Only Home/Away coaches receive their own sidecar; spectators and admins never do, and
+    // the other side's sidecar never leaves the server. A coach's frame is held for one item
+    // so it can be paired with its sidecar; everyone else gets 0x02 immediately.
+    let coach_side: Option<u8> = match claims.role {
+        Role::Home => Some(0),
+        Role::Away => Some(1),
+        _ => None,
+    };
+    let mut pending_frame: Option<PublicFrameV1> = None;
 
     loop {
         // Flush any queued messages
@@ -373,6 +417,9 @@ async fn run_ws_session(
             biased;
 
             _ = stall_check.tick() => {
+                if !flush_pending_frame(&mut queue, &mut pending_frame, &mut ws_tx).await {
+                    return;
+                }
                 if queue.check_stalled_5s() {
                     send_close_out_of_band(&mut ws_tx, 4008, "SlowConsumer".to_owned()).await;
                     return;
@@ -384,12 +431,38 @@ async fn run_ws_session(
                     Ok(LiveStreamItem::PublicFrame(f)) => {
                         if f.tick >= next_tick {
                             next_tick = f.tick + 1;
-                            if let Err((c, r)) = queue.push(OutgoingItem {
-                                is_binary: true,
-                                payload: encode_frame_ws(&f),
-                            }) {
-                                send_close_out_of_band(&mut ws_tx, c, r).await;
-                                return;
+                            if coach_side.is_none() {
+                                if let Err((c, r)) = queue.push(OutgoingItem {
+                                    is_binary: true,
+                                    payload: encode_frame_ws(&f),
+                                }) {
+                                    send_close_out_of_band(&mut ws_tx, c, r).await;
+                                    return;
+                                }
+                            } else {
+                                if !flush_pending_frame(&mut queue, &mut pending_frame, &mut ws_tx).await {
+                                    return;
+                                }
+                                pending_frame = Some(f);
+                            }
+                        }
+                    }
+                    Ok(LiveStreamItem::SelfCoach { side, frame }) => {
+                        // Own side only: the other side's sidecar is dropped here, never sent.
+                        if coach_side == Some(side) {
+                            if let Some(p) = pending_frame.take() {
+                                let payload = if p.tick == frame.tick {
+                                    encode_coach_composite_ws(&frame, &p)
+                                } else {
+                                    encode_frame_ws(&p)
+                                };
+                                if let Err((c, r)) = queue.push(OutgoingItem {
+                                    is_binary: true,
+                                    payload,
+                                }) {
+                                    send_close_out_of_band(&mut ws_tx, c, r).await;
+                                    return;
+                                }
                             }
                         }
                     }
@@ -406,6 +479,9 @@ async fn run_ws_session(
                         }
                     }
                     Ok(LiveStreamItem::Transport(tr)) => {
+                        if !flush_pending_frame(&mut queue, &mut pending_frame, &mut ws_tx).await {
+                            return;
+                        }
                         if let Err((c, r)) = queue.push(OutgoingItem {
                             is_binary: false,
                             payload: serde_json::to_vec(&tr).unwrap(),
@@ -415,6 +491,9 @@ async fn run_ws_session(
                         }
                     }
                     Ok(LiveStreamItem::Close { code, reason }) => {
+                        if !flush_pending_frame(&mut queue, &mut pending_frame, &mut ws_tx).await {
+                            return;
+                        }
                         send_close_out_of_band(&mut ws_tx, code, reason).await;
                         return;
                     }

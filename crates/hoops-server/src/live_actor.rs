@@ -6,7 +6,7 @@ use std::time::Duration;
 use hoops_core::{
     decode_shot_clock_opt, AnchoredCommand, CanonicalReader, CommandPhase, CommandRejectReason,
     CommandSide, DebugOverlayFrameV1, EngineCursor, GameRecordEventV1, IngressCommand,
-    MatchInitSpecV1, PreparedOutcome, PublicFrameV1, ReplayManifest, ReplayVerificationV1,
+    MatchInitSpecV2, PreparedOutcome, PublicFrameV1, ReplayManifest, ReplayVerificationV1,
     SimulationEngine, StepStatus, SystemCommand, VecSimSink, DEBUG_FRAME_BYTES,
 };
 use hoops_output::{
@@ -101,6 +101,12 @@ pub enum SessionTransportEvent {
 #[derive(Debug, Clone)]
 pub enum LiveStreamItem {
     PublicFrame(PublicFrameV1),
+    /// Own-side coach sidecar (ARCH §10.5); broadcast after its tick's frame and events and
+    /// never retained in the live tail, so it adds nothing to the live pool.
+    SelfCoach {
+        side: u8,
+        frame: hoops_core::SelfCoachFrameSidecar,
+    },
     Event {
         event: GameRecordEventV1,
         pbp_zh: String,
@@ -194,7 +200,7 @@ pub struct LiveMatchHandle {
     pub sim_id: String,
     pub pace_multiplier: u8,
     pub lease_epoch: u64,
-    pub init_spec: Arc<MatchInitSpecV1>,
+    pub init_spec: Arc<MatchInitSpecV2>,
     pub header_pub: Hps1Header,
     pub header_auth: Hps1Header,
     pub ctrl_tx: mpsc::Sender<ActorControlMsg>,
@@ -257,7 +263,7 @@ impl LiveMatchHandle {
 
 pub async fn spawn_live_match(
     sim_id: String,
-    init_spec: MatchInitSpecV1,
+    init_spec: MatchInitSpecV2,
     home_participant_id: String,
     away_participant_id: String,
     pace_multiplier: u8,
@@ -430,7 +436,7 @@ struct LiveActor {
     sim_id: String,
     lease_epoch: u64,
     pace_multiplier: u8,
-    init_spec: Arc<MatchInitSpecV1>,
+    init_spec: Arc<MatchInitSpecV2>,
     engine: SimulationEngine,
     header_pub: Hps1Header,
     header_auth: Hps1Header,
@@ -676,7 +682,7 @@ impl LiveActor {
                 return CatchUpHandoffOutcome::AwaitSealingFlush(self.sealing_tx.subscribe());
             }
             if fd == StorageFaultDomain::Healthy
-                && self.max_sealed_disk_tick >= covered + 1
+                && self.max_sealed_disk_tick > covered
                 && covered + 1 < tail_start
             {
                 return CatchUpHandoffOutcome::RetryPhaseA;
@@ -1136,8 +1142,7 @@ impl LiveActor {
                             None
                         }
                     }) {
-                        let dwell_ms = (dt_ds as u64 * 100 + self.pace_multiplier as u64 - 1)
-                            / (self.pace_multiplier as u64);
+                        let dwell_ms = (dt_ds as u64 * 100).div_ceil(self.pace_multiplier as u64);
                         new_timer = ServiceTimerState {
                             kind: ServiceTimerKind::DeadTimeDwell as u8,
                             ruling_id: 0,
@@ -1222,6 +1227,7 @@ impl LiveActor {
 
     async fn consume_and_broadcast_sink(&mut self, sink: VecSimSink) {
         let mut ev_idx = 0usize;
+        let mut sc_idx = 0usize;
         for f in &sink.public_frames {
             self.boxscore.on_frame(f);
             let _ = self.stream_tx.send(LiveStreamItem::PublicFrame(*f));
@@ -1241,6 +1247,16 @@ impl LiveActor {
                     pbp_zh: pbp,
                 });
                 ev_idx += 1;
+            }
+            // Own-side sidecars for this tick, after its frame and events; not retained.
+            while sc_idx < sink.self_coach_frames.len()
+                && sink.self_coach_frames[sc_idx].1.tick == f.tick
+            {
+                let (side, frame) = sink.self_coach_frames[sc_idx];
+                let _ = self
+                    .stream_tx
+                    .send(LiveStreamItem::SelfCoach { side, frame });
+                sc_idx += 1;
             }
         }
         for df in &sink.debug_frames {
@@ -1450,44 +1466,42 @@ impl LiveActor {
         );
         let dbg_uri = format!("{}/epoch_{}_gen_0.hdbg.raw", self.sim_id, self.lease_epoch);
 
-        let to_io_error =
-            |e: hoops_output::OutputError| io::Error::new(io::ErrorKind::Other, e.to_string());
-        let archive_written =
-            self.archive_store
-                .write_atomic_artifact_with(&art_uri, |file| {
-                    let mut writer = BufWriter::new(file);
-                    let mut assembler =
-                        SoaArchiveAssembler::new(&self.header_pub, &mut writer)
-                            .map_err(to_io_error)?;
-                    for (_, _, path) in &sealed_public {
-                        let bytes = self.archive_store.read_artifact(path)?;
-                        assembler
-                            .append_chunk_archive(&bytes)
-                            .map_err(to_io_error)?;
-                    }
-                    let tail_first_tick = self
-                        .open_tail_frames
-                        .first()
-                        .map_or(u32::MAX, |frame| frame.tick);
-                    let tail_events: Vec<GameRecordEventV1> = self
-                        .events_all
-                        .iter()
-                        .filter(|event| event.tick >= tail_first_tick)
-                        .cloned()
-                        .collect();
-                    let tail_archive = encode_soa_zstd_archive(
-                        &self.header_pub,
-                        &self.open_tail_frames,
-                        &tail_events,
-                        3,
-                    )
-                    .map_err(to_io_error)?;
+        let to_io_error = |e: hoops_output::OutputError| io::Error::other(e.to_string());
+        let archive_written = self
+            .archive_store
+            .write_atomic_artifact_with(&art_uri, |file| {
+                let mut writer = BufWriter::new(file);
+                let mut assembler =
+                    SoaArchiveAssembler::new(&self.header_pub, &mut writer).map_err(to_io_error)?;
+                for (_, _, path) in &sealed_public {
+                    let bytes = self.archive_store.read_artifact(path)?;
                     assembler
-                        .append_chunk_archive(&tail_archive)
+                        .append_chunk_archive(&bytes)
                         .map_err(to_io_error)?;
-                    assembler.finish().map_err(to_io_error)?;
-                    writer.flush()
-                });
+                }
+                let tail_first_tick = self
+                    .open_tail_frames
+                    .first()
+                    .map_or(u32::MAX, |frame| frame.tick);
+                let tail_events: Vec<GameRecordEventV1> = self
+                    .events_all
+                    .iter()
+                    .filter(|event| event.tick >= tail_first_tick)
+                    .cloned()
+                    .collect();
+                let tail_archive = encode_soa_zstd_archive(
+                    &self.header_pub,
+                    &self.open_tail_frames,
+                    &tail_events,
+                    3,
+                )
+                .map_err(to_io_error)?;
+                assembler
+                    .append_chunk_archive(&tail_archive)
+                    .map_err(to_io_error)?;
+                assembler.finish().map_err(to_io_error)?;
+                writer.flush()
+            });
 
         match (
             self.archive_store
@@ -1559,71 +1573,80 @@ impl LiveActor {
             .map(|(_, count, _)| usize::from(*count))
             .sum::<usize>()
             + self.open_tail_debug.len();
-        self.archive_store.write_atomic_artifact_with(dbg_uri, |file| {
-            let invalid = || {
-                io::Error::new(io::ErrorKind::InvalidData, "debug and public frames do not match")
-            };
-            let mut writer = BufWriter::new(file);
-            let mut wire = Vec::with_capacity(512);
-            write_raw_stream_header(
-                &mut wire,
-                total_frames as u32,
-                true,
-                self.events_all.len() as u32,
-            );
-            writer.write_all(&wire)?;
-            let mut public = SealedPublicFrameCursor::new(
-                &self.archive_store,
-                sealed_public,
-                &self.open_tail_frames,
-            );
-            for &(first_tick, count, ref path) in sealed_debug {
-                let count = usize::from(count);
-                if count == 0 || count > CHUNK_FRAMES {
-                    return Err(invalid());
-                }
-                let bytes = self.archive_store.read_artifact(path)?;
-                let mut decoder = zstd::stream::read::Decoder::new(&bytes[..])?;
-                let mut row = [0; DEBUG_FRAME_BYTES];
-                for i in 0..count {
-                    decoder.read_exact(&mut row)?;
-                    let frame = public.next_frame()?.ok_or_else(invalid)?;
-                    if i == 0 && frame.tick != first_tick {
+        self.archive_store
+            .write_atomic_artifact_with(dbg_uri, |file| {
+                let invalid = || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "debug and public frames do not match",
+                    )
+                };
+                let mut writer = BufWriter::new(file);
+                let mut wire = Vec::with_capacity(512);
+                write_raw_stream_header(
+                    &mut wire,
+                    total_frames as u32,
+                    true,
+                    self.events_all.len() as u32,
+                );
+                writer.write_all(&wire)?;
+                let mut public = SealedPublicFrameCursor::new(
+                    &self.archive_store,
+                    sealed_public,
+                    &self.open_tail_frames,
+                );
+                for &(first_tick, count, ref path) in sealed_debug {
+                    let count = usize::from(count);
+                    if count == 0 || count > CHUNK_FRAMES {
                         return Err(invalid());
                     }
-                    let mut reader = CanonicalReader::new(&row);
-                    DebugOverlayFrameV1::read_le(&mut reader, play_dict_len, def_dict_len, &frame)
+                    let bytes = self.archive_store.read_artifact(path)?;
+                    let mut decoder = zstd::stream::read::Decoder::new(&bytes[..])?;
+                    let mut row = [0; DEBUG_FRAME_BYTES];
+                    for i in 0..count {
+                        decoder.read_exact(&mut row)?;
+                        let frame = public.next_frame()?.ok_or_else(invalid)?;
+                        if i == 0 && frame.tick != first_tick {
+                            return Err(invalid());
+                        }
+                        let mut reader = CanonicalReader::new(&row);
+                        DebugOverlayFrameV1::read_le(
+                            &mut reader,
+                            play_dict_len,
+                            def_dict_len,
+                            &frame,
+                        )
                         .map_err(|_| invalid())?;
+                        wire.clear();
+                        frame.write_le(&mut wire);
+                        wire.extend_from_slice(&row);
+                        writer.write_all(&wire)?;
+                    }
+                    if decoder.read(&mut row[..1])? != 0 {
+                        return Err(invalid());
+                    }
+                }
+                for debug in &self.open_tail_debug {
+                    let frame = public
+                        .next_frame()?
+                        .filter(|frame| frame.tick == debug.tick)
+                        .ok_or_else(invalid)?;
                     wire.clear();
                     frame.write_le(&mut wire);
-                    wire.extend_from_slice(&row);
+                    debug.write_le(&mut wire);
                     writer.write_all(&wire)?;
                 }
-                if decoder.read(&mut row[..1])? != 0 {
+                if public.next_frame()?.is_some() {
                     return Err(invalid());
                 }
-            }
-            for debug in &self.open_tail_debug {
-                let frame = public
-                    .next_frame()?
-                    .filter(|frame| frame.tick == debug.tick)
-                    .ok_or_else(invalid)?;
-                wire.clear();
-                frame.write_le(&mut wire);
-                debug.write_le(&mut wire);
-                writer.write_all(&wire)?;
-            }
-            if public.next_frame()?.is_some() {
-                return Err(invalid());
-            }
-            for event in &self.events_all {
-                wire.clear();
-                event.write_le(&mut wire);
-                writer.write_all(&wire)?;
-            }
-            writer.flush()
-        })
-        .ok()
+                for event in &self.events_all {
+                    wire.clear();
+                    event.write_le(&mut wire);
+                    writer.write_all(&wire)?;
+                }
+                writer.flush()
+            })
+            .ok()
     }
 
     async fn abort_storage(&mut self, reason: &str) {
@@ -1696,7 +1719,10 @@ impl<'a> SealedPublicFrameCursor<'a> {
             };
             let bytes = self.store.read_artifact(path)?;
             let decoded = decode_soa_zstd_archive_range(&bytes, 0, u32::MAX).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "sealed public chunk is not decodable")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sealed public chunk is not decodable",
+                )
             })?;
             if decoded.frames.len() != usize::from(*count) {
                 return Err(io::Error::new(

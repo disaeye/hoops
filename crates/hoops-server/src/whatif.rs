@@ -4,10 +4,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use hoops_core::{
-    sha256_bytes, AnchoredCommand, ChallengeWindowState, CommandPayload, CommandPhase,
-    CommandSide, DebugOverlayFrameV1, EngineCheckpointSnapshotV1, EngineCursor,
-    GameRecordEventV1, IngressCommand, MatchInitSpecV1, PublicFrameV1, ReplayManifest,
-    ReplayVerificationV1, SimulationEngine, StepStatus, SystemCommand, VecSimSink,
+    sha256_bytes, AnchoredCommand, ChallengeWindowState, CommandPayload, CommandPhase, CommandSide,
+    DebugOverlayFrameV1, EngineCheckpointSnapshotV2, EngineCursor, GameRecordEventV1,
+    IngressCommand, MatchInitSpecV2, PublicFrameV1, ReplayManifest, ReplayVerificationV1,
+    SimulationEngine, StepStatus, SystemCommand, VecSimSink,
 };
 use hoops_output::{
     compute_whatif_causal_delta, decode_raw_stream, decode_soa_zstd_archive,
@@ -102,6 +102,10 @@ pub struct WhatIfResponse {
     pub whatif_mean_margin_from_side: f64,
     pub margin_ci95: [f64; 2],
     pub whatif_win_rate: f64,
+    /// `causal_delta.delta_ortg - causal_delta.delta_drtg`: net rating change from the side's view.
+    pub delta_net_rtg: f64,
+    /// `whatif_win_rate - baseline_won` (baseline counted as 1 when its margin from the side is > 0).
+    pub delta_win_probability: f64,
     pub causal_delta: WhatIfCausalDelta,
     pub primary_causal_delta: WhatIfCausalDelta,
     pub command_outcomes: Vec<WhatIfCommandOutcome>,
@@ -170,10 +174,10 @@ struct SimulationRunResult {
 }
 
 struct BaselineReplayOutput {
-    init_spec: MatchInitSpecV1,
+    init_spec: MatchInitSpecV2,
     applied_commands: Vec<AnchoredCommand>,
     base_sink: VecSimSink,
-    branch_snapshot: EngineCheckpointSnapshotV1,
+    branch_snapshot: EngineCheckpointSnapshotV2,
     branch_prefix_frames: usize,
     branch_prefix_debug: usize,
     branch_prefix_events: usize,
@@ -309,9 +313,7 @@ pub async fn whatif_handler(
 
     let branch_tick = req.branch_tick;
     let seed_variants = req.seed_variants;
-    let horizon_cutoff = req
-        .horizon_ticks
-        .map(|h| h.min(MAX_WHATIF_HORIZON_TICKS));
+    let horizon_cutoff = req.horizon_ticks.map(|h| h.min(MAX_WHATIF_HORIZON_TICKS));
     let retain_side_history = req.retain_side_history_after_branch;
     let persist_replay = req.persist_counterfactual_replay;
     let archive_store = Arc::clone(&state.archive_store);
@@ -319,69 +321,71 @@ pub async fn whatif_handler(
     let owner_sub = claims.sub.clone();
     let base_entry = entry.clone();
 
-    let blocking_out = tokio::task::spawn_blocking(move || -> Result<(WhatIfResponse, Option<(String, BatchResultRecord)>), ApiError> {
-        let baseline = replay_baseline_to_branch_and_finish(
-            hreplay.manifest,
-            branch_tick,
-            horizon_cutoff,
-        )?;
-
-        let baseline_margin_from_side =
-            margin_for_side(side, baseline.baseline_score[0], baseline.baseline_score[1]);
-        let post_branch_cmds = &baseline.applied_commands[baseline.branch_cmd_split_idx..];
-
-        let mut variant_outputs = Vec::with_capacity(usize::from(seed_variants));
-        for v_idx in 0..seed_variants {
-            let v_seed = if v_idx == 0 {
-                baseline.init_spec.seed
-            } else {
-                derive_crn_seed(baseline.init_spec.seed, branch_tick, v_idx)
-            };
-
-            let out = execute_single_variant(
-                &baseline,
-                post_branch_cmds,
-                side,
-                v_idx,
-                v_seed,
+    let blocking_out = tokio::task::spawn_blocking(
+        move || -> Result<(WhatIfResponse, Option<(String, BatchResultRecord)>), ApiError> {
+            let baseline = replay_baseline_to_branch_and_finish(
+                hreplay.manifest,
+                branch_tick,
                 horizon_cutoff,
-                retain_side_history,
-                &prepared_overrides,
-                persist_replay && v_idx == 0,
             )?;
-            variant_outputs.push(out);
-        }
 
-        let mut counterfactual_sim_id = None;
-        let mut persisted_record = None;
-        if persist_replay {
-            if let Some(v0) = variant_outputs.first_mut() {
-                let cf_id = format!("whatif_{}", Uuid::new_v4().simple());
-                let rec = persist_variant_zero_artifacts(
-                    &cf_id,
-                    &owner_sub,
-                    &base_entry,
-                    &baseline.init_spec,
-                    v0,
-                    &archive_store,
+            let baseline_margin_from_side =
+                margin_for_side(side, baseline.baseline_score[0], baseline.baseline_score[1]);
+            let post_branch_cmds = &baseline.applied_commands[baseline.branch_cmd_split_idx..];
+
+            let mut variant_outputs = Vec::with_capacity(usize::from(seed_variants));
+            for v_idx in 0..seed_variants {
+                let v_seed = if v_idx == 0 {
+                    baseline.init_spec.seed
+                } else {
+                    derive_crn_seed(baseline.init_spec.seed, branch_tick, v_idx)
+                };
+
+                let out = execute_single_variant(
+                    &baseline,
+                    post_branch_cmds,
+                    side,
+                    v_idx,
+                    v_seed,
+                    horizon_cutoff,
+                    retain_side_history,
+                    &prepared_overrides,
+                    persist_replay && v_idx == 0,
                 )?;
-                counterfactual_sim_id = Some(cf_id.clone());
-                persisted_record = Some((cf_id, rec));
+                variant_outputs.push(out);
             }
-        }
 
-        let resp = build_whatif_response(
-            orig_sim_id,
-            branch_tick,
-            side,
-            seed_variants,
-            baseline.baseline_score,
-            baseline_margin_from_side,
-            variant_outputs,
-            counterfactual_sim_id,
-        );
-        Ok((resp, persisted_record))
-    })
+            let mut counterfactual_sim_id = None;
+            let mut persisted_record = None;
+            if persist_replay {
+                if let Some(v0) = variant_outputs.first_mut() {
+                    let cf_id = format!("whatif_{}", Uuid::new_v4().simple());
+                    let rec = persist_variant_zero_artifacts(
+                        &cf_id,
+                        &owner_sub,
+                        &base_entry,
+                        &baseline.init_spec,
+                        v0,
+                        &archive_store,
+                    )?;
+                    counterfactual_sim_id = Some(cf_id.clone());
+                    persisted_record = Some((cf_id, rec));
+                }
+            }
+
+            let resp = build_whatif_response(
+                orig_sim_id,
+                branch_tick,
+                side,
+                seed_variants,
+                baseline.baseline_score,
+                baseline_margin_from_side,
+                variant_outputs,
+                counterfactual_sim_id,
+            );
+            Ok((resp, persisted_record))
+        },
+    )
     .await
     .map_err(|e| ApiError::internal(format!("whatif task panic: {e}")))??;
 
@@ -520,84 +524,88 @@ pub async fn analytics_handler(
 
     let replay_uri = resolve_replay_uri(&entry)?;
     let archive_store = Arc::clone(&state.archive_store);
-    let summary = tokio::task::spawn_blocking(move || -> Result<MatchAnalyticsSummary, ApiError> {
-        let replay_bytes = archive_store
-            .read_artifact(&replay_uri)
-            .map_err(|e| ApiError::internal(format!("read replay: {e}")))?;
-        let hreplay = HReplayContainer::from_bytes(&replay_bytes)
-            .map_err(|e| ApiError::internal(format!("decode replay: {e}")))?;
-        let init_spec = hreplay.manifest.init_spec;
+    let summary =
+        tokio::task::spawn_blocking(move || -> Result<MatchAnalyticsSummary, ApiError> {
+            let replay_bytes = archive_store
+                .read_artifact(&replay_uri)
+                .map_err(|e| ApiError::internal(format!("read replay: {e}")))?;
+            let hreplay = HReplayContainer::from_bytes(&replay_bytes)
+                .map_err(|e| ApiError::internal(format!("decode replay: {e}")))?;
+            let init_spec = hreplay.manifest.init_spec;
 
-        if let Some(ref dbg_uri) = entry.published_debug_uri {
-            if let Ok(raw_bytes) = archive_store.read_artifact(dbg_uri) {
-                if raw_bytes.len() >= 4 {
-                    let decoded = if &raw_bytes[..4] == b"HRW1" {
-                        let hdr =
-                            Hps1Header::from_init_spec(&init_spec, StreamVisibility::AuthoritativeFull);
-                        decode_raw_stream(
-                            &raw_bytes,
-                            hdr.roster_count,
-                            hdr.play_dict.len() as u16,
-                            hdr.def_dict.len() as u16,
-                        )
-                    } else {
-                        let hlen = u32::from_le_bytes(raw_bytes[0..4].try_into().unwrap()) as usize;
-                        if raw_bytes.len() >= 4 + hlen {
-                            let hdr = Hps1Header::from_bytes(&raw_bytes[4..4 + hlen])
-                                .map_err(|e| ApiError::internal(format!("decode hps1: {e}")))?;
+            if let Some(ref dbg_uri) = entry.published_debug_uri {
+                if let Ok(raw_bytes) = archive_store.read_artifact(dbg_uri) {
+                    if raw_bytes.len() >= 4 {
+                        let decoded = if &raw_bytes[..4] == b"HRW1" {
+                            let hdr = Hps1Header::from_init_spec(
+                                &init_spec,
+                                StreamVisibility::AuthoritativeFull,
+                            );
                             decode_raw_stream(
-                                &raw_bytes[4 + hlen..],
+                                &raw_bytes,
                                 hdr.roster_count,
                                 hdr.play_dict.len() as u16,
                                 hdr.def_dict.len() as u16,
                             )
                         } else {
-                            return Err(ApiError::internal("corrupt debug bundle header"));
+                            let hlen =
+                                u32::from_le_bytes(raw_bytes[0..4].try_into().unwrap()) as usize;
+                            if raw_bytes.len() >= 4 + hlen {
+                                let hdr = Hps1Header::from_bytes(&raw_bytes[4..4 + hlen])
+                                    .map_err(|e| ApiError::internal(format!("decode hps1: {e}")))?;
+                                decode_raw_stream(
+                                    &raw_bytes[4 + hlen..],
+                                    hdr.roster_count,
+                                    hdr.play_dict.len() as u16,
+                                    hdr.def_dict.len() as u16,
+                                )
+                            } else {
+                                return Err(ApiError::internal("corrupt debug bundle header"));
+                            }
+                        };
+                        if let Ok((frames, dbg_opt, events)) = decoded {
+                            return Ok(project_match_analytics(
+                                &init_spec,
+                                &frames,
+                                dbg_opt.as_deref(),
+                                &events,
+                                AnalyticsVisibility::PostGameFull,
+                            ));
                         }
-                    };
-                    if let Ok((frames, dbg_opt, events)) = decoded {
-                        return Ok(project_match_analytics(
-                            &init_spec,
-                            &frames,
-                            dbg_opt.as_deref(),
-                            &events,
-                            AnalyticsVisibility::PostGameFull,
-                        ));
                     }
                 }
             }
-        }
 
-        let art_uri = match &entry.archive_status {
-            ArchiveStatus::ArchiveComplete {
-                published_artifact_uri,
-                ..
-            } => Some(published_artifact_uri.clone()),
-            _ => entry.published_artifact_uri.clone(),
-        };
-        if let Some(uri) = art_uri {
-            let zstd_bytes = archive_store
-                .read_artifact(&uri)
-                .map_err(|e| ApiError::internal(format!("read frames archive: {e}")))?;
-            let dec = decode_soa_zstd_archive(&zstd_bytes)
-                .map_err(|e| ApiError::internal(format!("decode frames archive: {e}")))?;
-            return Ok(project_match_analytics(
-                &init_spec,
-                &dec.frames,
-                None,
-                &dec.events,
-                AnalyticsVisibility::PostGameFull,
-            ));
-        }
+            let art_uri = match &entry.archive_status {
+                ArchiveStatus::ArchiveComplete {
+                    published_artifact_uri,
+                    ..
+                } => Some(published_artifact_uri.clone()),
+                _ => entry.published_artifact_uri.clone(),
+            };
+            if let Some(uri) = art_uri {
+                let zstd_bytes = archive_store
+                    .read_artifact(&uri)
+                    .map_err(|e| ApiError::internal(format!("read frames archive: {e}")))?;
+                let dec = decode_soa_zstd_archive(&zstd_bytes)
+                    .map_err(|e| ApiError::internal(format!("decode frames archive: {e}")))?;
+                return Ok(project_match_analytics(
+                    &init_spec,
+                    &dec.frames,
+                    None,
+                    &dec.events,
+                    AnalyticsVisibility::PostGameFull,
+                ));
+            }
 
-        Err(ApiError::service_unavailable(
-            "ArchiveFinalizingInProgress",
-            "post-game analytics artifacts finalizing",
-            Some(1),
-        ))
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("postgame analytics task panic: {e}")))??;
+            Err(ApiError::service_unavailable(
+                "ArchiveFinalizingInProgress",
+                "post-game analytics artifacts finalizing",
+                Some(1),
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("postgame analytics task panic: {e}")))??;
 
     Ok(Json(AnalyticsResponse {
         sim_id,
@@ -785,7 +793,7 @@ fn replay_baseline_to_branch_and_finish(
         .map_err(|e| ApiError::internal(format!("baseline engine init: {e:?}")))?;
 
     let mut ci = 0usize;
-    let mut branch_snapshot: Option<EngineCheckpointSnapshotV1> = None;
+    let mut branch_snapshot: Option<EngineCheckpointSnapshotV2> = None;
     let mut branch_prefix_frames = 0usize;
     let mut branch_prefix_debug = 0usize;
     let mut branch_prefix_events = 0usize;
@@ -956,22 +964,27 @@ fn execute_single_variant(
         .unwrap_or(&baseline.baseline_analytics);
     let causal_delta = compute_whatif_causal_delta(side, baseline_ref, &cf_analytics);
 
-    let (persisted_frames, persisted_debug_frames, persisted_events, persisted_hashes, persisted_commands) =
-        if keep_artifacts {
-            let mut hashes = baseline.base_sink.hashes[..baseline.branch_prefix_hashes].to_vec();
-            hashes.extend_from_slice(&cf_res.sink.hashes);
-            let mut cmds = baseline.applied_commands[..baseline.branch_cmd_split_idx].to_vec();
-            cmds.extend_from_slice(&cf_res.applied_commands);
-            (
-                Some(full_frames),
-                Some(full_debug),
-                Some(full_events),
-                Some(hashes),
-                Some(cmds),
-            )
-        } else {
-            (None, None, None, None, None)
-        };
+    let (
+        persisted_frames,
+        persisted_debug_frames,
+        persisted_events,
+        persisted_hashes,
+        persisted_commands,
+    ) = if keep_artifacts {
+        let mut hashes = baseline.base_sink.hashes[..baseline.branch_prefix_hashes].to_vec();
+        hashes.extend_from_slice(&cf_res.sink.hashes);
+        let mut cmds = baseline.applied_commands[..baseline.branch_cmd_split_idx].to_vec();
+        cmds.extend_from_slice(&cf_res.applied_commands);
+        (
+            Some(full_frames),
+            Some(full_debug),
+            Some(full_events),
+            Some(hashes),
+            Some(cmds),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
 
     Ok(VariantRunOutput {
         variant_index,
@@ -1009,7 +1022,8 @@ fn stitch_prefix_and_suffix(
 ) {
     let mut full_frames =
         Vec::with_capacity(baseline.branch_prefix_frames + suffix.public_frames.len());
-    full_frames.extend_from_slice(&baseline.base_sink.public_frames[..baseline.branch_prefix_frames]);
+    full_frames
+        .extend_from_slice(&baseline.base_sink.public_frames[..baseline.branch_prefix_frames]);
     full_frames.extend_from_slice(&suffix.public_frames);
 
     let mut full_debug =
@@ -1017,8 +1031,7 @@ fn stitch_prefix_and_suffix(
     full_debug.extend_from_slice(&baseline.base_sink.debug_frames[..baseline.branch_prefix_debug]);
     full_debug.extend_from_slice(&suffix.debug_frames);
 
-    let mut full_events =
-        Vec::with_capacity(baseline.branch_prefix_events + suffix.events.len());
+    let mut full_events = Vec::with_capacity(baseline.branch_prefix_events + suffix.events.len());
     full_events.extend_from_slice(&baseline.base_sink.events[..baseline.branch_prefix_events]);
     full_events.extend_from_slice(&suffix.events);
 
@@ -1026,8 +1039,8 @@ fn stitch_prefix_and_suffix(
 }
 
 fn run_from_branch_checkpoint(
-    spec: &MatchInitSpecV1,
-    snapshot: EngineCheckpointSnapshotV1,
+    spec: &MatchInitSpecV2,
+    snapshot: EngineCheckpointSnapshotV2,
     historical_cmds: &[AnchoredCommand],
     overrides: &[PreparedOverrideCommand],
     horizon_cutoff: Option<u32>,
@@ -1246,13 +1259,16 @@ fn enqueue_override_cmd(
         anchored_tick: None,
         ingress_seq: None,
     };
-    match eng.enqueue_command(IngressCommand {
-        client_request_id,
-        apply_at_tick: None,
-        phase: ov.phase,
-        side: ov.side,
-        payload: ov.payload,
-    }, sink) {
+    match eng.enqueue_command(
+        IngressCommand {
+            client_request_id,
+            apply_at_tick: None,
+            phase: ov.phase,
+            side: ov.side,
+            payload: ov.payload,
+        },
+        sink,
+    ) {
         Ok(anchored) => {
             applied_commands.push(anchored);
             outcome.accepted = true;
@@ -1265,7 +1281,11 @@ fn enqueue_override_cmd(
 }
 
 fn extract_engine_scores(engine: &SimulationEngine) -> [u16; 2] {
-    engine.state.team_states.each_ref().map(|team| team.score_on_court)
+    engine
+        .state
+        .team_states
+        .each_ref()
+        .map(|team| team.score_on_court)
 }
 
 fn margin_for_side(side: CommandSide, home: u16, away: u16) -> i16 {
@@ -1299,7 +1319,10 @@ fn build_whatif_response(
     let primary_causal_delta = outputs[0].causal_delta.clone();
     let command_outcomes = outputs[0].command_outcomes.clone();
     let n = f64::from(seed_variants);
-    let mut margins: Vec<_> = outputs.iter().map(|o| f64::from(o.margin_from_side)).collect();
+    let mut margins: Vec<_> = outputs
+        .iter()
+        .map(|o| f64::from(o.margin_from_side))
+        .collect();
     let whatif_mean_margin_from_side = margins.iter().sum::<f64>() / n;
     let mut bootstrap_means = [0.0; 512];
     let bootstrap_seed = outputs[0].seed;
@@ -1313,33 +1336,52 @@ fn build_whatif_response(
     let margin_ci95 = [bootstrap_means[12], bootstrap_means[499]];
     let whatif_win_rate = margins.drain(..).filter(|&margin| margin > 0.0).count() as f64 / n;
     let mut causal_delta = WhatIfCausalDelta::default();
-    let variants = outputs.into_iter().map(|o| {
-        let d = &o.causal_delta;
-        causal_delta.delta_margin_from_side += d.delta_margin_from_side / n;
-        causal_delta.delta_ortg += d.delta_ortg / n;
-        causal_delta.delta_drtg += d.delta_drtg / n;
-        causal_delta.delta_efg_pct += d.delta_efg_pct / n;
-        causal_delta.delta_tpa_share += d.delta_tpa_share / n;
-        causal_delta.delta_tov_pct += d.delta_tov_pct / n;
-        causal_delta.delta_orb_pct += d.delta_orb_pct / n;
-        causal_delta.delta_crowding_ratio += d.delta_crowding_ratio / n;
-        WhatIfVariantSummary {
-            variant_index: o.variant_index,
-            seed: o.seed,
-            final_tick: o.final_tick,
-            score_home: o.score_home,
-            score_away: o.score_away,
-            margin_from_side: o.margin_from_side,
-            baseline_paired_score: o.baseline_paired_score,
-            baseline_paired_margin_from_side: o.baseline_paired_margin_from_side,
-            won: o.margin_from_side > 0,
-            causal_delta: o.causal_delta,
-        }
-    }).collect();
+    let variants = outputs
+        .into_iter()
+        .map(|o| {
+            let d = &o.causal_delta;
+            causal_delta.delta_margin_from_side += d.delta_margin_from_side / n;
+            causal_delta.delta_ortg += d.delta_ortg / n;
+            causal_delta.delta_drtg += d.delta_drtg / n;
+            causal_delta.delta_efg_pct += d.delta_efg_pct / n;
+            causal_delta.delta_tpa_share += d.delta_tpa_share / n;
+            causal_delta.delta_tov_pct += d.delta_tov_pct / n;
+            causal_delta.delta_orb_pct += d.delta_orb_pct / n;
+            causal_delta.delta_crowding_ratio += d.delta_crowding_ratio / n;
+            WhatIfVariantSummary {
+                variant_index: o.variant_index,
+                seed: o.seed,
+                final_tick: o.final_tick,
+                score_home: o.score_home,
+                score_away: o.score_away,
+                margin_from_side: o.margin_from_side,
+                baseline_paired_score: o.baseline_paired_score,
+                baseline_paired_margin_from_side: o.baseline_paired_margin_from_side,
+                won: o.margin_from_side > 0,
+                causal_delta: o.causal_delta,
+            }
+        })
+        .collect();
+    let baseline_won = f64::from(u8::from(baseline_margin_from_side > 0));
+    let delta_net_rtg = causal_delta.delta_ortg - causal_delta.delta_drtg;
+    let delta_win_probability = whatif_win_rate - baseline_won;
     WhatIfResponse {
-        sim_id, branch_tick, side, seed_variants, baseline_score, baseline_margin_from_side,
-        whatif_mean_margin_from_side, margin_ci95, whatif_win_rate, causal_delta,
-        primary_causal_delta, command_outcomes, variants, counterfactual_sim_id,
+        sim_id,
+        branch_tick,
+        side,
+        seed_variants,
+        baseline_score,
+        baseline_margin_from_side,
+        whatif_mean_margin_from_side,
+        margin_ci95,
+        whatif_win_rate,
+        delta_net_rtg,
+        delta_win_probability,
+        causal_delta,
+        primary_causal_delta,
+        command_outcomes,
+        variants,
+        counterfactual_sim_id,
     }
 }
 
@@ -1347,13 +1389,14 @@ fn persist_variant_zero_artifacts(
     sim_id: &str,
     owner_sub: &str,
     original: &SimulationDirectoryEntry,
-    init_spec: &MatchInitSpecV1,
+    init_spec: &MatchInitSpecV2,
     variant: &mut VariantRunOutput,
     store: &ArchiveStore,
 ) -> Result<BatchResultRecord, ApiError> {
     if !variant.cursor_finished {
         return Err(ApiError::bad_request(
-            "CounterfactualNotFinished", "replay persistence requires a completed simulation",
+            "CounterfactualNotFinished",
+            "replay persistence requires a completed simulation",
         ));
     }
     let frames = variant.persisted_frames.take().unwrap();
@@ -1368,7 +1411,9 @@ fn persist_variant_zero_artifacts(
             event_idx += 1;
         }
     }
-    let final_frame = frames.last().ok_or_else(|| ApiError::internal("empty counterfactual projection"))?;
+    let final_frame = frames
+        .last()
+        .ok_or_else(|| ApiError::internal("empty counterfactual projection"))?;
     let header_pub = Hps1Header::from_init_spec(init_spec, StreamVisibility::PublicOnly);
     let header_auth = Hps1Header::from_init_spec(init_spec, StreamVisibility::AuthoritativeFull);
     let archive = encode_soa_zstd_archive(&header_pub, &frames, &events, 3)
@@ -1379,49 +1424,85 @@ fn persist_variant_zero_artifacts(
             init_spec: init_spec.clone(),
             applied_commands: variant.persisted_commands.take().unwrap(),
             verification: Some(ReplayVerificationV1 {
-                state_hash_checkpoints: variant.persisted_hashes.take().unwrap().into_iter()
-                    .filter(|row| row.0 % 100 == 0).map(|row| (row.0, row.1)).collect(),
+                state_hash_checkpoints: variant
+                    .persisted_hashes
+                    .take()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.0 % 100 == 0)
+                    .map(|row| (row.0, row.1))
+                    .collect(),
                 final_tick: variant.final_tick,
                 final_state_hash: variant.final_state_hash,
             }),
         },
         hash_trace: None,
-    }.to_bytes();
+    }
+    .to_bytes();
     if replay.len() > hoops_output::MAX_HREPLAY_MANIFEST_BYTES {
-        return Err(ApiError::insufficient_storage("ReplayTooLarge", "counterfactual replay exceeds 2 MiB"));
+        return Err(ApiError::insufficient_storage(
+            "ReplayTooLarge",
+            "counterfactual replay exceeds 2 MiB",
+        ));
     }
     let archive_uri = format!("{sim_id}/epoch_1_gen_0.hframes.zst");
     let replay_uri = format!("{sim_id}/epoch_1.hreplay");
     let debug_uri = format!("{sim_id}/epoch_1_gen_0.hdbg.bundle");
-    for (uri, bytes) in [(&archive_uri, &archive), (&replay_uri, &replay), (&debug_uri, &debug_bundle)] {
-        store.write_atomic_artifact(uri, bytes)
+    for (uri, bytes) in [
+        (&archive_uri, &archive),
+        (&replay_uri, &replay),
+        (&debug_uri, &debug_bundle),
+    ] {
+        store
+            .write_atomic_artifact(uri, bytes)
             .map_err(|e| ApiError::insufficient_storage("ArtifactWriteFailed", e.to_string()))?;
     }
-    let events = events.into_iter().map(|event| {
-        let narration = render_event_zh(&header_pub, &event);
-        (event, narration)
-    }).collect();
+    let events = events
+        .into_iter()
+        .map(|event| {
+            let narration = render_event_zh(&header_pub, &event);
+            (event, narration)
+        })
+        .collect();
     store.insert_entry(SimulationDirectoryEntry {
-        sim_id: sim_id.to_owned(), kind: SimulationKind::BatchFullTrace,
-        owner_user_id: owner_sub.to_owned(), home_participant_id: owner_sub.to_owned(),
-        away_participant_id: owner_sub.to_owned(), rule_id: original.rule_id.clone(),
-        home_team_id: original.home_team_id.clone(), away_team_id: original.away_team_id.clone(),
-        pace_multiplier: 1, playback_paused: false, lease_epoch: 1,
-        owner_node_id: original.owner_node_id.clone(), lifecycle: MatchLifecycleState::Finished,
+        sim_id: sim_id.to_owned(),
+        kind: SimulationKind::BatchFullTrace,
+        owner_user_id: owner_sub.to_owned(),
+        home_participant_id: owner_sub.to_owned(),
+        away_participant_id: owner_sub.to_owned(),
+        rule_id: original.rule_id.clone(),
+        home_team_id: original.home_team_id.clone(),
+        away_team_id: original.away_team_id.clone(),
+        pace_multiplier: 1,
+        playback_paused: false,
+        lease_epoch: 1,
+        owner_node_id: original.owner_node_id.clone(),
+        lifecycle: MatchLifecycleState::Finished,
         abort_reason: None,
         archive_status: ArchiveStatus::ArchiveComplete {
-            published_artifact_uri: archive_uri.clone(), published_replay_uri: replay_uri.clone(),
+            published_artifact_uri: archive_uri.clone(),
+            published_replay_uri: replay_uri.clone(),
         },
-        published_artifact_uri: Some(archive_uri), published_replay_uri: Some(replay_uri),
-        published_debug_uri: Some(debug_uri), score_home: final_frame.score_home,
-        score_away: final_frame.score_away, quarter: final_frame.quarter,
-        game_clock_ds: final_frame.game_clock_ds, game_phase: final_frame.game_phase,
-        last_tick: final_frame.tick, created_wall_ms: now_wall_ms(),
+        published_artifact_uri: Some(archive_uri),
+        published_replay_uri: Some(replay_uri),
+        published_debug_uri: Some(debug_uri),
+        score_home: final_frame.score_home,
+        score_away: final_frame.score_away,
+        quarter: final_frame.quarter,
+        game_clock_ds: final_frame.game_clock_ds,
+        game_phase: final_frame.game_phase,
+        last_tick: final_frame.tick,
+        created_wall_ms: now_wall_ms(),
     });
     Ok(BatchResultRecord {
-        sim_id: sim_id.to_owned(), mode: BatchMode::FullTrace,
-        header_pub: Some(header_pub), header_auth: Some(header_auth), boxscore, events,
+        sim_id: sim_id.to_owned(),
+        mode: BatchMode::FullTrace,
+        header_pub: Some(header_pub),
+        header_auth: Some(header_auth),
+        boxscore,
+        events,
         final_rolling_hash: hex::encode(variant.final_rolling_hash),
-        total_ticks: frames.len() as u32, _quota_guard_bytes: WHATIF_PERSIST_RESERVE_BYTES,
+        total_ticks: frames.len() as u32,
+        _quota_guard_bytes: WHATIF_PERSIST_RESERVE_BYTES,
     })
 }

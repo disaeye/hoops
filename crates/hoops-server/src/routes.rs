@@ -12,11 +12,12 @@ use axum::{Json, Router};
 use hoops_config::ConfigBundle;
 use hoops_core::{
     decode_shot_clock_opt, CanonicalLeBytes, CommandRejectReason, CommandSide, GameRecordEventV1,
-    MatchInitSpecV1, StateHashMode,
+    MatchInitSpecV2, SelfCoachFrameSidecar, StateHashMode, SELF_COACH_SIDECAR_BYTES,
 };
 use hoops_output::{
-    decode_raw_stream, decode_soa_zstd_archive_range, encode_soa_zstd_archive, Hps1Header,
-    LiveBoxScoreState,
+    decode_raw_stream, decode_soa_zstd_archive_range, encode_soa_zstd_archive,
+    encode_soa_zstd_archive_with_coach_sidecars, parse_seek_index, Hps1Header, LiveBoxScoreState,
+    TacticalPbpNarrator, CHUNK_VERSION,
 };
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -114,6 +115,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/simulations/{sim_id}/whatif",
             post(crate::whatif::whatif_handler),
+        )
+        .route(
+            "/api/v1/simulations/{sim_id}/narrative",
+            get(narrative_handler),
         )
         .route(
             "/api/v1/simulations/{sim_id}/analytics",
@@ -290,7 +295,7 @@ pub struct CreateSimulationRequest {
     #[serde(default)]
     pub max_ticks: Option<u32>,
     #[serde(default)]
-    pub custom_init_spec_json: Option<MatchInitSpecV1>,
+    pub custom_init_spec_json: Option<MatchInitSpecV2>,
 }
 
 fn default_mode() -> String {
@@ -544,6 +549,45 @@ async fn get_simulation_handler(
     Ok(Json(entry))
 }
 
+/// Own-side coach sidecar visibility for archive responses (ARCH §10.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarPolicy {
+    None,
+    Own(u8),
+    All,
+}
+
+impl SidecarPolicy {
+    fn keep(self, side: u8) -> bool {
+        match self {
+            SidecarPolicy::None => false,
+            SidecarPolicy::Own(own) => own == side,
+            SidecarPolicy::All => true,
+        }
+    }
+}
+
+/// Version of the first HSAD chunk, or `None` when the archive has no chunks.
+fn archive_first_chunk_version(bytes: &[u8]) -> Option<u16> {
+    let (_, seek, _) = parse_seek_index(bytes).ok()?;
+    let entry = seek.first()?;
+    let at = entry.file_offset as usize + 4;
+    bytes
+        .get(at..at + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+/// `SCD1` raw sidecar bundle: magic, `u32` record count, then 45-byte records in tick order.
+pub fn encode_sidecar_bundle(sidecars: &[(u8, SelfCoachFrameSidecar)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + sidecars.len() * SELF_COACH_SIDECAR_BYTES);
+    out.extend_from_slice(b"SCD1");
+    out.extend_from_slice(&(sidecars.len() as u32).to_le_bytes());
+    for (_, sc) in sidecars {
+        out.extend_from_slice(&sc.to_bytes());
+    }
+    out
+}
+
 #[derive(Debug, Deserialize)]
 struct FramesQuery {
     #[serde(default)]
@@ -600,6 +644,30 @@ async fn frames_handler(
             ));
         }
     }
+    // Own-side coach sidecars (ARCH §10.5): post-game raw bundle, same gating as the debug
+    // stream, filtered to the requester's side.
+    let want_coach = q.stream.as_deref() == Some("coach");
+    if want_coach {
+        if entry.lifecycle != MatchLifecycleState::Finished {
+            return Err(ApiError::forbidden(
+                "CoachStreamForbiddenBeforeMatchEnd",
+                "coach sidecar stream is locked until GameOver",
+            ));
+        }
+        if claims.role == Role::Spectator {
+            return Err(ApiError::forbidden(
+                "CoachStreamForbiddenForSpectator",
+                "spectators cannot access own-side coach sidecars",
+            ));
+        }
+    }
+    // Which sidecars a requester may receive from a version-2 archive.
+    let sidecar_policy: SidecarPolicy = match claims.role {
+        Role::Home => SidecarPolicy::Own(0),
+        Role::Away => SidecarPolicy::Own(1),
+        Role::ServiceAdmin => SidecarPolicy::All,
+        Role::Spectator => SidecarPolicy::None,
+    };
 
     let want_raw = q.format.as_deref() == Some("raw");
 
@@ -713,8 +781,48 @@ async fn frames_handler(
                 .archive_store
                 .read_artifact(published_artifact_uri)
                 .map_err(|e| ApiError::internal(format!("read archive: {e}")))?;
+            if want_coach {
+                let dec = decode_soa_zstd_archive_range(
+                    &zstd_bytes,
+                    q.from_tick.unwrap_or(0),
+                    q.to_tick.unwrap_or(u32::MAX),
+                )
+                .map_err(|e| ApiError::internal(format!("decode zstd archive: {e}")))?;
+                let kept: Vec<(u8, SelfCoachFrameSidecar)> = dec
+                    .sidecars
+                    .into_iter()
+                    .filter(|(side, _)| sidecar_policy.keep(*side))
+                    .collect();
+                return Ok(binary_response(
+                    StatusCode::OK,
+                    encode_sidecar_bundle(&kept),
+                ));
+            }
             if !want_raw && q.from_tick.is_none() && q.to_tick.is_none() {
-                return Ok(binary_response(StatusCode::OK, zstd_bytes));
+                // A version-2 archive carries both sides' sidecars: spectators get none of
+                // them and a coach only its own side; admins download the artifact as is.
+                let carries_sidecars =
+                    archive_first_chunk_version(&zstd_bytes) == Some(CHUNK_VERSION);
+                if !carries_sidecars || sidecar_policy == SidecarPolicy::All {
+                    return Ok(binary_response(StatusCode::OK, zstd_bytes));
+                }
+                let dec = decode_soa_zstd_archive_range(&zstd_bytes, 0, u32::MAX)
+                    .map_err(|e| ApiError::internal(format!("decode zstd archive: {e}")))?;
+                let kept: Vec<(u8, SelfCoachFrameSidecar)> = dec
+                    .sidecars
+                    .iter()
+                    .filter(|(side, _)| sidecar_policy.keep(*side))
+                    .cloned()
+                    .collect();
+                let out = encode_soa_zstd_archive_with_coach_sidecars(
+                    &dec.header,
+                    &dec.frames,
+                    &dec.events,
+                    &kept,
+                    3,
+                )
+                .map_err(|e| ApiError::internal(format!("re-encode archive: {e}")))?;
+                return Ok(binary_response(StatusCode::OK, out));
             }
             let dec = decode_soa_zstd_archive_range(
                 &zstd_bytes,
@@ -925,6 +1033,80 @@ async fn events_handler(
     Ok(Json(serde_json::json!({
         "sim_id": sim_id,
         "events": filtered,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct NarrativeQuery {
+    #[serde(default)]
+    from_tick: u32,
+    #[serde(default)]
+    to_tick: Option<u32>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+/// Post-game narrative (ARCH §10.5): 30 ds context segments with dead-ball text, derived from
+/// the event log only. Locked until GameOver for live PvP, like the replay endpoint.
+async fn narrative_handler(
+    State(state): State<AppState>,
+    Path(sim_id): Path<String>,
+    Query(q): Query<NarrativeQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let claims = state
+        .auth
+        .extract_from_headers_or_query(&headers, q.token.as_deref())?;
+    let entry = state
+        .archive_store
+        .get_entry(&sim_id)
+        .ok_or_else(|| ApiError::not_found("SimulationNotFound", format!("unknown {sim_id}")))?;
+    if entry.kind == SimulationKind::BatchFast {
+        return Err(ApiError::conflict(
+            "ArtifactsDisabledInFastBatch",
+            "FastBatch simulations do not retain event logs",
+        ));
+    }
+    if entry.kind == SimulationKind::Live
+        && entry.lifecycle != MatchLifecycleState::Finished
+        && claims.role != Role::ServiceAdmin
+    {
+        return Err(ApiError::forbidden(
+            "MatchNotFinished",
+            "narrative is locked until GameOver",
+        ));
+    }
+    let (header, events): (Hps1Header, Vec<GameRecordEventV1>) =
+        if let Some(handle) = state.live_handles.read().await.get(&sim_id).cloned() {
+            let snap = handle.query_state().await?;
+            (
+                snap.header_pub,
+                snap.events.into_iter().map(|(ev, _)| ev).collect(),
+            )
+        } else if let Some(b) = state.batch_results.read().await.get(&sim_id) {
+            let header = b.record.header_pub.clone().ok_or_else(|| {
+                ApiError::not_found("SimulationNotFound", format!("no header for {sim_id}"))
+            })?;
+            (
+                header,
+                b.record.events.iter().map(|(ev, _)| ev.clone()).collect(),
+            )
+        } else {
+            return Err(ApiError::not_found(
+                "SimulationNotFound",
+                format!("unknown simulation {sim_id}"),
+            ));
+        };
+    let to_tick = q.to_tick.unwrap_or(u32::MAX);
+    let segments: Vec<_> = TacticalPbpNarrator::narrate(&header, &events)
+        .into_iter()
+        .filter(|seg| seg.end_tick >= q.from_tick && seg.start_tick <= to_tick)
+        .collect();
+    Ok(Json(serde_json::json!({
+        "sim_id": sim_id,
+        "from_tick": q.from_tick,
+        "to_tick": to_tick,
+        "segments": segments,
     })))
 }
 
@@ -1190,6 +1372,6 @@ fn binary_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     resp
 }
 
-pub fn _unused_helpers_routes(sc: u16, spec: &MatchInitSpecV1) -> bool {
+pub fn _unused_helpers_routes(sc: u16, spec: &MatchInitSpecV2) -> bool {
     decode_shot_clock_opt(sc).is_ok() && !spec.to_canonical_le_bytes().is_empty()
 }

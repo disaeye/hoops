@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use hoops_config::ConfigBundle;
-use hoops_core::{CanonicalLeBytes, MatchInitSpecV1, PlayerCoachCommand, StateHashMode};
+use hoops_core::{CanonicalLeBytes, MatchInitSpecV2, PlayerCoachCommand, StateHashMode};
 use hoops_output::{decode_soa_zstd_archive, HReplayContainer};
 use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -553,12 +553,19 @@ async fn test_live_ws_binary_frames_coach_cmd_pvp_delete_403_and_forfeit() {
         hoops_output::StreamVisibility::AuthoritativeFull,
     );
     let (frames, debug, events) = hoops_output::decode_raw_stream(
-        &debug_bytes, header.roster_count, header.play_dict.len() as u16, header.def_dict.len() as u16,
-    ).unwrap();
+        &debug_bytes,
+        header.roster_count,
+        header.play_dict.len() as u16,
+        header.def_dict.len() as u16,
+    )
+    .unwrap();
     assert_eq!(frames.len(), entry.last_tick as usize + 1);
     let debug = debug.unwrap();
     assert!(frames.iter().zip(debug).all(|(p, d)| p.tick == d.tick));
-    assert!(matches!(events.last().unwrap().payload, hoops_core::GameRecordEventPayload::GameEnded { .. }));
+    assert!(matches!(
+        events.last().unwrap().payload,
+        hoops_core::GameRecordEventPayload::GameEnded { .. }
+    ));
 }
 
 #[tokio::test]
@@ -622,13 +629,38 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        chunk_files.iter().any(|name| name.contains("_chunk_0_599.")),
+        chunk_files
+            .iter()
+            .any(|name| name.contains("_chunk_0_599.")),
         "{chunk_files:?}"
     );
-    assert!(
-        chunk_files.iter().any(|name| name.contains("_dbg_0_599.")),
-        "{chunk_files:?}"
-    );
+    let first_debug_chunk = chunk_files
+        .iter()
+        .find(|name| name.contains("_dbg_0_599."))
+        .expect("first 600-frame debug chunk should be sealed");
+    let compressed_debug = std::fs::read(chunks_dir.join(first_debug_chunk)).unwrap();
+    let debug_chunk = zstd::decode_all(&compressed_debug[..]).unwrap();
+    assert_eq!(debug_chunk.len(), 600 * hoops_core::DEBUG_FRAME_BYTES);
+    for (tick, frame) in debug_chunk
+        .chunks_exact(hoops_core::DEBUG_FRAME_BYTES)
+        .enumerate()
+    {
+        assert_eq!(
+            u32::from_le_bytes(frame[..4].try_into().unwrap()),
+            tick as u32,
+            "debug chunk must cover contiguous ticks 0..599"
+        );
+    }
+    let active_handle = state
+        .live_handles
+        .read()
+        .await
+        .get(&sim_id)
+        .unwrap()
+        .clone();
+    let active_query = active_handle.query_state().await.unwrap();
+    assert!(active_query.tail_frames.len() <= 601);
+    assert!(active_query.tail_debug_frames.len() <= 601);
 
     let (st_forfeit, _) = http_req(
         addr,
@@ -658,7 +690,11 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
         .unwrap();
     let public = decode_soa_zstd_archive(&public_bytes).unwrap();
     assert_eq!(public.frames.len(), entry.last_tick as usize + 1);
-    assert!(public.frames.iter().enumerate().all(|(i, frame)| frame.tick as usize == i));
+    assert!(public
+        .frames
+        .iter()
+        .enumerate()
+        .all(|(i, frame)| frame.tick as usize == i));
     assert!(public.seek_index.len() >= 2, "sealed chunk + tail expected");
     assert_eq!(public.seek_index[0].start_tick, 0);
     assert_eq!(public.seek_index[0].tick_count, 600);
@@ -674,10 +710,18 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
     );
     let debug_bytes = state
         .archive_store
-        .read_artifact(entry.published_debug_uri.as_ref().expect("终场发布调试帧归档"))
+        .read_artifact(
+            entry
+                .published_debug_uri
+                .as_ref()
+                .expect("终场发布调试帧归档"),
+        )
         .unwrap();
     let (frames, debug, events) = hoops_output::decode_raw_stream(
-        &debug_bytes, header.roster_count, header.play_dict.len() as u16, header.def_dict.len() as u16,
+        &debug_bytes,
+        header.roster_count,
+        header.play_dict.len() as u16,
+        header.def_dict.len() as u16,
     )
     .unwrap();
     assert_eq!(frames.len(), entry.last_tick as usize + 1);
@@ -685,7 +729,10 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
     assert_eq!(public.events, events);
     let debug = debug.unwrap();
     assert!(frames.iter().zip(debug).all(|(p, d)| p.tick == d.tick));
-    assert!(matches!(events.last().unwrap().payload, hoops_core::GameRecordEventPayload::GameEnded { .. }));
+    assert!(matches!(
+        events.last().unwrap().payload,
+        hoops_core::GameRecordEventPayload::GameEnded { .. }
+    ));
 
     // 终场之后 Actor 只保留未封口尾部帧与尾部调试帧
     let handle = state
@@ -696,7 +743,16 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
         .unwrap()
         .clone();
     let query = handle.query_state().await.unwrap();
-    assert!(query.tail_frames.len() <= 601, "{}", query.tail_frames.len());
+    assert!(
+        query.tail_frames.len() <= 601,
+        "{}",
+        query.tail_frames.len()
+    );
+    assert!(
+        query.tail_debug_frames.len() <= 601,
+        "debug tail must stay bounded after chunk sealing: {}",
+        query.tail_debug_frames.len()
+    );
 }
 
 fn vm_hwm_kib() -> u64 {
@@ -774,7 +830,9 @@ async fn bench_live_100_concurrent_memory_footprint() {
         loop {
             let pending = sim_ids
                 .iter()
-                .filter(|sim_id| state.archive_store.get_entry(sim_id).unwrap().last_tick < target_tick)
+                .filter(|sim_id| {
+                    state.archive_store.get_entry(sim_id).unwrap().last_tick < target_tick
+                })
                 .count();
             if pending == 0 {
                 break;
@@ -804,7 +862,11 @@ async fn bench_live_100_concurrent_memory_footprint() {
                 .iter()
                 .filter(|sim_id| {
                     !matches!(
-                        state.archive_store.get_entry(sim_id).unwrap().archive_status,
+                        state
+                            .archive_store
+                            .get_entry(sim_id)
+                            .unwrap()
+                            .archive_status,
                         ArchiveStatus::ArchiveComplete { .. }
                     )
                 })
@@ -846,7 +908,7 @@ async fn test_wal_fencing_cas_guards_and_byte_quota_pool() {
     assert_eq!(pool.used(), 0);
 
     let bundle = ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
-    let spec: MatchInitSpecV1 = bundle
+    let spec: MatchInitSpecV2 = bundle
         .build_match_init_spec(
             "nba",
             "boston_five_out",
@@ -924,4 +986,701 @@ async fn test_wal_fencing_cas_guards_and_byte_quota_pool() {
 
     assert!(!store.safe_delete_unpublished_candidate("s1", "s1/epoch_2.hreplay"));
     let _ = wal;
+}
+
+/// ARCH §10.5: the own-side coach sidecar is delivered only to that side's authenticated coach
+/// as a 170-byte `0x03` composite (45 B sidecar + its 124 B frame); spectators get plain frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_live_ws_self_coach_sidecar_reaches_only_the_own_side_as_a_170b_composite() {
+    use hoops_core::SelfCoachFrameSidecar;
+
+    let (cfg, _tmp) = test_config("live_sidecar");
+    let state = build_state(cfg).await.unwrap();
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let token_home = state
+        .auth
+        .issue_token(
+            "coach-home".to_owned(),
+            hoops_server::Role::Home,
+            None,
+            3600,
+        )
+        .unwrap();
+    let token_away = state
+        .auth
+        .issue_token(
+            "coach-away".to_owned(),
+            hoops_server::Role::Away,
+            None,
+            3600,
+        )
+        .unwrap();
+    let token_fan = state
+        .auth
+        .issue_token("fan".to_owned(), hoops_server::Role::Spectator, None, 3600)
+        .unwrap();
+    let create_body = serde_json::json!({
+        "mode": "live",
+        "rule_id": "nba",
+        "home_team_id": "boston_five_out",
+        "away_team_id": "bay_motion_split",
+        "seed": 55,
+        "pace_multiplier": 5,
+    })
+    .to_string();
+    let (st, raw_create) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token_home),
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let sim_id = serde_json::from_slice::<serde_json::Value>(&raw_create).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let url = |t: &str| format!("ws://{addr}/api/v1/ws/simulations/{sim_id}?from_tick=0&token={t}");
+    let (mut ws_home, _) = tokio_tungstenite::connect_async(url(&token_home))
+        .await
+        .unwrap();
+    let (mut ws_away, _) = tokio_tungstenite::connect_async(url(&token_away))
+        .await
+        .unwrap();
+    let (mut ws_fan, _) = tokio_tungstenite::connect_async(url(&token_fan))
+        .await
+        .unwrap();
+
+    #[derive(Debug, Default)]
+    struct Seen {
+        composites: usize,
+        wrong_side: usize,
+        plain: usize,
+        bad_len: usize,
+        tick_mismatch: usize,
+        decided: usize,
+    }
+    fn note(msg: WsMsg, expect_side: Option<u8>, seen: &mut Seen) {
+        let WsMsg::Binary(b) = msg else { return };
+        match b.first() {
+            Some(0x03) => {
+                seen.composites += 1;
+                if b.len() != 170 {
+                    seen.bad_len += 1;
+                    return;
+                }
+                let sc = SelfCoachFrameSidecar::decode(&b[1..46]).unwrap();
+                let frame_tick = u32::from_le_bytes(b[46..50].try_into().unwrap());
+                if sc.tick != frame_tick {
+                    seen.tick_mismatch += 1;
+                }
+                if expect_side != Some(sc.side) {
+                    seen.wrong_side += 1;
+                }
+                if sc.decision_action != 0xFF {
+                    seen.decided += 1;
+                }
+            }
+            Some(0x02) => seen.plain += 1,
+            _ => {}
+        }
+    }
+    let (mut home, mut away, mut fan) = (Seen::default(), Seen::default(), Seen::default());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(m))) =
+            tokio::time::timeout(Duration::from_millis(150), ws_home.next()).await
+        {
+            note(m, Some(0), &mut home);
+        }
+        if let Ok(Some(Ok(m))) =
+            tokio::time::timeout(Duration::from_millis(150), ws_away.next()).await
+        {
+            note(m, Some(1), &mut away);
+        }
+        if let Ok(Some(Ok(m))) =
+            tokio::time::timeout(Duration::from_millis(150), ws_fan.next()).await
+        {
+            note(m, None, &mut fan);
+        }
+    }
+    for (who, s) in [("home", &home), ("away", &away)] {
+        assert!(s.composites >= 1, "{who} coach saw no composite: {s:?}");
+        assert_eq!(s.bad_len, 0, "{who}: {s:?}");
+        assert_eq!(s.tick_mismatch, 0, "{who}: {s:?}");
+        assert_eq!(
+            s.wrong_side, 0,
+            "{who} received another side's sidecar: {s:?}"
+        );
+    }
+    assert!(home.decided >= 1, "the home coach sees decisions: {home:?}");
+    assert_eq!(
+        fan.composites, 0,
+        "spectators never receive sidecars: {fan:?}"
+    );
+    assert!(
+        fan.plain >= 1,
+        "spectators still receive plain frames: {fan:?}"
+    );
+}
+
+/// ARCH §10.5 narrative endpoint: locked until GameOver for live PvP, served with 30 ds
+/// segments (live and dead-ball) for a finished full-trace match, with tick filtering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_narrative_endpoint_locks_live_matches_and_serves_finished_ones() {
+    let (cfg, _tmp) = test_config("narrative");
+    let state = build_state(cfg).await.unwrap();
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let token = state
+        .auth
+        .issue_token(
+            "coach-home".to_owned(),
+            hoops_server::Role::Home,
+            None,
+            3600,
+        )
+        .unwrap();
+
+    // Live match: narrative is locked until GameOver (ServiceAdmin excepted).
+    let live_body = serde_json::json!({
+        "mode": "live",
+        "rule_id": "nba",
+        "home_team_id": "boston_five_out",
+        "away_team_id": "bay_motion_split",
+        "seed": 55,
+        "pace_multiplier": 5,
+    })
+    .to_string();
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token),
+        Some(&live_body),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let live_id = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, raw) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{live_id}/narrative"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let raw_text = String::from_utf8_lossy(&raw).to_string();
+    assert_eq!(st, 403, "{raw_text}");
+    assert!(raw_text.contains("MatchNotFinished"));
+
+    // Finished full-trace match: narrative is available and structured.
+    let full_body = serde_json::json!({
+        "mode": "full_trace",
+        "rule_id": "fiba",
+        "home_team_id": "boston_five_out",
+        "away_team_id": "mile_high_hub",
+        "seed": 77,
+    })
+    .to_string();
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token),
+        Some(&full_body),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let full_id = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, raw) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{full_id}/narrative"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let segs = v["segments"].as_array().unwrap();
+    assert!(
+        segs.len() > 200,
+        "a full game yields hundreds of segments: {}",
+        segs.len()
+    );
+    let kinds: Vec<&str> = segs.iter().map(|s| s["kind"].as_str().unwrap()).collect();
+    assert!(
+        kinds.contains(&"Live") && kinds.contains(&"DeadBall"),
+        "{kinds:?}"
+    );
+    for s in segs {
+        assert!(s["summary"].as_str().is_some_and(|t| !t.is_empty()));
+        assert!(s["event_seqs"].as_array().is_some_and(|e| !e.is_empty()));
+        assert!(s["end_tick"].as_u64().unwrap() >= s["start_tick"].as_u64().unwrap());
+    }
+    let dead: Vec<&serde_json::Value> = segs.iter().filter(|s| s["kind"] == "DeadBall").collect();
+    assert!(dead
+        .iter()
+        .any(|s| s["summary"].as_str().unwrap().starts_with("死球：")));
+    // Indexes are sequential and tick filtering keeps only overlapping segments.
+    for (i, s) in segs.iter().enumerate() {
+        assert_eq!(s["index"].as_u64().unwrap(), i as u64);
+    }
+    let (st, raw) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{full_id}/narrative?from_tick=1000&to_tick=2000"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let part = v["segments"].as_array().unwrap();
+    assert!(!part.is_empty());
+    assert!(part
+        .iter()
+        .all(|s| s["end_tick"].as_u64().unwrap() >= 1000
+            && s["start_tick"].as_u64().unwrap() <= 2000));
+
+    // Live match: the coach sidecar stream is locked until GameOver.
+    let (st, raw) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{live_id}/frames?stream=coach"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, 403, "{}", String::from_utf8_lossy(&raw));
+    // Finished match: the Home coach gets an SCD1 bundle of own-side 45-byte records.
+    let (st, raw) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{full_id}/frames?stream=coach&from_tick=0&to_tick=1200"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(&raw[..4], b"SCD1");
+    let count = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    assert!(count > 0);
+    assert_eq!(raw.len(), 8 + count * 45);
+    for i in 0..count {
+        let sc =
+            hoops_core::SelfCoachFrameSidecar::decode(&raw[8 + i * 45..8 + (i + 1) * 45]).unwrap();
+        assert_eq!(sc.side, 0, "a Home coach only receives home sidecars");
+        assert!(sc.tick <= 1200);
+    }
+    // Spectators: the coach stream is forbidden and a full archive download carries no sidecars.
+    let fan = state
+        .auth
+        .issue_token("fan".to_owned(), hoops_server::Role::Spectator, None, 3600)
+        .unwrap();
+    let (st, _) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{full_id}/frames?stream=coach"),
+        Some(&fan),
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, raw) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{full_id}/frames"),
+        Some(&fan),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, seek, _) = hoops_output::parse_seek_index(&raw).unwrap();
+    for e in &seek {
+        let at = e.file_offset as usize + 4;
+        assert_eq!(
+            u16::from_le_bytes([raw[at], raw[at + 1]]),
+            1,
+            "spectator download is version 1"
+        );
+    }
+    assert!(hoops_output::decode_soa_zstd_archive(&raw)
+        .unwrap()
+        .sidecars
+        .is_empty());
+    // The Home coach's own download keeps home sidecars only.
+    let (st, raw) = http_req(
+        addr,
+        "GET",
+        &format!("/api/v1/simulations/{full_id}/frames"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let sidecars = hoops_output::decode_soa_zstd_archive(&raw)
+        .unwrap()
+        .sidecars;
+    assert!(!sidecars.is_empty() && sidecars.iter().all(|(s, _)| *s == 0));
+}
+
+/// P2.3 (HANDOFF §20): What-If CRN success path with explicit Δ fields and determinism, own
+/// command replacement, the 403/409/400 negatives, live analytics visibility, the 176 MiB batch
+/// high-water backpressure and the 8-permit batch semaphore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure() {
+    const HWM: usize = 176 * 1024 * 1024;
+    let (cfg, _tmp) = test_config("whatif_p23");
+    let state = build_state(cfg).await.unwrap();
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let token = state
+        .auth
+        .issue_token(
+            "coach-home".to_owned(),
+            hoops_server::Role::Home,
+            None,
+            3600,
+        )
+        .unwrap();
+    let fan = state
+        .auth
+        .issue_token("fan".to_owned(), hoops_server::Role::Spectator, None, 3600)
+        .unwrap();
+    let create = |body: serde_json::Value| body.to_string();
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token),
+        Some(&create(serde_json::json!({
+            "mode": "full_trace", "rule_id": "fiba",
+            "home_team_id": "boston_five_out", "away_team_id": "mile_high_hub", "seed": 77,
+        }))),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let sim_id = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let whatif_path = format!("/api/v1/simulations/{sim_id}/whatif");
+
+    // Success path: two CRN seed variants from a Q1 branch, no overrides.
+    let req = serde_json::json!({ "branch_tick": 1000, "seed_variants": 2 });
+    let (st, raw1) = http_req(
+        addr,
+        "POST",
+        &whatif_path,
+        Some(&token),
+        Some(&req.to_string()),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw1));
+    let v1: serde_json::Value = serde_json::from_slice(&raw1).unwrap();
+    assert_eq!(v1["variants"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        v1["baseline_margin_from_side"].as_i64().unwrap(),
+        v1["baseline_score"][0].as_i64().unwrap() - v1["baseline_score"][1].as_i64().unwrap()
+    );
+    let d_ortg = v1["causal_delta"]["delta_ortg"].as_f64().unwrap();
+    let d_drtg = v1["causal_delta"]["delta_drtg"].as_f64().unwrap();
+    assert!(
+        (v1["delta_net_rtg"].as_f64().unwrap() - (d_ortg - d_drtg)).abs() < 1e-9,
+        "{v1}"
+    );
+    let baseline_won = f64::from(u8::from(
+        v1["baseline_margin_from_side"].as_i64().unwrap() > 0,
+    ));
+    assert!(
+        (v1["delta_win_probability"].as_f64().unwrap()
+            - (v1["whatif_win_rate"].as_f64().unwrap() - baseline_won))
+            .abs()
+            < 1e-9,
+        "{v1}"
+    );
+    assert!(
+        v1["command_outcomes"].as_array().unwrap().is_empty(),
+        "no overrides, no outcomes"
+    );
+    for variant in v1["variants"].as_array().unwrap() {
+        assert!(
+            variant["final_tick"].as_u64().unwrap() > 1000,
+            "variants run to the final buzzer"
+        );
+        // CRN pairing: each variant is compared with the baseline replayed on the SAME derived
+        // seed, so the causal margin delta is variant margin minus the paired baseline margin.
+        let margin = variant["margin_from_side"].as_i64().unwrap();
+        let paired = variant["baseline_paired_margin_from_side"]
+            .as_i64()
+            .unwrap();
+        let delta = variant["causal_delta"]["delta_margin_from_side"]
+            .as_f64()
+            .unwrap();
+        assert!((delta - (margin - paired) as f64).abs() < 1e-9, "{variant}");
+    }
+    // Determinism: the identical request replays to an identical response.
+    let (_, raw2) = http_req(
+        addr,
+        "POST",
+        &whatif_path,
+        Some(&token),
+        Some(&req.to_string()),
+    )
+    .await;
+    assert_eq!(
+        raw1, raw2,
+        "same seed, branch and commands give the same What-If bytes"
+    );
+    // Each variant runs on its own derived CRN seed.
+    let seeds: Vec<u64> = v1["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["seed"].as_u64().unwrap())
+        .collect();
+    assert_ne!(seeds[0], seeds[1]);
+
+    // Own command replacement: a forced offensive play right after the branch is accepted.
+    let override_req = serde_json::json!({
+        "branch_tick": 1000,
+        "seed_variants": 1,
+        "override_commands": [
+            { "apply_at_tick": 1100, "cmd": "set_offensive_play", "play_id": "horns_flare", "force_immediate": true }
+        ],
+    });
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        &whatif_path,
+        Some(&token),
+        Some(&override_req.to_string()),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let v2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let outcome = &v2["command_outcomes"][0];
+    assert_eq!(outcome["accepted"], true, "{outcome}");
+    assert!(
+        outcome["anchored_tick"].as_u64().is_some_and(|t| t >= 1100),
+        "{outcome}"
+    );
+    assert_eq!(
+        v2["variants"][0]["final_tick"].as_u64().unwrap() > 1000,
+        true
+    );
+
+    // Negatives: spectator, fast batch, out-of-range seed variants.
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        &whatif_path,
+        Some(&fan),
+        Some(&req.to_string()),
+    )
+    .await;
+    assert_eq!(st, 403, "{}", String::from_utf8_lossy(&raw));
+    assert!(raw.windows(24).any(|w| w == b"SpectatorCannotRunWhatIf"));
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token),
+        Some(&create(
+            serde_json::json!({ "mode": "fast_batch", "max_ticks": 150 }),
+        )),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let fast_id = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        &format!("/api/v1/simulations/{fast_id}/whatif"),
+        Some(&token),
+        Some(&req.to_string()),
+    )
+    .await;
+    assert_eq!(st, 409);
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        &whatif_path,
+        Some(&token),
+        Some(r#"{"branch_tick":1000,"seed_variants":9}"#),
+    )
+    .await;
+    assert_eq!(st, 400, "{}", String::from_utf8_lossy(&raw));
+
+    // Analytics visibility: a finished match gives the coach the full post-game summary, a
+    // LIVE match only own-side derived data, and spectators are refused in both cases.
+    let analytics_path = format!("/api/v1/simulations/{sim_id}/analytics");
+    let (st, _) = http_req(addr, "GET", &analytics_path, Some(&fan), None).await;
+    assert_eq!(st, 403);
+    let (st, raw) = http_req(addr, "GET", &analytics_path, Some(&token), None).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let a: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(a["visibility"], "post_game_full");
+    assert!(!a["stints"].as_array().unwrap().is_empty());
+    assert!(
+        a["stints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["side"] == 1),
+        "post-game shows both sides"
+    );
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token),
+        Some(&create(serde_json::json!({
+            "mode": "live", "rule_id": "nba", "home_team_id": "boston_five_out",
+            "away_team_id": "bay_motion_split", "seed": 55, "pace_multiplier": 5,
+        }))),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let live_id = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let live_analytics = format!("/api/v1/simulations/{live_id}/analytics");
+    let (st, _) = http_req(addr, "GET", &live_analytics, Some(&fan), None).await;
+    assert_eq!(st, 403, "spectators cannot read live analytics");
+    let (st, raw) = http_req(addr, "GET", &live_analytics, Some(&token), None).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let a: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(a["visibility"], "public_live_own_side");
+    assert_eq!(a["side"], "Home", "CommandSide serializes in PascalCase");
+    let stints = a["stints"].as_array().unwrap();
+    assert!(
+        !stints.is_empty() && stints.iter().all(|s| s["side"] == 0),
+        "own side only: {stints:?}"
+    );
+    assert!(a["turnovers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["roster_idx"].as_u64().unwrap() < 15));
+    assert_eq!(
+        a["away_efficiency"]["score"], 0,
+        "the opponent's efficiency is not exposed live"
+    );
+    assert!(
+        a["matchups"].as_array().unwrap().is_empty(),
+        "no opponent matchup detail live"
+    );
+    assert!(
+        a["findings"].as_array().unwrap().is_empty(),
+        "structured findings are post-game only"
+    );
+
+    // Backpressure: with the batch pool at its 176 MiB high-water mark, full traces and What-If
+    // are refused with 429 BatchPoolBackpressure, and recover once the reservation is released.
+    let guard = state
+        .quotas
+        .batch_pool
+        .clone()
+        .try_reserve(HWM)
+        .expect("pool cap 192 MiB admits 176 MiB");
+    assert!(state.quotas.batch_pool.used() >= HWM);
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token),
+        Some(&create(
+            serde_json::json!({ "mode": "full_trace", "rule_id": "nba", "seed": 5 }),
+        )),
+    )
+    .await;
+    assert_eq!(st, 429, "{}", String::from_utf8_lossy(&raw));
+    assert!(
+        String::from_utf8_lossy(&raw).contains("BatchPoolBackpressure"),
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    let (st, raw) = http_req(
+        addr,
+        "POST",
+        &whatif_path,
+        Some(&token),
+        Some(&req.to_string()),
+    )
+    .await;
+    assert_eq!(st, 429, "{}", String::from_utf8_lossy(&raw));
+    drop(guard);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        &whatif_path,
+        Some(&token),
+        Some(&req.to_string()),
+    )
+    .await;
+    assert_eq!(st, 200, "recovers after the reservation is released");
+
+    // Semaphore: holding all 8 batch permits blocks a new full trace until one is released.
+    let permits = state
+        .quotas
+        .batch_semaphore
+        .clone()
+        .acquire_many_owned(8)
+        .await
+        .unwrap();
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(1500),
+        http_req(
+            addr,
+            "POST",
+            "/api/v1/simulations",
+            Some(&token),
+            Some(&create(
+                serde_json::json!({ "mode": "fast_batch", "max_ticks": 100 }),
+            )),
+        ),
+    )
+    .await;
+    assert!(blocked.is_err(), "the request waits for a batch permit");
+    drop(permits);
+    let (st, _) = http_req(
+        addr,
+        "POST",
+        "/api/v1/simulations",
+        Some(&token),
+        Some(&create(
+            serde_json::json!({ "mode": "fast_batch", "max_ticks": 100 }),
+        )),
+    )
+    .await;
+    assert_eq!(st, 201, "admitted once a permit is free");
 }

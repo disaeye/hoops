@@ -38,7 +38,10 @@ pub const PHASE_A_MAX_WALL_MS: u64 = 15_000;
 pub const PHASE_B_MAX_WALL_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "hoops-server", about = "Hoops concurrent HTTP/WS simulation microservice")]
+#[command(
+    name = "hoops-server",
+    about = "Hoops concurrent HTTP/WS simulation microservice"
+)]
 pub struct ServerConfig {
     /// HTTP + WebSocket listen address (default 0.0.0.0:31110)
     #[arg(long, default_value = "0.0.0.0:31110")]

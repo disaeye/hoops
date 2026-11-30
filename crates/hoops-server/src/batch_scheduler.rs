@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use hoops_core::{
-    step_with_batch_ai, EngineCursor, GameRecordEventV1, MatchInitSpecV1, ReplayManifest,
+    step_with_batch_ai, EngineCursor, GameRecordEventV1, MatchInitSpecV2, ReplayManifest,
     ReplayVerificationV1, SimulationEngine, StepStatus, VecSimSink,
 };
 use hoops_output::{
-    encode_raw_stream, encode_soa_zstd_archive, render_event_zh, HReplayContainer, Hps1Header,
-    LiveBoxScoreState, StreamVisibility,
+    encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, render_event_zh,
+    HReplayContainer, Hps1Header, LiveBoxScoreState, StreamVisibility,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +44,7 @@ pub struct BatchOutputWithGuard {
 pub async fn run_batch_simulation(
     sim_id: String,
     mode: BatchMode,
-    init_spec: MatchInitSpecV1,
+    init_spec: MatchInitSpecV2,
     max_ticks: Option<u32>,
     quotas: Arc<ServerQuotas>,
     archive_store: Arc<ArchiveStore>,
@@ -146,8 +146,14 @@ pub async fn run_batch_simulation(
             .map(|e| (e.clone(), render_event_zh(&header_pub, e)))
             .collect();
 
-        let zstd_arc = encode_soa_zstd_archive(&header_pub, &sink.public_frames, &sink.events, 3)
-            .map_err(|e| ApiError::internal(format!("encode archive: {e}")))?;
+        let zstd_arc = encode_soa_zstd_archive_with_coach_sidecars(
+            &header_pub,
+            &sink.public_frames,
+            &sink.events,
+            &sink.self_coach_frames,
+            3,
+        )
+        .map_err(|e| ApiError::internal(format!("encode archive: {e}")))?;
 
         let raw_dbg_bundle = decode_raw_bundle_for_browser(
             &header_auth,

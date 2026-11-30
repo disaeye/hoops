@@ -337,12 +337,10 @@ impl ArchiveStore {
                 ArchiveStatus::ArchiveComplete {
                     published_artifact_uri,
                     published_replay_uri,
-                } => {
-                    if published_artifact_uri == candidate_path
-                        || published_replay_uri == candidate_path
-                    {
-                        return false;
-                    }
+                } if (published_artifact_uri == candidate_path
+                    || published_replay_uri == candidate_path) =>
+                {
+                    return false;
                 }
                 _ => {}
             }

@@ -1,5 +1,5 @@
-use axum::http::Request;
 use axum::body::Body;
+use axum::http::Request;
 use hoops_core::{
     AdvanceOption, ChallengeTarget, CommandPayload, CommandPhase, CommandSide, GameplanId,
     IngressCommand, InlinePlayerList, PatchField, PlayId, PlayerCoachCommand, PnrRuleId,
@@ -87,7 +87,10 @@ impl JwtAuth {
     ) -> Result<Claims, ApiError> {
         if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
             if let Ok(s) = auth.to_str() {
-                if let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+                if let Some(tok) = s
+                    .strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+                {
                     return self.verify_token(tok.trim());
                 }
             }
@@ -108,7 +111,10 @@ pub fn extract_bearer(req: &Request<Body>) -> Option<&str> {
     req.headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
         .map(str::trim)
 }
 

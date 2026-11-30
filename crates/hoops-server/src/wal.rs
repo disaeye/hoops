@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hoops_core::{
     sha256_bytes, AnchoredCommand, CanonicalLeBytes, DebugOverlayFrameV1,
-    EngineCheckpointSnapshotV1, EngineCursor, GameRecordEventV1, MatchInitSpecV1, PublicFrameV1,
+    EngineCheckpointSnapshotV2, EngineCursor, GameRecordEventV1, MatchInitSpecV2, PublicFrameV1,
     SimulationEngine, StepStatus, VecSimSink,
 };
 use hoops_output::LiveBoxScoreState;
@@ -19,6 +19,30 @@ use tokio::sync::oneshot;
 use crate::config::{WAL_GROUP_COMMIT_MAX_RECORDS, WAL_GROUP_COMMIT_MAX_WAIT_MS};
 
 pub const WAL_FRAME_MAGIC: u32 = 0x4857_414C; // "HWAL"
+
+/// File name for the revision 2 match init spec.
+pub const INIT_SPEC_FILENAME_V2: &str = "init_spec_v2.bin";
+/// File name for the revision 1 match init spec, kept for archives written before V2.
+pub const INIT_SPEC_FILENAME_V1: &str = "init_spec_v1.bin";
+
+/// Read the persisted match init spec, accepting either revision's file name.
+///
+/// Revision 2 is preferred; a revision 1 file from an archive written before V2
+/// is still accepted so a takeover can resume an older live session.
+fn read_init_spec_bytes(sim_dir: &std::path::Path) -> Result<Vec<u8>, WalError> {
+    let v2 = sim_dir.join(INIT_SPEC_FILENAME_V2);
+    if v2.exists() {
+        return fs::read(&v2).map_err(|e| WalError::Io(e.to_string()));
+    }
+    let v1 = sim_dir.join(INIT_SPEC_FILENAME_V1);
+    if v1.exists() {
+        return fs::read(&v1).map_err(|e| WalError::Io(e.to_string()));
+    }
+    Err(WalError::Io(format!(
+        "no init spec found in {}",
+        sim_dir.display()
+    )))
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[repr(u8)]
@@ -87,7 +111,7 @@ pub struct LiveServiceCheckpointV1 {
     pub wal_applied_seq: u64,
     pub sim_wal_applied_seq: u64,
     pub service_timer: ServiceTimerState,
-    pub engine_checkpoint: EngineCheckpointSnapshotV1,
+    pub engine_checkpoint: EngineCheckpointSnapshotV2,
     pub boxscore_state: LiveBoxScoreState,
     pub unsealed_tail_frames: Vec<PublicFrameV1>,
     pub unsealed_debug_frames: Vec<DebugOverlayFrameV1>,
@@ -271,7 +295,7 @@ impl WalSharedState {
         frame.extend_from_slice(&bytes);
 
         // Ping-pong alternation between manifest_a.bin and manifest_b.bin
-        let fname = if m.manifest_generation % 2 == 0 {
+        let fname = if m.manifest_generation.is_multiple_of(2) {
             "manifest_a.bin"
         } else {
             "manifest_b.bin"
@@ -279,7 +303,8 @@ impl WalSharedState {
         let target = self.base_dir.join(fname);
         let tmp = self.base_dir.join(format!("{fname}.tmp"));
         let mut f = File::create(&tmp).map_err(|e| WalError::Io(e.to_string()))?;
-        f.write_all(&frame).map_err(|e| WalError::Io(e.to_string()))?;
+        f.write_all(&frame)
+            .map_err(|e| WalError::Io(e.to_string()))?;
         let _ = f.sync_data();
         fs::rename(&tmp, &target).map_err(|e| WalError::Io(e.to_string()))?;
         Ok(())
@@ -372,7 +397,8 @@ impl SharedDurableWalStore {
                     let batch_start = Instant::now();
                     let mut batch = Vec::with_capacity(WAL_GROUP_COMMIT_MAX_RECORDS);
                     batch.push(first);
-                    let deadline = batch_start + Duration::from_millis(WAL_GROUP_COMMIT_MAX_WAIT_MS);
+                    let deadline =
+                        batch_start + Duration::from_millis(WAL_GROUP_COMMIT_MAX_WAIT_MS);
                     while batch.len() < WAL_GROUP_COMMIT_MAX_RECORDS {
                         let now = Instant::now();
                         if now >= deadline {
@@ -391,8 +417,10 @@ impl SharedDurableWalStore {
                         oneshot::Sender<Result<(u64, u64), WalError>>,
                         Result<(u64, u64), WalError>,
                     )> = Vec::new();
-                    let mut cp_acks: Vec<(oneshot::Sender<Result<(), WalError>>, Result<(), WalError>)> =
-                        Vec::new();
+                    let mut cp_acks: Vec<(
+                        oneshot::Sender<Result<(), WalError>>,
+                        Result<(), WalError>,
+                    )> = Vec::new();
 
                     for msg in batch {
                         match msg {
@@ -406,7 +434,8 @@ impl SharedDurableWalStore {
                                 }
                                 let new_wal_seq = manifest.authoritative_committed_wal_seq + 1;
                                 let Some(slot) = manifest.slots.get_mut(&item.sim_id) else {
-                                    pending_acks.push((item.ack, Err(WalError::UnknownSim(item.sim_id))));
+                                    pending_acks
+                                        .push((item.ack, Err(WalError::UnknownSim(item.sim_id))));
                                     continue;
                                 };
                                 if slot.lease_epoch != item.lease_epoch {
@@ -423,7 +452,9 @@ impl SharedDurableWalStore {
                                 let new_sim_seq = slot.committed_sim_wal_seq + 1;
                                 let mut rec = item.record;
                                 match &mut rec {
-                                    WalRecord::AnchoredCommand { wal_seq, .. } => *wal_seq = new_wal_seq,
+                                    WalRecord::AnchoredCommand { wal_seq, .. } => {
+                                        *wal_seq = new_wal_seq
+                                    }
                                     WalRecord::StepCommit { wal_seq, .. } => *wal_seq = new_wal_seq,
                                     WalRecord::PublishWatermarkOnly {
                                         watermark_wal_seq, ..
@@ -496,7 +527,9 @@ impl SharedDurableWalStore {
                     }
                     drop(manifest);
 
-                    worker_shared.wal_batches_total.fetch_add(1, Ordering::Relaxed);
+                    worker_shared
+                        .wal_batches_total
+                        .fetch_add(1, Ordering::Relaxed);
                     worker_shared
                         .last_commit_latency_us
                         .store(batch_start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -551,7 +584,7 @@ impl SharedDurableWalStore {
         &self,
         sim_id: &str,
         lease_epoch: u64,
-        init_spec: &MatchInitSpecV1,
+        init_spec: &MatchInitSpecV2,
         session_cfg: &LiveSessionConfigV1,
         baseline_cp: &LiveServiceCheckpointV1,
     ) -> Result<([u8; 32], [u8; 32]), WalError> {
@@ -560,7 +593,7 @@ impl SharedDurableWalStore {
 
         let spec_bytes = init_spec.to_canonical_le_bytes();
         let spec_sha = sha256_bytes(&spec_bytes);
-        fs::write(sdir.join("init_spec_v1.bin"), &spec_bytes)
+        fs::write(sdir.join(INIT_SPEC_FILENAME_V2), &spec_bytes)
             .map_err(|e| WalError::Io(e.to_string()))?;
 
         let cfg_bytes = serde_json::to_vec(session_cfg).map_err(|e| WalError::Io(e.to_string()))?;
@@ -681,7 +714,8 @@ impl SharedDurableWalStore {
         let bytes = serde_json::to_vec(cp).map_err(|e| WalError::Io(e.to_string()))?;
         {
             let mut f = File::create(&tmp_path).map_err(|e| WalError::Io(e.to_string()))?;
-            f.write_all(&bytes).map_err(|e| WalError::Io(e.to_string()))?;
+            f.write_all(&bytes)
+                .map_err(|e| WalError::Io(e.to_string()))?;
             let _ = f.sync_data();
         }
         fs::rename(&tmp_path, &cp_path).map_err(|e| WalError::Io(e.to_string()))?;
@@ -700,13 +734,13 @@ impl SharedDurableWalStore {
         ack_rx.await.map_err(|_| WalError::Closed)?
     }
 
-    /// Reconstruct `MatchInitSpecV1`, `LiveSessionConfigV1`, `SimulationEngine`, and committed tail WAL records for cross-node takeover.
+    /// Reconstruct `MatchInitSpecV2`, `LiveSessionConfigV1`, `SimulationEngine`, and committed tail WAL records for cross-node takeover.
     pub fn recover_simulation_from_wal(
         &self,
         sim_id: &str,
     ) -> Result<
         (
-            MatchInitSpecV1,
+            MatchInitSpecV2,
             LiveSessionConfigV1,
             LiveServiceCheckpointV1,
             SimulationEngine,
@@ -721,12 +755,11 @@ impl SharedDurableWalStore {
             .ok_or_else(|| WalError::UnknownSim(sim_id.to_owned()))?;
         let sdir = self.sim_dir(sim_id);
 
-        let spec_bytes =
-            fs::read(sdir.join("init_spec_v1.bin")).map_err(|e| WalError::Io(e.to_string()))?;
+        let spec_bytes = read_init_spec_bytes(&sdir)?;
         if sha256_bytes(&spec_bytes) != slot.init_spec_sha256 {
             return Err(WalError::Corrupted("init_spec sha256 mismatch".to_owned()));
         }
-        let init_spec = MatchInitSpecV1::from_canonical_le_bytes(&spec_bytes)
+        let init_spec = MatchInitSpecV2::decode_compat(&spec_bytes)
             .map_err(|e| WalError::Corrupted(format!("{e:?}")))?;
 
         let cfg_bytes = fs::read(sdir.join("live_session_config_v1.json"))
@@ -862,4 +895,39 @@ fn read_committed_sim_records(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_sim_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hoops_wal_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A takeover prefers the revision 2 spec file, still accepts the
+    /// revision 1 file name of an archive written before V2, and fails
+    /// loudly when neither exists.
+    #[test]
+    fn read_init_spec_bytes_prefers_v2_then_accepts_v1_archive_name() {
+        let dir = temp_sim_dir("v1only");
+        std::fs::write(dir.join(INIT_SPEC_FILENAME_V1), b"legacy").unwrap();
+        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"legacy".to_vec());
+        std::fs::write(dir.join(INIT_SPEC_FILENAME_V2), b"current").unwrap();
+        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"current".to_vec());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = temp_sim_dir("none");
+        assert!(matches!(read_init_spec_bytes(&dir), Err(WalError::Io(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

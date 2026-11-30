@@ -18,7 +18,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("hoops-server listening on http://{} (viewer served at /)", addr);
+    tracing::info!(
+        "hoops-server listening on http://{} (viewer served at /)",
+        addr
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }

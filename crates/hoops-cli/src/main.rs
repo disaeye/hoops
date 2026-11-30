@@ -9,12 +9,16 @@ use hoops_audit::{
 use hoops_config::ConfigBundle;
 use hoops_core::*;
 use hoops_output::{
-    encode_raw_stream, encode_soa_zstd_archive, render_event_zh, HReplayContainer, Hps1Header,
-    LiveBoxScoreState, StreamVisibility,
+    encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, format_clock_zh,
+    render_event_zh, HReplayContainer, Hps1Header, LiveBoxScoreState, StreamVisibility,
+    TacticalPbpNarrator,
 };
 
 #[derive(Parser)]
-#[command(name = "hoops-cli", about = "Hoops deterministic basketball engine CLI")]
+#[command(
+    name = "hoops-cli",
+    about = "Hoops deterministic basketball engine CLI"
+)]
 struct Cli {
     #[arg(long, default_value = "configs")]
     configs_dir: PathBuf,
@@ -189,8 +193,14 @@ fn main() {
                     encode_raw_stream(&sink.public_frames, None, &sink.events),
                 )
                 .unwrap();
-                let zstd_arc =
-                    encode_soa_zstd_archive(&hdr, &sink.public_frames, &sink.events, 3).unwrap();
+                let zstd_arc = encode_soa_zstd_archive_with_coach_sidecars(
+                    &hdr,
+                    &sink.public_frames,
+                    &sink.events,
+                    &sink.self_coach_frames,
+                    3,
+                )
+                .unwrap();
                 fs::write(dir.join("frames.hframes.zst"), zstd_arc).unwrap();
                 let hreplay = HReplayContainer {
                     manifest: ReplayManifest {
@@ -207,6 +217,19 @@ fn main() {
                 )
                 .unwrap();
                 fs::write(dir.join("pbp_zh.txt"), pbp_lines.join("\n")).unwrap();
+                // Post-game narrative: 30 ds segments with dead-ball text (ARCH §10.5).
+                let narrative_lines: Vec<String> = TacticalPbpNarrator::narrate(&hdr, &sink.events)
+                    .iter()
+                    .map(|seg| {
+                        format!(
+                            "[#{:03}] [{}] {}",
+                            seg.index,
+                            format_clock_zh(seg.quarter, seg.game_clock_ds),
+                            seg.summary
+                        )
+                    })
+                    .collect();
+                fs::write(dir.join("pbp_narrative_zh.txt"), narrative_lines.join("\n")).unwrap();
             }
 
             let summary = serde_json::json!({
@@ -302,7 +325,11 @@ fn main() {
             let mut spec_b = spec_a.clone();
             let baseline_pace = spec_a.home_team.tactics.pace;
             spec_b.home_team.tactics.pace = variant_home_pace.unwrap_or_else(|| {
-                if baseline_pace <= 94 { baseline_pace + 6 } else { baseline_pace - 6 }
+                if baseline_pace <= 94 {
+                    baseline_pace + 6
+                } else {
+                    baseline_pace - 6
+                }
             });
             let ab = run_paired_ab(&spec_a, &spec_b, games, exp_id, MAX_SIM_TICKS as usize);
             let realism = evaluate_realism_batch(&spec_a, games, seed, MAX_SIM_TICKS as usize);
