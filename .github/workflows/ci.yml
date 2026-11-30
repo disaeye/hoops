@@ -1,0 +1,75 @@
+name: Quality gates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - gate: lint
+            name: Format, Clippy and JS
+          - gate: rust
+            name: Rust workspace tests
+          - gate: wasm
+            name: NBA and FIBA native/WASM parity
+          - gate: browser
+            name: Chromium viewer regression
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.gate }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: matrix.gate != 'rust'
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install Playwright and Chromium
+        if: matrix.gate == 'browser'
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium
+      - name: Run gate
+        env:
+          HOOPS_CHECK: ${{ matrix.gate }}
+        run: bash scripts/check.sh "$HOOPS_CHECK"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: ${{ !cancelled() && (matrix.gate == 'browser' || matrix.gate == 'wasm') }}
+        with:
+          name: ${{ matrix.gate }}-evidence
+          path: target/verify/${{ matrix.gate == 'browser' && 'viewer' || 'wasm' }}/
+          retention-days: 7
+
+  required:
+    name: Quality gates required
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    needs: checks
+    if: ${{ always() }}
+    steps:
+      - name: Require all matrix jobs to pass
+        env:
+          RESULT: ${{ needs.checks.result }}
+        run: test "$RESULT" = success
