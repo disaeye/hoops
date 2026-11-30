@@ -9,7 +9,7 @@ import { chromium } from 'playwright';
 import { decodeHps1Header, decodePublicFrameV1 } from '../viewer/codec.js';
 
 const url = process.argv[2] ?? 'http://127.0.0.1:38110/';
-const outDir = path.resolve('target/verify/viewer');
+const outDir = path.resolve(process.env.HOOPS_VIEWER_ARTIFACTS ?? 'target/verify/viewer');
 fs.mkdirSync(outDir, { recursive: true });
 const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
 
@@ -67,6 +67,11 @@ try {
   await panel('launch');
   await loc('#cfg-mode').selectOption('full_trace');
   await loc('#cfg-rule').selectOption('nba');
+  if (await loc('#cfg-away').inputValue() === 'boston_five_out') {
+    // The viewer disables mirror-match options; free the intended home team first.
+    const initialHome = await loc('#cfg-home').inputValue();
+    await loc('#cfg-away').selectOption(initialHome === 'mile_high_hub' ? 'twin_towers_grit' : 'mile_high_hub');
+  }
   await loc('#cfg-home').selectOption('boston_five_out');
   await loc('#cfg-away').selectOption('mile_high_hub');
   await loc('#cfg-seed').fill('33');
@@ -135,10 +140,25 @@ try {
   const booked = await currentTick();
   await loc('#btn-bookmark').click();
   await waitText('#bookmark-list', `拍 ${booked}`);
-  const stored = await page.evaluate(() => Object.keys(window.localStorage).filter((k) => k.startsWith('hoops.bookmarks.')).length);
-  assert(stored >= 1, 'bookmark persisted in localStorage');
-  await loc('.bookmark-remove').first().click();
+  const reopenMatch = async () => {
+    await page.reload();
+    await waitEnabled('#btn-launch');
+    // This suite uses a fresh server; the full-trace match is still the only simulation.
+    await loc('#btn-refresh-sims').click();
+    await loc('.sim-item').click();
+    await waitText('#conn-status', '录像已载入');
+  };
+  await reopenMatch();
+  await waitText('#bookmark-list', `拍 ${booked}`);
+  await loc('.bookmark-jump').click();
+  await waitText('#sb-tick', String(booked));
+  assert.equal(await currentTick(), booked);
+  await loc('.bookmark-remove').click();
   await waitText('#bookmark-list', '尚无书签');
+  await reopenMatch();
+  await waitText('#bookmark-list', '尚无书签');
+  await loc('#chk-debug').check();
+  await waitText('#coach-sidecar', '拍 ');
 
   // Spectator negative: no sidecar panel data, debug stream disabled, sidecar-based filters empty.
   await loc('#role-select').selectOption('spectator');

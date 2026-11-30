@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
         "hoops-server listening on http://{} (viewer served at /)",
-        addr
+        listener.local_addr()?
     );
     axum::serve(listener, app).await?;
     Ok(())

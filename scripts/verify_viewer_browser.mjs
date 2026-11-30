@@ -226,6 +226,7 @@ try {
   await context.close();
 
   const desktop = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  desktop.on('pageerror', (error) => errors.push(error.message));
   await desktop.goto(url);
   await desktop.waitForFunction(() => !document.querySelector('#btn-launch').matches(':disabled'));
   assert(await desktop.locator('.launcher').isVisible());
