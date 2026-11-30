@@ -1,5 +1,5 @@
 use hoops_core::{
-    validate_id_string, CanonicalLeBytes, CanonicalReader, DecodeError, MatchInitSpecV1,
+    validate_id_string, CanonicalLeBytes, CanonicalReader, DecodeError, MatchInitSpecV2,
     DEBUG_FRAME_BYTES, PUBLIC_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,7 @@ pub struct Hps1Header {
 }
 
 impl Hps1Header {
-    pub fn from_init_spec(spec: &MatchInitSpecV1, visibility: StreamVisibility) -> Self {
+    pub fn from_init_spec(spec: &MatchInitSpecV2, visibility: StreamVisibility) -> Self {
         let mut roster = Vec::with_capacity(30);
         for (rank, p) in spec.home_team.players.iter().enumerate().take(15) {
             roster.push(Hps1RosterEntry {

@@ -2,7 +2,7 @@ use std::io::Write;
 
 use hoops_core::{
     CanonicalLeBytes, CanonicalReader, DecodeError, GameRecordEventV1, PlayerFrameSlotV1,
-    PublicFrameV1,
+    PublicFrameV1, SelfCoachFrameSidecar, SELF_COACH_SIDECAR_BYTES,
 };
 
 use crate::error::OutputError;
@@ -10,7 +10,11 @@ use crate::header::Hps1Header;
 
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"HSAD";
 pub const CHUNK_MAGIC: [u8; 4] = *b"HCK1";
-pub const CHUNK_VERSION: u16 = 1;
+/// Current chunk format (P2.2): after the compressed frame/event payload a chunk carries an
+/// own-side coach sidecar section. Chunks written without sidecars stay on
+/// [`LEGACY_CHUNK_VERSION`] so every pre-P2.2 archive and golden vector is byte-identical.
+pub const CHUNK_VERSION: u16 = 2;
+pub const LEGACY_CHUNK_VERSION: u16 = 1;
 pub const SEEK_MAGIC: [u8; 4] = *b"SKX1";
 pub const FOOTER_END_MAGIC: [u8; 4] = *b"END1";
 pub const CHUNK_MAX_TICKS: usize = 600;
@@ -32,12 +36,12 @@ pub struct SoaArchiveDecoded {
     pub frames: Vec<PublicFrameV1>,
     pub events: Vec<GameRecordEventV1>,
     pub seek_index: Vec<ChunkSeekEntry>,
+    /// Own-side coach sidecars carried by version-2 chunks in the decoded tick range
+    /// (empty for version-1 archives): `(side, record)` in tick order, home before away.
+    pub sidecars: Vec<(u8, SelfCoachFrameSidecar)>,
 }
 
-fn encode_chunk_raw_soa(
-    frames: &[PublicFrameV1],
-    events: &[GameRecordEventV1],
-) -> Vec<u8> {
+fn encode_chunk_raw_soa(frames: &[PublicFrameV1], events: &[GameRecordEventV1]) -> Vec<u8> {
     let n = frames.len();
     let mut raw = Vec::with_capacity(n * 124 + events.len() * 48 + 32);
     // Tick sequence base + deltas (allows checking sequential continuity on decode)
@@ -78,15 +82,24 @@ fn encode_chunk_raw_soa(
     // Ball delta-encoded columns
     frames[0].ball_x_mm.write_canonical_le(&mut raw);
     for i in 1..n {
-        frames[i].ball_x_mm.wrapping_sub(frames[i - 1].ball_x_mm).write_canonical_le(&mut raw);
+        frames[i]
+            .ball_x_mm
+            .wrapping_sub(frames[i - 1].ball_x_mm)
+            .write_canonical_le(&mut raw);
     }
     frames[0].ball_y_mm.write_canonical_le(&mut raw);
     for i in 1..n {
-        frames[i].ball_y_mm.wrapping_sub(frames[i - 1].ball_y_mm).write_canonical_le(&mut raw);
+        frames[i]
+            .ball_y_mm
+            .wrapping_sub(frames[i - 1].ball_y_mm)
+            .write_canonical_le(&mut raw);
     }
     frames[0].ball_z_mm.write_canonical_le(&mut raw);
     for i in 1..n {
-        frames[i].ball_z_mm.wrapping_sub(frames[i - 1].ball_z_mm).write_canonical_le(&mut raw);
+        frames[i]
+            .ball_z_mm
+            .wrapping_sub(frames[i - 1].ball_z_mm)
+            .write_canonical_le(&mut raw);
     }
     for f in frames {
         raw.push(f.ball_state);
@@ -355,10 +368,29 @@ pub fn encode_soa_zstd_archive(
     events: &[GameRecordEventV1],
     zstd_level: i32,
 ) -> Result<Vec<u8>, OutputError> {
-    encode_soa_zstd_archive_with_limit(
+    encode_soa_zstd_archive_with_sidecars(
         header,
         frames,
         events,
+        &[],
+        zstd_level,
+        MAX_CHUNK_UNCOMPRESSED_BYTES,
+    )
+}
+
+/// [`encode_soa_zstd_archive`] with own-side coach sidecars (chunks become version 2).
+pub fn encode_soa_zstd_archive_with_coach_sidecars(
+    header: &Hps1Header,
+    frames: &[PublicFrameV1],
+    events: &[GameRecordEventV1],
+    sidecars: &[(u8, SelfCoachFrameSidecar)],
+    zstd_level: i32,
+) -> Result<Vec<u8>, OutputError> {
+    encode_soa_zstd_archive_with_sidecars(
+        header,
+        frames,
+        events,
+        sidecars,
         zstd_level,
         MAX_CHUNK_UNCOMPRESSED_BYTES,
     )
@@ -368,6 +400,27 @@ pub fn encode_soa_zstd_archive_with_limit(
     header: &Hps1Header,
     frames: &[PublicFrameV1],
     events: &[GameRecordEventV1],
+    zstd_level: i32,
+    max_raw_chunk_bytes: usize,
+) -> Result<Vec<u8>, OutputError> {
+    encode_soa_zstd_archive_with_sidecars(
+        header,
+        frames,
+        events,
+        &[],
+        zstd_level,
+        max_raw_chunk_bytes,
+    )
+}
+
+/// Encode an archive whose chunks carry the own-side coach sidecars falling in each chunk's
+/// tick range (ARCH §10.5). Chunks without any sidecar are written as version 1, so an
+/// archive without sidecars is byte-identical to the pre-P2.2 format.
+pub fn encode_soa_zstd_archive_with_sidecars(
+    header: &Hps1Header,
+    frames: &[PublicFrameV1],
+    events: &[GameRecordEventV1],
+    sidecars: &[(u8, SelfCoachFrameSidecar)],
     zstd_level: i32,
     max_raw_chunk_bytes: usize,
 ) -> Result<Vec<u8>, OutputError> {
@@ -394,8 +447,22 @@ pub fn encode_soa_zstd_archive_with_limit(
             .cloned()
             .collect();
 
+        let sc_slice: Vec<(u8, SelfCoachFrameSidecar)> = sidecars
+            .iter()
+            .filter(|(_, sc)| sc.tick >= t_start && sc.tick <= t_end)
+            .cloned()
+            .collect();
+        // Home records first, then away: the decoder assigns sides by position within the
+        // section's counts.
+        let sc_raw: Vec<u8> = sc_slice
+            .iter()
+            .filter(|(side, _)| *side == 0)
+            .chain(sc_slice.iter().filter(|(side, _)| *side == 1))
+            .flat_map(|(_, sc)| sc.to_bytes())
+            .collect();
+
         let raw = encode_chunk_raw_soa(f_slice, &e_slice);
-        if raw.len() > max_raw_chunk_bytes {
+        if raw.len() + sc_raw.len() > max_raw_chunk_bytes {
             if f_slice.len() > 1 {
                 chunk_size = (f_slice.len() / 2).max(1);
                 continue;
@@ -406,12 +473,17 @@ pub fn encode_soa_zstd_archive_with_limit(
             }));
         }
 
-        let compressed = zstd::bulk::compress(&raw, zstd_level)
-            .map_err(|e| OutputError::Zstd(e.to_string()))?;
+        let compressed =
+            zstd::bulk::compress(&raw, zstd_level).map_err(|e| OutputError::Zstd(e.to_string()))?;
 
         let offset = out.len() as u64;
+        let version = if sc_raw.is_empty() {
+            LEGACY_CHUNK_VERSION
+        } else {
+            CHUNK_VERSION
+        };
         out.extend_from_slice(&CHUNK_MAGIC);
-        out.extend_from_slice(&CHUNK_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes()); // flags: bit0=1 => zstd compressed
         t_start.write_canonical_le(&mut out);
         (f_slice.len() as u16).write_canonical_le(&mut out);
@@ -419,6 +491,17 @@ pub fn encode_soa_zstd_archive_with_limit(
         (raw.len() as u32).write_canonical_le(&mut out);
         (compressed.len() as u32).write_canonical_le(&mut out);
         out.extend_from_slice(&compressed);
+        if version == CHUNK_VERSION {
+            let home_count = sc_slice.iter().filter(|(side, _)| *side == 0).count() as u16;
+            let away_count = (sc_slice.len() as u16) - home_count;
+            let sc_compressed = zstd::bulk::compress(&sc_raw, zstd_level)
+                .map_err(|e| OutputError::Zstd(e.to_string()))?;
+            home_count.write_canonical_le(&mut out);
+            away_count.write_canonical_le(&mut out);
+            (sc_raw.len() as u32).write_canonical_le(&mut out);
+            (sc_compressed.len() as u32).write_canonical_le(&mut out);
+            out.extend_from_slice(&sc_compressed);
+        }
 
         let chunk_bytes = (out.len() as u64 - offset) as u32;
         let first_es = e_slice.first().map_or(0, |e| e.event_seq);
@@ -533,13 +616,15 @@ impl<'a> SoaArchiveAssembler<'a> {
     }
 }
 
-pub fn parse_seek_index(bytes: &[u8]) -> Result<(Hps1Header, Vec<ChunkSeekEntry>, usize), OutputError> {
+pub fn parse_seek_index(
+    bytes: &[u8],
+) -> Result<(Hps1Header, Vec<ChunkSeekEntry>, usize), OutputError> {
     if bytes.len() < 24 {
         return Err(OutputError::Decode(DecodeError::UnexpectedEof {
             offset: bytes.len(),
         }));
     }
-    if &bytes[0..4] != ARCHIVE_MAGIC {
+    if bytes[0..4] != ARCHIVE_MAGIC {
         return Err(OutputError::Decode(DecodeError::InvalidMagic));
     }
     let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
@@ -563,14 +648,11 @@ pub fn parse_seek_index(bytes: &[u8]) -> Result<(Hps1Header, Vec<ChunkSeekEntry>
     let header = Hps1Header::from_bytes(&bytes[12..12 + hdr_len])?;
 
     let end_len = bytes.len();
-    if &bytes[end_len - 4..end_len] != FOOTER_END_MAGIC {
+    if bytes[end_len - 4..end_len] != FOOTER_END_MAGIC {
         return Err(OutputError::Decode(DecodeError::InvalidMagic));
     }
-    let footer_start = u64::from_le_bytes(
-        bytes[end_len - 12..end_len - 4]
-            .try_into()
-            .unwrap(),
-    ) as usize;
+    let footer_start =
+        u64::from_le_bytes(bytes[end_len - 12..end_len - 4].try_into().unwrap()) as usize;
     if footer_start < 12 + hdr_len || footer_start >= end_len - 12 {
         return Err(OutputError::Decode(DecodeError::InvalidFieldValue {
             field: "SeekIndexFooterV1.footer_start",
@@ -618,9 +700,12 @@ pub fn decode_soa_zstd_archive_range(
     let (header, seek_index, _) = parse_seek_index(bytes)?;
     let mut all_frames = Vec::new();
     let mut all_events = Vec::new();
+    let mut all_sidecars = Vec::new();
 
     for entry in &seek_index {
-        let last_tick = entry.start_tick.saturating_add(u32::from(entry.tick_count).saturating_sub(1));
+        let last_tick = entry
+            .start_tick
+            .saturating_add(u32::from(entry.tick_count).saturating_sub(1));
         if entry.start_tick > to_tick || last_tick < from_tick {
             continue;
         }
@@ -636,7 +721,7 @@ pub fn decode_soa_zstd_archive_range(
             return Err(OutputError::Decode(DecodeError::InvalidMagic));
         }
         let cver = u16::read_canonical_le(&mut cr)?;
-        if cver != CHUNK_VERSION {
+        if cver != LEGACY_CHUNK_VERSION && cver != CHUNK_VERSION {
             return Err(OutputError::Decode(DecodeError::UnsupportedVersion {
                 version: cver,
             }));
@@ -660,6 +745,55 @@ pub fn decode_soa_zstd_archive_range(
         }
         let zlen = u32::read_canonical_le(&mut cr)? as usize;
         let payload = cr.read_bytes(zlen)?;
+        // Version 2: own-side coach sidecar section after the frame/event payload.
+        let (mut home_count_hint, mut away_count_hint) = (0usize, 0usize);
+        let sc_raw = if cver == CHUNK_VERSION {
+            home_count_hint = u16::read_canonical_le(&mut cr)? as usize;
+            away_count_hint = u16::read_canonical_le(&mut cr)? as usize;
+            let sc_len = u32::read_canonical_le(&mut cr)? as usize;
+            if sc_len > MAX_CHUNK_UNCOMPRESSED_BYTES {
+                return Err(OutputError::Decode(DecodeError::ChunkPayloadTooLarge {
+                    bytes: sc_len,
+                    limit: MAX_CHUNK_UNCOMPRESSED_BYTES,
+                }));
+            }
+            let sc_zlen = u32::read_canonical_le(&mut cr)? as usize;
+            let sc_payload = cr.read_bytes(sc_zlen)?;
+            if (flags & 1) != 0 {
+                zstd::bulk::decompress(sc_payload, sc_len)
+                    .map_err(|e| OutputError::Zstd(e.to_string()))?
+            } else {
+                sc_payload.to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        if cver == CHUNK_VERSION {
+            let expected = (home_count_hint + away_count_hint) * SELF_COACH_SIDECAR_BYTES;
+            if sc_raw.len() != expected {
+                return Err(OutputError::Decode(DecodeError::UnexpectedEof {
+                    offset: end,
+                }));
+            }
+            for (i, chunk) in sc_raw
+                .as_chunks::<SELF_COACH_SIDECAR_BYTES>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let record = SelfCoachFrameSidecar::decode(chunk)?;
+                let side = if i < home_count_hint { 0u8 } else { 1u8 };
+                if record.side != side {
+                    return Err(OutputError::Decode(DecodeError::NonZeroPadding {
+                        offset: end,
+                        value: record.side,
+                    }));
+                }
+                if (from_tick..=to_tick).contains(&record.tick) {
+                    all_sidecars.push((side, record));
+                }
+            }
+        }
         cr.ensure_eof()?;
 
         let raw = if (flags & 1) != 0 {
@@ -668,13 +802,28 @@ pub fn decode_soa_zstd_archive_range(
         } else {
             payload.to_vec()
         };
-        let (frames, events) =
-            decode_chunk_raw_soa(&raw, tick_count, event_count, start_tick, header.roster_count)?;
-        all_frames.extend(frames.into_iter().filter(|frame| (from_tick..=to_tick).contains(&frame.tick)));
-        all_events.extend(events.into_iter().filter(|event| (from_tick..=to_tick).contains(&event.tick)));
+        let (frames, events) = decode_chunk_raw_soa(
+            &raw,
+            tick_count,
+            event_count,
+            start_tick,
+            header.roster_count,
+        )?;
+        all_frames.extend(
+            frames
+                .into_iter()
+                .filter(|frame| (from_tick..=to_tick).contains(&frame.tick)),
+        );
+        all_events.extend(
+            events
+                .into_iter()
+                .filter(|event| (from_tick..=to_tick).contains(&event.tick)),
+        );
     }
 
-    let mut prev_seq = all_events.first().map_or(0, |event| event.event_seq.saturating_sub(1));
+    let mut prev_seq = all_events
+        .first()
+        .map_or(0, |event| event.event_seq.saturating_sub(1));
     for ev in &all_events {
         if ev.event_seq != prev_seq + 1 {
             return Err(OutputError::Decode(DecodeError::EventSequenceGap {
@@ -692,6 +841,7 @@ pub fn decode_soa_zstd_archive_range(
         frames: all_frames,
         events: all_events,
         seek_index,
+        sidecars: all_sidecars,
     })
 }
 

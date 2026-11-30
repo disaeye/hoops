@@ -443,3 +443,433 @@ pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
     };
     format!("[{clk}] {body}")
 }
+
+/// Context window of one narrative segment (30 ds = 3 s of game clock).
+pub const NARRATIVE_WINDOW_TICKS: u32 = 30;
+
+/// Kind of a narrative segment: live play or a dead-ball stoppage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NarrativeKind {
+    Live,
+    DeadBall,
+}
+
+/// One post-game narrative segment (ARCH §10.5): events of a 30 ds window, or a stoppage from
+/// the whistle to the restart, summarised in Chinese and traceable through `event_seqs`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NarrativeSegment {
+    pub index: u32,
+    pub start_tick: u32,
+    pub end_tick: u32,
+    pub quarter: u8,
+    pub game_clock_ds: u16,
+    pub kind: NarrativeKind,
+    pub possession_side: Option<u8>,
+    pub summary: String,
+    pub event_seqs: Vec<u64>,
+}
+
+#[derive(Debug, Default)]
+struct SegmentAccum {
+    start_tick: u32,
+    end_tick: u32,
+    quarter: u8,
+    game_clock_ds: u16,
+    continuation: bool,
+    possession_side: Option<u8>,
+    whistle: Option<String>,
+    restart: Option<String>,
+    passes: u16,
+    makes: Vec<String>,
+    misses: Vec<String>,
+    rebounds: Vec<String>,
+    steals: Vec<String>,
+    dead_turnovers: Vec<String>,
+    seqs: Vec<u64>,
+}
+
+/// Streaming narrator: feed events in order; `push` returns a segment once its window closes
+/// or a stoppage restarts play, `finish` flushes the last one. Deterministic, events only.
+#[derive(Debug, Default)]
+pub struct TacticalPbpNarrator {
+    current: Option<SegmentAccum>,
+    next_index: u32,
+    /// Last known possession side, used when a live segment holds no possession event of
+    /// its own (e.g. the first segment after the opening tip).
+    last_possession_side: Option<u8>,
+}
+
+/// How an event affects segmentation: a stoppage event opens (or joins) a dead-ball segment, a
+/// restart ends a dead-ball segment (or opens a live one), anything else extends the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentRole {
+    Stoppage,
+    Restart,
+    Continuation,
+}
+
+fn event_role(payload: &GameRecordEventPayload) -> SegmentRole {
+    match payload {
+        GameRecordEventPayload::PossessionEstablished { .. }
+        | GameRecordEventPayload::PeriodStarted { .. }
+        | GameRecordEventPayload::GameEnded { .. } => SegmentRole::Restart,
+        GameRecordEventPayload::DeadTime { .. }
+        | GameRecordEventPayload::TimeoutGranted { .. }
+        | GameRecordEventPayload::RefereeInitialCall { .. }
+        | GameRecordEventPayload::ViolationTriggered { .. }
+        | GameRecordEventPayload::JumpBallTapped { .. } => SegmentRole::Stoppage,
+        _ => SegmentRole::Continuation,
+    }
+}
+
+fn side_of_roster(roster_idx: u8) -> Option<u8> {
+    ((roster_idx as usize) < 30).then_some(roster_idx / 15)
+}
+
+impl TacticalPbpNarrator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one event; returns the segments that closed with it (0, 1 or 2).
+    pub fn push(&mut self, header: &Hps1Header, ev: &GameRecordEventV1) -> Vec<NarrativeSegment> {
+        let role = event_role(&ev.payload);
+        let mut out = Vec::new();
+
+        // A live segment ends once the window has elapsed since its first event; only a
+        // plain continuation event then opens a "continued" segment of the same possession.
+        let window_closed = match &self.current {
+            Some(c) => {
+                c.whistle.is_none()
+                    && ev.tick.saturating_sub(c.start_tick) >= NARRATIVE_WINDOW_TICKS
+            }
+            None => false,
+        };
+        if window_closed {
+            let c = self.current.take().unwrap();
+            out.push(self.finalize(header, c));
+        }
+        let continuation_pending = window_closed && role == SegmentRole::Continuation;
+
+        // A restart joins (and closes) a dead-ball segment but closes a live one; stoppage
+        // events join a dead-ball segment awaiting its restart and otherwise close the current.
+        let current_is_dead_ball = self.current.as_ref().is_some_and(|c| c.whistle.is_some());
+        let awaiting_restart = self
+            .current
+            .as_ref()
+            .is_some_and(|c| c.whistle.is_some() && c.restart.is_none());
+        let restart_joins_dead_ball = role == SegmentRole::Restart && current_is_dead_ball;
+        let closes_current = match role {
+            SegmentRole::Restart => self.current.is_some() && !current_is_dead_ball,
+            SegmentRole::Stoppage => self.current.is_some() && !awaiting_restart,
+            SegmentRole::Continuation => false,
+        };
+        if closes_current {
+            let c = self.current.take().unwrap();
+            out.push(self.finalize(header, c));
+        }
+
+        let c = self.current.get_or_insert_with(|| SegmentAccum {
+            start_tick: ev.tick,
+            quarter: ev.quarter,
+            game_clock_ds: ev.game_clock_ds,
+            continuation: continuation_pending,
+            ..SegmentAccum::default()
+        });
+        c.end_tick = ev.tick;
+        c.seqs.push(ev.event_seq);
+        Self::absorb(header, c, ev);
+
+        // The restart that ends a dead-ball segment belongs to that segment.
+        if restart_joins_dead_ball {
+            let c = self.current.take().unwrap();
+            out.push(self.finalize(header, c));
+        }
+        out
+    }
+
+    pub fn finish(&mut self, header: &Hps1Header) -> Option<NarrativeSegment> {
+        let c = self.current.take()?;
+        if c.seqs.is_empty() {
+            return None;
+        }
+        Some(self.finalize(header, c))
+    }
+
+    /// Batch convenience over [`Self::push`] and [`Self::finish`].
+    pub fn narrate(header: &Hps1Header, events: &[GameRecordEventV1]) -> Vec<NarrativeSegment> {
+        let mut n = Self::new();
+        let mut out = Vec::new();
+        for ev in events {
+            out.extend(n.push(header, ev));
+        }
+        out.extend(n.finish(header));
+        out
+    }
+
+    fn absorb(header: &Hps1Header, c: &mut SegmentAccum, ev: &GameRecordEventV1) {
+        match &ev.payload {
+            GameRecordEventPayload::PassReleased { .. } => c.passes += 1,
+            GameRecordEventPayload::ShotResolved {
+                shooter_roster_idx,
+                points_awarded,
+                is_blocked,
+                blocker_roster_idx,
+                assist_roster_idx,
+                ..
+            } => {
+                if *points_awarded > 0 {
+                    let ast = if (*assist_roster_idx as usize) < 30 {
+                        format!("（{} 助攻）", player_label(header, *assist_roster_idx))
+                    } else {
+                        String::new()
+                    };
+                    c.makes.push(format!(
+                        "{} 命中 {points_awarded} 分{ast}",
+                        player_label(header, *shooter_roster_idx)
+                    ));
+                } else if *is_blocked != 0 {
+                    c.misses.push(format!(
+                        "{} 出手被封盖（{}）",
+                        player_label(header, *shooter_roster_idx),
+                        player_label(header, *blocker_roster_idx)
+                    ));
+                } else {
+                    c.misses.push(format!(
+                        "{} 出手不中",
+                        player_label(header, *shooter_roster_idx)
+                    ));
+                }
+                if c.possession_side.is_none() {
+                    c.possession_side = side_of_roster(*shooter_roster_idx);
+                }
+            }
+            GameRecordEventPayload::ReboundSecured {
+                rebounder_roster_idx,
+                is_offensive,
+                is_deadball_team_reb,
+                ..
+            } => {
+                if *is_deadball_team_reb == 0 {
+                    c.rebounds.push(format!(
+                        "{} 摘下{}篮板",
+                        player_label(header, *rebounder_roster_idx),
+                        if *is_offensive != 0 {
+                            "前场进攻"
+                        } else {
+                            "后场防守"
+                        }
+                    ));
+                }
+            }
+            GameRecordEventPayload::TurnoverCommitted {
+                offender_roster_idx,
+                turnover_rule_code,
+                stealer_roster_idx,
+                is_live_steal,
+                ..
+            } => {
+                if *is_live_steal != 0 {
+                    c.steals.push(format!(
+                        "{} 抢断 {}",
+                        player_label(header, *stealer_roster_idx),
+                        player_label(header, *offender_roster_idx)
+                    ));
+                } else {
+                    c.dead_turnovers.push(format!(
+                        "{} 失误（{}）",
+                        player_label(header, *offender_roster_idx),
+                        rule_name_zh(*turnover_rule_code)
+                    ));
+                }
+            }
+            GameRecordEventPayload::PossessionEstablished {
+                side,
+                handler_roster_idx,
+                new_shot_clock_ds,
+                ..
+            } => {
+                c.possession_side = Some(*side);
+                let clock = if *new_shot_clock_ds >= 0xFFFE {
+                    "--".to_owned()
+                } else {
+                    format!("{:.1}", f64::from(*new_shot_clock_ds) / 10.0)
+                };
+                c.restart = Some(format!(
+                    "{} {} 掌控球权（进攻计时器 {clock}s）",
+                    side_label(*side),
+                    player_label(header, *handler_roster_idx)
+                ));
+            }
+            GameRecordEventPayload::RefereeInitialCall {
+                offending_side,
+                offender_roster_idx,
+                initial_rule_code,
+                ..
+            } => {
+                c.whistle = Some(format!(
+                    "裁判鸣哨：{} {} {}",
+                    side_label(*offending_side),
+                    player_label(header, *offender_roster_idx),
+                    rule_name_zh(*initial_rule_code)
+                ));
+            }
+            GameRecordEventPayload::ViolationTriggered {
+                offender_roster_idx,
+                rule_code,
+                ..
+            } => {
+                if c.whistle.is_none() {
+                    c.whistle = Some(format!(
+                        "{} {}",
+                        player_label(header, *offender_roster_idx),
+                        rule_name_zh(*rule_code)
+                    ));
+                }
+            }
+            GameRecordEventPayload::FoulAssessedRecord {
+                offending_side,
+                offender_roster_idx,
+                rule_code,
+                resulting_personal_fouls,
+                ..
+            } => {
+                if c.whistle.is_none() {
+                    c.whistle = Some(format!(
+                        "{} {} {}（累计 {resulting_personal_fouls} 犯）",
+                        side_label(*offending_side),
+                        player_label(header, *offender_roster_idx),
+                        rule_name_zh(*rule_code)
+                    ));
+                }
+            }
+            GameRecordEventPayload::DeadTime {
+                duration_ds,
+                reason_tag,
+            } => {
+                if c.whistle.is_some() {
+                    return;
+                }
+                let label = match *reason_tag {
+                    0 => "主队请求暂停",
+                    1 => "客队请求暂停",
+                    2 => "官方强制暂停",
+                    3 => "节间休息",
+                    4 => "中场休息",
+                    _ => "比赛暂停/死球",
+                };
+                c.whistle = Some(format!(
+                    "{label}（时长 {:.1} 秒）",
+                    f64::from(*duration_ds) / 10.0
+                ));
+            }
+            GameRecordEventPayload::TimeoutGranted {
+                reason_tag,
+                charged_side,
+                ..
+            } => {
+                if c.whistle.is_some() {
+                    return;
+                }
+                c.whistle = Some(format!(
+                    "{}暂停（{}）",
+                    side_label(*charged_side),
+                    if *reason_tag == 1 {
+                        "官方强制"
+                    } else {
+                        "请求"
+                    }
+                ));
+            }
+            GameRecordEventPayload::PeriodStarted {
+                quarter,
+                inbounding_side,
+                ..
+            } => {
+                if c.whistle.is_none() {
+                    c.whistle = Some(format!("第{quarter}节开始"));
+                }
+                c.restart = Some(format!("发球方：{}", side_label(*inbounding_side)));
+                // The segment belongs to the side that restarts play after the break.
+                c.possession_side = Some(*inbounding_side);
+            }
+            GameRecordEventPayload::JumpBallTapped {
+                tip_winner_side,
+                tapper_roster_idx,
+                ..
+            } => {
+                if c.whistle.is_some() {
+                    return;
+                }
+                c.whistle = Some(format!(
+                    "跳球：{} {} 赢得球权",
+                    side_label(*tip_winner_side),
+                    player_label(header, *tapper_roster_idx)
+                ));
+            }
+            GameRecordEventPayload::GameEnded {
+                score_home_official,
+                score_away_official,
+                winner_side,
+                ..
+            } => {
+                c.whistle = Some(format!(
+                    "比赛结束：主队 {score_home_official} : {score_away_official} 客队（胜方：{}）",
+                    side_label(*winner_side)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn finalize(&mut self, _header: &Hps1Header, mut c: SegmentAccum) -> NarrativeSegment {
+        self.next_index += 1;
+        if c.possession_side.is_none() {
+            c.possession_side = self.last_possession_side;
+        } else {
+            self.last_possession_side = c.possession_side;
+        }
+        let side = c
+            .possession_side
+            .map(side_label)
+            .unwrap_or("双方")
+            .to_owned();
+        let summary = if let Some(whistle) = &c.whistle {
+            match &c.restart {
+                Some(r) => format!("死球：{whistle}；{r}"),
+                None => format!("死球：{whistle}"),
+            }
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if c.passes > 0 {
+                parts.push(format!("{} 次传导", c.passes));
+            }
+            parts.extend(c.makes.iter().cloned());
+            parts.extend(c.misses.iter().cloned());
+            parts.extend(c.rebounds.iter().cloned());
+            parts.extend(c.steals.iter().cloned());
+            parts.extend(c.dead_turnovers.iter().cloned());
+            let cont = if c.continuation { "（续）" } else { "" };
+            if parts.is_empty() {
+                format!("{side}回合{cont}：持球推进")
+            } else {
+                format!("{side}回合{cont}：{}", parts.join("，"))
+            }
+        };
+        NarrativeSegment {
+            index: self.next_index - 1,
+            start_tick: c.start_tick,
+            end_tick: c.end_tick,
+            quarter: c.quarter,
+            game_clock_ds: c.game_clock_ds,
+            kind: if c.whistle.is_some() {
+                NarrativeKind::DeadBall
+            } else {
+                NarrativeKind::Live
+            },
+            possession_side: c.possession_side,
+            summary,
+            event_seqs: c.seqs,
+        }
+    }
+}

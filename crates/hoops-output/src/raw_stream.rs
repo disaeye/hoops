@@ -5,7 +5,12 @@ use hoops_core::{
 
 pub const RAW_MAGIC: [u8; 4] = *b"HRW1";
 
-pub fn write_raw_stream_header(out: &mut Vec<u8>, frame_count: u32, has_debug: bool, event_count: u32) {
+pub fn write_raw_stream_header(
+    out: &mut Vec<u8>,
+    frame_count: u32,
+    has_debug: bool,
+    event_count: u32,
+) {
     out.extend_from_slice(&RAW_MAGIC);
     out.extend_from_slice(&frame_count.to_le_bytes());
     out.push(u8::from(has_debug));
@@ -19,7 +24,12 @@ pub fn encode_raw_stream(
     events: &[GameRecordEventV1],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + frames.len() * 130 + events.len() * 48);
-    write_raw_stream_header(&mut out, frames.len() as u32, debug_frames.is_some(), events.len() as u32);
+    write_raw_stream_header(
+        &mut out,
+        frames.len() as u32,
+        debug_frames.is_some(),
+        events.len() as u32,
+    );
     for (i, f) in frames.iter().enumerate() {
         f.write_le(&mut out);
         if let Some(df) = debug_frames {

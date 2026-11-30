@@ -1,0 +1,189 @@
+{
+  "chunk_version": 2,
+  "event_count": 1,
+  "frame_count": 10,
+  "sidecar_bytes": 45,
+  "sidecar_count": 20,
+  "sidecars": [
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 0
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 1
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 2
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 3
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 4
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 5
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 6
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 7
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 8
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 0,
+      "tick": 9
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 0
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 1
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 2
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 3
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 4
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 5
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 6
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 7
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 8
+    },
+    {
+      "decision_action": 255,
+      "handler_epv_centi": 0,
+      "handler_slot": -1,
+      "pass1_intercept_permille": 0,
+      "pass1_slot": 255,
+      "side": 1,
+      "tick": 9
+    }
+  ]
+}

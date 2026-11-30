@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use hoops_core::{GameRecordEventPayload, GameRecordEventV1, MatchInitSpecV1, PublicFrameV1};
+use hoops_core::{GameRecordEventPayload, GameRecordEventV1, MatchInitSpecV2, PublicFrameV1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,7 +72,7 @@ impl Default for LiveBoxScoreState {
 }
 
 impl LiveBoxScoreState {
-    pub fn from_init_spec(spec: &MatchInitSpecV1) -> Self {
+    pub fn from_init_spec(spec: &MatchInitSpecV2) -> Self {
         let home_names: Vec<_> = spec
             .home_team
             .players

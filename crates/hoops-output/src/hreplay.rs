@@ -112,8 +112,7 @@ impl HReplayContainer {
         let mut ci = 0usize;
         let mut guard = 0usize;
 
-        while !matches!(eng.state.cursor, hoops_core::EngineCursor::GameFinished)
-            && guard < 220_000
+        while !matches!(eng.state.cursor, hoops_core::EngineCursor::GameFinished) && guard < 220_000
         {
             guard += 1;
             while ci < cmds.len()
@@ -153,7 +152,8 @@ impl HReplayContainer {
                 ));
             }
             for &(cp_tick, cp_hash) in &ver.state_hash_checkpoints {
-                if let Some(&(_, sh, _, _)) = sink.hashes.iter().find(|&&(t, _, _, _)| t == cp_tick) {
+                if let Some(&(_, sh, _, _)) = sink.hashes.iter().find(|&&(t, _, _, _)| t == cp_tick)
+                {
                     if sh != cp_hash {
                         return Err(OutputError::VerificationFailed(format!(
                             "checkpoint hash mismatch at tick {cp_tick}"

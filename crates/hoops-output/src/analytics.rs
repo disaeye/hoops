@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use hoops_core::{
     CommandSide, DebugOverlayFrameV1, GamePhase, GameRecordEventPayload, GameRecordEventV1,
-    MatchInitSpecV1, PublicFrameV1, RuleCode, ROSTER_IDX_NONE,
+    MatchInitSpecV2, PublicFrameV1, RuleCode, ROSTER_IDX_NONE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +95,193 @@ pub struct MatchAnalyticsSummary {
     pub play_cards: Vec<PlaybookReportCard>,
     pub defense_cards: Vec<DefenseCoverageCard>,
     pub debrief_findings: Vec<String>,
+    /// Per-player cards from public data only (HANDOFF §18.1); own side only in live mode.
+    #[serde(default)]
+    pub turnovers: Vec<crate::player_cards::TurnoverBreakdown>,
+    #[serde(default)]
+    pub shot_zones: Vec<crate::player_cards::PlayerShotZoneCard>,
+    #[serde(default)]
+    pub screen_assists: Vec<crate::player_cards::ScreenAssistCard>,
+    #[serde(default)]
+    pub rim_protection: Vec<crate::player_cards::RimProtectionCard>,
+    /// Structured, traceable coach findings (post-game full access only).
+    #[serde(default)]
+    pub findings: Vec<CoachFinding>,
+}
+
+/// One explainable coaching finding: `value` is the metric it is derived from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CoachFinding {
+    pub code: String,
+    /// 0 home, 1 away.
+    pub side: u8,
+    pub subject: String,
+    pub metric: String,
+    pub value: f64,
+    pub text: String,
+}
+
+const FINDING_LINEUP_MIN_POSS: u16 = 10;
+const FINDING_LINEUP_NET_RTG: f64 = -10.0;
+const FINDING_TURNOVER_MIN_TOTAL: u16 = 10;
+const FINDING_TURNOVER_SHARE: f64 = 0.35;
+const FINDING_QSQ_MIN_FGA: u16 = 10;
+const FINDING_QSQ_DIFF: f64 = -0.05;
+const FINDING_RIM_MIN_CONTESTED: u16 = 10;
+const FINDING_RIM_DETERRENCE: f64 = -0.05;
+const FINDING_SCREENER_MIN: u16 = 3;
+
+/// Deterministic coaching findings with fixed thresholds (HANDOFF §18.1); every finding
+/// cites the metric it came from so a reader can trace it back to the cards.
+pub fn build_coach_findings(
+    stints: &[LineupStintRecord],
+    turnovers: &[crate::player_cards::TurnoverBreakdown],
+    shot_zones: &[crate::player_cards::PlayerShotZoneCard],
+    rim: &[crate::player_cards::RimProtectionCard],
+    screen_assists: &[crate::player_cards::ScreenAssistCard],
+) -> Vec<CoachFinding> {
+    use crate::player_cards::side_of_roster;
+    let mut out = Vec::new();
+    for st in stints {
+        let poss = st.off_poss.saturating_add(st.def_poss);
+        if poss >= FINDING_LINEUP_MIN_POSS && st.net_rtg <= FINDING_LINEUP_NET_RTG {
+            let lineup = st
+                .lineup_roster_indices
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("-");
+            out.push(CoachFinding {
+                code: "lineup_net_negative".into(),
+                side: st.side,
+                subject: format!("阵容 [{lineup}]"),
+                metric: "net_rtg".into(),
+                value: st.net_rtg,
+                text: format!(
+                    "阵容 [{lineup}] 在 {poss} 个回合净效率 {:+.1}：减少该组合同时在场或调整对位",
+                    st.net_rtg
+                ),
+            });
+        }
+    }
+    for side in 0u8..=1 {
+        let (
+            mut total,
+            mut steals,
+            mut shot_clock,
+            mut backcourt,
+            mut off_foul,
+            mut handling,
+            mut other,
+        ) = (0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16);
+        for t in turnovers
+            .iter()
+            .filter(|t| side_of_roster(t.roster_idx) == side as usize)
+        {
+            total += t.total;
+            steals += t.steals;
+            shot_clock += t.shot_clock;
+            backcourt += t.backcourt_8s;
+            off_foul += t.offensive_foul;
+            handling += t.ball_handling;
+            other += t.other;
+        }
+        if total >= FINDING_TURNOVER_MIN_TOTAL {
+            for (name, count, hint) in [
+                ("被抢断", steals, "加强对压防守的护球与接球角度"),
+                ("24 秒", shot_clock, "提高早期出手与进攻启动速度"),
+                ("回场/8 秒", backcourt, "检视推进路线与接应"),
+                ("进攻犯规", off_foul, "减少带球撞人与非法掩护"),
+                ("控球违例", handling, "脚步与合球基本功"),
+                ("其他", other, "回看该类失误录像"),
+            ] {
+                if count as f64 / total as f64 >= FINDING_TURNOVER_SHARE {
+                    out.push(CoachFinding {
+                        code: format!(
+                            "turnover_share_{}",
+                            match name {
+                                "被抢断" => "steals",
+                                "24 秒" => "shot_clock",
+                                "回场/8 秒" => "backcourt_8s",
+                                "进攻犯规" => "offensive_foul",
+                                "控球违例" => "ball_handling",
+                                _ => "other",
+                            }
+                        ),
+                        side,
+                        subject: "球队失误结构".into(),
+                        metric: format!("{name}失误占比"),
+                        value: count as f64 / total as f64,
+                        text: format!(
+                            "{name}失误占全队失误 {:.0}%（{count}/{total}）：{hint}",
+                            100.0 * count as f64 / total as f64
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    for c in shot_zones {
+        if c.fga_total >= FINDING_QSQ_MIN_FGA && c.qsq_diff <= FINDING_QSQ_DIFF {
+            out.push(CoachFinding {
+                code: "shot_quality_below_expected".into(),
+                side: side_of_roster(c.roster_idx) as u8,
+                subject: format!("球员 #{}", c.roster_idx),
+                metric: "qsq_diff".into(),
+                value: c.qsq_diff,
+                text: format!(
+                    "球员 #{} 命中率 {:.1}% 低于同区域/干扰质量 qSQ {:.1}%（{} 次出手）：检查出手选择",
+                    c.roster_idx,
+                    100.0 * c.fg_pct,
+                    100.0 * c.qsq,
+                    c.fga_total
+                ),
+            });
+        }
+    }
+    for c in rim {
+        if c.rim_fga_contested >= FINDING_RIM_MIN_CONTESTED
+            && c.deterrence <= FINDING_RIM_DETERRENCE
+        {
+            out.push(CoachFinding {
+                code: "rim_protection_weak".into(),
+                side: side_of_roster(c.roster_idx) as u8,
+                subject: format!("球员 #{}", c.roster_idx),
+                metric: "deterrence".into(),
+                value: c.deterrence,
+                text: format!(
+                    "球员 #{} 作为最近防守人时篮下被命中 {:.1}%，低于队友 {:.1}%（{} 次护筐）：调整护筐对位或协防",
+                    c.roster_idx,
+                    100.0 * c.rim_fg_pct_allowed,
+                    100.0 * c.team_rim_fg_pct_other,
+                    c.rim_fga_contested
+                ),
+            });
+        }
+    }
+    for side in 0u8..=1 {
+        if let Some(best) = screen_assists
+            .iter()
+            .filter(|c| {
+                side_of_roster(c.roster_idx) == side as usize
+                    && c.screen_assists >= FINDING_SCREENER_MIN
+            })
+            .max_by_key(|c| c.screen_assists)
+        {
+            out.push(CoachFinding {
+                code: "screener_usage".into(),
+                side,
+                subject: format!("球员 #{}", best.roster_idx),
+                metric: "screen_assists".into(),
+                value: best.screen_assists as f64,
+                text: format!(
+                    "球员 #{} 的掩护直接带来 {} 次命中（{} 分）：继续为他设计掩护战术",
+                    best.roster_idx, best.screen_assists, best.screen_assist_pts
+                ),
+            });
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -239,7 +426,11 @@ fn find_debug_frame_at_tick(
         .map(|idx| &dfs[idx])
 }
 
-fn nearest_offender_for_def_slot(frame: &PublicFrameV1, def_slot: usize, off_side: usize) -> Option<u8> {
+fn nearest_offender_for_def_slot(
+    frame: &PublicFrameV1,
+    def_slot: usize,
+    off_side: usize,
+) -> Option<u8> {
     let dp = &frame.players[def_slot];
     if dp.roster_idx == ROSTER_IDX_NONE {
         return None;
@@ -309,7 +500,7 @@ fn resolve_matchup_on_frame(
     nearest_offender_for_def_slot(frame, def_slot, off_side)
 }
 
-fn resolve_play_id(init_spec: &MatchInitSpecV1, idx: u16) -> Option<String> {
+fn resolve_play_id(init_spec: &MatchInitSpecV2, idx: u16) -> Option<String> {
     if idx == 0xFFFF {
         return None;
     }
@@ -319,11 +510,13 @@ fn resolve_play_id(init_spec: &MatchInitSpecV1, idx: u16) -> Option<String> {
         .map(|p| p.play_id.as_str().to_owned())
 }
 
-fn resolve_gameplan_id(init_spec: &MatchInitSpecV1, idx: u16) -> Option<String> {
+fn resolve_gameplan_id(init_spec: &MatchInitSpecV2, idx: u16) -> Option<String> {
     if idx == 0xFFFF {
         return None;
     }
-    init_spec.defenses.iter()
+    init_spec
+        .defenses
+        .iter()
         .flat_map(|plan| plan.pnr_rules.iter().map(move |_| plan))
         .nth(usize::from(idx))
         .map(|plan| plan.gameplan_id.as_str().to_owned())
@@ -350,8 +543,7 @@ fn build_efficiency_snapshot(
     } else {
         (&boxs.away, &boxs.home)
     };
-    let raw_poss =
-        (tm.fga as f64) + 0.44 * (tm.fta as f64) - (tm.oreb as f64) + (tm.tov as f64);
+    let raw_poss = (tm.fga as f64) + 0.44 * (tm.fta as f64) - (tm.oreb as f64) + (tm.tov as f64);
     let poss = if raw_poss > 0.0 {
         raw_poss
     } else {
@@ -425,7 +617,7 @@ fn build_efficiency_snapshot(
 /// Project deterministic match analytics from `PublicFrameV1`, optional `DebugOverlayFrameV1`, and `GameRecordEventV1`
 /// with strict PvP fog-of-war enforcement.
 pub fn project_match_analytics(
-    init_spec: &MatchInitSpecV1,
+    init_spec: &MatchInitSpecV2,
     public_frames: &[PublicFrameV1],
     debug_frames: Option<&[DebugOverlayFrameV1]>,
     events: &[GameRecordEventV1],
@@ -518,9 +710,7 @@ pub fn project_match_analytics(
                 *open_poss_def = None;
             }
             GameRecordEventPayload::PossessionEstablished {
-                side,
-                trigger_kind,
-                ..
+                side, trigger_kind, ..
             } => {
                 if *side < 2 {
                     let s = *side as usize;
@@ -531,7 +721,9 @@ pub fn project_match_analytics(
                             if let Some(pid) = resolve_play_id(init_spec, df.active_play_idx) {
                                 active_play_id[s] = Some(pid);
                             }
-                            if let Some(gid) = resolve_gameplan_id(init_spec, df.active_def_rule_idx) {
+                            if let Some(gid) =
+                                resolve_gameplan_id(init_spec, df.active_def_rule_idx)
+                            {
                                 active_def_id[def_s] = gid;
                             }
                         }
@@ -677,7 +869,9 @@ pub fn project_match_analytics(
                         let mut def_r_opt: Option<u8> = None;
                         if let Some(m) = meta {
                             if (m.defender_slot as usize) < 10 {
-                                if let Some(rel_f) = find_frame_at_tick(public_frames, m.release_tick) {
+                                if let Some(rel_f) =
+                                    find_frame_at_tick(public_frames, m.release_tick)
+                                {
                                     let cand = rel_f.players[m.defender_slot as usize].roster_idx;
                                     if cand != ROSTER_IDX_NONE && (cand as usize) / 15 == def_team {
                                         def_r_opt = Some(cand);
@@ -793,14 +987,10 @@ pub fn project_match_analytics(
                         if let Some(mk) = attr.matchup_key {
                             if let Some(mp) = matchups.get_mut(&mk) {
                                 mp.opp_pts = (mp.opp_pts as i32 + pd).max(0) as u16;
-                                mp.opp_fga =
-                                    (mp.opp_fga as i32 + *fga_delta as i32).max(0) as u16;
-                                mp.opp_fgm =
-                                    (mp.opp_fgm as i32 + *fgm_delta as i32).max(0) as u16;
-                                mp.opp_3pa =
-                                    (mp.opp_3pa as i32 + *tpa_delta as i32).max(0) as u16;
-                                mp.opp_3pm =
-                                    (mp.opp_3pm as i32 + *tpm_delta as i32).max(0) as u16;
+                                mp.opp_fga = (mp.opp_fga as i32 + *fga_delta as i32).max(0) as u16;
+                                mp.opp_fgm = (mp.opp_fgm as i32 + *fgm_delta as i32).max(0) as u16;
+                                mp.opp_3pa = (mp.opp_3pa as i32 + *tpa_delta as i32).max(0) as u16;
+                                mp.opp_3pm = (mp.opp_3pm as i32 + *tpm_delta as i32).max(0) as u16;
                             }
                         }
                     }
@@ -851,7 +1041,9 @@ pub fn project_match_analytics(
                                 .as_ref()
                                 .filter(|(ds, _)| *ds as usize == def_team)
                                 .cloned()
-                                .unwrap_or_else(|| (def_team as u8, active_def_id[def_team].clone()));
+                                .unwrap_or_else(|| {
+                                    (def_team as u8, active_def_id[def_team].clone())
+                                });
                             let dcard = defense_cards.entry(dk.clone()).or_insert_with(|| {
                                 DefenseCoverageCard {
                                     side: dk.0,
@@ -877,7 +1069,8 @@ pub fn project_match_analytics(
                 rebound_team,
                 ..
             } => {
-                if *is_offensive == 0 && *rebound_team < 2 && *poss_open == Some(1 - *rebound_team) {
+                if *is_offensive == 0 && *rebound_team < 2 && *poss_open == Some(1 - *rebound_team)
+                {
                     *poss_open = None;
                     *open_poss_play = None;
                     *open_poss_def = None;
@@ -996,10 +1189,7 @@ pub fn project_match_analytics(
                 offender_roster_idx,
                 ..
             } => {
-                if full_access
-                    && *offending_side < 2
-                    && (*offender_roster_idx as usize) < 30
-                {
+                if full_access && *offending_side < 2 && (*offender_roster_idx as usize) < 30 {
                     let def_side = *offending_side as usize;
                     let off_side = 1 - def_side;
                     let off_r_opt = latest_def_guards_off
@@ -1262,7 +1452,10 @@ pub fn project_match_analytics(
         });
     }
 
+    let cards = crate::player_cards::project_player_cards(public_frames, events);
     if !full_access {
+        let own = own_side_filter.unwrap_or(0);
+        let cards = cards.retain_side(own as usize);
         return MatchAnalyticsSummary {
             home_efficiency,
             away_efficiency,
@@ -1271,6 +1464,11 @@ pub fn project_match_analytics(
             play_cards: Vec::new(),
             defense_cards: Vec::new(),
             debrief_findings: Vec::new(),
+            turnovers: cards.turnovers,
+            shot_zones: cards.shot_zones,
+            screen_assists: cards.screen_assists,
+            rim_protection: cards.rim_protection,
+            findings: Vec::new(),
         };
     }
 
@@ -1285,11 +1483,12 @@ pub fn project_match_analytics(
     let mut out_play_cards: Vec<PlaybookReportCard> = play_cards
         .into_values()
         .map(|mut c| {
-            let denom = (c.possessions as f64).max(if c.points > 0 || c.fga > 0 || c.turnovers > 0 {
-                1.0
-            } else {
-                0.0
-            });
+            let denom =
+                (c.possessions as f64).max(if c.points > 0 || c.fga > 0 || c.turnovers > 0 {
+                    1.0
+                } else {
+                    0.0
+                });
             c.ppp = if denom > 0.0 {
                 (c.points as f64) / denom
             } else {
@@ -1339,6 +1538,14 @@ pub fn project_match_analytics(
         &out_defense_cards,
     );
 
+    let findings = build_coach_findings(
+        &out_stints,
+        &cards.turnovers,
+        &cards.shot_zones,
+        &cards.rim_protection,
+        &cards.screen_assists,
+    );
+
     MatchAnalyticsSummary {
         home_efficiency,
         away_efficiency,
@@ -1347,6 +1554,11 @@ pub fn project_match_analytics(
         play_cards: out_play_cards,
         defense_cards: out_defense_cards,
         debrief_findings,
+        turnovers: cards.turnovers,
+        shot_zones: cards.shot_zones,
+        screen_assists: cards.screen_assists,
+        rim_protection: cards.rim_protection,
+        findings,
     }
 }
 

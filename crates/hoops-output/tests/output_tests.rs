@@ -39,8 +39,13 @@ fn test_hps1_public_only_rejects_private_dicts_and_raw_roundtrip() {
 
     let hdr_auth = Hps1Header::from_init_spec(&spec, StreamVisibility::AuthoritativeFull);
     assert_eq!(hdr_auth.play_dict.len(), 8);
-    let expected_rules: Vec<_> = spec.defenses.iter().flat_map(|plan| &plan.pnr_rules)
-        .enumerate().map(|(i, rule)| (i as u16, rule.rule_id.as_str().to_owned())).collect();
+    let expected_rules: Vec<_> = spec
+        .defenses
+        .iter()
+        .flat_map(|plan| &plan.pnr_rules)
+        .enumerate()
+        .map(|(i, rule)| (i as u16, rule.rule_id.as_str().to_owned()))
+        .collect();
     assert_eq!(hdr_auth.def_dict, expected_rules);
 }
 
@@ -93,7 +98,10 @@ fn test_soa_zstd_chunking_half_split_seek_slice_and_golden_vectors() {
             if t_start == 0 {
                 assert!(matches!(
                     assembler.append_chunk_archive(&chunk_archive),
-                    Err(OutputError::Decode(DecodeError::FrameSequenceGap { expected: 600, got: 0 }))
+                    Err(OutputError::Decode(DecodeError::FrameSequenceGap {
+                        expected: 600,
+                        got: 0
+                    }))
                 ));
             }
         }
@@ -179,6 +187,84 @@ fn test_soa_zstd_chunking_half_split_seek_slice_and_golden_vectors() {
         serde_json::to_string_pretty(&summary_json).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn same_tick_scoring_amendment_matches_projected_boxscore() {
+    let mut boxscore = LiveBoxScoreState::default();
+    let mut frame = PublicFrameV1::default();
+    frame.tick = 20;
+    frame.score_home = 0;
+    frame.score_away = 0;
+    frame.ball_flags = 0;
+
+    // A made field goal and its FIBA review correction are committed in the same
+    // simulation tick. Playback projects the frame then all same-tick events;
+    // the final boxscore must agree with the corrected public frame.
+    boxscore.on_frame(&frame);
+    let made = GameRecordEventV1 {
+        tick: 20,
+        event_seq: 1,
+        quarter: 1,
+        game_clock_ds: 7100,
+        shot_clock_ds: 180,
+        payload: GameRecordEventPayload::ShotResolved {
+            shot_id: 1,
+            shooter_roster_idx: 2,
+            scorer_team: 0,
+            points_awarded: 2,
+            outcome_class: IntendedOutcomeClass::Swish as u8,
+            rim_touched: 0,
+            backboard_contact: 0,
+            is_blocked: 0,
+            blocker_roster_idx: ROSTER_IDX_NONE,
+            is_goaltend: 0,
+            assist_roster_idx: ROSTER_IDX_NONE,
+            foul_on_shot: 0,
+            telemetry: ShotTelemetryPublic {
+                release_tick: 19,
+                release_game_clock_ds: 7101,
+                whistle_game_clock_ds: 0xFFFF,
+                whistle_tick: 0xFFFF_FFFF,
+                flight_resolved_tick: 20,
+                basket_scored_tick: 20,
+            },
+        },
+    };
+    let correction = GameRecordEventV1 {
+        tick: 20,
+        event_seq: 2,
+        quarter: 1,
+        game_clock_ds: 7100,
+        shot_clock_ds: 180,
+        payload: GameRecordEventPayload::ScoringEventAmended {
+            original_shot_event_seq: 1,
+            shooter_roster_idx: 2,
+            assist_roster_idx: ROSTER_IDX_NONE,
+            team_side: CommandSide::Home as u8,
+            amend_kind: 2,
+            old_points: 2,
+            new_points: 0,
+            pts_delta: -2,
+            fga_delta: -1,
+            fgm_delta: -1,
+            tpa_delta: 0,
+            tpm_delta: 0,
+            ast_delta: 0,
+            blocker_roster_idx: ROSTER_IDX_NONE,
+            blk_delta: 0,
+        },
+    };
+
+    boxscore.apply_event(&made);
+    boxscore.apply_event(&correction);
+    assert_eq!(correction.tick, frame.tick);
+    assert_eq!(boxscore.home.score_on_court, u16::from(frame.score_home));
+    assert_eq!(boxscore.home.score_official, u16::from(frame.score_home));
+    assert_eq!(boxscore.home.fgm, 0);
+    assert_eq!(boxscore.home.fga, 0);
+    assert_eq!(boxscore.players[2].pts, 0);
+    assert_eq!(boxscore.players[2].fgm, 0);
 }
 
 #[test]
@@ -376,7 +462,10 @@ fn test_boxscore_scoring_amendment_and_28_pbp_zh() {
 
     // 0x19 downgrade 3 -> 2 pointer cleanly amends player + team boxscore
     let ev_amend = GameRecordEventV1 {
-        tick: 12,
+        // Review correction is emitted in the same simulation tick as the
+        // original scoring event; consumers must apply 0x19 before projecting
+        // the final boxscore for that frame.
+        tick: ev_shot.tick,
         event_seq: 4,
         quarter: 1,
         game_clock_ds: 7100,
@@ -399,6 +488,7 @@ fn test_boxscore_scoring_amendment_and_28_pbp_zh() {
             blk_delta: 0,
         },
     };
+    assert_eq!(ev_amend.tick, ev_shot.tick);
     boxs.apply_event(&ev_amend);
     assert_eq!(boxs.home.score_on_court, 2);
     assert_eq!(boxs.players[2].tpm, 0);
@@ -409,4 +499,139 @@ fn test_boxscore_scoring_amendment_and_28_pbp_zh() {
     assert!(line1.contains("命中 3 分球"));
     let line2 = render_event_zh(&hdr, &ev_amend);
     assert!(line2.contains("由 3 分改为 2 分"));
+}
+
+/// ARCH §10.5 archive chunks version 2: own-side coach sidecars ride along after the
+/// frame/event payload; chunks without sidecars stay byte-identical to version 1.
+#[test]
+fn test_soa_zstd_v2_sidecar_chunks_round_trip_and_v1_stays_unchanged() {
+    let root = repo_root();
+    let bundle = ConfigBundle::load_from_dir(&root.join("configs")).unwrap();
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            777,
+            StateHashMode::PerTickRolling,
+        )
+        .unwrap();
+    let mut sink = VecSimSink::default();
+    let mut eng = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut cmds = Vec::new();
+    for _ in 0..700 {
+        let _ = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
+    }
+    let hdr = Hps1Header::from_init_spec(&spec, StreamVisibility::PublicOnly);
+    assert_eq!(sink.self_coach_frames.len(), 2 * sink.public_frames.len());
+
+    // Without sidecars the writer stays on version 1 (pre-P2.2 bytes, golden vector intact).
+    let v1 = encode_soa_zstd_archive(&hdr, &sink.public_frames, &sink.events, 3).unwrap();
+    let (_, seek_v1, _) = parse_seek_index(&v1).unwrap();
+    for e in &seek_v1 {
+        assert_eq!(
+            u16::from_le_bytes([
+                v1[e.file_offset as usize + 4],
+                v1[e.file_offset as usize + 5]
+            ]),
+            LEGACY_CHUNK_VERSION
+        );
+    }
+    assert!(decode_soa_zstd_archive(&v1).unwrap().sidecars.is_empty());
+
+    // With sidecars every chunk is version 2 and round-trips both sides in tick order.
+    let v2 = encode_soa_zstd_archive_with_coach_sidecars(
+        &hdr,
+        &sink.public_frames,
+        &sink.events,
+        &sink.self_coach_frames,
+        3,
+    )
+    .unwrap();
+    assert!(v2.len() > v1.len());
+    let (_, seek_v2, _) = parse_seek_index(&v2).unwrap();
+    assert_eq!(seek_v2.len(), seek_v1.len(), "same chunking");
+    for e in &seek_v2 {
+        let at = e.file_offset as usize;
+        assert_eq!(&v2[at..at + 4], &CHUNK_MAGIC);
+        assert_eq!(u16::from_le_bytes([v2[at + 4], v2[at + 5]]), CHUNK_VERSION);
+    }
+    let dec = decode_soa_zstd_archive(&v2).unwrap();
+    assert_eq!(dec.frames, sink.public_frames);
+    assert_eq!(dec.events, sink.events);
+    // Chunks store home records before away ones, so compare per (tick, side).
+    let mut got = dec.sidecars.clone();
+    got.sort_by_key(|(side, sc)| (sc.tick, *side));
+    let mut want = sink.self_coach_frames.clone();
+    want.sort_by_key(|(side, sc)| (sc.tick, *side));
+    assert_eq!(got, want);
+    // Every sidecar decodes and its tick matches a frame of the same tick.
+    for (side, sc) in dec.sidecars.iter().take(40) {
+        assert!(dec.frames.iter().any(|f| f.tick == sc.tick));
+        assert_eq!(sc.side, *side);
+    }
+    // Range decoding keeps only in-range sidecars (the first chunk holds ticks 0..=599).
+    let part = decode_soa_zstd_archive_range(&v2, 650, 699).unwrap();
+    assert!(part
+        .sidecars
+        .iter()
+        .all(|(_, sc)| (650..=699).contains(&sc.tick)));
+    assert!(part.sidecars.iter().any(|(_, sc)| sc.tick == 699));
+    assert_eq!(
+        part.sidecars.iter().filter(|(s, _)| *s == 0).count(),
+        part.sidecars.iter().filter(|(s, _)| *s == 1).count()
+    );
+
+    // A truncated sidecar payload is rejected rather than silently dropped.
+    let mut cut = v2.clone();
+    cut.truncate(v2.len() - 40);
+    assert!(decode_soa_zstd_archive(&cut).is_err());
+
+    // Golden fixture for the JS codec: the first 10 ticks with their sidecars.
+    let fixtures_dir = root.join("crates/hoops-output/tests/fixtures");
+    fs::create_dir_all(&fixtures_dir).unwrap();
+    let head = sink.public_frames[..10].to_vec();
+    let head_events: Vec<GameRecordEventV1> = sink
+        .events
+        .iter()
+        .filter(|e| e.tick <= head[9].tick)
+        .cloned()
+        .collect();
+    let head_sc: Vec<(u8, SelfCoachFrameSidecar)> = sink
+        .self_coach_frames
+        .iter()
+        .filter(|(_, sc)| sc.tick <= head[9].tick)
+        .cloned()
+        .collect();
+    let golden =
+        encode_soa_zstd_archive_with_coach_sidecars(&hdr, &head, &head_events, &head_sc, 3)
+            .unwrap();
+    fs::write(
+        fixtures_dir.join("archive_soa_zstd_v2_golden.hframes.zst"),
+        &golden,
+    )
+    .unwrap();
+    let golden_dec = decode_soa_zstd_archive(&golden).unwrap();
+    assert_eq!(golden_dec.sidecars.len(), head_sc.len());
+    fs::write(
+        fixtures_dir.join("archive_soa_zstd_v2_golden.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "chunk_version": CHUNK_VERSION,
+            "frame_count": head.len(),
+            "event_count": head_events.len(),
+            "sidecar_count": head_sc.len(),
+            "sidecar_bytes": SELF_COACH_SIDECAR_BYTES,
+            "sidecars": golden_dec.sidecars.iter().map(|(s, sc)| serde_json::json!({
+                "side": s,
+                "tick": sc.tick,
+                "handler_slot": sc.handler_slot,
+                "decision_action": sc.decision_action,
+                "handler_epv_centi": sc.handler_epv_centi,
+                "pass1_slot": sc.pass1_slot,
+                "pass1_intercept_permille": sc.pass1_intercept_permille,
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }

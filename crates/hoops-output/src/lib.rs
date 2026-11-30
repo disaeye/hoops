@@ -5,6 +5,7 @@ pub mod error;
 pub mod header;
 pub mod hreplay;
 pub mod pbp_zh;
+pub mod player_cards;
 pub mod raw_stream;
 
 pub use analytics::*;
