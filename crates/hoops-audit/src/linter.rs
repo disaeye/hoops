@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use hoops_core::physics::CourtGeometry;
 use hoops_core::{
-    step_with_batch_ai, BallState, GamePhase, GameRecordEventPayload, MatchInitSpecV2,
-    ReplayManifest, SimulationEngine, StepStatus, VecSimSink,
+    step_with_batch_ai, BallState, GameEndReason, GamePhase, GameRecordEventPayload,
+    MatchInitSpecV2, SimulationEngine, StepStatus, VecSimSink,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,8 @@ pub struct LintReport {
     pub score_away: u16,
     pub violations: Vec<LintViolation>,
     pub passed: bool,
+    /// None for an intentionally bounded prefix; a passing prefix is not a completed match.
+    pub end_reason: Option<GameEndReason>,
 }
 
 pub fn lint_match(spec: &MatchInitSpecV2, max_ticks: Option<usize>) -> Result<LintReport, String> {
@@ -464,12 +466,17 @@ pub fn lint_match(spec: &MatchInitSpecV2, max_ticks: Option<usize>) -> Result<Li
         }
     }
 
-    // Validate full Manifest equivalence with no un-finished cap abort if full game
-    let _ = ReplayManifest {
-        init_spec: spec.clone(),
-        applied_commands: cmds,
-        verification: None,
-    };
+    let end_reason = eng.state.end_reason;
+    if matches!(
+        end_reason,
+        Some(GameEndReason::MaxSimTicksExceeded | GameEndReason::DeterminismInvariantViolation)
+    ) {
+        violations.push(LintViolation {
+            tick: eng.state.sim_tick,
+            category: "AbnormalGameEnd".to_owned(),
+            message: format!("simulation stopped with {end_reason:?}"),
+        });
+    }
 
     Ok(LintReport {
         total_ticks: sink.public_frames.len(),
@@ -481,5 +488,6 @@ pub fn lint_match(spec: &MatchInitSpecV2, max_ticks: Option<usize>) -> Result<Li
             .unwrap_or(eng.state.team_states[1].score_on_court),
         passed: violations.is_empty(),
         violations,
+        end_reason,
     })
 }

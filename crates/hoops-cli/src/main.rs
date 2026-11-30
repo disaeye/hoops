@@ -45,7 +45,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         hash_chain: bool,
     },
-    /// Generate frozen HTR1 hash trace + optional raw MatchInitSpec & commands JSON for WASM parity
+    /// Generate a frozen HTR1 hash trace and optional raw MatchInitSpec for WASM parity
     TraceHashes {
         #[arg(long, default_value = "nba")]
         rule: String,
@@ -57,6 +57,9 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = 200)]
         ticks: usize,
+        /// Fail unless the match reaches a normal finish within the tick limit
+        #[arg(long)]
+        require_finished: bool,
         #[arg(long)]
         out_htr: PathBuf,
         #[arg(long)]
@@ -81,6 +84,9 @@ enum Commands {
         seed: u64,
         #[arg(long)]
         max_ticks: Option<usize>,
+        /// Fail unless the match reaches a normal finish within the tick limit
+        #[arg(long)]
+        require_finished: bool,
     },
     /// Run Layer-2 paired A/B or Layer-3 realism batch audit
     Audit {
@@ -247,6 +253,7 @@ fn main() {
             away,
             seed,
             ticks,
+            require_finished,
             out_htr,
             out_spec,
         } => {
@@ -255,9 +262,6 @@ fn main() {
                 .build_match_init_spec(&rule, &home, &away, seed, StateHashMode::PerTickRolling)
                 .expect("build spec");
             let spec_bytes = spec.to_canonical_le_bytes();
-            if let Some(sp) = out_spec {
-                fs::write(&sp, &spec_bytes).expect("write spec");
-            }
             let mut sink = VecSimSink::default();
             let mut eng = SimulationEngine::new(&spec, &mut sink).expect("init engine");
             let mut cmds = Vec::new();
@@ -266,6 +270,24 @@ fn main() {
                 if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
                     break;
                 }
+            }
+            let end_reason = eng.state.end_reason;
+            if matches!(
+                end_reason,
+                Some(
+                    GameEndReason::DeterminismInvariantViolation
+                        | GameEndReason::MaxSimTicksExceeded
+                )
+            ) || (require_finished && end_reason != Some(GameEndReason::Normal))
+            {
+                eprintln!(
+                    "trace-hashes: match did not finish normally (tick={}, end_reason={end_reason:?}, limit={ticks})",
+                    eng.state.sim_tick
+                );
+                std::process::exit(1);
+            }
+            if let Some(sp) = out_spec {
+                fs::write(&sp, &spec_bytes).expect("write spec");
             }
             let cmds_bytes = cmds.to_canonical_le_bytes();
             let htr = HashTraceV1 {
@@ -298,12 +320,20 @@ fn main() {
             away,
             seed,
             max_ticks,
+            require_finished,
         } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
             let spec = bundle
                 .build_match_init_spec(&rule, &home, &away, seed, StateHashMode::Disabled)
                 .expect("build spec");
-            let rep = lint_match(&spec, max_ticks).expect("lint");
+            let mut rep = lint_match(&spec, max_ticks).expect("lint");
+            if require_finished && rep.end_reason != Some(GameEndReason::Normal) {
+                rep.passed = false;
+                eprintln!(
+                    "lint: match did not finish normally (end_reason={:?})",
+                    rep.end_reason
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             if !rep.passed {
                 std::process::exit(1);

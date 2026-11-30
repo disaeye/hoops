@@ -1,20 +1,20 @@
 // 逐拍比较两份 hoops_core.wasm（重构前/后）在同一 MatchInitSpecV1 下的公开帧、调试帧与事件字节流。
-// 用法：node scripts/compare_wasm_engines.mjs <baseline.wasm> <candidate.wasm> [spec.bin] [--max-ticks N]
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { parseArgs } from 'node:util';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
-const flags = process.argv.slice(2).filter((a) => a.startsWith('--'));
-const BASELINE = args[0];
-const CANDIDATE = args[1];
-const SPEC_PATH = args[2] ?? path.join(ROOT, 'target/verify/hoops_wasm_spec.bin');
-const MAX_TICKS = Number(flags.find((f) => f.startsWith('--max-ticks='))?.split('=')[1] ?? 200_000);
+const { values, positionals } = parseArgs({
+  options: { 'max-ticks': { type: 'string' }, 'require-finished': { type: 'boolean' } },
+  allowPositionals: true,
+});
+assert(positionals.length >= 2 && positionals.length <= 3, 'usage: compare_wasm_engines.mjs <baseline.wasm> <candidate.wasm> [spec.bin] [--max-ticks N] [--require-finished]');
+const [BASELINE, CANDIDATE, SPEC_PATH = path.join(ROOT, 'target/verify/hoops_wasm_spec.bin')] = positionals;
+const MAX_TICKS = Number(values['max-ticks'] ?? 200_000);
+assert(Number.isSafeInteger(MAX_TICKS) && MAX_TICKS > 0, '--max-ticks must be a positive integer');
 const PUBLIC_FRAME_BYTES = 124;
 const DEBUG_FRAME_BYTES = 118;
-
-assert.ok(BASELINE && CANDIDATE, 'usage: node scripts/compare_wasm_engines.mjs <baseline.wasm> <candidate.wasm> [spec.bin] [--max-ticks=N]');
 const specBytes = fs.readFileSync(SPEC_PATH);
 
 async function load(file) {
@@ -46,9 +46,11 @@ function makeDriver(ex) {
     debugFrame: () => copy(ex.hoops_engine_last_debug_frame_ptr(handle, 0), DEBUG_FRAME_BYTES),
     events: () => copy(ex.hoops_engine_last_events_ptr(handle, evLenPtr), new DataView(mem.buffer, evLenPtr, 4).getUint32(0, true)),
     // 与 Native `step_with_batch_ai` 相同的确定性 PostWhistle 驱动
-    step() {
+    step(tick) {
       let st = ex.hoops_engine_step(handle);
+      let windowSteps = 0;
       while (st === 2) {
+        assert(++windowSteps <= 48, `post-whistle loop failed to resolve at tick ${tick}`);
         const winPtr = ex.hoops_engine_active_window_ptr(handle, winLenPtr);
         assert.equal(new DataView(mem.buffer, winLenPtr, 4).getUint32(0, true), 32);
         const wv = new DataView(mem.buffer, winPtr, 32);
@@ -89,11 +91,12 @@ assert.deepEqual(base.events(), cand.events(), 'tick 0 events mismatch');
 let t = 0;
 let lastStatus = 0;
 for (;;) {
-  const stBase = base.step();
-  const stCand = cand.step();
-  assert.equal(stCand, stBase, `step status mismatch after tick ${t}`);
-  lastStatus = stBase;
   t += 1;
+  const stBase = base.step(t);
+  const stCand = cand.step(t);
+  assert.equal(stCand, stBase, `step status mismatch at tick ${t}`);
+  assert(stBase === 1 || stBase === 3, `unexpected WASM status ${stBase} at tick ${t}`);
+  lastStatus = stBase;
   const pubA = base.publicFrame();
   const pubB = cand.publicFrame();
   if (!pubA.equals(pubB)) report(t, 'public frame', pubA, pubB);
@@ -103,6 +106,7 @@ for (;;) {
   const evA = base.events();
   const evB = cand.events();
   if (!evA.equals(evB)) report(t, 'events', evA, evB);
-  if (stBase === 3 || stBase === 4 || t >= MAX_TICKS) break;
+  if (stBase === 3 || t >= MAX_TICKS) break;
 }
+if (values['require-finished']) assert.equal(lastStatus, 3, 'matches did not finish within --max-ticks');
 console.log(`PASS compare_wasm_engines: ${t} ticks compared, public/debug frames and events byte-identical, final status ${lastStatus}`);

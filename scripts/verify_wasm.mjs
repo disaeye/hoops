@@ -1,11 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { parseArgs } from 'node:util';
+import { assertStepStatus, HTR_HEADER_BYTES, HTR_RECORD_BYTES, validateNativeTrace } from './wasm_trace.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const WASM_PATH = path.join(ROOT, 'target/wasm32-unknown-unknown/release/hoops_core.wasm');
-const SPEC_PATH = process.argv[2] ?? path.join(ROOT, 'target/verify/hoops_wasm_spec.bin');
-const HTR_PATH = process.argv[3] ?? path.join(ROOT, 'target/verify/hoops_native.htr');
+const { values, positionals } = parseArgs({
+  options: { wasm: { type: 'string' }, 'require-finished': { type: 'boolean' } },
+  allowPositionals: true,
+});
+assert(positionals.length <= 2, 'usage: verify_wasm.mjs [spec.bin] [native.htr] [--wasm path] [--require-finished]');
+const WASM_PATH = values.wasm ?? path.join(ROOT, 'target/wasm32-unknown-unknown/release/hoops_core.wasm');
+const SPEC_PATH = positionals[0] ?? path.join(ROOT, 'target/verify/hoops_wasm_spec.bin');
+const HTR_PATH = positionals[1] ?? path.join(ROOT, 'target/verify/hoops_native.htr');
+const specBytes = fs.readFileSync(SPEC_PATH);
+const htrBytes = fs.readFileSync(HTR_PATH);
+const tickCount = validateNativeTrace(htrBytes, specBytes);
+assert(!values['require-finished'] || tickCount > 1, 'a full-match trace must advance beyond tick 0');
 
 const EXPECTED_EXPORTS = [
   'memory',
@@ -27,26 +38,19 @@ const EXPECTED_EXPORTS = [
 
 const wasmBytes = fs.readFileSync(WASM_PATH);
 const mod = await WebAssembly.compile(wasmBytes);
-const inst = await WebAssembly.instantiate(mod, {});
-const ex = inst.exports;
-
-for (const name of EXPECTED_EXPORTS) {
-  assert.ok(name in ex, `Missing frozen WASM export: ${name}`);
-}
+assert.deepEqual(WebAssembly.Module.imports(mod), [], 'WASM ABI must not require imports');
+assert.deepEqual(
+  WebAssembly.Module.exports(mod).map(({ name, kind }) => `${name}:${kind}`).sort(),
+  EXPECTED_EXPORTS.map((name) => `${name}:${name === 'memory' ? 'memory' : 'function'}`).sort(),
+  'frozen WASM export set changed',
+);
+const { exports: ex } = await WebAssembly.instantiate(mod, {});
 assert.equal(ex.hoops_wasm_abi_version(), 1);
 
 const mem = ex.memory;
 const initPages = mem.buffer.byteLength / 65536;
 console.log(`Initial WASM memory pages: ${initPages} (${(mem.buffer.byteLength / 1048576).toFixed(2)} MiB)`);
 assert.ok(initPages <= 64, `WASM initial pages ${initPages} exceeds 64-page (4.0 MiB) ceiling`);
-
-const specBytes = fs.readFileSync(SPEC_PATH);
-const htrBytes = fs.readFileSync(HTR_PATH);
-
-// Parse HTR1 header (80 bytes) + records (100 bytes each)
-const htrView = new DataView(htrBytes.buffer, htrBytes.byteOffset, htrBytes.byteLength);
-assert.equal(htrBytes.subarray(0, 4).toString(), 'HTR1');
-const tickCount = htrView.getUint32(12, true);
 
 // Test 0xFFFF_FFFE capacity probe zero-mutation retry + AlreadyAccepted idempotency BEFORE parity engine & page baseline
 const cmdBuf = new Uint8Array(8 + 1 + 1 + 1 + 1 + 1 + 2 + 1);
@@ -107,25 +111,31 @@ const sysOutPtr = ex.hoops_wasm_alloc(256);
 const pagesAfterInit = mem.buffer.byteLength / 65536;
 assert.ok(pagesAfterInit <= 64, `Pages after init ${pagesAfterInit} > 64`);
 
-// Verify tick0 + remaining ticks match Native HTR1 rolling_hash[t] bit-identically and 0 post-init page growth
-const checkRollingHash = (t) => {
-  const recOffset = 80 + t * 100;
-  const nativeTick = htrView.getUint32(recOffset, true);
-  assert.equal(nativeTick, t);
-  const nativeRoll = htrBytes.subarray(recOffset + 68, recOffset + 100);
-  const wasmHashPtr = ex.hoops_engine_last_hashes_ptr(handle);
-  const wasmRoll = Buffer.from(mem.buffer, wasmHashPtr + 64, 32);
-  assert.ok(nativeRoll.equals(wasmRoll), `Rolling hash mismatch at tick ${t}: native=${nativeRoll.toString('hex')} wasm=${wasmRoll.toString('hex')}`);
+const hashNames = ['state', 'event', 'rolling'];
+const checkHashes = (t) => {
+  const recOffset = HTR_HEADER_BYTES + t * HTR_RECORD_BYTES;
+  const nativeHashes = htrBytes.subarray(recOffset + 4, recOffset + HTR_RECORD_BYTES);
+  const ptr = ex.hoops_engine_last_hashes_ptr(handle);
+  assert.notEqual(ptr, 0, `missing WASM hashes at tick ${t}`);
+  const wasmHashes = Buffer.from(mem.buffer, ptr, nativeHashes.length);
+  if (!nativeHashes.equals(wasmHashes)) {
+    for (const [i, name] of hashNames.entries()) {
+      const from = 32 * i;
+      assert.equal(wasmHashes.toString('hex', from, from + 32), nativeHashes.toString('hex', from, from + 32), `${name} hash mismatch at tick ${t}`);
+    }
+  }
 };
 
 let nextIngressSeq = 1n;
 const sysBuf = new Uint8Array(25);
 const sv = new DataView(sysBuf.buffer);
 
-checkRollingHash(0);
+checkHashes(0);
 for (let t = 1; t < tickCount; t++) {
   let st = ex.hoops_engine_step(handle);
+  let windowSteps = 0;
   while (st === 2) {
+    assert(++windowSteps <= 48, `post-whistle loop failed to resolve at tick ${t}`);
     // Handle PostWhistle AI Confirm/Close via SystemCommand using pre-allocated scratch buffers (0 allocations in tick loop)
     const winPtr = ex.hoops_engine_active_window_ptr(handle, winLenPtr);
     const winLen = new DataView(mem.buffer, winLenPtr, 4).getUint32(0, true);
@@ -148,7 +158,8 @@ for (let t = 1; t < tickCount; t++) {
     assert.equal(ex.hoops_engine_enqueue_command(handle, sysInPtr, sysBuf.length, sysOutPtr, 256), 0);
     st = ex.hoops_engine_step(handle);
   }
-  checkRollingHash(t);
+  assertStepStatus(st, t, tickCount - 1, values['require-finished']);
+  checkHashes(t);
 }
 
 const finalPages = mem.buffer.byteLength / 65536;
@@ -158,4 +169,4 @@ ex.hoops_wasm_dealloc(sysInPtr, 25);
 ex.hoops_wasm_dealloc(sysOutPtr, 256);
 ex.hoops_engine_destroy(handle);
 
-console.log(`PASS verify_wasm: 14 exports OK, memory=${finalPages} pages (<= 64), 0 post-init memory.grow, 0xFFFF_FFFE retry+idempotency OK, bit-exact rolling_hash[0..${tickCount - 1}] vs Native.`);
+console.log(`PASS verify_wasm: frozen ABI (memory + 14 functions, no imports), ${finalPages} pages (<= 64), 0 post-init growth, retry/idempotency, state/event/rolling hashes match Native at ticks 0..${tickCount - 1}${values['require-finished'] ? ' (full match)' : ''}.`);

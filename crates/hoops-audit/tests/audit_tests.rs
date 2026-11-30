@@ -29,6 +29,7 @@ fn test_audit_linter_bisect_ab_and_realism() {
     let report = lint_match(&spec_a, Some(1000)).unwrap();
     assert!(report.passed, "lint failed: {:?}", report.violations);
     assert_eq!(report.total_ticks, 1001);
+    assert_eq!(report.end_reason, None, "the bounded lint is only a prefix");
 
     let ab = run_paired_ab(&spec_a, &spec_b, 2, 11, 600);
     assert_eq!(ab.exp_id, 11);
@@ -142,6 +143,7 @@ fn test_audit_linter_full_game_nba_and_fiba() {
             report.total_ticks,
             report.violations.iter().take(8).collect::<Vec<_>>()
         );
+        assert_eq!(report.end_reason, Some(GameEndReason::Normal), "{ruleset}");
         assert!(
             report.score_home > 40 && report.score_away > 40,
             "{ruleset} scores too low: {}-{}",
