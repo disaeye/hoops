@@ -5,7 +5,7 @@ use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2};
 use crate::physics::projectile::{
     advance_ball, advance_exact, advance_player_airborne, BallGroundParams,
 };
-use crate::physics::{run_swept_ccd_step, CcdActor, ContactPairs};
+use crate::physics::{run_swept_ccd_step, CcdActor, ContactPairs, PlayableBounds};
 use crate::rng::RngBudgetExceeded;
 use crate::rotation::canonical_actor_id;
 use crate::wire_schema_v1::*;
@@ -67,6 +67,118 @@ impl LocomotionProfile {
     #[inline]
     pub fn recovery_scale(&self, recovery_ticks: u8) -> f64 {
         1.0 - self.recovery_penalty * (f64::from(recovery_ticks.min(4))) / 4.0
+    }
+}
+
+/// Limits on *intentional* outward speed, derived from the observed room to
+/// stop. These are not collision walls or position constraints.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NavigationVelocity {
+    min: (f64, f64),
+    max: (f64, f64),
+}
+
+impl NavigationVelocity {
+    pub(super) const STOP_BUFFER_M: f64 = 0.25;
+    const REENTRY_DEPTH_M: f64 = 0.55;
+
+    pub(super) const UNRESTRICTED: Self = Self {
+        min: (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        max: (f64::INFINITY, f64::INFINITY),
+    };
+
+    pub(super) fn for_player(
+        p: &PlayerRuntimeState,
+        court: PlayableBounds,
+        max_acc: f64,
+        profile: &LocomotionProfile,
+    ) -> Self {
+        if p.z_m > 0.0 || p.vz_m_s > 0.0 {
+            return Self::UNRESTRICTED;
+        }
+        // One decision tick plus the braking distance v²/(2a). Allow for the
+        // weaker lateral plant and recovery without pretending it is a wall.
+        let a = max_acc * profile.recovery_scale(p.contact_recovery_ticks);
+        let (sin, cos) = (libm::sin(p.facing_rad).abs(), libm::cos(p.facing_rad).abs());
+        let axis_acc = |forward: f64, lateral: f64| {
+            a * (forward + lateral * profile.lateral_acc.min(1.0)) / (forward + lateral)
+        };
+        let max_speed = |room: f64, decel: f64| {
+            let one_tick = decel * 0.1;
+            libm::sqrt(one_tick * one_tick + 2.0 * decel * room.max(0.0)) - one_tick
+        };
+        let ax = axis_acc(cos, sin);
+        let ay = axis_acc(sin, cos);
+        Self {
+            min: (
+                -max_speed(p.x_m - court.min_x, ax),
+                -max_speed(p.y_m - court.min_y, ay),
+            ),
+            max: (
+                max_speed(court.max_x - p.x_m, ax),
+                max_speed(court.max_y - p.y_m, ay),
+            ),
+        }
+    }
+
+    /// A runner carried out by momentum or contact first regains a legal
+    /// route via the nearby line, not by tracking a distant mark along the runoff.
+    pub(super) fn reentry_target(
+        geom: &crate::physics::CourtGeometry,
+        p: &PlayerRuntimeState,
+    ) -> Option<(f64, f64)> {
+        if p.z_m > 0.0 || p.vz_m_s > 0.0 || !geom.is_out_of_bounds(p.x_m, p.y_m) {
+            return None;
+        }
+        Some(
+            geom.inbounds_nav_bounds(Self::REENTRY_DEPTH_M)
+                .clamp(p.x_m, p.y_m),
+        )
+    }
+
+    /// Don't let spacing corrections add outward speed beyond the safe
+    /// envelope; if already sliding, they can help brake but cannot worsen it.
+    pub(super) fn spacing_delta(self, base: (f64, f64), delta: (f64, f64)) -> (f64, f64) {
+        let limit = |v: f64, d: f64, lo: f64, hi: f64| d.clamp(lo.min(v) - v, hi.max(v) - v);
+        (
+            limit(base.0, delta.0, self.min.0, self.max.0),
+            limit(base.1, delta.1, self.min.1, self.max.1),
+        )
+    }
+
+    fn steer(self, current: (f64, f64), desired: (f64, f64), budget: f64) -> (f64, f64) {
+        let clamp = |v: (f64, f64)| {
+            (
+                v.0.clamp(self.min.0, self.max.0),
+                v.1.clamp(self.min.1, self.max.1),
+            )
+        };
+        let (cx, cy) = current;
+        let (safe_x, safe_y) = clamp(current);
+        let (tx, ty) = clamp(desired);
+        if (cx, cy) == (safe_x, safe_y) {
+            return approach_velocity(current, (tx, ty), budget);
+        }
+        // Spend the acceleration budget planting toward the court before
+        // trying to accelerate along a new lane. Being airborne or physically
+        // pushed can still carry a player out; nothing snaps them back.
+        let braking = libm::hypot(safe_x - cx, safe_y - cy);
+        if braking >= budget {
+            return approach_velocity(current, (safe_x, safe_y), budget);
+        }
+        approach_velocity((safe_x, safe_y), (tx, ty), budget - braking)
+    }
+}
+
+#[inline]
+fn approach_velocity(from: (f64, f64), to: (f64, f64), budget: f64) -> (f64, f64) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let distance = libm::hypot(dx, dy);
+    if distance > budget && distance > 1.0e-9 {
+        let scale = budget / distance;
+        (from.0 + dx * scale, from.1 + dy * scale)
+    } else {
+        to
     }
 }
 
@@ -232,6 +344,7 @@ impl SimulationEngine {
         cap_spd: f64,
         max_accel_m_s2: f64,
         profile: &LocomotionProfile,
+        navigation: NavigationVelocity,
     ) -> f64 {
         let dist = libm::hypot(dx, dy);
         if p.z_m > 0.0 || p.vz_m_s > 0.0 {
@@ -290,15 +403,7 @@ impl SimulationEngine {
         } else {
             max_accel_m_s2 * 0.1
         };
-        let diff_n = libm::hypot(diff_x, diff_y);
-        if diff_n > dv_lim && diff_n > 1.0e-9 {
-            let scale = dv_lim / diff_n;
-            p.vx_m_s += diff_x * scale;
-            p.vy_m_s += diff_y * scale;
-        } else {
-            p.vx_m_s = dvx;
-            p.vy_m_s = dvy;
-        }
+        (p.vx_m_s, p.vy_m_s) = navigation.steer((p.vx_m_s, p.vy_m_s), (dvx, dvy), dv_lim);
         dist
     }
 
@@ -668,6 +773,10 @@ impl SimulationEngine {
         let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
         let rim_xy = self.geom.rim_xy(attack_dir);
         let nav_b = self.geom.inbounds_nav_bounds(0.55);
+        let stop_bounds = self
+            .geom
+            .inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
+        let mut off_navigation = [NavigationVelocity::UNRESTRICTED; 5];
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
@@ -752,13 +861,25 @@ impl SimulationEngine {
                     )
                 };
                 let turn_rate = Self::turn_rate_for(&self.tunables, snap, rec_ticks);
+                let profile = LocomotionProfile::from_tunables(&self.tunables).for_player(snap);
+                let navigation = if is_off && p_pos == inbounder_pos {
+                    NavigationVelocity::UNRESTRICTED
+                } else {
+                    NavigationVelocity::for_player(
+                        &self.state.players[r as usize],
+                        stop_bounds,
+                        9.2,
+                        &profile,
+                    )
+                };
                 let dist = Self::steer_player_velocity(
                     &mut self.state.players[r as usize],
                     tx - px,
                     ty - py,
                     cap_spd,
                     9.2,
-                    &LocomotionProfile::from_tunables(&self.tunables).for_player(snap),
+                    &profile,
+                    navigation,
                 );
                 let p = &mut self.state.players[r as usize];
                 let dx = tx - p.x_m;
@@ -786,6 +907,7 @@ impl SimulationEngine {
                 if is_off && p_pos != inbounder_pos && !airborne {
                     off_actor_idx[p_pos] = actor_count;
                     off_caps[p_pos] = cap_spd;
+                    off_navigation[p_pos] = navigation;
                 }
                 actors[actor_count] = CcdActor {
                     slot,
@@ -805,8 +927,10 @@ impl SimulationEngine {
         self.enforce_offensive_separation(
             off_idx,
             None,
+            None,
             &[false; 5],
             &off_caps,
+            &off_navigation,
             &mut actors[..actor_count],
             &off_actor_idx,
         );
@@ -824,6 +948,9 @@ impl SimulationEngine {
         let rim_xy = self.geom.rim_xy(attack_dir);
         let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
         let nav_b = self.geom.inbounds_nav_bounds(0.45);
+        let stop_bounds = self
+            .geom
+            .inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
         let crash_cnt = (self.teams[off_idx].tactics.orb_crash_count as usize).min(3);
         let mut ranked_crashers = [(usize::MAX, f64::NEG_INFINITY); 5];
         for (slot, &roster) in self.state.team_states[off_idx]
@@ -934,13 +1061,21 @@ impl SimulationEngine {
                     (p.contact_recovery_ticks, b, p.x_m, p.y_m)
                 };
                 let turn_rate = Self::turn_rate_for(&self.tunables, snap, rec_ticks);
+                let profile = LocomotionProfile::from_tunables(&self.tunables).for_player(snap);
+                let navigation = NavigationVelocity::for_player(
+                    &self.state.players[r as usize],
+                    stop_bounds,
+                    max_acc,
+                    &profile,
+                );
                 let dist = Self::steer_player_velocity(
                     &mut self.state.players[r as usize],
                     tx - px,
                     ty - py,
                     max_spd * reb_spd_scale,
                     max_acc,
-                    &LocomotionProfile::from_tunables(&self.tunables).for_player(snap),
+                    &profile,
+                    navigation,
                 );
                 let p = &mut self.state.players[r as usize];
                 let airborne = p.z_m > 0.0 || p.vz_m_s > 0.0;
@@ -1027,6 +1162,72 @@ mod footwork_landing_tests {
     use crate::tactics::CandidateAction;
 
     #[test]
+    fn grounded_runner_reenters_nearby_without_relocating_an_airborne_player() {
+        let geom = crate::physics::CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let mut p = PlayerRuntimeState {
+            x_m: 2.0,
+            y_m: geom.half_width_m + 1.0,
+            ..PlayerRuntimeState::default()
+        };
+        assert_eq!(
+            NavigationVelocity::reentry_target(&geom, &p),
+            Some((2.0, geom.half_width_m - 0.55))
+        );
+        p.z_m = 0.2;
+        assert_eq!(NavigationVelocity::reentry_target(&geom, &p), None);
+    }
+
+    #[test]
+    fn sideline_braking_starts_before_crossing_and_keeps_tangential_movement() {
+        let profile = LocomotionProfile::from_tunables(&EngineTunables::default());
+        let geom = crate::physics::CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = geom.inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
+        for side in [-1.0, 1.0] {
+            let mut p = PlayerRuntimeState {
+                y_m: side * (geom.half_width_m - 1.2),
+                vx_m_s: 2.0,
+                vy_m_s: side * 4.7,
+                ..PlayerRuntimeState::default()
+            };
+            let y0 = p.y_m;
+            let navigation = NavigationVelocity::for_player(&p, bounds, 8.0, &profile);
+            SimulationEngine::steer_player_velocity(
+                &mut p,
+                15.0,
+                -side * 0.3,
+                7.5,
+                8.0,
+                &profile,
+                navigation,
+            );
+            assert_eq!(p.y_m, y0, "steering cannot edit position");
+            assert_eq!(
+                p.vx_m_s, 2.0,
+                "plant first without killing tangential momentum"
+            );
+            assert!(p.vy_m_s * side < 4.7 && p.vy_m_s * side > 3.7);
+
+            p.z_m = 0.3;
+            let before = (p.vx_m_s, p.vy_m_s);
+            let airborne = NavigationVelocity::for_player(&p, bounds, 8.0, &profile);
+            SimulationEngine::steer_player_velocity(
+                &mut p,
+                15.0,
+                -side * 0.3,
+                7.5,
+                8.0,
+                &profile,
+                airborne,
+            );
+            assert_eq!(
+                (p.vx_m_s, p.vy_m_s),
+                before,
+                "a legal airborne save keeps its momentum"
+            );
+        }
+    }
+
+    #[test]
     fn locomotion_tunables_change_lateral_speed_and_contact_recovery_acceleration() {
         let mut slow_lateral = EngineTunables::default();
         slow_lateral.locomotion_params[0] = 0.2;
@@ -1044,6 +1245,7 @@ mod footwork_landing_tests {
             8.0,
             50.0,
             &slow_profile,
+            NavigationVelocity::UNRESTRICTED,
         );
         let slow_lateral_speed = lateral_player.vy_m_s;
         lateral_player.vy_m_s = 5.0;
@@ -1054,6 +1256,7 @@ mod footwork_landing_tests {
             8.0,
             50.0,
             &fast_profile,
+            NavigationVelocity::UNRESTRICTED,
         );
         let fast_lateral_speed = lateral_player.vy_m_s;
         assert!((slow_lateral_speed - 1.6).abs() < 1.0e-12);
@@ -1064,7 +1267,15 @@ mod footwork_landing_tests {
             contact_recovery_ticks: 4,
             ..PlayerRuntimeState::default()
         };
-        SimulationEngine::steer_player_velocity(&mut fresh, 20.0, 0.0, 8.0, 10.0, &fast_profile);
+        SimulationEngine::steer_player_velocity(
+            &mut fresh,
+            20.0,
+            0.0,
+            8.0,
+            10.0,
+            &fast_profile,
+            NavigationVelocity::UNRESTRICTED,
+        );
         SimulationEngine::steer_player_velocity(
             &mut recovering,
             20.0,
@@ -1072,6 +1283,7 @@ mod footwork_landing_tests {
             8.0,
             10.0,
             &fast_profile,
+            NavigationVelocity::UNRESTRICTED,
         );
         assert!(recovering.vx_m_s < fresh.vx_m_s);
         assert!((recovering.vx_m_s - 0.35).abs() < 1.0e-12);

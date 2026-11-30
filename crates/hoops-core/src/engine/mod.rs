@@ -1999,7 +1999,22 @@ impl SimulationEngine {
                 p.oob_reentry_pending = false;
                 let max_acc = 7.5;
                 let locomotion = physics::LocomotionProfile::from_tunables(&self.tunables);
-                Self::steer_player_velocity(p, tx - p.x_m, ty - p.y_m, 4.5, max_acc, &locomotion);
+                let navigation = physics::NavigationVelocity::for_player(
+                    p,
+                    self.geom
+                        .inbounds_nav_bounds(physics::NavigationVelocity::STOP_BUFFER_M),
+                    max_acc,
+                    &locomotion,
+                );
+                Self::steer_player_velocity(
+                    p,
+                    tx - p.x_m,
+                    ty - p.y_m,
+                    4.5,
+                    max_acc,
+                    &locomotion,
+                    navigation,
+                );
                 p.x_m += p.vx_m_s * 0.1;
                 p.y_m += p.vy_m_s * 0.1;
                 p.facing_rad = libm::atan2(-p.y_m, circle_x - p.x_m);
@@ -6667,13 +6682,16 @@ impl SimulationEngine {
             self.state.ball.velocity_m_s[0],
             self.state.ball.velocity_m_s[1],
         );
-        let handler_pos_idx: usize = if let Some(os) = owner_slot_opt {
-            (os as usize) % 5
-        } else if let Some(ref pass) = self.state.ball.pass_ctx {
-            (pass.target_slot as usize) % 5
-        } else {
-            0
-        };
+        let receiver_pos = self
+            .state
+            .ball
+            .pass_ctx
+            .filter(|pass| {
+                usize::from(pass.target_slot) / 5 == off_idx && pass.target_slot != pass.passer_slot
+            })
+            .map(|pass| usize::from(pass.target_slot) % 5);
+        let handler_pos_opt = owner_slot_opt.map(|slot| usize::from(slot) % 5);
+        let handler_pos_idx = handler_pos_opt.or(receiver_pos).unwrap_or(0);
         let in_frontcourt = self.state.ball_in_frontcourt;
         let score_deficit = i32::from(self.state.team_states[off_idx].score_on_court)
             - i32::from(self.state.team_states[def_idx].score_on_court);
@@ -6959,7 +6977,11 @@ impl SimulationEngine {
                         }
                     }
                     cut_triggers[p_pos] = new_cut;
-                    if !is_handler && self.state.players[r as usize].paint_timer_ds >= 17 {
+                    let receiving = receiver_pos == Some(p_pos);
+                    if !is_handler
+                        && !receiving
+                        && self.state.players[r as usize].paint_timer_ds >= 17
+                    {
                         let exit_sign = if self.state.players[r as usize].y_m >= 0.0 {
                             1.0
                         } else {
@@ -7028,16 +7050,17 @@ impl SimulationEngine {
                 }
             }
         }
-        let handler_pos_opt = owner_slot_opt.map(|slot| usize::from(slot) % 5);
         // 进攻目标分离在前后场均生效：普通队友 2.5 m，掩护 / 递手参与者 1.95 m
         self.separate_offensive_targets(
             off_idx,
             handler_pos_opt,
+            receiver_pos,
             &is_screen_or_dho,
             &off_xy,
             &off_active,
             &mut plans,
             attack_dir,
+            in_frontcourt,
         );
         for p_pos in 0..5 {
             if let Some((ck, ct, cs)) = cut_triggers[p_pos] {
@@ -7059,6 +7082,10 @@ impl SimulationEngine {
         let mut off_actor_idx = [usize::MAX; 5];
         let mut off_caps = [0.0_f64; 5];
         let mut off_holding_screen = [false; 5];
+        let mut off_navigation = [physics::NavigationVelocity::UNRESTRICTED; 5];
+        let stop_bounds = self
+            .geom
+            .inbounds_nav_bounds(physics::NavigationVelocity::STOP_BUFFER_M);
         let locomotion = physics::LocomotionProfile::from_tunables(&self.tunables);
         for team_idx in 0..2 {
             let offset = team_idx * 15;
@@ -7129,7 +7156,11 @@ impl SimulationEngine {
                 }
 
                 let mut eff_speed_scale = speed_scale;
-                if is_off && !is_handler && desired_action != Some(PlayerActionState::SetScreen) {
+                if is_off
+                    && !is_handler
+                    && receiver_pos != Some(p_pos)
+                    && desired_action != Some(PlayerActionState::SetScreen)
+                {
                     let px = self.state.players[r as usize].x_m;
                     let py = self.state.players[r as usize].y_m;
                     let mut avoid_x = 0.0_f64;
@@ -7191,6 +7222,17 @@ impl SimulationEngine {
                         }
                     }
                 }
+                let reentry = if !is_handler && !(is_off && receiver_pos == Some(p_pos)) {
+                    physics::NavigationVelocity::reentry_target(
+                        &self.geom,
+                        &self.state.players[r as usize],
+                    )
+                } else {
+                    None
+                };
+                if let Some(target) = reentry {
+                    (eff_tx, eff_ty) = target;
+                }
                 self.transient_target_xy[slot_idx] = (eff_tx, eff_ty);
 
                 let p = &mut self.state.players[r as usize];
@@ -7243,6 +7285,12 @@ impl SimulationEngine {
                 let closeout_slide = is_closeout
                     && libm::hypot(ball_xy.0 - p.x_m, ball_xy.1 - p.y_m) <= 1.8
                     && libm::hypot(p.vx_m_s, p.vy_m_s) > 4.2;
+                let mut profile = locomotion.for_player(snap);
+                let fatigue = player_fatigue(p, &self.tunables);
+                profile.lateral_cap *= 1.0 - 0.22 * fatigue;
+                profile.lateral_acc *= 1.0 - 0.22 * fatigue;
+                let navigation =
+                    physics::NavigationVelocity::for_player(p, stop_bounds, max_acc, &profile);
                 let dist = if airborne || is_gathered_handler || faking {
                     libm::hypot(dx, dy)
                 } else if closeout_slide {
@@ -7250,11 +7298,7 @@ impl SimulationEngine {
                     p.contact_recovery_ticks = p.contact_recovery_ticks.max(3);
                     libm::hypot(dx, dy)
                 } else {
-                    let mut profile = locomotion.for_player(snap);
-                    let fatigue = player_fatigue(p, &self.tunables);
-                    profile.lateral_cap *= 1.0 - 0.22 * fatigue;
-                    profile.lateral_acc *= 1.0 - 0.22 * fatigue;
-                    Self::steer_player_velocity(p, dx, dy, cap_spd, max_acc, &profile)
+                    Self::steer_player_velocity(p, dx, dy, cap_spd, max_acc, &profile, navigation)
                 };
                 let cur_spd = libm::hypot(p.vx_m_s, p.vy_m_s);
 
@@ -7366,9 +7410,10 @@ impl SimulationEngine {
                 };
                 let cid = canonical_actor_id(self.canonical_team_ids[team_idx], rank);
                 if is_off {
-                    if !airborne {
+                    if !airborne && reentry.is_none() {
                         off_actor_idx[p_pos] = actor_count;
                         off_caps[p_pos] = cap_spd;
+                        off_navigation[p_pos] = navigation;
                     }
                     off_holding_screen[p_pos] = holding_screen;
                 }
@@ -7391,8 +7436,10 @@ impl SimulationEngine {
         self.enforce_offensive_separation(
             off_idx,
             handler_pos_opt,
+            receiver_pos,
             &off_holding_screen,
             &off_caps,
+            &off_navigation,
             &mut actors[..actor_count],
             &off_actor_idx,
         );

@@ -465,18 +465,25 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
         let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
         let mut commands = Vec::new();
         let mut ot_ticks = 0_u32;
+        let mut staged_tie = false;
         let end = loop {
             commands.clear();
-            if engine.state.quarter == 4 {
-                // Force a regulation tie on every Q4 tick so the buzzer must
-                // send the game to overtime; OT itself is left alone.
-                let hi = engine.state.team_states[0]
-                    .score_on_court
-                    .max(engine.state.team_states[1].score_on_court);
-                for ts in engine.state.team_states.iter_mut() {
-                    ts.score_on_court = hi;
-                    ts.score_official_override = None;
-                }
+            if engine.state.quarter == 4
+                && engine.state.game_phase == GamePhase::LiveBall
+                && engine.state.game_clock_running
+                && engine.state.game_clock_rem_10us <= SUB_DS_UNITS
+            {
+                // A shot/last free throw on the expiration tick can otherwise break
+                // an artificial tie made before stepping. At an ordinary live-ball
+                // horn the engine expires the game clock *before* any new shot.
+                let tied = engine.state.team_states[0].score_on_court;
+                engine.state.team_states[1].score_on_court = tied;
+                assert!(engine
+                    .state
+                    .team_states
+                    .iter()
+                    .all(|ts| ts.score_official_override.is_none()));
+                staged_tie = true;
             } else if engine.state.quarter > 4 {
                 ot_ticks += 1;
             }
@@ -493,6 +500,10 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
             engine.state.end_reason,
             Some(GameEndReason::Normal),
             "{rule}"
+        );
+        assert!(
+            staged_tie,
+            "{rule}: fixture needs an ordinary live-ball regulation horn"
         );
         let ot_periods = usize::from(engine.state.quarter.saturating_sub(4));
         assert!(

@@ -267,7 +267,26 @@ fn rim_protection_compares_each_defenders_contested_rim_rate_to_the_rest_of_the_
         10,
     ));
     events.push(shot_resolved(id, 101, seq + 1, true, ROSTER_IDX_NONE));
+    // The blocker gets credit independently of the nearest defender at release.
+    events.push(shot_released(
+        id + 1,
+        100,
+        seq + 2,
+        0,
+        2,
+        0,
+        5,
+        RIM_CONTEST_MAX_DIST_MM + 1,
+        10,
+    ));
+    events.push(shot_resolved(id + 1, 101, seq + 3, false, 17));
     let cards = project_player_cards(&frames, &events);
+    let blocker = cards
+        .rim_protection
+        .iter()
+        .find(|c| c.roster_idx == 17)
+        .unwrap();
+    assert_eq!((blocker.blocks, blocker.rim_fga_contested), (1, 0));
     let d15 = cards
         .rim_protection
         .iter()
@@ -369,7 +388,28 @@ fn real_game_cards_reconcile_with_the_event_log_and_visibility_filters_sides() {
             .sum::<u16>()
             > 0
     );
-    assert!(full.rim_protection.iter().any(|c| c.blocks > 0));
+    for roster_idx in 0..30 {
+        let blocks_in_log = sink
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(e.payload,
+                    GameRecordEventPayload::ShotResolved { blocker_roster_idx, is_blocked, .. }
+                        if blocker_roster_idx == roster_idx && is_blocked != 0
+                )
+            })
+            .count();
+        let card_blocks = full
+            .rim_protection
+            .iter()
+            .find(|c| c.roster_idx == roster_idx)
+            .map_or(0, |c| c.blocks);
+        assert_eq!(
+            usize::from(card_blocks),
+            blocks_in_log,
+            "roster {roster_idx}"
+        );
+    }
     assert!(
         !full.findings.is_empty(),
         "a real game yields at least one structured finding"

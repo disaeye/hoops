@@ -1824,11 +1824,10 @@ fn live_offense_consumes_the_two_ply_model_and_the_endgame_branch() {
 }
 
 #[test]
-fn live_pass_risk_changes_the_pass_geometry() {
-    /// The pass kind is chosen from the live lane geometry. Both scenes keep a
-    /// defender on the handler so the offense has to pass; only the position of
-    /// the second defender changes, so the lane risk and therefore the pass
-    /// trajectory differ.
+fn live_pass_risk_responds_to_the_observed_defender() {
+    /// Separate what the passer perceives from which action wins the decision.
+    /// An obstructed first option may cause a pass elsewhere instead of changing
+    /// the trajectory of an otherwise identical pass.
     fn scene(lane_defender_y: f64) -> (SimulationEngine, VecSimSink) {
         let mut spec = make_init_spec_with_ruleset(95, RuleSet::nba_default(), "h", "a", 12);
         // A cold softmax makes the best action win, so the observed pass is the
@@ -1876,10 +1875,11 @@ fn live_pass_risk_changes_the_pass_geometry() {
             player.vy_m_s = 0.0;
             player.action_state = PlayerActionState::Idle;
         }
-        // A defender shades the handler, so the offense must move the ball.
+        // Pressure from behind: this defender can pressure the handler without
+        // being the nearest obstacle to the passing segment in both cases.
         let on_handler = &mut engine.state.players[15];
-        on_handler.x_m = 0.9;
-        on_handler.y_m = 0.2;
+        on_handler.x_m = -0.85;
+        on_handler.y_m = -1.2;
         on_handler.z_m = 0.0;
         on_handler.vx_m_s = 0.0;
         on_handler.vy_m_s = 0.0;
@@ -1904,10 +1904,11 @@ fn live_pass_risk_changes_the_pass_geometry() {
         (engine, sink)
     }
 
-    fn passes(lane_defender_y: f64) -> Vec<(u8, u16)> {
+    fn observe(lane_defender_y: f64) -> (Option<u16>, bool) {
         let (mut engine, mut sink) = scene(lane_defender_y);
         let mut commands = Vec::new();
-        let mut seen = Vec::new();
+        let mut first_decision_risk = None;
+        let mut passed = false;
         for _ in 0..40 {
             let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
             assert!(
@@ -1917,30 +1918,41 @@ fn live_pass_risk_changes_the_pass_geometry() {
                 ),
                 "{status:?}"
             );
-            for event in &sink.events {
-                if let GameRecordEventPayload::PassReleased {
-                    pass_kind,
-                    flight_ticks,
-                    ..
-                } = event.payload
-                {
-                    seen.push((pass_kind, flight_ticks));
+            if let Some((_, coach)) = sink
+                .self_coach_frames
+                .iter()
+                .rev()
+                .find(|(side, _)| *side == 0)
+            {
+                if coach.decision_tick == coach.tick {
+                    let risk = if coach.pass1_slot == 1 {
+                        Some(coach.pass1_intercept_permille)
+                    } else if coach.pass2_slot == 1 {
+                        Some(coach.pass2_intercept_permille)
+                    } else {
+                        None
+                    };
+                    first_decision_risk = first_decision_risk.or(risk);
                 }
             }
+            passed |= sink
+                .events
+                .iter()
+                .any(|event| matches!(event.payload, GameRecordEventPayload::PassReleased { .. }));
             sink.events.clear();
         }
-        seen
+        (first_decision_risk, passed)
     }
 
-    let crowded = passes(0.0);
-    let open = passes(6.0);
+    let crowded = observe(0.0);
+    let clear = observe(6.0);
+    assert!(crowded.1 && clear.1, "both scenes must produce a live pass");
+    let (Some(crowded), Some(clear)) = (crowded.0, clear.0) else {
+        panic!("the prescribed receiver must be evaluated in both scenes: crowded={crowded:?}, clear={clear:?}");
+    };
     assert!(
-        !crowded.is_empty() && !open.is_empty(),
-        "both scenes must produce a live pass: crowded={crowded:?} open={open:?}"
-    );
-    assert_ne!(
-        crowded, open,
-        "the live lane must change the pass geometry: crowded={crowded:?} open={open:?}"
+        crowded > clear,
+        "a visible obstruction must raise the prospective risk: {crowded} vs {clear}"
     );
 }
 

@@ -21,7 +21,7 @@ use crate::tactics::{
 };
 use crate::wire_schema_v1::*;
 
-use super::SimulationEngine;
+use super::{physics::NavigationVelocity, SimulationEngine};
 
 /// 进攻目标间距（米）：普通队友目标之间至少保持该距离
 const OFF_TARGET_MIN_SEP_M: f64 = 2.5;
@@ -34,6 +34,35 @@ const OFF_SEPARATION_MIN_TIME_S: f64 = 0.25;
 /// 分离时的最低可动速度与相对原速度上限的放大系数
 const OFF_SEPARATION_MIN_BURST_M_S: f64 = 2.5;
 const OFF_SEPARATION_SPEED_SCALE: f64 = 1.12;
+
+/// A requested separation is shared only by players allowed to yield. If a
+/// boundary consumes one player's outward correction, try the remaining
+/// separation on the teammate instead. The change stays in velocity space.
+fn spacing_pair_response(
+    (nav_i, nav_j): (NavigationVelocity, NavigationVelocity),
+    (v_i, v_j): ((f64, f64), (f64, f64)),
+    (ux, uy): (f64, f64),
+    needed: f64,
+    (w_i, w_j): (f64, f64),
+) -> ((f64, f64), (f64, f64)) {
+    let i_wants = (-ux * needed * w_i, -uy * needed * w_i);
+    let j_wants = (ux * needed * w_j, uy * needed * w_j);
+    let i = nav_i.spacing_delta(v_i, i_wants);
+    let j = nav_j.spacing_delta(v_j, j_wants);
+    let i_short = ((i.0 - i_wants.0) * ux + (i.1 - i_wants.1) * uy).max(0.0);
+    let j_short = ((j_wants.0 - j.0) * ux + (j_wants.1 - j.1) * uy).max(0.0);
+    let i = if w_i > 0.0 && j_short > 0.0 {
+        nav_i.spacing_delta(v_i, (i.0 - ux * j_short, i.1 - uy * j_short))
+    } else {
+        i
+    };
+    let j = if w_j > 0.0 && i_short > 0.0 {
+        nav_j.spacing_delta(v_j, (j.0 + ux * i_short, j.1 + uy * i_short))
+    } else {
+        j
+    };
+    (i, j)
+}
 
 /// Referee miss probability for a borderline three-point line call.
 /// `referee_base_error_rate` controls overall uncertainty; a positive
@@ -748,31 +777,34 @@ impl SimulationEngine {
     }
 
     /// 进攻目标分离：普通队友目标之间至少 `OFF_TARGET_MIN_SEP_M`，掩护 / 递手参与者之间至少
-    /// `OFF_SCREEN_PAIR_MIN_SEP_M`；移动方按持球人优先、掩护参与者其次的顺序确定，落点保持在前场导航边界内
+    /// `OFF_SCREEN_PAIR_MIN_SEP_M`；接球落点不可被队形挤走，其次保护持球人与掩护。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn separate_offensive_targets(
         &self,
         off_idx: usize,
         handler_pos: Option<usize>,
+        receiver_pos: Option<usize>,
         is_screen_or_dho: &[bool; 5],
         off_xy: &[(f64, f64); 5],
         off_active: &[bool; 5],
         plans: &mut [Option<OffensePlan>; 10],
         attack_dir: f64,
+        in_frontcourt: bool,
     ) {
         let bounds = self.geom.inbounds_nav_bounds(0.85);
         let inside = |x: f64, y: f64| {
             let (mut cx, cy) = bounds.clamp(x, y);
-            cx = if attack_dir > 0.0 {
-                cx.max(1.35)
-            } else {
-                cx.min(-1.35)
-            };
+            if in_frontcourt {
+                cx = if attack_dir > 0.0 {
+                    cx.max(1.35)
+                } else {
+                    cx.min(-1.35)
+                };
+            }
             (cx, cy)
         };
-        // (优先级, 位置)：持球人 0，掩护 / 递手参与者 1，其余 2；同级按位置序号
         let priority = |p: usize| {
-            if handler_pos == Some(p) {
+            if receiver_pos == Some(p) || handler_pos == Some(p) {
                 0
             } else if is_screen_or_dho[p] {
                 1
@@ -787,13 +819,14 @@ impl SimulationEngine {
                     continue;
                 }
                 let sa = off_idx * 5 + a;
-                let Some(pa) = plans[sa] else { continue };
                 for b in (a + 1)..5 {
                     if !off_active[b] {
                         continue;
                     }
                     let sb = off_idx * 5 + b;
-                    let Some(pb) = plans[sb] else { continue };
+                    let (Some(pa), Some(pb)) = (plans[sa], plans[sb]) else {
+                        continue;
+                    };
                     let min_sep = if is_screen_or_dho[a] && is_screen_or_dho[b] {
                         OFF_SCREEN_PAIR_MIN_SEP_M
                     } else {
@@ -804,7 +837,13 @@ impl SimulationEngine {
                     if td >= min_sep && !(cd < 2.1 && td < min_sep + 0.3) {
                         continue;
                     }
-                    let move_b = priority(a) <= priority(b);
+                    let move_b = if receiver_pos == Some(b) {
+                        false
+                    } else if receiver_pos == Some(a) {
+                        true
+                    } else {
+                        priority(a) <= priority(b)
+                    };
                     let (src, dst_slot) = if move_b { (pa, sb) } else { (pb, sa) };
                     let dst = plans[dst_slot].unwrap();
                     let mut vx = dst.0 - src.0;
@@ -847,14 +886,17 @@ impl SimulationEngine {
     }
 
     /// 进攻球员速度级分离：对当前距离或 0.5 s 预测最近距离小于 2.0 m 的队友对施加分离速度。
-    /// 正在设掩护的球员不动；持球人只对设掩护者让路，其余情况由非持球人让路；双方均普通时各让一半。
+    /// 接球者保留来球落点；掩护者不移动；持球人只对设掩护者让路。普通队友先各让一半，
+    /// 边线一侧无法让出的空间优先由有余地的一侧补足，而不是把人推向界外。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enforce_offensive_separation(
         &mut self,
         off_idx: usize,
         handler_pos: Option<usize>,
+        receiver_pos: Option<usize>,
         holding_screen: &[bool; 5],
         caps: &[f64; 5],
+        navigation: &[NavigationVelocity; 5],
         actors: &mut [CcdActor],
         actor_idx: &[usize; 5],
     ) {
@@ -881,7 +923,10 @@ impl SimulationEngine {
                     if !active[j] {
                         continue;
                     }
-                    let (hold_i, hold_j) = (holding_screen[i], holding_screen[j]);
+                    let (hold_i, hold_j) = (
+                        holding_screen[i] || receiver_pos == Some(i),
+                        holding_screen[j] || receiver_pos == Some(j),
+                    );
                     if hold_i && hold_j {
                         continue;
                     }
@@ -927,10 +972,18 @@ impl SimulationEngine {
                             (-1.0, 0.0)
                         }
                     };
-                    corr[i].0 -= ux * needed * w_i;
-                    corr[i].1 -= uy * needed * w_i;
-                    corr[j].0 += ux * needed * w_j;
-                    corr[j].1 += uy * needed * w_j;
+                    let pair_base = |p: usize| (vel[p].0 + corr[p].0, vel[p].1 + corr[p].1);
+                    let (di, dj) = spacing_pair_response(
+                        (navigation[i], navigation[j]),
+                        (pair_base(i), pair_base(j)),
+                        (ux, uy),
+                        needed,
+                        (w_i, w_j),
+                    );
+                    corr[i].0 += di.0;
+                    corr[i].1 += di.1;
+                    corr[j].0 += dj.0;
+                    corr[j].1 += dj.1;
                 }
             }
             let mut any = false;
@@ -3916,6 +3969,45 @@ fn shot_windup_for(
         _ => tunables
             .shot_release_duration_ds
             .clamp(1, u16::from(u8::MAX)) as u8,
+    }
+}
+
+#[cfg(test)]
+mod navigation_spacing_tests {
+    use super::*;
+    use crate::engine::physics::LocomotionProfile;
+    use crate::physics::CourtGeometry;
+
+    #[test]
+    fn spacing_makes_the_interior_teammate_yield_at_either_sideline() {
+        let court = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = court.inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
+        let profile = LocomotionProfile::from_tunables(&EngineTunables::default());
+        for side in [-1.0, 1.0] {
+            let near_boundary = PlayerRuntimeState {
+                y_m: side * bounds.max_y,
+                ..PlayerRuntimeState::default()
+            };
+            let edge_nav = NavigationVelocity::for_player(&near_boundary, bounds, 8.0, &profile);
+            let (interior, edge) = spacing_pair_response(
+                (NavigationVelocity::UNRESTRICTED, edge_nav),
+                ((0.0, 0.0), (0.0, 0.0)),
+                (0.0, side),
+                3.0,
+                (0.5, 0.5),
+            );
+            assert_eq!(edge, (0.0, 0.0));
+            assert_eq!(interior, (0.0, -3.0 * side));
+            // An interior receiver/screener is committed and does not get moved.
+            let held = spacing_pair_response(
+                (NavigationVelocity::UNRESTRICTED, edge_nav),
+                ((0.0, 0.0), (0.0, 0.0)),
+                (0.0, side),
+                3.0,
+                (0.0, 1.0),
+            );
+            assert_eq!(held, ((0.0, 0.0), (0.0, 0.0)));
+        }
     }
 }
 
