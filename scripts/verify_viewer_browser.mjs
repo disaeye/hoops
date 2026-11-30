@@ -36,6 +36,7 @@ try {
   let header;
   let frame;
   let newestTick = -1;
+  let composites = 0;
   page.on('websocket', (socket) => socket.on('framereceived', ({ payload }) => {
     if (typeof payload === 'string') return;
     if (payload[0] === 1) {
@@ -45,6 +46,12 @@ try {
     if (payload[0] === 2) {
       frame = decodePublicFrameV1(payload.subarray(1), header.roster_count);
       newestTick = Math.max(frame.tick, newestTick);
+    }
+    // A coach receives the own-side composite (0x03: 45 B sidecar + 124 B frame) instead of 0x02.
+    if (payload[0] === 3) {
+      frame = decodePublicFrameV1(payload.subarray(46), header.roster_count);
+      newestTick = Math.max(frame.tick, newestTick);
+      composites += 1;
     }
   }));
 
@@ -96,11 +103,19 @@ try {
     const response = page.waitForResponse((response) => response.url().endsWith('/commands') && response.request().postDataJSON().cmd === cmd);
     await loc(button).click();
     const reply = await response;
-    assert.equal((await reply.json()).type, 'command_accepted');
+    const body = await reply.json();
+    assert.equal(body.type, 'command_accepted', `${cmd} -> ${JSON.stringify(body)}`);
+  }
+  // A live-ball timeout needs the home side holding the ball (Held/Dribble); wait for such a tick.
+  const controlDeadline = Date.now() + 15_000;
+  while (!(frame && frame.possession_side === 0 && (frame.ball_state === 0 || frame.ball_state === 1))) {
+    if (Date.now() > controlDeadline) throw new Error(`no home-control tick within 15s (phase ball_state=${frame?.ball_state} poss=${frame?.possession_side})`);
+    await new Promise((resolve) => setTimeout(resolve, 40));
   }
   const timeoutResponse = page.waitForResponse((response) => response.url().endsWith('/commands') && response.request().postDataJSON().cmd === 'call_timeout');
   await loc('#btn-timeout').click();
-  assert.equal((await (await timeoutResponse).json()).type, 'command_accepted');
+  const timeoutBody = await (await timeoutResponse).json();
+  assert.equal(timeoutBody.type, 'command_accepted', `call_timeout REPLY ${JSON.stringify(timeoutBody)}`);
   await loc('#tick-slider').press('Home');
   await waitTick('at', 0);
   await waitText('#court-status', '直播回看');
@@ -160,11 +175,13 @@ try {
   await waitEnabled('#btn-challenge');
   const challenge = page.waitForResponse((response) => response.url().endsWith('/commands') && response.request().postDataJSON().cmd === 'challenge_call');
   await loc('#btn-challenge').click();
-  assert.equal((await (await challenge).json()).type, 'command_accepted');
+  const challengeBody = await (await challenge).json();
+  assert.equal(challengeBody.type, 'command_accepted', `challenge REPLY ${JSON.stringify(challengeBody)}`);
   await waitEnabled('#btn-withdraw');
   const withdraw = page.waitForResponse((response) => response.url().endsWith('/commands') && response.request().postDataJSON().cmd === 'withdraw_challenge');
   await loc('#btn-withdraw').click();
-  assert.equal((await (await withdraw).json()).type, 'command_accepted');
+  const withdrawBody = await (await withdraw).json();
+  assert.equal(withdrawBody.type, 'command_accepted', `withdraw REPLY ${JSON.stringify(withdrawBody)}`);
   assert(await loc('#btn-withdraw').isDisabled());
   page.once('dialog', (dialog) => void dialog.accept());
   await loc('#btn-forfeit').click();
@@ -217,7 +234,8 @@ try {
   await desktop.locator('[data-tab="tab-diag"]').click();
   await desktop.getByText('正常在线').waitFor();
   assert.deepEqual(errors, []);
-  console.log('Viewer: mobile panels, canvas players, live pause/resume, coaching, challenge/withdraw, role controls, archives, and batch stats passed.');
+  assert(composites > 0, 'the home coach receives 0x03 own-side composites, not plain 0x02 frames');
+  console.log(`Viewer: mobile panels, canvas players, live pause/resume, coaching, challenge/withdraw, role controls, archives, and batch stats passed; ${composites} coach composites (0x03) received.`);
 } finally {
   await browser.close();
 }

@@ -88,6 +88,14 @@
             <label class="inline-check">
               <input id="chk-debug" type="checkbox" disabled /> 战术复盘叠加层（完赛可用）
             </label>
+            <div class="layer-toggles" role="group" aria-label="战术图层">
+              <label class="inline-check"><input id="lyr-cone" type="checkbox" checked /> 朝向/封堵锥</label>
+              <label class="inline-check"><input id="lyr-screen" type="checkbox" checked /> 掩护质量</label>
+              <label class="inline-check"><input id="lyr-matchup" type="checkbox" checked /> 对位/多米诺</label>
+              <label class="inline-check"><input id="lyr-trail" type="checkbox" checked /> 1.5 s 轨迹</label>
+              <label class="inline-check"><input id="lyr-gravity" type="checkbox" checked /> 射手引力/EPV</label>
+              <label class="inline-check"><input id="lyr-pass" type="checkbox" checked /> Top-2 传球候选</label>
+            </div>
             <div class="dl-links">
               <a id="dl-replay" class="btn-link hidden" target="_blank">下载录像 .hreplay</a>
               <a id="dl-frames" class="btn-link hidden" target="_blank">下载帧流 .hframes.zst</a>
@@ -106,6 +114,23 @@
           <div id="pbp-list" class="pbp-list">
             <div class="empty-hint">暂无比赛事件，点击“开始模拟”开启实时推演。</div>
           </div>
+          <div class="narrative-tools">
+            <label>复盘筛选
+              <select id="narr-filter">
+                <option value="all">全部段落</option>
+                <option value="home">主队回合</option>
+                <option value="away">客队回合</option>
+                <option value="deadball">死球</option>
+                <option value="screen">掩护就位（己方，已载入窗口）</option>
+                <option value="epv">EPV ≥ 1.00（己方，已载入窗口）</option>
+              </select>
+            </label>
+            <button id="btn-bookmark" class="btn-secondary" type="button">收藏本拍</button>
+          </div>
+          <h3>叙述复盘（30 ds 段落，点击跳转）</h3>
+          <div id="narrative-list" class="pbp-list"><div class="empty-hint">暂无叙述复盘。</div></div>
+          <h3>书签</h3>
+          <div id="bookmark-list" class="pbp-list"><div class="empty-hint">尚无书签。</div></div>
         </div>
         <div id="tab-box" class="tab-pane">
           <div id="box-container" class="box-container">
@@ -168,6 +193,9 @@
         <h2>临场执教控制台</h2>
         <div id="challenge-banner" class="challenge-banner hidden"></div>
         <p id="coach-status" class="panel-note">选择进行中的直播后可执教。</p>
+        <div id="coach-sidecar" class="coach-sidecar" aria-live="polite">
+          <span class="panel-note">己方 Sidecar：暂无数据。</span>
+        </div>
         <fieldset class="coach-controls" id="coach-fields" disabled>
           <div class="btn-row coach-btns">
             <button id="btn-timeout" class="btn-accent">叫暂停</button>

@@ -1,4 +1,5 @@
 import { courtGeometry, drawCourt } from './court.js';
+import { COVERAGE_LABELS, DECISION_LABELS } from './codec.js';
 
 export const ACTION_LABELS = [
   '站位', '慢跑', '冲刺', '运球', '突破', '背打', '掩护', '绕掩护',
@@ -50,6 +51,8 @@ export class CourtRenderer {
     this.header = null;
     this.rosterMap = new Map();
     this.showDebug = false;
+    // Tactical layers (ARCH §10.5): each independently toggleable.
+    this.layers = { cone: true, screen: true, matchup: true, trail: true, gravity: true, pass: true };
     this.fx = [];
     this.prevTick = -1;
     this.prevBallFlags = 0;
@@ -77,7 +80,7 @@ export class CourtRenderer {
     this.renderInterpolated(frame, frame, 0, header, debugFrame, []);
   }
 
-  renderInterpolated(frameA, frameB, alpha, header, debugFrame = null, trail = []) {
+  renderInterpolated(frameA, frameB, alpha, header, debugFrame = null, trail = [], sidecar = null, history = null) {
     if (header !== this.header) this.updateGeometry(header);
     const ctx = this.ctx;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -243,6 +246,62 @@ export class CourtRenderer {
       }
     }
 
+    // Tactical underlays (ARCH §10.5): 1.5 s player trails, own matchups / domino, facing cones.
+    const side = sidecar?.side ?? null;
+    if (this.layers.trail && history && history.length > 1) {
+      for (const item of interpPlayers) {
+        if (!item) continue;
+        for (let k = 0; k < history.length - 1; k += 1) {
+          const q = history[k].players[item.slot];
+          if (!q || q.roster_idx === 0xff) continue;
+          const [qx, qy] = toPx(q.x_mm / 1000, q.y_mm / 1000);
+          const fade = (k + 1) / history.length;
+          ctx.fillStyle = `rgba(${q.roster_idx < 15 ? '96,165,250' : '248,113,113'},${0.08 + 0.22 * fade})`;
+          ctx.beginPath();
+          ctx.arc(qx, qy, Math.max(1.2, 2.6 * fade) * dpr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    if (this.layers.matchup && side !== null) {
+      const other = 1 - side;
+      const identity = sidecar.matchups.every((m, i) => m === i);
+      for (let i = 0; i < 5; i += 1) {
+        const def = interpPlayers[side * 5 + i];
+        const guarded = sidecar.matchups[i];
+        const off = guarded < 5 ? interpPlayers[other * 5 + guarded] : null;
+        if (!def || !off) continue;
+        const [ax, ay] = toPx(def.xm, def.ym);
+        const [bx, by] = toPx(off.xm, off.ym);
+        ctx.strokeStyle = identity ? 'rgba(226,232,240,0.28)' : 'rgba(251,146,60,0.85)';
+        ctx.lineWidth = (identity ? 1 : 2) * dpr;
+        ctx.setLineDash(identity ? [] : [6 * dpr, 4 * dpr]);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+    if (this.layers.cone) {
+      for (const item of interpPlayers) {
+        if (!item) continue;
+        const [px, py] = toPx(item.xm, item.ym);
+        const reach = 1.6 * scale;
+        const half = Math.PI / 4;
+        const home = item.p.roster_idx < 15;
+        const grad = ctx.createRadialGradient(px, py, 0, px, py, reach);
+        grad.addColorStop(0, home ? 'rgba(96,165,250,0.30)' : 'rgba(248,113,113,0.30)');
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.arc(px, py, reach, -(item.ang + half), -(item.ang - half));
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
     // Draw players
     for (const item of interpPlayers) {
       if (!item) continue;
@@ -374,6 +433,85 @@ export class CourtRenderer {
         ctx.fillRect(bx0, by0, barW, 4 * dpr);
         ctx.fillStyle = '#22c55e';
         ctx.fillRect(bx0, by0, barW * (ds.cum_stamina / 100), 4 * dpr);
+      }
+    }
+
+    // Tactical overlays (ARCH §10.5): screen quality, Top-2 pass candidates with intercept
+    // risk, shooter gravity (pass value) and the handler's EPV / last decision blackboard.
+    if (this.layers.screen) {
+      for (const item of interpPlayers) {
+        if (!item || !(item.p.visible_action === 6 || (item.p.public_flags & 0x02) !== 0)) continue;
+        const [px, py] = toPx(item.xm, item.ym);
+        const ownSide = side !== null && (item.p.roster_idx < 15) === (side === 0);
+        const ready = ownSide ? sidecar.screen_ready_ticks : null;
+        ctx.strokeStyle = ready === null ? 'rgba(148,163,184,0.7)' : ready >= 2 ? 'rgba(74,222,128,0.95)' : 'rgba(250,204,21,0.85)';
+        ctx.lineWidth = 2 * dpr;
+        ctx.beginPath();
+        ctx.arc(px, py, Math.max(0.40 * scale, (compact ? 6 : 8) * dpr) + 4 * dpr, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    if (side !== null && sidecar.handler_slot >= 0) {
+      const handler = interpPlayers[side * 5 + sidecar.handler_slot];
+      const baseSlot = side * 5;
+      const targets = [
+        { slot: sidecar.pass1_slot, value: sidecar.pass1_value_centi, risk: sidecar.pass1_intercept_permille, dash: [] },
+        { slot: sidecar.pass2_slot, value: sidecar.pass2_value_centi, risk: sidecar.pass2_intercept_permille, dash: [5 * dpr, 4 * dpr] },
+      ];
+      if (this.layers.gravity) {
+        for (const t of targets) {
+          if (t.slot >= 5) continue;
+          const target = interpPlayers[baseSlot + t.slot];
+          if (!target) continue;
+          const [tx, ty] = toPx(target.xm, target.ym);
+          const rad = Math.max(0.40 * scale, (compact ? 6 : 8) * dpr);
+          ctx.fillStyle = `rgba(250,204,21,${Math.min(0.45, Math.max(0.08, t.value / 200))})`;
+          ctx.beginPath();
+          ctx.arc(tx, ty, rad * (1 + Math.min(1.2, Math.max(0, t.value) / 120)), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      if (this.layers.pass && handler) {
+        const [hx, hy] = toPx(handler.xm, handler.ym);
+        for (const t of targets) {
+          if (t.slot >= 5) continue;
+          const target = interpPlayers[baseSlot + t.slot];
+          if (!target) continue;
+          const [tx, ty] = toPx(target.xm, target.ym);
+          ctx.strokeStyle = 'rgba(250,204,21,0.9)';
+          ctx.lineWidth = 2 * dpr;
+          ctx.setLineDash(t.dash);
+          ctx.beginPath();
+          ctx.moveTo(hx, hy);
+          ctx.lineTo(tx, ty);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          const mx = (hx + tx) / 2;
+          const my = (hy + ty) / 2;
+          const label = `${(t.value / 100).toFixed(2)} · 拦截 ${(t.risk / 10).toFixed(0)}%`;
+          ctx.font = `${(compact ? 10 : 11) * dpr}px system-ui, sans-serif`;
+          const tw = ctx.measureText(label).width + 6 * dpr;
+          ctx.fillStyle = 'rgba(11,16,23,0.78)';
+          ctx.fillRect(mx - tw / 2, my - 8 * dpr, tw, 14 * dpr);
+          ctx.fillStyle = '#fde047';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, mx - tw / 2 + 3 * dpr, my);
+        }
+      }
+      if (handler) {
+        const [hx, hy] = toPx(handler.xm, handler.ym);
+        const decision = sidecar.decision_action >= 0 && sidecar.decision_action < DECISION_LABELS.length ? DECISION_LABELS[sidecar.decision_action] : '—';
+        const coverage = sidecar.observed_coverage < COVERAGE_LABELS.length ? COVERAGE_LABELS[sidecar.observed_coverage] : '—';
+        const label = `${decision} · EPV ${(sidecar.handler_epv_centi / 100).toFixed(2)} · 对方${coverage}${sidecar.screen_ready_ticks >= 2 ? ' · 掩护就位' : ''}`;
+        ctx.font = `${(compact ? 10 : 11) * dpr}px system-ui, sans-serif`;
+        const tw = ctx.measureText(label).width + 8 * dpr;
+        const bx = Math.min(Math.max(hx - tw / 2, 2), w - tw - 2);
+        const by = Math.max(hy - 3.4 * Math.max(0.40 * scale, 8 * dpr) - 16 * dpr, 2);
+        ctx.fillStyle = 'rgba(15,23,42,0.86)';
+        ctx.fillRect(bx, by, tw, 16 * dpr);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, bx + 4 * dpr, by + 8 * dpr);
       }
     }
 

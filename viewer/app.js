@@ -1,4 +1,4 @@
-import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1 } from './codec.js';
+import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
 import { CourtRenderer, PHASE_NAMES } from './renderer.js';
 
 const RULE_NAMES_ZH = { nba: 'NBA · 48 分钟', fiba: 'FIBA · 40 分钟' };
@@ -30,6 +30,8 @@ const state = {
   livePace: 1, replaySpeed: 1, lastDrawnIdx: -1, lastRafMs: 0, ballTrail: [],
   activeChallenge: null, clientReqSeq: 0, latestEvents: [], afterEventSeq: 0, pollTimer: null,
   archiveCache: null, atArchiveEnd: false, seekTimer: null,
+  // Own-side coach sidecars by tick (live 0x03 composites and post-game SCD1 bundles).
+  sidecarByTick: new Map(), narrative: [], narrativeFilter: 'all', bookmarks: [],
 };
 
 function labelOf(dict, key) {
@@ -322,7 +324,9 @@ function drawCurrent() {
       if (state.ballTrail.length > 18) state.ballTrail.shift();
     } else state.ballTrail.length = 0;
   } else state.ballTrail.length = 0;
-  renderer.renderInterpolated(first, second, alpha, state.header, state.debugFrames?.[idx], state.ballTrail);
+  const sidecar = state.sidecarByTick.get(first.tick) ?? null;
+  renderer.renderInterpolated(first, second, alpha, state.header, state.debugFrames?.[idx], state.ballTrail, sidecar, state.frames.slice(Math.max(0, idx - 15), idx + 1));
+  updateCoachSidecar(sidecar);
   if (state.lastDrawnIdx !== idx) {
     state.lastDrawnIdx = idx;
     updateSliderUi(idx);
@@ -629,12 +633,22 @@ function handleLiveTransport(event) {
 }
 
 function handleLivePacket(packet) {
+  // Own-side coach composite (ARCH §10.5): sidecar first, then the 124-byte public frame.
+  if (packet[0] === 0x03) {
+    const { sidecar, frameBytes } = decodeCoachCompositePacket(packet);
+    state.sidecarByTick.set(sidecar.tick, sidecar);
+    ingestFrame(decodePublicFrameV1(frameBytes, state.header.roster_count));
+    return;
+  }
   if (packet[0] === 0x01) {
     state.header = decodeHps1Header(packet.subarray(1));
     return;
   }
   if (packet[0] !== 0x02) return;
-  const frame = decodePublicFrameV1(packet.subarray(1), state.header.roster_count);
+  ingestFrame(decodePublicFrameV1(packet.subarray(1), state.header.roster_count));
+}
+
+function ingestFrame(frame) {
   if (state.frames.length && frame.tick <= state.frames.at(-1).tick) return;
   state.frames.push(frame);
   if (state.frames.length > LIVE_FRAME_LIMIT + 100) {
@@ -658,6 +672,13 @@ async function refreshSimDetails(selection, first = false) {
     const sim = await apiJson(base, { signal });
     if (signal.aborted) return;
     state.sim = sim;
+    // Narrative segments exist for finished matches only; bookmarks follow the selection.
+    loadBookmarks();
+    if (sim.lifecycle === 'finished' && sim.kind !== 'batch_fast') void loadNarrative();
+    else {
+      state.narrative = [];
+      emptyHint('narrative-list', '叙述复盘在比赛结束后可用。');
+    }
     if (!state.ready && liveRunning() && !state.ws) applyLivePlayback(Boolean(sim.playback_paused), sim.last_tick);
     if (sim.lifecycle === 'finished' && sim.kind !== 'batch_fast' && sim.published_artifact_uri && !state.archived) {
       const tick = state.frames[Math.floor(state.playhead)]?.tick ?? 0;
@@ -732,6 +753,18 @@ async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').ch
     state.header = decoded.header;
     state.frames = decoded.frames;
     state.debugFrames = decoded.debugFrames;
+    // Own-side sidecars for this window come from the post-game SCD1 bundle (coaches only).
+    state.sidecarByTick.clear();
+    if (debug && state.auth?.role && state.auth.role !== 'spectator') {
+      try {
+        const scRes = await apiFetch(`${simPath()}/frames?stream=coach&format=raw&from_tick=${start}&to_tick=${end}`, { signal: task.signal });
+        if (task.signal.aborted || state.selection !== selection) return;
+        for (const sc of decodeSidecarBundle(new Uint8Array(await scRes.arrayBuffer()))) state.sidecarByTick.set(sc.tick, sc);
+      } catch (error) {
+        if (task.signal.aborted) return;
+        setNotice(`己方 Sidecar 读取失败：${error.message}`, true);
+      }
+    }
     renderer.showDebug = debug;
     $('chk-debug').checked = debug;
     state.liveFollow = false;
@@ -866,6 +899,149 @@ $('tick-slider').oninput = (event) => {
 $('chk-debug').onchange = (event) => {
   void seekArchive(state.frames[Math.floor(state.playhead)].tick, state.paused, event.target.checked);
 };
+for (const id of ['lyr-cone', 'lyr-screen', 'lyr-matchup', 'lyr-trail', 'lyr-gravity', 'lyr-pass']) {
+  $(id).onchange = (event) => {
+    renderer.layers[id.slice(4)] = event.target.checked;
+    state.lastDrawnIdx = -1;
+    drawCurrent();
+  };
+}
+$('narr-filter').onchange = (event) => {
+  state.narrativeFilter = event.target.value;
+  renderNarrative();
+};
+$('btn-bookmark').onclick = () => {
+  const frame = state.frames[Math.floor(state.playhead)];
+  if (!frame) return;
+  addBookmark(frame.tick);
+};
+
+/// Own-side coach sidecar read-out under the coach controls (spectators see a notice instead).
+function updateCoachSidecar(sidecar) {
+  const box = $('coach-sidecar');
+  if (!box) return;
+  if (state.auth?.role === 'spectator') {
+    box.replaceChildren(element('span', '观战者无法查看己方 Sidecar（仅己方教练实时可见）。', 'panel-note'));
+    return;
+  }
+  if (!sidecar) {
+    box.replaceChildren(element('span', state.frames.length ? '本拍无己方 Sidecar（直播连接后或完赛勾选复盘叠加层后可用）。' : '暂无数据。', 'panel-note'));
+    return;
+  }
+  const decision = DECISION_LABELS[sidecar.decision_action] ?? '—';
+  const coverage = sidecar.observed_coverage < COVERAGE_LABELS.length ? COVERAGE_LABELS[sidecar.observed_coverage] : '—';
+  const passText = (slot, value, risk) => (slot >= 5 ? '无' : `槽位 ${slot} · 价值 ${(value / 100).toFixed(2)} · 拦截 ${(risk / 10).toFixed(0)}%`);
+  box.replaceChildren(
+    element('div', [
+      element('span', `拍 ${sidecar.tick} · 回合 #${sidecar.possession_id} · 持球槽位 ${sidecar.handler_slot < 0 ? '无' : sidecar.handler_slot}`),
+      element('span', `最近决策：${decision}（拍 ${sidecar.decision_tick}）· EPV ${(sidecar.handler_epv_centi / 100).toFixed(2)}`),
+      element('span', `对方覆盖：${coverage} · 掩护就位 ${sidecar.screen_ready_ticks} 拍 · 单打窗口 ${sidecar.switch_iso_ticks_left} 拍 · 战术阶段 ${sidecar.play_phase_idx}`),
+      element('span', `传球候选 1：${passText(sidecar.pass1_slot, sidecar.pass1_value_centi, sidecar.pass1_intercept_permille)}`),
+      element('span', `传球候选 2：${passText(sidecar.pass2_slot, sidecar.pass2_value_centi, sidecar.pass2_intercept_permille)}`),
+      element('span', `己方对位（防守槽→进攻槽）：${sidecar.matchups.join(' / ')}`),
+    ], 'sidecar-grid'),
+  );
+}
+
+/// Post-game narrative segments (ARCH §10.5) with possession / dead-ball / coverage / EPV filters.
+async function loadNarrative() {
+  state.narrative = [];
+  renderNarrative();
+  if (!state.sim || state.sim.kind === 'batch_fast') return;
+  try {
+    const data = await apiJson(`${simPath()}/narrative`, { signal: AbortSignal.timeout(15000) });
+    if (state.sim && data.sim_id === state.sim.sim_id) {
+      state.narrative = data.segments ?? [];
+      renderNarrative();
+    }
+  } catch (error) {
+    emptyHint('narrative-list', `叙述复盘不可用：${error.message}`);
+  }
+}
+
+function renderNarrative() {
+  const list = $('narrative-list');
+  if (!list) return;
+  const filter = state.narrativeFilter;
+  const fmtClock = (seg) => {
+    const q = seg.quarter <= 4 ? `Q${seg.quarter}` : `OT${seg.quarter - 4}`;
+    const mins = Math.floor(seg.game_clock_ds / 600);
+    const secs = Math.floor((seg.game_clock_ds % 600) / 10);
+    return `${q} ${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+  const items = [];
+  if (filter === 'screen' || filter === 'epv') {
+    const own = state.auth?.role === 'away' ? 1 : 0;
+    for (const sc of [...state.sidecarByTick.values()].sort((a, b) => a.tick - b.tick)) {
+      if (sc.side !== own) continue;
+      if (filter === 'screen' ? sc.screen_ready_ticks < 2 : sc.handler_epv_centi < 100) continue;
+      items.push(element('button', [
+        element('span', `拍 ${sc.tick}${filter === 'screen' ? ' · 掩护就位' : ` · EPV ${(sc.handler_epv_centi / 100).toFixed(2)}`}${sc.observed_coverage < COVERAGE_LABELS.length ? ` · ${COVERAGE_LABELS[sc.observed_coverage]}` : ''}`, 'pbp-meta'),
+      ], 'pbp-item narrative-jump'));
+      items.at(-1).onclick = () => void seekArchive(sc.tick, true, $('chk-debug').checked);
+    }
+  } else {
+    for (const seg of state.narrative) {
+      // A dead-ball segment belongs to the side that restarted play after it.
+      if (filter === 'home' && seg.possession_side !== 0) continue;
+      if (filter === 'away' && seg.possession_side !== 1) continue;
+      if (filter === 'deadball' && seg.kind !== 'DeadBall') continue;
+      items.push(element('button', [
+        element('span', `#${seg.index} · ${fmtClock(seg)} · 拍 ${seg.start_tick}–${seg.end_tick} · ${seg.kind === 'DeadBall' ? '死球' : '回合'}`, 'pbp-meta'),
+        seg.summary,
+      ], 'pbp-item narrative-jump'));
+      items.at(-1).onclick = () => void seekArchive(seg.start_tick, true, $('chk-debug').checked);
+    }
+  }
+  if (!items.length) {
+    emptyHint('narrative-list', state.narrative.length || state.sidecarByTick.size ? '当前筛选没有匹配的段落。' : '暂无叙述复盘。');
+    return;
+  }
+  list.replaceChildren(...items);
+}
+
+function bookmarkKey() {
+  return `hoops.bookmarks.${state.sim?.sim_id ?? ''}`;
+}
+
+function loadBookmarks() {
+  try {
+    state.bookmarks = JSON.parse(window.localStorage.getItem(bookmarkKey()) ?? '[]');
+  } catch {
+    state.bookmarks = [];
+  }
+  renderBookmarks();
+}
+
+function addBookmark(tick) {
+  if (!state.bookmarks.some((b) => b.tick === tick)) {
+    state.bookmarks.push({ tick, label: `拍 ${tick}` });
+    state.bookmarks.sort((a, b) => a.tick - b.tick);
+    window.localStorage.setItem(bookmarkKey(), JSON.stringify(state.bookmarks));
+  }
+  renderBookmarks();
+}
+
+function renderBookmarks() {
+  const list = $('bookmark-list');
+  if (!list) return;
+  if (!state.bookmarks.length) {
+    emptyHint('bookmark-list', '尚无书签；在时间轴上定位后点击“收藏本拍”。');
+    return;
+  }
+  const items = state.bookmarks.map((b) => {
+    const jump = element('button', [element('span', b.label, 'pbp-meta')], 'pbp-item bookmark-jump');
+    jump.onclick = () => void seekArchive(b.tick, true, $('chk-debug').checked);
+    const remove = element('button', ['删除'], 'btn-secondary bookmark-remove');
+    remove.onclick = () => {
+      state.bookmarks = state.bookmarks.filter((x) => x.tick !== b.tick);
+      window.localStorage.setItem(bookmarkKey(), JSON.stringify(state.bookmarks));
+      renderBookmarks();
+    };
+    return element('div', [jump, remove], 'bookmark-row');
+  });
+  list.replaceChildren(...items);
+}
 
 $('role-select').onchange = async (event) => {
   const role = event.target.value;
@@ -883,6 +1059,9 @@ $('role-select').onchange = async (event) => {
     if (liveRunning()) connectLiveWs(state.selection);
     const roleLabel = event.target.selectedOptions[0].textContent;
     setNotice(`已切换为${roleLabel}。`);
+    // Re-render so the coach sidecar read-out reflects the new role immediately.
+    state.lastDrawnIdx = -1;
+    drawCurrent();
   } catch (error) {
     event.target.value = state.auth.role;
     setNotice(`切换身份失败：${error.message}`, true);

@@ -1403,6 +1403,7 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
 
   const allFrames = [];
   const allEvents = [];
+  const allSidecars = [];
   for (const entry of seekIndex) {
     const start = entry.file_offset;
     const end = start + entry.chunk_bytes;
@@ -1414,7 +1415,7 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
       throw new DecodeError('InvalidMagic', 'expected HCK1 chunk magic');
     }
     const cver = cr.readU16();
-    if (cver !== 1) {
+    if (cver !== 1 && cver !== 2) {
       throw new DecodeError('UnsupportedVersion', `unsupported chunk version ${cver}`, {
         version: cver,
       });
@@ -1435,14 +1436,41 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
     }
     const zlen = cr.readU32();
     const payload = cr.readBytes(zlen);
+    const needZstd = (f) => {
+      if (typeof decompressZstd !== 'function') {
+        throw new DecodeError('ZstdUnavailable', 'decompressZstd function required for compressed HCK1');
+      }
+      return toU8(decompressZstd(payload, f));
+    };
+    // Version 2: own-side coach sidecar section after the frame/event payload (ARCH §10.5).
+    let chunkSidecars = [];
+    if (cver === 2) {
+      const homeCount = cr.readU16();
+      const awayCount = cr.readU16();
+      const scRawLen = cr.readU32();
+      if (scRawLen > MAX_CHUNK_UNCOMPRESSED_BYTES) {
+        throw new DecodeError('ChunkPayloadTooLarge', `sidecar raw_len ${scRawLen} exceeds ceiling`);
+      }
+      const scZlen = cr.readU32();
+      const scPayload = cr.readBytes(scZlen);
+      const scRaw = (flags & 1) !== 0 ? toU8(decompressZstd(scPayload, scRawLen)) : scPayload;
+      const expected = (homeCount + awayCount) * SELF_COACH_SIDECAR_BYTES;
+      if (scRaw.length !== expected) {
+        throw new DecodeError('UnexpectedEof', `sidecar section ${scRaw.length} bytes, expected ${expected}`);
+      }
+      for (let i = 0; i < homeCount + awayCount; i++) {
+        const rec = decodeSelfCoachSidecarV1(scRaw.subarray(i * SELF_COACH_SIDECAR_BYTES, (i + 1) * SELF_COACH_SIDECAR_BYTES));
+        if (rec.side !== (i < homeCount ? 0 : 1)) {
+          throw new DecodeError('NonZeroPadding', `sidecar ${i} has side ${rec.side}`);
+        }
+        chunkSidecars.push(rec);
+      }
+    }
     cr.ensureEof();
 
     let raw;
     if ((flags & 1) !== 0) {
-      if (typeof decompressZstd !== 'function') {
-        throw new DecodeError('ZstdUnavailable', 'decompressZstd function required for compressed HCK1');
-      }
-      raw = toU8(decompressZstd(payload, rawLen));
+      raw = needZstd(rawLen);
     } else {
       raw = payload;
     }
@@ -1455,6 +1483,7 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
     );
     allFrames.push(...frames);
     allEvents.push(...events);
+    allSidecars.push(...chunkSidecars);
   }
 
   let prevSeq = 0;
@@ -1465,5 +1494,78 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
     prevSeq = ev.event_seq;
   }
 
-  return { header, frames: allFrames, events: allEvents, seek_index: seekIndex };
+  return { header, frames: allFrames, events: allEvents, seek_index: seekIndex, sidecars: allSidecars };
+}
+
+// ---- Own-side coach sidecar (ARCH §10.5) -----------------------------------------
+
+export const SELF_COACH_SIDECAR_BYTES = 45;
+// `0x03 || sidecar (45 B) || PublicFrameV1 (124 B)`
+export const COACH_COMPOSITE_BYTES = 1 + SELF_COACH_SIDECAR_BYTES + PUBLIC_FRAME_BYTES;
+export const COVERAGE_LABELS = ['沉退', '高位施压', '夹击', '换防', '拒绝掩护'];
+export const DECISION_LABELS = ['持球', '传球', '出手', '突破', '中枢步', '跟随战术', '假投'];
+
+// Fixed 45-byte little-endian `SelfCoachFrameSidecar`; rejects non-zero reserved bytes.
+export function decodeSelfCoachSidecarV1(input) {
+  const r = input instanceof CanonicalReader ? input : new CanonicalReader(input);
+  const tick = r.readU32();
+  const side = r.readU8();
+  const handler_slot = r.readI8();
+  const decision_action = r.readU8();
+  const handler_epv_centi = r.readI16();
+  const pass1_slot = r.readU8();
+  const pass1_value_centi = r.readI16();
+  const pass1_intercept_permille = r.readU16();
+  const pass2_slot = r.readU8();
+  const pass2_value_centi = r.readI16();
+  const pass2_intercept_permille = r.readU16();
+  const matchups = [r.readU8(), r.readU8(), r.readU8(), r.readU8(), r.readU8()];
+  const screen_ready_ticks = r.readU8();
+  const switch_iso_ticks_left = r.readU8();
+  const observed_coverage = r.readU8();
+  const play_phase_idx = r.readU8();
+  const possession_id = r.readU32();
+  const decision_tick = r.readU32();
+  const reserved = r.readBytes(9);
+  for (const b of reserved) {
+    if (b !== 0) throw new DecodeError('NonZeroPadding', 'sidecar reserved byte non-zero');
+  }
+  r.ensureEof();
+  return {
+    tick, side, handler_slot, decision_action, handler_epv_centi,
+    pass1_slot, pass1_value_centi, pass1_intercept_permille,
+    pass2_slot, pass2_value_centi, pass2_intercept_permille,
+    matchups, screen_ready_ticks, switch_iso_ticks_left, observed_coverage,
+    play_phase_idx, possession_id, decision_tick,
+  };
+}
+
+// Live coach composite packet: the own-side sidecar plus its public frame bytes.
+export function decodeCoachCompositePacket(packet) {
+  const bytes = toU8(packet);
+  if (bytes[0] !== 0x03 || bytes.length !== COACH_COMPOSITE_BYTES) {
+    throw new DecodeError('InvalidMagic', `expected 0x03 composite of ${COACH_COMPOSITE_BYTES} bytes, got ${bytes.length}`);
+  }
+  return {
+    sidecar: decodeSelfCoachSidecarV1(bytes.subarray(1, 1 + SELF_COACH_SIDECAR_BYTES)),
+    frameBytes: bytes.subarray(1 + SELF_COACH_SIDECAR_BYTES),
+  };
+}
+
+// Post-game `SCD1` raw sidecar bundle: magic, u32 count, then 45-byte records.
+export function decodeSidecarBundle(input) {
+  const bytes = toU8(input);
+  if (asciiDecoder.decode(bytes.subarray(0, 4)) !== 'SCD1') {
+    throw new DecodeError('InvalidMagic', 'expected SCD1 sidecar bundle');
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = dv.getUint32(4, true);
+  if (bytes.length !== 8 + count * SELF_COACH_SIDECAR_BYTES) {
+    throw new DecodeError('UnexpectedEof', `sidecar bundle truncated: ${bytes.length} bytes for ${count} records`);
+  }
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    out.push(decodeSelfCoachSidecarV1(bytes.subarray(8 + i * SELF_COACH_SIDECAR_BYTES, 8 + (i + 1) * SELF_COACH_SIDECAR_BYTES)));
+  }
+  return out;
 }
