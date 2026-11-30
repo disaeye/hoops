@@ -1622,7 +1622,7 @@ fn double_on_catch_sends_a_second_defender_at_a_catch_above_the_break() {
     let dx = f64::from(target.0) / 100.0 - spot.0;
     let dy = f64::from(target.1) / 100.0 - spot.1;
     assert!(
-        (dx * dx + dy * dy).sqrt() < 1.2,
+        libm::sqrt(dx * dx + dy * dy) < 1.2,
         "trap target {target:?} must sit at the ball {spot:?}"
     );
     assert!(
@@ -1657,7 +1657,7 @@ fn sideline_trap_commits_a_second_defender_when_the_handler_is_pinned_to_the_sid
     let dx = f64::from(target.0) / 100.0 - spot.0;
     let dy = f64::from(target.1) / 100.0 - spot.1;
     assert!(
-        (dx * dx + dy * dy).sqrt() < 1.2,
+        libm::sqrt(dx * dx + dy * dy) < 1.2,
         "trap target {target:?} must sit at the ball {spot:?}"
     );
     assert!(
@@ -1904,7 +1904,7 @@ fn per_opp_sag_pulls_the_targets_defender_toward_the_paint() {
     let (target, three) = pick_target();
     let (with_xy, with_flag) = scene(target, true);
     let (without_xy, without_flag) = scene(target, false);
-    let to_paint = |xy: (f64, f64)| ((xy.0 - PROTECT_X).powi(2) + xy.1.powi(2)).sqrt();
+    let to_paint = |xy: (f64, f64)| libm::sqrt((xy.0 - PROTECT_X).powi(2) + xy.1.powi(2));
     assert!(
         with_flag,
         "the per-opponent sag must raise the SagOff flag on the target's defender"

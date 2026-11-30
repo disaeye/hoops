@@ -12,6 +12,10 @@ libm = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 
+[lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
 [dev-dependencies]
 serde_json = { workspace = true }
 hex = { workspace = true }
