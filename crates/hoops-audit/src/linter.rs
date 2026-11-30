@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use hoops_core::physics::CourtGeometry;
 use hoops_core::{
-    step_with_batch_ai, BallState, GamePhase, GameRecordEventPayload, MatchInitSpecV1,
+    step_with_batch_ai, BallState, GamePhase, GameRecordEventPayload, MatchInitSpecV2,
     ReplayManifest, SimulationEngine, StepStatus, VecSimSink,
 };
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ pub struct LintReport {
     pub passed: bool,
 }
 
-pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<LintReport, String> {
+pub fn lint_match(spec: &MatchInitSpecV2, max_ticks: Option<usize>) -> Result<LintReport, String> {
     let mut sink = VecSimSink::default();
     let mut eng = SimulationEngine::new(spec, &mut sink).map_err(|e| format!("{e}"))?;
     let mut cmds = Vec::new();
@@ -110,7 +110,10 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
     for f in &sink.public_frames {
         for p in &f.players {
             if p.roster_idx != 0xFF
-                && (p.x_mm < min_x_mm || p.x_mm > max_x_mm || p.y_mm < min_y_mm || p.y_mm > max_y_mm)
+                && (p.x_mm < min_x_mm
+                    || p.x_mm > max_x_mm
+                    || p.y_mm < min_y_mm
+                    || p.y_mm > max_y_mm)
             {
                 violations.push(LintViolation {
                     tick: f.tick,
@@ -158,8 +161,14 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
                     });
                 }
             }
-            let h_cnt = f.players[0..5].iter().filter(|p| p.roster_idx != 0xFF).count() as u32;
-            let a_cnt = f.players[5..10].iter().filter(|p| p.roster_idx != 0xFF).count() as u32;
+            let h_cnt = f.players[0..5]
+                .iter()
+                .filter(|p| p.roster_idx != 0xFF)
+                .count() as u32;
+            let a_cnt = f.players[5..10]
+                .iter()
+                .filter(|p| p.roster_idx != 0xFF)
+                .count() as u32;
             if h_cnt != 5 || a_cnt != 5 {
                 all_ticked_5v5 = false;
             }
@@ -197,7 +206,10 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
             let s = f.ball_owner_slot as usize;
             if s < 10 && f.players[s].roster_idx != 0xFF {
                 let hp = &f.players[s];
-                if (hp.x_mm as i32).abs() > half_l_mm || (hp.y_mm as i32).abs() > half_w_mm {
+                if hp.public_flags & 0x04 == 0
+                    && ((i32::from(hp.x_mm)).abs() > half_l_mm
+                        || (i32::from(hp.y_mm)).abs() > half_w_mm)
+                {
                     violations.push(LintViolation {
                         tick: f.tick,
                         category: "LiveBallHandlerOOB".to_owned(),
@@ -236,13 +248,13 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
                 && pf.ball_owner_slot >= 0
             {
                 let s = pf.ball_owner_slot as usize;
-                if s < 10 && pf.players[s].roster_idx != 0xFF {
-                    let ip = &pf.players[s];
-                    if (ip.x_mm as i32).abs() <= half_l_mm - 50
-                        && (ip.y_mm as i32).abs() <= half_w_mm - 50
+                if s < 10 && f.players[s].roster_idx != 0xFF {
+                    let ip = &f.players[s];
+                    if i32::from(ip.x_mm).abs() <= half_l_mm - 50
+                        && i32::from(ip.y_mm).abs() <= half_w_mm - 50
                     {
                         violations.push(LintViolation {
-                            tick: pf.tick,
+                            tick: f.tick,
                             category: "InboundFromInbounds".to_owned(),
                             message: format!(
                                 "inbounder roster {} released inbound pass from inbounds ({}, {})",
@@ -256,7 +268,9 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
 
         // 4. ReboundTeleport
         if let Some(pf) = prev_frame {
-            if pf.game_phase == scramble_phase && f.game_phase == live_phase && f.ball_owner_slot >= 0
+            if pf.game_phase == scramble_phase
+                && f.game_phase == live_phase
+                && f.ball_owner_slot >= 0
             {
                 let dx = (f.ball_x_mm as i32) - (pf.ball_x_mm as i32);
                 let dy = (f.ball_y_mm as i32) - (pf.ball_y_mm as i32);
@@ -274,13 +288,19 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
         }
 
         // 5. BackcourtViolationMissed
-        if f.game_phase != live_phase || f.possession_side > 1 || f.possession_side != last_poss_side
+        if f.game_phase != live_phase
+            || f.possession_side > 1
+            || f.possession_side != last_poss_side
         {
             last_poss_side = f.possession_side;
             saw_frontcourt = false;
         }
         if f.game_phase == live_phase && f.possession_side <= 1 {
-            let attack_dir = if f.possession_side == 0 { 1_i32 } else { -1_i32 };
+            let attack_dir = if f.possession_side == 0 {
+                1_i32
+            } else {
+                -1_i32
+            };
             if f.ball_owner_slot >= 0 {
                 let s = f.ball_owner_slot as usize;
                 if s < 10 && f.players[s].roster_idx != 0xFF {
@@ -369,7 +389,8 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
     for q in 1..q_cur {
         expected_elapsed_clock_ds += full_ds_for_q(q);
     }
-    expected_elapsed_clock_ds += full_ds_for_q(q_cur).saturating_sub(eng.state.game_clock_ds as u32);
+    expected_elapsed_clock_ds +=
+        full_ds_for_q(q_cur).saturating_sub(eng.state.game_clock_ds as u32);
 
     let actual_team_court_ds = [
         eng.state.players[0..15]
@@ -384,13 +405,15 @@ pub fn lint_match(spec: &MatchInitSpecV1, max_ticks: Option<usize>) -> Result<Li
 
     for side in 0..2 {
         let side_name = if side == 0 { "home" } else { "away" };
-        if actual_team_court_ds[side] != frame_ticked_team_ds[side] {
+        let expected_frame_court_ds =
+            (frame_ticked_team_ds[side] as i64).saturating_add(clock_adj_team_delta_ds[side]);
+        if actual_team_court_ds[side] as i64 != expected_frame_court_ds {
             violations.push(LintViolation {
                 tick: eng.state.sim_tick,
                 category: "CourtTimeMismatch".to_owned(),
                 message: format!(
-                    "{side_name} court_time_live_ds sum {} != frame bit5 active sum {}",
-                    actual_team_court_ds[side], frame_ticked_team_ds[side]
+                    "{side_name} court_time_live_ds sum {} != frame bit5 active sum {} after clock adjustments {}",
+                    actual_team_court_ds[side], frame_ticked_team_ds[side], clock_adj_team_delta_ds[side]
                 ),
             });
         }

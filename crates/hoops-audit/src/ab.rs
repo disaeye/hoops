@@ -1,5 +1,7 @@
-use hoops_core::{sha256_bytes, GameEndReason, MatchInitSpecV1, NullSimSink, SimulationEngine, StepStatus};
 use hoops_core::step_with_batch_ai;
+use hoops_core::{
+    sha256_bytes, GameEndReason, MatchInitSpecV2, NullSimSink, SimulationEngine, StepStatus,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +32,7 @@ pub struct AbComparisonReport {
     pub ci95_high: f64,
 }
 
-fn eval_single_margin(spec: &MatchInitSpecV1, seed: u64, max_ticks: usize) -> (f64, bool) {
+fn eval_single_margin(spec: &MatchInitSpecV2, seed: u64, max_ticks: usize) -> (f64, bool) {
     let mut s = spec.clone();
     s.seed = seed;
     s.state_hash_mode = hoops_core::StateHashMode::Disabled;
@@ -50,8 +52,8 @@ fn eval_single_margin(spec: &MatchInitSpecV1, seed: u64, max_ticks: usize) -> (f
 }
 
 pub fn run_paired_ab(
-    spec_a: &MatchInitSpecV1,
-    spec_b: &MatchInitSpecV1,
+    spec_a: &MatchInitSpecV2,
+    spec_b: &MatchInitSpecV2,
     games: usize,
     exp_id: u64,
     max_ticks: usize,
@@ -68,16 +70,30 @@ pub fn run_paired_ab(
             let seed = u64::from_le_bytes(h[..8].try_into().unwrap());
             let (diff_a, completed_a) = eval_single_margin(spec_a, seed, max_ticks);
             let (diff_b, completed_b) = eval_single_margin(spec_b, seed, max_ticks);
-            AbGameResult { seed, diff_a, diff_b, both_completed: completed_a && completed_b }
+            AbGameResult {
+                seed,
+                diff_a,
+                diff_b,
+                both_completed: completed_a && completed_b,
+            }
         })
         .collect();
     let completed_pairs = pairs.iter().filter(|pair| pair.both_completed).count();
-    let deltas: Vec<_> = pairs.iter().filter(|pair| pair.both_completed)
-        .map(|pair| pair.diff_b - pair.diff_a).collect();
+    let deltas: Vec<_> = pairs
+        .iter()
+        .filter(|pair| pair.both_completed)
+        .map(|pair| pair.diff_b - pair.diff_a)
+        .collect();
     if deltas.is_empty() {
         return AbComparisonReport {
-            exp_id, base_seed, games, completed_pairs, pairs,
-            mean_delta_margin: 0.0, ci95_low: 0.0, ci95_high: 0.0,
+            exp_id,
+            base_seed,
+            games,
+            completed_pairs,
+            pairs,
+            mean_delta_margin: 0.0,
+            ci95_low: 0.0,
+            ci95_high: 0.0,
         };
     }
     let n = deltas.len() as f64;

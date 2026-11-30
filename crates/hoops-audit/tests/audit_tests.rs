@@ -38,7 +38,10 @@ fn test_audit_linter_bisect_ab_and_realism() {
 
     let calibration = run_calibration_check(&spec_a, 11, 1, 600);
     assert!(!calibration.within_targets);
-    assert!(calibration.failed_checks.iter().any(|reason| reason == "completed_games=0/1"));
+    assert!(calibration
+        .failed_checks
+        .iter()
+        .any(|reason| reason == "completed_games=0/1"));
 
     let realism = evaluate_realism_batch(&spec_a, 2, 77, 1500);
     assert_eq!(realism.games, 2);
@@ -46,7 +49,10 @@ fn test_audit_linter_bisect_ab_and_realism() {
     assert!(realism.avg_fga_per_team > 0.0);
 
     // Deterministic split bucketing
-    assert_eq!(assign_split_bucket("0022300001", 11), assign_split_bucket("0022300001", 11));
+    assert_eq!(
+        assign_split_bucket("0022300001", 11),
+        assign_split_bucket("0022300001", 11)
+    );
 
     // Hash trace bisect exact binary search
     let mk_trace = |diverge_tick: Option<u32>| -> HashTraceV1 {
@@ -90,16 +96,24 @@ fn test_audit_linter_bisect_ab_and_realism() {
 #[test]
 fn paired_complete_games_expose_effect_of_pace_below_75() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
-    let baseline = bundle.build_match_init_spec(
-        "nba", "mile_high_hub", "twin_towers_grit", 42, StateHashMode::Disabled,
-    ).unwrap();
+    let baseline = bundle
+        .build_match_init_spec(
+            "nba",
+            "mile_high_hub",
+            "twin_towers_grit",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
     assert_eq!(baseline.home_team.tactics.pace, 56);
     let mut faster = baseline.clone();
     faster.home_team.tactics.pace = 70;
     let report = run_paired_ab(&baseline, &faster, 2, 11, MAX_SIM_TICKS as usize);
     assert_eq!(report.completed_pairs, 2);
     assert!(report.pairs.iter().any(|pair| pair.diff_a != pair.diff_b));
-    assert!(report.ci95_low <= report.mean_delta_margin && report.mean_delta_margin <= report.ci95_high);
+    assert!(
+        report.ci95_low <= report.mean_delta_margin && report.mean_delta_margin <= report.ci95_high
+    );
     let identity = run_paired_ab(&baseline, &baseline, 2, 11, MAX_SIM_TICKS as usize);
     for (change, control) in report.pairs.iter().zip(identity.pairs) {
         assert_eq!(control.seed, change.seed);
