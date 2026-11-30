@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 
-/// Frozen 113-field / 153-scalar `EngineTunables` (§2.4).
+/// Frozen 117-field / 173-scalar `EngineTunables` (§2.4).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EngineTunables {
     pub tunables_schema_version: u16,
@@ -118,17 +118,96 @@ pub struct EngineTunables {
     pub intentional_foul_deficit_min_max: [u8; 2],
     pub intentional_foul_clock_margin_ds: u16,
     pub foul_up_three_max_clock_ds: u16,
+    /// 运动学各向异性：[横移速度比, 后退速度比, 横移加速度比, 后退加速度比, 朝向角速度 rad/s, 恢复期转向惩罚]
+    #[serde(default = "default_locomotion_params")]
+    pub locomotion_params: [f64; 6],
+    /// 接触力学：[恢复拍数上限, 肩部交互展宽上限 m, 卡位扇区半角 rad, 背打锚定 inv_mass 比, 骑髋截断拍数, 每拍背打推力 m/s]
+    #[serde(default = "default_contact_params")]
+    pub contact_params: [f64; 6],
+    /// 投篮前摇：[上篮前摇拍数, 扣篮前摇拍数, 假动作拍数, 防守起跳距离 m, 合球惯性减速度 m/s²]
+    #[serde(default = "default_shot_windup_params")]
+    pub shot_windup_params: [f64; 5],
+    /// 球地面参数：[法向恢复系数, 切向保留比, 滚动减速度 m/s²]
+    #[serde(default = "default_ball_ground_params")]
+    pub ball_ground_params: [f64; 3],
 }
 
 impl EngineTunables {
-    pub const FIELD_COUNT: usize = 113;
-    pub const SCALAR_COUNT: usize = 153;
+    pub const FIELD_COUNT: usize = 117;
+    pub const SCALAR_COUNT: usize = 173;
+    /// Canonical wire revision that carries the four physics parameter arrays.
+    ///
+    /// Revision 1 predates those arrays: its canonical payload ends after
+    /// `foul_up_three_max_clock_ds`, and revision 1 payloads are read back with the
+    /// documented default arrays so pre-existing archives stay loadable.
+    pub const WIRE_V2: u16 = 2;
+
+    /// Upgrade a legacy (revision 1) tunables record to the current wire revision.
+    pub fn upgrade_wire_version(&mut self) {
+        if self.tunables_schema_version < Self::WIRE_V2 {
+            self.tunables_schema_version = Self::WIRE_V2;
+        }
+    }
+
+    /// Whether the V2 physics controls remain within bounded, physically meaningful
+    /// ranges required by the deterministic 10 Hz movement and projectile solvers.
+    pub fn physics_parameters_are_safe(&self) -> bool {
+        let in_range =
+            |value: f64, min: f64, max: f64| value.is_finite() && (min..=max).contains(&value);
+        let integer_in_range =
+            |value: f64, min: f64, max: f64| in_range(value, min, max) && value.fract() == 0.0;
+        let locomotion = self.locomotion_params;
+        let contact = self.contact_params;
+        let windup = self.shot_windup_params;
+        let ground = self.ball_ground_params;
+
+        in_range(locomotion[0], 0.1, 1.5)
+            && in_range(locomotion[1], 0.1, 1.5)
+            && in_range(locomotion[2], 0.1, 2.0)
+            && in_range(locomotion[3], 0.1, 2.0)
+            && in_range(locomotion[4], 0.1, 12.0)
+            && in_range(locomotion[5], 0.0, 1.0)
+            && integer_in_range(contact[0], 0.0, 10.0)
+            && in_range(contact[1], 0.0, 0.75)
+            && in_range(contact[2], 0.0, core::f64::consts::PI)
+            && in_range(contact[3], 0.0, 1.0)
+            && integer_in_range(contact[4], 0.0, 20.0)
+            && in_range(contact[5], 0.0, 2.0)
+            && integer_in_range(windup[0], 0.0, 20.0)
+            && integer_in_range(windup[1], 0.0, 20.0)
+            && integer_in_range(windup[2], 0.0, 20.0)
+            && in_range(windup[3], 0.0, 3.5)
+            && in_range(windup[4], 0.0, 20.0)
+            && in_range(ground[0], 0.0, 1.0)
+            && in_range(ground[1], 0.0, 1.0)
+            && in_range(ground[2], 0.0, 20.0)
+    }
+}
+
+/// Default locomotion anisotropy (revision 1 payloads carry no arrays).
+pub fn default_locomotion_params() -> [f64; 6] {
+    [0.84, 0.70, 0.80, 0.62, 4.5, 0.65]
+}
+
+/// Default contact mechanics (revision 1 payloads carry no arrays).
+pub fn default_contact_params() -> [f64; 6] {
+    [6.0, 0.14, 1.15, 0.55, 8.0, 0.30]
+}
+
+/// Default shot wind-up timing (revision 1 payloads carry no arrays).
+pub fn default_shot_windup_params() -> [f64; 5] {
+    [2.0, 3.0, 3.0, 1.30, 9.0]
+}
+
+/// Default ball ground response (revision 1 payloads carry no arrays).
+pub fn default_ball_ground_params() -> [f64; 3] {
+    [0.62, 0.80, 4.0]
 }
 
 impl Default for EngineTunables {
     fn default() -> Self {
         Self {
-            tunables_schema_version: 1,
+            tunables_schema_version: EngineTunables::WIRE_V2,
             max_offball_speed_min_max_m_s: [6.8, 8.4],
             burst_drain_speed_trigger_u: 0.72,
             burst_drain_speed_offset_u: 0.55,
@@ -241,6 +320,10 @@ impl Default for EngineTunables {
             intentional_foul_deficit_min_max: [1, 8],
             intentional_foul_clock_margin_ds: 40,
             foul_up_three_max_clock_ds: 60,
+            locomotion_params: default_locomotion_params(),
+            contact_params: default_contact_params(),
+            shot_windup_params: default_shot_windup_params(),
+            ball_ground_params: default_ball_ground_params(),
         }
     }
 }
@@ -256,9 +339,11 @@ impl CanonicalLeBytes for EngineTunables {
         self.burst_recovery_rate.write_canonical_le(out);
         self.stamina_factor_base.write_canonical_le(out);
         self.stamina_factor_slope.write_canonical_le(out);
-        self.cum_stamina_base_drain_per_live_tick.write_canonical_le(out);
+        self.cum_stamina_base_drain_per_live_tick
+            .write_canonical_le(out);
         self.cum_stamina_burst_load_coeff.write_canonical_le(out);
-        self.bench_stamina_recovery_per_live_tick.write_canonical_le(out);
+        self.bench_stamina_recovery_per_live_tick
+            .write_canonical_le(out);
         self.timeout_stamina_recovery.write_canonical_le(out);
         self.period_break_stamina_recovery.write_canonical_le(out);
         self.halftime_stamina_recovery.write_canonical_le(out);
@@ -312,7 +397,8 @@ impl CanonicalLeBytes for EngineTunables {
         self.wp_floor_var.write_canonical_le(out);
         self.wp_alpha_first_03s_scale.write_canonical_le(out);
         self.wp_alpha_first_03s_max_abs_diff.write_canonical_le(out);
-        self.wp_alpha_first_ramp_ds_and_floor.write_canonical_le(out);
+        self.wp_alpha_first_ramp_ds_and_floor
+            .write_canonical_le(out);
         self.wp_kill_var_ramp_ds_and_floor.write_canonical_le(out);
         self.wp_prune_delta.write_canonical_le(out);
         self.wp_mode_max_game_clock_ds.write_canonical_le(out);
@@ -350,21 +436,35 @@ impl CanonicalLeBytes for EngineTunables {
         self.referee_base_error_rate.write_canonical_le(out);
         self.home_whistle_bias.write_canonical_le(out);
         self.sym_perturbation_sigma.write_canonical_le(out);
-        self.rotation_p0_stint_lock_live_ticks.write_canonical_le(out);
-        self.rotation_foul_trouble_nba_q1_h1_q3.write_canonical_le(out);
-        self.rotation_foul_trouble_fiba_q1_h1_q3.write_canonical_le(out);
-        self.rotation_foul_unlock_q4_clock_ds.write_canonical_le(out);
+        self.rotation_p0_stint_lock_live_ticks
+            .write_canonical_le(out);
+        self.rotation_foul_trouble_nba_q1_h1_q3
+            .write_canonical_le(out);
+        self.rotation_foul_trouble_fiba_q1_h1_q3
+            .write_canonical_le(out);
+        self.rotation_foul_unlock_q4_clock_ds
+            .write_canonical_le(out);
         self.rotation_sub_out_stamina.write_canonical_le(out);
         self.rotation_sub_in_stamina.write_canonical_le(out);
-        self.garbage_time_abs_diff_and_clock_ds.write_canonical_le(out);
-        self.intentional_foul_deficit_min_max.write_canonical_le(out);
-        self.intentional_foul_clock_margin_ds.write_canonical_le(out);
+        self.garbage_time_abs_diff_and_clock_ds
+            .write_canonical_le(out);
+        self.intentional_foul_deficit_min_max
+            .write_canonical_le(out);
+        self.intentional_foul_clock_margin_ds
+            .write_canonical_le(out);
         self.foul_up_three_max_clock_ds.write_canonical_le(out);
+        if self.tunables_schema_version >= EngineTunables::WIRE_V2 {
+            self.locomotion_params.write_canonical_le(out);
+            self.contact_params.write_canonical_le(out);
+            self.shot_windup_params.write_canonical_le(out);
+            self.ball_ground_params.write_canonical_le(out);
+        }
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            tunables_schema_version: u16::read_canonical_le(reader)?,
+        let tunables_schema_version = u16::read_canonical_le(reader)?;
+        let mut t = Self {
+            tunables_schema_version,
             max_offball_speed_min_max_m_s: <[f64; 2]>::read_canonical_le(reader)?,
             burst_drain_speed_trigger_u: f64::read_canonical_le(reader)?,
             burst_drain_speed_offset_u: f64::read_canonical_le(reader)?,
@@ -477,6 +577,17 @@ impl CanonicalLeBytes for EngineTunables {
             intentional_foul_deficit_min_max: <[u8; 2]>::read_canonical_le(reader)?,
             intentional_foul_clock_margin_ds: u16::read_canonical_le(reader)?,
             foul_up_three_max_clock_ds: u16::read_canonical_le(reader)?,
-        })
+            locomotion_params: default_locomotion_params(),
+            contact_params: default_contact_params(),
+            shot_windup_params: default_shot_windup_params(),
+            ball_ground_params: default_ball_ground_params(),
+        };
+        if tunables_schema_version >= EngineTunables::WIRE_V2 {
+            t.locomotion_params = <[f64; 6]>::read_canonical_le(reader)?;
+            t.contact_params = <[f64; 6]>::read_canonical_le(reader)?;
+            t.shot_windup_params = <[f64; 5]>::read_canonical_le(reader)?;
+            t.ball_ground_params = <[f64; 3]>::read_canonical_le(reader)?;
+        }
+        Ok(t)
     }
 }

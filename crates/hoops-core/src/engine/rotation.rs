@@ -1,7 +1,7 @@
 // 轮换模块：换人执行、犯满或驱逐后的强制补位与 Stage 2 教练轮换。
 
 use crate::rotation::{
-    is_mandatory_out, is_player_eligible_for_sub_in, plan_ai_substitutions,
+    is_mandatory_out, is_player_eligible_for_sub_in, plan_ai_substitutions, upcoming_offense_side,
     update_clutch_coaching_flags,
 };
 use crate::rules::{inbound_window_permissions, is_team_in_bonus};
@@ -10,13 +10,7 @@ use crate::wire_schema_v1::*;
 use super::SimulationEngine;
 
 impl SimulationEngine {
-    pub fn apply_substitution(
-        &mut self,
-        side: CommandSide,
-        out_r: u8,
-        in_r: u8,
-        tier: u8,
-    ) {
+    pub fn apply_substitution(&mut self, side: CommandSide, out_r: u8, in_r: u8, tier: u8) {
         let team_idx = match side.team_index() {
             Some(i) => i,
             None => return,
@@ -58,7 +52,10 @@ impl SimulationEngine {
                 FibaSubReentryLock::SubbedInCannotLeave;
         }
 
-        self.state.team_states[team_idx].active_lineup_slots[lineup_idx] = in_r;
+        let team = &mut self.state.team_states[team_idx];
+        team.active_lineup_slots[lineup_idx] = in_r;
+        team.on_court_chemistry = (team.on_court_chemistry - 0.10).max(0.55);
+        self.state.slot_contact_timer_ds[usize::from(slot_pos)] = 0;
         // 被锁定对位的任一球员下场即解除对应球队的手动对位锁
         for plan in &mut self.state.defense_plans {
             plan.release_matchup_lock_for_player(out_r);
@@ -82,15 +79,23 @@ impl SimulationEngine {
         });
     }
 
-    pub(super) fn replace_disqualified_player(&mut self, side: CommandSide, out_r: u8) {
+    pub(super) fn replace_disqualified_player(
+        &mut self,
+        side: CommandSide,
+        out_r: u8,
+    ) -> Option<u8> {
         let team_idx = side.team_index().unwrap();
-        let on_court = self.state.team_states[team_idx].active_lineup_slots
-            .iter().filter(|&&r| r != ROSTER_IDX_NONE).count();
+        let on_court = self.state.team_states[team_idx]
+            .active_lineup_slots
+            .iter()
+            .filter(|&&r| r != ROSTER_IDX_NONE)
+            .count();
         let offset = team_idx * 15;
-        let candidates = || (offset..offset + self.teams[team_idx].players.len())
-            .filter(|&r| is_player_eligible_for_sub_in(
-                &self.state.players[r], &self.ruleset, on_court, true,
-            ));
+        let candidates = || {
+            (offset..offset + self.teams[team_idx].players.len()).filter(|&r| {
+                is_player_eligible_for_sub_in(&self.state.players[r], &self.ruleset, on_court, true)
+            })
+        };
         let replacement = candidates().max_by(|&a, &b| {
             let priority = |r: usize| {
                 let player = &self.state.players[r];
@@ -102,28 +107,55 @@ impl SimulationEngine {
             };
             let a_key = priority(a);
             let b_key = priority(b);
-            a_key.0.cmp(&b_key.0)
+            a_key
+                .0
+                .cmp(&b_key.0)
                 .then(a_key.1.total_cmp(&b_key.1))
                 .then(a_key.2.total_cmp(&b_key.2))
                 .then(b.cmp(&a))
         });
         if let Some(in_r) = replacement {
             self.apply_substitution(side, out_r, in_r as u8, 0);
+            Some(in_r as u8)
+        } else {
+            None
         }
     }
 
     pub(super) fn execute_stage2_coach_and_rotation(&mut self) {
-        if matches!(self.state.game_phase, GamePhase::FreeThrows | GamePhase::InboundSetup | GamePhase::JumpBall)
-            && self.state.q1_game_clock_ever_started
+        if matches!(
+            self.state.game_phase,
+            GamePhase::FreeThrows | GamePhase::InboundSetup | GamePhase::JumpBall
+        ) && self.state.q1_game_clock_ever_started
         {
-            let protect_ft_shooter = self.state.ft_series_queue.top_mut().map(|ft| ft.shooter_roster_idx);
+            let protect_ft_shooter = self
+                .state
+                .ft_series_queue
+                .top_mut()
+                .map(|ft| ft.shooter_roster_idx);
             for (side, team_idx) in [(CommandSide::Home, 0), (CommandSide::Away, 1)] {
                 for r in self.state.team_states[team_idx].active_lineup_slots {
-                    if r != ROSTER_IDX_NONE && Some(r) != protect_ft_shooter
+                    if r != ROSTER_IDX_NONE
                         && is_mandatory_out(&self.state.players[r as usize])
                         && !self.state.players[r as usize].fouled_out_staying_on_court
                     {
-                        self.replace_disqualified_player(side, r);
+                        let shooter_slot = (Some(r) == protect_ft_shooter)
+                            .then(|| self.state.players[r as usize].on_court_slot)
+                            .flatten();
+                        if let Some(replacement) = self.replace_disqualified_player(side, r) {
+                            if let Some(slot) = shooter_slot {
+                                self.state
+                                    .ft_series_queue
+                                    .top_mut()
+                                    .unwrap()
+                                    .shooter_roster_idx = replacement;
+                                debug_assert_eq!(
+                                    self.state.team_states[team_idx].active_lineup_slots
+                                        [usize::from(slot) % 5],
+                                    replacement,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -132,16 +164,15 @@ impl SimulationEngine {
             self.state.game_phase,
             GamePhase::Timeout | GamePhase::PeriodBreak | GamePhase::WhistlePendingCommit
         ) || (self.state.game_phase == GamePhase::InboundSetup
-            && self
-                .state
-                .inbound_context
-                .as_ref()
-                .map_or(false, |inb| {
-                    let p = inbound_window_permissions(&self.state, inb, &self.ruleset);
-                    p.home_can_sub || p.away_can_sub
-                }));
+            && self.state.inbound_context.as_ref().is_some_and(|inb| {
+                let p = inbound_window_permissions(&self.state, inb, &self.ruleset);
+                p.home_can_sub || p.away_can_sub
+            }));
 
         if !(self.state.quarter == 1 && !self.state.q1_game_clock_ever_started) && can_sub_phase {
+            // Who is about to inbound decides offense/defense platoons; it is
+            // known only for a live or timeout-suspended inbound context.
+            let upcoming_offense = upcoming_offense_side(&self.state);
             for team_idx in 0..2 {
                 let side = if team_idx == 0 {
                     CommandSide::Home
@@ -151,7 +182,11 @@ impl SimulationEngine {
                 if self.state.game_phase == GamePhase::InboundSetup {
                     if let Some(ref inb) = self.state.inbound_context {
                         let p = inbound_window_permissions(&self.state, inb, &self.ruleset);
-                        let allowed = if team_idx == 0 { p.home_can_sub } else { p.away_can_sub };
+                        let allowed = if team_idx == 0 {
+                            p.home_can_sub
+                        } else {
+                            p.away_can_sub
+                        };
                         if !allowed {
                             continue;
                         }
@@ -170,8 +205,14 @@ impl SimulationEngine {
                     &self.ruleset,
                     &self.tunables,
                     self.canonical_team_ids[team_idx],
+                    self.team_defense_strategy(team_idx),
+                    Some((
+                        &self.teams[1 - team_idx],
+                        self.state.team_states[1 - team_idx].active_lineup_slots,
+                    )),
+                    upcoming_offense,
                 );
-                for (out_r, in_r, tier) in planned {
+                for &(out_r, in_r, tier) in planned.iter() {
                     self.apply_substitution(side, out_r, in_r, tier);
                 }
             }
@@ -181,8 +222,11 @@ impl SimulationEngine {
         for team_idx in 0..2 {
             let opp_idx = 1 - team_idx;
             let opp_in_bonus_next = is_team_in_bonus(
-                &self.state.team_states[opp_idx], self.state.quarter, self.state.game_clock_ds,
-                &self.ruleset.fouls, 1,
+                &self.state.team_states[opp_idx],
+                self.state.quarter,
+                self.state.game_clock_ds,
+                &self.ruleset.fouls,
+                1,
             );
             let opp_score = self.state.team_states[opp_idx].score_on_court;
             let foul_up_3 = self.teams[team_idx].tactics.foul_up_three_policy;

@@ -602,6 +602,7 @@ pub enum PlayerActionState {
     ReboundJump = 17,
     HustleDive = 18,
     Fallen = 19,
+    PumpFake = 20,
 }
 
 impl PlayerActionState {
@@ -627,6 +628,7 @@ impl PlayerActionState {
             17 => Some(Self::ReboundJump),
             18 => Some(Self::HustleDive),
             19 => Some(Self::Fallen),
+            20 => Some(Self::PumpFake),
             _ => None,
         }
     }
@@ -859,9 +861,19 @@ impl CanonicalLeBytes for BackboardContact {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ScrambleOrigin {
-    FromRimContact { prior_offense: CommandSide } = 0,
-    FromFreeThrowMiss { prior_offense: CommandSide } = 1,
-    FromNoRimMissOrBlock { prior_offense: CommandSide } = 2,
+    FromRimContact {
+        prior_offense: CommandSide,
+    } = 0,
+    FromFreeThrowMiss {
+        prior_offense: CommandSide,
+    } = 1,
+    FromNoRimMissOrBlock {
+        prior_offense: CommandSide,
+    } = 2,
+    FromLoosePass {
+        prior_offense: CommandSide,
+        passer_roster_idx: u8,
+    } = 3,
 }
 
 impl ScrambleOrigin {
@@ -869,7 +881,17 @@ impl ScrambleOrigin {
         match self {
             Self::FromRimContact { prior_offense }
             | Self::FromFreeThrowMiss { prior_offense }
-            | Self::FromNoRimMissOrBlock { prior_offense } => prior_offense,
+            | Self::FromNoRimMissOrBlock { prior_offense }
+            | Self::FromLoosePass { prior_offense, .. } => prior_offense,
+        }
+    }
+
+    pub fn passer_roster_idx(self) -> Option<u8> {
+        match self {
+            Self::FromLoosePass {
+                passer_roster_idx, ..
+            } => Some(passer_roster_idx),
+            _ => None,
         }
     }
 
@@ -878,6 +900,7 @@ impl ScrambleOrigin {
             Self::FromRimContact { .. } => 0,
             Self::FromFreeThrowMiss { .. } => 1,
             Self::FromNoRimMissOrBlock { .. } => 2,
+            Self::FromLoosePass { .. } => 3,
         }
     }
 }
@@ -886,6 +909,12 @@ impl CanonicalLeBytes for ScrambleOrigin {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
         out.push(self.tag());
         self.prior_offense().write_canonical_le(out);
+        if let Self::FromLoosePass {
+            passer_roster_idx, ..
+        } = self
+        {
+            out.push(*passer_roster_idx);
+        }
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         let tag = reader.read_u8()?;
@@ -900,6 +929,26 @@ impl CanonicalLeBytes for ScrambleOrigin {
             2 => Ok(Self::FromNoRimMissOrBlock {
                 prior_offense: side,
             }),
+            3 => {
+                let passer_roster_idx = reader.read_u8()?;
+                let Some(team_idx) = side.team_index() else {
+                    return Err(DecodeError::InvalidEnumValue {
+                        field: "ScrambleOrigin.loose_pass_side",
+                        value: side as u32,
+                    });
+                };
+                let team_start = (team_idx * 15) as u8;
+                if !(team_start..team_start + 15).contains(&passer_roster_idx) {
+                    return Err(DecodeError::InvalidEnumValue {
+                        field: "ScrambleOrigin.passer_roster_idx",
+                        value: u32::from(passer_roster_idx),
+                    });
+                }
+                Ok(Self::FromLoosePass {
+                    prior_offense: side,
+                    passer_roster_idx,
+                })
+            }
             v => Err(DecodeError::InvalidEnumValue {
                 field: "ScrambleOrigin",
                 value: v as u32,
@@ -1300,7 +1349,10 @@ impl IntendedOutcomeClass {
     }
 
     pub fn touches_rim(self) -> bool {
-        matches!(self, Self::RimIn | Self::BankMake | Self::RimOut | Self::BankMiss)
+        matches!(
+            self,
+            Self::RimIn | Self::BankMake | Self::RimOut | Self::BankMiss
+        )
     }
 
     pub fn touches_backboard(self) -> bool {

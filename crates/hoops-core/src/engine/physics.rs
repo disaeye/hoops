@@ -1,11 +1,142 @@
-// 物理模块：球员竖直运动学与动作计时器。
+// 物理模块：球员竖直运动学（精确抛体与物理着地）、动作计时器、各向异性速度转向、身体朝向惯性、
+// 连续碰撞检测与前置接触力学，以及发球与抢篮板阶段的运动学推进。
 
-use crate::model::GRAVITY_M_S2;
+use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2};
+use crate::physics::projectile::{
+    advance_ball, advance_exact, advance_player_airborne, BallGroundParams,
+};
+use crate::physics::{run_swept_ccd_step, CcdActor, ContactPairs};
+use crate::rng::RngBudgetExceeded;
+use crate::rotation::canonical_actor_id;
 use crate::wire_schema_v1::*;
 
 use super::SimulationEngine;
 
+/// 滞空动作：仅由物理着地结束
+const AIRBORNE_ACTIONS: [PlayerActionState; 5] = [
+    PlayerActionState::ContestJump,
+    PlayerActionState::ReboundJump,
+    PlayerActionState::ShootJumper,
+    PlayerActionState::Layup,
+    PlayerActionState::Dunk,
+];
+
+/// 把角度归一到 (-π, π]
+#[inline]
+pub(super) fn wrap_angle(rad: f64) -> f64 {
+    let two_pi = 2.0 * core::f64::consts::PI;
+    let mut r = rad % two_pi;
+    if r <= -core::f64::consts::PI {
+        r += two_pi;
+    } else if r > core::f64::consts::PI {
+        r -= two_pi;
+    }
+    r
+}
+
+/// 运动学各向异性参数：横移 / 后退相对前进的速度与加速度比例、恢复期转向惩罚
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LocomotionProfile {
+    pub lateral_cap: f64,
+    pub backward_cap: f64,
+    pub lateral_acc: f64,
+    pub backward_acc: f64,
+    pub recovery_penalty: f64,
+}
+
+impl LocomotionProfile {
+    pub(super) fn from_tunables(t: &EngineTunables) -> Self {
+        Self {
+            lateral_cap: t.locomotion_params[0],
+            backward_cap: t.locomotion_params[1],
+            lateral_acc: t.locomotion_params[2],
+            backward_acc: t.locomotion_params[3],
+            recovery_penalty: t.locomotion_params[5],
+        }
+    }
+
+    pub(super) fn for_player(mut self, snap: &CompiledPlayerSnapshot) -> Self {
+        let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
+        let speed = f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0;
+        self.lateral_cap *= (0.7 + 0.3 * agility) / (0.7 + 0.3 * speed);
+        self.lateral_acc *= 0.7 + 0.3 * agility;
+        self
+    }
+
+    /// 按恢复时间降低转向和加速能力。
+    #[inline]
+    pub fn recovery_scale(&self, recovery_ticks: u8) -> f64 {
+        1.0 - self.recovery_penalty * (f64::from(recovery_ticks.min(4))) / 4.0
+    }
+}
+
 impl SimulationEngine {
+    pub(super) fn advance_ball_in_air(&mut self) {
+        let ball = &mut self.state.ball;
+        advance_exact(
+            &mut ball.position_m,
+            &mut ball.velocity_m_s,
+            0.1,
+            GRAVITY_M_S2,
+        );
+    }
+
+    pub(super) fn advance_ball_with_floor(&mut self) {
+        let [restitution, tangential_keep, roll_decel_m_s2] = self.tunables.ball_ground_params;
+        let ball = &mut self.state.ball;
+        advance_ball(
+            &mut ball.position_m,
+            &mut ball.velocity_m_s,
+            0.1,
+            BALL_RADIUS_M,
+            GRAVITY_M_S2,
+            BallGroundParams {
+                restitution,
+                tangential_keep,
+                roll_decel_m_s2,
+            },
+        );
+    }
+
+    pub(super) fn player_control_is_in_frontcourt(
+        &self,
+        team_idx: usize,
+        roster_idx: u8,
+        ball_x_m: f64,
+    ) -> bool {
+        let player = &self.state.players[usize::from(roster_idx)];
+        let player_radius = self.teams[team_idx].players[usize::from(roster_idx) % 15]
+            .physical
+            .collision_radius_m();
+        self.geom.team_control_is_in_frontcourt(
+            player.x_m,
+            player.facing_rad,
+            player_radius * 0.8,
+            ball_x_m,
+            if team_idx == 0 { 1.0 } else { -1.0 },
+        )
+    }
+
+    pub(super) fn player_control_touches_backcourt(
+        &self,
+        team_idx: usize,
+        roster_idx: u8,
+        ball_x_m: f64,
+    ) -> bool {
+        let player = &self.state.players[usize::from(roster_idx)];
+        let player_radius = self.teams[team_idx].players[usize::from(roster_idx) % 15]
+            .physical
+            .collision_radius_m();
+        self.geom.team_control_touches_backcourt(
+            player.x_m,
+            player.facing_rad,
+            player_radius * 0.8,
+            ball_x_m,
+            if team_idx == 0 { 1.0 } else { -1.0 },
+        )
+    }
+
+    /// 按解析触地时刻结束球员的竖直运动。
     pub(super) fn step_player_vertical_kinematics(&mut self) {
         for team_idx in 0..2 {
             for p_pos in 0..5 {
@@ -14,48 +145,1059 @@ impl SimulationEngine {
                     continue;
                 }
                 let p = &mut self.state.players[r as usize];
-                if p.z_m > 0.0 || p.vz_m_s > 0.0 {
-                    let prev_z = p.z_m;
-                    p.z_m += p.vz_m_s * 0.1;
-                    p.vz_m_s -= GRAVITY_M_S2 * 0.1;
-                    if p.z_m <= 0.0 {
-                        p.z_m = 0.0;
-                        p.vz_m_s = 0.0;
-                        if prev_z > 0.0
-                            && p.footwork.dribble_status == DribbleStatus::AirborneWithBall
-                            && p.footwork.release_tick.is_none()
-                        {
-                            p.footwork.foot_touched_down_while_lifted = true;
-                        }
-                    }
+                if p.z_m <= 0.0 && p.vz_m_s <= 0.0 {
+                    continue;
+                }
+                let (mut z, mut vz) = (p.z_m, p.vz_m_s);
+                let landed = advance_player_airborne(&mut z, &mut vz, 0.1, GRAVITY_M_S2);
+                p.z_m = z;
+                p.vz_m_s = vz;
+                if landed.is_some() {
+                    Self::on_player_landed(p);
                 }
             }
         }
+    }
+
+    /// 物理着地：滞空动作结束、进入 2 拍落地恢复；空中持球尚未出手时记录触地
+    fn on_player_landed(p: &mut PlayerRuntimeState) {
+        if p.footwork.dribble_status == DribbleStatus::AirborneWithBall
+            && p.footwork.steps_since_gather == 1
+            && p.footwork.release_tick.is_none()
+            && !p.footwork.pivot_lifted_for_shot_or_pass
+        {
+            // 步1后起跳并双脚同时触地，落地姿势锁定中枢脚；允许再次起跳投篮或传球。
+            p.footwork.dribble_status = DribbleStatus::Gathered;
+            p.footwork.pivot_foot = PivotFoot::LockedBothFeetAfterStep1JumpStop;
+            p.footwork.landed_simultaneously_after_step1 = true;
+            p.footwork.foot_touched_down_while_lifted = false;
+        } else if p.footwork.gather_on_air_catch && p.footwork.pivot_foot == PivotFoot::Unset {
+            // 空中接球落地时以身体横向动量估计先落地脚，中枢脚随后保持不变。
+            p.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+            p.footwork.pivot_foot =
+                crate::tactics::landing_pivot_foot(p.facing_rad, p.vx_m_s, p.vy_m_s);
+            p.footwork.steps_since_gather = 1;
+            if let (Ok((x, _)), Ok((y, _))) = (
+                crate::wire_schema_v1::frames::quantize_mm(p.x_m),
+                crate::wire_schema_v1::frames::quantize_mm(p.y_m),
+            ) {
+                p.footwork.pivot_pos_mm = Some((x, y));
+            }
+        } else if p.footwork.dribble_status == DribbleStatus::AirborneWithBall
+            && p.footwork.release_tick.is_none()
+        {
+            // For an airborne shot/pass attempt neither foot may land before release.
+            // A grounded gathered player with a lifted pivot can still use the non-pivot
+            // foot for a remaining step; advance_footwork_step checks which foot moved.
+            p.footwork.foot_touched_down_while_lifted = true;
+        }
+        if AIRBORNE_ACTIONS.contains(&p.action_state) {
+            p.action_state = PlayerActionState::Idle;
+            p.action_timer_ds = 0;
+        }
+        p.contact_recovery_ticks = p.contact_recovery_ticks.max(2);
     }
 
     pub(super) fn tick_player_action_timers(&mut self) {
         for team_idx in 0..2 {
             for p_pos in 0..5 {
                 let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
-                if r != ROSTER_IDX_NONE {
-                    let p = &mut self.state.players[r as usize];
-                    if p.action_timer_ds > 0 {
-                        p.action_timer_ds -= 1;
-                        if p.action_timer_ds == 0
-                            && matches!(
-                                p.action_state,
-                                PlayerActionState::ContestJump
-                                    | PlayerActionState::ReboundJump
-                                    | PlayerActionState::ShootJumper
-                                    | PlayerActionState::Layup
-                                    | PlayerActionState::Dunk
-                            )
-                        {
-                            p.action_state = PlayerActionState::Idle;
-                        }
+                if r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let p = &mut self.state.players[r as usize];
+                p.contact_recovery_ticks = p.contact_recovery_ticks.saturating_sub(1);
+                if p.action_timer_ds > 0 {
+                    p.action_timer_ds -= 1;
+                    // 滞空动作由物理着地结束；地面上的同一动作（如罚球投篮）按计时器结束
+                    if p.action_timer_ds == 0
+                        && p.z_m <= 0.0
+                        && p.vz_m_s <= 0.0
+                        && AIRBORNE_ACTIONS.contains(&p.action_state)
+                    {
+                        p.action_state = PlayerActionState::Idle;
                     }
                 }
             }
         }
+    }
+
+    /// 各向异性速度转向：期望速度相对身体朝向分解为前进 / 横移 / 后退分量，分别使用不同的速度与加速度上限；
+    /// 平衡恢复期间加速能力按 `recovery_scale` 下降；近目标按制动距离线性减速
+    #[inline]
+    pub(super) fn steer_player_velocity(
+        p: &mut PlayerRuntimeState,
+        dx: f64,
+        dy: f64,
+        cap_spd: f64,
+        max_accel_m_s2: f64,
+        profile: &LocomotionProfile,
+    ) -> f64 {
+        let dist = libm::hypot(dx, dy);
+        if p.z_m > 0.0 || p.vz_m_s > 0.0 {
+            return dist;
+        }
+        let cur_spd = libm::hypot(p.vx_m_s, p.vy_m_s);
+        let (cap_spd, max_accel_m_s2) = if dist > 1.0e-6 {
+            let c = (dx / dist) * libm::cos(p.facing_rad) + (dy / dist) * libm::sin(p.facing_rad);
+            let w_fwd = c.max(0.0);
+            let w_back = (-c).max(0.0);
+            let w_lat = libm::sqrt((1.0 - c * c).max(0.0));
+            let w_sum = (w_fwd + w_lat + w_back).max(1.0e-9);
+            let cap_scale =
+                (w_fwd + w_lat * profile.lateral_cap + w_back * profile.backward_cap) / w_sum;
+            let acc_scale = (w_fwd + w_lat * profile.lateral_acc + w_back * profile.backward_acc)
+                / w_sum
+                * profile.recovery_scale(p.contact_recovery_ticks);
+            (cap_spd * cap_scale, max_accel_m_s2 * acc_scale)
+        } else {
+            (
+                cap_spd,
+                max_accel_m_s2 * profile.recovery_scale(p.contact_recovery_ticks),
+            )
+        };
+        let brake_dist =
+            ((cur_spd * cur_spd) / (2.0 * max_accel_m_s2.max(1.0e-6)) + 0.55).max(1.25);
+        let desired_spd = if dist <= 0.22 {
+            0.0
+        } else if dist < brake_dist {
+            cap_spd * libm::sqrt((dist / brake_dist).clamp(0.0, 1.0)).max(0.18)
+        } else {
+            cap_spd
+        };
+        let (mut dir_x, mut dir_y) = if dist > 1.0e-6 {
+            (dx / dist, dy / dist)
+        } else {
+            (0.0, 0.0)
+        };
+        if cur_spd > 1.2 && dist > brake_dist && desired_spd > 0.5 {
+            let cx = p.vx_m_s / cur_spd;
+            let cy = p.vy_m_s / cur_spd;
+            let bx = dir_x * 0.72 + cx * 0.28;
+            let by = dir_y * 0.72 + cy * 0.28;
+            let bn = libm::hypot(bx, by);
+            if bn > 1.0e-5 {
+                dir_x = bx / bn;
+                dir_y = by / bn;
+            }
+        }
+        let (dvx, dvy) = (dir_x * desired_spd, dir_y * desired_spd);
+        let diff_x = dvx - p.vx_m_s;
+        let diff_y = dvy - p.vy_m_s;
+        let is_braking = diff_x * p.vx_m_s + diff_y * p.vy_m_s < 0.0;
+        let dv_lim = if is_braking {
+            max_accel_m_s2 * 1.05 * 0.1
+        } else {
+            max_accel_m_s2 * 0.1
+        };
+        let diff_n = libm::hypot(diff_x, diff_y);
+        if diff_n > dv_lim && diff_n > 1.0e-9 {
+            let scale = dv_lim / diff_n;
+            p.vx_m_s += diff_x * scale;
+            p.vy_m_s += diff_y * scale;
+        } else {
+            p.vx_m_s = dvx;
+            p.vy_m_s = dvy;
+        }
+        dist
+    }
+
+    /// 制动：速度按给定减速度在 0.1 s 内向零衰减（合球惯性、扑防收尾）
+    #[inline]
+    pub(super) fn brake_player(p: &mut PlayerRuntimeState, decel_m_s2: f64) {
+        let sp = libm::hypot(p.vx_m_s, p.vy_m_s);
+        if sp <= 1.0e-9 {
+            return;
+        }
+        let new_sp = (sp - decel_m_s2 * 0.1).max(0.0);
+        let k = new_sp / sp;
+        p.vx_m_s *= k;
+        p.vy_m_s *= k;
+    }
+
+    /// 身体朝向惯性：以受限角速度转向目标朝向；返回本拍是否已对准
+    #[inline]
+    pub(super) fn turn_facing_toward(
+        p: &mut PlayerRuntimeState,
+        target_rad: f64,
+        turn_rate_rad_s: f64,
+    ) -> bool {
+        let diff = wrap_angle(target_rad - p.facing_rad);
+        let max_step = turn_rate_rad_s * 0.1;
+        if diff.abs() <= max_step {
+            p.facing_rad = wrap_angle(target_rad);
+            true
+        } else {
+            p.facing_rad = wrap_angle(p.facing_rad + if diff > 0.0 { max_step } else { -max_step });
+            false
+        }
+    }
+
+    /// 球员本拍的朝向角速度：基础角速度随横移敏捷属性缩放，平衡恢复期间下降
+    #[inline]
+    pub(super) fn turn_rate_for(
+        t: &EngineTunables,
+        snap: &CompiledPlayerSnapshot,
+        recovery_ticks: u8,
+    ) -> f64 {
+        let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
+        (t.locomotion_params[4] + 3.5 * agility)
+            * LocomotionProfile::from_tunables(t).recovery_scale(recovery_ticks)
+    }
+
+    #[inline]
+    pub(super) fn point_to_segment_dist(
+        px: f64,
+        py: f64,
+        ax: f64,
+        ay: f64,
+        bx: f64,
+        by: f64,
+    ) -> f64 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len_sq = vx * vx + vy * vy;
+        if len_sq < 1.0e-8 {
+            return libm::hypot(px - ax, py - ay);
+        }
+        let t = (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0);
+        libm::hypot(px - (ax + t * vx), py - (ay + t * vy))
+    }
+
+    /// 接触力学前置：先按当前接触几何对本拍速度施加接触力（恢复拍数、掩护墙、骑髋截断、背身顶防、卡位扇区），
+    /// 再由扫掠 CCD 统一推进位置；`actor_by_slot` 为槽位到演员下标的映射（不在场为 `usize::MAX`）
+    pub(super) fn run_ccd_on_actors(&mut self, actors: &mut [CcdActor]) -> ContactPairs {
+        let mut actor_by_slot = [usize::MAX; 10];
+        for (i, a) in actors.iter().enumerate() {
+            if a.slot < 10 {
+                actor_by_slot[a.slot] = i;
+            }
+        }
+        self.apply_physical_body_contact_mechanics(&actor_by_slot, actors);
+        // Audit trajectories are opt-in diagnostics; normal engine ticks must not push
+        // per-CCD segment vectors into the audit sink.
+        self.transient_contact_closing_m_s = [0.0; 10];
+        let contact_pairs = run_swept_ccd_step(
+            actors,
+            0.1,
+            self.state.sim_tick,
+            self.debug_ccd_hooks,
+            &mut self.pending_audit,
+            &mut self.transient_contact_closing_m_s,
+        );
+        for a in actors.iter() {
+            let team_idx = a.slot / 5;
+            let p_pos = a.slot % 5;
+            let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
+            if r != ROSTER_IDX_NONE {
+                self.state.players[r as usize].x_m = a.x;
+                self.state.players[r as usize].y_m = a.y;
+                self.state.players[r as usize].vx_m_s = a.vx;
+                self.state.players[r as usize].vy_m_s = a.vy;
+            }
+        }
+        contact_pairs
+    }
+
+    /// 两名球员接触时的平衡恢复拍数：劣势方（力量 / 体重）恢复更久，上限为 `contact_params[0]`
+    #[inline]
+    fn contact_recovery_ticks(&self, advantage: f64) -> u8 {
+        contact_recovery_ticks_for_advantage(advantage, self.tunables.contact_params[0])
+    }
+
+    fn apply_physical_body_contact_mechanics(
+        &mut self,
+        actor_by_slot: &[usize; 10],
+        actors: &mut [CcdActor],
+    ) {
+        let home_slots = self.state.team_states[0].active_lineup_slots;
+        let away_slots = self.state.team_states[1].active_lineup_slots;
+        let rim_home = self.geom.rim_xy(1.0);
+        let rim_away = self.geom.rim_xy(-1.0);
+        let mut riding = [false; 30];
+        let (box_half_angle, anchor_scale, hip_ride_max, backdown_push) = (
+            self.tunables.contact_params[2],
+            self.tunables.contact_params[3],
+            self.tunables.contact_params[4],
+            self.tunables.contact_params[5],
+        );
+
+        for sa in 0..5 {
+            let ia = actor_by_slot[sa];
+            let ra = home_slots[sa];
+            if ra == ROSTER_IDX_NONE || ia == usize::MAX {
+                continue;
+            }
+            let Some(snap_a) = self.teams[0].players.get(ra as usize) else {
+                continue;
+            };
+            for sb in 5..10 {
+                let ib = actor_by_slot[sb];
+                let rb = away_slots[sb - 5];
+                if rb == ROSTER_IDX_NONE || ib == usize::MAX {
+                    continue;
+                }
+                let Some(snap_b) = self.teams[1].players.get(rb as usize - 15) else {
+                    continue;
+                };
+
+                let (ax, ay, bx, by) = (actors[ia].x, actors[ia].y, actors[ib].x, actors[ib].y);
+                let dx = bx - ax;
+                let dy = by - ay;
+                let dist = libm::hypot(dx, dy);
+                let touch_thresh = actors[ia].radius + actors[ib].radius + 0.18;
+                if dist > touch_thresh + 2.0 * self.tunables.contact_params[1] {
+                    continue;
+                }
+                let pa = self.state.players[ra as usize];
+                let pb = self.state.players[rb as usize];
+                let inv_d = 1.0 / dist.max(0.05);
+                let (nx, ny) = (dx * inv_d, dy * inv_d);
+                let shoulder_extension = |p: &PlayerRuntimeState,
+                                          snap: &CompiledPlayerSnapshot,
+                                          radius: f64| {
+                    if !matches!(
+                        p.action_state,
+                        PlayerActionState::SetScreen | PlayerActionState::BoxOut
+                    ) {
+                        return 0.0;
+                    }
+                    let alignment = -libm::sin(p.facing_rad) * nx + libm::cos(p.facing_rad) * ny;
+                    (snap.physical.screen_half_width_m() - radius)
+                        .clamp(0.0, self.tunables.contact_params[1])
+                        * alignment.abs()
+                };
+                let extension = shoulder_extension(&pa, snap_a, actors[ia].radius)
+                    + shoulder_extension(&pb, snap_b, actors[ib].radius);
+                if dist > touch_thresh + extension {
+                    continue;
+                }
+                let str_diff = (f64::from(snap_a.attributes[AttrIdx::Strength])
+                    - f64::from(snap_b.attributes[AttrIdx::Strength]))
+                    / 99.0;
+                let wt_diff = (snap_a.physical.weight_kg - snap_b.physical.weight_kg) / 40.0;
+                let adv_a = str_diff * 0.55 + wt_diff * 0.45;
+                let str_a = f64::from(snap_a.attributes[AttrIdx::Strength]) / 99.0;
+                let str_b = f64::from(snap_b.attributes[AttrIdx::Strength]) / 99.0;
+
+                self.state.slot_contact_timer_ds[sa] = self.state.slot_contact_timer_ds[sa].max(3);
+                self.state.slot_contact_timer_ds[sb] = self.state.slot_contact_timer_ds[sb].max(3);
+                let (rec_a, rec_b) = (
+                    self.contact_recovery_ticks(adv_a),
+                    self.contact_recovery_ticks(-adv_a),
+                );
+
+                // Hard Screen Body Wall：掩护者以肩宽单圆立定，撞上的防守人沿法向弹开并进入恢复
+                let a_screens = pa.action_state == PlayerActionState::SetScreen;
+                let b_screens = pb.action_state == PlayerActionState::SetScreen;
+                let a_hits_screen = a_screens
+                    && matches!(
+                        pb.action_state,
+                        PlayerActionState::NavScreen
+                            | PlayerActionState::DefSlide
+                            | PlayerActionState::Sprint
+                            | PlayerActionState::Closeout
+                    );
+                let b_hits_screen = b_screens
+                    && matches!(
+                        pa.action_state,
+                        PlayerActionState::NavScreen
+                            | PlayerActionState::DefSlide
+                            | PlayerActionState::Sprint
+                            | PlayerActionState::Closeout
+                    );
+                if a_hits_screen || b_hits_screen {
+                    let (screen, runner, setter, navigator, sign) = if a_hits_screen {
+                        (ia, ib, snap_a, snap_b, 1.0)
+                    } else {
+                        (ib, ia, snap_b, snap_a, -1.0)
+                    };
+                    let setting = f64::from(setter.attributes[AttrIdx::ScreenSetting]) / 99.0;
+                    let navigation =
+                        f64::from(navigator.attributes[AttrIdx::ScreenNavigation]) / 99.0;
+                    let (tx, ty) = (-ny, nx);
+                    let tangent = actors[runner].vx * tx + actors[runner].vy * ty;
+                    let normal = actors[runner].vx * nx * sign + actors[runner].vy * ny * sign;
+                    let slide = tangent * (0.65 + 0.35 * navigation);
+                    let rebound = normal.max(0.0) + (-normal).max(0.0) * (0.08 + 0.15 * setting);
+                    actors[runner].vx = tx * slide + nx * rebound * sign;
+                    actors[runner].vy = ty * slide + ny * rebound * sign;
+                    actors[screen].vx *= 0.45 - 0.25 * setting;
+                    actors[screen].vy *= 0.45 - 0.25 * setting;
+                    self.state.slot_contact_timer_ds[sa] = 4;
+                    self.state.slot_contact_timer_ds[sb] = 4;
+                }
+
+                // Drive Hip-Ride：防守人骑髋跟随，推力随骑髋拍数增长，达到上限后被截断甩开
+                if pa.action_state == PlayerActionState::Drive
+                    || pb.action_state == PlayerActionState::Drive
+                {
+                    let handler_is_a = pa.action_state == PlayerActionState::Drive;
+                    let (ride_r, ride_rec, h_adv) = if handler_is_a {
+                        (rb as usize, rec_b, adv_a)
+                    } else {
+                        (ra as usize, rec_a, -adv_a)
+                    };
+                    let ride = self.state.players[ride_r].hip_ride_ticks;
+                    let first_contact = !riding[ride_r];
+                    riding[ride_r] = true;
+                    let mut bump = 0.55 + h_adv.max(0.0) * 0.90 + f64::from(ride) * 0.06;
+                    let mut rec = ride_rec.max(2);
+                    if first_contact {
+                        if f64::from(ride) >= hip_ride_max {
+                            bump *= 1.6;
+                            rec = rec.max(4);
+                            self.state.players[ride_r].hip_ride_ticks = 0;
+                        } else {
+                            self.state.players[ride_r].hip_ride_ticks = ride.saturating_add(1);
+                        }
+                    }
+                    actors[ib].vx += nx * bump;
+                    actors[ib].vy += ny * bump;
+                    actors[ia].vx -= nx * bump;
+                    actors[ia].vy -= ny * bump;
+                    self.state.players[ride_r].contact_recovery_ticks =
+                        self.state.players[ride_r].contact_recovery_ticks.max(rec);
+                    let (h_ia, h_adv_now) = if handler_is_a {
+                        (ia, adv_a)
+                    } else {
+                        (ib, -adv_a)
+                    };
+                    if h_adv_now < -0.10 {
+                        actors[h_ia].vx *= 0.74;
+                        actors[h_ia].vy *= 0.74;
+                        let h_r = if handler_is_a {
+                            ra as usize
+                        } else {
+                            rb as usize
+                        };
+                        self.state.players[h_r].burst_energy =
+                            (self.state.players[h_r].burst_energy - 0.8).max(0.0);
+                    }
+                }
+
+                // Post Backdown：每拍背打；防守人在持球人与篮筐之间站稳时锚定（更难推动）并按力量抵消推力
+                let post_by_a = pa.action_state == PlayerActionState::PostBackdown;
+                let post_by_b = pb.action_state == PlayerActionState::PostBackdown;
+                if post_by_a || post_by_b {
+                    let (post_ia, post_ib, post_r, def_r, def_str, adv, rim) = if post_by_a {
+                        (ia, ib, ra as usize, rb as usize, str_b, adv_a, rim_home)
+                    } else {
+                        (ib, ia, rb as usize, ra as usize, str_a, -adv_a, rim_away)
+                    };
+                    let (px, py) = (actors[post_ia].x, actors[post_ia].y);
+                    let (rx, ry) = (rim.0 - px, rim.1 - py);
+                    let rn = libm::hypot(rx, ry).max(0.2);
+                    // 防守人位于背打者与篮筐之间（夹角 ≤ 45°）且已站定、面向背打者时成为锚点
+                    let def_to_post = (px - actors[post_ib].x, py - actors[post_ib].y);
+                    let dtp_n = libm::hypot(def_to_post.0, def_to_post.1).max(0.05);
+                    let facing_cos = libm::cos(self.state.players[def_r].facing_rad)
+                        * (def_to_post.0 / dtp_n)
+                        + libm::sin(self.state.players[def_r].facing_rad) * (def_to_post.1 / dtp_n);
+                    let def_toward_rim = (-def_to_post.0 * rx - def_to_post.1 * ry) / (dtp_n * rn);
+                    let anchored = libm::hypot(actors[post_ib].vx, actors[post_ib].vy) < 1.5
+                        && facing_cos >= 0.5
+                        && def_toward_rim >= core::f64::consts::FRAC_1_SQRT_2;
+                    if anchored {
+                        actors[post_ib].inv_mass *= anchor_scale;
+                    }
+                    let post_snap = if post_by_a { snap_a } else { snap_b };
+                    let control = f64::from(post_snap.attributes[AttrIdx::PostControl]) / 99.0;
+                    let mut push = (backdown_push * (0.65 + 0.70 * control) + adv * 0.28).max(0.0);
+                    if anchored {
+                        push *= 1.0 - 0.4 * def_str;
+                    }
+                    actors[post_ib].vx += (rx / rn) * push;
+                    actors[post_ib].vy += (ry / rn) * push;
+                    self.state.players[def_r].contact_recovery_ticks = self.state.players[def_r]
+                        .contact_recovery_ticks
+                        .max(rec_for_post(adv));
+                    debug_assert_ne!(post_r, def_r);
+                }
+
+                // Box-Out Seal：仅在卡位者面向对手的扇区内封锁，对手从扇区外可以绕出
+                let box_by_a = pa.action_state == PlayerActionState::BoxOut
+                    && self.state.game_phase != GamePhase::FreeThrows;
+                let box_by_b = pb.action_state == PlayerActionState::BoxOut
+                    && self.state.game_phase != GamePhase::FreeThrows;
+                if box_by_a || box_by_b {
+                    let (box_r, box_xy, opp_xy, opp_i, sign, box_attr) = if box_by_a {
+                        (ra as usize, (ax, ay), (bx, by), ib, 1.0, str_a)
+                    } else {
+                        (rb as usize, (bx, by), (ax, ay), ia, -1.0, str_b)
+                    };
+                    let (ox, oy) = (opp_xy.0 - box_xy.0, opp_xy.1 - box_xy.1);
+                    let on = libm::hypot(ox, oy).max(0.05);
+                    let facing = self.state.players[box_r].facing_rad;
+                    let cos_ang = libm::cos(facing) * (ox / on) + libm::sin(facing) * (oy / on);
+                    if cos_ang >= libm::cos(box_half_angle) {
+                        let seal = 0.35 + 0.30 * box_attr;
+                        actors[opp_i].vx = actors[opp_i].vx * (1.0 - seal) + nx * seal * sign;
+                        actors[opp_i].vy = actors[opp_i].vy * (1.0 - seal) + ny * seal * sign;
+                    }
+                }
+
+                // 接触后的平衡恢复：劣势方恢复更久
+                self.state.players[ra as usize].contact_recovery_ticks = self.state.players
+                    [ra as usize]
+                    .contact_recovery_ticks
+                    .max(rec_a);
+                self.state.players[rb as usize].contact_recovery_ticks = self.state.players
+                    [rb as usize]
+                    .contact_recovery_ticks
+                    .max(rec_b);
+            }
+        }
+        for (player, riding) in self.state.players.iter_mut().zip(riding) {
+            if !riding {
+                player.hip_ride_ticks = 0;
+            }
+        }
+    }
+
+    pub(super) fn step_inbound_approach_kinematics(
+        &mut self,
+        off_idx: usize,
+        def_idx: usize,
+        inb_xy: (f64, f64),
+        recv_xy: (f64, f64),
+        inbounder_pos: usize,
+    ) -> Result<ContactPairs, RngBudgetExceeded> {
+        let receiver_pos = self.preferred_handler_pos(off_idx, Some(inbounder_pos));
+        self.tick_player_action_timers();
+        let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let nav_b = self.geom.inbounds_nav_bounds(0.55);
+        let actor_bounds = self.geom.playable_bounds(0.0);
+        let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
+        let mut actor_count = 0usize;
+        let mut off_actor_idx = [usize::MAX; 5];
+        let mut off_caps = [0.0_f64; 5];
+
+        // 发球阵型落位按当前纵向位置排序分配，避免队友跑向阵型时交叉
+        let lineup = self.state.team_states[off_idx].active_lineup_slots;
+        let mut spot_for = [usize::MAX; 5];
+        let mut elig = [0usize; 5];
+        let mut n_elig = 0usize;
+        for (p_pos, &roster) in lineup.iter().enumerate() {
+            if p_pos != inbounder_pos && p_pos != receiver_pos && roster != ROSTER_IDX_NONE {
+                elig[n_elig] = p_pos;
+                n_elig += 1;
+            }
+        }
+        let y_of = |p_pos: usize| self.state.players[usize::from(lineup[p_pos])].y_m;
+        for i in 1..n_elig {
+            let mut j = i;
+            while j > 0 && (y_of(elig[j - 1]), elig[j - 1]) > (y_of(elig[j]), elig[j]) {
+                elig.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut spots = [0usize; 5];
+        let mut m = 0usize;
+        for s in 0..5 {
+            if s != inbounder_pos && s != receiver_pos {
+                spots[m] = s;
+                m += 1;
+            }
+        }
+        for i in 0..n_elig {
+            spot_for[elig[i]] = spots[i.min(m - 1)];
+        }
+
+        for team_idx in 0..2 {
+            let is_off = team_idx == off_idx;
+            for p_pos in 0..5 {
+                let slot = team_idx * 5 + p_pos;
+                let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
+                if r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let rank = (r as usize) - team_idx * 15;
+                let snap = &self.teams[team_idx].players[rank];
+                let (tx, ty) = if is_off {
+                    if p_pos == inbounder_pos {
+                        inb_xy
+                    } else if p_pos == receiver_pos {
+                        nav_b.clamp(recv_xy.0, recv_xy.1)
+                    } else {
+                        let si = spot_for[p_pos].min(4) as f64;
+                        nav_b.clamp(-attack_dir * 2.5 + attack_dir * si * 1.4, (si - 2.5) * 2.4)
+                    }
+                } else {
+                    let opp_pos =
+                        (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
+                    let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
+                    if opp_r != ROSTER_IDX_NONE {
+                        let mx = self.state.players[opp_r as usize].x_m;
+                        let my = self.state.players[opp_r as usize].y_m;
+                        nav_b.clamp(mx * 0.55 + (attack_dir * 4.0) * 0.45, my * 0.85)
+                    } else {
+                        nav_b.clamp(attack_dir * 3.5, 0.0)
+                    }
+                };
+                self.transient_target_xy[slot] = (tx, ty);
+                let cap_spd = if is_off && p_pos == inbounder_pos {
+                    7.4
+                } else {
+                    6.4
+                };
+                let (airborne, rec_ticks, px, py) = {
+                    let p = &self.state.players[r as usize];
+                    (
+                        p.z_m > 0.0 || p.vz_m_s > 0.0,
+                        p.contact_recovery_ticks,
+                        p.x_m,
+                        p.y_m,
+                    )
+                };
+                let turn_rate = Self::turn_rate_for(&self.tunables, snap, rec_ticks);
+                let dist = Self::steer_player_velocity(
+                    &mut self.state.players[r as usize],
+                    tx - px,
+                    ty - py,
+                    cap_spd,
+                    9.2,
+                    &LocomotionProfile::from_tunables(&self.tunables).for_player(snap),
+                );
+                let p = &mut self.state.players[r as usize];
+                let dx = tx - p.x_m;
+                let dy = ty - p.y_m;
+                if airborne {
+                    // 滞空保留朝向
+                } else if dist > 0.2 {
+                    Self::turn_facing_toward(p, libm::atan2(dy, dx), turn_rate);
+                } else {
+                    Self::turn_facing_toward(
+                        p,
+                        libm::atan2(rim_xy.1 - p.y_m, rim_xy.0 - p.x_m),
+                        turn_rate,
+                    );
+                }
+                if p.action_timer_ds == 0 && p.action_state != PlayerActionState::Pass && !airborne
+                {
+                    p.action_state = if dist > 1.2 {
+                        PlayerActionState::Jog
+                    } else {
+                        PlayerActionState::Idle
+                    };
+                }
+                let rad = snap.physical.collision_radius_m();
+                if is_off && p_pos != inbounder_pos && !airborne {
+                    off_actor_idx[p_pos] = actor_count;
+                    off_caps[p_pos] = cap_spd;
+                }
+                actors[actor_count] = CcdActor {
+                    slot,
+                    canonical_actor_id: canonical_actor_id(self.canonical_team_ids[team_idx], rank),
+                    x: p.x_m,
+                    y: p.y_m,
+                    vx: p.vx_m_s,
+                    vy: p.vy_m_s,
+                    radius: rad,
+                    inv_mass: 1.0 / snap.physical.weight_kg.max(55.0),
+                    bounds: self.geom.playable_bounds(rad),
+                };
+                actor_count += 1;
+            }
+        }
+        // 发球推进阶段同样施加进攻速度级分离，避免队友跑向阵型时挤在一起
+        self.enforce_offensive_separation(
+            off_idx,
+            None,
+            &[false; 5],
+            &off_caps,
+            &mut actors[..actor_count],
+            &off_actor_idx,
+        );
+        Ok(self.run_ccd_on_actors(&mut actors[..actor_count]))
+    }
+
+    pub(super) fn step_shot_or_rebound_kinematics(
+        &mut self,
+        off_idx: usize,
+        def_idx: usize,
+        during_shot_flight: bool,
+    ) -> Result<(), RngBudgetExceeded> {
+        self.tick_player_action_timers();
+        let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
+        let nav_b = self.geom.inbounds_nav_bounds(0.45);
+        let crash_cnt = (self.teams[off_idx].tactics.orb_crash_count as usize).min(3);
+        let mut ranked_crashers = [(usize::MAX, f64::NEG_INFINITY); 5];
+        for (slot, &roster) in self.state.team_states[off_idx]
+            .active_lineup_slots
+            .iter()
+            .enumerate()
+        {
+            if roster == ROSTER_IDX_NONE {
+                continue;
+            }
+            let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
+            let player = &self.state.players[usize::from(roster)];
+            let distance = libm::hypot(player.x_m - rim_xy.0, player.y_m - rim_xy.1);
+            let priority = snap.tendencies.crash_orb
+                + f64::from(snap.attributes[AttrIdx::OffensiveRebound]) / 99.0
+                - 0.08 * distance;
+            ranked_crashers[slot] = (slot, priority);
+        }
+        ranked_crashers.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut crash = [false; 5];
+        for &(slot, _) in &ranked_crashers[..crash_cnt] {
+            if slot != usize::MAX {
+                crash[slot] = true;
+            }
+        }
+        let actor_bounds = self.geom.playable_bounds(0.0);
+        let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
+        let mut actor_count = 0usize;
+        let mut facing_jobs: [(u8, f64, f64); 10] = [(ROSTER_IDX_NONE, 0.0, 0.0); 10];
+
+        for team_idx in 0..2 {
+            let is_off = team_idx == off_idx;
+            for p_pos in 0..5 {
+                let slot = team_idx * 5 + p_pos;
+                let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
+                if r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let rank = (r as usize) - team_idx * 15;
+                let snap = &self.teams[team_idx].players[rank];
+                let mut box_target = ROSTER_IDX_NONE;
+                let (raw_tx, raw_ty) = if during_shot_flight {
+                    if is_off {
+                        if crash[p_pos] {
+                            let side_off = if p_pos % 2 == 1 { -1.6 } else { 1.6 };
+                            (rim_xy.0 - attack_dir * 2.1, side_off)
+                        } else {
+                            // Perimeter safety balance prevents unrealistic 5-man glass crashes
+                            (rim_xy.0 - attack_dir * 7.2, ((p_pos as f64) - 1.0) * 2.8)
+                        }
+                    } else {
+                        // Defenders box out matchups between opponent and rim
+                        let opp_pos =
+                            (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
+                        let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
+                        let (mx, my) = if opp_r != ROSTER_IDX_NONE {
+                            (
+                                self.state.players[opp_r as usize].x_m,
+                                self.state.players[opp_r as usize].y_m,
+                            )
+                        } else {
+                            (rim_xy.0 - attack_dir * 2.5, 0.0)
+                        };
+                        box_target = opp_r;
+                        // 卡位必须发生在对手与篮筐之间、且比对手更靠近篮筐：
+                        // 防守人站到对手与篮筐连线上、距篮圈约 0.9 m 处。
+                        // 此前防守人停在距篮圈 1.65 m 处，反而比冲抢前场板的进攻球员
+                        // 离球更远，导致进攻方垄断前场板（实测 ORB% 达 0.45，NBA 约 0.25）。
+                        let vx = rim_xy.0 - mx;
+                        let vy = rim_xy.1 - my;
+                        let vn = libm::hypot(vx, vy).max(0.4);
+                        let box_x =
+                            (mx + (vx / vn) * 0.75) * 0.25 + (rim_xy.0 - attack_dir * 0.90) * 0.75;
+                        let box_y = (my + (vy / vn) * 0.75) * 0.25;
+                        (box_x, box_y)
+                    }
+                } else if !is_off || crash[p_pos] {
+                    ball_xy
+                } else {
+                    (rim_xy.0 - attack_dir * 6.5, ((p_pos as f64) - 1.5) * 2.6)
+                };
+                let (tx, ty) = nav_b.clamp(raw_tx, raw_ty);
+
+                self.transient_target_xy[slot] = (tx, ty);
+                let max_spd = self.tunables.max_offball_speed_min_max_m_s[0]
+                    + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
+                        * (self.tunables.max_offball_speed_min_max_m_s[1]
+                            - self.tunables.max_offball_speed_min_max_m_s[0]);
+                let max_acc =
+                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                let reb_spd_scale = if !during_shot_flight {
+                    if !is_off {
+                        0.90
+                    } else {
+                        0.78
+                    }
+                } else {
+                    0.82
+                };
+                let (rec_ticks, box_xy, px, py) = {
+                    let p = &self.state.players[r as usize];
+                    let b = if box_target != ROSTER_IDX_NONE {
+                        let o = &self.state.players[box_target as usize];
+                        Some((o.x_m, o.y_m))
+                    } else {
+                        None
+                    };
+                    (p.contact_recovery_ticks, b, p.x_m, p.y_m)
+                };
+                let turn_rate = Self::turn_rate_for(&self.tunables, snap, rec_ticks);
+                let dist = Self::steer_player_velocity(
+                    &mut self.state.players[r as usize],
+                    tx - px,
+                    ty - py,
+                    max_spd * reb_spd_scale,
+                    max_acc,
+                    &LocomotionProfile::from_tunables(&self.tunables).for_player(snap),
+                );
+                let p = &mut self.state.players[r as usize];
+                let airborne = p.z_m > 0.0 || p.vz_m_s > 0.0;
+                // 朝向：卡位者面向被卡位的对手，其余面向篮筐或球
+                let facing_target = if let Some((ox, oy)) = box_xy {
+                    libm::atan2(oy - p.y_m, ox - p.x_m)
+                } else if during_shot_flight
+                    && libm::hypot(rim_xy.0 - p.x_m, rim_xy.1 - p.y_m) > 0.2
+                {
+                    libm::atan2(rim_xy.1 - p.y_m, rim_xy.0 - p.x_m)
+                } else if libm::hypot(ball_xy.0 - p.x_m, ball_xy.1 - p.y_m) > 0.2 {
+                    libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
+                } else {
+                    p.facing_rad
+                };
+                facing_jobs[slot] = (r, facing_target, turn_rate);
+                if p.action_timer_ds == 0
+                    && !airborne
+                    && !matches!(
+                        p.action_state,
+                        PlayerActionState::ShootJumper
+                            | PlayerActionState::Layup
+                            | PlayerActionState::Dunk
+                            | PlayerActionState::ContestJump
+                    )
+                {
+                    p.action_state = if !during_shot_flight && dist < 1.8 {
+                        if p.z_m <= 0.01 && self.state.ball.position_m[2] > 1.75 {
+                            let vert = f64::from(snap.attributes[AttrIdx::Vertical]);
+                            p.vz_m_s = 2.1 + (vert / 99.0) * 1.1;
+                        }
+                        PlayerActionState::ReboundJump
+                    } else if !is_off && dist < 2.2 {
+                        PlayerActionState::BoxOut
+                    } else if dist > 0.6 {
+                        PlayerActionState::Jog
+                    } else {
+                        PlayerActionState::Idle
+                    };
+                }
+                let rad = snap.physical.collision_radius_m();
+                actors[actor_count] = CcdActor {
+                    slot,
+                    canonical_actor_id: canonical_actor_id(self.canonical_team_ids[team_idx], rank),
+                    x: p.x_m,
+                    y: p.y_m,
+                    vx: p.vx_m_s,
+                    vy: p.vy_m_s,
+                    radius: rad,
+                    inv_mass: 1.0 / snap.physical.weight_kg.max(55.0),
+                    bounds: self.geom.playable_bounds(rad),
+                };
+                actor_count += 1;
+            }
+        }
+        for (r, target, rate) in facing_jobs {
+            if r != ROSTER_IDX_NONE {
+                let p = &mut self.state.players[r as usize];
+                if p.z_m <= 0.0 && p.vz_m_s <= 0.0 {
+                    Self::turn_facing_toward(p, target, rate);
+                }
+            }
+        }
+        let _ = self.run_ccd_on_actors(&mut actors[..actor_count]);
+        Ok(())
+    }
+}
+
+#[inline]
+fn contact_recovery_ticks_for_advantage(advantage: f64, max_ticks: f64) -> u8 {
+    let base = 2.0 + (-advantage).max(0.0) * 2.5;
+    base.min(max_ticks).round() as u8
+}
+
+/// 背打接触中防守人的恢复拍数：力量劣势越大恢复越久
+#[inline]
+fn rec_for_post(adv: f64) -> u8 {
+    (2.0 + adv.max(0.0) * 2.0).min(5.0) as u8
+}
+
+#[cfg(test)]
+mod footwork_landing_tests {
+    use super::*;
+    use crate::tactics::CandidateAction;
+
+    #[test]
+    fn locomotion_tunables_change_lateral_speed_and_contact_recovery_acceleration() {
+        let mut slow_lateral = EngineTunables::default();
+        slow_lateral.locomotion_params[0] = 0.2;
+        let fast_lateral = EngineTunables::default();
+        let mut lateral_player = PlayerRuntimeState {
+            vy_m_s: 5.0,
+            ..PlayerRuntimeState::default()
+        };
+        let slow_profile = LocomotionProfile::from_tunables(&slow_lateral);
+        let fast_profile = LocomotionProfile::from_tunables(&fast_lateral);
+        SimulationEngine::steer_player_velocity(
+            &mut lateral_player,
+            0.0,
+            20.0,
+            8.0,
+            50.0,
+            &slow_profile,
+        );
+        let slow_lateral_speed = lateral_player.vy_m_s;
+        lateral_player.vy_m_s = 5.0;
+        SimulationEngine::steer_player_velocity(
+            &mut lateral_player,
+            0.0,
+            20.0,
+            8.0,
+            50.0,
+            &fast_profile,
+        );
+        let fast_lateral_speed = lateral_player.vy_m_s;
+        assert!((slow_lateral_speed - 1.6).abs() < 1.0e-12);
+        assert!(fast_lateral_speed > slow_lateral_speed);
+
+        let mut fresh = PlayerRuntimeState::default();
+        let mut recovering = PlayerRuntimeState {
+            contact_recovery_ticks: 4,
+            ..PlayerRuntimeState::default()
+        };
+        SimulationEngine::steer_player_velocity(&mut fresh, 20.0, 0.0, 8.0, 10.0, &fast_profile);
+        SimulationEngine::steer_player_velocity(
+            &mut recovering,
+            20.0,
+            0.0,
+            8.0,
+            10.0,
+            &fast_profile,
+        );
+        assert!(recovering.vx_m_s < fresh.vx_m_s);
+        assert!((recovering.vx_m_s - 0.35).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn contact_recovery_tunable_caps_the_physical_recovery_window() {
+        let uncapped = super::contact_recovery_ticks_for_advantage(-2.0, 6.0);
+        let capped = super::contact_recovery_ticks_for_advantage(-2.0, 3.0);
+        assert_eq!(uncapped, 6);
+        assert_eq!(capped, 3);
+        assert_eq!(super::contact_recovery_ticks_for_advantage(1.0, 6.0), 2);
+    }
+
+    #[test]
+    fn body_facing_has_a_per_tick_angular_limit() {
+        let mut player = PlayerRuntimeState::default();
+        let aligned = SimulationEngine::turn_facing_toward(&mut player, core::f64::consts::PI, 1.0);
+        assert!(!aligned);
+        assert!((player.facing_rad - 0.1).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn gather_jump_stop_locks_pivot_and_restricts_the_next_actions() {
+        let mut player = PlayerRuntimeState::default();
+        player.z_m = 0.1;
+        player.vz_m_s = -1.0;
+        player.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+        player.footwork.pivot_foot = PivotFoot::Left;
+        player.footwork.steps_since_gather = 1;
+        player.action_state = PlayerActionState::ShootJumper;
+        SimulationEngine::on_player_landed(&mut player);
+        assert_eq!(player.footwork.dribble_status, DribbleStatus::Gathered);
+        assert_eq!(
+            player.footwork.pivot_foot,
+            PivotFoot::LockedBothFeetAfterStep1JumpStop
+        );
+        assert!(player.footwork.landed_simultaneously_after_step1);
+        assert!(!player.footwork.foot_touched_down_while_lifted);
+        assert!(crate::tactics::violates_double_dribble(
+            &player.footwork,
+            PlayerActionState::Drive,
+        ));
+        let actions = crate::tactics::legal_actions_for_holder(
+            &player.footwork,
+            &[(1, 1)],
+            false,
+            Some(140),
+            &EngineTunables::default(),
+            false,
+            0,
+            Some(1_400_000),
+        );
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, CandidateAction::Shoot)));
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, CandidateAction::Pass { .. })));
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, CandidateAction::Pivot { .. })));
+        assert!(!crate::tactics::violates_double_dribble(
+            &player.footwork,
+            PlayerActionState::ShootJumper,
+        ));
+    }
+
+    #[test]
+    fn pivot_lift_landing_before_release_records_travel() {
+        let mut gathered = PlayerRuntimeState::default();
+        gathered.z_m = 0.1;
+        gathered.vz_m_s = -1.0;
+        gathered.footwork.dribble_status = DribbleStatus::Gathered;
+        gathered.footwork.pivot_foot = PivotFoot::Left;
+        gathered.footwork.steps_since_gather = 1;
+        gathered.footwork.pivot_lifted_for_shot_or_pass = true;
+        SimulationEngine::on_player_landed(&mut gathered);
+        assert!(!gathered.footwork.foot_touched_down_while_lifted);
+
+        let mut player = PlayerRuntimeState::default();
+        player.z_m = 0.1;
+        player.vz_m_s = -1.0;
+        player.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+        player.footwork.pivot_foot = PivotFoot::Left;
+        player.footwork.pivot_lifted_for_shot_or_pass = true;
+        player.action_state = PlayerActionState::Layup;
+        SimulationEngine::on_player_landed(&mut player);
+        assert!(player.footwork.foot_touched_down_while_lifted);
+        assert!(!crate::tactics::release_clears_pivot_lift(&player.footwork));
+
+        // Once the shot/pass has left the hand, a later landing no longer triggers travel.
+        let mut released = PlayerRuntimeState::default();
+        released.z_m = 0.1;
+        released.vz_m_s = -1.0;
+        released.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+        released.footwork.pivot_foot = PivotFoot::Left;
+        released.footwork.pivot_lifted_for_shot_or_pass = true;
+        released.footwork.release_tick = Some(9);
+        released.action_state = PlayerActionState::Layup;
+        SimulationEngine::on_player_landed(&mut released);
+        assert!(!released.footwork.foot_touched_down_while_lifted);
+        assert!(crate::tactics::release_clears_pivot_lift(
+            &released.footwork
+        ));
+    }
+
+    #[test]
+    fn air_catch_landing_establishes_one_pivot_step() {
+        let mut player = PlayerRuntimeState {
+            facing_rad: 0.0,
+            vx_m_s: 0.0,
+            vy_m_s: 1.0,
+            x_m: 2.5,
+            y_m: 1.0,
+            footwork: super::super::frames::footwork_for_catch(true, 10, 300),
+            ..PlayerRuntimeState::default()
+        };
+        SimulationEngine::on_player_landed(&mut player);
+        assert_eq!(
+            player.footwork.dribble_status,
+            DribbleStatus::LiveTripleThreat
+        );
+        assert_eq!(player.footwork.pivot_foot, PivotFoot::Left);
+        assert_eq!(player.footwork.pivot_pos_mm, Some((2500, 1000)));
+        assert_eq!(player.footwork.steps_since_gather, 1);
+        assert!(player.footwork.gather_on_air_catch);
     }
 }

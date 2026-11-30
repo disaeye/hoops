@@ -2,7 +2,13 @@
 
 use hoops_core::*;
 
-pub fn make_player(id: &str, rank: usize, is_big: bool, three_pt: u8, ft: u8) -> CompiledPlayerSnapshot {
+pub fn make_player(
+    id: &str,
+    rank: usize,
+    is_big: bool,
+    three_pt: u8,
+    ft: u8,
+) -> CompiledPlayerSnapshot {
     let mut attrs = [72u8; 38];
     attrs[0] = 76; // layup
     attrs[1] = if is_big { 82 } else { 65 }; // dunk
@@ -101,7 +107,13 @@ pub fn make_team(team_id: &str, roster_size: usize) -> CompiledTeamSnapshot {
         let is_big = r % 5 >= 3;
         let three_pt = if is_big { 70 } else { 84 };
         let ft = if is_big { 74 } else { 86 };
-        players.push(make_player(&format!("{team_id}_p{r:02}"), r, is_big, three_pt, ft));
+        players.push(make_player(
+            &format!("{team_id}_p{r:02}"),
+            r,
+            is_big,
+            three_pt,
+            ft,
+        ));
     }
     CompiledTeamSnapshot {
         team_id: team_id.to_owned(),
@@ -146,7 +158,7 @@ pub fn make_playbook(play_id: &str) -> CompiledPlaybook {
         phases: vec![CompiledPlayPhase {
             base_epv: 1.06,
             max_duration_ds: 60,
-            exit_trigger_kind: 0,
+            exit_trigger_kind: PhaseExitTriggerKind::TimerFallbackOnly,
             exit_target_role: 0,
             exit_fallback_ds: 50,
             actions: [
@@ -217,7 +229,7 @@ pub fn make_init_spec_with_ruleset(
     home_id: &str,
     away_id: &str,
     roster_size: usize,
-) -> MatchInitSpecV1 {
+) -> MatchInitSpecV2 {
     let tunables = EngineTunables::default();
     let playbooks = vec![make_playbook("spread_pnr")];
     let defenses = vec![make_defense("drop_base")];
@@ -236,8 +248,8 @@ pub fn make_init_spec_with_ruleset(
         rosters_sha256: sha256_bytes(&roster_bytes),
     };
 
-    MatchInitSpecV1 {
-        schema_version: 1,
+    MatchInitSpecV2 {
+        schema_version: 2,
         engine_semver: "0.1.0".to_owned(),
         engine_git_sha: "dev".to_owned(),
         rustc_version_sha256: [0x11; 32],
@@ -255,9 +267,64 @@ pub fn make_init_spec_with_ruleset(
         home_team,
         away_team,
         state_hash_mode: StateHashMode::PerTickRolling,
+        playbook_graphs: Vec::new(),
+        defense_strategy: None,
     }
 }
 
-pub fn make_init_spec(seed: u64) -> MatchInitSpecV1 {
+pub fn make_init_spec(seed: u64) -> MatchInitSpecV2 {
     make_init_spec_with_ruleset(seed, RuleSet::nba_default(), "alpha_home", "beta_away", 12)
+}
+
+/// Build a V2 action-graph action tuple for playbook-graph fixtures.
+pub fn make_graph_action(
+    action_kind: PlayActionKindV2,
+    anchor_kind: u8,
+    side_tag: u8,
+    target_role: u8,
+    tempo: f64,
+) -> CompiledActionV2 {
+    CompiledActionV2 {
+        action_kind,
+        anchor_kind,
+        side_tag,
+        target_role,
+        dx_m: 0.0,
+        dy_m: 0.0,
+        tempo,
+        screen_angle_rad: 0.0,
+        cut_kind: 0,
+    }
+}
+
+/// Build a five-action graph node: role 0 holds the ball, the rest anchor.
+pub fn make_graph_node(
+    node_id: u8,
+    max_duration_ds: u16,
+    fallback_node: Option<u8>,
+    screens: &[(u8, u8)],
+) -> CompiledPlayNodeV2 {
+    let mut actions = [make_graph_action(PlayActionKindV2::DribbleHold, 4, 0, 0, 0.9); 5];
+    for (role, action) in actions.iter_mut().enumerate() {
+        *action = match screens.get(role) {
+            Some((target_role, _angle)) => {
+                make_graph_action(PlayActionKindV2::SetScreen, 4, 0, *target_role, 0.9)
+            }
+            None => make_graph_action(PlayActionKindV2::SpaceAnchor, 4, 0, 0, 0.9),
+        };
+        if let Some((_, angle)) = screens.get(role) {
+            action.screen_angle_rad = f64::from(*angle) * 0.1;
+        }
+    }
+    CompiledPlayNodeV2 {
+        node_id,
+        actions,
+        max_duration_ds,
+        fallback_node,
+    }
+}
+
+/// Attach a compiled play graph to a spec so the engine can run it.
+pub fn attach_play_graph(spec: &mut MatchInitSpecV2, graph: CompiledPlaybookGraphV2) {
+    spec.playbook_graphs.push(graph);
 }

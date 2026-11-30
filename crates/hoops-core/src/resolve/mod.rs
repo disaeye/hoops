@@ -49,8 +49,37 @@ pub fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + libm::exp(-x))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotForm {
+    Jumper,
+    Layup,
+    Dunk,
+    Floater,
+}
+
+pub fn shot_form_at(shooter: &CompiledPlayerSnapshot, distance: f64) -> ShotForm {
+    if distance <= 1.3 && shooter.attributes[AttrIdx::Dunk] >= 75 {
+        ShotForm::Dunk
+    } else if distance <= 2.3 {
+        ShotForm::Layup
+    } else if distance <= 4.0 && shooter.attributes[AttrIdx::CloseTouch] >= 70 {
+        ShotForm::Floater
+    } else {
+        ShotForm::Jumper
+    }
+}
+
+pub fn weak_hand_finish(dominant_hand: u8, y_m: f64, attack_dir: f64) -> bool {
+    let right_hand_sign = if dominant_hand == 0 { 1.0 } else { -1.0 };
+    y_m * attack_dir * right_hand_sign > 0.35
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ShotEvalInputs {
+    pub form: ShotForm,
+    pub weak_hand_finish: bool,
+    pub clutch: bool,
+    pub assist_quality: f64,
     pub zone: u8,
     pub is_three: bool,
     pub dist_to_rim_m: f64,
@@ -83,16 +112,31 @@ pub fn compute_shot_probabilities(
     def_block_attr: f64,
 ) -> ShotOutcomeProbs {
     let attrs = &shooter.attributes;
-    let a_zone = match inp.zone {
-        0 => f64::from(attrs[AttrIdx::Layup].max(attrs[AttrIdx::Dunk]).max(attrs[AttrIdx::CloseTouch])),
-        1 | 2 => f64::from(attrs[AttrIdx::MidRange]),
-        _ => f64::from(attrs[AttrIdx::ThreePoint]),
-    };
-    let a_style = f64::from(attrs[if inp.is_catch_and_shoot {
-        AttrIdx::CatchAndShoot
+    let a_zone = f64::from(
+        attrs[match inp.form {
+            ShotForm::Layup => AttrIdx::Layup,
+            ShotForm::Dunk => AttrIdx::Dunk,
+            ShotForm::Floater => AttrIdx::CloseTouch,
+            ShotForm::Jumper if inp.is_three => AttrIdx::ThreePoint,
+            ShotForm::Jumper => AttrIdx::MidRange,
+        }],
+    );
+    let hand_penalty = if inp.weak_hand_finish {
+        match inp.form {
+            ShotForm::Layup => 0.28,
+            ShotForm::Floater => 0.15,
+            ShotForm::Dunk | ShotForm::Jumper => 0.0,
+        }
     } else {
-        AttrIdx::OffDribbleShot
-    }]);
+        0.0
+    };
+    let a_style = f64::from(
+        attrs[if inp.is_catch_and_shoot {
+            AttrIdx::CatchAndShoot
+        } else {
+            AttrIdx::OffDribbleShot
+        }],
+    );
     let a_contested = f64::from(attrs[AttrIdx::ContestedShot]);
     let r_range = 6.5 + (f64::from(attrs[AttrIdx::ShotRange]) / 99.0) * 3.5;
 
@@ -108,23 +152,38 @@ pub fn compute_shot_probabilities(
         - tunables.shot_alpha_contest
             * inp.c_geom
             * (1.0 - tunables.shot_contest_attr_relief * (a_contested / 99.0))
-        - tunables.shot_alpha_fatigue * inp.fatigue_penalty
-        + tunables.shot_alpha_rhythm * inp.rhythm_score.clamp(-tunables.rhythm_logit_cap, tunables.rhythm_logit_cap);
+        - hand_penalty
+        - tunables.shot_alpha_fatigue * inp.fatigue_penalty * if inp.is_three { 1.25 } else { 1.0 }
+        + tunables.shot_alpha_rhythm
+            * inp
+                .rhythm_score
+                .clamp(-tunables.rhythm_logit_cap, tunables.rhythm_logit_cap);
 
-    // Hook 0: OnShotEval
-    eta_clean = apply_badges_for_hook(eta_clean, 0, &shooter.badge_indices, all_badges);
+    eta_clean += inp.assist_quality;
+    for (hook, active) in [
+        (0, inp.is_catch_and_shoot),
+        (1, inp.zone == 3),
+        (2, matches!(inp.form, ShotForm::Dunk | ShotForm::Layup)),
+        (6, inp.clutch),
+    ] {
+        if active {
+            eta_clean = apply_badges_for_hook(eta_clean, hook, &shooter.badge_indices, all_badges);
+        }
+    }
 
     let p_make_clean = sigmoid(eta_clean).clamp(0.03, 0.94);
 
     // Immediate block/strip turnover probability
-    let p_blk_tov = (0.008 + 0.075 * inp.c_geom * (def_block_attr / 99.0)).clamp(0.0, 0.22);
+    let p_blk_tov = ((0.008 + 0.075 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.22);
 
     // Foul given not blocked
     let draw_foul = f64::from(attrs[AttrIdx::DrawFoul]) / 99.0;
     let p_foul_given_noblk = if inp.release_foul {
         1.0
     } else {
-        (tunables.shooting_foul_contact_base * (0.4 + 0.8 * inp.c_geom) * (0.65 + 0.7 * draw_foul)
+        (tunables.shooting_foul_contact_base
+            * (0.4 + 0.8 * inp.c_geom)
+            * (0.65 + 0.7 * draw_foul)
             * (1.0 - 0.15 * (def_interior_attr / 99.0)))
             .clamp(0.0, 0.45)
     };
@@ -138,16 +197,21 @@ pub fn compute_shot_probabilities(
     let p_clean_make = p_clean * p_make_clean;
     let p_clean_miss = p_clean * (1.0 - p_make_clean);
 
-    let p_swish = (tunables.swish_base
-        - tunables.swish_contest_slope * inp.c_geom
+    let p_swish = (tunables.swish_base - tunables.swish_contest_slope * inp.c_geom
         + tunables.swish_zone_attr_coeff * (a_zone - 75.0) / 25.0)
-        .clamp(tunables.swish_prob_min_max[0], tunables.swish_prob_min_max[1]);
+        .clamp(
+            tunables.swish_prob_min_max[0],
+            tunables.swish_prob_min_max[1],
+        );
 
     let p_airball = (tunables.airball_base
         + tunables.airball_contest_coeff * inp.c_geom * inp.c_geom
         + tunables.airball_range_coeff * (inp.dist_to_rim_m - r_range).max(0.0)
         - tunables.airball_attr_relief_coeff * (a_zone / 99.0))
-        .clamp(tunables.airball_prob_min_max[0], tunables.airball_prob_min_max[1]);
+        .clamp(
+            tunables.airball_prob_min_max[0],
+            tunables.airball_prob_min_max[1],
+        );
 
     ShotOutcomeProbs {
         p_blk_tov,
@@ -248,7 +312,7 @@ pub fn compute_rebound_weight(
     let attr_term = w[0].max(1.0e-4)
         + w[1] * (reb_attr as f64 / 99.0)
         + w[2] * (vertical_attr as f64 / 99.0)
-        + w[3] * (hustle_attr as f64 / 99.0);
+        + w[3] * (hustle_attr as f64 / 99.0) * tunables.hustle_loose_ball_scale;
     let box_mult = if boxout_disadvantaged {
         tunables.boxout_disadvantage_factor
     } else {
@@ -322,7 +386,11 @@ pub fn compute_pass_intercept_prob(
     let def_steal = f64::from(defender.attributes[AttrIdx::Steal]) / 99.0;
     let def_lat = f64::from(defender.attributes[AttrIdx::LateralAgility]) / 99.0;
     let pass_acc = f64::from(passer.attributes[AttrIdx::PassAccuracy]) / 99.0;
-    let base = tunables.steal_hazard_base * prox * (0.6 + 0.8 * def_steal + 0.4 * def_lat - 0.5 * pass_acc);
+    let gamble = defender.tendencies.gamble_steal.clamp(0.0, 1.0);
+    let base = tunables.steal_hazard_base
+        * prox
+        * (0.85 + 0.3 * gamble)
+        * (0.6 + 0.8 * def_steal + 0.4 * def_lat - 0.5 * pass_acc);
     let p_clean = (base * 0.45).clamp(0.0, 0.18);
     let p_deflect = (base * 0.55).clamp(0.0, 0.22);
     (p_clean, p_deflect)

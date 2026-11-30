@@ -55,6 +55,22 @@ pub struct AuditGroundTruthRecord {
     pub weak_rim_dist_m: Option<f64>,
 }
 
+impl AuditGroundTruthRecord {
+    /// Clear one completed tick while retaining diagnostic vector capacity for reuse.
+    #[inline]
+    pub fn clear_for_next_tick(&mut self) {
+        self.tick = 0;
+        self.warnings.clear();
+        self.ccd_sub_segments.clear();
+        self.shots.clear();
+        self.pnr_events.clear();
+        self.fiba_def_paint_gt_3s_legal = 0;
+        self.spacing_min_dist_m = None;
+        self.wing_def_dist_m = None;
+        self.weak_rim_dist_m = None;
+    }
+}
+
 /// Zero-allocation simulation output sink trait (§3.3).
 pub trait SimSink {
     fn on_public_frame(&mut self, frame: &PublicFrameV1);
@@ -69,6 +85,9 @@ pub trait SimSink {
         event_hash: [u8; 32],
         rolling_hash: [u8; 32],
     );
+    /// Own-side coach sidecar for `side` (0 home, 1 away), emitted every tick after the frames.
+    /// Default no-op: sinks that do not consume it (null, WASM C-ABI) are unchanged.
+    fn on_self_coach_frame(&mut self, _side: u8, _frame: &SelfCoachFrameSidecar) {}
 }
 
 /// Null sink for headless fast benchmarks.
@@ -100,9 +119,13 @@ pub struct VecSimSink {
     pub audits: Vec<AuditGroundTruthRecord>,
     pub anchored_commands: Vec<AnchoredCommand>,
     pub hashes: Vec<(u32, [u8; 32], [u8; 32], [u8; 32])>,
+    pub self_coach_frames: Vec<(u8, SelfCoachFrameSidecar)>,
 }
 
 impl SimSink for VecSimSink {
+    fn on_self_coach_frame(&mut self, side: u8, frame: &SelfCoachFrameSidecar) {
+        self.self_coach_frames.push((side, *frame));
+    }
     fn on_public_frame(&mut self, frame: &PublicFrameV1) {
         self.public_frames.push(*frame);
     }

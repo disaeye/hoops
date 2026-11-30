@@ -111,12 +111,8 @@ impl SimulationEngine {
             }
             let mut arr = [0u8; 182];
             arr[..enc.len()].copy_from_slice(&enc);
-            let fp = compute_request_fingerprint(&(
-                cmd.side,
-                cmd.phase,
-                cmd.apply_at_tick,
-                cmd.payload,
-            ));
+            let fp =
+                compute_request_fingerprint(&(cmd.side, cmd.phase, cmd.apply_at_tick, cmd.payload));
             return Ok(PreparedOutcome::NewCommand(PreparedCommand {
                 ingress: cmd,
                 expected_enqueued_at_tick: self.state.sim_tick,
@@ -141,14 +137,9 @@ impl SimulationEngine {
         };
 
         // 1. Idempotency dedup check FIRST (even if GameOver!)
-        let fp = compute_request_fingerprint(&(
-            cmd.side,
-            cmd.phase,
-            cmd.apply_at_tick,
-            cmd.payload,
-        ));
-        if let Some(existing) = self.state.client_dedup_ring[team_idx].find(cmd.client_request_id)
-        {
+        let fp =
+            compute_request_fingerprint(&(cmd.side, cmd.phase, cmd.apply_at_tick, cmd.payload));
+        if let Some(existing) = self.state.client_dedup_ring[team_idx].find(cmd.client_request_id) {
             if existing.request_fingerprint == fp {
                 let enc = existing.anchored.to_canonical_le_bytes();
                 let mut arr = [0u8; 182];
@@ -199,7 +190,11 @@ impl SimulationEngine {
                 {
                     return Err(CommandRejectReason::Expired);
                 }
-                if t > self.state.sim_tick.saturating_add(MAX_FUTURE_RESOLVE_HORIZON_TICKS) {
+                if t > self
+                    .state
+                    .sim_tick
+                    .saturating_add(MAX_FUTURE_RESOLVE_HORIZON_TICKS)
+                {
                     return Err(CommandRejectReason::Expired);
                 }
                 t
@@ -233,7 +228,12 @@ impl SimulationEngine {
             if !self.state.command_queue.can_push(false) {
                 return Err(CommandRejectReason::QueueFull);
             }
-            if self.state.command_queue.pretick_count_at(resolved_tick, cmd.side) >= 4 {
+            if self
+                .state
+                .command_queue
+                .pretick_count_at(resolved_tick, cmd.side)
+                >= 4
+            {
                 return Err(CommandRejectReason::TickCommandSlotFull);
             }
         }
@@ -285,7 +285,10 @@ impl SimulationEngine {
     ) -> Result<(), CommandRejectReason> {
         match p_cmd {
             PlayerCoachCommand::ForfeitMatch => Ok(()),
-            PlayerCoachCommand::CallTimeout { queue_if_live_disallowed, .. } => {
+            PlayerCoachCommand::CallTimeout {
+                queue_if_live_disallowed,
+                ..
+            } => {
                 if self.state.quarter == 1 && !self.state.q1_game_clock_ever_started {
                     return Err(CommandRejectReason::InvalidPhase);
                 }
@@ -297,12 +300,16 @@ impl SimulationEngine {
                     }
                 }
                 if self.state.game_phase == GamePhase::FreeThrows
-                    && (!self.ruleset.timeouts.to_between_fts_allowed || self.state.ft_sub_stage == 1)
+                    && (!self.ruleset.timeouts.to_between_fts_allowed
+                        || matches!(self.state.ft_sub_stage, 4..=19))
                 {
                     return Err(CommandRejectReason::InvalidPhase);
                 }
                 if !self.ruleset.timeouts.live_ball_player_to_allowed
-                    && matches!(self.state.game_phase, GamePhase::LiveBall | GamePhase::ShotInFlight | GamePhase::ReboundScramble)
+                    && matches!(
+                        self.state.game_phase,
+                        GamePhase::LiveBall | GamePhase::ShotInFlight | GamePhase::ReboundScramble
+                    )
                     && !queue_if_live_disallowed
                 {
                     return Err(CommandRejectReason::InvalidPhase);
@@ -311,7 +318,10 @@ impl SimulationEngine {
                     && self.ruleset.timeouts.live_ball_player_to_allowed
                 {
                     let in_ctrl = self.state.possession_side == Some(side)
-                        && matches!(self.state.ball.ball_state, BallState::Held | BallState::Dribble);
+                        && matches!(
+                            self.state.ball.ball_state,
+                            BallState::Held | BallState::Dribble
+                        );
                     if !in_ctrl {
                         return Err(CommandRejectReason::NotInPlayerControl);
                     }
@@ -334,7 +344,14 @@ impl SimulationEngine {
             PlayerCoachCommand::Substitute {
                 out_player,
                 in_player,
-            } => validate_substitution(&self.state, side, out_player, in_player, &self.ruleset, false),
+            } => validate_substitution(
+                &self.state,
+                side,
+                out_player,
+                in_player,
+                &self.ruleset,
+                false,
+            ),
             PlayerCoachCommand::ChallengeCall {
                 target,
                 expected_window_epoch,
@@ -381,8 +398,10 @@ impl SimulationEngine {
                             return Err(CommandRejectReason::NoChallengesRemaining);
                         }
                         // Scan ring FIRST before watermark check (§3.3)!
-                        if let Some(entry) =
-                            self.state.recent_reviewable_events.find_by_event_seq(event_seq)
+                        if let Some(entry) = self
+                            .state
+                            .recent_reviewable_events
+                            .find_by_event_seq(event_seq)
                         {
                             if entry.stoppage_occurred_since
                                 || event_seq <= self.state.last_stoppage_resume_event_seq
@@ -586,7 +605,11 @@ impl SimulationEngine {
         let _ = self.state.command_queue.push(anchored);
     }
 
-    pub(super) fn execute_forfeit_match(&mut self, forfeiting_side: CommandSide, sink: &mut impl SimSink) {
+    pub(super) fn execute_forfeit_match(
+        &mut self,
+        forfeiting_side: CommandSide,
+        sink: &mut impl SimSink,
+    ) {
         let cleared_ruling_id = self.state.active_pending_ruling.take().map(|r| r.ruling_id);
         self.state.ft_series_queue.clear();
         // Emit 0x18 (0x0A) for <= 2 active pending FIBA HCC requests
@@ -663,12 +686,13 @@ impl SimulationEngine {
                     }
                     // NBA Rule 14 §V-g: Unchallengeable ruling
                     let side_bit = 1u8 << team_idx;
-                    if self.ruleset.challenges.mode == 1 && (ruling.eligible_sides.0 & side_bit) == 0
+                    if self.ruleset.challenges.mode == 1
+                        && (ruling.eligible_sides.0 & side_bit) == 0
                     {
-                        self.state.team_states[team_idx].timeouts_remaining = self.state.team_states
-                            [team_idx]
-                            .timeouts_remaining
-                            .saturating_sub(1);
+                        self.state.team_states[team_idx].timeouts_remaining =
+                            self.state.team_states[team_idx]
+                                .timeouts_remaining
+                                .saturating_sub(1);
                         let rem_to = self.state.team_states[team_idx].timeouts_remaining;
                         let rem_ch = self.state.team_states[team_idx].challenges_remaining;
                         ruling.window_state = ChallengeWindowState::ClosedCommitted;
@@ -754,9 +778,13 @@ impl SimulationEngine {
             }
             CommandPayload::Player(PlayerCoachCommand::CallTimeout { advance, .. }) => {
                 let team = anchored.side.team_index().unwrap();
-                let open = self.state.active_pending_ruling.as_ref().is_some_and(|ruling| {
-                    matches!(ruling.window_state, ChallengeWindowState::Open)
-                });
+                let open = self
+                    .state
+                    .active_pending_ruling
+                    .as_ref()
+                    .is_some_and(|ruling| {
+                        matches!(ruling.window_state, ChallengeWindowState::Open)
+                    });
                 if open {
                     self.state.pending_deadball_timeouts[team] = Some(advance);
                 } else {
@@ -780,7 +808,9 @@ impl SimulationEngine {
                             // FIBA Appendix F.4.2: consume 1 HCC immediately upon grant!
                             if let Some(idx) = requester.team_index() {
                                 self.state.team_states[idx].challenges_remaining =
-                                    self.state.team_states[idx].challenges_remaining.saturating_sub(1);
+                                    self.state.team_states[idx]
+                                        .challenges_remaining
+                                        .saturating_sub(1);
                             }
                             self.perform_stage6b_review(requester, 0);
                         }
@@ -815,7 +845,7 @@ impl SimulationEngine {
         let is_second = self.ruleset.challenges.mode == 1
             && requester
                 .team_index()
-                .map_or(false, |i| self.state.team_states[i].first_challenge_used_and_won);
+                .is_some_and(|i| self.state.team_states[i].first_challenge_used_and_won);
 
         let to_charged_side = if self.ruleset.challenges.mode == 1 && review_origin == 0 {
             apply_nba_challenge_timeout_and_bonus(
@@ -831,9 +861,12 @@ impl SimulationEngine {
         };
 
         if let (
-            ChallengeWindowKind::TimeoutPending { reason: TimeoutReason::Mandatory { .. } },
+            ChallengeWindowKind::TimeoutPending {
+                reason: TimeoutReason::Mandatory { .. },
+            },
             Some(team_side),
-        ) = (ruling.window_kind, to_charged_side) {
+        ) = (ruling.window_kind, to_charged_side)
+        {
             ruling.window_kind = ChallengeWindowKind::TimeoutPending {
                 reason: TimeoutReason::Mandatory { team_side },
             };
@@ -846,12 +879,20 @@ impl SimulationEngine {
             ruling.perceived_call = ruling.ground_truth;
             if original.basket_made_on_play && ruling.ground_truth.rule_code == RuleCode::NONE {
                 let ring = &self.state.recent_reviewable_events;
-                let shot = ring.entries[..usize::from(ring.len)].iter()
-                    .filter(|entry| entry.tick == ruling.window_open_tick && entry.points_awarded > 0
-                        && original.victim_roster_idx.is_none_or(|victim| entry.shooter_roster_idx == Some(victim)))
-                    .max_by_key(|entry| entry.event_seq).copied();
+                let shot = ring.entries[..usize::from(ring.len)]
+                    .iter()
+                    .filter(|entry| {
+                        entry.tick == ruling.window_open_tick
+                            && entry.points_awarded > 0
+                            && original
+                                .victim_roster_idx
+                                .is_none_or(|victim| entry.shooter_roster_idx == Some(victim))
+                    })
+                    .max_by_key(|entry| entry.event_seq)
+                    .copied();
                 if retain_basket {
-                    let scoring_side = shot.and_then(|entry| entry.scorer_side)
+                    let scoring_side = shot
+                        .and_then(|entry| entry.scorer_side)
                         .or(self.state.possession_side)
                         .unwrap_or_else(|| original.offending_side.opponent());
                     ruling.perceived_call.basket_made_on_play = true;
@@ -859,7 +900,9 @@ impl SimulationEngine {
                     ruling.perceived_call.offending_side = scoring_side;
                     ruling.perceived_call.restart_shot_clock_ds = compute_shot_clock_reset(
                         ShotClockScenario::TurnoverOpponentToOwnBackcourt,
-                        self.state.shot_clock_ds, self.state.game_clock_ds, &self.ruleset,
+                        self.state.shot_clock_ds,
+                        self.state.game_clock_ds,
+                        &self.ruleset,
                     );
                 } else {
                     ruling.perceived_call.basket_made_on_play = false;
@@ -874,10 +917,10 @@ impl SimulationEngine {
 
         let reason_code = if overturned { 1 } else { 0 };
         let final_rc = ruling.perceived_call.rule_code as u16;
-        let sc_wire = match ruling.perceived_call.restart_shot_clock_ds {
-            Some(s) => s,
-            None => 0xFFFE,
-        };
+        let sc_wire = ruling
+            .perceived_call
+            .restart_shot_clock_ds
+            .unwrap_or(0xFFFE);
         self.push_event(GameRecordEventPayload::CoachChallengeReviewed {
             ruling_id: ruling.ruling_id,
             requester: if review_origin == 1 {
@@ -898,15 +941,24 @@ impl SimulationEngine {
 
     fn amend_scoring_event(&mut self, shot: ReviewableEventEntry, new_points: u8, amend_kind: u8) {
         let Some(side) = shot.scorer_side else { return };
-        let Some(team_idx) = side.team_index() else { return };
+        let Some(team_idx) = side.team_index() else {
+            return;
+        };
         let pts_delta = new_points as i8 - shot.points_awarded as i8;
         let waved_off = i8::from(new_points == 0);
         let old_three = i8::from(shot.original_is_three_pointer);
         let new_three = i8::from(new_points == 3);
         let team = &mut self.state.team_states[team_idx];
-        team.score_on_court = team.score_on_court.saturating_add_signed(i16::from(pts_delta));
-        self.state.scoring_run_pts[team_idx] = self.state.scoring_run_pts[team_idx].saturating_add_signed(pts_delta);
-        if let Some(entry) = self.state.recent_reviewable_events.find_by_event_seq_mut(shot.event_seq) {
+        team.score_on_court = team
+            .score_on_court
+            .saturating_add_signed(i16::from(pts_delta));
+        self.state.scoring_run_pts[team_idx] =
+            self.state.scoring_run_pts[team_idx].saturating_add_signed(pts_delta);
+        if let Some(entry) = self
+            .state
+            .recent_reviewable_events
+            .find_by_event_seq_mut(shot.event_seq)
+        {
             entry.points_awarded = new_points;
             entry.original_is_three_pointer = new_points == 3;
             entry.original_fga_counted &= new_points > 0;
@@ -935,22 +987,31 @@ impl SimulationEngine {
             return;
         }
         let mut requests = self.state.pending_fiba_hcc_requests;
-        requests.sort_by_key(|request| request.map_or((u64::MAX, u64::MAX), |r| {
-            (r.target_event_seq, r.enqueued_ingress_seq)
-        }));
+        requests.sort_by_key(|request| {
+            request.map_or((u64::MAX, u64::MAX), |r| {
+                (r.target_event_seq, r.enqueued_ingress_seq)
+            })
+        });
         for request in requests.into_iter().flatten() {
             let team = request.requester.team_index().unwrap();
             self.state.pending_fiba_hcc_requests[team] = None;
-            let entry = self.state.recent_reviewable_events.find_by_event_seq(request.target_event_seq).copied();
+            let entry = self
+                .state
+                .recent_reviewable_events
+                .find_by_event_seq(request.target_event_seq)
+                .copied();
             let Some(shot) = entry.filter(|entry| !entry.stoppage_occurred_since) else {
                 self.push_event(GameRecordEventPayload::AnchoredCommandAbortedRecord {
                     ingress_seq: request.enqueued_ingress_seq,
                     side: request.requester as u8,
                     abort_reason_code: CommandAbortReason::TargetOutOfStoppageScope as u8,
                     cmd_tag: PlayerCoachCommand::ChallengeCall {
-                        target: ChallengeTarget::RecentScoringOrClockEvent { event_seq: request.target_event_seq },
+                        target: ChallengeTarget::RecentScoringOrClockEvent {
+                            event_seq: request.target_event_seq,
+                        },
                         expected_window_epoch: None,
-                    }.cmd_tag(),
+                    }
+                    .cmd_tag(),
                 });
                 continue;
             };
@@ -968,7 +1029,11 @@ impl SimulationEngine {
             };
             let overturned = new_points != shot.points_awarded;
             if overturned {
-                let kind = match new_points { 0 => 2, 2 => 0, _ => 1 };
+                let kind = match new_points {
+                    0 => 2,
+                    2 => 0,
+                    _ => 1,
+                };
                 self.amend_scoring_event(shot, new_points, kind);
             }
             self.push_event(GameRecordEventPayload::CoachChallengeReviewed {
@@ -999,7 +1064,16 @@ impl SimulationEngine {
                 out_player,
                 in_player,
             } => {
-                if validate_substitution(&self.state, cmd.side, out_player, in_player, &self.ruleset, false).is_err() {
+                if validate_substitution(
+                    &self.state,
+                    cmd.side,
+                    out_player,
+                    in_player,
+                    &self.ruleset,
+                    false,
+                )
+                .is_err()
+                {
                     let code = if self.ruleset.roster.fiba_sub_clock_run_reentry_rule {
                         CommandAbortReason::SubIneligibleUntilClockRunAtExecute
                     } else {
@@ -1020,7 +1094,10 @@ impl SimulationEngine {
                 advance,
             } => {
                 if !self.ruleset.timeouts.live_ball_player_to_allowed
-                    && matches!(self.state.game_phase, GamePhase::LiveBall | GamePhase::ShotInFlight | GamePhase::ReboundScramble)
+                    && matches!(
+                        self.state.game_phase,
+                        GamePhase::LiveBall | GamePhase::ShotInFlight | GamePhase::ReboundScramble
+                    )
                 {
                     if queue_if_live_disallowed {
                         self.state.pending_deadball_timeouts[team_idx] = Some(advance);
@@ -1028,7 +1105,11 @@ impl SimulationEngine {
                     return;
                 }
                 if let Some((reason_tag, dur_ds, charged)) =
-                    charge_team_timeout_with_mandatory_slots(&mut self.state, cmd.side, &self.ruleset)
+                    charge_team_timeout_with_mandatory_slots(
+                        &mut self.state,
+                        cmd.side,
+                        &self.ruleset,
+                    )
                 {
                     if let Some(inb) = self.state.inbound_context.as_mut() {
                         inb.allow_both_sides_advance |= self.ruleset.challenges.mode == 2;
@@ -1129,4 +1210,3 @@ impl SimulationEngine {
         }
     }
 }
-

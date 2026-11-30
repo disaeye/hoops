@@ -45,11 +45,7 @@ pub fn compute_event_hash(event_count: u16, events_wire_bytes: &[u8]) -> [u8; 32
     hasher.finalize().into()
 }
 
-pub fn compute_tick_digest(
-    tick: u32,
-    state_hash: [u8; 32],
-    event_hash: [u8; 32],
-) -> [u8; 32] {
+pub fn compute_tick_digest(tick: u32, state_hash: [u8; 32], event_hash: [u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN_TICK_V1);
     hasher.update(tick.to_le_bytes());

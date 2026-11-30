@@ -4,6 +4,7 @@ pub mod enums;
 pub mod events;
 pub mod frames;
 pub mod htr;
+pub mod sidecar;
 pub mod state;
 pub mod tunables;
 
@@ -13,5 +14,6 @@ pub use enums::*;
 pub use events::*;
 pub use frames::*;
 pub use htr::*;
+pub use sidecar::*;
 pub use state::*;
 pub use tunables::*;

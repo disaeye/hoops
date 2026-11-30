@@ -20,7 +20,9 @@ pub enum DecodeError {
     PrivateDictInPublicStream,
     #[error("frame sequence gap: expected {expected}, got {got}")]
     FrameSequenceGap { expected: u32, got: u32 },
-    #[error("event sequence gap: expected {expected}, got {got} (tick={tick}, frame_tick={frame_tick})")]
+    #[error(
+        "event sequence gap: expected {expected}, got {got} (tick={tick}, frame_tick={frame_tick})"
+    )]
     EventSequenceGap {
         expected: u64,
         got: u64,
@@ -83,6 +85,12 @@ impl<'a> CanonicalReader<'a> {
 
     pub fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
+    }
+
+    /// Rewind the cursor so a speculative decode can be retried with a different
+    /// payload layout.
+    pub fn seek(&mut self, pos: usize) {
+        self.pos = pos.min(self.buf.len());
     }
 
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
@@ -346,10 +354,7 @@ impl<A: CanonicalLeBytes, B: CanonicalLeBytes> CanonicalLeBytes for (A, B) {
         self.1.write_canonical_le(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok((
-            A::read_canonical_le(reader)?,
-            B::read_canonical_le(reader)?,
-        ))
+        Ok((A::read_canonical_le(reader)?, B::read_canonical_le(reader)?))
     }
 }
 

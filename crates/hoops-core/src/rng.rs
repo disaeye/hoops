@@ -89,12 +89,7 @@ impl Philox4x32_10 {
     fn single_round(ctr: [u32; 4], key: [u32; 2]) -> [u32; 4] {
         let (hi0, lo0) = Self::mulhilo32(PHILOX_M0, ctr[0]);
         let (hi1, lo1) = Self::mulhilo32(PHILOX_M1, ctr[2]);
-        [
-            hi1 ^ ctr[1] ^ key[0],
-            lo1,
-            hi0 ^ ctr[3] ^ key[1],
-            lo0,
-        ]
+        [hi1 ^ ctr[1] ^ key[0], lo1, hi0 ^ ctr[3] ^ key[1], lo0]
     }
 
     #[inline]

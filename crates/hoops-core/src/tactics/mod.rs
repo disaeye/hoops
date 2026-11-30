@@ -1,6 +1,9 @@
 use crate::model::SUB_DS_UNITS;
 use crate::physics::CourtGeometry;
-use crate::resolve::{compute_pass_intercept_prob, compute_shot_probabilities, ShotEvalInputs, ShotOutcomeProbs};
+use crate::resolve::{
+    compute_pass_intercept_prob, compute_shot_probabilities, shot_form_at, weak_hand_finish,
+    ShotEvalInputs, ShotOutcomeProbs,
+};
 use crate::wire_schema_v1::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,6 +15,7 @@ pub enum CandidateAction {
     Drive { corridor: u8 } = 3,
     Pivot { dir_idx: u8 } = 4,
     FollowPlay = 5,
+    PumpFake = 6,
 }
 
 impl CandidateAction {
@@ -23,8 +27,222 @@ impl CandidateAction {
             Self::Drive { corridor } => (3, corridor),
             Self::Pivot { dir_idx } => (4, dir_idx),
             Self::FollowPlay => (5, 0),
+            Self::PumpFake => (6, 0),
         }
     }
+}
+
+/// Fixed-capacity legal action list (maximum 14 for a five-player offense).
+#[derive(Debug, Clone, Copy)]
+pub struct CandidateActions {
+    actions: [CandidateAction; 16],
+    len: usize,
+}
+
+impl Default for CandidateActions {
+    fn default() -> Self {
+        Self {
+            actions: [CandidateAction::Hold; 16],
+            len: 0,
+        }
+    }
+}
+
+impl CandidateActions {
+    #[inline]
+    fn push(&mut self, action: CandidateAction) {
+        assert!(
+            self.len < self.actions.len(),
+            "candidate action capacity exceeded"
+        );
+        self.actions[self.len] = action;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[CandidateAction] {
+        &self.actions[..self.len]
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&CandidateAction) -> bool) {
+        let mut write = 0usize;
+        for read in 0..self.len {
+            let action = self.actions[read];
+            if keep(&action) {
+                self.actions[write] = action;
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+
+    pub fn sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&CandidateAction) -> K) {
+        self.actions[..self.len].sort_by_key(|action| key(action));
+    }
+}
+
+impl core::ops::Deref for CandidateActions {
+    type Target = [CandidateAction];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl core::ops::DerefMut for CandidateActions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.actions[..self.len]
+    }
+}
+
+impl<'a> IntoIterator for &'a CandidateActions {
+    type Item = &'a CandidateAction;
+    type IntoIter = core::slice::Iter<'a, CandidateAction>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+/// 合球后中枢脚相位的裁决结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PivotOutcome {
+    /// 该步移动合法，中枢脚仍贴地
+    Legal,
+    /// 中枢脚已抬起，球必须在本拍离手
+    MustRelease,
+    /// 走步
+    Travel,
+}
+
+/// 空中接球后首次着地时，按球员相对朝向的横向动量估计先落地的脚。
+pub fn landing_pivot_foot(facing_rad: f64, vx_m_s: f64, vy_m_s: f64) -> PivotFoot {
+    let lateral_velocity = -vx_m_s * libm::sin(facing_rad) + vy_m_s * libm::cos(facing_rad);
+    if lateral_velocity > 0.05 {
+        PivotFoot::Left
+    } else {
+        PivotFoot::Right
+    }
+}
+
+/// 合球后持球人移动一步，更新中枢脚与步数；抬起中枢脚后必须在再次触地前离手
+/// 返回 `(新的中枢脚, 新的步数, 裁决)`。`moving_left` 表示移动方向偏向左脚侧。
+pub fn advance_gathered_step(
+    pivot_foot: PivotFoot,
+    steps_since_gather: u8,
+    moving_left: bool,
+) -> (PivotFoot, u8, PivotOutcome) {
+    match pivot_foot {
+        PivotFoot::Unset => {
+            // 合球后的第一步：移动脚成为非中枢脚，另一只脚确立中枢脚
+            (
+                if moving_left {
+                    PivotFoot::Right
+                } else {
+                    PivotFoot::Left
+                },
+                1,
+                PivotOutcome::Legal,
+            )
+        }
+        PivotFoot::Left | PivotFoot::Right => {
+            let steps = steps_since_gather.saturating_add(1);
+            let moves_pivot = (pivot_foot == PivotFoot::Left) == moving_left;
+            if steps > 2 {
+                (pivot_foot, steps, PivotOutcome::Travel)
+            } else if moves_pivot {
+                (pivot_foot, steps, PivotOutcome::MustRelease)
+            } else {
+                (pivot_foot, steps, PivotOutcome::Legal)
+            }
+        }
+        PivotFoot::LockedBothFeetAfterStep1JumpStop => {
+            let steps = steps_since_gather.saturating_add(1);
+            if steps > 2 {
+                (pivot_foot, steps, PivotOutcome::Travel)
+            } else {
+                // 双脚同时落地后抬起一脚，另一脚成为中枢脚
+                (
+                    if moving_left {
+                        PivotFoot::Right
+                    } else {
+                        PivotFoot::Left
+                    },
+                    steps,
+                    PivotOutcome::Legal,
+                )
+            }
+        }
+    }
+}
+
+/// 合球后发生下一次可观测脚步。抬起的中枢脚不得在传/投离手前返回地面；
+/// 在两步限额内仍可由非中枢脚完成剩余的一步，但不能把已抬起的中枢脚继续当作自由支点。
+pub fn advance_footwork_step(
+    fw: &FootworkRecord,
+    moving_left: bool,
+) -> (PivotFoot, u8, PivotOutcome) {
+    if fw.pivot_lifted_for_shot_or_pass && fw.release_tick.is_none() {
+        let steps = fw.steps_since_gather.saturating_add(1);
+        // A lifted pivot may not touch down before release. A separate non-pivot step can
+        // still be legal within the two-step allowance; a pivot-foot return or third step
+        // is traveling. Jumping off the pivot for a shot/pass is tracked separately by
+        // AirborneWithBall landing state and rejects any pre-release landing.
+        let moves_pivot = (fw.pivot_foot == PivotFoot::Left) == moving_left;
+        let legal_non_pivot_step = fw.dribble_status == DribbleStatus::Gathered
+            && !matches!(
+                fw.pivot_foot,
+                PivotFoot::Unset | PivotFoot::LockedBothFeetAfterStep1JumpStop
+            )
+            && !moves_pivot
+            && steps <= 2;
+        if legal_non_pivot_step {
+            (fw.pivot_foot, steps, PivotOutcome::Legal)
+        } else {
+            (fw.pivot_foot, steps, PivotOutcome::Travel)
+        }
+    } else {
+        advance_gathered_step(fw.pivot_foot, fw.steps_since_gather, moving_left)
+    }
+}
+
+/// 判断合球后是否重新开始运球；收球状态只能投篮、传球或原地护球。
+pub fn violates_double_dribble(fw: &FootworkRecord, action: PlayerActionState) -> bool {
+    fw.dribble_status == DribbleStatus::Gathered
+        && matches!(
+            action,
+            PlayerActionState::Drive | PlayerActionState::Dribble
+        )
+}
+
+/// 将 `Pivot(dir_idx)` 映射到本次支撑脚；已有中枢脚不随旋转方向改变，双脚锁定时禁止 pivot
+pub fn pivot_foot_for_action(current: PivotFoot, dir_idx: u8) -> Option<PivotFoot> {
+    match current {
+        PivotFoot::LockedBothFeetAfterStep1JumpStop => None,
+        PivotFoot::Unset => Some(if dir_idx == 0 {
+            PivotFoot::Left
+        } else {
+            PivotFoot::Right
+        }),
+        pivot => Some(pivot),
+    }
+}
+
+/// 中枢脚抬起后，球在脚再次触地前离手才属合法
+pub fn release_clears_pivot_lift(fw: &FootworkRecord) -> bool {
+    fw.pivot_lifted_for_shot_or_pass
+        && fw.release_tick.is_some()
+        && !fw.foot_touched_down_while_lifted
 }
 
 /// Legal action mask from `FootworkRecord` (§6.1.1).
@@ -37,10 +255,37 @@ pub fn legal_actions_for_holder(
     endgame_wp_mode: bool,
     score_diff: i32,
     shot_clock_rem_10us: Option<u32>,
-) -> Vec<CandidateAction> {
-    let mut out = Vec::with_capacity(16);
+) -> CandidateActions {
+    let mut out = CandidateActions::default();
     let can_pivot = fw.pivot_foot != PivotFoot::LockedBothFeetAfterStep1JumpStop
         && !fw.landed_simultaneously_after_step1;
+
+    if fw.pivot_lifted_for_shot_or_pass {
+        out.push(CandidateAction::Shoot);
+        for &(slot, cid) in active_teammates {
+            out.push(CandidateAction::Pass {
+                target_slot: slot,
+                receiver_cid: cid,
+            });
+        }
+        return out;
+    }
+
+    if fw.dribble_status == DribbleStatus::Gathered && fw.steps_since_gather >= 2 {
+        out.push(CandidateAction::Shoot);
+        for &(slot, cid) in active_teammates {
+            out.push(CandidateAction::Pass {
+                target_slot: slot,
+                receiver_cid: cid,
+            });
+        }
+        if can_pivot {
+            out.push(CandidateAction::Pivot { dir_idx: 0 });
+            out.push(CandidateAction::Pivot { dir_idx: 1 });
+        }
+        out.push(CandidateAction::Hold);
+        return out;
+    }
 
     let hold_allowed_by_sc = match shot_clock_rem_10us {
         Some(sc_u) if endgame_wp_mode => {
@@ -53,6 +298,7 @@ pub fn legal_actions_for_holder(
         DribbleStatus::None => {}
         DribbleStatus::LiveTripleThreat => {
             out.push(CandidateAction::Shoot);
+            out.push(CandidateAction::PumpFake);
             for &(slot, cid) in active_teammates {
                 out.push(CandidateAction::Pass {
                     target_slot: slot,
@@ -67,7 +313,7 @@ pub fn legal_actions_for_holder(
                 out.push(CandidateAction::Pivot { dir_idx: 1 });
             }
             if has_active_play
-                && shot_clock_ds.map_or(true, |sc| sc > tunables.follow_play_min_shot_clock_ds)
+                && shot_clock_ds.is_none_or(|sc| sc > tunables.follow_play_min_shot_clock_ds)
                 && !(endgame_wp_mode && score_diff > 0 && shot_clock_ds.is_none())
             {
                 out.push(CandidateAction::FollowPlay);
@@ -88,7 +334,7 @@ pub fn legal_actions_for_holder(
                 out.push(CandidateAction::Drive { corridor });
             }
             if has_active_play
-                && shot_clock_ds.map_or(true, |sc| sc > tunables.follow_play_min_shot_clock_ds)
+                && shot_clock_ds.is_none_or(|sc| sc > tunables.follow_play_min_shot_clock_ds)
                 && !(endgame_wp_mode && score_diff > 0 && shot_clock_ds.is_none())
             {
                 out.push(CandidateAction::FollowPlay);
@@ -268,7 +514,10 @@ pub fn resolve_anchor_coord(
             attack_dir * (geom.half_length_m - geom.paint_length_m),
             y_sign * (geom.paint_width_m * 0.5),
         ), // Elbow
-        6 => (rim_x - attack_dir * 1.4, y_sign * (geom.paint_width_m * 0.55)), // LowPost
+        6 => (
+            rim_x - attack_dir * 1.4,
+            y_sign * (geom.paint_width_m * 0.55),
+        ), // LowPost
         _ => (rim_x - attack_dir * 0.45, y_sign * 1.85), // DunkerSpot
     };
 
@@ -290,13 +539,12 @@ pub fn resolve_safe_playbook_action(
     if action_kind != 2 && action_kind != 5 {
         return (action_kind, target_role);
     }
-    let resolved_target = if (target_role as usize) < 5
-        && slot_bindings[target_role as usize] != ROSTER_IDX_NONE
-    {
-        target_role
-    } else {
-        primary_role
-    };
+    let resolved_target =
+        if (target_role as usize) < 5 && slot_bindings[target_role as usize] != ROSTER_IDX_NONE {
+            target_role
+        } else {
+            primary_role
+        };
     if actor_role == resolved_target {
         // Real self-loop: downgrade to DribbleHold(1) if ball-handler or SpaceAnchor(0)
         (if has_ball { 1 } else { 0 }, resolved_target)
@@ -317,7 +565,11 @@ pub struct PnrEvalContext<'a> {
     pub defender_fouls: f64,
 }
 
-pub fn eval_predicate(expr: &PredicateExpr, ctx: &PnrEvalContext<'_>, target: &CompiledPlayerSnapshot) -> bool {
+pub fn eval_predicate(
+    expr: &PredicateExpr,
+    ctx: &PnrEvalContext<'_>,
+    target: &CompiledPlayerSnapshot,
+) -> bool {
     match expr {
         PredicateExpr::All(list) => list.iter().all(|c| eval_predicate(c, ctx, target)),
         PredicateExpr::Any(list) => list.iter().any(|c| eval_predicate(c, ctx, target)),
@@ -512,8 +764,8 @@ pub fn compute_help_triangle(
     let h_shrink = (help_shrink_level as f64) / 100.0;
     let t_3pt = (0.5 * (weak_shooter_three as f64) + 0.5 * (weak_shooter_catch as f64)) / 99.0;
     let a = tunables.lambda_help_params;
-    let lambda_help = (a[0] + a[1] * h_shrink * (a[2] + a[3] * d_pen) * (a[4] - a[5] * t_3pt))
-        .clamp(a[6], a[7]);
+    let lambda_help =
+        (a[0] + a[1] * h_shrink * (a[2] + a[3] * d_pen) * (a[4] - a[5] * t_3pt)).clamp(a[6], a[7]);
 
     // Target point interpolates from weak_man toward rim paint protect spot
     let protect_x = rim_xy.0 - (rim_xy.0.signum()) * 1.4;
@@ -596,9 +848,8 @@ pub fn evaluate_v_wp(
     };
 
     let mu_net = delta_s + s_owner * mu_first;
-    let sigma_tot = libm::sqrt(
-        (n_pairs * tunables.wp_pair_variance + sigma2_first).max(tunables.wp_floor_var),
-    );
+    let sigma_tot =
+        libm::sqrt((n_pairs * tunables.wp_pair_variance + sigma2_first).max(tunables.wp_floor_var));
     let z = -mu_net / (core::f64::consts::SQRT_2 * sigma_tot);
     (0.5 * libm::erfc(z)).clamp(0.0, 1.0)
 }
@@ -655,26 +906,106 @@ fn expected_wp_after_foul(ctx: &EndgameWpContext<'_>, t_ev_ds: f64) -> f64 {
     let p_o = ctx.p_orb_ft;
     let sc_off = t_ev_ds <= 240.0;
 
-    let v_11 = evaluate_v_wp(ctx.delta_s + 2.0, t_ev_ds, WpOwner::OppTeam, sc_off, true, ctx.ruleset, ctx.tunables);
-    let v_01 = evaluate_v_wp(ctx.delta_s + 1.0, t_ev_ds, WpOwner::OppTeam, sc_off, true, ctx.ruleset, ctx.tunables);
-    let v_10_reb = p_o * evaluate_v_wp(ctx.delta_s + 1.0, t_ev_ds, WpOwner::SelfTeam, t_ev_ds <= 140.0, false, ctx.ruleset, ctx.tunables)
-        + (1.0 - p_o) * evaluate_v_wp(ctx.delta_s + 1.0, t_ev_ds, WpOwner::OppTeam, sc_off, false, ctx.ruleset, ctx.tunables);
-    let v_00_reb = p_o * evaluate_v_wp(ctx.delta_s, t_ev_ds, WpOwner::SelfTeam, t_ev_ds <= 140.0, false, ctx.ruleset, ctx.tunables)
-        + (1.0 - p_o) * evaluate_v_wp(ctx.delta_s, t_ev_ds, WpOwner::OppTeam, sc_off, false, ctx.ruleset, ctx.tunables);
+    let v_11 = evaluate_v_wp(
+        ctx.delta_s + 2.0,
+        t_ev_ds,
+        WpOwner::OppTeam,
+        sc_off,
+        true,
+        ctx.ruleset,
+        ctx.tunables,
+    );
+    let v_01 = evaluate_v_wp(
+        ctx.delta_s + 1.0,
+        t_ev_ds,
+        WpOwner::OppTeam,
+        sc_off,
+        true,
+        ctx.ruleset,
+        ctx.tunables,
+    );
+    let v_10_reb =
+        p_o * evaluate_v_wp(
+            ctx.delta_s + 1.0,
+            t_ev_ds,
+            WpOwner::SelfTeam,
+            t_ev_ds <= 140.0,
+            false,
+            ctx.ruleset,
+            ctx.tunables,
+        ) + (1.0 - p_o)
+            * evaluate_v_wp(
+                ctx.delta_s + 1.0,
+                t_ev_ds,
+                WpOwner::OppTeam,
+                sc_off,
+                false,
+                ctx.ruleset,
+                ctx.tunables,
+            );
+    let v_00_reb =
+        p_o * evaluate_v_wp(
+            ctx.delta_s,
+            t_ev_ds,
+            WpOwner::SelfTeam,
+            t_ev_ds <= 140.0,
+            false,
+            ctx.ruleset,
+            ctx.tunables,
+        ) + (1.0 - p_o)
+            * evaluate_v_wp(
+                ctx.delta_s,
+                t_ev_ds,
+                WpOwner::OppTeam,
+                sc_off,
+                false,
+                ctx.ruleset,
+                ctx.tunables,
+            );
 
     p * p * v_11 + q * p * v_01 + p * q * v_10_reb + q * q * v_00_reb
 }
 
-fn expected_wp_n_ft(ctx: &EndgameWpContext<'_>, n_ft: u8, base_delta_s: f64, t_foul_ds: f64) -> f64 {
+fn expected_wp_n_ft(
+    ctx: &EndgameWpContext<'_>,
+    n_ft: u8,
+    base_delta_s: f64,
+    t_foul_ds: f64,
+) -> f64 {
     let p = ctx.p_ft;
     let q = 1.0 - p;
     let p_o = ctx.p_orb_ft;
     let sc_off_opp = t_foul_ds <= 240.0;
     let sc_off_orb = t_foul_ds <= 140.0;
     if n_ft == 1 {
-        let made = evaluate_v_wp(base_delta_s + 1.0, t_foul_ds, WpOwner::OppTeam, sc_off_opp, true, ctx.ruleset, ctx.tunables);
-        let miss = p_o * evaluate_v_wp(base_delta_s, t_foul_ds, WpOwner::SelfTeam, sc_off_orb, false, ctx.ruleset, ctx.tunables)
-            + (1.0 - p_o) * evaluate_v_wp(base_delta_s, t_foul_ds, WpOwner::OppTeam, sc_off_opp, false, ctx.ruleset, ctx.tunables);
+        let made = evaluate_v_wp(
+            base_delta_s + 1.0,
+            t_foul_ds,
+            WpOwner::OppTeam,
+            sc_off_opp,
+            true,
+            ctx.ruleset,
+            ctx.tunables,
+        );
+        let miss =
+            p_o * evaluate_v_wp(
+                base_delta_s,
+                t_foul_ds,
+                WpOwner::SelfTeam,
+                sc_off_orb,
+                false,
+                ctx.ruleset,
+                ctx.tunables,
+            ) + (1.0 - p_o)
+                * evaluate_v_wp(
+                    base_delta_s,
+                    t_foul_ds,
+                    WpOwner::OppTeam,
+                    sc_off_opp,
+                    false,
+                    ctx.ruleset,
+                    ctx.tunables,
+                );
         p * made + q * miss
     } else if n_ft == 2 {
         let mut temp_ctx = *ctx;
@@ -691,9 +1022,34 @@ fn expected_wp_n_ft(ctx: &EndgameWpContext<'_>, n_ft: u8, base_delta_s: f64, t_f
                 _ => p * p,
             };
             let ds_after_two = base_delta_s + (made_first_two as f64);
-            let made_last = evaluate_v_wp(ds_after_two + 1.0, t_foul_ds, WpOwner::OppTeam, sc_off_opp, true, ctx.ruleset, ctx.tunables);
-            let miss_last = p_o * evaluate_v_wp(ds_after_two, t_foul_ds, WpOwner::SelfTeam, sc_off_orb, false, ctx.ruleset, ctx.tunables)
-                + (1.0 - p_o) * evaluate_v_wp(ds_after_two, t_foul_ds, WpOwner::OppTeam, sc_off_opp, false, ctx.ruleset, ctx.tunables);
+            let made_last = evaluate_v_wp(
+                ds_after_two + 1.0,
+                t_foul_ds,
+                WpOwner::OppTeam,
+                sc_off_opp,
+                true,
+                ctx.ruleset,
+                ctx.tunables,
+            );
+            let miss_last =
+                p_o * evaluate_v_wp(
+                    ds_after_two,
+                    t_foul_ds,
+                    WpOwner::SelfTeam,
+                    sc_off_orb,
+                    false,
+                    ctx.ruleset,
+                    ctx.tunables,
+                ) + (1.0 - p_o)
+                    * evaluate_v_wp(
+                        ds_after_two,
+                        t_foul_ds,
+                        WpOwner::OppTeam,
+                        sc_off_opp,
+                        false,
+                        ctx.ruleset,
+                        ctx.tunables,
+                    );
             total += prob_first_two * (p * made_last + q * miss_last);
         }
         total
@@ -741,9 +1097,25 @@ pub fn evaluate_wp_shoot(
         let t_ev = ceil_10us_to_ds(ctx.gc_rem_10us - (delta_u_eff / 2));
         let (p_surv, p_steal, p_foul) =
             competing_risks(ctx.lambda_steal_per_ds, lambda_foul, delta_t_eff_ds);
-        let wp_surv = evaluate_v_wp(ctx.delta_s, 0.0, WpOwner::None, true, false, ctx.ruleset, ctx.tunables);
+        let wp_surv = evaluate_v_wp(
+            ctx.delta_s,
+            0.0,
+            WpOwner::None,
+            true,
+            false,
+            ctx.ruleset,
+            ctx.tunables,
+        );
         let wp_foul = expected_wp_after_foul(ctx, t_ev);
-        let wp_steal = evaluate_v_wp(ctx.delta_s, t_ev, WpOwner::OppTeam, t_ev <= 240.0, false, ctx.ruleset, ctx.tunables);
+        let wp_steal = evaluate_v_wp(
+            ctx.delta_s,
+            t_ev,
+            WpOwner::OppTeam,
+            t_ev <= 240.0,
+            false,
+            ctx.ruleset,
+            ctx.tunables,
+        );
         return (p_surv * wp_surv + p_foul * wp_foul + p_steal * wp_steal).clamp(0.0, 1.0);
     }
 
@@ -752,12 +1124,46 @@ pub fn evaluate_wp_shoot(
     let t_rim = ceil_10us_to_ds(ctx.gc_rem_10us.saturating_sub(delta_u_flight));
 
     let v_pts = shot_val as f64;
-    let wp_blk = evaluate_v_wp(ctx.delta_s, t_rel, WpOwner::OppTeam, t_rel <= 240.0, false, ctx.ruleset, ctx.tunables);
+    let wp_blk = evaluate_v_wp(
+        ctx.delta_s,
+        t_rel,
+        WpOwner::OppTeam,
+        t_rel <= 240.0,
+        false,
+        ctx.ruleset,
+        ctx.tunables,
+    );
     let wp_and1 = expected_wp_n_ft(ctx, 1, ctx.delta_s + v_pts, t_rel);
     let wp_foul_miss = expected_wp_n_ft(ctx, shot_val, ctx.delta_s, t_rel);
-    let wp_make = evaluate_v_wp(ctx.delta_s + v_pts, t_rim, WpOwner::OppTeam, t_rim <= 240.0, true, ctx.ruleset, ctx.tunables);
-    let wp_miss = ctx.p_orb * evaluate_v_wp(ctx.delta_s, t_rim, WpOwner::SelfTeam, t_rim <= 140.0, false, ctx.ruleset, ctx.tunables)
-        + (1.0 - ctx.p_orb) * evaluate_v_wp(ctx.delta_s, t_rim, WpOwner::OppTeam, t_rim <= 240.0, false, ctx.ruleset, ctx.tunables);
+    let wp_make = evaluate_v_wp(
+        ctx.delta_s + v_pts,
+        t_rim,
+        WpOwner::OppTeam,
+        t_rim <= 240.0,
+        true,
+        ctx.ruleset,
+        ctx.tunables,
+    );
+    let wp_miss = ctx.p_orb
+        * evaluate_v_wp(
+            ctx.delta_s,
+            t_rim,
+            WpOwner::SelfTeam,
+            t_rim <= 140.0,
+            false,
+            ctx.ruleset,
+            ctx.tunables,
+        )
+        + (1.0 - ctx.p_orb)
+            * evaluate_v_wp(
+                ctx.delta_s,
+                t_rim,
+                WpOwner::OppTeam,
+                t_rim <= 240.0,
+                false,
+                ctx.ruleset,
+                ctx.tunables,
+            );
 
     (probs.p_blk_tov * wp_blk
         + probs.p_and1 * wp_and1
@@ -853,12 +1259,25 @@ impl<'a> EpvEvaluator<'a> {
             self.tunables,
             self.badges,
             ShotEvalInputs {
+                form: shot_form_at(shooter, dist),
+                weak_hand_finish: weak_hand_finish(
+                    shooter.physical.dominant_hand,
+                    y_m,
+                    self.attack_dir,
+                ),
+                clutch: false,
+                assist_quality: 0.0,
                 zone,
                 is_three,
                 dist_to_rim_m: dist,
                 is_catch_and_shoot: true,
                 c_geom,
-                backboard_angle_factor: 0.2,
+                backboard_angle_factor: self.geom.backboard_angle_factor(
+                    x_m,
+                    y_m,
+                    self.attack_dir,
+                    is_three,
+                ),
                 fatigue_penalty: fatigue_pen,
                 rhythm_score: rhythm,
                 release_foul: false,
@@ -867,7 +1286,8 @@ impl<'a> EpvEvaluator<'a> {
             def_block,
         );
         let v_pts = if is_three { 3.0 } else { 2.0 };
-        let p_ft = (0.50 + 0.42 * (shooter.attributes[AttrIdx::FreeThrow] as f64 / 99.0)).clamp(0.45, 0.95);
+        let p_ft = (0.50 + 0.42 * (shooter.attributes[AttrIdx::FreeThrow] as f64 / 99.0))
+            .clamp(0.45, 0.95);
         let e_ft_1 = self.epv_ft(p_ft, p_orb_ft, 1);
         let e_ft_v = self.epv_ft(p_ft, p_orb_ft, if is_three { 3 } else { 2 });
 
@@ -878,7 +1298,7 @@ impl<'a> EpvEvaluator<'a> {
             - probs.p_blk_tov * self.tunables.epv_opp_transition;
 
         // Suppress unrealistic backcourt heaves unless end-of-clock desperation (<= 2.5s)
-        if (x_m * self.attack_dir) < -0.5 && self.shot_clock_ds.map_or(true, |sc| sc > 25) {
+        if (x_m * self.attack_dir) < -0.5 && self.shot_clock_ds.is_none_or(|sc| sc > 25) {
             base_epv * 0.12
         } else {
             base_epv
@@ -914,14 +1334,16 @@ impl<'a> EpvEvaluator<'a> {
         let c_start = def_c_geom_fn(hx, hy);
 
         let ball_handle = h_snap.attributes[AttrIdx::BallHandle] as f64 / 99.0;
-        let p_steal_drive = ((0.04 + 0.06 * (1.0 - ball_handle)) * (1.0 + 0.35 * c_start)).clamp(0.01, 0.18);
+        let p_steal_drive =
+            ((0.04 + 0.06 * (1.0 - ball_handle)) * (1.0 + 0.35 * c_start)).clamp(0.01, 0.18);
         let p_charge_cond = (0.015 + 0.025 * (1.0 - ball_handle)).clamp(0.005, 0.08);
         let p_charge = (1.0 - p_steal_drive) * p_charge_cond;
         let p_survive = (1.0 - p_steal_drive) * (1.0 - p_charge_cond);
 
         let c_end = def_c_geom_fn(end_x, end_y);
-        let shoot_val = self.epv_shoot_at(h_snap, end_x, end_y, c_end, 72.0, 68.0, 0.0, 0.0, 0.25, 0.14)
-            * dist_factor;
+        let shoot_val = self.epv_shoot_at(
+            h_snap, end_x, end_y, c_end, 72.0, 68.0, 0.0, 0.0, 0.25, 0.14,
+        ) * dist_factor;
 
         if d == 0 {
             return p_survive * shoot_val
@@ -959,7 +1381,14 @@ impl<'a> EpvEvaluator<'a> {
         off_team: &[(u8, &CompiledPlayerSnapshot, f64, f64)], // (slot, snap, x, y)
         def_c_geom_fn: &dyn Fn(f64, f64) -> f64,
     ) -> f64 {
-        self.epv_drive_with_cached_best_pass(handler_idx, corridor, d, off_team, def_c_geom_fn, None)
+        self.epv_drive_with_cached_best_pass(
+            handler_idx,
+            corridor,
+            d,
+            off_team,
+            def_c_geom_fn,
+            None,
+        )
     }
 
     pub fn epv_pass(
@@ -977,7 +1406,8 @@ impl<'a> EpvEvaluator<'a> {
         let mid_c = def_c_geom_fn((px + tx) * 0.5, (py + ty) * 0.5);
         let def_dist_est = (2.6 * (1.0 - mid_c)).max(0.35);
         let reach_eff = 1.65 + (pass_dist / 12.0) * 0.35;
-        let (p_int, p_bob) = compute_pass_intercept_prob(p_snap, t_snap, def_dist_est, reach_eff, self.tunables);
+        let (p_int, p_bob) =
+            compute_pass_intercept_prob(p_snap, t_snap, def_dist_est, reach_eff, self.tunables);
         let d_rem = d - 1;
         let c_t = def_c_geom_fn(tx, ty);
         let shoot_t = self.epv_shoot_at(t_snap, tx, ty, c_t, 70.0, 65.0, 0.0, 0.0, 0.24, 0.14);
@@ -991,7 +1421,7 @@ impl<'a> EpvEvaluator<'a> {
         let mut catch_val = shoot_t.max(best_drive_t);
         if d == 2 {
             let pass_ds = (pass_dist / 1.4).round() as u16;
-            let rem_ok = self.shot_clock_ds.map_or(true, |sc| {
+            let rem_ok = self.shot_clock_ds.is_none_or(|sc| {
                 sc.saturating_sub(pass_ds) >= self.tunables.epv_extra_pass_min_rem_shot_ds
             });
             if rem_ok {
@@ -1001,7 +1431,8 @@ impl<'a> EpvEvaluator<'a> {
                     }
                     let &(_, k_snap, kx, ky) = &off_team[k];
                     let c_k = (def_c_geom_fn(kx, ky) * 0.8).clamp(0.0, 1.0);
-                    let shoot_k = self.epv_shoot_at(k_snap, kx, ky, c_k, 68.0, 62.0, 0.0, 0.0, 0.24, 0.14);
+                    let shoot_k =
+                        self.epv_shoot_at(k_snap, kx, ky, c_k, 68.0, 62.0, 0.0, 0.0, 0.24, 0.14);
                     let drive_k = self.epv_drive(k, 0, 0, off_team, def_c_geom_fn);
                     let extra = self.tunables.epv_gamma_extra
                         * ((1.0 - p_int * 0.5) * (1.0 - p_bob * 0.5) * shoot_k.max(drive_k)
@@ -1013,7 +1444,9 @@ impl<'a> EpvEvaluator<'a> {
             }
         }
         let pass_friction = 0.05 + 0.008 * pass_dist;
-        ((1.0 - p_int) * (1.0 - p_bob) * catch_val - p_int * self.tunables.epv_opp_transition - pass_friction)
+        ((1.0 - p_int) * (1.0 - p_bob) * catch_val
+            - p_int * self.tunables.epv_opp_transition
+            - pass_friction)
             .max(0.0)
     }
 
@@ -1226,7 +1659,8 @@ pub fn evaluate_spacing_potential_field(
     let bounds = geom.inbounds_nav_bounds(0.85);
     let rim_xy = geom.rim_xy(attack_dir);
     let t3 = (0.5 * f64::from(actor_snap.attributes[AttrIdx::ThreePoint])
-        + 0.5 * f64::from(actor_snap.attributes[AttrIdx::CatchAndShoot])) / 99.0;
+        + 0.5 * f64::from(actor_snap.attributes[AttrIdx::CatchAndShoot]))
+        / 99.0;
     let mid_r = f64::from(actor_snap.attributes[AttrIdx::MidRange]) / 99.0;
 
     const COS6: [f64; 6] = [1.0, 0.5, -0.5, -1.0, -0.5, 0.5];
@@ -1292,14 +1726,8 @@ pub fn evaluate_spacing_potential_field(
             }
             let dd = libm::hypot(cx - def_xy[d].0, cy - def_xy[d].1);
             def_dens += libm::exp(-(dd * dd) / 2.8);
-            let dl = dist_point_to_segment(
-                def_xy[d].0,
-                def_xy[d].1,
-                handler_xy.0,
-                handler_xy.1,
-                cx,
-                cy,
-            );
+            let dl =
+                dist_point_to_segment(def_xy[d].0, def_xy[d].1, handler_xy.0, handler_xy.1, cx, cy);
             if dl < min_lane_d {
                 min_lane_d = dl;
             }
@@ -1308,7 +1736,8 @@ pub fn evaluate_spacing_potential_field(
 
         let mut drive_corr_pen = 0.0;
         if handler_is_driving {
-            let d_corr = dist_point_to_segment(cx, cy, handler_xy.0, handler_xy.1, rim_xy.0, rim_xy.1);
+            let d_corr =
+                dist_point_to_segment(cx, cy, handler_xy.0, handler_xy.1, rim_xy.0, rim_xy.1);
             if d_corr < 1.65 {
                 drive_corr_pen = 1.85 * (1.65 - d_corr);
             }
@@ -1435,17 +1864,16 @@ pub fn compute_offball_screen_read(
         } else {
             cutter_xy.1 + 2.6
         };
-        return (
-            5,
-            bounds.clamp(rim_xy.0 - attack_dir * 6.8, flare_y),
-            0.78,
-        );
+        return (5, bounds.clamp(rim_xy.0 - attack_dir * 6.8, flare_y), 0.78);
     }
 
     // Defender trails behind -> tight shoulder Curl around screener toward elbow/rim
     let s_side = if screener_xy.1 >= 0.0 { 1.0 } else { -1.0 };
     let target = if d_cut_scr > 1.35 {
-        bounds.clamp(screener_xy.0 - attack_dir * 0.45, screener_xy.1 + s_side * 0.90)
+        bounds.clamp(
+            screener_xy.0 - attack_dir * 0.45,
+            screener_xy.1 + s_side * 0.90,
+        )
     } else {
         bounds.clamp(rim_xy.0 - attack_dir * 3.8, screener_xy.1 * 0.45)
     };

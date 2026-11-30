@@ -6,7 +6,7 @@ use crate::engine::defense::TeamDefensePlan;
 use crate::wire_schema_v1::commands::{
     AnchoredCommand, BoundedCommandQueue, BoundedDedupWindow32, PlayId,
 };
-use crate::wire_schema_v1::config_ir::MatchInitSpecV1;
+use crate::wire_schema_v1::config_ir::MatchInitSpecV2;
 use crate::wire_schema_v1::enums::*;
 use crate::wire_schema_v1::events::GameRecordEventV1;
 
@@ -183,8 +183,7 @@ impl CanonicalLeBytes for RuleCallSnapshot {
         self.whistle_after_shooting_motion_started
             .write_canonical_le(out);
         self.oob_simultaneous_with_made_fg.write_canonical_le(out);
-        self.official_not_reasonably_certain
-            .write_canonical_le(out);
+        self.official_not_reasonably_certain.write_canonical_le(out);
         self.basket_made_on_play.write_canonical_le(out);
         self.ball_in_frontcourt_at_call.write_canonical_le(out);
         self.interruption_spot.write_canonical_le(out);
@@ -450,8 +449,7 @@ impl CanonicalLeBytes for ShotContext {
         self.basket_scored_tick.write_canonical_le(out);
         self.rim_touched.write_canonical_le(out);
         self.backboard_contact.write_canonical_le(out);
-        self.released_before_shot_clock_zero
-            .write_canonical_le(out);
+        self.released_before_shot_clock_zero.write_canonical_le(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
@@ -746,8 +744,7 @@ impl CanonicalLeBytes for ReviewableEventEntry {
         self.ground_truth_goaltend_violation.write_canonical_le(out);
         self.ground_truth_def_foul_after_motion_start
             .write_canonical_le(out);
-        self.official_not_reasonably_certain
-            .write_canonical_le(out);
+        self.official_not_reasonably_certain.write_canonical_le(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
@@ -842,7 +839,10 @@ impl<const N: usize> BoundedReviewableEventRing<N> {
         let mut best_seq = u64::MAX;
         for i in 0..N {
             let e = &self.entries[i];
-            if e.stoppage_occurred_since && !pinned_event_seqs.contains(&e.event_seq) && e.event_seq < best_seq {
+            if e.stoppage_occurred_since
+                && !pinned_event_seqs.contains(&e.event_seq)
+                && e.event_seq < best_seq
+            {
                 best_seq = e.event_seq;
                 best_idx = Some(i);
             }
@@ -887,7 +887,10 @@ impl<'de, const N: usize> Deserialize<'de> for BoundedReviewableEventRing<N> {
         }
         let h = Helper::deserialize(deserializer)?;
         if h.entries.len() != N {
-            return Err(serde::de::Error::invalid_length(h.entries.len(), &"ring size N"));
+            return Err(serde::de::Error::invalid_length(
+                h.entries.len(),
+                &"ring size N",
+            ));
         }
         let mut arr = Box::new([ReviewableEventEntry::default(); N]);
         for (i, item) in h.entries.into_iter().enumerate() {
@@ -967,7 +970,10 @@ impl<'de, const N: usize> serde::Deserialize<'de> for BoundedSubQueue<N> {
         for (i, e) in h.entries.into_iter().enumerate() {
             entries[i] = e;
         }
-        Ok(Self { len: h.len, entries })
+        Ok(Self {
+            len: h.len,
+            entries,
+        })
     }
 }
 
@@ -1198,6 +1204,18 @@ pub struct PlayerRuntimeState {
     pub help_reaction_timer_ds: u8,
     pub help_target_valid: bool,
     pub help_committed_xy: [f64; 2],
+    /// 接触 / 落地 / 扑防过冲后的平衡恢复剩余拍数，期间转向与加速能力下降
+    #[serde(default)]
+    pub contact_recovery_ticks: u8,
+    /// 投篮前摇剩余拍数，归零时球离手
+    #[serde(default)]
+    pub shot_windup_ticks: u8,
+    /// 投篮假动作剩余拍数
+    #[serde(default)]
+    pub pump_fake_ticks: u8,
+    /// 防守人骑髋跟随持球人的累计拍数，用于截断骑髋
+    #[serde(default)]
+    pub hip_ride_ticks: u8,
 }
 
 impl Default for PlayerRuntimeState {
@@ -1246,12 +1264,28 @@ impl Default for PlayerRuntimeState {
             help_reaction_timer_ds: 0,
             help_target_valid: false,
             help_committed_xy: [0.0, 0.0],
+            contact_recovery_ticks: 0,
+            shot_windup_ticks: 0,
+            pump_fake_ticks: 0,
+            hip_ride_ticks: 0,
         }
     }
 }
 
 impl CanonicalLeBytes for PlayerRuntimeState {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.write_fields(out, true);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Self::read_canonical_le_with_new_fields(reader, true)
+    }
+}
+
+impl PlayerRuntimeState {
+    /// Write the player record, optionally including the V2 physics fields that
+    /// revision 1 payloads do not carry.
+    fn write_fields(&self, out: &mut Vec<u8>, include_new_fields: bool) {
         self.is_present.write_canonical_le(out);
         self.on_court_slot.write_canonical_le(out);
         self.x_m.write_canonical_le(out);
@@ -1276,8 +1310,7 @@ impl CanonicalLeBytes for PlayerRuntimeState {
         self.ejected.write_canonical_le(out);
         self.fouled_out_staying_on_court.write_canonical_le(out);
         self.locked_out_for_game.write_canonical_le(out);
-        self.stint_lock_remaining_live_ticks
-            .write_canonical_le(out);
+        self.stint_lock_remaining_live_ticks.write_canonical_le(out);
         self.fiba_sub_reentry_lock.write_canonical_le(out);
         self.injury_state.write_canonical_le(out);
         self.court_time_live_ds.write_canonical_le(out);
@@ -1296,10 +1329,23 @@ impl CanonicalLeBytes for PlayerRuntimeState {
         self.help_reaction_timer_ds.write_canonical_le(out);
         self.help_target_valid.write_canonical_le(out);
         self.help_committed_xy.write_canonical_le(out);
+        if include_new_fields {
+            self.contact_recovery_ticks.write_canonical_le(out);
+            self.shot_windup_ticks.write_canonical_le(out);
+            self.pump_fake_ticks.write_canonical_le(out);
+            self.hip_ride_ticks.write_canonical_le(out);
+        }
     }
+}
 
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
+impl PlayerRuntimeState {
+    /// Read a player record, optionally including the V2 physics fields that
+    /// revision 1 payloads do not carry.
+    fn read_canonical_le_with_new_fields(
+        reader: &mut CanonicalReader<'_>,
+        include_new_fields: bool,
+    ) -> Result<Self, DecodeError> {
+        let mut s = Self {
             is_present: bool::read_canonical_le(reader)?,
             on_court_slot: Option::<u8>::read_canonical_le(reader)?,
             x_m: f64::read_canonical_le(reader)?,
@@ -1343,6 +1389,43 @@ impl CanonicalLeBytes for PlayerRuntimeState {
             help_reaction_timer_ds: u8::read_canonical_le(reader)?,
             help_target_valid: bool::read_canonical_le(reader)?,
             help_committed_xy: <[f64; 2]>::read_canonical_le(reader)?,
+            contact_recovery_ticks: 0,
+            shot_windup_ticks: 0,
+            pump_fake_ticks: 0,
+            hip_ride_ticks: 0,
+        };
+        if include_new_fields {
+            s.contact_recovery_ticks = u8::read_canonical_le(reader)?;
+            s.shot_windup_ticks = u8::read_canonical_le(reader)?;
+            s.pump_fake_ticks = u8::read_canonical_le(reader)?;
+            s.hip_ride_ticks = u8::read_canonical_le(reader)?;
+        }
+        Ok(s)
+    }
+}
+
+/// 前摇期间保留投篮球员和合球前的接球投篮状态。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PendingShotRelease {
+    pub shooter_roster_idx: u8,
+    pub is_catch_and_shoot: bool,
+    /// 上摇期间已判定的投篮犯规：投篮动作已启动但球尚未离手时，防守人接触投篮人
+    /// （NBA Rule 4 §XI / FIBA Art. 15.1.2–15.1.3、OBRI 15-4/15-7），
+    /// 判投篮犯规并让该次投篮延续至飞行结算。
+    pub deferred_foul: Option<DeferredShotFoul>,
+}
+
+impl CanonicalLeBytes for PendingShotRelease {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.shooter_roster_idx.write_canonical_le(out);
+        self.is_catch_and_shoot.write_canonical_le(out);
+        self.deferred_foul.write_canonical_le(out);
+    }
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            shooter_roster_idx: u8::read_canonical_le(reader)?,
+            is_catch_and_shoot: bool::read_canonical_le(reader)?,
+            deferred_foul: Option::<DeferredShotFoul>::read_canonical_le(reader)?,
         })
     }
 }
@@ -1363,6 +1446,9 @@ pub struct BallRuntimeState {
     pub passes_over_backboard_top_plane: bool,
     pub last_passer_roster_idx: Option<u8>,
     pub last_pass_completed_tick: u32,
+    /// 投篮前摇期间等待释放的投篮参数
+    #[serde(default)]
+    pub pending_release: Option<PendingShotRelease>,
 }
 
 impl Default for BallRuntimeState {
@@ -1382,12 +1468,25 @@ impl Default for BallRuntimeState {
             passes_over_backboard_top_plane: false,
             last_passer_roster_idx: None,
             last_pass_completed_tick: 0,
+            pending_release: None,
         }
     }
 }
 
 impl CanonicalLeBytes for BallRuntimeState {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.write_fields(out, true);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Self::read_canonical_le_with_new_fields(reader, true)
+    }
+}
+
+impl BallRuntimeState {
+    /// Write the ball record, optionally including the V2 pending-shot-release
+    /// payload that revision 1 payloads do not carry.
+    fn write_fields(&self, out: &mut Vec<u8>, include_new_fields: bool) {
         self.position_m.write_canonical_le(out);
         self.velocity_m_s.write_canonical_le(out);
         self.ball_state.write_canonical_le(out);
@@ -1402,9 +1501,20 @@ impl CanonicalLeBytes for BallRuntimeState {
         self.passes_over_backboard_top_plane.write_canonical_le(out);
         self.last_passer_roster_idx.write_canonical_le(out);
         self.last_pass_completed_tick.write_canonical_le(out);
+        if include_new_fields {
+            self.pending_release.write_canonical_le(out);
+        }
     }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
+}
+
+impl BallRuntimeState {
+    /// Read a ball record, optionally including the V2 pending-shot-release payload
+    /// that revision 1 payloads do not carry.
+    fn read_canonical_le_with_new_fields(
+        reader: &mut CanonicalReader<'_>,
+        include_new_fields: bool,
+    ) -> Result<Self, DecodeError> {
+        let mut s = Self {
             position_m: <[f64; 3]>::read_canonical_le(reader)?,
             velocity_m_s: <[f64; 3]>::read_canonical_le(reader)?,
             ball_state: BallState::read_canonical_le(reader)?,
@@ -1419,7 +1529,12 @@ impl CanonicalLeBytes for BallRuntimeState {
             passes_over_backboard_top_plane: bool::read_canonical_le(reader)?,
             last_passer_roster_idx: Option::<u8>::read_canonical_le(reader)?,
             last_pass_completed_tick: u32::read_canonical_le(reader)?,
-        })
+            pending_release: None,
+        };
+        if include_new_fields {
+            s.pending_release = Option::<PendingShotRelease>::read_canonical_le(reader)?;
+        }
+        Ok(s)
     }
 }
 
@@ -1611,6 +1726,18 @@ pub struct GameState {
 
 impl CanonicalLeBytes for GameState {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.write_fields(out, true);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Self::read_canonical_le_with_new_fields(reader, true)
+    }
+}
+
+impl GameState {
+    /// Write the game state, optionally including the V2 per-player and per-ball
+    /// physics fields that revision 1 payloads do not carry.
+    fn write_fields(&self, out: &mut Vec<u8>, include_new_fields: bool) {
         // 1
         self.sim_tick.write_canonical_le(out);
         self.quarter.write_canonical_le(out);
@@ -1708,15 +1835,24 @@ impl CanonicalLeBytes for GameState {
         self.xout_rotator_slot.write_canonical_le(out);
         self.xout_timer_ds.write_canonical_le(out);
         // 5
-        self.players.write_canonical_le(out);
+        for player in &self.players {
+            player.write_fields(out, include_new_fields);
+        }
         // 6
-        self.ball.write_canonical_le(out);
+        self.ball.write_fields(out, include_new_fields);
         // 7
         self.team_states.write_canonical_le(out);
     }
+}
 
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
+impl GameState {
+    /// Read the game state, optionally including the V2 per-player and per-ball
+    /// physics fields that revision 1 payloads do not carry.
+    fn read_canonical_le_with_new_fields(
+        reader: &mut CanonicalReader<'_>,
+        include_new_fields: bool,
+    ) -> Result<Self, DecodeError> {
+        let s = Self {
             sim_tick: u32::read_canonical_le(reader)?,
             quarter: u8::read_canonical_le(reader)?,
             game_clock_rem_10us: u32::read_canonical_le(reader)?,
@@ -1812,13 +1948,33 @@ impl CanonicalLeBytes for GameState {
             pnr_read_branch: <[u8; 2]>::read_canonical_le(reader)?,
             xout_rotator_slot: <[u8; 2]>::read_canonical_le(reader)?,
             xout_timer_ds: <[u8; 2]>::read_canonical_le(reader)?,
-            players: <[PlayerRuntimeState; 30]>::read_canonical_le(reader)?,
-            ball: BallRuntimeState::read_canonical_le(reader)?,
+            players: read_player_array(reader, include_new_fields)?,
+            ball: BallRuntimeState::read_canonical_le_with_new_fields(reader, include_new_fields)?,
             team_states: <[TeamRuntimeState; 2]>::read_canonical_le(reader)?,
-        })
+        };
+        Ok(s)
     }
 }
 
+/// Read the 30-slot player array, honouring the payload revision.
+fn read_player_array(
+    reader: &mut CanonicalReader<'_>,
+    include_new_fields: bool,
+) -> Result<[PlayerRuntimeState; 30], DecodeError> {
+    let mut players = [PlayerRuntimeState::default(); 30];
+    for slot in players.iter_mut() {
+        *slot = PlayerRuntimeState::read_canonical_le_with_new_fields(reader, include_new_fields)?;
+    }
+    Ok(players)
+}
+
+/// Revision 1 engine checkpoint.
+///
+/// This is the pre-V2 payload: it carries neither the per-player physics fields
+/// (`contact_recovery_ticks`, `shot_windup_ticks`, `pump_fake_ticks`,
+/// `hip_ride_ticks`) nor the ball's pending-shot-release payload. It is kept
+/// verbatim so archives written before V2 still round-trip byte-for-byte.
+/// New checkpoints are written as [`EngineCheckpointSnapshotV2`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EngineCheckpointSnapshotV1 {
     pub state: GameState,
@@ -1828,15 +1984,67 @@ pub struct EngineCheckpointSnapshotV1 {
 
 impl CanonicalLeBytes for EngineCheckpointSnapshotV1 {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.state.write_fields(out, false);
+        self.prev_rolling_hash.write_canonical_le(out);
+        self.current_tick_events.write_canonical_le(out);
+    }
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            state: GameState::read_canonical_le_with_new_fields(reader, false)?,
+            prev_rolling_hash: <[u8; 32]>::read_canonical_le(reader)?,
+            current_tick_events: Vec::<GameRecordEventV1>::read_canonical_le(reader)?,
+        })
+    }
+}
+
+/// Revision 2 engine checkpoint.
+///
+/// Carries the V2 physics state. Reading accepts both revisions so archives
+/// written before V2 stay loadable; writing always emits revision 2.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EngineCheckpointSnapshotV2 {
+    pub state: GameState,
+    pub prev_rolling_hash: [u8; 32],
+    pub current_tick_events: Vec<GameRecordEventV1>,
+}
+
+impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
         self.state.write_canonical_le(out);
         self.prev_rolling_hash.write_canonical_le(out);
         self.current_tick_events.write_canonical_le(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
-            state: GameState::read_canonical_le(reader)?,
+            state: GameState::read_canonical_le_with_new_fields(reader, true)?,
             prev_rolling_hash: <[u8; 32]>::read_canonical_le(reader)?,
             current_tick_events: Vec::<GameRecordEventV1>::read_canonical_le(reader)?,
+        })
+    }
+}
+
+impl EngineCheckpointSnapshotV2 {
+    /// Decode a checkpoint of either revision.
+    ///
+    /// Revision 2 is tried first. A revision 1 payload is strictly shorter, so the
+    /// revision 2 read runs out of input and the revision 1 layout is used
+    /// instead. The result is always revision 2 in memory.
+    pub fn decode_compat(bytes: &[u8]) -> Result<Self, DecodeError> {
+        {
+            let mut reader = CanonicalReader::new(bytes);
+            if let Ok(snapshot) = Self::read_canonical_le(&mut reader) {
+                if reader.ensure_eof().is_ok() {
+                    return Ok(snapshot);
+                }
+            }
+        }
+        let mut reader = CanonicalReader::new(bytes);
+        let legacy = EngineCheckpointSnapshotV1::read_canonical_le(&mut reader)?;
+        reader.ensure_eof()?;
+        Ok(Self {
+            state: legacy.state,
+            prev_rolling_hash: legacy.prev_rolling_hash,
+            current_tick_events: legacy.current_tick_events,
         })
     }
 }
@@ -1865,7 +2073,7 @@ impl CanonicalLeBytes for ReplayVerificationV1 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReplayManifest {
-    pub init_spec: MatchInitSpecV1,
+    pub init_spec: MatchInitSpecV2,
     pub applied_commands: Vec<AnchoredCommand>,
     pub verification: Option<ReplayVerificationV1>,
 }
@@ -1878,7 +2086,9 @@ impl CanonicalLeBytes for ReplayManifest {
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
-            init_spec: MatchInitSpecV1::read_canonical_le(reader)?,
+            // Accepts both spec revisions so `.hreplay` archives written before V2
+            // still replay.
+            init_spec: MatchInitSpecV2::read_canonical_le_compat(reader)?,
             applied_commands: Vec::<AnchoredCommand>::read_canonical_le(reader)?,
             verification: Option::<ReplayVerificationV1>::read_canonical_le(reader)?,
         })

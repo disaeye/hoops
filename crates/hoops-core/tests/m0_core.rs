@@ -41,11 +41,17 @@ fn test_canonical_le_bytes_8_rules_and_rejections() {
     // Option/bool strict tags & String Id length bounds
     assert!(matches!(
         bool::from_canonical_le_bytes(&[2]),
-        Err(DecodeError::InvalidEnumValue { field: "bool", value: 2 })
+        Err(DecodeError::InvalidEnumValue {
+            field: "bool",
+            value: 2
+        })
     ));
     assert!(matches!(
         Option::<u8>::from_canonical_le_bytes(&[2, 0]),
-        Err(DecodeError::InvalidEnumValue { field: "Option", value: 2 })
+        Err(DecodeError::InvalidEnumValue {
+            field: "Option",
+            value: 2
+        })
     ));
     assert!(matches!(
         validate_id_string(""),
@@ -89,30 +95,38 @@ fn test_canonical_le_bytes_8_rules_and_rejections() {
 }
 
 #[test]
-fn test_frozen_enum_counts_and_tunables_113_153() {
+fn test_frozen_enum_counts_and_tunables_117_173() {
     assert_eq!(RuleCode::COUNT, 38);
     assert_eq!(CommandRejectReason::COUNT, 28);
     assert_eq!(CommandAbortReason::COUNT, 11);
     for v in 0..=0x0025u16 {
-        assert!(RuleCode::from_u16(v).is_some(), "missing RuleCode 0x{v:04X}");
+        assert!(
+            RuleCode::from_u16(v).is_some(),
+            "missing RuleCode 0x{v:04X}"
+        );
     }
     assert!(RuleCode::from_u16(0x0026).is_none());
 
     for v in 1..=28u16 {
-        assert!(CommandRejectReason::from_u16(v).is_some(), "missing RejectReason {v}");
+        assert!(
+            CommandRejectReason::from_u16(v).is_some(),
+            "missing RejectReason {v}"
+        );
     }
     assert!(CommandRejectReason::from_u16(29).is_none());
 
     for v in 1..=11u8 {
-        assert!(CommandAbortReason::from_u8(v).is_some(), "missing AbortReason {v}");
+        assert!(
+            CommandAbortReason::from_u8(v).is_some(),
+            "missing AbortReason {v}"
+        );
     }
     assert!(CommandAbortReason::from_u8(12).is_none());
 
-    // Exact 113 fields / 153 scalars in EngineTunables
     let t = EngineTunables::default();
     let val = serde_json::to_value(&t).unwrap();
     let obj = val.as_object().unwrap();
-    assert_eq!(obj.len(), 113, "EngineTunables must have exactly 113 fields");
+    assert_eq!(obj.len(), EngineTunables::FIELD_COUNT);
     fn count_scalars(v: &serde_json::Value) -> usize {
         match v {
             serde_json::Value::Array(a) => a.iter().map(count_scalars).sum(),
@@ -120,9 +134,55 @@ fn test_frozen_enum_counts_and_tunables_113_153() {
             _ => 1,
         }
     }
-    assert_eq!(count_scalars(&val), 153, "EngineTunables must have exactly 153 scalars");
+    assert_eq!(count_scalars(&val), EngineTunables::SCALAR_COUNT);
     let raw = t.to_canonical_le_bytes();
     assert_eq!(EngineTunables::from_canonical_le_bytes(&raw).unwrap(), t);
+}
+
+#[test]
+fn scramble_origin_loose_pass_canonical_roundtrip_is_tagged_and_strict() {
+    let origin = ScrambleOrigin::FromLoosePass {
+        prior_offense: CommandSide::Away,
+        passer_roster_idx: 22,
+    };
+    let bytes = origin.to_canonical_le_bytes();
+    assert_eq!(bytes, [3, CommandSide::Away as u8, 22]);
+    assert_eq!(
+        ScrambleOrigin::from_canonical_le_bytes(&bytes).unwrap(),
+        origin
+    );
+    assert_eq!(origin.tag(), 3);
+    assert_eq!(origin.prior_offense(), CommandSide::Away);
+    assert_eq!(origin.passer_roster_idx(), Some(22));
+
+    assert!(matches!(
+        ScrambleOrigin::from_canonical_le_bytes(&[3, CommandSide::System as u8, 22]),
+        Err(DecodeError::InvalidEnumValue {
+            field: "ScrambleOrigin.loose_pass_side",
+            value: 2
+        })
+    ));
+    assert!(matches!(
+        ScrambleOrigin::from_canonical_le_bytes(&[3, CommandSide::Home as u8, 15]),
+        Err(DecodeError::InvalidEnumValue {
+            field: "ScrambleOrigin.passer_roster_idx",
+            value: 15
+        })
+    ));
+    assert!(matches!(
+        ScrambleOrigin::from_canonical_le_bytes(&[3, CommandSide::Home as u8, 30]),
+        Err(DecodeError::InvalidEnumValue {
+            field: "ScrambleOrigin.passer_roster_idx",
+            value: 30
+        })
+    ));
+    assert!(matches!(
+        ScrambleOrigin::from_canonical_le_bytes(&[4, CommandSide::Home as u8]),
+        Err(DecodeError::InvalidEnumValue {
+            field: "ScrambleOrigin",
+            value: 4
+        })
+    ));
 }
 
 #[test]
@@ -134,8 +194,14 @@ fn test_philox4x32_10_golden_vectors() {
         assert_eq!(key, vec.key);
         let out = Philox4x32_10::generate(key, vec.counter);
         assert_eq!(out, vec.out);
-        assert_eq!(Philox4x32_10::words_to_u53_low(out).to_bits(), vec.u53_low_bits);
-        assert_eq!(Philox4x32_10::words_to_u53_high(out).to_bits(), vec.u53_high_bits);
+        assert_eq!(
+            Philox4x32_10::words_to_u53_low(out).to_bits(),
+            vec.u53_low_bits
+        );
+        assert_eq!(
+            Philox4x32_10::words_to_u53_high(out).to_bits(),
+            vec.u53_high_bits
+        );
         let g = Philox4x32_10::words_to_gaussian(out);
         let diff = (g - f64::from_bits(vec.gauss_bits)).abs();
         assert!(diff < 1.0e-12, "gaussian mismatch: {diff}");
@@ -181,7 +247,10 @@ fn test_rng_budget_saturated_65th_call_aborts_debug_and_release() {
             ..
         }
     ));
-    assert_eq!(engine.state.end_reason, Some(GameEndReason::DeterminismInvariantViolation));
+    assert_eq!(
+        engine.state.end_reason,
+        Some(GameEndReason::DeterminismInvariantViolation)
+    );
     assert!(sink
         .audits
         .last()
@@ -212,10 +281,16 @@ fn test_rng_budget_saturated_65th_call_aborts_debug_and_release() {
     let needed = u32::from_le_bytes(small_buf) as usize;
     assert!(needed > 4);
     let mut exact_buf = vec![0u8; needed];
-    assert_eq!(host_engine_enqueue_command(handle, &cmd_bytes, &mut exact_buf), 0);
+    assert_eq!(
+        host_engine_enqueue_command(handle, &cmd_bytes, &mut exact_buf),
+        0
+    );
     // Retrying with same client_request_id & payload triggers AlreadyAccepted (zero mutation, identical anchored bytes)
     let mut retry_buf = vec![0u8; needed];
-    assert_eq!(host_engine_enqueue_command(handle, &cmd_bytes, &mut retry_buf), 0);
+    assert_eq!(
+        host_engine_enqueue_command(handle, &cmd_bytes, &mut retry_buf),
+        0
+    );
     assert_eq!(exact_buf, retry_buf);
     host_engine_destroy(handle);
 }
@@ -363,12 +438,14 @@ fn test_htr1_80b_header_and_100b_records_roundtrip() {
         records: sink
             .hashes
             .iter()
-            .map(|&(tick, state_hash, event_hash, rolling_hash)| HashTraceRecordV1 {
-                tick,
-                state_hash,
-                event_hash,
-                rolling_hash,
-            })
+            .map(
+                |&(tick, state_hash, event_hash, rolling_hash)| HashTraceRecordV1 {
+                    tick,
+                    state_hash,
+                    event_hash,
+                    rolling_hash,
+                },
+            )
             .collect(),
     };
     let wire = htr.to_bytes();
@@ -378,4 +455,459 @@ fn test_htr1_80b_header_and_100b_records_roundtrip() {
     );
     let decoded = HashTraceV1::from_bytes(&wire).unwrap();
     assert_eq!(decoded, htr);
+}
+
+/// Pre-change V1 artifacts must stay loadable.
+///
+/// The fixtures in `tests/fixtures/legacy_v1/` were produced by the pre-V2 build
+/// (before `EngineTunables` grew the four physics parameter arrays and before
+/// `PlayerRuntimeState`/`BallRuntimeState` grew their trailing V2 fields).
+/// A new golden vector proves nothing about this: these bytes have to decode
+/// with the current engine.
+#[test]
+fn legacy_v1_artifacts_still_decode() {
+    let init_bytes = include_bytes!("fixtures/legacy_v1/match_init_spec_v1.bin");
+    let checkpoint_bytes = include_bytes!("fixtures/legacy_v1/engine_checkpoint_v1.bin");
+    let public_frame_bytes = include_bytes!("fixtures/legacy_v1/public_frame_v1.bin");
+    let debug_frame_bytes = include_bytes!("fixtures/legacy_v1/debug_frame_v1.bin");
+
+    // Init spec: a revision 1 spec decodes into the current revision 2 shape,
+    // with the missing physics arrays filled with the documented defaults.
+    let spec = MatchInitSpecV2::decode_compat(init_bytes).expect("legacy init spec");
+    assert_eq!(spec.schema_version, 2);
+    assert_eq!(
+        spec.tunables.tunables_schema_version,
+        EngineTunables::WIRE_V2
+    );
+    assert_eq!(
+        spec.tunables.locomotion_params,
+        hoops_core::wire_schema_v1::tunables::default_locomotion_params()
+    );
+    assert_eq!(
+        spec.tunables.contact_params,
+        hoops_core::wire_schema_v1::tunables::default_contact_params()
+    );
+    assert_eq!(
+        spec.tunables.shot_windup_params,
+        hoops_core::wire_schema_v1::tunables::default_shot_windup_params()
+    );
+    assert_eq!(
+        spec.tunables.ball_ground_params,
+        hoops_core::wire_schema_v1::tunables::default_ball_ground_params()
+    );
+
+    // Read as revision 1 the legacy spec must re-encode byte-identically: the
+    // revision 1 layout is frozen.
+    let legacy_spec = MatchInitSpecV1::from_canonical_le_bytes(init_bytes).expect("legacy v1 spec");
+    assert_eq!(legacy_spec.schema_version, 1);
+    assert_eq!(legacy_spec.tunables.tunables_schema_version, 1);
+    assert_eq!(legacy_spec.to_canonical_le_bytes().as_slice(), init_bytes);
+
+    // Checkpoint: the shorter revision 1 payload is detected and read.
+    let checkpoint =
+        EngineCheckpointSnapshotV2::decode_compat(checkpoint_bytes).expect("legacy cp");
+    assert!(checkpoint
+        .state
+        .players
+        .iter()
+        .all(|p| p.shot_windup_ticks == 0));
+    assert!(checkpoint.state.ball.pending_release.is_none());
+
+    // Public frame: the 124 B frozen layout is unchanged.
+    assert_eq!(public_frame_bytes.len(), PUBLIC_FRAME_BYTES);
+    let mut reader = CanonicalReader::new(public_frame_bytes);
+    let frame = PublicFrameV1::read_le(&mut reader, 30).expect("legacy public frame");
+
+    // Debug frame: the 118 B frozen layout is unchanged.
+    assert_eq!(debug_frame_bytes.len(), DEBUG_FRAME_BYTES);
+    let mut debug_reader = CanonicalReader::new(debug_frame_bytes);
+    DebugOverlayFrameV1::read_le(&mut debug_reader, 8, 9, &frame).expect("legacy debug frame");
+
+    // Player frame slot: the 10 B public player payload is unchanged.
+    let slot_bytes = include_bytes!("fixtures/legacy_v1/player_slot_v1.bin");
+    assert_eq!(slot_bytes.len(), 10);
+    let mut slot_reader = CanonicalReader::new(slot_bytes);
+    let slot = PlayerFrameSlotV1::read_le(&mut slot_reader, 0, 30).expect("legacy player slot");
+    let mut reencoded = Vec::new();
+    slot.write_le(&mut reencoded);
+    assert_eq!(reencoded.as_slice(), slot_bytes);
+
+    // Event stream: every legacy event still decodes, in sequence.
+    let event_bytes = include_bytes!("fixtures/legacy_v1/events_v1.bin");
+    let event_count: usize = include_str!("fixtures/legacy_v1/events_count.txt")
+        .trim()
+        .parse()
+        .expect("event count");
+    let mut event_reader = CanonicalReader::new(event_bytes);
+    let mut previous_seq = 0_u64;
+    for i in 0..event_count {
+        let event = GameRecordEventV1::read_le(&mut event_reader).expect("legacy event");
+        assert_eq!(event.event_seq, previous_seq + 1, "event {i} sequence gap");
+        previous_seq = event.event_seq;
+    }
+    assert_eq!(previous_seq as usize, event_count);
+    assert!(event_reader.remaining() == 0, "trailing legacy event bytes");
+}
+
+/// Current-revision artifacts must round-trip byte-for-byte.
+#[test]
+fn current_v2_artifacts_round_trip() {
+    let spec = make_init_spec(42);
+    assert_eq!(spec.schema_version, 2);
+    let bytes = spec.to_canonical_le_bytes();
+    let decoded = MatchInitSpecV2::from_canonical_le_bytes(&bytes).expect("round trip");
+    assert_eq!(decoded, spec);
+    assert_eq!(
+        decoded.tunables.tunables_schema_version,
+        EngineTunables::WIRE_V2
+    );
+
+    // Revision 1 tunables decode with the documented default physics arrays.
+    let mut legacy = spec.tunables.clone();
+    legacy.tunables_schema_version = 1;
+    let legacy_bytes = legacy.to_canonical_le_bytes();
+    assert_ne!(legacy_bytes.len(), bytes.len());
+    let decoded_legacy =
+        EngineTunables::from_canonical_le_bytes(&legacy_bytes).expect("legacy tunables");
+    assert_eq!(decoded_legacy.tunables_schema_version, 1);
+    assert_eq!(
+        decoded_legacy.locomotion_params,
+        hoops_core::wire_schema_v1::tunables::default_locomotion_params()
+    );
+}
+
+/// The V2 play-graph extension is additive: a spec without graphs must keep
+/// the historical V2 bytes exactly, and the frozen V1 payload must never carry
+/// a graph.
+#[test]
+fn v2_play_graph_extension_is_additive_and_round_trips() {
+    let spec = make_init_spec(42);
+    assert!(
+        spec.playbook_graphs.is_empty(),
+        "the shared fixture must not carry play graphs"
+    );
+    let bytes = spec.to_canonical_le_bytes();
+    let magic = hoops_core::playbook_graphs_extension_bytes(&[]);
+    assert!(
+        magic.is_empty(),
+        "an empty graph list must not emit an extension payload"
+    );
+    // No extension suffix: the payload ends with the frozen V2 tail.
+    let decoded = MatchInitSpecV2::from_canonical_le_bytes(&bytes).expect("round trip");
+    assert!(decoded.playbook_graphs.is_empty());
+    assert_eq!(decoded, spec);
+
+    // The frozen V1 payload decodes into the V2 shape with no graph at all.
+    let init_bytes = include_bytes!("fixtures/legacy_v1/match_init_spec_v1.bin");
+    let legacy = MatchInitSpecV2::decode_compat(init_bytes).expect("legacy init spec");
+    assert!(legacy.playbook_graphs.is_empty());
+
+    // A spec that does carry graphs round-trips through both the standalone
+    // and the compatibility readers.
+    let mut with_graph = spec.clone();
+    with_graph.playbook_graphs.push(CompiledPlaybookGraphV2 {
+        play_id: with_graph.playbooks[0].play_id,
+        initial_node: 0,
+        nodes: vec![CompiledPlayNodeV2 {
+            node_id: 0,
+            actions: [CompiledActionV2 {
+                action_kind: PlayActionKindV2::DribbleHold,
+                anchor_kind: 4,
+                side_tag: 0,
+                target_role: 0,
+                dx_m: 0.0,
+                dy_m: 0.0,
+                tempo: 0.9,
+                screen_angle_rad: 0.0,
+                cut_kind: 0,
+            }; 5],
+            max_duration_ds: 30,
+            fallback_node: None,
+        }],
+        edges: Vec::new(),
+    });
+    with_graph.playbook_graphs[0]
+        .validate()
+        .expect("graph fixture must be valid");
+    let graph_bytes = with_graph.to_canonical_le_bytes();
+    assert!(
+        graph_bytes.len() > bytes.len(),
+        "the graph extension must add bytes"
+    );
+    let graph_decoded =
+        MatchInitSpecV2::from_canonical_le_bytes(&graph_bytes).expect("graph round trip");
+    assert_eq!(graph_decoded, with_graph);
+    let compat = MatchInitSpecV2::decode_compat(&graph_bytes).expect("compat decode");
+    assert_eq!(compat, with_graph);
+    assert_eq!(compat.playbook_graphs.len(), 1);
+    assert_eq!(
+        compat.playbook_graphs[0].play_id,
+        with_graph.playbooks[0].play_id
+    );
+}
+
+/// An init spec whose schema revision is neither 1 nor 2 must be rejected by
+/// every routing reader instead of being guessed into either layout, and a
+/// truncated checkpoint must be rejected rather than half-read.
+#[test]
+fn unknown_spec_revision_is_rejected_not_guessed() {
+    let mut bytes = make_init_spec(42).to_canonical_le_bytes();
+    assert_eq!(&bytes[..2], &2u16.to_le_bytes());
+    bytes[..2].copy_from_slice(&99u16.to_le_bytes());
+    assert_eq!(
+        MatchInitSpecV2::decode_compat(&bytes),
+        Err(DecodeError::UnsupportedVersion { version: 99 })
+    );
+    assert_eq!(
+        MatchInitSpecV2::read_canonical_le_compat(&mut CanonicalReader::new(&bytes)),
+        Err(DecodeError::UnsupportedVersion { version: 99 })
+    );
+    // A replay manifest embedding that spec is rejected the same way.
+    let mut manifest = bytes.clone();
+    Vec::<AnchoredCommand>::new().write_canonical_le(&mut manifest);
+    Option::<ReplayVerificationV1>::None.write_canonical_le(&mut manifest);
+    assert_eq!(
+        ReplayManifest::read_canonical_le(&mut CanonicalReader::new(&manifest)),
+        Err(DecodeError::UnsupportedVersion { version: 99 })
+    );
+    // A truncated checkpoint is rejected: the V2 read runs out of input and
+    // the shorter V1 layout does not fit either.
+    let mut sink = VecSimSink::default();
+    let engine = SimulationEngine::new(&make_init_spec(42), &mut sink).unwrap();
+    let checkpoint = engine.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    assert!(
+        EngineCheckpointSnapshotV2::decode_compat(&checkpoint[..checkpoint.len() - 1]).is_err(),
+        "a truncated checkpoint must not decode"
+    );
+}
+
+/// A `.hreplay` manifest written before V2 embeds a revision 1 spec; the
+/// manifest reader must upgrade it in place and the engine must still run.
+#[test]
+fn legacy_hreplay_manifest_with_v1_spec_still_decodes_and_replays() {
+    let mut bytes = include_bytes!("fixtures/legacy_v1/match_init_spec_v1.bin").to_vec();
+    Vec::<AnchoredCommand>::new().write_canonical_le(&mut bytes);
+    Option::<ReplayVerificationV1>::None.write_canonical_le(&mut bytes);
+    let mut reader = CanonicalReader::new(&bytes);
+    let manifest = ReplayManifest::read_canonical_le(&mut reader).expect("legacy manifest");
+    reader.ensure_eof().unwrap();
+    assert_eq!(manifest.init_spec.schema_version, 2);
+    assert_eq!(
+        manifest.init_spec.tunables.tunables_schema_version,
+        EngineTunables::WIRE_V2
+    );
+    assert_eq!(
+        manifest.init_spec.tunables.locomotion_params,
+        hoops_core::wire_schema_v1::tunables::default_locomotion_params()
+    );
+    assert!(manifest.applied_commands.is_empty());
+    assert!(manifest.verification.is_none());
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&manifest.init_spec, &mut sink)
+        .expect("engine from the upgraded legacy spec");
+    let mut cmds = Vec::new();
+    for _ in 0..50 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+    }
+    assert!(sink.public_frames.len() >= 50);
+}
+
+/// The frozen revision 2 fixture spec: the shared synthetic spec plus one play
+/// graph and one defense strategy, so the additive `PGB2` / `DEF2` suffix
+/// layouts are frozen together with the main body.
+fn golden_v2_spec() -> MatchInitSpecV2 {
+    let mut spec = make_init_spec(42);
+    spec.playbook_graphs.push(CompiledPlaybookGraphV2 {
+        play_id: spec.playbooks[0].play_id,
+        initial_node: 0,
+        nodes: vec![CompiledPlayNodeV2 {
+            node_id: 0,
+            actions: [CompiledActionV2 {
+                action_kind: PlayActionKindV2::DribbleHold,
+                anchor_kind: 4,
+                side_tag: 0,
+                target_role: 0,
+                dx_m: 0.0,
+                dy_m: 0.0,
+                tempo: 0.9,
+                screen_angle_rad: 0.0,
+                cut_kind: 0,
+            }; 5],
+            max_duration_ds: 30,
+            fallback_node: None,
+        }],
+        edges: Vec::new(),
+    });
+    spec.playbook_graphs[0]
+        .validate()
+        .expect("graph fixture must be valid");
+    let away_id = GameplanId::new(spec.away_team.team_id.as_str()).unwrap();
+    spec.defense_strategy = Some(CompiledDefenseStrategyV2 {
+        teams: [
+            None,
+            Some(CompiledTeamDefenseStrategyV2 {
+                domino_rotation: [1, 2, 3, 4, 0],
+                opponent_adjustments: vec![CompiledOpponentAdjustmentV2 {
+                    adjustment: OpponentAdjustmentV2::MismatchHunt,
+                    opponent_team_id: away_id,
+                    target: None,
+                    strength: 0.7,
+                }],
+                lineup_constraints: CompiledLineupConstraintsV2 {
+                    min_primary_creators: 1,
+                    min_spacers: 1,
+                    min_point_of_attack: 1,
+                    min_rim_protectors: 1,
+                    closing_five_small_ball_exempt: true,
+                },
+                closing_lineup_ranks: Some([0, 5, 6, 7, 8]),
+                stagger_groups: vec![[0, 1], [5, 6]],
+                sideline_trap_enabled: true,
+                possession_platoons: vec![[2, 9]],
+            }),
+        ],
+    });
+    spec.defense_strategy
+        .as_ref()
+        .unwrap()
+        .validate()
+        .expect("defense fixture must be valid");
+    spec
+}
+
+/// Golden vector generator for the current revision 2 wire layout. Ignored by
+/// default; run once with
+/// `HOOPS_WRITE_GOLDEN_V2=1 cargo test -p hoops-core --test m0_core write_current_v2_golden_vectors -- --ignored --nocapture`
+/// and commit the files. It never touches `fixtures/legacy_v1/`.
+#[test]
+#[ignore = "golden vector generator; set HOOPS_WRITE_GOLDEN_V2=1 to write fixtures/current_v2"]
+fn write_current_v2_golden_vectors() {
+    if std::env::var("HOOPS_WRITE_GOLDEN_V2").ok().as_deref() != Some("1") {
+        return;
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/current_v2");
+    std::fs::create_dir_all(dir).unwrap();
+    let spec = golden_v2_spec();
+    std::fs::write(
+        format!("{dir}/match_init_spec_v2.bin"),
+        spec.to_canonical_le_bytes(),
+    )
+    .unwrap();
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut cmds = Vec::new();
+    for _ in 0..200 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+    }
+    std::fs::write(
+        format!("{dir}/engine_checkpoint_v2.bin"),
+        engine.capture_checkpoint_snapshot().to_canonical_le_bytes(),
+    )
+    .unwrap();
+    let frame = sink.public_frames[100].clone();
+    let mut buf = Vec::new();
+    frame.write_le(&mut buf);
+    std::fs::write(format!("{dir}/public_frame_v2.bin"), &buf).unwrap();
+    let mut buf = Vec::new();
+    sink.debug_frames[100].write_le(&mut buf);
+    std::fs::write(format!("{dir}/debug_frame_v2.bin"), &buf).unwrap();
+    let mut buf = Vec::new();
+    frame.players[0].write_le(&mut buf);
+    std::fs::write(format!("{dir}/player_slot_v2.bin"), &buf).unwrap();
+    let mut buf = Vec::new();
+    for event in &sink.events {
+        event.write_le(&mut buf);
+    }
+    std::fs::write(format!("{dir}/events_v2.bin"), &buf).unwrap();
+    std::fs::write(
+        format!("{dir}/events_count.txt"),
+        sink.events.len().to_string(),
+    )
+    .unwrap();
+    println!(
+        "wrote spec ({} B), checkpoint, frames and {} events to {dir}",
+        spec.to_canonical_le_bytes().len(),
+        sink.events.len()
+    );
+}
+
+/// The revision 2 golden vectors in `fixtures/current_v2/` freeze the current
+/// layout (main body plus the `PGB2` and `DEF2` suffixes): every artifact must
+/// decode with the strict revision 2 readers and re-encode byte-identically.
+/// Unlike `legacy_v1/`, these files may be regenerated only by an intentional,
+/// documented layout change — never to make a test pass.
+#[test]
+fn current_v2_golden_vectors_decode_byte_exact() {
+    let spec_bytes = include_bytes!("fixtures/current_v2/match_init_spec_v2.bin");
+    let spec = MatchInitSpecV2::from_canonical_le_bytes(spec_bytes).expect("frozen v2 spec");
+    assert_eq!(spec.schema_version, 2);
+    assert_eq!(
+        spec.playbook_graphs.len(),
+        1,
+        "the graph suffix is part of the frozen sample"
+    );
+    let strategy = spec
+        .defense_strategy
+        .as_ref()
+        .expect("the DEF2 suffix is part of the frozen sample");
+    assert_eq!(
+        strategy.teams[1].as_ref().unwrap().possession_platoons,
+        vec![[2, 9]]
+    );
+    assert_eq!(spec.to_canonical_le_bytes().as_slice(), spec_bytes);
+
+    let cp_bytes = include_bytes!("fixtures/current_v2/engine_checkpoint_v2.bin");
+    let checkpoint = EngineCheckpointSnapshotV2::from_canonical_le_bytes(cp_bytes)
+        .expect("frozen v2 checkpoint");
+    assert_eq!(checkpoint.to_canonical_le_bytes().as_slice(), cp_bytes);
+
+    let public_bytes = include_bytes!("fixtures/current_v2/public_frame_v2.bin");
+    assert_eq!(public_bytes.len(), PUBLIC_FRAME_BYTES);
+    let mut reader = CanonicalReader::new(public_bytes);
+    let frame = PublicFrameV1::read_le(&mut reader, 30).expect("frozen public frame");
+    reader.ensure_eof().unwrap();
+    let mut reencoded = Vec::new();
+    frame.write_le(&mut reencoded);
+    assert_eq!(reencoded.as_slice(), public_bytes);
+
+    let debug_bytes = include_bytes!("fixtures/current_v2/debug_frame_v2.bin");
+    assert_eq!(debug_bytes.len(), DEBUG_FRAME_BYTES);
+    let mut reader = CanonicalReader::new(debug_bytes);
+    let debug =
+        DebugOverlayFrameV1::read_le(&mut reader, 8, 9, &frame).expect("frozen debug frame");
+    reader.ensure_eof().unwrap();
+    let mut reencoded = Vec::new();
+    debug.write_le(&mut reencoded);
+    assert_eq!(reencoded.as_slice(), debug_bytes);
+
+    let slot_bytes = include_bytes!("fixtures/current_v2/player_slot_v2.bin");
+    assert_eq!(slot_bytes.len(), 10);
+    let mut reader = CanonicalReader::new(slot_bytes);
+    let slot = PlayerFrameSlotV1::read_le(&mut reader, 0, 30).expect("frozen player slot");
+    let mut reencoded = Vec::new();
+    slot.write_le(&mut reencoded);
+    assert_eq!(reencoded.as_slice(), slot_bytes);
+
+    let event_bytes = include_bytes!("fixtures/current_v2/events_v2.bin");
+    let event_count: usize = include_str!("fixtures/current_v2/events_count.txt")
+        .trim()
+        .parse()
+        .expect("event count");
+    let mut reader = CanonicalReader::new(event_bytes);
+    let mut events = Vec::with_capacity(event_count);
+    let mut previous_seq = 0_u64;
+    for i in 0..event_count {
+        let event = GameRecordEventV1::read_le(&mut reader)
+            .unwrap_or_else(|e| panic!("frozen event {i}: {e:?}"));
+        assert_eq!(event.event_seq, previous_seq + 1, "event {i} sequence gap");
+        previous_seq = event.event_seq;
+        events.push(event);
+    }
+    assert_eq!(previous_seq as usize, event_count);
+    assert!(reader.remaining() == 0, "trailing frozen event bytes");
+    let mut reencoded = Vec::new();
+    for event in &events {
+        event.write_le(&mut reencoded);
+    }
+    assert_eq!(reencoded.as_slice(), event_bytes);
 }

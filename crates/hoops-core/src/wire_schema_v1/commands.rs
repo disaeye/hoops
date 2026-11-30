@@ -3,7 +3,9 @@ use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::canonical_le_bytes::{validate_id_string, CanonicalLeBytes, CanonicalReader, DecodeError};
+use crate::canonical_le_bytes::{
+    validate_id_string, CanonicalLeBytes, CanonicalReader, DecodeError,
+};
 use crate::wire_schema_v1::enums::*;
 
 pub const MAX_PRETICK_COMMANDS_PER_TICK: usize = 8;
@@ -690,21 +692,11 @@ impl CanonicalLeBytes for DedupEntry {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct BoundedDedupWindow32 {
     pub head: u8,
     pub len: u8,
     pub entries: [Option<DedupEntry>; 32],
-}
-
-impl Default for BoundedDedupWindow32 {
-    fn default() -> Self {
-        Self {
-            head: 0,
-            len: 0,
-            entries: [None; 32],
-        }
-    }
 }
 
 impl BoundedDedupWindow32 {
@@ -723,7 +715,7 @@ impl BoundedDedupWindow32 {
         if let Some(pos) = (0..(self.len as usize).min(32)).find(|&i| {
             self.entries[i]
                 .as_ref()
-                .map_or(false, |e| e.client_request_id == entry.client_request_id)
+                .is_some_and(|e| e.client_request_id == entry.client_request_id)
         }) {
             self.entries[pos] = Some(entry);
             return;
@@ -761,11 +753,7 @@ impl CanonicalLeBytes for BoundedDedupWindow32 {
         for i in 0..(len as usize) {
             entries[i] = Option::<DedupEntry>::read_canonical_le(reader)?;
         }
-        Ok(Self {
-            head,
-            len,
-            entries,
-        })
+        Ok(Self { head, len, entries })
     }
 }
 
@@ -910,7 +898,8 @@ impl<'de> Deserialize<'de> for BoundedCommandQueue {
         let vec = Vec::<AnchoredCommand>::deserialize(deserializer)?;
         let mut q = Self::new();
         for cmd in vec {
-            q.push(cmd).map_err(|e| de::Error::custom(format!("{:?}", e)))?;
+            q.push(cmd)
+                .map_err(|e| de::Error::custom(format!("{:?}", e)))?;
         }
         Ok(q)
     }
@@ -941,8 +930,9 @@ impl CanonicalLeBytes for BoundedCommandQueue {
         let mut q = Self::new();
         for _ in 0..len {
             let cmd = AnchoredCommand::read_canonical_le(reader)?;
-            q.push(cmd)
-                .map_err(|_| DecodeError::InvalidFieldValue { field: "BoundedCommandQueue" })?;
+            q.push(cmd).map_err(|_| DecodeError::InvalidFieldValue {
+                field: "BoundedCommandQueue",
+            })?;
         }
         if q.player_len != player_len || q.system_reserved_len != system_reserved_len {
             return Err(DecodeError::InvalidFieldValue {

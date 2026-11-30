@@ -4,18 +4,31 @@ use crate::wire_schema_v1::*;
 /// Shot clock reset scenario categories (§3.1 12-scenario matrix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShotClockScenario {
-    OpeningTipOrOtJumpControl,      // 1
-    PeriodStartAlternatingArrow,    // 2
-    LiveStealOrDefRebound,          // 3
-    TurnoverOpponentToOwnBackcourt, // 4
-    TurnoverOpponentToOwnFrontcourt,// 5
-    OffReboundAfterRimOrFtMiss,     // 6
-    OffReboundNoRimAirballOrBlock,  // 7
-    ScrambleFoulOrOobKeepFrontcourt,// 8
-    OffenseFrontcourtNonShotDefFoul,// 9
-    OffenseBackcourtRetain { is_foul_or_kick: bool }, // 10
-    FlagrantOrUnsportsmanlikeOrDisq,// 11
+    OpeningTipOrOtJumpControl,                             // 1
+    PeriodStartAlternatingArrow,                           // 2
+    LiveStealOrDefRebound,                                 // 3
+    TurnoverOpponentToOwnBackcourt,                        // 4
+    TurnoverOpponentToOwnFrontcourt,                       // 5
+    OffReboundAfterRimOrFtMiss,                            // 6
+    OffReboundNoRimAirballOrBlock,                         // 7
+    ScrambleFoulOrOobKeepFrontcourt,                       // 8
+    OffenseFrontcourtNonShotDefFoul,                       // 9
+    OffenseBackcourtRetain { is_foul_or_kick: bool },      // 10
+    FlagrantOrUnsportsmanlikeOrDisq,                       // 11
     L2mTimeoutAdvance { gained_from_opponent_foul: bool }, // 12
+}
+
+/// NBA Q4/OT 最后两分钟，前场或中线发球可以直接传入后场。
+pub fn nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(
+    ruleset: &RuleSet,
+    quarter: u8,
+    game_clock_ds: u16,
+    is_frontcourt_or_midcourt_inbound: bool,
+) -> bool {
+    ruleset.clocks.shot_clock_policy == ShotClockResetPolicy::NbaRule7
+        && quarter >= 4
+        && game_clock_ds <= 1200
+        && is_frontcourt_or_midcourt_inbound
 }
 
 /// Apply target shot clock value under rule: if `game_clock_ds <= target_ds`, shut off (`None`).
@@ -37,7 +50,10 @@ pub fn compute_shot_clock_reset(
 ) -> Option<u16> {
     let full = ruleset.clocks.full_shot_clock_ds;
     let reset = ruleset.clocks.reset_shot_clock_ds;
-    let is_fiba = matches!(ruleset.clocks.shot_clock_policy, ShotClockResetPolicy::FibaArt29);
+    let is_fiba = matches!(
+        ruleset.clocks.shot_clock_policy,
+        ShotClockResetPolicy::FibaArt29
+    );
 
     match scenario {
         ShotClockScenario::OpeningTipOrOtJumpControl
@@ -89,11 +105,7 @@ pub fn compute_shot_clock_reset(
 
 /// Set clocks cleanly to integer deci-seconds (`rem_10us = ds * 10_000`, §3.1).
 #[inline]
-pub fn set_clocks_exact_ds(
-    state: &mut GameState,
-    new_gc_ds: u16,
-    new_sc_ds: Option<u16>,
-) {
+pub fn set_clocks_exact_ds(state: &mut GameState, new_gc_ds: u16, new_sc_ds: Option<u16>) {
     state.game_clock_rem_10us = (new_gc_ds as u32) * SUB_DS_UNITS;
     state.game_clock_ds = new_gc_ds;
     state.shot_clock_rem_10us = new_sc_ds.map(|s| (s as u32) * SUB_DS_UNITS);
@@ -101,10 +113,7 @@ pub fn set_clocks_exact_ds(
 }
 
 /// Advance active clocks over `delta_tau ∈ [0.0, 1.0]` and return `(actual_gc_delta_u, gc_expired, sc_expired)`.
-pub fn advance_clocks_sub_ds(
-    state: &mut GameState,
-    delta_tau: f64,
-) -> (u32, bool, bool) {
+pub fn advance_clocks_sub_ds(state: &mut GameState, delta_tau: f64) -> (u32, bool, bool) {
     let delta_u_req = ((delta_tau.clamp(0.0, 1.0)) * (SUB_DS_UNITS as f64)).round() as u32;
     let mut actual_gc_delta = 0u32;
     let mut gc_expired = false;
@@ -154,11 +163,16 @@ pub fn try_apply_comments_iil_deduction(
     state: &mut GameState,
     ruleset: &RuleSet,
 ) -> Option<(i16, u16, u16)> {
-    if matches!(ruleset.clocks.shot_clock_policy, ShotClockResetPolicy::FibaArt29) {
+    if matches!(
+        ruleset.clocks.shot_clock_policy,
+        ShotClockResetPolicy::FibaArt29
+    ) {
         return None;
     }
     let orig = state.comments_iil_origin_clocks?;
-    let elapsed = orig.start_gc_rem_10us.saturating_sub(state.game_clock_rem_10us);
+    let elapsed = orig
+        .start_gc_rem_10us
+        .saturating_sub(state.game_clock_rem_10us);
     if elapsed >= 30_000 {
         state.comments_iil_origin_clocks = None;
         return None;
@@ -179,11 +193,7 @@ pub fn try_apply_comments_iil_deduction(
 }
 
 /// Compute dead-time duration from `TimeoutRules` fields (§2.4 / §3.1).
-pub fn dead_time_duration_ds(
-    ruleset: &RuleSet,
-    reason_tag: u8,
-    quarter: u8,
-) -> u16 {
+pub fn dead_time_duration_ds(ruleset: &RuleSet, reason_tag: u8, quarter: u8) -> u16 {
     let t = &ruleset.timeouts;
     match reason_tag {
         0 => t.team_to_ds,
@@ -202,10 +212,7 @@ pub fn dead_time_duration_ds(
 }
 
 /// First mandatory timeout owner per `MandatoryFirstChargePolicy`.
-pub fn first_mandatory_charge_side(
-    ruleset: &RuleSet,
-    canonical_team_ids: [u8; 2],
-) -> CommandSide {
+pub fn first_mandatory_charge_side(ruleset: &RuleSet, canonical_team_ids: [u8; 2]) -> CommandSide {
     match ruleset.timeouts.mandatory_first_charge_policy {
         MandatoryFirstChargePolicy::HomeFirst => CommandSide::Home,
         MandatoryFirstChargePolicy::CanonicalAlphaFirst => {
@@ -355,14 +362,17 @@ pub fn is_team_in_bonus(
     additional: u8,
 ) -> bool {
     let (period_limit, l2m_limit) = if quarter <= 4 {
-        (fouls.regulation_bonus_threshold, fouls.regulation_l2m_bonus_threshold)
+        (
+            fouls.regulation_bonus_threshold,
+            fouls.regulation_l2m_bonus_threshold,
+        )
     } else {
         (fouls.ot_bonus_threshold, fouls.ot_l2m_bonus_threshold)
     };
     team.period_team_fouls.saturating_add(additional) >= period_limit
-        || (game_clock_ds <= 1200 && l2m_limit.is_some_and(|limit| {
-            team.l2m_period_fouls.saturating_add(additional) >= limit
-        }))
+        || (game_clock_ds <= 1200
+            && l2m_limit
+                .is_some_and(|limit| team.l2m_period_fouls.saturating_add(additional) >= limit))
 }
 
 /// Resolve L2M advancement on InboundContext per NBA Rule 5 §VI-g / FIBA Art. 17.2.4 & OBRI 17-16 (§3.1 / §3.3).
@@ -383,7 +393,10 @@ pub fn apply_l2m_inbound_advance(
     if matches!(advance, AdvanceOption::StayBackcourt) {
         return;
     }
-    let is_fiba = matches!(ruleset.clocks.shot_clock_policy, ShotClockResetPolicy::FibaArt29);
+    let is_fiba = matches!(
+        ruleset.clocks.shot_clock_policy,
+        ShotClockResetPolicy::FibaArt29
+    );
     if !is_fiba {
         // NBA Rule 5 §VI-g: allowed if no dribble/pass yet OR consecutive timeout >= 2
         if !had_dribble_or_pass_since_control || consecutive_tos >= 2 {
@@ -441,7 +454,10 @@ pub fn inbound_window_permissions(
         };
     }
 
-    let is_fiba = matches!(ruleset.clocks.shot_clock_policy, ShotClockResetPolicy::FibaArt29);
+    let is_fiba = matches!(
+        ruleset.clocks.shot_clock_policy,
+        ShotClockResetPolicy::FibaArt29
+    );
     if !is_fiba {
         // NBA: deadball inbound allows timeouts/subs unless ball at disposal & live clock run, never on plain made FG without TO
         let stop_on_made = inbound.stop_clock_until_touch;
@@ -601,6 +617,52 @@ pub fn validate_substitution(
     Ok(())
 }
 
+/// NBA Rule 12B §VI / FIBA Art. 35.1.2: two personal fouls by opponents in the
+/// same tick form a double foul. FIBA additionally requires the same two
+/// opponents fouling each other; flagrant, unsportsmanlike and disqualifying
+/// fouls keep their own penalty and never merge here.
+pub fn merge_same_tick_double_foul(
+    first: RuleCallSnapshot,
+    second: RuleCallSnapshot,
+    same_tick: bool,
+    ruleset: &RuleSet,
+) -> Option<RuleCallSnapshot> {
+    let unmergeable = |c: RuleCode| {
+        matches!(
+            c,
+            RuleCode::FOUL_DOUBLE
+                | RuleCode::FOUL_FLAGRANT_1
+                | RuleCode::FOUL_FLAGRANT_2
+                | RuleCode::FOUL_UNSPORTSMANLIKE
+                | RuleCode::FOUL_DISQUALIFYING
+        )
+    };
+    if !same_tick
+        || !first.rule_code.is_personal_foul()
+        || !second.rule_code.is_personal_foul()
+        || unmergeable(first.rule_code)
+        || unmergeable(second.rule_code)
+        || first.offending_side == second.offending_side
+        || first.offender_roster_idx == second.offender_roster_idx
+    {
+        return None;
+    }
+    let mutual = first.victim_roster_idx == Some(second.offender_roster_idx)
+        && second.victim_roster_idx == Some(first.offender_roster_idx);
+    if ruleset.clocks.shot_clock_policy != ShotClockResetPolicy::NbaRule7 && !mutual {
+        return None;
+    }
+    Some(RuleCallSnapshot {
+        rule_code: RuleCode::FOUL_DOUBLE,
+        victim_roster_idx: Some(second.offender_roster_idx),
+        points_if_made: 0,
+        ft_count: 0,
+        is_shooting_foul: false,
+        basket_made_on_play: first.basket_made_on_play || second.basket_made_on_play,
+        ..first
+    })
+}
+
 /// Determine whether a ruling is challengeable in NBA Rule 14 / FIBA Appendix F.3 (§8.3).
 pub fn eligible_challenge_sides_for_ruling(
     call: &RuleCallSnapshot,
@@ -666,7 +728,9 @@ pub fn apply_nba_challenge_timeout_and_bonus(
     let opp = challenger.opponent();
 
     if !is_second_challenge && success {
-        if ruleset.challenges.bonus_on_first_success && !state.team_states[ch_idx].first_challenge_used_and_won {
+        if ruleset.challenges.bonus_on_first_success
+            && !state.team_states[ch_idx].first_challenge_used_and_won
+        {
             state.team_states[ch_idx].first_challenge_used_and_won = true;
             state.team_states[ch_idx].challenges_remaining = 1;
         } else {
@@ -685,8 +749,9 @@ pub fn apply_nba_challenge_timeout_and_bonus(
             if success && !is_second_challenge {
                 None
             } else {
-                state.team_states[ch_idx].timeouts_remaining =
-                    state.team_states[ch_idx].timeouts_remaining.saturating_sub(1);
+                state.team_states[ch_idx].timeouts_remaining = state.team_states[ch_idx]
+                    .timeouts_remaining
+                    .saturating_sub(1);
                 Some(challenger)
             }
         }
@@ -697,8 +762,9 @@ pub fn apply_nba_challenge_timeout_and_bonus(
                 // Own team-called timeout
                 if success && !is_second_challenge {
                     // Refund challenger's own timeout
-                    state.team_states[ch_idx].timeouts_remaining =
-                        state.team_states[ch_idx].timeouts_remaining.saturating_add(1);
+                    state.team_states[ch_idx].timeouts_remaining = state.team_states[ch_idx]
+                        .timeouts_remaining
+                        .saturating_add(1);
                     None
                 } else {
                     // Already charged when entering TimeoutPending; keep charged to challenger
@@ -711,10 +777,12 @@ pub fn apply_nba_challenge_timeout_and_bonus(
                     Some(opp)
                 } else {
                     // Refund opponent, charge challenger 1
-                    state.team_states[opp_idx].timeouts_remaining =
-                        state.team_states[opp_idx].timeouts_remaining.saturating_add(1);
-                    state.team_states[ch_idx].timeouts_remaining =
-                        state.team_states[ch_idx].timeouts_remaining.saturating_sub(1);
+                    state.team_states[opp_idx].timeouts_remaining = state.team_states[opp_idx]
+                        .timeouts_remaining
+                        .saturating_add(1);
+                    state.team_states[ch_idx].timeouts_remaining = state.team_states[ch_idx]
+                        .timeouts_remaining
+                        .saturating_sub(1);
                     Some(challenger)
                 }
             }
@@ -731,10 +799,12 @@ pub fn apply_nba_challenge_timeout_and_bonus(
                     Some(opp)
                 } else {
                     // Transfer mandatory to challenger, refund opponent
-                    state.team_states[opp_idx].timeouts_remaining =
-                        state.team_states[opp_idx].timeouts_remaining.saturating_add(1);
-                    state.team_states[ch_idx].timeouts_remaining =
-                        state.team_states[ch_idx].timeouts_remaining.saturating_sub(1);
+                    state.team_states[opp_idx].timeouts_remaining = state.team_states[opp_idx]
+                        .timeouts_remaining
+                        .saturating_add(1);
+                    state.team_states[ch_idx].timeouts_remaining = state.team_states[ch_idx]
+                        .timeouts_remaining
+                        .saturating_sub(1);
                     if !state.mandatory_timeout_state.slot_under_3m_taken
                         && state.mandatory_timeout_state.first_mandatory_charged_to == Some(opp)
                     {
@@ -780,7 +850,10 @@ pub fn select_injury_ft_replacement(
 ) -> Option<(RosterIdx, bool)> {
     let team_idx = injured_side.team_index()?;
     let offset = team_idx * 15;
-    let is_fiba = matches!(ruleset.clocks.shot_clock_policy, ShotClockResetPolicy::FibaArt29);
+    let is_fiba = matches!(
+        ruleset.clocks.shot_clock_policy,
+        ShotClockResetPolicy::FibaArt29
+    );
     let p_inj = &state.players[injured_roster_idx as usize];
     let is_concussion = matches!(p_inj.injury_state, PlayerInjuryState::ConcussionEvaluation);
     let free_throw = |rank: usize| teams[team_idx].players[rank].attributes[AttrIdx::FreeThrow];
@@ -965,4 +1038,325 @@ pub fn resolve_fiba_art42_penalties(penalties: &[QueuedPenalty]) -> Vec<QueuedPe
         (priority, p.seq_order)
     });
     remaining
+}
+
+#[cfg(test)]
+mod p0_rule_boundary_tests {
+    use super::*;
+
+    fn inbound() -> InboundContext {
+        InboundContext {
+            side: CommandSide::Away,
+            spot: InboundSpot::BackcourtEndline,
+            sideline_side: CourtSideLine::TableSide,
+            allow_endline_run: false,
+            stop_clock_until_touch: true,
+            inbound_ball_at_disposal: false,
+            inbound_touched_court_player: false,
+            inbound_5s_timer_ds: 0,
+            original_spot: InboundSpot::BackcourtEndline,
+            pending_shot_clock_ds: Some(20),
+            is_period_start_arrow_inbound: false,
+            allow_both_sides_advance: false,
+            post_made_fg: false,
+            post_made_last_ft: false,
+        }
+    }
+
+    #[test]
+    fn shot_clock_reset_matrix_preserves_continuations_and_league_differences() {
+        let nba = RuleSet::nba_default();
+        let fiba = RuleSet::fiba_default();
+
+        assert_eq!(close_if_below_gc(240, 241), Some(240));
+        assert_eq!(close_if_below_gc(240, 240), None);
+        assert_eq!(
+            compute_shot_clock_reset(
+                ShotClockScenario::OffReboundNoRimAirballOrBlock,
+                Some(37),
+                800,
+                &nba,
+            ),
+            Some(37),
+            "no-rim/no-control continuation must preserve the existing clock"
+        );
+        assert_eq!(
+            compute_shot_clock_reset(
+                ShotClockScenario::OffReboundNoRimAirballOrBlock,
+                None,
+                800,
+                &nba,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_shot_clock_reset(
+                ShotClockScenario::TurnoverOpponentToOwnFrontcourt,
+                Some(12),
+                800,
+                &nba,
+            ),
+            Some(nba.clocks.full_shot_clock_ds)
+        );
+        assert_eq!(
+            compute_shot_clock_reset(
+                ShotClockScenario::TurnoverOpponentToOwnFrontcourt,
+                Some(12),
+                800,
+                &fiba,
+            ),
+            Some(fiba.clocks.reset_shot_clock_ds)
+        );
+        assert_eq!(
+            compute_shot_clock_reset(
+                ShotClockScenario::OffenseBackcourtRetain {
+                    is_foul_or_kick: false,
+                },
+                Some(19),
+                800,
+                &nba,
+            ),
+            Some(19)
+        );
+        assert_eq!(
+            compute_shot_clock_reset(
+                ShotClockScenario::OffenseBackcourtRetain {
+                    is_foul_or_kick: true,
+                },
+                Some(19),
+                800,
+                &nba,
+            ),
+            Some(nba.clocks.full_shot_clock_ds)
+        );
+        assert_eq!(
+            compute_shot_clock_reset(
+                ShotClockScenario::OffenseFrontcourtNonShotDefFoul,
+                Some(10),
+                800,
+                &nba,
+            ),
+            Some(nba.clocks.reset_shot_clock_ds)
+        );
+    }
+
+    #[test]
+    fn nba_l2m_rules_have_exact_period_clock_and_inbound_boundaries() {
+        let nba = RuleSet::nba_default();
+        let fiba = RuleSet::fiba_default();
+
+        assert!(nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(
+            &nba, 4, 1200, true
+        ));
+        assert!(nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(
+            &nba, 5, 0, true
+        ));
+        assert!(!nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(&nba, 4, 1201, true));
+        assert!(!nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(&nba, 3, 0, true));
+        assert!(!nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(&nba, 4, 1200, false));
+        assert!(!nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(&fiba, 4, 1200, true));
+
+        let mut backcourt = inbound();
+        let nba_original = backcourt;
+        apply_l2m_inbound_advance(
+            &mut backcourt,
+            AdvanceOption::AdvanceTableSide,
+            CourtSideLine::OppositeTableSide,
+            4,
+            1200,
+            1,
+            true,
+            false,
+            &nba,
+        );
+        assert_eq!(
+            backcourt, nba_original,
+            "NBA advancement is barred after a dribble/pass"
+        );
+
+        apply_l2m_inbound_advance(
+            &mut backcourt,
+            AdvanceOption::AdvanceOppositeSide,
+            CourtSideLine::OppositeTableSide,
+            4,
+            1200,
+            2,
+            true,
+            false,
+            &nba,
+        );
+        assert_eq!(backcourt.spot, InboundSpot::FrontcourtSideline28ft);
+        assert_eq!(backcourt.sideline_side, CourtSideLine::OppositeTableSide);
+
+        let mut fiba_stoppage = inbound();
+        apply_l2m_inbound_advance(
+            &mut fiba_stoppage,
+            AdvanceOption::AdvanceTableSide,
+            CourtSideLine::OppositeTableSide,
+            4,
+            1200,
+            1,
+            true,
+            true,
+            &fiba,
+        );
+        assert_eq!(fiba_stoppage.spot, InboundSpot::FibaFrontcourtThrowInLine);
+        assert_eq!(
+            fiba_stoppage.sideline_side,
+            CourtSideLine::OppositeTableSide
+        );
+        assert_eq!(
+            fiba_stoppage.pending_shot_clock_ds,
+            Some(fiba.clocks.reset_shot_clock_ds)
+        );
+
+        let mut fiba_made_basket = inbound();
+        fiba_made_basket.post_made_fg = true;
+        apply_l2m_inbound_advance(
+            &mut fiba_made_basket,
+            AdvanceOption::AdvanceOppositeSide,
+            CourtSideLine::TableSide,
+            4,
+            1200,
+            0,
+            false,
+            false,
+            &fiba,
+        );
+        assert_eq!(
+            fiba_made_basket.spot,
+            InboundSpot::FibaFrontcourtThrowInLine
+        );
+        assert_eq!(
+            fiba_made_basket.sideline_side,
+            CourtSideLine::OppositeTableSide
+        );
+        assert_eq!(
+            fiba_made_basket.pending_shot_clock_ds,
+            Some(20.min(fiba.clocks.reset_shot_clock_ds))
+        );
+    }
+
+    #[test]
+    fn nba_l2m_bonus_uses_l2m_accumulator_only_inside_final_two_minutes() {
+        let nba = RuleSet::nba_default();
+        let mut team = TeamRuntimeState::default();
+        // Keep period fouls below the normal threshold so this specifically tests
+        // the NBA two-foul L2M bonus path rather than the ordinary period bonus.
+        team.period_team_fouls = 0;
+        team.l2m_period_fouls = 1;
+        assert!(!is_team_in_bonus(&team, 4, 1201, &nba.fouls, 1));
+        assert!(is_team_in_bonus(&team, 4, 1200, &nba.fouls, 1));
+        assert!(!is_team_in_bonus(&team, 4, 1200, &nba.fouls, 0));
+        team.l2m_period_fouls = 2;
+        assert!(is_team_in_bonus(&team, 4, 1200, &nba.fouls, 0));
+
+        // Regulation L2M applies to the final two minutes of each period, while
+        // overtime uses its own L2M threshold.
+        team.l2m_period_fouls = 1;
+        assert!(!is_team_in_bonus(&team, 3, 1201, &nba.fouls, 1));
+        assert!(is_team_in_bonus(&team, 3, 1200, &nba.fouls, 1));
+        team.l2m_period_fouls = 2;
+        assert!(is_team_in_bonus(&team, 5, 1000, &nba.fouls, 0));
+    }
+
+    #[test]
+    fn made_basket_retention_requires_nba_rule_14_vi_facts() {
+        let overturned = RuleCallSnapshot::default();
+
+        let mut defensive_foul = RuleCallSnapshot::default();
+        defensive_foul.rule_code = RuleCode::FOUL_BLOCKING;
+        defensive_foul.basket_made_on_play = true;
+        defensive_foul.foul_occurred_after_shooting_motion_started = true;
+        assert!(nba_rule_14_vi_retains_made_basket(
+            &defensive_foul,
+            &overturned
+        ));
+
+        defensive_foul.foul_occurred_after_shooting_motion_started = false;
+        assert!(!nba_rule_14_vi_retains_made_basket(
+            &defensive_foul,
+            &overturned
+        ));
+        defensive_foul.foul_occurred_after_shooting_motion_started = true;
+        defensive_foul.basket_made_on_play = false;
+        assert!(!nba_rule_14_vi_retains_made_basket(
+            &defensive_foul,
+            &overturned
+        ));
+
+        let mut simultaneous_oob = RuleCallSnapshot::default();
+        simultaneous_oob.rule_code = RuleCode::VIO_OOB;
+        simultaneous_oob.basket_made_on_play = true;
+        simultaneous_oob.oob_simultaneous_with_made_fg = true;
+        simultaneous_oob.whistle_after_shooting_motion_started = true;
+        assert!(nba_rule_14_vi_retains_made_basket(
+            &simultaneous_oob,
+            &overturned
+        ));
+        simultaneous_oob.whistle_after_shooting_motion_started = false;
+        assert!(!nba_rule_14_vi_retains_made_basket(
+            &simultaneous_oob,
+            &overturned
+        ));
+
+        let mut not_overturned = overturned;
+        not_overturned.rule_code = RuleCode::FOUL_SHOOTING;
+        assert!(!nba_rule_14_vi_retains_made_basket(
+            &defensive_foul,
+            &not_overturned
+        ));
+    }
+
+    #[test]
+    fn fiba_art_42_cancels_equal_opposite_penalties_and_orders_technical_first() {
+        let penalties = [
+            QueuedPenalty {
+                seq_order: 1,
+                offended_side: CommandSide::Home,
+                kind: PenaltyKind::CommonTechnicalFoul,
+                grants_possession: false,
+            },
+            QueuedPenalty {
+                seq_order: 2,
+                offended_side: CommandSide::Home,
+                kind: PenaltyKind::CoachBenchDisqualifyingTech,
+                grants_possession: false,
+            },
+            QueuedPenalty {
+                seq_order: 3,
+                offended_side: CommandSide::Away,
+                kind: PenaltyKind::PersonalFoul { ft_count: 2 },
+                grants_possession: false,
+            },
+            QueuedPenalty {
+                seq_order: 4,
+                offended_side: CommandSide::Home,
+                kind: PenaltyKind::PersonalFoul { ft_count: 1 },
+                grants_possession: false,
+            },
+        ];
+        let remaining = resolve_fiba_art42_penalties(&penalties);
+        assert_eq!(remaining.len(), 4, "same-side and unequal penalties remain");
+        assert_eq!(remaining[0].kind, PenaltyKind::CommonTechnicalFoul);
+        assert_eq!(remaining[1].kind, PenaltyKind::CoachBenchDisqualifyingTech);
+        assert_eq!(remaining[2].kind, PenaltyKind::PersonalFoul { ft_count: 2 });
+        assert_eq!(remaining[3].kind, PenaltyKind::PersonalFoul { ft_count: 1 });
+
+        let cancelling = [
+            QueuedPenalty {
+                seq_order: 1,
+                offended_side: CommandSide::Away,
+                kind: PenaltyKind::PersonalFoul { ft_count: 2 },
+                grants_possession: false,
+            },
+            QueuedPenalty {
+                seq_order: 2,
+                offended_side: CommandSide::Home,
+                kind: PenaltyKind::UnsportsmanlikeOrDisqualifying { ft_count: 0 },
+                grants_possession: true,
+            },
+        ];
+        assert!(resolve_fiba_art42_penalties(&cancelling).is_empty());
+    }
 }

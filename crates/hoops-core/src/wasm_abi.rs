@@ -127,7 +127,7 @@ pub unsafe fn host_dealloc(ptr: *mut u8, size: usize) {
 }
 
 pub fn host_engine_from_manifest(spec_bytes: &[u8]) -> u32 {
-    let init_spec = match MatchInitSpecV1::from_canonical_le_bytes(spec_bytes) {
+    let init_spec = match MatchInitSpecV2::decode_compat(spec_bytes) {
         Ok(s) => s,
         Err(_) => return 0,
     };
@@ -203,7 +203,8 @@ pub fn host_engine_enqueue_command(
         PreparedOutcome::AlreadyAccepted { .. } => {
             // Zero mutation to GameState, refresh last_hashes
             let (sh, eh, rh) = h.engine.last_hashes;
-            h.wasm_sink.on_tick_hashes(h.engine.state.sim_tick, sh, eh, rh);
+            h.wasm_sink
+                .on_tick_hashes(h.engine.state.sim_tick, sh, eh, rh);
         }
         PreparedOutcome::NewCommand(prep) => {
             let _ = h.engine.commit_prepared_command(prep, &mut h.wasm_sink);
@@ -230,9 +231,7 @@ pub fn host_engine_replay_anchored_command(handle: u32, anchored_bytes: &[u8]) -
         None => return WASM_ERR_INVALID_HANDLE_OR_CODEC,
     };
     h.wasm_sink.reset_for_mutating_call();
-    let res = h
-        .engine
-        .replay_anchored_command(anchored, &mut h.wasm_sink);
+    let res = h.engine.replay_anchored_command(anchored, &mut h.wasm_sink);
     h.wasm_sink.finalize_events_wire();
     match res {
         Ok(()) => 0,
@@ -290,7 +289,10 @@ pub fn host_engine_last_hashes(handle: u32) -> Option<[u8; 96]> {
 pub fn host_engine_capture_checkpoint(handle: u32) -> Option<Vec<u8>> {
     let mut guard = HANDLES.lock().unwrap();
     let h = guard.1.get_mut(&handle)?;
-    let bytes = h.engine.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    let bytes = h
+        .engine
+        .capture_checkpoint_snapshot()
+        .to_canonical_le_bytes();
     h.wasm_sink.last_checkpoint_bytes = bytes.clone();
     Some(bytes)
 }
@@ -378,7 +380,11 @@ pub unsafe extern "C" fn hoops_engine_last_public_frame_ptr(
     match guard.1.get(&handle) {
         Some(h) => {
             if !out_has_new_frame.is_null() {
-                *out_has_new_frame = if h.wasm_sink.last_call_has_public_frame { 1 } else { 0 };
+                *out_has_new_frame = if h.wasm_sink.last_call_has_public_frame {
+                    1
+                } else {
+                    0
+                };
             }
             h.wasm_sink.last_call_public_frame.as_ptr()
         }
@@ -400,7 +406,11 @@ pub unsafe extern "C" fn hoops_engine_last_debug_frame_ptr(
     match guard.1.get(&handle) {
         Some(h) => {
             if !out_has_new_frame.is_null() {
-                *out_has_new_frame = if h.wasm_sink.last_call_has_debug_frame { 1 } else { 0 };
+                *out_has_new_frame = if h.wasm_sink.last_call_has_debug_frame {
+                    1
+                } else {
+                    0
+                };
             }
             h.wasm_sink.last_call_debug_frame.as_ptr()
         }
@@ -414,10 +424,7 @@ pub unsafe extern "C" fn hoops_engine_last_debug_frame_ptr(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hoops_engine_last_events_ptr(
-    handle: u32,
-    out_len: *mut u32,
-) -> *const u8 {
+pub unsafe extern "C" fn hoops_engine_last_events_ptr(handle: u32, out_len: *mut u32) -> *const u8 {
     let guard = HANDLES.lock().unwrap();
     match guard.1.get(&handle) {
         Some(h) => {
@@ -482,7 +489,10 @@ pub unsafe extern "C" fn hoops_engine_capture_checkpoint_ptr(
     let mut guard = HANDLES.lock().unwrap();
     match guard.1.get_mut(&handle) {
         Some(h) => {
-            let bytes = h.engine.capture_checkpoint_snapshot().to_canonical_le_bytes();
+            let bytes = h
+                .engine
+                .capture_checkpoint_snapshot()
+                .to_canonical_le_bytes();
             h.wasm_sink.last_checkpoint_bytes = bytes;
             if !out_len.is_null() {
                 *out_len = h.wasm_sink.last_checkpoint_bytes.len() as u32;

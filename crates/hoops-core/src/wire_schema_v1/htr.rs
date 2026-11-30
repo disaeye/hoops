@@ -26,9 +26,8 @@ pub struct HashTraceV1 {
 
 impl HashTraceV1 {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            HTR1_HEADER_BYTES + self.records.len() * HTR1_RECORD_BYTES,
-        );
+        let mut out =
+            Vec::with_capacity(HTR1_HEADER_BYTES + self.records.len() * HTR1_RECORD_BYTES);
         out.extend_from_slice(&HTR1_MAGIC);
         out.extend_from_slice(&self.format_version.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // reserved == 0

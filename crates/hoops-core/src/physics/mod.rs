@@ -1,11 +1,22 @@
-use crate::model::{AuditGroundTruthRecord, CcdSubSegment, BALL_RADIUS_M, GRAVITY_M_S2, RIM_RADIUS_M};
+use crate::model::{
+    AuditGroundTruthRecord, CcdSubSegment, BALL_RADIUS_M, GRAVITY_M_S2, RIM_RADIUS_M,
+};
 use crate::wire_schema_v1::*;
+
+pub mod pass;
+pub mod projectile;
+pub mod shot;
 
 pub const MAX_DEPN_SWEEPS: usize = 128;
 pub const MAX_OUTER_RELIN: usize = 4;
 pub const MAX_DYKSTRA_INNER: usize = 128;
 pub const MAX_CCD_TOI_PASSES: usize = 32;
 pub const MAX_SURFACE_LOCK_ITERS: usize = 64;
+pub const MAX_CCD_ACTORS: usize = 10;
+/// All unordered player-circle constraints among the ten on-court actors.
+pub const MAX_PLAYER_CIRCLE_PAIRS: usize = MAX_CCD_ACTORS * (MAX_CCD_ACTORS - 1) / 2;
+/// Maximum unique opposing-team pairs among two five-player lineups.
+pub const MAX_CONTACT_PAIRS_PER_TICK: usize = 25;
 pub const SOR_OMEGA: f64 = 1.65;
 pub const EPS_SEP_M: f64 = 1.0e-4;
 pub const EPS_CONVERGED_M: f64 = 1.0e-6;
@@ -128,7 +139,44 @@ impl CourtGeometry {
     #[inline]
     pub fn is_in_ldb(&self, x_m: f64, y_m: f64, attack_dir: f64) -> bool {
         let dx_from_endline = self.half_length_m - x_m * attack_dir;
-        dx_from_endline >= 0.0 && dx_from_endline <= self.paint_length_m && libm::fabs(y_m) <= 3.9624
+        dx_from_endline >= 0.0
+            && dx_from_endline <= self.paint_length_m
+            && libm::fabs(y_m) <= 3.9624
+    }
+
+    #[inline]
+    pub fn ball_has_entered_frontcourt(&self, ball_x_m: f64, attack_dir: f64) -> bool {
+        ball_x_m * attack_dir > -BALL_RADIUS_M
+    }
+
+    #[inline]
+    pub fn team_control_is_in_frontcourt(
+        &self,
+        player_x_m: f64,
+        player_facing_rad: f64,
+        foot_half_stance_m: f64,
+        ball_x_m: f64,
+        attack_dir: f64,
+    ) -> bool {
+        let foot_offset_x = libm::fabs(libm::sin(player_facing_rad)) * foot_half_stance_m;
+        let first_foot_front = (player_x_m - foot_offset_x) * attack_dir > 0.0;
+        let second_foot_front = (player_x_m + foot_offset_x) * attack_dir > 0.0;
+        first_foot_front && second_foot_front && ball_x_m * attack_dir > BALL_RADIUS_M
+    }
+
+    #[inline]
+    pub fn team_control_touches_backcourt(
+        &self,
+        player_x_m: f64,
+        player_facing_rad: f64,
+        foot_half_stance_m: f64,
+        ball_x_m: f64,
+        attack_dir: f64,
+    ) -> bool {
+        let foot_offset_x = libm::fabs(libm::sin(player_facing_rad)) * foot_half_stance_m;
+        let first_foot_back = (player_x_m - foot_offset_x) * attack_dir <= 0.0;
+        let second_foot_back = (player_x_m + foot_offset_x) * attack_dir <= 0.0;
+        first_foot_back || second_foot_back || ball_x_m * attack_dir <= BALL_RADIUS_M
     }
 
     #[inline]
@@ -147,6 +195,22 @@ impl CourtGeometry {
         }
     }
 
+    /// 球员所处位置对应的打板角度系数。
+    pub fn backboard_angle_factor(
+        &self,
+        x_m: f64,
+        y_m: f64,
+        attack_dir: f64,
+        is_three: bool,
+    ) -> f64 {
+        if is_three {
+            return 0.0;
+        }
+        let front = ((self.rim_xy(attack_dir).0 - x_m) * attack_dir + 0.38).max(0.0);
+        let angle = libm::atan2(y_m.abs(), front);
+        libm::sin(2.0 * angle).max(0.0)
+    }
+
     /// Check whether ball passed behind backboard / support stanchion or over top plane (NBA).
     #[inline]
     pub fn is_over_or_behind_backboard(
@@ -158,10 +222,7 @@ impl CourtGeometry {
         let board_x = self.half_length_m - self.rim_offset_m + 0.38;
         let axial = pos[0] * attack_dir;
         (axial > board_x + 0.22 && libm::fabs(pos[1]) <= 1.15 && pos[2] >= 2.2)
-            || (is_nba
-                && axial > board_x + 0.05
-                && pos[2] > 3.97
-                && libm::fabs(pos[1]) <= 0.96)
+            || (is_nba && axial > board_x + 0.05 && pos[2] > 3.97 && libm::fabs(pos[1]) <= 0.96)
     }
 
     #[inline]
@@ -186,7 +247,10 @@ pub struct PlayableBounds {
 impl PlayableBounds {
     #[inline]
     pub fn clamp(&self, x: f64, y: f64) -> (f64, f64) {
-        (x.clamp(self.min_x, self.max_x), y.clamp(self.min_y, self.max_y))
+        (
+            x.clamp(self.min_x, self.max_x),
+            y.clamp(self.min_y, self.max_y),
+        )
     }
 
     #[inline]
@@ -271,9 +335,108 @@ pub struct CcdActor {
     pub bounds: PlayableBounds,
 }
 
+impl CcdActor {
+    /// Safe fixed-array placeholder; callers must pass only the initialized prefix to CCD.
+    #[inline]
+    pub const fn placeholder(bounds: PlayableBounds) -> Self {
+        Self {
+            slot: usize::MAX,
+            canonical_actor_id: u8::MAX,
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.0,
+            inv_mass: 0.0,
+            bounds,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CcdDebugHooks {
     pub force_dykstra_early_exit: bool,
+    /// Capture per-segment audit traces only in explicit diagnostics; normal ticks stay allocation-free.
+    pub capture_sub_segments: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContactPairs {
+    pairs: [(u8, u8); MAX_CONTACT_PAIRS_PER_TICK],
+    len: usize,
+}
+
+impl Default for ContactPairs {
+    fn default() -> Self {
+        Self {
+            pairs: [(u8::MAX, u8::MAX); MAX_CONTACT_PAIRS_PER_TICK],
+            len: 0,
+        }
+    }
+}
+
+impl ContactPairs {
+    #[inline]
+    fn push(&mut self, pair: (u8, u8)) {
+        // A pair can remain touching across several TOI passes; evaluate its foul
+        // candidate once per simulation tick, not once per sub-pass.
+        if self.as_slice().contains(&pair) {
+            return;
+        }
+        assert!(
+            self.len < MAX_CONTACT_PAIRS_PER_TICK,
+            "CCD contact-pair bound exceeded"
+        );
+        self.pairs[self.len] = pair;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[(u8, u8)] {
+        &self.pairs[..self.len]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [(u8, u8)] {
+        &mut self.pairs[..self.len]
+    }
+}
+
+#[cfg(test)]
+mod fixed_contact_pair_tests {
+    use super::*;
+
+    #[test]
+    fn contact_pairs_are_unique_and_fit_the_five_by_five_bound() {
+        assert_eq!(MAX_PLAYER_CIRCLE_PAIRS, 45);
+        assert_eq!(MAX_CCD_TOI_PASSES, 32);
+        assert_eq!(MAX_DEPN_SWEEPS, 128);
+        assert_eq!(MAX_DYKSTRA_INNER, 128);
+        assert_eq!(MAX_SURFACE_LOCK_ITERS, 64);
+        let mut pairs = ContactPairs::default();
+        for _ in 0..MAX_CCD_TOI_PASSES {
+            pairs.push((0, 5));
+        }
+        assert_eq!(pairs.len(), 1);
+
+        for home in 0..5u8 {
+            for away in 5..10u8 {
+                pairs.push((home, away));
+            }
+        }
+        assert_eq!(pairs.len(), MAX_CONTACT_PAIRS_PER_TICK);
+        assert_eq!(pairs.len(), 25);
+    }
 }
 
 fn deterministic_coincident_normal(cid_a: u8, cid_b: u8) -> (f64, f64) {
@@ -321,7 +484,12 @@ fn clamp_all_bounds(actors: &mut [CcdActor]) {
     }
 }
 
-fn canonical_radial_fallback(actors: &mut [CcdActor], tick: u32, max_pen_m: f64, audit: &mut AuditGroundTruthRecord) {
+fn canonical_radial_fallback(
+    actors: &mut [CcdActor],
+    tick: u32,
+    max_pen_m: f64,
+    audit: &mut AuditGroundTruthRecord,
+) {
     let n = actors.len();
     if n == 0 {
         return;
@@ -361,10 +529,12 @@ fn canonical_radial_fallback(actors: &mut [CcdActor], tick: u32, max_pen_m: f64,
         a.vx = 0.0;
         a.vy = 0.0;
     }
-    audit.warnings.push(AuditWarning::DepenetrationFallbackUsed {
-        tick,
-        max_pen_um: (max_pen_m * 1.0e6).round().max(0.0) as u32,
-    });
+    audit
+        .warnings
+        .push(AuditWarning::DepenetrationFallbackUsed {
+            tick,
+            max_pen_um: (max_pen_m * 1.0e6).round().max(0.0) as u32,
+        });
 }
 
 fn project_joint_depenetration(
@@ -411,12 +581,12 @@ fn project_joint_depenetration(
     // 2. Outer 4 x Inner 128 Re-linearized Dykstra QP with wall/corner inward bias
     if !hooks.force_dykstra_early_exit {
         let mut prev_res = measure_max_residual(actors);
-        let mut prev_normals = [(0.0_f64, 0.0_f64); 45];
+        let mut prev_normals = [(0.0_f64, 0.0_f64); MAX_PLAYER_CIRCLE_PAIRS];
         let mut flip_count = 0u32;
 
         for outer in 0..MAX_OUTER_RELIN {
-            let mut normals = [(0.0_f64, 0.0_f64); 45];
-            let mut pair_active = [false; 45];
+            let mut normals = [(0.0_f64, 0.0_f64); MAX_PLAYER_CIRCLE_PAIRS];
+            let mut pair_active = [false; MAX_PLAYER_CIRCLE_PAIRS];
             let mut p_idx = 0usize;
             for i in 0..n {
                 for j in (i + 1)..n {
@@ -477,7 +647,7 @@ fn project_joint_depenetration(
                 break;
             }
 
-            let mut y_pair = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); 45];
+            let mut y_pair = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); MAX_PLAYER_CIRCLE_PAIRS];
             let mut y_box = [(0.0_f64, 0.0_f64); 10];
 
             for _inner in 0..MAX_DYKSTRA_INNER {
@@ -545,7 +715,7 @@ fn project_joint_depenetration(
     }
 }
 
-fn clamp_near_contact_and_wall_velocities(actors: &mut [CcdActor]) {
+fn clamp_near_contact_and_wall_velocities(actors: &mut [CcdActor], closing_speed: &mut [f64; 10]) {
     let n = actors.len();
     for i in 0..n {
         for j in (i + 1)..n {
@@ -556,6 +726,16 @@ fn clamp_near_contact_and_wall_velocities(actors: &mut [CcdActor]) {
                 let rvy = actors[j].vy - actors[i].vy;
                 let v_rel = rvx * nx + rvy * ny;
                 if v_rel < 0.0 {
+                    if actors[i].slot / 5 != actors[j].slot / 5 {
+                        let speed = -v_rel;
+                        let (si, sj) = (actors[i].slot, actors[j].slot);
+                        if si < 10 && speed > closing_speed[si] {
+                            closing_speed[si] = speed;
+                        }
+                        if sj < 10 && speed > closing_speed[sj] {
+                            closing_speed[sj] = speed;
+                        }
+                    }
                     let w_sum = actors[i].inv_mass + actors[j].inv_mass;
                     let fi = if w_sum > 0.0 {
                         actors[i].inv_mass / w_sum
@@ -646,17 +826,22 @@ pub fn run_swept_ccd_step(
     tick: u32,
     hooks: CcdDebugHooks,
     audit: &mut AuditGroundTruthRecord,
-) -> Vec<(usize, usize)> {
-    let mut contact_pairs = Vec::new();
+    closing_speed: &mut [f64; 10],
+) -> ContactPairs {
+    assert!(
+        actors.len() <= MAX_CCD_ACTORS,
+        "CCD supports at most 10 active players"
+    );
+    let mut contact_pairs = ContactPairs::default();
     if actors.is_empty() {
         return contact_pairs;
     }
-    // Enforce canonical actor id ascending order
-    actors.sort_by_key(|a| a.canonical_actor_id);
+    // Enforce canonical actor id ascending order in-place (unstable sort uses no scratch allocation).
+    actors.sort_unstable_by_key(|a| a.canonical_actor_id);
 
     // Step 0
     project_joint_depenetration(actors, tick, hooks, audit);
-    clamp_near_contact_and_wall_velocities(actors);
+    clamp_near_contact_and_wall_velocities(actors, closing_speed);
 
     let mut t_rem = dt_s;
     let mut tau_prev = 0.0;
@@ -669,9 +854,12 @@ pub fn run_swept_ccd_step(
         }
         let mut tau_min = f64::INFINITY;
         for i in 0..n {
-            let wt = actors[i]
-                .bounds
-                .earliest_wall_toi(actors[i].x, actors[i].y, actors[i].vx, actors[i].vy);
+            let wt = actors[i].bounds.earliest_wall_toi(
+                actors[i].x,
+                actors[i].y,
+                actors[i].vx,
+                actors[i].vy,
+            );
             if wt < tau_min {
                 tau_min = wt;
             }
@@ -690,7 +878,9 @@ pub fn run_swept_ccd_step(
                 a.x = cx;
                 a.y = cy;
             }
-            record_sub_segment(audit, actors, tau_prev, dt_s);
+            if hooks.capture_sub_segments {
+                record_sub_segment(audit, actors, tau_prev, dt_s);
+            }
             t_rem = 0.0;
             break;
         }
@@ -704,7 +894,9 @@ pub fn run_swept_ccd_step(
                 a.y = cy;
             }
             let tau_next = tau_prev + tau_min;
-            record_sub_segment(audit, actors, tau_prev, tau_next);
+            if hooks.capture_sub_segments {
+                record_sub_segment(audit, actors, tau_prev, tau_next);
+            }
             tau_prev = tau_next;
             t_rem -= tau_min;
         }
@@ -713,16 +905,26 @@ pub fn run_swept_ccd_step(
         for i in 0..n {
             for j in (i + 1)..n {
                 let pt = pair_toi(&actors[i], &actors[j]);
-                if pt <= 1.0e-7 {
-                    contact_pairs.push((actors[i].slot, actors[j].slot));
+                if pt <= 1.0e-7 && actors[i].slot / 5 != actors[j].slot / 5 {
+                    contact_pairs.push((actors[i].slot as u8, actors[j].slot as u8));
                     let (nx, ny, _) = pair_normal(&actors[i], &actors[j]);
                     let rvx = actors[j].vx - actors[i].vx;
                     let rvy = actors[j].vy - actors[i].vy;
                     let v_rel = rvx * nx + rvy * ny;
                     if v_rel < 0.0 {
+                        // Pre-impulse closing speed per slot: the observable contact
+                        // severity used by the excessive-contact classification.
+                        let speed = -v_rel;
+                        let (si, sj) = (actors[i].slot, actors[j].slot);
+                        if si < 10 && speed > closing_speed[si] {
+                            closing_speed[si] = speed;
+                        }
+                        if sj < 10 && speed > closing_speed[sj] {
+                            closing_speed[sj] = speed;
+                        }
                         // Inelastic collision impulse (restitution = 0.05)
-                        let j_imp = -(1.05 * v_rel)
-                            / (actors[i].inv_mass + actors[j].inv_mass).max(1.0e-9);
+                        let j_imp =
+                            -(1.05 * v_rel) / (actors[i].inv_mass + actors[j].inv_mass).max(1.0e-9);
                         actors[i].vx -= nx * j_imp * actors[i].inv_mass;
                         actors[i].vy -= ny * j_imp * actors[i].inv_mass;
                         actors[j].vx += nx * j_imp * actors[j].inv_mass;
@@ -734,7 +936,7 @@ pub fn run_swept_ccd_step(
 
         // Joint position projection + velocity clamping
         project_joint_depenetration(actors, tick, hooks, audit);
-        clamp_near_contact_and_wall_velocities(actors);
+        clamp_near_contact_and_wall_velocities(actors, closing_speed);
     }
 
     // Step 33: stop-at-surface convergence loop (no fixed step blind advance)
@@ -743,7 +945,7 @@ pub fn run_swept_ccd_step(
             if t_rem <= 1.0e-12 {
                 break;
             }
-            clamp_near_contact_and_wall_velocities(actors);
+            clamp_near_contact_and_wall_velocities(actors, closing_speed);
             let mut tau_next = f64::INFINITY;
             for i in 0..n {
                 let wt = actors[i].bounds.earliest_wall_toi(
@@ -765,15 +967,37 @@ pub fn run_swept_ccd_step(
             let tau_step = if tau_next > 1.0e-9 {
                 t_rem.min(tau_next)
             } else {
-                // Zero out velocities of touching components and retry
+                // Touching components: remove only the normal approach velocity so tangential sliding is preserved
                 for i in 0..n {
                     for j in (i + 1)..n {
-                        let (_, _, d) = pair_normal(&actors[i], &actors[j]);
+                        let (nx, ny, d) = pair_normal(&actors[i], &actors[j]);
                         if d <= actors[i].radius + actors[j].radius + EPS_SEP_M {
-                            actors[i].vx = 0.0;
-                            actors[i].vy = 0.0;
-                            actors[j].vx = 0.0;
-                            actors[j].vy = 0.0;
+                            let rvx = actors[j].vx - actors[i].vx;
+                            let rvy = actors[j].vy - actors[i].vy;
+                            let v_rel = rvx * nx + rvy * ny;
+                            if v_rel < 0.0 {
+                                if actors[i].slot / 5 != actors[j].slot / 5 {
+                                    let speed = -v_rel;
+                                    let (si, sj) = (actors[i].slot, actors[j].slot);
+                                    if si < 10 && speed > closing_speed[si] {
+                                        closing_speed[si] = speed;
+                                    }
+                                    if sj < 10 && speed > closing_speed[sj] {
+                                        closing_speed[sj] = speed;
+                                    }
+                                }
+                                let w_sum = actors[i].inv_mass + actors[j].inv_mass;
+                                let fi = if w_sum > 0.0 {
+                                    actors[i].inv_mass / w_sum
+                                } else {
+                                    0.5
+                                };
+                                let fj = 1.0 - fi;
+                                actors[i].vx += nx * v_rel * fi;
+                                actors[i].vy += ny * v_rel * fi;
+                                actors[j].vx -= nx * v_rel * fj;
+                                actors[j].vy -= ny * v_rel * fj;
+                            }
                         }
                     }
                     actors[i].bounds.clamp_outward_velocity(
@@ -795,14 +1019,18 @@ pub fn run_swept_ccd_step(
                     a.y = cy;
                 }
                 let next_t = tau_prev + tau_step;
-                record_sub_segment(audit, actors, tau_prev, next_t);
+                if hooks.capture_sub_segments {
+                    record_sub_segment(audit, actors, tau_prev, next_t);
+                }
                 tau_prev = next_t;
                 t_rem -= tau_step;
             }
         }
         if t_rem > 1.0e-12 {
             // Freeze remaining mutually-pressing motion and finish remaining dt safely
-            record_sub_segment(audit, actors, tau_prev, dt_s);
+            if hooks.capture_sub_segments {
+                record_sub_segment(audit, actors, tau_prev, dt_s);
+            }
         }
     }
 
@@ -811,6 +1039,21 @@ pub fn run_swept_ccd_step(
 
 /// 3D projectile trajectory test for `has_chance_to_score` (§7.3).
 pub fn ball_has_chance_to_score(
+    pos: [f64; 3],
+    vel: [f64; 3],
+    rim_xy: (f64, f64),
+    rim_height_m: f64,
+) -> bool {
+    let attack_dir = if rim_xy.0 < 0.0 { -1.0 } else { 1.0 };
+    shot::ShotBasket {
+        rim_xy,
+        rim_z: rim_height_m,
+        attack_dir,
+    }
+    .direct_or_reflected_chance(pos, vel)
+}
+
+fn direct_chance_to_score(
     pos: [f64; 3],
     vel: [f64; 3],
     rim_xy: (f64, f64),
@@ -837,11 +1080,7 @@ pub fn is_ball_completely_above_ring(ball_z_m: f64, rim_height_m: f64) -> bool {
 }
 
 #[inline]
-pub fn is_inside_rim_cylinder(
-    ball_pos: [f64; 3],
-    rim_xy: (f64, f64),
-    rim_height_m: f64,
-) -> bool {
+pub fn is_inside_rim_cylinder(ball_pos: [f64; 3], rim_xy: (f64, f64), rim_height_m: f64) -> bool {
     ball_pos[2] >= rim_height_m - BALL_RADIUS_M
         && libm::hypot(ball_pos[0] - rim_xy.0, ball_pos[1] - rim_xy.1)
             <= RIM_RADIUS_M + BALL_RADIUS_M * 0.5
@@ -854,7 +1093,10 @@ pub enum FlightTouchOutcome {
     InterceptedLive,
     Goaltending,
     BasketInterferenceOffenseCancel,
-    BasketInterferenceDefenseScore { add_extra_ft: bool, add_tech_foul: bool },
+    BasketInterferenceDefenseScore {
+        add_extra_ft: bool,
+        add_tech_foul: bool,
+    },
 }
 
 /// 5-layer Goaltending / Basket Interference / Legal Block裁决 (§7.3).
@@ -897,7 +1139,10 @@ pub fn evaluate_flight_touch(
             } else {
                 // FIBA Art. 31.3.3 & Interp 31-2: tech strictly if final/only FT of series (!ResumeInterruptedFtSeries)
                 let is_last_or_only = ft_shots_remaining == 1
-                    && !matches!(ft_on_complete, Some(PostFtOutcome::ResumeInterruptedFtSeries));
+                    && !matches!(
+                        ft_on_complete,
+                        Some(PostFtOutcome::ResumeInterruptedFtSeries)
+                    );
                 return FlightTouchOutcome::BasketInterferenceDefenseScore {
                     add_extra_ft: false,
                     add_tech_foul: is_last_or_only,
@@ -915,7 +1160,10 @@ pub fn evaluate_flight_touch(
             return FlightTouchOutcome::LegalNoChange;
         } else {
             let is_non_last = ft_shots_remaining > 1
-                || matches!(ft_on_complete, Some(PostFtOutcome::ResumeInterruptedFtSeries));
+                || matches!(
+                    ft_on_complete,
+                    Some(PostFtOutcome::ResumeInterruptedFtSeries)
+                );
             if is_non_last && has_chance {
                 return FlightTouchOutcome::BasketInterferenceDefenseScore {
                     add_extra_ft: false,
@@ -1009,4 +1257,78 @@ pub fn evaluate_flight_touch(
     }
 
     FlightTouchOutcome::LegalNoChange
+}
+
+#[cfg(test)]
+mod frontcourt_control_tests {
+    use super::*;
+
+    #[test]
+    fn frontcourt_control_requires_both_feet_and_ball_clear_of_midcourt() {
+        let geometry = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let stance = 0.18;
+        let facing_parallel_to_midcourt = core::f64::consts::FRAC_PI_2;
+
+        assert!(!geometry.team_control_is_in_frontcourt(
+            0.10,
+            facing_parallel_to_midcourt,
+            stance,
+            0.40,
+            1.0,
+        ));
+        assert!(geometry.team_control_touches_backcourt(
+            0.10,
+            facing_parallel_to_midcourt,
+            stance,
+            0.40,
+            1.0,
+        ));
+        assert!(!geometry.team_control_is_in_frontcourt(
+            0.30,
+            facing_parallel_to_midcourt,
+            stance,
+            0.10,
+            1.0,
+        ));
+        assert!(geometry.team_control_is_in_frontcourt(
+            0.30,
+            facing_parallel_to_midcourt,
+            stance,
+            BALL_RADIUS_M + 0.01,
+            1.0,
+        ));
+        assert!(geometry.ball_has_entered_frontcourt(-BALL_RADIUS_M * 0.5, 1.0));
+        assert!(!geometry.ball_has_entered_frontcourt(-BALL_RADIUS_M, 1.0));
+
+        // Mirror the same two-feet-and-ball control boundary for the opposite attacking
+        // direction; one foot over midcourt or the ball still touching it is not frontcourt.
+        assert!(!geometry.team_control_is_in_frontcourt(
+            -0.10,
+            facing_parallel_to_midcourt,
+            stance,
+            -0.40,
+            -1.0,
+        ));
+        assert!(geometry.team_control_touches_backcourt(
+            -0.10,
+            facing_parallel_to_midcourt,
+            stance,
+            -0.40,
+            -1.0,
+        ));
+        assert!(!geometry.team_control_is_in_frontcourt(
+            -0.30,
+            facing_parallel_to_midcourt,
+            stance,
+            -0.10,
+            -1.0,
+        ));
+        assert!(geometry.team_control_is_in_frontcourt(
+            -0.30,
+            facing_parallel_to_midcourt,
+            stance,
+            -(BALL_RADIUS_M + 0.01),
+            -1.0,
+        ));
+    }
 }

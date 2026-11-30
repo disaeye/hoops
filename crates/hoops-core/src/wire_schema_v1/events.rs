@@ -1,20 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
-use crate::wire_schema_v1::enums::{TriStateShotClock, decode_shot_clock_opt};
+use crate::wire_schema_v1::enums::{decode_shot_clock_opt, TriStateShotClock};
 use crate::wire_schema_v1::frames::{FootworkTelemetryPublic, ShotTelemetryPublic};
 
 pub const EVENT_HEADER_BYTES: usize = 20;
 
 /// Helper wrapper for `[u32; 30]` in `0x1A GameEnded`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FinalCourtTimeDs(pub [u32; 30]);
-
-impl Default for FinalCourtTimeDs {
-    fn default() -> Self {
-        Self([0u32; 30])
-    }
-}
 
 impl Serialize for FinalCourtTimeDs {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -246,10 +240,7 @@ pub enum GameRecordEventPayload {
         out_player_cum_court_time_ds: u32,
     },
     /// 0x17: 4 B
-    DeadTime {
-        duration_ds: u16,
-        reason_tag: u8,
-    },
+    DeadTime { duration_ds: u16, reason_tag: u8 },
     /// 0x18: 12 B
     AnchoredCommandAbortedRecord {
         ingress_seq: u64,

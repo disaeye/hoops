@@ -24,7 +24,7 @@ pub fn round_away_from_zero(x: f64) -> Result<i64, DecodeError> {
 #[inline]
 pub fn quantize_mm(val_m: f64) -> Result<(i16, bool), DecodeError> {
     let r = round_away_from_zero(val_m * 1000.0)?;
-    let clamped = r < -32767 || r > 32767;
+    let clamped = !(-32767..=32767).contains(&r);
     Ok((r.clamp(-32767, 32767) as i16, clamped))
 }
 
@@ -254,7 +254,7 @@ impl PublicFrameV1 {
             });
         }
         let ball_owner_slot = r.read_i8()?;
-        if ball_owner_slot < -1 || ball_owner_slot > 9 {
+        if !(-1..=9).contains(&ball_owner_slot) {
             return Err(DecodeError::InvalidEnumValue {
                 field: "PublicFrameV1.ball_owner_slot",
                 value: ball_owner_slot as i32 as u32,
