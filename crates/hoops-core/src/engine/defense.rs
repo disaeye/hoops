@@ -1297,39 +1297,58 @@ impl SimulationEngine {
     /// reached `DEF_3S_TAP_OUT_DS`, whatever positioning branch produced `plan` (help, low-man
     /// tag, screen navigation, closeout). The exit side is chosen from the player's own position and
     /// lateral momentum, never from the help target: a defender crossing the lane at speed cannot
-    /// brake and reverse in time. A branch that already aims outside the lane is left untouched
-    /// (hurrying it was tried and raised the calls from 4 to 11). The 3-second count itself is
-    /// untouched: a defender who still fails to exit in time (for example one pinned by screen
-    /// contact, or one starting from deep in the lane) is called.
+    /// brake and reverse in time. An existing exit is only kept if the straight route actually
+    /// clears the lane before the deadline. An urgent exit supersedes a stale help assignment;
+    /// the official three-second count and its exemptions are unchanged.
     pub(super) fn paint_tap_out_override(
         &self,
         def_idx: usize,
         r: u8,
         in_frontcourt: bool,
         plan: super::offense::OffensePlan,
-    ) -> super::offense::OffensePlan {
+    ) -> (super::offense::OffensePlan, bool) {
         if !self.ruleset.clocks.defensive_3sec_enabled
             || !in_frontcourt
             || r == ROSTER_IDX_NONE
             || self.state.players[usize::from(r)].paint_timer_ds < Self::DEF_3S_TAP_OUT_DS
         {
-            return plan;
+            return (plan, false);
         }
         let attack_dir = if def_idx == 1 { 1.0 } else { -1.0 };
         let radius = self.teams[def_idx].players[usize::from(r) % 15]
             .physical
             .collision_radius_m();
         let (tx, ty, action, spd_scale, on_ball) = plan;
-        if !self.geom.footprint_intersects_paint(
-            tx,
-            ty,
-            attack_dir,
-            Self::DEF_3S_LANE_EXTEND_M,
-            radius,
-        ) {
-            return plan;
-        }
         let p = &self.state.players[usize::from(r)];
+        let footprint_in_lane = |x, y| {
+            self.geom.footprint_intersects_paint(
+                x,
+                y,
+                attack_dir,
+                Self::DEF_3S_LANE_EXTEND_M,
+                radius,
+            )
+        };
+        if !footprint_in_lane(p.x_m, p.y_m) {
+            return (plan, false);
+        }
+        if !footprint_in_lane(tx, ty) {
+            // A distant weak-side closeout can have an outside destination yet
+            // run lengthwise through the paint for nearly the whole countdown.
+            let remaining_s = f64::from(30 - p.paint_timer_ds.min(30)) * 0.1;
+            let (dx, dy) = (tx - p.x_m, ty - p.y_m);
+            let distance = libm::hypot(dx, dy);
+            let speed_along_path = (p.vx_m_s * dx + p.vy_m_s * dy) / distance;
+            let reachable = (speed_along_path.max(0.0) * remaining_s
+                + 1.7 * remaining_s * remaining_s)
+                / distance;
+            let fraction = reachable.min(1.0);
+            if !footprint_in_lane(p.x_m + dx * fraction, p.y_m + dy * fraction) {
+                let delayed_by_help = p.help_target_valid
+                    && footprint_in_lane(p.help_committed_xy[0], p.help_committed_xy[1]);
+                return (plan, delayed_by_help);
+            }
+        }
         let (cx, cy) = Self::tap_out_exit_target(
             p.x_m,
             p.y_m,
@@ -1341,7 +1360,7 @@ impl SimulationEngine {
             self.geom.paint_width_m,
         );
         let (ex, ey) = self.geom.inbounds_nav_bounds(0.85).clamp(cx, cy);
-        (ex, ey, action, spd_scale.max(0.92), on_ball)
+        ((ex, ey, action, spd_scale.max(0.92), on_ball), true)
     }
 
     /// Unclamped lane-exit target for the defensive-three-second tap-out. Two exits exist: the lane

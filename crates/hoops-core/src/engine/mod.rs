@@ -6907,6 +6907,7 @@ impl SimulationEngine {
 
         // Compute kinematic plans across both teams cleanly before mutating player state
         let mut plans: [Option<offense::OffensePlan>; 10] = [None; 10];
+        let mut immediate_lane_exit = [false; 10];
         let mut cut_triggers: [Option<(u8, u8, i8)>; 5] = [None; 5];
         for team_idx in 0..2 {
             let offset = team_idx * 15;
@@ -6996,12 +6997,13 @@ impl SimulationEngine {
                     self.transient_debug_flags[slot_idx] |= debug_flags;
                     target
                 };
-                let plan = if is_off {
-                    plan
+                if is_off {
+                    plans[slot_idx] = Some(plan);
                 } else {
-                    self.paint_tap_out_override(def_idx, r, in_frontcourt, plan)
-                };
-                plans[slot_idx] = Some(plan);
+                    let (plan, exit) = self.paint_tap_out_override(def_idx, r, in_frontcourt, plan);
+                    plans[slot_idx] = Some(plan);
+                    immediate_lane_exit[slot_idx] = exit;
+                }
             }
         }
         let mut is_screen_or_dho = [false; 5];
@@ -7084,6 +7086,7 @@ impl SimulationEngine {
                         let is_xout = self.state.xout_rotator_slot[def_idx] == (slot_idx as u8)
                             && self.state.xout_timer_ds[def_idx] > 0;
                         if is_xout
+                            || immediate_lane_exit[slot_idx]
                             || desired_action == Some(PlayerActionState::NavScreen)
                             || !p.help_target_valid
                         {
