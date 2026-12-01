@@ -28,5 +28,5 @@ bash scripts/check.sh browser   # 编译 server，运行两套真实 Chromium �
 ## 性能、校准和夹具维护（独立于 PR）
 
 - **性能/容量**：在空闲 Linux 主机运行 `bash scripts/check.sh perf`。保留最坏样本 2 ms 碰撞扫掠、100 ms 引擎步进及 100 场 Live 的 512 MiB VmHWM 阈值；不让共享 CI 的调度抖动决定 PR 结果。脚本固定 100 场推进至第 900 拍，不接受缩小负载的环境变量作为全量验收。
-- **真实性校准**：`bash scripts/check.sh calibration` 运行预登记的 NBA 50 场并保留 CLI 原始退出码；指标未达仍为失败。历史结果和已知偏差见 [BASELINE_HANDOFF.md](BASELINE_HANDOFF.md) §22.6。它不是工程回归通过的替代品，也不因本轮门禁优化而调整阈值、参数或种子。
+- **真实性校准**：`bash scripts/check.sh calibration` 运行预登记的 NBA 50 场并保留 CLI 原始退出码；指标未达仍为失败。历史结果和已知偏差见 [BASELINE_HANDOFF.md](BASELINE_HANDOFF.md) §22.6。它不是工程回归通过的替代品，也不因本轮门禁优化而调整阈值、参数或种子。报告的 `realism.shot_mix`（`hoops-audit/src/shot_mix.rs`）只用公开帧和事件重建每次出手的上下文：出手区域、出手与接球瞬间的最近防守人距离和动作、传球类型、接球后运球拍数、回合阶段，以及在更严助攻窗口下的假想助攻率；它不参与判定，用来把两项长期红（三分出手占比、助攻率）读成机制而不是只有总数。
 - **`#[ignore]`**：只按测试名显式运行容量基准、诊断或黄金向量生成器。不要用 `--include-ignored` 代替常规门禁。快照/黄金向量必须随有意的协议变更审查，不能用重生成掩盖回归。

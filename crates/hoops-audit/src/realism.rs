@@ -9,6 +9,8 @@ use hoops_output::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::shot_mix::{AttemptRecord, ShotMixBreakdown, ShotMixLedger};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealismMetricsReport {
     pub games: usize,
@@ -27,6 +29,10 @@ pub struct RealismMetricsReport {
     pub ast_pct: f64,
     pub crowding_ratio: f64,
     pub median_min_off_pair_m: f64,
+    /// Every counted field-goal attempt tagged with its release context, so the
+    /// two long-standing reds (3PA share, assist rate) can be read by mechanism
+    /// instead of only as totals.
+    pub shot_mix: ShotMixBreakdown,
 }
 
 /// Basketball Four Factors turnover percentage: turnovers divided by estimated plays used.
@@ -52,9 +58,10 @@ mod turnover_percentage_tests {
 }
 
 /// Per-game realism metrics in their NBA / Basketball-Reference definitions.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct GameSample {
     completed: bool,
+    attempts: Vec<AttemptRecord>,
     ppg: f64,
     fga_per_team: f64,
     tpa_share: f64,
@@ -105,6 +112,7 @@ fn per_game_metrics(t: &GameTotals) -> GameSample {
     let avg_poss = 0.5 * (t.poss_home + t.poss_away);
     GameSample {
         completed: false,
+        attempts: Vec::new(),
         ppg: t.pts / 2.0,
         fga_per_team: t.fga / 2.0,
         tpa_share: t.tpa / t.fga.max(1.0),
@@ -155,9 +163,11 @@ pub fn evaluate_realism_batch(
 
             let live_phase = GamePhase::LiveBall as u8;
             let mut pair_dists = Vec::new();
+            let mut ledger = ShotMixLedger::default();
             let mut ei = 0usize;
             for f in &sink.public_frames {
                 boxs.on_frame(f);
+                ledger.on_frame(f);
                 if (f.ball_flags & 0x20) != 0 {
                     live_clock_ds += 1;
                 }
@@ -169,6 +179,7 @@ pub fn evaluate_realism_batch(
                 while ei < sink.events.len() && sink.events[ei].tick <= f.tick {
                     let ev = &sink.events[ei];
                     boxs.apply_event(ev);
+                    ledger.on_event(ev);
                     match ev.payload {
                         GameRecordEventPayload::ReboundSecured {
                             is_offensive,
@@ -195,6 +206,7 @@ pub fn evaluate_realism_batch(
             while ei < sink.events.len() {
                 let ev = &sink.events[ei];
                 boxs.apply_event(ev);
+                ledger.on_event(ev);
                 ei += 1;
             }
 
@@ -229,6 +241,7 @@ pub fn evaluate_realism_batch(
                 median_min_off_pair_m: median_f64(&pair_dists),
             });
             sample.completed = eng.state.end_reason == Some(GameEndReason::Normal);
+            sample.attempts = ledger.finish();
             sample
         })
         .collect();
@@ -255,6 +268,7 @@ pub fn evaluate_realism_batch(
             .map(|x| x.median_min_off_pair_m)
             .sum::<f64>()
             / n,
+        shot_mix: ShotMixBreakdown::aggregate(per_game.iter().flat_map(|g| g.attempts.iter())),
     }
 }
 
