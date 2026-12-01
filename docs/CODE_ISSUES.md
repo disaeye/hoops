@@ -117,11 +117,14 @@
 - **现状**：限制区半宽 2.4384 m，槽位中心离边缘 0.2616 m；`collision_radius_m = (0.24 + (weight−75)·0.0014).clamp(0.22, 0.42)`，体重 < 95 kg 的球员足迹不与限制区相交，被判「离开槽位」。两队各有此类球员时 `double_violation` 成立 → `ResumeJumpBall`，且 `made` 被 `offense_violation` 取消。种子 7 全场 17/17 末罚→跳球，罚球命中率因此虚低到 55.9%。
 - **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-011——槽位移到限制区内侧并用槽位矩形判定。
 
-### `ISS-012`：进攻三秒「正在离区」判据失效
+### `ISS-012`：进攻三秒「正在离区」与无球跑位缺口
 
-- **位置**：[`crates/hoops-core/src/engine/rules_commit.rs`](../crates/hoops-core/src/engine/rules_commit.rs)（`check_paint_clocks` 的 `vy·sign(y) > 1.0 || −attack_dir·vx > 1.2` 宽限）。
-- **现状**：无球进攻球员以 `jog` 在限制区内绕行时速度分量不满足宽限条件，计时连续累计到违例；种子 7 的 18 次进攻三秒里 15 次是无球 `jog`（区内连续 29–37 拍），种子 42 则以持球人原地运球为主（7/17）。
-- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-012——按到边缘的单调进度判定，并约束无球跑位在区内的停留时间。
+- **状态**：Open；根因定位部分完成，完整目标振荡来源待定位；本报告没有引擎改动。
+- **位置**：[`crates/hoops-core/src/engine/rules_commit.rs`](../crates/hoops-core/src/engine/rules_commit.rs)（`check_paint_clocks` footprint 计时/速度 grace）；[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（`compute_offense_kinematic_target` 的 drive/cut/spacing 目标）；[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（个人计划、队友目标分离、运动执行）。
+- **证据**：种子 7 的 18 次进攻三秒里只有 3 次 offender 是当拍持球人；种子 42 第 3996 拍 Jrue (#0) 无球三秒。该拍先前目标已在区外，但队友目标分离修改有效目标；第 3992 拍与 Jokic (#19) CCD 接触把离区速度从 `(-0.608,-3.716)` m/s 改为 `(0.459,0.425)`，paint timer 27→28、grace 5→4，随后 grace 用尽而足迹仍在区内。`handler_is_driving` 时 `compute_drive_and_react_relocation` 明确会给距筐 <3.8 m 的无球球员 dunker-spot 目标，且早返回绕过调用点较晚的 paint-timer exit override。
+- **未定位**：其余回合里目标在 dunker spot、底角、spacing 之间切换的完整触发链，以及碰撞后的重规划/队友分离分别造成多少三秒。根因定位报告见 [`ROOT_CAUSE_ISS-012.md`](ROOT_CAUSE_ISS-012.md)。
+- **下一步**：先经用户确认根因报告，再写可审阅的详细设计；不调 grace 常数、不以坐标夹制代替动作。
+
 
 ### `ISS-013`：接球脱手回收重复发射回合事件
 
