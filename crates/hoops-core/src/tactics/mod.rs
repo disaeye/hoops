@@ -717,6 +717,9 @@ pub fn update_adaptive_coverage(
     }
 }
 
+/// `t_3pt` of an average shooter; the resting help gap is normalised here.
+pub const T_3PT_REFERENCE: f64 = 0.75;
+
 /// 2D Ball-Man-Basket help triangle calculation (§6.3).
 pub fn compute_help_triangle(
     ball_xy: (f64, f64),
@@ -764,8 +767,13 @@ pub fn compute_help_triangle(
     let h_shrink = (help_shrink_level as f64) / 100.0;
     let t_3pt = (0.5 * (weak_shooter_three as f64) + 0.5 * (weak_shooter_catch as f64)) / 99.0;
     let a = tunables.lambda_help_params;
+    let threat = a[4] - a[5] * t_3pt;
+    // The resting gap (no penetration) follows the same threat curve as the help
+    // term, normalised at an average shooter: an elite one (t ≈ 0.9) is guarded
+    // tighter before any drive, a non-shooter (t ≈ 0.45) is sagged off more.
+    let resting = a[0] * threat / (a[4] - a[5] * T_3PT_REFERENCE);
     let lambda_help =
-        (a[0] + a[1] * h_shrink * (a[2] + a[3] * d_pen) * (a[4] - a[5] * t_3pt)).clamp(a[6], a[7]);
+        (resting + a[1] * h_shrink * (a[2] + a[3] * d_pen) * threat).clamp(a[6], a[7]);
 
     // Target point interpolates from weak_man toward rim paint protect spot
     let protect_x = rim_xy.0 - (rim_xy.0.signum()) * 1.4;
@@ -1878,4 +1886,84 @@ pub fn compute_offball_screen_read(
         bounds.clamp(rim_xy.0 - attack_dir * 3.8, screener_xy.1 * 0.45)
     };
     (4, target, 0.84)
+}
+
+#[cfg(test)]
+mod help_triangle_tests {
+    use super::*;
+
+    #[test]
+    fn resting_gap_follows_shooter_quality_and_help_stays_monotonic() {
+        let rules = RuleSet::nba_default();
+        let geom = CourtGeometry::from_rules(&rules.court);
+        let tunables = EngineTunables::default();
+        let rim_xy = geom.rim_xy(1.0);
+        let [a0, a1, a2, a3, a4, a5, lo, hi] = tunables.lambda_help_params;
+        // `(d_pen, λ)` for the weak-side man at the right corner.
+        let run = |three: u8, catch: u8, ball: (f64, f64), on_def: (f64, f64), vel: (f64, f64)| {
+            let (d_pen, l, _) = compute_help_triangle(
+                ball,
+                on_def,
+                rim_xy,
+                (12.0, -7.0),
+                vel,
+                55,
+                three,
+                catch,
+                &geom,
+                &tunables,
+            );
+            (d_pen, l)
+        };
+        let t = |rating: f64| rating / 99.0;
+        let threat = |rating: f64| a4 - a5 * t(rating);
+        // The previous formula (shooter quality only scaled the help term).
+        let legacy = |d_pen: f64, rating: f64| a0 + a1 * 0.55 * (a2 + a3 * d_pen) * threat(rating);
+
+        // Resting: ball on the perimeter, on-ball defender in front, no drive.
+        let rest = |rating: u8| run(rating, rating, (7.0, 2.0), (8.2, 2.0), (0.0, 0.0));
+        let (d_e, l_elite) = rest(90);
+        let (_, l_average) = rest(75);
+        let (d_w, l_weak) = rest(45);
+        assert!(d_e < 0.1, "resting scenario has no penetration: {d_e}");
+        assert!(
+            l_elite < l_average && l_average < l_weak,
+            "{l_elite} {l_average} {l_weak}"
+        );
+        // An elite shooter is now guarded tighter at rest than before, a
+        // non-shooter is sagged off more; the resting term is normalised so the
+        // reference shooter (t = 0.75) keeps the legacy base.
+        assert!(l_elite < legacy(d_e, 90.0), "{l_elite}");
+        assert!(l_weak > legacy(d_w, 45.0), "{l_weak}");
+        let expected = |d_pen: f64, rating: f64| {
+            (a0 * threat(rating) / (a4 - a5 * T_3PT_REFERENCE)
+                + a1 * 0.55 * (a2 + a3 * d_pen) * threat(rating))
+            .clamp(lo, hi)
+        };
+        assert!((l_elite - expected(d_e, 90.0)).abs() < 1e-12);
+        assert!((l_weak - expected(d_w, 45.0)).abs() < 1e-12);
+
+        // A drive past the on-ball defender still pulls the guard in …
+        let (d_d, l_elite_driven) = run(90, 90, (9.5, 1.5), (9.0, 2.8), (4.0, -0.5));
+        assert!(
+            d_d > d_e && l_elite_driven > l_elite && l_elite_driven < hi,
+            "{l_elite_driven}"
+        );
+        // … and the clamp still bounds extreme inputs.
+        assert!(run(99, 99, (7.0, 2.0), (8.2, 2.0), (0.0, 0.0)).1 >= lo);
+        let full_help = compute_help_triangle(
+            (11.5, 0.5),
+            (10.0, 2.5),
+            rim_xy,
+            (12.0, -7.0),
+            (6.0, 0.0),
+            100,
+            10,
+            10,
+            &geom,
+            &tunables,
+        )
+        .1;
+        assert_eq!(full_help, hi);
+    }
 }
