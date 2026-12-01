@@ -1,9 +1,9 @@
 //! Read-only, zero-RNG per-player analytics derived from public frames and game events only.
 //!
 //! Every card here is available in the live own-side visibility mode as well as post-game,
-//! because nothing depends on debug frames or on the opponent's private plan. Definitions are
-//! documented in `docs/BASELINE_HANDOFF.md` §18.1; the proxies (screen assists, rim protection)
-//! are operational definitions over public data, not NBA official scoring.
+//! because nothing depends on debug frames or on the opponent's private plan. Operational
+//! definitions (screen assists, rim protection) live in this module and reflect public-stream
+//! proxies rather than official NBA scoring.
 use std::collections::BTreeMap;
 
 use hoops_core::{

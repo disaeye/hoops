@@ -1,0 +1,123 @@
+# 冻结线协议、WASM ABI 与归档格式规范
+
+> 本文档整理当前仓库中**已冻结实现**的二进制线协议、WASM FFI 接口、帧/事件记录与文件容器规范。任何字段变更都必须遵守向前/向后兼容规则并同步更新黄金向量。
+
+---
+
+## 1. 版本号与基础编码约定
+
+- 字节序：所有多字节整数与定长结构统一采用 **Little-Endian**（通过 [`CanonicalLeBytes`](../crates/hoops-core/src/canonical_le_bytes.rs) 编解码）。
+- 非有限浮点防御：`round_away_from_zero` 遇到 `NaN` / `Inf` 返回 `DecodeError::NonFiniteValue`。
+- 核心配置线协议常量（见 [`tunables.rs`](../crates/hoops-core/src/wire_schema_v1/tunables.rs) 与 [`enums.rs`](../crates/hoops-core/src/wire_schema_v1/enums.rs)）：
+  - `WIRE_V2 = 2`（当前初始化规格为 `MatchInitSpecV2`，同时提供 `read_canonical_le_compat` 兼容读取历史 `MatchInitSpecV1`）。
+  - `EngineTunables`：`FIELD_COUNT = 117`，`SCALAR_COUNT = 173`。
+  - `RuleCode::COUNT = 38`
+  - `CommandRejectReason::COUNT = 28`
+  - `CommandAbortReason::COUNT = 11`
+
+---
+
+## 2. WASM FFI 接口（`wasm_abi.rs`）
+
+源文件：[`crates/hoops-core/src/wasm_abi.rs`](../crates/hoops-core/src/wasm_abi.rs)
+
+- `WASM_ABI_VERSION: u32 = 1`
+- 错误返回 sentinel：
+  - `WASM_ERR_BUFFER_TOO_SMALL = 0xFFFF_FFFE`
+  - `WASM_ERR_INVALID_HANDLE_OR_CODEC = 0xFFFF_FFFF`
+- 导出函数列表（共 **14** 个 `extern "C" fn`）：
+  1. `hoops_wasm_abi_version() -> u32`
+  2. `hoops_wasm_alloc(size: u32) -> *mut u8`
+  3. `hoops_wasm_dealloc(ptr: *mut u8, size: u32)`
+  4. `hoops_engine_from_manifest(ptr, len) -> u32`
+  5. `hoops_engine_destroy(handle: u32)`
+  6. `hoops_engine_enqueue_command(...) -> u32`
+  7. `hoops_engine_replay_anchored_command(...) -> u32`
+  8. `hoops_engine_step(handle: u32) -> u32`
+  9. `hoops_engine_last_public_frame_ptr(...) -> *const u8`
+  10. `hoops_engine_last_debug_frame_ptr(...) -> *const u8`
+  11. `hoops_engine_last_events_ptr(handle: u32, out_len: *mut u32) -> *const u8`
+  12. `hoops_engine_active_window_ptr(...) -> *const u8`
+  13. `hoops_engine_last_hashes_ptr(handle: u32) -> *const u8`（96 字节：`state_hash[32] | event_hash[32] | rolling_hash[32]`）
+  14. `hoops_engine_capture_checkpoint_ptr(...) -> *const u8`
+
+> `WasmSimSink` 独立于 `GameState` 之外，保证输出缓冲不会污染确定性状态哈希链。
+
+---
+
+## 3. 定长二进制帧、遥测与己方 Sidecar
+
+源文件：[`crates/hoops-core/src/wire_schema_v1/frames.rs`](../crates/hoops-core/src/wire_schema_v1/frames.rs)、[`sidecar.rs`](../crates/hoops-core/src/wire_schema_v1/sidecar.rs)
+
+| 结构名称 | 固定字节数 | 用途与关键字段说明 |
+| --- | --- | --- |
+| `PublicFrameV1` | **124 B** (`PUBLIC_FRAME_BYTES`) | 10 Hz 公开帧：`tick(u32)`、`quarter(u8)`、`game_clock_ds(u16)`、`shot_clock_ds(u16)`、`game_phase(u8)`、`possession_side(u8)`、`score_home/away(u16)`、球位置/状态/持球槽/标志位 + `10 x PlayerFrameSlotV1`（每槽 `10 B`，空槽首字节 `0xFF` 后接 9 个零字节；`visible_action` 有效范围 `0..=19`） |
+| `DebugOverlayFrameV1` | **118 B** (`DEBUG_FRAME_BYTES`) | 调试叠加帧：含 `10 x PlayerDebugSlotV1`（目标坐标 cm、`defender_slot`、`burst_energy`、`cum_stamina`、`rhythm_quant`、`epv_centi`、`debug_flags & 0x7F`）等 |
+| `ChallengeWindowSnapshotV1` | **32 B** (`CHALLENGE_SNAPSHOT_BYTES`) | 复核/挑战窗口快照：`ruling_id(u64)`、`whistle_tick`/`window_open_tick`/`window_epoch`/`request_seq`、`initial_rule_code(u16)`、状态/窗口类型/资格掩码/授权方（尾部 `2 B` 零填充） |
+| `ShotTelemetryPublic` | **20 B** (`SHOT_TELEMETRY_BYTES`) | 投篮时间线：`release_tick`、`release_game_clock_ds`、`whistle_game_clock_ds`、`whistle_tick`、`flight_resolved_tick`、`basket_scored_tick` |
+| `FootworkTelemetryPublic` | **16 B** (`FOOTWORK_TELEMETRY_BYTES`) | 脚步与违例依据：`dribble_status`、`pivot_foot`、`steps_since_gather`、`footwork_flags & 0x3F`、`pivot_x/y_mm`、`gather_game_clock_ds`、`closely_guarded_timer_ds`、`gather_tick` |
+| `SelfCoachFrameSidecar` | **45 B** (`SELF_COACH_SIDECAR_BYTES`) | P2.2 己方教练私有帧侧栏（按单方订阅隔离下发）：`tick(u32)`、`side(u8)`、`handler_slot(i8)`、`decision_action(u8)`、`handler_epv_centi(i16)`、Top-2 传球候选（槽位+价值+拦截千分比）、`matchups[5]`、`screen_ready_ticks`、`switch_iso_ticks_left`、`observed_coverage`、`play_phase_idx`、`possession_id(u32)`、`decision_tick(u32)`、`reserved[9]` |
+
+---
+
+## 4. 事件记录负荷（`GameRecordEventPayload`）
+
+源文件：[`crates/hoops-core/src/wire_schema_v1/events.rs`](../crates/hoops-core/src/wire_schema_v1/events.rs)（共 **28** 种负荷：`0x01..=0x1C`）
+
+| 代码 | 载荷大小 | 变体名称 | 核心内容 |
+| --- | --- | --- | --- |
+| `0x01` | 6 B | `PeriodStarted` | `quarter`, `start_mode`, `inbounding_side`, `inbound_spot`, `arrow_side` |
+| `0x02` | 4 B | `JumpBallTapped` | `tip_winner_side`, `tapper_roster_idx`, `ball_tapped` |
+| `0x03` | 10 B | `PossessionEstablished` | `possession_id`, `side`, `handler_roster_idx`, `trigger_kind`, `new_shot_clock_ds` |
+| `0x04` | 6 B | `PassReleased` | `passer_roster_idx`, `target_roster_idx`, `pass_kind`, `is_extra_pass`, `flight_ticks` |
+| `0x05` | 4 B | `PassCompleted` | `passer_roster_idx`, `catcher_roster_idx`, `bobbled_recovered` |
+| `0x06` | 4 B | `PassIntercepted` | `passer_roster_idx`, `stealer_roster_idx`, `is_deflection_loose` |
+| `0x07` | 16 B | `ShotReleased` | `shot_id`, `shooter_roster_idx`, `shot_value`, `release_zone`, `defender_slot`, `nearest_def_dist_mm`, `c_geom_centi`, `release_x/y_mm` |
+| `0x08` | 36 B | `ShotResolved` | `shot_id`, `points_awarded`, `outcome_class`, `rim_touched`, `backboard_contact`, `is_blocked`, `blocker`, `is_goaltend`, `assist`, `foul_on_shot`, `ShotTelemetryPublic(20 B)` |
+| `0x09` | 12 B | `FreeThrowResolved` | `ft_seq_id`, `shooter`, `made`, `shot_number`, `total_shots`, `is_technical_or_flagrant`, `post_ft_outcome_tag`, `ft_flags` |
+| `0x0A` | 8 B | `ReboundSecured` | `rebounder`, `rebound_team`, `is_offensive`, `is_deadball_team_reb`, `scramble_origin`, `new_shot_clock_ds` |
+| `0x0B` | 6 B | `TurnoverCommitted` | `offender`, `team_side`, `turnover_rule_code`, `stealer`, `is_live_steal` |
+| `0x0C` | 20 B | `ViolationTriggered` | `offender`, `team_side`, `rule_code`, `FootworkTelemetryPublic(16 B)` |
+| `0x0D` | 12 B | `RefereeInitialCall` | `ruling_id`, `offending_side`, `offender`, `initial_rule_code` |
+| `0x0E` | 24 B | `ChallengeWindowOpenedRecord` | `ruling_id`, `whistle_tick`, `window_open_tick`, `window_epoch`, `initial_rule_code`, `eligible_sides_mask`, `window_kind_tag` |
+| `0x0F` | 24 B | `CoachChallengeRequested` | `ruling_id`, `target_tag`, `requester`, `request_seq`, `target_event_seq` |
+| `0x10` | 16 B | `CoachChallengePendingGrant` | `ruling_id`, `requester`, `request_seq` |
+| `0x11` | 16 B | `CoachChallengeWithdrawn` | `ruling_id`, `requester`, `request_seq` |
+| `0x12` | 20 B | `CoachChallengeReviewed` | `ruling_id`, `requester`, `review_origin`, `overturned`, `reason_code`, `timeout_charged_side`, `final_rule_code`, `adjusted_game_clock_ds`, `new_shot_clock_ds` |
+| `0x13` | 20 B | `RulingFinalized` | `ruling_id`, `final_rule_code`, `offending_side`, `offender`, `points_delta_signed`, `ft_shots_enqueued`, `resulting_possession_side`, `foul_out_or_ejected_flag`, `restored_game_clock_ds`, `new_shot_clock_ds` |
+| `0x14` | 12 B | `UnchallengeableChallengeChargedTimeout` | `ruling_id`, `requester`, `timeout_charged`, `remaining_timeouts`, `remaining_challenges` |
+| `0x15` | 4 B | `TimeoutGranted` | `reason_tag`, `charged_side`, `home_to_rem`, `away_to_rem` |
+| `0x16` | 8 B | `SubstitutionApplied` | `team_side`, `out_roster_idx`, `in_roster_idx`, `sub_priority_tier`, `out_player_cum_court_time_ds` |
+| `0x17` | 4 B | `DeadTime` | `duration_ds`, `reason_tag` |
+| `0x18` | 12 B | `AnchoredCommandAbortedRecord` | `ingress_seq`, `side`, `abort_reason_code`, `cmd_tag` |
+| `0x19` | 24 B | `ScoringEventAmended` | `original_shot_event_seq`, `shooter`, `assist`, `amend_kind`, `old/new_points`, `pts/fga/fgm/tpa/tpm/ast/blk` 增量与 `blocker` |
+| `0x1A` | 132 B | `GameEnded` | `score_home/away_official`, `on_court_score_home/away`, `winner_side`, `end_reason`, `final_quarter`, `FinalCourtTimeDs` |
+| `0x1B` | 16 B | `FoulAssessedRecord` | `ruling_id`, `rule_code`, `offending_side`, `offender`, `foul_category`, `counts_team_foul`, `resulting_personal_fouls`, `ejected_or_fouled_out_flags` |
+| `0x1C` | 20 B | `ClockAdjusted` | `adjust_reason`, `delta_game_clock_ds_signed`, `new_game_clock_ds`, `new_shot_clock_ds`, `affected_slot_mask`, `affected_roster_indices[10]` |
+
+---
+
+## 5. 归档文件容器与增量流格式
+
+源文件：[`crates/hoops-output/src/`](../crates/hoops-output/src/)
+
+| 格式 | Magic / Version | 内容结构 | 源文件 |
+| --- | --- | --- | --- |
+| **流头文件** | `HPS1` (`v1`) | `StreamVisibility`（`PublicOnly = 0` / `AuthoritativeFull = 1`）、`roster_count`、`frame_size_bytes`、`debug_frame_size_bytes`、场地尺寸、`home/away_team_id`、`roster`（0..15 主队 / 15..30 客队）及可选战术/防守字典 | [`header.rs`](../crates/hoops-output/src/header.rs) |
+| **SoA 压缩归档** | `HSAD` + 分块 `HCK1` (`v2`, 兼容 `v1`) + 索引 `SKX1` + 尾标 `END1` | 每块最多 `600` 拍（解压上限 `16 MiB`），Zstd 压缩 SoA 列式帧+事件；`v2` 块附加己方 `SelfCoachFrameSidecar` 区块（`PublicOnly` 与历史归档保持 `LEGACY_CHUNK_VERSION = 1`） | [`archive.rs`](../crates/hoops-output/src/archive.rs) |
+| **原始非压缩流** | `HRW1` | `16 B` 头部（magic + `frame_count` + `has_debug` + 3B pad + `event_count`），顺序写入 `PublicFrameV1`（+ 可选 `DebugOverlayFrameV1`）后接 `GameRecordEventV1` 序列 | [`raw_stream.rs`](../crates/hoops-output/src/raw_stream.rs) |
+| **独立确定性回放** | `HRPL` (`v1`, zstd=1) | `16 B` 头部（magic + version + comp + `reserved=0` + uncompressed len）+ Zstd 压缩 `ReplayManifest`（`init_spec` 兼容 V1/V2 + `applied_commands` + 可选 `ReplayVerificationV1`；上限 `2,097,152 B`） | [`hreplay.rs`](../crates/hoops-output/src/hreplay.rs) |
+| **哈希轨迹文件** | `HTR1` (`v1`) | 存储 `final_rolling_hash`、`tick_step` 与逐拍哈希采样，供 `hoops-cli bisect` 对齐定位分歧拍 | [`htr.rs`](../crates/hoops-core/src/wire_schema_v1/htr.rs) |
+
+---
+
+## 6. 引擎检查点与服务端传输（WS / WAL）
+
+- **引擎检查点兼容**（[`state.rs`](../crates/hoops-core/src/wire_schema_v1/state.rs)）：写入一律使用 `EngineCheckpointSnapshotV2`，通过 `EngineCheckpointSnapshotV2::decode_compat` 先尝试 `V2`、失败回退读取 `EngineCheckpointSnapshotV1`。
+- **WebSocket 二进制帧标签**（[`crates/hoops-server/src/ws.rs`](../crates/hoops-server/src/ws.rs)）：
+  - `0x01`（`WS_TAG_HPS1`）：`Hps1Header` 流头包。
+  - `0x02`（`WS_TAG_PUBLIC_FRAME`）：`PublicFrameV1`（124 B）公开帧。
+  - `0x03`（`WS_TAG_SELF_COACH`）：己方教练合成帧（`170 B`：`0x03 || SelfCoachFrameSidecar (45 B) || PublicFrameV1 (124 B)`，仅向认证己方教练下发）。
+  - `0x04`（`WS_TAG_GAME_EVENT`）：`GameRecordEventV1` 公开事件包。
+- **服务端单机 WAL 与检查点**（[`crates/hoops-server/src/wal.rs`](../crates/hoops-server/src/wal.rs)）：
+  - 根目录下持久化 `wal_log.bin`、`manifest_a.bin` / `manifest_b.bin`（JSON 清单双份轮换），按场次目录 `sims/<sim_id>/` 保存 `init_spec_v2.bin`、`live_session_config_v1.json` 及 `epoch_<E>_checkpoint_gen_<G>.bin`。

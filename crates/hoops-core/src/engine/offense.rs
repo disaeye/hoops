@@ -340,9 +340,9 @@ impl SimulationEngine {
         }
     }
 
-    /// Open-look Shoot bonus (ARCH §5.2 `screen_open`). A recent pass alone earns it, even for a
-    /// pull-up after dribbling. Restricting the quick look to a true catch-and-shoot was measured
-    /// in docs/BASELINE_HANDOFF.md §16.7 (3PA into band, but FTR/TOV/PPG out) and not adopted.
+    /// Open-look Shoot bonus. A recent pass alone earns it, even for a pull-up after dribbling.
+    /// Restricting quick look to catch-and-shoot brought 3PA into band in prior checks, but pushed
+    /// FTR/TOV/PPG out of target; tracked in `docs/CODE_ISSUES.md` (`ISS-008`).
     pub const SCREEN_OPEN_BONUS: f64 = 0.30;
     pub const SCREEN_OPEN_DROP_SHOOTER_BONUS: f64 = 0.36;
     pub const QUICK_LOOK_MAX_PASS_AGE_TICKS: u32 = 14;

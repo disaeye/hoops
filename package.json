@@ -6,7 +6,7 @@
     "node": ">=24 <25"
   },
   "scripts": {
-    "test": "node --test scripts/*.test.mjs && node scripts/verify_court_geometry.mjs && node scripts/verify_viewer_codec.mjs",
+    "test": "node --test scripts/*.test.mjs && node scripts/verify_court_geometry.mjs && node scripts/verify_viewer_codec.mjs && node scripts/verify_docs.mjs",
     "test:browser": "node scripts/test_viewer_browser.mjs"
   },
   "devDependencies": {

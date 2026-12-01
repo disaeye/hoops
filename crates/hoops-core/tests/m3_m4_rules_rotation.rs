@@ -2702,9 +2702,9 @@ mod switch_iso {
     }
 }
 
-/// The quick-look Shoot bonus (ARCH §5.2 `screen_open`): a recent pass alone earns it, whether
-/// or not the handler has dribbled since the catch. Pins the measured behaviour; the
-/// catch-and-shoot-only variant is documented in docs/BASELINE_HANDOFF.md §16.7.
+/// The quick-look Shoot bonus: a recent pass alone earns it, whether or not the handler has
+/// dribbled since the catch. Pins the measured behaviour; background on the trade-off vs a
+/// catch-and-shoot-only variant is tracked in `docs/CODE_ISSUES.md` (`ISS-008`).
 mod quick_look_bonus {
     use super::*;
 
