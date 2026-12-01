@@ -136,6 +136,25 @@ impl NavigationVelocity {
         )
     }
 
+    /// A player who leaves the ground cannot steer until landing, so takeoff is
+    /// the last moment to see the line: cap outward horizontal speed so the
+    /// analytic landing point (`2·vz/g` of flight from rest height) stays inside
+    /// the stop buffer. Never adds speed toward the court.
+    pub(super) fn clamp_takeoff(p: &mut PlayerRuntimeState, court: PlayableBounds) {
+        if p.z_m > 0.0 || p.vz_m_s <= 0.0 {
+            return;
+        }
+        let flight_s = 2.0 * p.vz_m_s / GRAVITY_M_S2;
+        p.vx_m_s = p.vx_m_s.clamp(
+            -((p.x_m - court.min_x).max(0.0) / flight_s),
+            (court.max_x - p.x_m).max(0.0) / flight_s,
+        );
+        p.vy_m_s = p.vy_m_s.clamp(
+            -((p.y_m - court.min_y).max(0.0) / flight_s),
+            (court.max_y - p.y_m).max(0.0) / flight_s,
+        );
+    }
+
     /// Don't let spacing corrections add outward speed beyond the safe
     /// envelope; if already sliding, they can help brake but cannot worsen it.
     pub(super) fn spacing_delta(self, base: (f64, f64), delta: (f64, f64)) -> (f64, f64) {
@@ -259,6 +278,14 @@ impl SimulationEngine {
                 let p = &mut self.state.players[r as usize];
                 if p.z_m <= 0.0 && p.vz_m_s <= 0.0 {
                     continue;
+                }
+                if p.z_m <= 0.0 {
+                    // Still on the ground with upward speed: this is the takeoff tick.
+                    NavigationVelocity::clamp_takeoff(
+                        p,
+                        self.geom
+                            .inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M),
+                    );
                 }
                 let (mut z, mut vz) = (p.z_m, p.vz_m_s);
                 let landed = advance_player_airborne(&mut z, &mut vz, 0.1, GRAVITY_M_S2);
@@ -1175,6 +1202,55 @@ mod footwork_landing_tests {
         );
         p.z_m = 0.2;
         assert_eq!(NavigationVelocity::reentry_target(&geom, &p), None);
+    }
+
+    #[test]
+    fn takeoff_near_the_line_caps_outward_speed_so_the_landing_stays_in() {
+        let geom = crate::physics::CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let court = geom.inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
+        // 0.3 m from the stop edge, jumping with vz = 2.5 (0.51 s of flight) while
+        // drifting toward the line at 3 m/s: the landing would be 1.2 m beyond.
+        let mut p = PlayerRuntimeState {
+            x_m: court.max_x - 0.3,
+            vx_m_s: 3.0,
+            vy_m_s: -1.0,
+            vz_m_s: 2.5,
+            ..PlayerRuntimeState::default()
+        };
+        NavigationVelocity::clamp_takeoff(&mut p, court);
+        let flight = 2.0 * 2.5 / GRAVITY_M_S2;
+        assert!(p.x_m + p.vx_m_s * flight <= court.max_x + 1.0e-9);
+        assert!(
+            p.vx_m_s > 0.0 && p.vx_m_s < 0.7,
+            "only the excess is removed: {}",
+            p.vx_m_s
+        );
+        assert_eq!(p.vy_m_s, -1.0, "inward motion is untouched");
+        // Already beyond the edge: no outward speed at all, never a shove back.
+        let mut outside = PlayerRuntimeState {
+            x_m: court.max_x + 0.2,
+            vx_m_s: 1.5,
+            vz_m_s: 2.0,
+            ..PlayerRuntimeState::default()
+        };
+        NavigationVelocity::clamp_takeoff(&mut outside, court);
+        assert_eq!(outside.vx_m_s, 0.0);
+        // Mid-court jumps and grounded players are left alone.
+        let mut mid = PlayerRuntimeState {
+            x_m: 0.0,
+            vx_m_s: 6.0,
+            vz_m_s: 3.0,
+            ..PlayerRuntimeState::default()
+        };
+        NavigationVelocity::clamp_takeoff(&mut mid, court);
+        assert_eq!(mid.vx_m_s, 6.0);
+        let mut grounded = PlayerRuntimeState {
+            x_m: court.max_x - 0.1,
+            vx_m_s: 3.0,
+            ..PlayerRuntimeState::default()
+        };
+        NavigationVelocity::clamp_takeoff(&mut grounded, court);
+        assert_eq!(grounded.vx_m_s, 3.0);
     }
 
     #[test]
