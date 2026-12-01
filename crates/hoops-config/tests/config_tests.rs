@@ -469,13 +469,13 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
         let end = loop {
             commands.clear();
             if engine.state.quarter == 4
-                && engine.state.game_phase == GamePhase::LiveBall
                 && engine.state.game_clock_running
                 && engine.state.game_clock_rem_10us <= SUB_DS_UNITS
             {
-                // A shot/last free throw on the expiration tick can otherwise break
-                // an artificial tie made before stepping. At an ordinary live-ball
-                // horn the engine expires the game clock *before* any new shot.
+                // Force the tie on the very tick the clock expires, whatever live phase
+                // it runs in (live ball, shot in flight, scramble). The engine expires
+                // the game clock *before* any new scoring in that tick, so only a shot
+                // already in the air could still break the tie.
                 let tied = engine.state.team_states[0].score_on_court;
                 engine.state.team_states[1].score_on_court = tied;
                 assert!(engine

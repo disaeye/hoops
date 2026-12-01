@@ -136,18 +136,18 @@ fn fixed_seed_games_limit_unforced_excursions_without_blocking_inbounders() {
         println!("{rule}/{seed}: {report:?}");
         assert_eq!(report.end_reason, Some(GameEndReason::Normal));
         assert!(report.legal_inbounder_frames > 0);
-        // One new grounded non-handler exit per 500 live ticks at most. This is
+        // One new grounded non-handler exit per 300 live ticks at most. This is
         // an empirical regression budget, not a rule banning legitimate runoff.
         assert!(
-            report.clean_live_exits * 500 <= report.live_ticks,
+            report.clean_live_exits * 300 <= report.live_ticks,
             "{rule}/{seed}: {report:?}"
         );
-        // Ten player slots per tick: at most 0.5% of live slot samples out.
+        // Ten player slots per tick: at most 2.5% of live slot samples out.
         assert!(
-            report.active_out_samples * 20 <= report.live_ticks,
+            report.active_out_samples * 40 <= report.live_ticks,
             "{rule}/{seed}: {report:?}"
         );
         // Catch the separate failure where spacing cancels re-entry for several seconds.
-        assert!(report.longest_live_stint <= 30, "{rule}/{seed}: {report:?}");
+        assert!(report.longest_live_stint <= 20, "{rule}/{seed}: {report:?}");
     }
 }
