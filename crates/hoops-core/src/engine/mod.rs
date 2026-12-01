@@ -1060,6 +1060,9 @@ pub struct SimulationEngine {
     transient_target_xy: [(f64, f64); 10],
     transient_epv_centi: [i16; 10],
     transient_debug_flags: [u8; 10],
+    /// 散球起源于传球时的接球目标（ISS-013）：同一回合内由目标球员救回时记为
+    /// 险些失手的传球完成，而不是重发回合建立事件。非规范状态，不参与哈希。
+    pub loose_pass_target_roster: Option<u8>,
     /// Pre-impulse closing speed of the latest cross-team contact per slot (m/s);
     /// transient per tick, never hashed or serialized.
     transient_contact_closing_m_s: [f64; 10],
@@ -1376,6 +1379,7 @@ impl SimulationEngine {
             transient_target_xy: [(f64::NAN, f64::NAN); 10],
             transient_epv_centi: [0; 10],
             transient_debug_flags: [0; 10],
+            loose_pass_target_roster: None,
             transient_contact_closing_m_s: [0.0; 10],
             transient_def_rule_idx: 0xFFFF,
             switch_iso: [SwitchIsoState::default(); 2],
@@ -2743,17 +2747,13 @@ impl SimulationEngine {
                     continue;
                 }
                 let player = &self.state.players[usize::from(roster)];
-                let radius = self.teams[team_idx].players[usize::from(roster) % 15]
-                    .physical
-                    .collision_radius_m();
-                let in_lane = self
-                    .geom
-                    .footprint_intersects_paint(player.x_m, player.y_m, attack_dir, 0.0, radius);
                 let occupies_lane_space =
                     lane_spaces_in_use && player.action_state == PlayerActionState::BoxOut;
+                // 占位合法性只看站位是否在槽位带内，不用身体半径（ISS-011）。
                 let valid_lane_space = occupies_lane_space
-                    && in_lane
-                    && player.x_m * attack_dir >= ft_line_x
+                    && self
+                        .geom
+                        .lane_space_contains(player.x_m, player.y_m, attack_dir)
                     && libm::fabs(player.y_m) <= lane_side_limit;
                 if occupies_lane_space && !valid_lane_space {
                     // 占位球员提前离开槽位或站位越出限制区。
@@ -2832,6 +2832,7 @@ impl SimulationEngine {
                 self.state.ball.rim_touched_this_shot = false;
                 self.state.ball.backboard_contact_this_shot = BackboardContact::None;
                 let nav_b = self.geom.inbounds_nav_bounds(0.75);
+                let lane_slot_y = self.geom.free_throw_lane_slot_y();
                 let mut off_lane_slot = 0usize;
                 for p_pos in 0..5 {
                     let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
@@ -2843,8 +2844,8 @@ impl SimulationEngine {
                     } else if lane_positions_active {
                         off_lane_slot += 1;
                         match off_lane_slot {
-                            1 => (rim_xy.0 - attack_dir * 2.15, 2.70),
-                            2 => (rim_xy.0 - attack_dir * 2.15, -2.70),
+                            1 => (rim_xy.0 - attack_dir * 2.15, lane_slot_y),
+                            2 => (rim_xy.0 - attack_dir * 2.15, -lane_slot_y),
                             3 => (ft_x - attack_dir * 2.6, -3.5),
                             _ => (ft_x - attack_dir * 2.6, 3.5),
                         }
@@ -2881,9 +2882,9 @@ impl SimulationEngine {
                     }
                     let (raw_tx, raw_ty) = if lane_positions_active {
                         match p_pos {
-                            4 => (rim_xy.0 - attack_dir * 1.15, 2.70),
-                            3 => (rim_xy.0 - attack_dir * 1.15, -2.70),
-                            2 => (ft_x + attack_dir * 3.10, 2.70),
+                            4 => (rim_xy.0 - attack_dir * 1.15, lane_slot_y),
+                            3 => (rim_xy.0 - attack_dir * 1.15, -lane_slot_y),
+                            2 => (ft_x + attack_dir * 3.10, lane_slot_y),
                             1 => (ft_x - attack_dir * 3.2, -2.7),
                             _ => (ft_x - attack_dir * 3.2, 0.0),
                         }
@@ -4783,21 +4784,30 @@ impl SimulationEngine {
                 });
             }
 
-            if !no_rebound_stat || from_loose_pass {
+            if is_off {
+                // 同一回合内重新拿到控制（进攻篮板、救回散球）不是新的回合：不发
+                // PossessionEstablished（ISS-013），新的进攻计时由 ReboundSecured 携带。
+                // 若救回者正是传球的接球目标，记为险些失手的传球完成。
+                if from_loose_pass
+                    && self.loose_pass_target_roster == Some(win_r)
+                    && loose_pass_offender != win_r
+                {
+                    self.push_event(GameRecordEventPayload::PassCompleted {
+                        passer_roster_idx: loose_pass_offender,
+                        catcher_roster_idx: win_r,
+                        bobbled_recovered: 1,
+                    });
+                }
+            } else {
                 self.push_event(GameRecordEventPayload::PossessionEstablished {
                     possession_id: self.state.possession_id,
                     side: win_team_idx as u8,
                     handler_roster_idx: win_r,
-                    trigger_kind: if loose_pass_defensive_recovery {
-                        3
-                    } else if is_off {
-                        4
-                    } else {
-                        2
-                    },
+                    trigger_kind: if loose_pass_defensive_recovery { 3 } else { 2 },
                     new_shot_clock_ds: sc_wire,
                 });
             }
+            self.loose_pass_target_roster = None;
         }
         Ok(())
     }
@@ -6022,6 +6032,8 @@ impl SimulationEngine {
                                     prior_offense: off_side,
                                     passer_roster_idx: pass_r,
                                 });
+                                self.loose_pass_target_roster =
+                                    Some(recv_r).filter(|r| *r != ROSTER_IDX_NONE);
                                 self.state.game_phase = GamePhase::ReboundScramble;
                                 self.state.scramble_ticks = 0;
                                 return Ok(());
@@ -6099,6 +6111,7 @@ impl SimulationEngine {
                         prior_offense: off_side,
                         passer_roster_idx: pass_r,
                     });
+                    self.loose_pass_target_roster = Some(recv_r).filter(|r| *r != ROSTER_IDX_NONE);
                     self.state.game_phase = GamePhase::ReboundScramble;
                     self.state.scramble_ticks = 0;
                     return Ok(());
@@ -6153,6 +6166,8 @@ impl SimulationEngine {
                             prior_offense: off_side,
                             passer_roster_idx: pass_r,
                         });
+                        self.loose_pass_target_roster =
+                            Some(recv_r).filter(|r| *r != ROSTER_IDX_NONE);
                         self.state.game_phase = GamePhase::ReboundScramble;
                         self.state.scramble_ticks = 0;
                         return Ok(());

@@ -1771,6 +1771,140 @@ fn free_throw_lane_violation_outcomes_follow_league_rules() {
 }
 
 #[test]
+fn light_players_in_free_throw_lane_slots_are_not_violators() {
+    // ISS-011：卡位槽位在限制区内，占位合法性只看站位几何，不看身体半径。
+    fn set_up_last_free_throw() -> (SimulationEngine, VecSimSink, u8) {
+        let spec = make_init_spec_with_ruleset(91, RuleSet::nba_default(), "h", "a", 12);
+        let mut sink = VecSimSink::default();
+        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+        engine.state.game_phase = GamePhase::FreeThrows;
+        engine.state.game_clock_running = false;
+        engine.state.shot_clock_running = false;
+        engine.state.ft_sub_stage = 0;
+        engine.state.ft_stage_ticks = 0;
+        engine.state.ft_series_queue.clear();
+        let shooter = engine.state.team_states[0].active_lineup_slots[0];
+        engine.state.ft_series_queue.push(FtSeriesSpec {
+            shooter_roster_idx: shooter,
+            total_shots: 2,
+            shots_remaining: 1,
+            is_technical_or_flagrant: false,
+            on_complete: PostFtOutcome::LiveReboundOnLastMiss,
+        });
+        for _ in 0..4 {
+            let status = engine.step(&mut sink);
+            assert!(matches!(status, StepStatus::TickCompleted { .. }));
+        }
+        // 所有非罚球人都变成 79 kg（碰撞半径 0.246 m）：旧的足迹判定会把他们当成离开槽位。
+        for team_idx in 0..2 {
+            for &roster in &engine.state.team_states[team_idx].active_lineup_slots {
+                if roster == ROSTER_IDX_NONE || roster == shooter {
+                    continue;
+                }
+                engine.teams[team_idx].players[usize::from(roster) % 15]
+                    .physical
+                    .weight_kg = 79.0;
+            }
+        }
+        let shooter_x = engine.geom.half_length_m - engine.geom.paint_length_m - 0.15;
+        engine.state.players[usize::from(shooter)].x_m = shooter_x;
+        engine.state.players[usize::from(shooter)].y_m = 0.0;
+        (engine, sink, shooter)
+    }
+
+    // 槽位本身必须落在限制区内侧（|y| < 限制区半宽）。
+    let geom = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+    assert!(geom.free_throw_lane_slot_y() < geom.paint_width_m * 0.5);
+    assert!(geom.free_throw_lane_slot_y() > geom.paint_width_m * 0.5 - 0.9);
+    assert!(geom.lane_space_contains(
+        geom.half_length_m - 1.575 - 2.15,
+        geom.free_throw_lane_slot_y(),
+        1.0
+    ));
+    assert!(!geom.lane_space_contains(
+        geom.half_length_m - geom.paint_length_m - 0.6,
+        geom.free_throw_lane_slot_y(),
+        1.0
+    ));
+    assert!(!geom.lane_space_contains(
+        geom.half_length_m - 3.0,
+        geom.paint_width_m * 0.5 + 0.8,
+        1.0
+    ));
+
+    // 两队都有轻体重球员站在槽位：无违例；命中照常计分并由对方发球，不再变成争球。
+    let (mut engine, mut sink, shooter) = set_up_last_free_throw();
+    let box_outs: Vec<(usize, u8)> = (0..2)
+        .flat_map(|team_idx| {
+            engine.state.team_states[team_idx]
+                .active_lineup_slots
+                .iter()
+                .copied()
+                .filter(move |&roster| {
+                    roster != ROSTER_IDX_NONE
+                        && roster != shooter
+                        && engine.state.players[usize::from(roster)].action_state
+                            == PlayerActionState::BoxOut
+                })
+                .map(move |roster| (team_idx, roster))
+        })
+        .collect();
+    assert_eq!(
+        box_outs.len(),
+        5,
+        "two offensive and three defensive lane occupants"
+    );
+    for (team_idx, roster) in &box_outs {
+        let radius = engine.teams[*team_idx].players[usize::from(*roster) % 15]
+            .physical
+            .collision_radius_m();
+        assert!(
+            radius < 0.2616,
+            "fixture must keep every occupant under the old threshold"
+        );
+        let player = &engine.state.players[usize::from(*roster)];
+        assert!(
+            engine.geom.lane_space_contains(player.x_m, player.y_m, 1.0),
+            "occupant {roster} at ({}, {}) must stand in the lane space band",
+            player.x_m,
+            player.y_m
+        );
+    }
+    let status = engine.step(&mut sink);
+    assert!(matches!(status, StepStatus::TickCompleted { .. }));
+    assert_eq!(
+        engine.state.ft_sub_stage, 4,
+        "light occupants must not be flagged"
+    );
+    engine.state.ft_pending_made = true;
+    for _ in 0..7 {
+        let status = engine.step(&mut sink);
+        assert!(matches!(status, StepStatus::TickCompleted { .. }));
+    }
+    assert_eq!(engine.state.team_states[0].score_on_court, 1);
+    assert_eq!(engine.state.game_phase, GamePhase::InboundSetup);
+
+    // 反例：轻体重防守占位者真的退到罚球线之后 → 防守方进线违例，命中不再直接计分。
+    let (mut engine, mut sink, shooter) = set_up_last_free_throw();
+    let offender = engine.state.team_states[1]
+        .active_lineup_slots
+        .iter()
+        .copied()
+        .find(|&roster| {
+            roster != ROSTER_IDX_NONE
+                && roster != shooter
+                && engine.state.players[usize::from(roster)].action_state
+                    == PlayerActionState::BoxOut
+        })
+        .unwrap();
+    engine.state.players[usize::from(offender)].x_m =
+        engine.geom.half_length_m - engine.geom.paint_length_m - 0.6;
+    let status = engine.step(&mut sink);
+    assert!(matches!(status, StepStatus::TickCompleted { .. }));
+    assert_eq!(engine.state.ft_sub_stage, 8, "defensive lane violation bit");
+}
+
+#[test]
 fn live_dribbler_carrying_ball_above_bounce_arc_is_whistled() {
     let spec = make_init_spec_with_ruleset(95, RuleSet::nba_default(), "h", "a", 12);
     let mut sink = VecSimSink::default();
@@ -3521,14 +3655,16 @@ fn loose_pass_recovery_is_not_a_rebound_and_only_defensive_control_is_a_turnover
         .events
         .iter()
         .any(|event| matches!(event.payload, GameRecordEventPayload::ReboundSecured { .. })));
-    assert!(off_sink.events.iter().any(|event| matches!(
+    // ISS-013：同一回合内救回散球不是新的回合，不再发射 PossessionEstablished；
+    // 本场景的救回者不是传球的接球目标，所以也不记为险些失手的传球完成。
+    assert!(!off_sink.events.iter().any(|event| matches!(
         event.payload,
-        GameRecordEventPayload::PossessionEstablished {
-            trigger_kind: 4,
-            side: 0,
-            ..
-        }
+        GameRecordEventPayload::PossessionEstablished { .. }
     )));
+    assert!(!off_sink
+        .events
+        .iter()
+        .any(|event| matches!(event.payload, GameRecordEventPayload::PassCompleted { .. })));
     assert!(!off_sink.events.iter().any(|event| matches!(
         event.payload,
         GameRecordEventPayload::TurnoverCommitted { .. }

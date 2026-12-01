@@ -106,16 +106,17 @@
 
 ### ISS-011 罚球卡位几何
 
-**改动**：`step_free_throws` Stage 0 的槽位坐标改为限制区内侧（\|y\| ≈ 2.05 m，x 不变），并在 `free_throw_lane_offenders` 用「槽位矩形」而非 `footprint_intersects_paint` 判定占位合法性（槽位矩形 = 距离限制区边缘 0.9 m × 0.9 m，允许脚踩线）。`valid_lane_space` 不再依赖 `collision_radius`。补测试：84 kg 控卫在槽位不被判违例；真正提前进线（x 越过罚球线）仍判。
-**验收**：种子 7 全场跳球回到开场 1 次，罚球命中率回到模型期望。
+**改动（已实现）**：`CourtGeometry::free_throw_lane_slot_y = paint_half − 0.45`，`step_free_throws` Stage 0 的五个卡位槽位（进攻 2、防守 3）都移到限制区内侧；`free_throw_lane_offenders` 的占位合法性改用 `CourtGeometry::lane_space_contains`（限制区两侧沿边缘向外 0.45 m 的带状区、罚球线含 0.15 m 踩线容差到端线），不再依赖 `collision_radius`。测试 `light_players_in_free_throw_lane_slots_are_not_violators`：79 kg 球员站满五个槽位不判违例、命中照常计分并由对方发球；真正退到罚球线之后仍判防守方进线。
 
 ### ISS-012 三秒「正在离区」
 
-**改动**：`check_paint_clocks` 的离区判据改为「本拍到禁区外缘的单调进度」：记录每名进攻球员进入禁区时的位置与计时，若连续 10 拍内到边缘的净位移 ≥ 0.6 m 视为正在离区；绕圈/往返不累计。无球跑位目标（`compute_offense_kinematic_target`）增加「禁区内停留 ≤ 2 s」约束：持球人在外线时，内线无球者的目标必须在 2 s 内离开禁区（dunker spot 的站位改为短时切入）。
+**原方案**：`check_paint_clocks` 的离区判据改为「本拍到禁区外缘的单调进度」；无球跑位目标增加「禁区内停留 ≤ 2 s」约束。
+
+**状态：未实施，已回退，待根因定位。** 2026-12-01 试做了三版补丁（更严的离区判据、包装层「最近出口」目标、按足迹半径判定区外并取消无球背身豁免），两场的无球三秒从 7/14 只降到 6/3，而机制并未定位：调试输出显示包装层给出的区外目标没有驱动球员移动（速度仍朝篮下，下游有别的目标改写路径未查清），且无球内线的跑位目标在「篮下 dunker spot」与「底角」之间逐拍交替，来源未查清。剩余无球违例者几乎全是站在 (±12–14, 0–2.7) 超过 3 s 的内线。先做根因定位（无球内线为何拿到 dunker spot 目标、三秒计时启动后为何目标不生效），再写设计。
 
 ### ISS-013 回合事件重复
 
-见 ISS-007 第 2 点。
+**改动（已实现）**：`step_rebound_scramble` 结算处，进攻方重新拿到控制——进攻篮板或救回散球（`is_off`）——不再发射 `PossessionEstablished`（同一回合的继续，新的进攻计时由 `ReboundSecured.new_shot_clock_ds` 携带）；若救回者正是该传球的接球目标（`SimulationEngine::loose_pass_target_roster`，非规范状态，在三个 `FromLoosePass` 起点记录），发射 `PassCompleted{bobbled_recovered: 1}`。防守方拿到控制仍发射 `PossessionEstablished{trigger_kind: 2/3}`，`trigger_kind: 4` 不再出现。`filmroom_scan.mjs` 按 `possession_id` 去重并单独统计 `reestablishedPossessions`，旧 dump 也能对照。测试 `fix_plan_sg1.rs` 三例：目标救回 / 队友救回 / 防守救回。
 
 ### ISS-014 接投节奏常数
 

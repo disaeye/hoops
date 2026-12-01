@@ -13,7 +13,7 @@ const A = (a) => (a < 21 ? ACT[a] : String(a));
 
 const ev = (e) => Object.entries(e.payload)[0];
 const stats = {
-  possessions: 0, passes: 0, extraPasses: 0, shots: 0, threes: 0, makes: 0, threeMakes: 0,
+  possessions: 0, reestablishedPossessions: 0, passes: 0, extraPasses: 0, shots: 0, threes: 0, makes: 0, threeMakes: 0,
   assists: 0, steals: 0, blocks: 0, turnovers: 0, fouls: 0, techs: 0, flagrants: 0, rebounds: 0, offReb: 0,
   jumpBalls: 0, violations: {}, timeouts: 0, subs: 0, challenges: 0, rulings: 0, ft: 0, ftMade: 0, goaltend: 0,
 };
@@ -54,9 +54,15 @@ for (const e of events) {
   const [kind, p] = ev(e);
   switch (kind) {
     case 'PossessionEstablished': {
+      // A re-emission with the same possession_id is a control transfer inside the same
+      // possession (old dumps carry trigger_kind 4 for offensive recoveries), not a new possession.
+      if (cur && cur.id === p.possession_id) {
+        stats.reestablishedPossessions++;
+        break;
+      }
       if (cur) possessions.push(cur);
       stats.possessions++;
-      cur = { side: p.side, start: e.tick, passes: 0, shots: 0, trigger: p.trigger_kind };
+      cur = { id: p.possession_id, side: p.side, start: e.tick, passes: 0, shots: 0, trigger: p.trigger_kind };
       break;
     }
     case 'PassReleased':
@@ -134,6 +140,7 @@ const out = {
   liveShare: +(liveTicks / frames.length).toFixed(3),
   phaseHist,
   possessions: stats.possessions,
+  reestablishedPossessions: stats.reestablishedPossessions,
   possessionLenTicks: dist(lens),
   zeroPassPossessions: possessions.filter((x) => x.passes === 0).length,
   zeroShotPossessions: possessions.filter((x) => x.shots === 0).length,

@@ -131,6 +131,24 @@ impl CourtGeometry {
         dx * dx + dy * dy <= radius_m * radius_m
     }
 
+    /// 罚球抢板槽位的横向中心：NBA/FIBA 的卡位块都画在限制区内，球员身体中心取
+    /// 限制区边缘向内 0.45 m（脚可踩线但不越出），与球员体重无关。
+    #[inline]
+    pub fn free_throw_lane_slot_y(&self) -> f64 {
+        self.paint_width_m * 0.5 - 0.45
+    }
+
+    /// 罚球抢板槽位的合法占位区：限制区两侧沿边缘向外 0.45 m 的带状区域，
+    /// 前后介于罚球线（含 0.15 m 踩线容差）与端线之间。判定只用站位几何，不用身体半径，
+    /// 否则轻体重球员站在正确槽位会被误判为离开槽位（ISS-011）。
+    pub fn lane_space_contains(&self, x_m: f64, y_m: f64, attack_dir: f64) -> bool {
+        let forward = x_m * attack_dir;
+        let ft_line_x = self.half_length_m - self.paint_length_m;
+        forward >= ft_line_x - 0.15
+            && forward <= self.half_length_m + 0.3
+            && libm::fabs(y_m) <= self.paint_width_m * 0.5 + 0.45
+    }
+
     #[inline]
     pub fn is_in_restricted_area(&self, x_m: f64, y_m: f64, attack_dir: f64) -> bool {
         self.dist_to_rim(x_m, y_m, attack_dir) <= self.restricted_area_radius_m
