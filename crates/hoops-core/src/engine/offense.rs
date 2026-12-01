@@ -35,9 +35,15 @@ const OFF_SEPARATION_MIN_TIME_S: f64 = 0.25;
 const OFF_SEPARATION_MIN_BURST_M_S: f64 = 2.5;
 const OFF_SEPARATION_SPEED_SCALE: f64 = 1.12;
 
-/// A requested separation is shared only by players allowed to yield. If a
+/// Separation response for one pair of teammates, kept in velocity space. A
+/// requested separation is shared only by players allowed to yield. If a
 /// boundary consumes one player's outward correction, try the remaining
-/// separation on the teammate instead. The change stays in velocity space.
+/// separation on the teammate instead; whatever the pair still cannot steer
+/// apart is turned into braking along each player's current motion, so a
+/// runner pinned to the sideline by a teammate slows down instead of holding
+/// speed into the contact. Per-tick braking cap (m/s).
+const SEPARATION_BRAKE_PER_TICK_M_S: f64 = 1.0;
+
 fn spacing_pair_response(
     (nav_i, nav_j): (NavigationVelocity, NavigationVelocity),
     (v_i, v_j): ((f64, f64), (f64, f64)),
@@ -61,7 +67,21 @@ fn spacing_pair_response(
     } else {
         j
     };
-    (i, j)
+    let achieved = (j.0 - i.0) * ux + (j.1 - i.1) * uy;
+    let unmet = needed - achieved;
+    let brake = |v: (f64, f64), share: f64| -> (f64, f64) {
+        let speed = libm::hypot(v.0, v.1);
+        if share <= 0.0 || unmet <= 0.0 || speed <= 1.0e-3 {
+            return (0.0, 0.0);
+        }
+        let amount = (unmet * share / (w_i + w_j))
+            .min(SEPARATION_BRAKE_PER_TICK_M_S)
+            .min(speed);
+        (-v.0 / speed * amount, -v.1 / speed * amount)
+    };
+    let bi = brake(v_i, w_i);
+    let bj = brake(v_j, w_j);
+    ((i.0 + bi.0, i.1 + bi.1), (j.0 + bj.0, j.1 + bj.1))
 }
 
 /// Referee miss probability for a borderline three-point line call.
@@ -4008,6 +4028,68 @@ mod navigation_spacing_tests {
             );
             assert_eq!(held, ((0.0, 0.0), (0.0, 0.0)));
         }
+    }
+
+    #[test]
+    fn a_runner_who_cannot_yield_brakes_instead_of_holding_speed_into_a_teammate() {
+        let court = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = court.inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
+        let profile = LocomotionProfile::from_tunables(&EngineTunables::default());
+        // Sprinting down the left sideline at 8 m/s with the handler 0.7 m away toward
+        // the middle of the court: no room to yield outward and the handler never moves.
+        let runner = PlayerRuntimeState {
+            y_m: -bounds.max_y,
+            vx_m_s: -8.0,
+            ..PlayerRuntimeState::default()
+        };
+        let nav = NavigationVelocity::for_player(&runner, bounds, 8.0, &profile);
+        let (edge, handler) = spacing_pair_response(
+            (nav, NavigationVelocity::UNRESTRICTED),
+            ((-8.0, 0.0), (-6.0, 0.5)),
+            (0.0, 1.0),
+            5.0,
+            (1.0, 0.0),
+        );
+        let braked = (-8.0 + edge.0, edge.1);
+        assert_eq!(handler, (0.0, 0.0));
+        assert_eq!(edge, (1.0, 0.0), "brake along the motion, never outward");
+        assert!(
+            libm::hypot(braked.0, braked.1) < 7.5,
+            "speed drops: {braked:?}"
+        );
+        // A teammate with room absorbs the whole correction: nobody brakes.
+        let absorbed = spacing_pair_response(
+            (nav, NavigationVelocity::UNRESTRICTED),
+            ((-8.0, 0.0), (-6.0, 0.5)),
+            (0.0, 1.0),
+            5.0,
+            (0.5, 0.5),
+        );
+        assert_eq!(absorbed, ((0.0, 0.0), (0.0, 5.0)));
+        // In the open court nothing is clipped, so the shares are symmetric.
+        let open = spacing_pair_response(
+            (
+                NavigationVelocity::UNRESTRICTED,
+                NavigationVelocity::UNRESTRICTED,
+            ),
+            ((-8.0, 0.0), (-6.0, 0.5)),
+            (0.0, 1.0),
+            5.0,
+            (0.5, 0.5),
+        );
+        assert_eq!(open, ((0.0, -2.5), (0.0, 2.5)));
+        // A handler (weight 0) never brakes for a teammate; the teammate yields.
+        let handler_pair = spacing_pair_response(
+            (
+                NavigationVelocity::UNRESTRICTED,
+                NavigationVelocity::UNRESTRICTED,
+            ),
+            ((5.0, 0.0), (-6.0, 0.5)),
+            (0.0, 1.0),
+            5.0,
+            (0.0, 1.0),
+        );
+        assert_eq!(handler_pair, ((0.0, 0.0), (0.0, 5.0)));
     }
 }
 
