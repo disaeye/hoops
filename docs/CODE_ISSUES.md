@@ -17,6 +17,10 @@
 | `ISS-008` | 校准/决策 | NBA 50 场 `3PA` 与 `AST%` 超出上限；接投固定 10 拍、持球缺试探/后撤等中间动作 | Open |
 | `ISS-009` | 服务端/存储 | `QuotaTracker.config_cache_pool` 零写入且单文件 `wal_log.bin` 无压实归档 | Open |
 | `ISS-010` | 工具链/命令行 | 校验基准与高级自动调参需求分离，缺独立的成对回归调参工作流边界 | Open |
+| `ISS-011` | 规则/罚球 | 卡位槽位 \|y\|=2.70 m 在限制区外，轻体重占位球员被判离位 → 双方同时违例 → 每次末罚变中圈争球且命中被取消 | Open |
+| `ISS-012` | 规则/三秒 | 「正在离区」判据对无球慢跑绕圈无效，无球球员在限制区内 29–37 拍后被吹进攻三秒 | Open |
+| `ISS-013` | 记录/事件 | 接球脱手后由目标回收走争板路径，重发同 `possession_id` 的 `PossessionEstablished(trig=4)` 且缺 `PassCompleted` | Open |
+| `ISS-014` | 动作/节奏 | 接球→出手被 7 拍决策节拍与固定前摇量化为 10 拍（Catch 4 拍 + dribble 1 拍 + windup 3 拍） | Open |
 
 ---
 
@@ -104,3 +108,29 @@
 - **位置**：[`crates/hoops-cli/src/main.rs`](../crates/hoops-cli/src/main.rs)、[`crates/hoops-audit/src/calibrate.rs`](../crates/hoops-audit/src/calibrate.rs)、[`crates/hoops-audit/src/bisect.rs`](../crates/hoops-audit/src/bisect.rs)。
 - **现状**：`hoops-cli` 已具备 `run`、`trace-hashes`、`bisect`、`lint`、`audit`、`calibrate`、`bench` 子命令，其中 `calibrate` 仅做固定基准线的真实性检查，尚不支持多组参数扰动搜索或自动 `A/B` 对比报告落盘。
 - **修复方向**：保持 `calibrate` 作为只读门禁检查（避免用过拟合搜参掩盖引擎因果缺陷）；若需做敏感度实验，可在外部脚本或新增显式 `sweep` 子命令中隔离运行，并严格沿用 `assign_split_bucket` 留出验证集划分规则。
+
+---
+
+### `ISS-011`：罚球卡位几何导致末罚必为争球
+
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_free_throws` Stage 0 槽位坐标 `y = ±2.70`；`free_throw_lane_offenders` 用 `footprint_intersects_paint` 判占位合法性）。
+- **现状**：限制区半宽 2.4384 m，槽位中心离边缘 0.2616 m；`collision_radius_m = (0.24 + (weight−75)·0.0014).clamp(0.22, 0.42)`，体重 < 95 kg 的球员足迹不与限制区相交，被判「离开槽位」。两队各有此类球员时 `double_violation` 成立 → `ResumeJumpBall`，且 `made` 被 `offense_violation` 取消。种子 7 全场 17/17 末罚→跳球，罚球命中率因此虚低到 55.9%。
+- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-011——槽位移到限制区内侧并用槽位矩形判定。
+
+### `ISS-012`：进攻三秒「正在离区」判据失效
+
+- **位置**：[`crates/hoops-core/src/engine/rules_commit.rs`](../crates/hoops-core/src/engine/rules_commit.rs)（`check_paint_clocks` 的 `vy·sign(y) > 1.0 || −attack_dir·vx > 1.2` 宽限）。
+- **现状**：无球进攻球员以 `jog` 在限制区内绕行时速度分量不满足宽限条件，计时连续累计到违例；种子 7 的 18 次进攻三秒里 15 次是无球 `jog`（区内连续 29–37 拍），种子 42 则以持球人原地运球为主（7/17）。
+- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-012——按到边缘的单调进度判定，并约束无球跑位在区内的停留时间。
+
+### `ISS-013`：接球脱手回收重复发射回合事件
+
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_rebound_scramble` 的 `PossessionEstablished{trigger_kind:4}` 发射点，`no_rebound_stat` 分支）。
+- **现状**：传球在接球时变为松球、由目标球员回收，走争板路径发出同 `possession_id` 的第二个 `PossessionEstablished`，且该次接球没有 `PassCompleted`。种子 42：253 次事件 / 197 回合；种子 7：287 / 236。
+- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-007 第 2 点——区分「回合建立」与「回合内控制人转移」。
+
+### `ISS-014`：接球→出手固定 10 拍
+
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`Catch` 态固定 4 拍）、[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（`shot_windup_for`、决策节拍）。
+- **现状**：种子 42 的 74 次接投三分里 47 次 lag 恰为 10 拍；节奏由节拍与前摇常数决定而非球员动作。
+- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-008 第 2 点——传球离手时预计算接投意图，前摇随球员节奏。
