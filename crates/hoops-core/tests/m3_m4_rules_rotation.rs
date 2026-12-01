@@ -2858,12 +2858,18 @@ mod self_coach_sidecar {
         );
         assert_eq!(last_away.matchups, engine.state.defense_plans[1].matchups());
         assert!(last_home.screen_ready_ticks < 60);
-        // A decision happened during the window (cadence tick 7): the record is populated.
+        // A decision happened during the window (cadence tick 7): the record is
+        // populated. The last sidecar frame is tick `ticks`, so a decision on the
+        // very last step is still inside the recording.
         assert_ne!(
             last_home.decision_action, SELF_COACH_NONE,
             "a decision was recorded"
         );
-        assert!(last_home.decision_tick > 0 && last_home.decision_tick < ticks);
+        assert!(
+            last_home.decision_tick > 0 && last_home.decision_tick < frames as u32,
+            "decision_tick={} frames={frames}",
+            last_home.decision_tick
+        );
         if last_home.pass1_slot != SELF_COACH_NONE {
             assert!(last_home.pass1_intercept_permille <= 1000);
             if last_home.pass2_slot != SELF_COACH_NONE {

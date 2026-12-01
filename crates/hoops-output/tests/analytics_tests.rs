@@ -423,9 +423,30 @@ fn real_game_cards_reconcile_with_the_event_log_and_visibility_filters_sides() {
         .iter()
         .map(|t| t.shot_clock + t.backcourt_8s + t.offensive_foul + t.ball_handling + t.other)
         .sum();
+    // Steals are rare in the engine today (≈ 0.2 per game over 20 seeded games),
+    // so a single-seed game may legitimately have none: reconcile the steal count
+    // against the log instead of demanding one, and require the other categories.
+    let steals_in_log = sink
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.payload,
+                GameRecordEventPayload::TurnoverCommitted {
+                    is_live_steal: 1,
+                    stealer_roster_idx,
+                    ..
+                } if *stealer_roster_idx != hoops_core::ROSTER_IDX_NONE
+            )
+        })
+        .count();
+    assert_eq!(
+        steals as usize, steals_in_log,
+        "steals reconcile with the log"
+    );
     assert!(
-        steals > 0 && non_steals > 0,
-        "a real game has steals ({steals}) and other turnovers ({non_steals})"
+        non_steals > 0,
+        "a real game has other turnovers ({non_steals})"
     );
 
     let own = project_match_analytics(
