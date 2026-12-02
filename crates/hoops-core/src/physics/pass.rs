@@ -1,10 +1,10 @@
-use crate::model::BALL_RADIUS_M;
+use crate::{model::BALL_RADIUS_M, PassKind};
 
-pub const CHEST: u8 = 0;
-pub const BOUNCE: u8 = 1;
-pub const LOB: u8 = 2;
-pub const OUTLET: u8 = 3;
-pub const HANDOFF: u8 = 5;
+pub const CHEST: u8 = PassKind::Chest as u8;
+pub const BOUNCE: u8 = PassKind::Bounce as u8;
+pub const LOB: u8 = PassKind::Lob as u8;
+pub const OUTLET: u8 = PassKind::Outlet as u8;
+pub const HANDOFF: u8 = PassKind::Handoff as u8;
 const BOUNCE_FRACTION: f64 = 0.66;
 
 pub fn position(kind: u8, start: [f64; 3], target: [f64; 3], fraction: f64) -> [f64; 3] {

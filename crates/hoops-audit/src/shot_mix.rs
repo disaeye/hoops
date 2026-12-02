@@ -4,13 +4,22 @@
 //! only, so it never changes the engine, the wire format, or the calibration gates.
 use std::collections::HashMap;
 
-use hoops_core::{GameRecordEventPayload, GameRecordEventV1, PublicFrameV1, ROSTER_IDX_NONE};
+use hoops_core::{
+    GameRecordEventPayload, GameRecordEventV1, PassKind, PublicFrameV1, ROSTER_IDX_NONE,
+};
 use serde::{Deserialize, Serialize};
 
 /// `CourtGeometry::shot_zone` codes.
 pub const ZONE_NAMES: [&str; 5] = ["rim", "short_mid", "long_mid", "corner3", "above_break3"];
-/// `physics::pass` kind codes (4 is unused by the engine today).
-pub const PASS_KIND_NAMES: [&str; 6] = ["chest", "bounce", "lob", "outlet", "kind4", "handoff"];
+/// Wire kind codes; retain the historical metrics key for reserved slot 4.
+pub const PASS_KIND_NAMES: [&str; PassKind::Handoff as usize + 1] = [
+    PassKind::Chest.audit_name(),
+    PassKind::Bounce.audit_name(),
+    PassKind::Lob.audit_name(),
+    PassKind::Outlet.audit_name(),
+    PassKind::Reserved.audit_name(),
+    PassKind::Handoff.audit_name(),
+];
 /// Nearest-defender buckets at release, in metres: < 1.0, 1.0–2.0, 2.0–3.0, ≥ 3.0.
 pub const DEF_DIST_EDGES_MM: [u16; 3] = [1000, 2000, 3000];
 /// Counterfactual assist windows: `(max dribble ticks, max pass age ticks)`.

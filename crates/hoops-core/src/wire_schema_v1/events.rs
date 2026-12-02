@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
-use crate::wire_schema_v1::enums::{decode_shot_clock_opt, TriStateShotClock};
+use crate::wire_schema_v1::enums::{decode_shot_clock_opt, PassKind, TriStateShotClock};
 use crate::wire_schema_v1::frames::{FootworkTelemetryPublic, ShotTelemetryPublic};
 
 pub const EVENT_HEADER_BYTES: usize = 20;
@@ -882,7 +882,7 @@ impl GameRecordEventPayload {
                 let passer_roster_idx = r.read_u8()?;
                 let target_roster_idx = r.read_u8()?;
                 let pass_kind = r.read_u8()?;
-                if pass_kind > 4 {
+                if PassKind::from_u8(pass_kind).is_none() {
                     return Err(DecodeError::InvalidEnumValue {
                         field: "PassReleased.pass_kind",
                         value: pass_kind as u32,

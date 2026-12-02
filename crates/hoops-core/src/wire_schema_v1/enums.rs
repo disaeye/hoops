@@ -5,6 +5,44 @@ use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 pub type RosterIdx = u8;
 pub const ROSTER_IDX_NONE: u8 = 0xFF;
 
+/// `PassReleased.pass_kind` codes. Slot 4 remains readable for legacy files
+/// but is not emitted by the engine. Never reuse or renumber these codes.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassKind {
+    Chest = 0,
+    Bounce = 1,
+    Lob = 2,
+    Outlet = 3,
+    Reserved = 4,
+    Handoff = 5,
+}
+
+impl PassKind {
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Chest),
+            1 => Some(Self::Bounce),
+            2 => Some(Self::Lob),
+            3 => Some(Self::Outlet),
+            4 => Some(Self::Reserved),
+            5 => Some(Self::Handoff),
+            _ => None,
+        }
+    }
+
+    pub const fn audit_name(self) -> &'static str {
+        match self {
+            Self::Chest => "chest",
+            Self::Bounce => "bounce",
+            Self::Lob => "lob",
+            Self::Outlet => "outlet",
+            Self::Reserved => "kind4",
+            Self::Handoff => "handoff",
+        }
+    }
+}
+
 /// Shot clock 3-state encoding helper (§2.2 / §10.3.1):
 /// `0..=240` => Some(ds), `0xFFFF` => None, `0xFFFE` => Unchanged (events only).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
