@@ -1,5 +1,9 @@
 import { courtGeometry, drawCourt } from './court.js';
 import { COVERAGE_LABELS, DECISION_LABELS } from './codec.js';
+import { continuousTrack, drawCourtLabel, measureCourtLabel, placeCourtLabels } from './court-labels.js';
+import { ballTrailFor, playerLift, projectBall, sampleBall } from './motion-projection.js';
+import { activeDefenseLabel } from './defense-labels.js';
+import { displayPlayerName } from './display-name.js';
 
 export const ACTION_LABELS = [
   '站位', '慢跑', '冲刺', '运球', '突破', '背打', '掩护', '绕掩护',
@@ -8,7 +12,7 @@ export const ACTION_LABELS = [
 ];
 
 export const PHASE_NAMES = [
-  '中圈跳球', '活球进攻', '投篮飞行', '篮板争抢', '鸣哨待裁',
+  '跳球准备', '活球进攻', '投篮飞行', '篮板争抢', '鸣哨待裁',
   '挑战复核', '罚球回合', '发球回合', '暂停中', '节间休息', '比赛结束',
 ];
 
@@ -24,15 +28,14 @@ const PLAYBOOK_LABELS = {
   freelance: '自由流动进攻',
 };
 
-const DEFENSE_LABELS = {
-  drop_base: '基础沉退',
-  switch_all: '无限换防',
-  blitz_heavy: '上线夹击',
-  zone_2_3: '2-3 联防',
-};
-
 function lerp(a, b, t) {
   return a + (b - a) * t;
+}
+
+function shortDisplayName(info, jersey) {
+  const cleaned = displayPlayerName(info);
+  if (!cleaned) return `#${jersey}`;
+  return cleaned.split(/\s+/).pop() || `#${jersey}`;
 }
 
 function lerpAngle(angA, angB, t) {
@@ -53,12 +56,7 @@ export class CourtRenderer {
     this.showDebug = false;
     // Tactical layers (ARCH §10.5): each independently toggleable.
     this.layers = { cone: true, screen: true, matchup: true, trail: true, gravity: true, pass: true };
-    this.fx = [];
-    this.prevTick = -1;
-    this.prevBallFlags = 0;
-    this.prevScores = [0, 0];
-    this.prevBallZ = 0;
-    this.prevBallState = 5;
+    this.labelSlots = new Map();
     this.setRule('nba');
   }
 
@@ -69,6 +67,7 @@ export class CourtRenderer {
 
   updateGeometry(header) {
     this.header = header;
+    this.resetLabelLayout();
     this.rosterMap = new Map((header?.roster ?? []).map((player) => [player.roster_idx, player]));
     this.court = courtGeometry(this.ruleId, header);
     const { length, width, apronX, apronY } = this.court;
@@ -76,11 +75,15 @@ export class CourtRenderer {
     this.floor.width = 0;
   }
 
-  render(frame, header, debugFrame = null) {
-    this.renderInterpolated(frame, frame, 0, header, debugFrame, []);
+  resetLabelLayout() {
+    this.labelSlots.clear();
   }
 
-  renderInterpolated(frameA, frameB, alpha, header, debugFrame = null, trail = [], sidecar = null, history = null) {
+  render(frame, header, debugFrame = null) {
+    this.renderInterpolated(frame, frame, 0, header, debugFrame);
+  }
+
+  renderInterpolated(frameA, frameB, alpha, header, debugFrame = null, coach = null, history = [], effects = []) {
     if (header !== this.header) this.updateGeometry(header);
     const ctx = this.ctx;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -96,6 +99,7 @@ export class CourtRenderer {
     const oy = h / 2;
     const toPx = (xm, ym) => [ox + xm * scale, oy - ym * scale];
     if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.resetLabelLayout();
       this.canvas.width = w;
       this.canvas.height = h;
     }
@@ -107,7 +111,7 @@ export class CourtRenderer {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(this.floor, 0, 0);
 
-    const baseFrame = (alpha < 0.5 ? frameA : frameB) ?? frameA ?? frameB;
+    const baseFrame = frameA ?? frameB;
     if (!baseFrame) return;
 
     const fA = frameA || baseFrame;
@@ -119,7 +123,7 @@ export class CourtRenderer {
     for (let s = 0; s < 10; s++) {
       const pB = fB.players[s];
       const pA = fA.players[s];
-      const pCur = t < 0.5 ? pA : pB;
+      const pCur = pA;
       if (!pCur || pCur.roster_idx === 0xff) {
         interpPlayers.push(null);
         continue;
@@ -161,49 +165,11 @@ export class CourtRenderer {
       }
     }
 
-    // Track frame-to-frame micro-physics FX (rim clank, glass flash, net swish, floor bounce)
-    const nowMs = performance.now();
-    const curZ = (baseFrame.ball_z_mm ?? 0) / 1000;
-    const curFlags = baseFrame.ball_flags ?? 0;
-    if (this.prevTick < 0 || baseFrame.tick < this.prevTick || baseFrame.tick - this.prevTick > 10) {
-      this.fx.length = 0;
-    } else if (baseFrame.tick > this.prevTick) {
-      const endSide = baseFrame.ball_x_mm >= 0 ? 1 : -1;
-      const rimX = endSide * (length / 2 - this.court.rim);
-      const boardX = endSide * (length / 2 - this.court.board);
-      if ((curFlags & 0x02) !== 0 && (this.prevBallFlags & 0x02) === 0) {
-        this.fx.push({ kind: 'board', x: boardX, y: 0, t0: nowMs, dur: 380 });
-      }
-      if ((curFlags & 0x01) !== 0 && (this.prevBallFlags & 0x01) === 0) {
-        this.fx.push({ kind: 'rim', x: rimX, y: 0, t0: nowMs, dur: 420 });
-      }
-      const dHome = (baseFrame.score_home ?? 0) - this.prevScores[0];
-      const dAway = (baseFrame.score_away ?? 0) - this.prevScores[1];
-      const scoreDelta = Math.max(0, dHome) + Math.max(0, dAway);
-      const scoredRising = (curFlags & 0x10) !== 0 && (this.prevBallFlags & 0x10) === 0;
-      if (scoredRising || scoreDelta > 0) {
-        const recent = this.fx.find((f) => f.kind === 'swish' && nowMs - f.t0 < 250);
-        if (recent) {
-          if (scoreDelta > 0) recent.pts = scoreDelta;
-        } else {
-          this.fx.push({ kind: 'swish', x: rimX, y: 0, pts: scoreDelta || 0, t0: nowMs, dur: 850 });
-        }
-      }
-      if (baseFrame.ball_state === 4 && this.prevBallState === 4 && this.prevBallZ > 0.32 && curZ <= 0.22) {
-        this.fx.push({ kind: 'bounce', x: baseFrame.ball_x_mm / 1000, y: baseFrame.ball_y_mm / 1000, t0: nowMs, dur: 360 });
-      }
-    }
-    this.prevTick = baseFrame.tick;
-    this.prevBallFlags = curFlags;
-    this.prevScores = [baseFrame.score_home ?? 0, baseFrame.score_away ?? 0];
-    this.prevBallZ = curZ;
-    this.prevBallState = baseFrame.ball_state ?? 5;
-    this.fx = this.fx.filter((f) => nowMs - f.t0 < f.dur);
-
-    // Draw transient court/hoop impact effects behind players
-    for (const f of this.fx) {
-      const p = (nowMs - f.t0) / f.dur;
-      const a = Math.max(0, 1 - p);
+    // Rings and impact cues stay under the action; score text is placed last.
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    for (const f of effects) {
+      const p = reduced ? 0 : f.progress;
+      const a = 1 - f.progress;
       if (f.kind === 'bounce') {
         const [fxPx, fyPx] = toPx(f.x, f.y);
         ctx.strokeStyle = `rgba(251, 191, 36, ${(0.55 * a).toFixed(2)})`;
@@ -211,9 +177,17 @@ export class CourtRenderer {
         ctx.beginPath();
         ctx.arc(fxPx, fyPx, (0.20 + p * 0.45) * scale, 0, Math.PI * 2);
         ctx.stroke();
+      } else if (f.kind === 'whistle') {
+        const [wxPx, wyPx] = toPx(f.x, f.y);
+        ctx.strokeStyle = `rgba(250, 204, 21, ${(0.90 * a).toFixed(2)})`;
+        ctx.lineWidth = 2.8 * dpr;
+        ctx.beginPath();
+        ctx.arc(wxPx, wyPx, (0.35 + p * 1.15) * scale, 0, Math.PI * 2);
+        ctx.stroke();
       } else if (f.kind === 'board') {
-        const [bxPx, by0] = toPx(f.x, -this.court.boardWidth * 0.5);
-        const [, by1] = toPx(f.x, this.court.boardWidth * 0.5);
+        const boardX = f.end * (length / 2 - this.court.board);
+        const [bxPx, by0] = toPx(boardX, -this.court.boardWidth * 0.5);
+        const [, by1] = toPx(boardX, this.court.boardWidth * 0.5);
         ctx.strokeStyle = `rgba(224, 242, 254, ${(0.88 * a).toFixed(2)})`;
         ctx.lineWidth = (4.0 * dpr) * (0.6 + 0.5 * a);
         ctx.beginPath();
@@ -221,41 +195,34 @@ export class CourtRenderer {
         ctx.lineTo(bxPx, by1);
         ctx.stroke();
       } else if (f.kind === 'rim') {
-        const [rxPx, ryPx] = toPx(f.x, f.y);
+        const [rxPx, ryPx] = toPx(f.end * (length / 2 - this.court.rim), 0);
         const rBase = this.court.rimRadius * scale;
-        ctx.strokeStyle = `rgba(251, 146, 60, ${(0.85 * a).toFixed(2)})`;
-        ctx.lineWidth = 2.6 * dpr;
+        ctx.strokeStyle = `rgba(251, 146, 60, ${(0.90 * a).toFixed(2)})`;
+        ctx.lineWidth = 3.0 * dpr;
         ctx.beginPath();
-        ctx.arc(rxPx, ryPx, rBase * (1 + p * 1.4), 0, Math.PI * 2);
+        ctx.arc(rxPx, ryPx, rBase * (1 + p * 1.6), 0, Math.PI * 2);
         ctx.stroke();
       } else if (f.kind === 'swish') {
-        const [rxPx, ryPx] = toPx(f.x, f.y);
+        const [rxPx, ryPx] = toPx(f.end * (length / 2 - this.court.rim), 0);
         const rBase = this.court.rimRadius * scale;
-        ctx.strokeStyle = `rgba(74, 222, 128, ${(0.82 * a).toFixed(2)})`;
-        ctx.lineWidth = 2.6 * dpr;
+        ctx.strokeStyle = `rgba(74, 222, 128, ${(0.92 * a).toFixed(2)})`;
+        ctx.lineWidth = 3.2 * dpr;
         ctx.beginPath();
-        ctx.arc(rxPx, ryPx, rBase * (1 + p * 2.1), 0, Math.PI * 2);
+        ctx.arc(rxPx, ryPx, rBase * (1 + p * 2.4), 0, Math.PI * 2);
         ctx.stroke();
-        if (f.pts > 0) {
-          ctx.fillStyle = `rgba(250, 204, 21, ${(Math.min(1, a * 1.3)).toFixed(2)})`;
-          ctx.font = `800 ${Math.round((compact ? 11 : 14) * dpr)}px -apple-system, sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(`+${f.pts}`, rxPx, ryPx - (10 + p * 22) * dpr);
-        }
       }
     }
 
     // Tactical underlays (ARCH §10.5): 1.5 s player trails, own matchups / domino, facing cones.
-    const side = sidecar?.side ?? null;
+    const sidecar = coach?.sidecar;
     if (this.layers.trail && history && history.length > 1) {
       for (const item of interpPlayers) {
         if (!item) continue;
-        for (let k = 0; k < history.length - 1; k += 1) {
-          const q = history[k].players[item.slot];
-          if (!q || q.roster_idx === 0xff) continue;
+        const track = continuousTrack(history, item.slot, item.p.roster_idx, baseFrame.tick);
+        for (let k = 0; k < track.length - 1; k += 1) {
+          const q = track[k];
           const [qx, qy] = toPx(q.x_mm / 1000, q.y_mm / 1000);
-          const fade = (k + 1) / history.length;
+          const fade = (k + 1) / track.length;
           ctx.fillStyle = `rgba(${q.roster_idx < 15 ? '96,165,250' : '248,113,113'},${0.08 + 0.22 * fade})`;
           ctx.beginPath();
           ctx.arc(qx, qy, Math.max(1.2, 2.6 * fade) * dpr, 0, Math.PI * 2);
@@ -263,19 +230,16 @@ export class CourtRenderer {
         }
       }
     }
-    if (this.layers.matchup && side !== null) {
-      const other = 1 - side;
-      const identity = sidecar.matchups.every((m, i) => m === i);
-      for (let i = 0; i < 5; i += 1) {
-        const def = interpPlayers[side * 5 + i];
-        const guarded = sidecar.matchups[i];
-        const off = guarded < 5 ? interpPlayers[other * 5 + guarded] : null;
+    if (this.layers.matchup) {
+      for (const { defender, attacker, changed } of coach?.matchups ?? []) {
+        const def = interpPlayers[defender];
+        const off = interpPlayers[attacker];
         if (!def || !off) continue;
         const [ax, ay] = toPx(def.xm, def.ym);
         const [bx, by] = toPx(off.xm, off.ym);
-        ctx.strokeStyle = identity ? 'rgba(226,232,240,0.28)' : 'rgba(251,146,60,0.85)';
-        ctx.lineWidth = (identity ? 1 : 2) * dpr;
-        ctx.setLineDash(identity ? [] : [6 * dpr, 4 * dpr]);
+        ctx.strokeStyle = changed ? 'rgba(251,146,60,0.85)' : 'rgba(226,232,240,0.28)';
+        ctx.lineWidth = (changed ? 2 : 1) * dpr;
+        ctx.setLineDash(changed ? [6 * dpr, 4 * dpr] : []);
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(bx, by);
@@ -302,7 +266,18 @@ export class CourtRenderer {
       }
     }
 
-    // Draw players
+    // Draw players (circles first, collision-aware labels in second pass so bodies are never covered)
+    const playerCircles = [];
+    const pendingLabels = [];
+    const reservedLabelAreas = [];
+    const previous = history.at(-2);
+    const samePhase = previous?.tick === baseFrame.tick - 1 && previous.quarter === baseFrame.quarter
+      && previous.game_phase === baseFrame.game_phase;
+    const queueLabel = (id, x, y, r, priority, color, texts, size) => {
+      const font = `600 ${size}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      const variants = [...new Set(texts.filter(Boolean))].map((text) => measureCourtLabel(ctx, text, font, dpr));
+      if (variants.length) pendingLabels.push({ id, x, y, r, priority, color, variants });
+    };
     for (const item of interpPlayers) {
       if (!item) continue;
       const { slot: s, p, xm, ym, ang } = item;
@@ -313,16 +288,23 @@ export class CourtRenderer {
       const isScreening = p.visible_action === 6 || (p.public_flags & 0x02) !== 0;
       const isAirborne = (p.public_flags & 0x04) !== 0;
       const inContact = (p.public_flags & 0x40) !== 0;
-      const drawY = isAirborne ? py - 5.2 * dpr : py;
-      const drawRad = isAirborne ? rad * 1.08 : rad;
+      const isFinishing = isAirborne && (p.visible_action === 11 || p.visible_action === 12);
+      const prevPlayer = samePhase ? previous.players[s] : null;
+      const lift = playerLift(p, prevPlayer, t, reduced);
+      const drawY = py - lift * dpr;
+      const drawRad = isAirborne ? rad * (isFinishing ? 1.14 : 1.08) : rad;
       const info = this.rosterMap.get(p.roster_idx);
       const jersey = info?.jersey_number_code === 100 ? '00' : (info?.jersey_number_code ?? p.roster_idx);
+      playerCircles.push({ x: px, y: drawY, r: drawRad });
 
-      // Ground shadow when jumping / contesting / shooting
-      if (isAirborne) {
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+      // Show first grounded contact through the shadow, never through a
+      // fabricated player height on a grounded frame.
+      const landed = !isAirborne && prevPlayer?.roster_idx === p.roster_idx && (prevPlayer.public_flags & 4);
+      if (isAirborne || (landed && !reduced)) {
+        const opacity = isAirborne ? 0.45 - lift * 0.018 : 0.27 * (1 - t);
+        ctx.fillStyle = `rgba(0, 0, 0, ${opacity.toFixed(2)})`;
         ctx.beginPath();
-        ctx.ellipse(px, py + rad * 0.35, rad * 0.95, rad * 0.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(px, py + rad * 0.28, rad * (1.03 - lift * 0.018), rad * 0.43, 0, 0, Math.PI * 2);
         ctx.fill();
       }
 
@@ -347,6 +329,12 @@ export class CourtRenderer {
         ctx.arc(px, drawY, drawRad * 1.32, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
+      } else if (p.visible_action === 12 && isAirborne) {
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.88)';
+        ctx.lineWidth = 2.6 * dpr;
+        ctx.beginPath();
+        ctx.arc(px, drawY, drawRad * 1.42, 0, Math.PI * 2);
+        ctx.stroke();
       } else if (p.visible_action === 14 || p.visible_action === 15) {
         ctx.strokeStyle = 'rgba(248, 113, 113, 0.65)';
         ctx.lineWidth = 2.0 * dpr;
@@ -410,18 +398,14 @@ export class CourtRenderer {
       ctx.fillText(String(jersey), px, drawY + 0.5 * dpr);
 
       if (!compact || hasBall || isScreening) {
-        const shortName = info ? info.display_name.split(' ').pop() : `#${jersey}`;
-        const act = ACTION_LABELS[p.visible_action] || '';
-        const labelTxt = compact ? act : `${shortName} · ${act}`;
+        const shortName = shortDisplayName(info, jersey);
+        const inJump = baseFrame.game_phase === 0 ||
+          (baseFrame.game_phase === 1 && baseFrame.possession_side === 2 && baseFrame.ball_state === 4);
+        const act = p.visible_action === 17 && inJump ? '跳球' : (ACTION_LABELS[p.visible_action] || '');
         const labelFont = Math.max((compact ? 9 : 10) * dpr, Math.round(rad * 0.72));
-        ctx.font = `600 ${labelFont}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-        const pillW = ctx.measureText(labelTxt).width + 6 * dpr;
-        const pillY = py + rad + 2 * dpr;
-        ctx.fillStyle = 'rgba(11, 16, 23, 0.72)';
-        ctx.fillRect(px - pillW / 2, pillY, pillW, labelFont + 4 * dpr);
-        ctx.fillStyle = isScreening ? '#fde047' : '#f1f5f9';
-        ctx.textBaseline = 'top';
-        ctx.fillText(labelTxt, px, pillY + 2 * dpr);
+        const texts = compact ? [act] : [act ? `${shortName} · ${act}` : shortName, shortName];
+        queueLabel(`player:${p.roster_idx}`, px, drawY, drawRad, hasBall ? 0 : (isScreening ? 2 : 3),
+          isScreening ? '#fde047' : '#f1f5f9', texts, labelFont);
       }
 
       if (this.showDebug && debugFrame && debugFrame.player_debug[s]) {
@@ -442,26 +426,20 @@ export class CourtRenderer {
       for (const item of interpPlayers) {
         if (!item || !(item.p.visible_action === 6 || (item.p.public_flags & 0x02) !== 0)) continue;
         const [px, py] = toPx(item.xm, item.ym);
-        const ownSide = side !== null && (item.p.roster_idx < 15) === (side === 0);
-        const ready = ownSide ? sidecar.screen_ready_ticks : null;
-        ctx.strokeStyle = ready === null ? 'rgba(148,163,184,0.7)' : ready >= 2 ? 'rgba(74,222,128,0.95)' : 'rgba(250,204,21,0.85)';
+        // SCD1 has team-level on-ball readiness, not the individual screener ID.
+        ctx.strokeStyle = 'rgba(148,163,184,0.7)';
         ctx.lineWidth = 2 * dpr;
         ctx.beginPath();
         ctx.arc(px, py, Math.max(0.40 * scale, (compact ? 6 : 8) * dpr) + 4 * dpr, 0, Math.PI * 2);
         ctx.stroke();
       }
     }
-    if (side !== null && sidecar.handler_slot >= 0) {
-      const handler = interpPlayers[side * 5 + sidecar.handler_slot];
-      const baseSlot = side * 5;
-      const targets = [
-        { slot: sidecar.pass1_slot, value: sidecar.pass1_value_centi, risk: sidecar.pass1_intercept_permille, dash: [] },
-        { slot: sidecar.pass2_slot, value: sidecar.pass2_value_centi, risk: sidecar.pass2_intercept_permille, dash: [5 * dpr, 4 * dpr] },
-      ];
+    if (coach?.decisionValid) {
+      const handler = interpPlayers[coach.handlerSlot];
+      const targets = coach.candidates;
       if (this.layers.gravity) {
         for (const t of targets) {
-          if (t.slot >= 5) continue;
-          const target = interpPlayers[baseSlot + t.slot];
+          const target = interpPlayers[t.slot];
           if (!target) continue;
           const [tx, ty] = toPx(target.xm, target.ym);
           const rad = Math.max(0.40 * scale, (compact ? 6 : 8) * dpr);
@@ -474,13 +452,12 @@ export class CourtRenderer {
       if (this.layers.pass && handler) {
         const [hx, hy] = toPx(handler.xm, handler.ym);
         for (const t of targets) {
-          if (t.slot >= 5) continue;
-          const target = interpPlayers[baseSlot + t.slot];
+          const target = interpPlayers[t.slot];
           if (!target) continue;
           const [tx, ty] = toPx(target.xm, target.ym);
           ctx.strokeStyle = 'rgba(250,204,21,0.9)';
           ctx.lineWidth = 2 * dpr;
-          ctx.setLineDash(t.dash);
+          ctx.setLineDash(t.rank === 1 ? [] : [5 * dpr, 4 * dpr]);
           ctx.beginPath();
           ctx.moveTo(hx, hy);
           ctx.lineTo(tx, ty);
@@ -489,29 +466,18 @@ export class CourtRenderer {
           const mx = (hx + tx) / 2;
           const my = (hy + ty) / 2;
           const label = `${(t.value / 100).toFixed(2)} · 拦截 ${(t.risk / 10).toFixed(0)}%`;
-          ctx.font = `${(compact ? 10 : 11) * dpr}px system-ui, sans-serif`;
-          const tw = ctx.measureText(label).width + 6 * dpr;
-          ctx.fillStyle = 'rgba(11,16,23,0.78)';
-          ctx.fillRect(mx - tw / 2, my - 8 * dpr, tw, 14 * dpr);
-          ctx.fillStyle = '#fde047';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(label, mx - tw / 2 + 3 * dpr, my);
+          if (!compact) queueLabel(`pass:${handler.p.roster_idx}:${target.p.roster_idx}`, mx, my, 0, 4,
+            '#fde047', [label], 11 * dpr);
         }
       }
       if (handler) {
         const [hx, hy] = toPx(handler.xm, handler.ym);
         const decision = sidecar.decision_action >= 0 && sidecar.decision_action < DECISION_LABELS.length ? DECISION_LABELS[sidecar.decision_action] : '—';
         const coverage = sidecar.observed_coverage < COVERAGE_LABELS.length ? COVERAGE_LABELS[sidecar.observed_coverage] : '—';
-        const label = `${decision} · EPV ${(sidecar.handler_epv_centi / 100).toFixed(2)} · 对方${coverage}${sidecar.screen_ready_ticks >= 2 ? ' · 掩护就位' : ''}`;
-        ctx.font = `${(compact ? 10 : 11) * dpr}px system-ui, sans-serif`;
-        const tw = ctx.measureText(label).width + 8 * dpr;
-        const bx = Math.min(Math.max(hx - tw / 2, 2), w - tw - 2);
-        const by = Math.max(hy - 3.4 * Math.max(0.40 * scale, 8 * dpr) - 16 * dpr, 2);
-        ctx.fillStyle = 'rgba(15,23,42,0.86)';
-        ctx.fillRect(bx, by, tw, 16 * dpr);
-        ctx.fillStyle = '#e2e8f0';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, bx + 4 * dpr, by + 8 * dpr);
+        const label = `${decision} · EPV ${(sidecar.handler_epv_centi / 100).toFixed(2)} · 对方${coverage}${sidecar.screen_ready_ticks >= 2 ? ' · 持球掩护就位' : ''}`;
+        const terse = `${decision} · EPV ${(sidecar.handler_epv_centi / 100).toFixed(2)}`;
+        queueLabel(`decision:${handler.p.roster_idx}`, hx, hy, Math.max(0.4 * scale, 8 * dpr), 1,
+          '#e2e8f0', compact ? [decision] : [label, terse], (compact ? 10 : 11) * dpr);
       }
     }
 
@@ -552,31 +518,28 @@ export class CourtRenderer {
       }
     }
 
-    const zLiftFactor = scale * 0.42;
+    const trail = ballTrailFor(history, fA, fB, t);
 
-    // Pass trajectory dotted line during live pass flight
-    if (baseFrame.ball_state === 2 && trail && trail.length > 1) {
+    // Pass trajectories share the same height projection as the rendered ball.
+    if (baseFrame.ball_state === 2 && trail.length > 1) {
       ctx.strokeStyle = 'rgba(253, 224, 71, 0.78)';
       ctx.lineWidth = 2.0 * dpr;
       ctx.setLineDash([5 * dpr, 4 * dpr]);
       ctx.beginPath();
       for (let i = 0; i < trail.length; i++) {
-        const pt = trail[i];
-        const [pxPt, pyPt] = toPx(pt.x, pt.y);
-        const liftPtY = pyPt - Math.max(0, pt.z) * zLiftFactor;
-        if (i === 0) ctx.moveTo(pxPt, liftPtY);
-        else ctx.lineTo(pxPt, liftPtY);
+        const { x, y } = projectBall(trail[i], toPx, scale, dpr);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
       }
       ctx.stroke();
       ctx.setLineDash([]);
     }
 
     // Ball motion trail differentiated by pass, shot, or loose rebound carom
-    if (trail && trail.length > 1) {
+    if (trail.length > 1 && !reduced) {
       for (let i = 0; i < trail.length - 1; i++) {
         const pt = trail[i];
-        const [txPx, tyPx] = toPx(pt.x, pt.y);
-        const tLiftY = tyPx - Math.max(0, pt.z) * zLiftFactor;
+        const { x, y } = projectBall(pt, toPx, scale, dpr);
         const ratio = (i + 1) / trail.length;
         const color = pt.state === 2
           ? `rgba(253, 224, 71, ${(0.14 + 0.25 * ratio).toFixed(2)})`
@@ -585,41 +548,45 @@ export class CourtRenderer {
             : `rgba(249, 115, 22, ${(0.16 + 0.34 * ratio).toFixed(2)})`;
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(txPx, tLiftY, Math.max(2 * dpr, 0.16 * scale * ratio), 0, Math.PI * 2);
+        ctx.arc(x, y, Math.max(2 * dpr, 0.16 * scale * ratio), 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // Interpolated basketball + 3D shadow + high-arc depth drop cue
-    let bxm = baseFrame.ball_x_mm / 1000;
-    let bym = baseFrame.ball_y_mm / 1000;
-    let bzm = baseFrame.ball_z_mm / 1000;
-    if (fA !== fB && Math.hypot(fB.ball_x_mm - fA.ball_x_mm, fB.ball_y_mm - fA.ball_y_mm) < 7500) {
-      bxm = lerp(fA.ball_x_mm, fB.ball_x_mm, t) / 1000;
-      bym = lerp(fA.ball_y_mm, fB.ball_y_mm, t) / 1000;
-      bzm = lerp(fA.ball_z_mm, fB.ball_z_mm, t) / 1000;
+    const ball = sampleBall(fA, fB, t);
+    const { x: bxPx, y: liftY, groundY: byPx, radius: ballRad, shadowScale: shScale, dribble } = projectBall(ball, toPx, scale, dpr);
+    playerCircles.push({ x: bxPx, y: liftY, r: ballRad });
+    for (const end of [-1, 1]) {
+      const [rx, ry] = toPx(end * (length / 2 - this.court.rim), 0);
+      playerCircles.push({ x: rx, y: ry, r: this.court.rimRadius * scale + 2 * dpr });
+      // Prefer the apron outside the baseline, not the pile below the rim.
+      for (const f of effects.filter((fx) => fx.kind === 'swish' && fx.end === end)) {
+        const [ax] = toPx(end * (length / 2 + apronX * 0.47), 0);
+        const y = ry - (17 + (reduced ? 0 : 14 * f.progress)) * dpr;
+        queueLabel(`score:${f.side}:${f.tick}`, ax, y, 0, -1, '#fde047', [`+${f.pts}`], (compact ? 13 : 16) * dpr);
+      }
     }
 
-    const [bxPx, byPx] = toPx(bxm, bym);
-    const zMeters = Math.max(0, bzm);
-    const ballRad = Math.max(0.24 * scale, 3.8 * dpr) * (1 + Math.min(0.55, zMeters * 0.095));
-    const liftY = byPx - zMeters * zLiftFactor;
-
-    // Height drop guide when ball rises above rim height
-    if (zMeters > 2.3) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
-      ctx.lineWidth = 1 * dpr;
-      ctx.setLineDash([2 * dpr, 3 * dpr]);
+    // Mark the actual floor projection while a free ball is elevated; dribble
+    // only follows its archived height samples, with no invented floor bounce.
+    if (ball.z > 1.35 && [2, 3, 4].includes(ball.state)) {
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.63)';
+      ctx.lineWidth = 2 * dpr;
+      ctx.setLineDash([3 * dpr, 3 * dpr]);
       ctx.beginPath();
       ctx.moveTo(bxPx, liftY);
       ctx.lineTo(bxPx, byPx);
       ctx.stroke();
       ctx.setLineDash([]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.82)';
+      ctx.lineWidth = dpr;
+      ctx.beginPath();
+      ctx.ellipse(bxPx, byPx, 4 * dpr, 2.4 * dpr, 0, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
-    // Shadow on court (shrinks and softens as ball climbs higher)
-    const shScale = Math.max(0.45, 1.0 - zMeters * 0.08);
-    ctx.fillStyle = `rgba(0,0,0,${(0.36 * shScale).toFixed(2)})`;
+    // Dribbling has a smaller, stronger moving shadow beneath the held side.
+    ctx.fillStyle = `rgba(0,0,0,${((dribble ? 0.62 : 0.52) * shScale).toFixed(2)})`;
     ctx.beginPath();
     ctx.ellipse(bxPx, byPx + 2 * dpr, ballRad * 0.92 * shScale, ballRad * 0.52 * shScale, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -633,19 +600,45 @@ export class CourtRenderer {
     ctx.lineWidth = 1.5 * dpr;
     ctx.stroke();
 
-    // Film-room canvas badge for live playbook and defensive gameplan
-    if (this.showDebug && debugFrame) {
-      const playKey = header?.play_dict?.find(([i]) => i === debugFrame.active_play_idx)?.[1] ?? '';
-      const defKey = header?.def_dict?.find(([i]) => i === debugFrame.active_def_rule_idx)?.[1] ?? '';
-      const playZh = PLAYBOOK_LABELS[playKey] || playKey || '未指定';
-      const defZh = DEFENSE_LABELS[defKey] || defKey || '默认防守';
-      const badgeTxt = `战术: ${playZh}  |  防守: ${defZh}`;
+    // Canvas dead-ball / whistle / challenge status pill so clock freezes never look stuck
+    if (baseFrame.game_phase === 4 || baseFrame.game_phase === 5 || baseFrame.game_phase === 8) {
+      const statusTxt = baseFrame.game_phase === 5
+        ? '挑战复核窗口 · 比赛暂停中'
+        : baseFrame.game_phase === 4
+          ? '裁判鸣哨待裁 · 死球'
+          : '球队暂停中';
+      const stFont = Math.round((compact ? 10 : 12) * dpr);
+      ctx.font = `700 ${stFont}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      const sw = ctx.measureText(statusTxt).width + 16 * dpr;
+      const sh = stFont + 10 * dpr;
+      const sx = w - sw - 10 * dpr;
+      const sy = 10 * dpr;
+      reservedLabelAreas.push({ x: sx, y: sy, w: sw, h: sh });
+      ctx.fillStyle = 'rgba(120, 53, 15, 0.88)';
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.78)';
+      ctx.lineWidth = 1.2 * dpr;
+      ctx.strokeRect(sx, sy, sw, sh);
+      ctx.fillStyle = '#fef3c7';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(statusTxt, sx + 8 * dpr, sy + sh / 2);
+    }
+
+    // Plan selection stays in the coach controls. This badge only describes
+    // the concrete defensive rule selected by the current authorized frame.
+    const defense = activeDefenseLabel(baseFrame, debugFrame, header, this.showDebug);
+    if (defense) {
+      const playKey = header.play_dict?.find(([i]) => i === debugFrame.active_play_idx)?.[1];
+      const playZh = Object.hasOwn(PLAYBOOK_LABELS, playKey) ? PLAYBOOK_LABELS[playKey] : '未指定';
+      const badgeTxt = compact ? `防守规则：${defense.label}` : `战术：${playZh}  |  防守规则：${defense.label}`;
       const badgeFont = Math.round((compact ? 10 : 12) * dpr);
       ctx.font = `600 ${badgeFont}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
       const bw = ctx.measureText(badgeTxt).width + 16 * dpr;
       const bh = badgeFont + 10 * dpr;
       const bx = 10 * dpr;
       const by = 10 * dpr;
+      reservedLabelAreas.push({ x: bx, y: by, w: bw, h: bh });
       ctx.fillStyle = 'rgba(11, 16, 23, 0.80)';
       ctx.fillRect(bx, by, bw, bh);
       ctx.strokeStyle = 'rgba(250, 204, 21, 0.55)';
@@ -656,5 +649,9 @@ export class CourtRenderer {
       ctx.textBaseline = 'middle';
       ctx.fillText(badgeTxt, bx + 8 * dpr, by + bh / 2);
     }
+
+    const { placed, slots } = placeCourtLabels(pendingLabels, { w, h, dpr }, playerCircles, reservedLabelAreas, this.labelSlots);
+    this.labelSlots = slots;
+    for (const label of placed) drawCourtLabel(ctx, label);
   }
 }

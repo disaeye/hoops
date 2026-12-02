@@ -159,6 +159,9 @@ try {
   await loc('#cfg-away').selectOption('mile_high_hub');
   await loc('#cfg-home').selectOption('boston_five_out');
   await loc('#cfg-away').selectOption('bay_motion_split');
+  // This scene needs an early Home-eligible FIBA whistle. Seed 210 opens
+  // the first review at tick 97 (shooting foul, eligibility mask 3).
+  await loc('#cfg-seed').fill('210');
   await loc('#btn-launch').click();
   await waitText('#court-title', 'FIBA');
   await waitText('#conn-status', '直播已连接');
@@ -190,6 +193,7 @@ try {
   await panel('launch');
   await loc('#cfg-mode').selectOption('full_trace');
   await loc('#cfg-home').selectOption('mile_high_hub');
+  await loc('#cfg-seed').fill('42');
   await loc('#cfg-max-ticks').fill('1950');
   await loc('#btn-launch').click();
   await waitText('#court-title', 'FIBA');

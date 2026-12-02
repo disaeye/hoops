@@ -622,7 +622,8 @@ function decodeEventPayload(r, code) {
       const passer_roster_idx = r.readU8();
       const target_roster_idx = r.readU8();
       const pass_kind = r.readU8();
-      if (pass_kind > 4) throw new DecodeError('InvalidEnumValue', `pass_kind ${pass_kind}`);
+      // PassKind wire codes: 4 is reserved but readable, 5 is handoff.
+      if (pass_kind > 5) throw new DecodeError('InvalidEnumValue', `pass_kind ${pass_kind}`);
       const is_extra_pass = r.readU8();
       const flight_ticks = r.readU16();
       return {

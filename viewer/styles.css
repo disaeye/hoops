@@ -311,6 +311,27 @@ button:enabled:active { transform: translateY(0.5px); }
   font-size: 12px;
 }
 
+.coach-sidecar {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 9px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
+.sidecar-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sidecar-grid span {
+  overflow-wrap: anywhere;
+}
+
 body .hidden { display: none; }
 
 .court-card { padding: 10px; }

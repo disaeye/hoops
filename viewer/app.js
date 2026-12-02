@@ -1,5 +1,8 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
 import { CourtRenderer, PHASE_NAMES } from './renderer.js';
+import { sampleReplay } from './replay-state.js';
+import { PlaybackEffects, scoreEventsByTick } from './playback-fx.js';
+import { displayPlayerName } from './display-name.js';
 
 const RULE_NAMES_ZH = { nba: 'NBA · 48 分钟', fiba: 'FIBA · 40 分钟' };
 const TEAM_NAMES_ZH = {
@@ -18,6 +21,8 @@ const MODE_NAMES_ZH = { live: '实时直播', batch_full_trace: '完整录像', 
 const LIFECYCLE_ZH = { running: '进行中', finished: '已完成', aborted: '已中止' };
 const LIVE_FRAME_LIMIT = 6000;
 const ARCHIVE_WINDOW = 1800;
+const ARCHIVE_PREFETCH_TICKS = 30;
+const playbackEffects = new PlaybackEffects();
 const $ = (id) => document.getElementById(id);
 const canvas = $('court-canvas');
 const renderer = new CourtRenderer(canvas);
@@ -27,11 +32,12 @@ const state = {
   refreshing: false, controllingPlayback: false, loadingArchive: false, archiveTask: null,
   archived: false, archiveEnd: 0, header: null, frames: [], previewFrame: null, debugFrames: null,
   liveFollow: true, paused: true, livePaused: false, freezeTick: null, playhead: 0,
-  livePace: 1, replaySpeed: 1, lastDrawnIdx: -1, lastRafMs: 0, ballTrail: [],
+  livePace: 1, replaySpeed: 1, lastDrawnIdx: -1, lastRafMs: 0,
   activeChallenge: null, clientReqSeq: 0, latestEvents: [], afterEventSeq: 0, pollTimer: null,
-  archiveCache: null, atArchiveEnd: false, seekTimer: null,
+  archiveCache: null, archivePrefetch: null, atArchiveEnd: false, seekTimer: null, resumeAfterSeek: false,
+  scoreEvents: new Map(),
   // Own-side coach sidecars by tick (live 0x03 composites and post-game SCD1 bundles).
-  sidecarByTick: new Map(), narrative: [], narrativeFilter: 'all', bookmarks: [],
+  sidecarByTick: new Map(), coachPanelKey: null, narrative: [], narrativeFilter: 'all', bookmarks: [],
 };
 
 function labelOf(dict, key) {
@@ -150,7 +156,8 @@ function updateScorebug(frame) {
   $('sb-shot-clock').textContent = frame.shot_clock_ds < 0xfffe ? (frame.shot_clock_ds / 10).toFixed(1) : '—';
   $('sb-home-score').textContent = frame.score_home;
   $('sb-away-score').textContent = frame.score_away;
-  $('sb-phase').textContent = PHASE_NAMES[frame.game_phase];
+  $('sb-phase').textContent = frame.game_phase === 1 && frame.possession_side === 2 && frame.ball_state === 4
+    ? '拨球争抢' : PHASE_NAMES[frame.game_phase];
   $('sb-tick').textContent = frame.tick ?? '—';
   $('sb-poss').textContent = ['球权：主队', '球权：客队', '球权：争球中'][frame.possession_side] ?? '球权：—';
 }
@@ -294,39 +301,37 @@ function frameIndex(tick) {
   return Math.max(0, lo - 1);
 }
 
+function coachSide() {
+  return state.auth?.role === 'home' ? 0 : (state.auth?.role === 'away' ? 1 : null);
+}
+
+function clearCoachFrames() {
+  state.sidecarByTick.clear();
+  state.coachPanelKey = null;
+}
+
 function drawAt(idx) {
   state.playhead = Math.max(0, Math.min(idx, state.frames.length - 1));
   state.lastDrawnIdx = -1;
-  state.ballTrail = [];
+  playbackEffects.reset(state.frames[Math.floor(state.playhead)]);
+  renderer.resetLabelLayout();
   drawCurrent();
 }
 
 function drawCurrent() {
   if (!state.frames.length || (state.previewFrame && !state.ready && state.liveFollow)) {
     renderer.render(state.previewFrame, state.header);
+    updateCoachSidecar(null);
     return;
   }
-  const idx = Math.floor(state.playhead);
-  if (Math.abs(idx - state.lastDrawnIdx) > 2) state.ballTrail.length = 0;
-  const first = state.frames[idx];
-  const next = state.frames[idx + 1];
-  const second = next?.tick === first.tick + 1 ? next : first;
-  const alpha = state.playhead - idx;
-  const moving = !state.paused && !state.loadingArchive && !(state.liveFollow && state.livePaused);
-  if (moving && second !== first && (first.ball_state === 2 || first.ball_state === 3 || first.ball_state === 4)) {
-    const mix = (a, b) => (a + (b - a) * alpha) / 1000;
-    const bx = mix(first.ball_x_mm, second.ball_x_mm);
-    const by = mix(first.ball_y_mm, second.ball_y_mm);
-    const bz = mix(first.ball_z_mm, second.ball_z_mm);
-    const prev = state.ballTrail.at(-1);
-    if (!prev || Math.hypot(bx - prev.x, by - prev.y) < 8.5) {
-      state.ballTrail.push({ x: bx, y: by, z: bz, state: first.ball_state });
-      if (state.ballTrail.length > 18) state.ballTrail.shift();
-    } else state.ballTrail.length = 0;
-  } else state.ballTrail.length = 0;
-  const sidecar = state.sidecarByTick.get(first.tick) ?? null;
-  renderer.renderInterpolated(first, second, alpha, state.header, state.debugFrames?.[idx], state.ballTrail, sidecar, state.frames.slice(Math.max(0, idx - 15), idx + 1));
-  updateCoachSidecar(sidecar);
+  const sample = sampleReplay(state.frames, state.debugFrames, state.sidecarByTick, state.playhead, coachSide());
+  if (!sample) return;
+  const { index: idx, frame: first, next: second, alpha, debug } = sample;
+  const start = Math.max(0, state.lastDrawnIdx);
+  playbackEffects.consume(state.frames, start, idx, state.scoreEvents);
+  const effects = playbackEffects.at(first.tick + alpha);
+  renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects);
+  updateCoachSidecar(sample);
   if (state.lastDrawnIdx !== idx) {
     state.lastDrawnIdx = idx;
     updateSliderUi(idx);
@@ -334,12 +339,15 @@ function drawCurrent() {
 }
 
 function stepRaf(now) {
+  // Bound a single advance so even live at 5× cannot consume and expire a score
+  // cue before the first draw following a delayed compositor frame.
   const elapsed = state.lastRafMs ? Math.min(0.10, (now - state.lastRafMs) / 1000) : 0;
   state.lastRafMs = now;
   const catchingUp = liveRunning() && !state.ready && state.liveFollow;
   if (state.frames.length && !catchingUp && !state.paused && !state.loadingArchive && !(state.liveFollow && state.livePaused)) {
     const last = state.frames.length - 1;
     const prev = Math.floor(state.playhead);
+    let nextWindowTick = null;
     if (liveRunning() && state.liveFollow) {
       const lag = last - state.playhead;
       const lead = Math.max(1, state.livePace * 0.45);
@@ -347,10 +355,13 @@ function stepRaf(now) {
       else state.playhead = Math.min(last, state.playhead + elapsed * state.livePace * 10 * Math.max(0.65, Math.min(1.45, 1 + (lag - lead) * 0.12)));
     } else {
       state.playhead = Math.min(last, state.playhead + elapsed * state.replaySpeed * 10);
+      if (state.archived && state.playhead >= last - ARCHIVE_PREFETCH_TICKS && state.frames[last].tick < state.archiveEnd) {
+        prepareArchiveWindow(state.frames[last].tick + 1, $('chk-debug').checked);
+      }
       if (state.playhead >= last) {
         const tick = state.frames.at(-1).tick;
         if (state.archived && tick < state.archiveEnd) {
-          void seekArchive(tick + 1, false);
+          nextWindowTick = tick + 1;
         } else {
           state.paused = true;
           state.atArchiveEnd = state.archived;
@@ -358,7 +369,8 @@ function stepRaf(now) {
         }
       }
     }
-    if (prev !== Math.floor(state.playhead) || state.playhead < last) drawCurrent();
+    if (prev !== Math.floor(state.playhead) || state.playhead < last || nextWindowTick !== null) drawCurrent();
+    if (nextWindowTick !== null) void seekArchive(nextWindowTick, false, $('chk-debug').checked, true);
   }
   requestAnimationFrame(stepRaf);
 }
@@ -385,7 +397,7 @@ function renderBoxScore(box) {
   const rows = box.players.filter((p) => p.player_id && (p.court_time_ds > 0 || p.fga > 0 || p.fta > 0 || p.pf > 0)).map((p) => {
     const side = p.roster_idx < 15 ? '主' : '客';
     const jersey = p.jersey_number_code === 100 ? '00' : p.jersey_number_code;
-    const columns = [`${side} #${jersey} ${p.display_name}`, (p.court_time_ds / 600).toFixed(1), p.pts,
+    const columns = [`${side} #${jersey} ${displayPlayerName(p)}`, (p.court_time_ds / 600).toFixed(1), p.pts,
       `${p.fgm}/${p.fga}`, `${p.tpm}/${p.tpa}`, `${p.ftm}/${p.fta}`, p.oreb + p.dreb, p.ast, p.stl, p.blk, p.tov, p.pf];
     return element('tr', columns.map((value) => element('td', value)));
   });
@@ -473,9 +485,24 @@ function stopSelection() {
   state.selection?.abort();
   state.archiveTask?.abort();
   state.archiveTask = null;
+  cancelArchivePrefetch();
   clearTimeout(state.pollTimer);
   clearTimeout(state.seekTimer);
   state.seekTimer = null;
+  state.resumeAfterSeek = false;
+}
+
+function showLivePauseFrame(tick) {
+  const idx = tick === null ? state.frames.length - 1 : frameIndex(tick);
+  if (!state.frames[idx] || idx === state.playhead) return;
+  if (idx < state.playhead) {
+    drawAt(idx);
+  } else {
+    // The server stopped ahead of the buffered playhead. Consume those frames
+    // once, then hold the exact acknowledged tick and its active effects.
+    state.playhead = idx;
+    drawCurrent();
+  }
 }
 
 function applyLivePlayback(paused, tick = null) {
@@ -483,7 +510,7 @@ function applyLivePlayback(paused, tick = null) {
   state.freezeTick = paused ? tick : null;
   if (state.liveFollow) {
     state.paused = paused;
-    if (paused && state.frames.length && state.ready) drawAt(tick === null ? state.frames.length - 1 : frameIndex(tick));
+    if (paused && state.ready && state.frames.length) showLivePauseFrame(tick);
   }
   updateControls();
 }
@@ -491,6 +518,7 @@ function applyLivePlayback(paused, tick = null) {
 async function selectSimulation(sim, launched = false) {
   if (!state.auth || state.changingRole || state.controllingPlayback || state.submitting || (state.launching && !launched)) return;
   stopSelection();
+  clearCoachFrames();
   const selection = new AbortController();
   state.selection = selection;
   Object.assign(state, {
@@ -498,7 +526,7 @@ async function selectSimulation(sim, launched = false) {
     header: null, frames: [], previewFrame: null, debugFrames: null, liveFollow: true, paused: true,
     livePaused: Boolean(sim.playback_paused), freezeTick: null, playhead: 0, retry: 0,
     livePace: sim.pace_multiplier, latestEvents: [], afterEventSeq: 0, activeChallenge: null,
-    atArchiveEnd: false, archiveCache: null,
+    atArchiveEnd: false, archiveCache: null, resumeAfterSeek: false, scoreEvents: new Map(),
   });
   $('chk-debug').checked = false;
   renderer.showDebug = false;
@@ -636,8 +664,11 @@ function handleLivePacket(packet) {
   // Own-side coach composite (ARCH §10.5): sidecar first, then the 124-byte public frame.
   if (packet[0] === 0x03) {
     const { sidecar, frameBytes } = decodeCoachCompositePacket(packet);
-    state.sidecarByTick.set(sidecar.tick, sidecar);
-    ingestFrame(decodePublicFrameV1(frameBytes, state.header.roster_count));
+    const frame = decodePublicFrameV1(frameBytes, state.header.roster_count);
+    if (sidecar.tick === frame.tick && sidecar.side === coachSide() && (!state.frames.length || frame.tick > state.frames.at(-1).tick)) {
+      state.sidecarByTick.set(sidecar.tick, sidecar);
+    }
+    ingestFrame(frame);
     return;
   }
   if (packet[0] === 0x01) {
@@ -652,7 +683,8 @@ function ingestFrame(frame) {
   if (state.frames.length && frame.tick <= state.frames.at(-1).tick) return;
   state.frames.push(frame);
   if (state.frames.length > LIVE_FRAME_LIMIT + 100) {
-    state.frames.splice(0, 100);
+    const dropped = state.frames.splice(0, 100);
+    for (const old of dropped) state.sidecarByTick.delete(old.tick);
     state.playhead = Math.max(0, state.playhead - 100);
     state.lastDrawnIdx = -1;
   }
@@ -660,7 +692,8 @@ function ingestFrame(frame) {
     if (!state.previewFrame && state.frames.length === 1) drawAt(0);
     return;
   }
-  if (state.frames.length === 1 || (state.liveFollow && state.freezeTick === frame.tick)) drawAt(state.frames.length - 1);
+  if (state.frames.length === 1) drawAt(state.frames.length - 1);
+  else if (state.liveFollow && state.freezeTick === frame.tick) showLivePauseFrame(frame.tick);
   else updateSliderUi(Math.floor(state.playhead));
   if (state.frames.length <= 2) updateControls();
 }
@@ -728,49 +761,88 @@ async function refreshSimDetails(selection, first = false) {
   }
 }
 
-async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').checked) {
+function archiveWindow(tick, debug) {
+  const start = Math.floor(tick / ARCHIVE_WINDOW) * ARCHIVE_WINDOW;
+  const end = Math.min(start + ARCHIVE_WINDOW - 1, state.archiveEnd);
+  const side = coachSide();
+  return { start, end, side, debug, key: `${start}:${debug}:${side}`, path: simPath() };
+}
+
+async function fetchArchiveWindow(window, signal) {
+  const { key, start, end, side, debug, path } = window;
+  const range = `format=raw&from_tick=${start}&to_tick=${end}`;
+  const response = await apiFetch(`${path}/frames?stream=${debug ? 'debug' : 'public'}&${range}`, { signal });
+  const decoded = decodeHps1PlusRawBundle(new Uint8Array(await response.arrayBuffer()));
+  const sidecars = new Map();
+  let coachError = null;
+  if (debug && side !== null) {
+    try {
+      const reply = await apiFetch(`${path}/frames?stream=coach&${range}`, { signal });
+      for (const sc of decodeSidecarBundle(new Uint8Array(await reply.arrayBuffer()))) {
+        if (sc.side === side && sc.tick >= start && sc.tick <= end) sidecars.set(sc.tick, sc);
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      coachError = error;
+    }
+  }
+  return { key, decoded, sidecars, coachError };
+}
+
+function cancelArchivePrefetch() {
+  state.archivePrefetch?.controller.abort();
+  state.archivePrefetch = null;
+}
+
+function prepareArchiveWindow(tick, debug) {
+  const window = archiveWindow(tick, debug);
+  if (state.archivePrefetch?.key === window.key) return;
+  cancelArchivePrefetch();
+  const controller = new AbortController();
+  const ready = fetchArchiveWindow(window, controller.signal).catch(() => null);
+  state.archivePrefetch = { key: window.key, controller, ready };
+}
+
+async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').checked, sequential = false) {
   const selection = state.selection;
   const target = Math.max(0, Math.min(tick, state.archiveEnd));
+  const window = archiveWindow(target, debug);
   state.archiveTask?.abort();
   const task = new AbortController();
   state.archiveTask = task;
   state.loadingArchive = true;
+  if (!sequential) cancelArchivePrefetch();
   updateControls();
-  const start = Math.floor(target / ARCHIVE_WINDOW) * ARCHIVE_WINDOW;
-  const end = Math.min(start + ARCHIVE_WINDOW - 1, state.archiveEnd);
-  const key = `${start}:${debug}`;
   try {
-    let decoded = state.archiveCache?.key === key ? state.archiveCache.decoded : null;
-    if (!decoded) {
-      const q = `stream=${debug ? 'debug' : 'public'}&format=raw&from_tick=${start}&to_tick=${end}`;
-      const res = await apiFetch(`${simPath()}/frames?${q}`, { signal: task.signal });
-      decoded = decodeHps1PlusRawBundle(new Uint8Array(await res.arrayBuffer()));
-    }
-    if (task.signal.aborted || state.selection !== selection) return;
-    state.archiveCache = { key, decoded };
+    let loaded = state.archiveCache?.key === window.key ? state.archiveCache : null;
+    if (!loaded && sequential && state.archivePrefetch?.key === window.key) loaded = await state.archivePrefetch.ready;
+    if (task.signal.aborted || state.selection !== selection) return false;
+    if (!loaded) loaded = await fetchArchiveWindow(window, task.signal);
+    if (task.signal.aborted || state.selection !== selection || coachSide() !== window.side) return false;
+    cancelArchivePrefetch();
+    const { decoded, sidecars, coachError } = loaded;
+    if (coachError) setNotice(`己方 Sidecar 读取失败：${coachError.message}`, true);
+    state.archiveCache = loaded;
+    state.scoreEvents = scoreEventsByTick(decoded.events);
     state.archived = true;
     state.previewFrame = null;
     state.header = decoded.header;
     state.frames = decoded.frames;
     state.debugFrames = decoded.debugFrames;
-    // Own-side sidecars for this window come from the post-game SCD1 bundle (coaches only).
-    state.sidecarByTick.clear();
-    if (debug && state.auth?.role && state.auth.role !== 'spectator') {
-      try {
-        const scRes = await apiFetch(`${simPath()}/frames?stream=coach&format=raw&from_tick=${start}&to_tick=${end}`, { signal: task.signal });
-        if (task.signal.aborted || state.selection !== selection) return;
-        for (const sc of decodeSidecarBundle(new Uint8Array(await scRes.arrayBuffer()))) state.sidecarByTick.set(sc.tick, sc);
-      } catch (error) {
-        if (task.signal.aborted) return;
-        setNotice(`己方 Sidecar 读取失败：${error.message}`, true);
-      }
-    }
+    state.sidecarByTick = sidecars;
+    state.coachPanelKey = null;
     renderer.showDebug = debug;
     $('chk-debug').checked = debug;
     state.liveFollow = false;
     state.paused = pause;
     state.atArchiveEnd = target === state.archiveEnd;
-    drawAt(frameIndex(target));
+    const idx = frameIndex(target);
+    if (sequential) {
+      state.playhead = idx;
+      state.lastDrawnIdx = -1;
+      drawCurrent();
+    } else drawAt(idx);
+    if (state.narrativeFilter === 'screen' || state.narrativeFilter === 'epv') renderNarrative();
     return true;
   } catch (error) {
     if (!task.signal.aborted && state.selection === selection) {
@@ -835,10 +907,12 @@ async function togglePlayback() {
     state.liveFollow = false;
     state.paused = !state.livePaused;
     if (state.livePaused) drawAt(Math.max(0, state.frames.length - 1 - 50));
+  } else if (state.archived && state.seekTimer !== null) {
+    state.resumeAfterSeek = !state.resumeAfterSeek;
+    state.paused = !state.resumeAfterSeek;
   } else if (state.archived && state.paused && state.atArchiveEnd) {
     void seekArchive(0, false);
   } else {
-    if (!state.paused && state.playhead % 1 !== 0) drawAt(Math.floor(state.playhead));
     state.paused = !state.paused;
   }
   updateControls();
@@ -886,12 +960,15 @@ $('tick-slider').oninput = (event) => {
   const tick = Number(event.target.value);
   state.liveFollow = false;
   state.paused = true;
+  state.resumeAfterSeek = false;
   if (state.archived) {
     clearTimeout(state.seekTimer);
     $('slider-label').textContent = `${tick} / ${state.archiveEnd} 帧`;
     state.seekTimer = setTimeout(() => {
       state.seekTimer = null;
-      void seekArchive(tick, true);
+      const shouldResume = state.resumeAfterSeek;
+      state.resumeAfterSeek = false;
+      void seekArchive(tick, !shouldResume);
     }, 80);
   } else drawAt(frameIndex(tick));
   updateControls();
@@ -917,9 +994,14 @@ $('btn-bookmark').onclick = () => {
 };
 
 /// Own-side coach sidecar read-out under the coach controls (spectators see a notice instead).
-function updateCoachSidecar(sidecar) {
+function updateCoachSidecar(sample) {
   const box = $('coach-sidecar');
   if (!box) return;
+  const sidecar = sample?.sidecar;
+  const { handlerSlot, decisionValid, candidates } = sample ?? {};
+  const key = `${state.auth?.role}:${sidecar?.tick ?? '-'}:${decisionValid ?? false}:${state.frames.length > 0}`;
+  if (state.coachPanelKey === key) return;
+  state.coachPanelKey = key;
   if (state.auth?.role === 'spectator') {
     box.replaceChildren(element('span', '观战者无法查看己方 Sidecar（仅己方教练实时可见）。', 'panel-note'));
     return;
@@ -928,16 +1010,21 @@ function updateCoachSidecar(sidecar) {
     box.replaceChildren(element('span', state.frames.length ? '本拍无己方 Sidecar（直播连接后或完赛勾选复盘叠加层后可用）。' : '暂无数据。', 'panel-note'));
     return;
   }
-  const decision = DECISION_LABELS[sidecar.decision_action] ?? '—';
-  const coverage = sidecar.observed_coverage < COVERAGE_LABELS.length ? COVERAGE_LABELS[sidecar.observed_coverage] : '—';
-  const passText = (slot, value, risk) => (slot >= 5 ? '无' : `槽位 ${slot} · 价值 ${(value / 100).toFixed(2)} · 拦截 ${(risk / 10).toFixed(0)}%`);
+  const decision = decisionValid
+    ? `${DECISION_LABELS[sidecar.decision_action]}（拍 ${sidecar.decision_tick}）· EPV ${(sidecar.handler_epv_centi / 100).toFixed(2)}`
+    : (handlerSlot === null ? '己方无球' : '待评估');
+  const coverage = COVERAGE_LABELS[sidecar.observed_coverage] ?? '—';
+  const passText = (rank) => {
+    const candidate = candidates.find((p) => p.rank === rank);
+    return candidate ? `槽位 ${candidate.slot % 5} · 价值 ${(candidate.value / 100).toFixed(2)} · 拦截 ${(candidate.risk / 10).toFixed(0)}%` : '无';
+  };
   box.replaceChildren(
     element('div', [
-      element('span', `拍 ${sidecar.tick} · 回合 #${sidecar.possession_id} · 持球槽位 ${sidecar.handler_slot < 0 ? '无' : sidecar.handler_slot}`),
-      element('span', `最近决策：${decision}（拍 ${sidecar.decision_tick}）· EPV ${(sidecar.handler_epv_centi / 100).toFixed(2)}`),
-      element('span', `对方覆盖：${coverage} · 掩护就位 ${sidecar.screen_ready_ticks} 拍 · 单打窗口 ${sidecar.switch_iso_ticks_left} 拍 · 战术阶段 ${sidecar.play_phase_idx}`),
-      element('span', `传球候选 1：${passText(sidecar.pass1_slot, sidecar.pass1_value_centi, sidecar.pass1_intercept_permille)}`),
-      element('span', `传球候选 2：${passText(sidecar.pass2_slot, sidecar.pass2_value_centi, sidecar.pass2_intercept_permille)}`),
+      element('span', `拍 ${sidecar.tick} · 回合 #${sidecar.possession_id} · 持球槽位 ${handlerSlot === null ? '无' : handlerSlot % 5}`),
+      element('span', `最近决策：${decision}`),
+      element('span', `对方覆盖：${coverage} · 持球掩护就位 ${handlerSlot === null ? '—' : `${sidecar.screen_ready_ticks} 拍`} · 单打窗口 ${sidecar.switch_iso_ticks_left} 拍 · 战术阶段 ${sidecar.play_phase_idx}`),
+      element('span', `传球候选 1：${passText(1)}`),
+      element('span', `传球候选 2：${passText(2)}`),
       element('span', `己方对位（防守槽→进攻槽）：${sidecar.matchups.join(' / ')}`),
     ], 'sidecar-grid'),
   );
@@ -971,10 +1058,13 @@ function renderNarrative() {
   };
   const items = [];
   if (filter === 'screen' || filter === 'epv') {
-    const own = state.auth?.role === 'away' ? 1 : 0;
-    for (const sc of [...state.sidecarByTick.values()].sort((a, b) => a.tick - b.tick)) {
-      if (sc.side !== own) continue;
-      if (filter === 'screen' ? sc.screen_ready_ticks < 2 : sc.handler_epv_centi < 100) continue;
+    const own = coachSide();
+    for (const [i, frame] of state.frames.entries()) {
+      if (!state.sidecarByTick.has(frame.tick)) continue;
+      const sample = sampleReplay(state.frames, null, state.sidecarByTick, i, own);
+      const sc = sample.sidecar;
+      if (!sc || sample.handlerSlot === null) continue;
+      if (filter === 'screen' ? sc.screen_ready_ticks < 2 : (!sample.decisionValid || sc.handler_epv_centi < 100)) continue;
       items.push(element('button', [
         element('span', `拍 ${sc.tick}${filter === 'screen' ? ' · 掩护就位' : ` · EPV ${(sc.handler_epv_centi / 100).toFixed(2)}`}${sc.observed_coverage < COVERAGE_LABELS.length ? ` · ${COVERAGE_LABELS[sc.observed_coverage]}` : ''}`, 'pbp-meta'),
       ], 'pbp-item narrative-jump'));
@@ -1056,7 +1146,15 @@ $('role-select').onchange = async (event) => {
       }
     }
     state.auth = await acquireToken(role);
+    cancelArchivePrefetch();
+    state.archiveCache = null;
+    clearCoachFrames();
     if (liveRunning()) connectLiveWs(state.selection);
+    else if (state.archived && renderer.showDebug) {
+      const tick = state.frames[Math.floor(state.playhead)].tick;
+      await seekArchive(tick, state.paused, true);
+    }
+    renderNarrative();
     const roleLabel = event.target.selectedOptions[0].textContent;
     setNotice(`已切换为${roleLabel}。`);
     // Re-render so the coach sidecar read-out reflects the new role immediately.
