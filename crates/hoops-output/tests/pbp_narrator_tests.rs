@@ -205,7 +205,7 @@ fn a_whistle_opens_a_dead_ball_segment_that_closes_when_possession_is_restarted(
 fn a_timeout_is_a_dead_ball_segment_with_its_label_and_jersey_00_is_rendered() {
     let mut h = header();
     h.roster[0].jersey_number_code = 100;
-    let name0 = h.roster[0].display_name.clone();
+    assert_eq!(h.roster[0].display_name, "Jrue Holiday Arch");
     let events = vec![
         possession(1, 10, 0, 0),
         ev(
@@ -230,10 +230,11 @@ fn a_timeout_is_a_dead_ball_segment_with_its_label_and_jersey_00_is_rendered() {
         segs[1].summary
     );
     assert!(
-        segs[1].summary.contains(&format!("{name0}#00")),
-        "00 号标签应出现：{}",
+        segs[1].summary.contains("Jrue Holiday#00"),
+        "应保留 00 号并去除受控后缀：{}",
         segs[1].summary
     );
+    assert!(!segs[1].summary.contains(" Arch"));
 }
 
 #[test]

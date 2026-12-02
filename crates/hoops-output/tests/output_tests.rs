@@ -13,6 +13,247 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
+fn pbp_and_narrative_hide_only_builtin_archetype_markers() {
+    let bundle = ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "bay_motion_split",
+            101,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    let h = Hps1Header::from_init_spec(&spec, StreamVisibility::PublicOnly);
+    let raw = h.to_bytes();
+    assert_eq!(h.roster[0].display_name, "Jrue Holiday Arch");
+    let event = GameRecordEventV1 {
+        event_seq: 1,
+        tick: 10,
+        game_clock_ds: 6500,
+        shot_clock_ds: 240,
+        quarter: 1,
+        payload: GameRecordEventPayload::JumpBallTapped {
+            tip_winner_side: 0,
+            tapper_roster_idx: 0,
+            ball_tapped: 1,
+        },
+    };
+    assert!(render_event_zh(&h, &event).contains("Jrue Holiday#4"));
+    assert!(
+        TacticalPbpNarrator::narrate(&h, std::slice::from_ref(&event))[0]
+            .summary
+            .contains("Jrue Holiday#4")
+    );
+    assert_eq!(h.to_bytes(), raw);
+    assert_eq!(Hps1Header::from_bytes(&raw).unwrap(), h);
+    let mut custom = h;
+    custom.roster[0].player_id = "custom_player".to_owned();
+    custom.roster[0].display_name = "Jordan Arch".to_owned();
+    custom.roster[0].jersey_number_code = 100;
+    assert!(render_event_zh(&custom, &event).contains("Jordan Arch#00"));
+}
+
+#[test]
+fn pass_kind_pbp_and_wire_bytes_preserve_legacy_codes() {
+    let bundle = ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "bay_motion_split",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    let header = Hps1Header::from_init_spec(&spec, StreamVisibility::PublicOnly);
+    for (pass_kind, zh) in [
+        "胸前直传",
+        "击地传球",
+        "高吊传球",
+        "长传快下",
+        "传球",
+        "手递手传球",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pass_kind = pass_kind as u8;
+        let event = GameRecordEventV1 {
+            event_seq: 1,
+            tick: 10,
+            game_clock_ds: 6500,
+            shot_clock_ds: 240,
+            quarter: 1,
+            payload: GameRecordEventPayload::PassReleased {
+                passer_roster_idx: 0,
+                target_roster_idx: 1,
+                pass_kind,
+                is_extra_pass: 0,
+                flight_ticks: 2,
+            },
+        };
+        let mut raw = event.to_bytes();
+        assert_eq!(&raw[20..], &[0, 1, pass_kind, 0, 2, 0]);
+        assert_eq!(
+            GameRecordEventV1::read_le(&mut CanonicalReader::new(&raw)).unwrap(),
+            event
+        );
+        assert!(render_event_zh(&header, &event)
+            .ends_with(&format!("Jrue Holiday#4 {zh}给 Derrick White#9")));
+        raw[22] = 6;
+        assert!(matches!(
+            GameRecordEventV1::read_le(&mut CanonicalReader::new(&raw)),
+            Err(DecodeError::InvalidEnumValue {
+                field: "PassReleased.pass_kind",
+                value: 6
+            })
+        ));
+    }
+}
+
+#[test]
+fn missed_shot_out_of_bounds_uses_team_context_not_player_blame() {
+    let bundle = ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "bay_motion_split",
+            311,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    let header = Hps1Header::from_init_spec(&spec, StreamVisibility::PublicOnly);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    engine.state.game_phase = GamePhase::ReboundScramble;
+    engine.state.possession_side = Some(CommandSide::Home);
+    engine.state.scramble_origin = Some(ScrambleOrigin::FromRimContact {
+        prior_offense: CommandSide::Home,
+    });
+    engine.state.scramble_ticks = 25;
+    engine.state.ball.ball_state = BallState::Loose;
+    engine.state.ball.owner_slot = None;
+    engine.state.ball.last_touched_by_slot = None;
+    engine.state.ball.position_m = [0.0, engine.geom.half_width_m + 0.30, 0.10];
+    hoops_core::rules::set_clocks_exact_ds(&mut engine.state, 300, Some(120));
+    let mut commands = Vec::new();
+    for _ in 0..14 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
+    }
+    let mut ctx = PbpZhContext::default();
+    let mut boxscore = LiveBoxScoreState::from_init_spec(&spec);
+    let mut lines = Vec::new();
+    for evt in &sink.events {
+        let raw = evt.to_bytes();
+        lines.push(ctx.render(&header, evt));
+        assert_eq!(evt.to_bytes(), raw);
+        boxscore.apply_event(evt);
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|s| s.contains("投篮不中，球出界；客队获团队篮板并发球")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|s| s.contains("可申请挑战，尚未发起")));
+    assert!(!lines
+        .iter()
+        .any(|s| s.contains("Jrue Holiday#4 出界违例") || s.contains("发起录像挑战")));
+    assert_eq!(boxscore.home.tov, 0);
+    assert_eq!(boxscore.players[0].tov, 0);
+    assert!(sink.events.iter().any(|e| matches!(
+        e.payload,
+        GameRecordEventPayload::RulingFinalized {
+            final_rule_code: 1,
+            resulting_possession_side: 1,
+            new_shot_clock_ds: 240,
+            ..
+        }
+    )));
+    let segments = TacticalPbpNarrator::narrate(&header, &sink.events);
+    assert!(
+        segments
+            .iter()
+            .any(|s| s.summary.contains("投篮不中，球出界；客队获团队篮板并发球")),
+        "{segments:?}"
+    );
+
+    let violation = sink
+        .events
+        .iter()
+        .find(|e| {
+            matches!(
+                e.payload,
+                GameRecordEventPayload::ViolationTriggered { rule_code: 1, .. }
+            )
+        })
+        .unwrap();
+    assert!(render_event_zh(&header, violation).ends_with("球出界"));
+    let mut turnover = violation.clone();
+    turnover.event_seq = 1;
+    turnover.payload = GameRecordEventPayload::TurnoverCommitted {
+        offender_roster_idx: 0,
+        team_side: 0,
+        turnover_rule_code: 1,
+        stealer_roster_idx: 0xff,
+        is_live_steal: 0,
+    };
+    let mut fresh_box = LiveBoxScoreState::from_init_spec(&spec);
+    fresh_box.apply_event(&turnover);
+    assert!(render_event_zh(&header, &turnover).contains("Jrue Holiday#4 失误（出界违例）"));
+    assert_eq!(fresh_box.players[0].tov, 1);
+
+    let mut changed = sink.events.clone();
+    let finalized = changed
+        .iter_mut()
+        .find(|e| {
+            matches!(
+                e.payload,
+                GameRecordEventPayload::RulingFinalized {
+                    final_rule_code: 1,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let GameRecordEventPayload::RulingFinalized {
+        ruling_id,
+        resulting_possession_side,
+        ..
+    } = &mut finalized.payload
+    else {
+        unreachable!()
+    };
+    let original_ruling = *ruling_id;
+    *resulting_possession_side = 0;
+    let mut unrelated_final = finalized.clone();
+    if let GameRecordEventPayload::RulingFinalized { ruling_id, .. } = &mut unrelated_final.payload
+    {
+        *ruling_id = original_ruling + 1;
+    }
+    let final_idx = changed.iter().position(|e| matches!(e.payload, GameRecordEventPayload::RulingFinalized { ruling_id, .. } if ruling_id == original_ruling)).unwrap();
+    let mut changed_pbp = PbpZhContext::default();
+    for e in &changed[..final_idx] {
+        changed_pbp.render(&header, e);
+    }
+    assert!(!changed_pbp
+        .render(&header, &unrelated_final)
+        .contains("改判"));
+    assert!(changed_pbp
+        .render(&header, &changed[final_idx])
+        .contains("出界裁决改判：由主队发球"));
+    let changed_summary = TacticalPbpNarrator::narrate(&header, &changed);
+    assert!(changed_summary
+        .iter()
+        .any(|s| s.summary.contains("出界裁决改判：由主队发球")));
+    assert!(!changed_summary
+        .iter()
+        .any(|s| s.summary.contains("客队获团队篮板并发球")));
+}
+
+#[test]
 fn test_hps1_public_only_rejects_private_dicts_and_raw_roundtrip() {
     let bundle = ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
     let spec = bundle
@@ -634,4 +875,37 @@ fn test_soa_zstd_v2_sidecar_chunks_round_trip_and_v1_stays_unchanged() {
         .unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn test_pbp_zh_non_steal_rule_none_turnover_renders_pass_turnover_text() {
+    let root = repo_root();
+    let bundle = ConfigBundle::load_from_dir(&root.join("configs")).unwrap();
+    let spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    let hdr = Hps1Header::from_init_spec(&spec, StreamVisibility::PublicOnly);
+    let ev = GameRecordEventV1 {
+        tick: 42,
+        event_seq: 1,
+        quarter: 1,
+        game_clock_ds: 7150,
+        shot_clock_ds: 200,
+        payload: GameRecordEventPayload::TurnoverCommitted {
+            offender_roster_idx: 0,
+            team_side: 0,
+            turnover_rule_code: RuleCode::NONE as u16,
+            stealer_roster_idx: ROSTER_IDX_NONE,
+            is_live_steal: 0,
+        },
+    };
+    let text = render_event_zh(&hdr, &ev);
+    assert!(text.contains("传球/丢球失误"), "got: {text}");
+    assert!(!text.contains("无犯规/违例"), "got: {text}");
 }

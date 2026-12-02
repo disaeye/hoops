@@ -10,9 +10,9 @@ use hoops_core::{
     SimulationEngine, StepStatus, SystemCommand, VecSimSink, DEBUG_FRAME_BYTES,
 };
 use hoops_output::{
-    decode_soa_zstd_archive_range, encode_raw_stream, encode_soa_zstd_archive, render_event_zh,
-    write_raw_stream_header, HReplayContainer, Hps1Header, LiveBoxScoreState, SoaArchiveAssembler,
-    StreamVisibility,
+    decode_soa_zstd_archive_range, encode_raw_stream, encode_soa_zstd_archive,
+    write_raw_stream_header, HReplayContainer, Hps1Header, LiveBoxScoreState, PbpZhContext,
+    SoaArchiveAssembler, StreamVisibility,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -317,9 +317,10 @@ pub async fn spawn_live_match(
         boxscore.on_frame(f0);
     }
     let mut events_with_pbp = Vec::new();
+    let mut pbp_context = PbpZhContext::default();
     for ev in &init_sink.events {
         boxscore.apply_event(ev);
-        events_with_pbp.push((ev.clone(), render_event_zh(&header_pub, ev)));
+        events_with_pbp.push((ev.clone(), pbp_context.render(&header_pub, ev)));
     }
 
     let lease_epoch = 1u64;
@@ -408,6 +409,7 @@ pub async fn spawn_live_match(
         sys_cmd_bytes_used: 0,
         events_all: init_sink.events,
         events_with_pbp,
+        pbp_context,
         open_tail_frames: vec![init_frame],
         open_tail_debug: vec![init_dbg],
         open_tail_events: cp0.events_snapshot,
@@ -455,6 +457,7 @@ struct LiveActor {
     sys_cmd_bytes_used: usize,
     events_all: Vec<GameRecordEventV1>,
     events_with_pbp: Vec<(GameRecordEventV1, String)>,
+    pbp_context: PbpZhContext,
     open_tail_frames: Vec<PublicFrameV1>,
     open_tail_debug: Vec<DebugOverlayFrameV1>,
     open_tail_events: Vec<GameRecordEventV1>,
@@ -948,7 +951,7 @@ impl LiveActor {
     fn publish_immediate_events(&mut self, events: &[GameRecordEventV1]) {
         for ev in events {
             self.boxscore.apply_event(ev);
-            let pbp = render_event_zh(&self.header_pub, ev);
+            let pbp = self.pbp_context.render(&self.header_pub, ev);
             self.events_all.push(ev.clone());
             self.open_tail_events.push(ev.clone());
             self.events_with_pbp.push((ev.clone(), pbp.clone()));
@@ -1237,7 +1240,7 @@ impl LiveActor {
             while ev_idx < sink.events.len() && sink.events[ev_idx].tick <= f.tick {
                 let ev = &sink.events[ev_idx];
                 self.boxscore.apply_event(ev);
-                let pbp = render_event_zh(&self.header_pub, ev);
+                let pbp = self.pbp_context.render(&self.header_pub, ev);
                 self.events_all.push(ev.clone());
                 self.open_tail_events.push(ev.clone());
                 self.events_with_pbp.push((ev.clone(), pbp.clone()));
@@ -1266,7 +1269,7 @@ impl LiveActor {
         while ev_idx < sink.events.len() {
             let ev = &sink.events[ev_idx];
             if ev.event_seq > self.last_published_event_seq {
-                let pbp = render_event_zh(&self.header_pub, ev);
+                let pbp = self.pbp_context.render(&self.header_pub, ev);
                 self.events_all.push(ev.clone());
                 self.open_tail_events.push(ev.clone());
                 self.events_with_pbp.push((ev.clone(), pbp.clone()));

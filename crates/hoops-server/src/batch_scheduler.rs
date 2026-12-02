@@ -5,8 +5,8 @@ use hoops_core::{
     ReplayVerificationV1, SimulationEngine, StepStatus, VecSimSink,
 };
 use hoops_output::{
-    encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, render_event_zh,
-    HReplayContainer, Hps1Header, LiveBoxScoreState, StreamVisibility,
+    encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, HReplayContainer, Hps1Header,
+    LiveBoxScoreState, PbpZhContext, StreamVisibility,
 };
 use serde::{Deserialize, Serialize};
 
@@ -140,10 +140,11 @@ pub async fn run_batch_simulation(
 
         let header_auth =
             Hps1Header::from_init_spec(&init_spec, StreamVisibility::AuthoritativeFull);
+        let mut pbp_context = PbpZhContext::default();
         let events_with_pbp: Vec<_> = sink
             .events
             .iter()
-            .map(|e| (e.clone(), render_event_zh(&header_pub, e)))
+            .map(|e| (e.clone(), pbp_context.render(&header_pub, e)))
             .collect();
 
         let zstd_arc = encode_soa_zstd_archive_with_coach_sidecars(

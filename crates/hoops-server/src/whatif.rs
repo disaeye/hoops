@@ -12,8 +12,8 @@ use hoops_core::{
 use hoops_output::{
     compute_whatif_causal_delta, decode_raw_stream, decode_soa_zstd_archive,
     decode_soa_zstd_archive_range, encode_soa_zstd_archive, project_match_analytics,
-    render_event_zh, AnalyticsVisibility, HReplayContainer, Hps1Header, LiveBoxScoreState,
-    MatchAnalyticsSummary, StreamVisibility, WhatIfCausalDelta,
+    AnalyticsVisibility, HReplayContainer, Hps1Header, LiveBoxScoreState, MatchAnalyticsSummary,
+    PbpZhContext, StreamVisibility, WhatIfCausalDelta,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -1457,10 +1457,11 @@ fn persist_variant_zero_artifacts(
             .write_atomic_artifact(uri, bytes)
             .map_err(|e| ApiError::insufficient_storage("ArtifactWriteFailed", e.to_string()))?;
     }
+    let mut pbp_context = PbpZhContext::default();
     let events = events
         .into_iter()
         .map(|event| {
-            let narration = render_event_zh(&header_pub, &event);
+            let narration = pbp_context.render(&header_pub, &event);
             (event, narration)
         })
         .collect();

@@ -10,7 +10,7 @@ use hoops_config::ConfigBundle;
 use hoops_core::*;
 use hoops_output::{
     encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, format_clock_zh,
-    render_event_zh, HReplayContainer, Hps1Header, LiveBoxScoreState, StreamVisibility,
+    HReplayContainer, Hps1Header, LiveBoxScoreState, PbpZhContext, StreamVisibility,
     TacticalPbpNarrator,
 };
 
@@ -186,10 +186,11 @@ fn main() {
                 boxs.apply_event(&sink.events[ei]);
                 ei += 1;
             }
+            let mut pbp_context = PbpZhContext::default();
             let pbp_lines: Vec<String> = sink
                 .events
                 .iter()
-                .map(|ev| render_event_zh(&hdr, ev))
+                .map(|ev| pbp_context.render(&hdr, ev))
                 .collect();
             if let Some(dir) = out_dir {
                 fs::create_dir_all(&dir).expect("mkdir out_dir");

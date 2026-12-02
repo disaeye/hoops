@@ -1,4 +1,4 @@
-use hoops_core::{GameRecordEventPayload, GameRecordEventV1, RuleCode};
+use hoops_core::{GameRecordEventPayload, GameRecordEventV1, PassKind, RuleCode};
 
 use crate::header::Hps1Header;
 
@@ -14,15 +14,36 @@ pub fn format_clock_zh(quarter: u8, ds: u16) -> String {
     format!("{q_str} {mins:02}:{secs:02}.{tenths}")
 }
 
+/// Demark the built-in archetypes only; other players may actually be named Arch.
+fn display_player_name<'a>(player_id: &str, display_name: &'a str) -> &'a str {
+    let built_in = ["bay_p", "bos_p", "den_p", "min_p"].iter().any(|prefix| {
+        matches!(
+            player_id.strip_prefix(*prefix).map(str::as_bytes),
+            Some([b'0', b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+        )
+    });
+    let name = display_name.trim();
+    if built_in {
+        if let Some(prefix) = name.strip_suffix("Arch") {
+            let plain = prefix.trim_end();
+            if !plain.is_empty() && plain.len() < prefix.len() {
+                return plain;
+            }
+        }
+    }
+    name
+}
+
 fn player_label(header: &Hps1Header, roster_idx: u8) -> String {
     if roster_idx as usize >= 30 {
         return format!("#{roster_idx}");
     }
     if let Some(r) = header.lookup_player(roster_idx) {
+        let name = display_player_name(&r.player_id, &r.display_name);
         if r.jersey_number_code == 100 {
-            format!("{}#00", r.display_name)
+            format!("{name}#00")
         } else {
-            format!("{}#{}", r.display_name, r.jersey_number_code)
+            format!("{name}#{}", r.jersey_number_code)
         }
     } else {
         format!("#{roster_idx}")
@@ -81,7 +102,119 @@ fn rule_name_zh(code: u16) -> &'static str {
     }
 }
 
-/// Complete 28-variant Chinese PBP renderer (§10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OobText {
+    Miss,
+    Initial(u8),
+    Final(u8),
+    Revised(u8),
+}
+
+impl OobText {
+    fn text(self) -> String {
+        match self {
+            Self::Miss => "投篮不中，球出界".to_owned(),
+            Self::Initial(side) => {
+                format!("投篮不中，球出界；初判{}获团队篮板并发球", side_label(side))
+            }
+            Self::Final(side) => format!("投篮不中，球出界；{}获团队篮板并发球", side_label(side)),
+            Self::Revised(side) => format!("出界裁决改判：由{}发球", side_label(side)),
+        }
+    }
+}
+
+/// Presentation state for ordered event streams. It never changes event or box score data.
+#[derive(Debug, Default)]
+pub struct PbpZhContext {
+    rebound: Option<(u32, u8)>,
+    miss_out: Option<(u32, u8, u8)>,
+    ruling: Option<(u64, u8)>,
+}
+
+impl PbpZhContext {
+    fn observe(&mut self, ev: &GameRecordEventV1) -> Option<OobText> {
+        let is_oob = |code| code == RuleCode::VIO_OOB as u16;
+        // The V1 engine emits this specific dead-ball defensive team rebound,
+        // then the opposing out-of-bounds violation, then its initial ruling.
+        let rebound = self.rebound.take();
+        let miss_out = self.miss_out.take();
+        match ev.payload {
+            GameRecordEventPayload::ReboundSecured {
+                rebounder_roster_idx: 0xFF,
+                rebound_team,
+                is_offensive: 0,
+                is_deadball_team_reb: 1,
+                scramble_origin: 3,
+                ..
+            } if rebound_team < 2 => self.rebound = Some((ev.tick, rebound_team)),
+            GameRecordEventPayload::ViolationTriggered {
+                offender_roster_idx,
+                team_side,
+                rule_code,
+                ..
+            } if is_oob(rule_code) => {
+                if let Some((tick, side)) =
+                    rebound.filter(|&(tick, side)| tick == ev.tick && team_side == 1 - side)
+                {
+                    self.miss_out = Some((tick, side, offender_roster_idx));
+                    return Some(OobText::Miss);
+                }
+            }
+            GameRecordEventPayload::RefereeInitialCall {
+                ruling_id,
+                offending_side,
+                offender_roster_idx,
+                initial_rule_code,
+            } => {
+                self.ruling = None;
+                if is_oob(initial_rule_code) {
+                    if let Some((_, side, _)) = miss_out.filter(|&(tick, side, roster)| {
+                        tick == ev.tick
+                            && offending_side == 1 - side
+                            && offender_roster_idx == roster
+                    }) {
+                        self.ruling = Some((ruling_id, side));
+                        return Some(OobText::Initial(side));
+                    }
+                }
+            }
+            GameRecordEventPayload::RulingFinalized {
+                ruling_id,
+                final_rule_code,
+                resulting_possession_side,
+                ..
+            } => {
+                if let Some((_, initial_side)) = self.ruling.filter(|&(id, _)| id == ruling_id) {
+                    self.ruling = None;
+                    if is_oob(final_rule_code) && resulting_possession_side < 2 {
+                        return Some(if resulting_possession_side == initial_side {
+                            OobText::Final(initial_side)
+                        } else {
+                            OobText::Revised(resulting_possession_side)
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub fn render(&mut self, header: &Hps1Header, ev: &GameRecordEventV1) -> String {
+        self.observe(ev).map_or_else(
+            || render_event_zh(header, ev),
+            |out| {
+                format!(
+                    "[{}] {}",
+                    format_clock_zh(ev.quarter, ev.game_clock_ds),
+                    out.text()
+                )
+            },
+        )
+    }
+}
+
+/// Render a single event without inferring touching, control or a team rebound.
 pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
     let clk = format_clock_zh(ev.quarter, ev.game_clock_ds);
     let body = match &ev.payload {
@@ -103,7 +236,7 @@ pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
             tapper_roster_idx,
             ..
         } => format!(
-            "{} {} 赢得跳球",
+            "{} {} 率先拨到球",
             side_label(*tip_winner_side),
             player_label(header, *tapper_roster_idx)
         ),
@@ -129,13 +262,13 @@ pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
             is_extra_pass,
             ..
         } => {
-            let kind_str = match *pass_kind {
-                0 => "胸前直传",
-                1 => "击地/手递手传球",
-                2 => "高吊传球",
-                3 => "长传快下",
-                4 => "界外发球",
-                _ => "传球",
+            let kind_str = match PassKind::from_u8(*pass_kind) {
+                Some(PassKind::Chest) => "胸前直传",
+                Some(PassKind::Bounce) => "击地传球",
+                Some(PassKind::Lob) => "高吊传球",
+                Some(PassKind::Outlet) => "长传快下",
+                Some(PassKind::Handoff) => "手递手传球",
+                Some(PassKind::Reserved) | None => "传球",
             };
             format!(
                 "{} {}{}给 {}",
@@ -273,6 +406,8 @@ pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
                     player_label(header, *offender_roster_idx),
                     player_label(header, *stealer_roster_idx)
                 )
+            } else if *turnover_rule_code == RuleCode::NONE as u16 {
+                format!("{} 传球/丢球失误", player_label(header, *offender_roster_idx))
             } else {
                 format!(
                     "{} 失误（{}）",
@@ -281,6 +416,8 @@ pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
                 )
             }
         }
+        GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+            if *rule_code == RuleCode::VIO_OOB as u16 => "球出界".to_owned(),
         GameRecordEventPayload::ViolationTriggered {
             offender_roster_idx,
             rule_code,
@@ -290,6 +427,8 @@ pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
             player_label(header, *offender_roster_idx),
             rule_name_zh(*rule_code)
         ),
+        GameRecordEventPayload::RefereeInitialCall { initial_rule_code, .. }
+            if *initial_rule_code == RuleCode::VIO_OOB as u16 => "裁判鸣哨：球出界".to_owned(),
         GameRecordEventPayload::RefereeInitialCall {
             offending_side,
             offender_roster_idx,
@@ -304,9 +443,11 @@ pub fn render_event_zh(header: &Hps1Header, ev: &GameRecordEventV1) -> String {
         GameRecordEventPayload::ChallengeWindowOpenedRecord {
             ruling_id,
             initial_rule_code,
+            eligible_sides_mask,
             ..
         } => format!(
-            "挑战窗口开启（裁决#{ruling_id}：{}）",
+            "{}（裁决#{ruling_id}：{}）",
+            if *eligible_sides_mask == 0 { "无可挑战方" } else { "可申请挑战，尚未发起" },
             rule_name_zh(*initial_rule_code)
         ),
         GameRecordEventPayload::CoachChallengeRequested { requester, ruling_id, .. } => format!(
@@ -497,6 +638,7 @@ pub struct TacticalPbpNarrator {
     /// Last known possession side, used when a live segment holds no possession event of
     /// its own (e.g. the first segment after the opening tip).
     last_possession_side: Option<u8>,
+    pbp_context: PbpZhContext,
 }
 
 /// How an event affects segmentation: a stoppage event opens (or joins) a dead-ball segment, a
@@ -533,6 +675,7 @@ impl TacticalPbpNarrator {
 
     /// Feed one event; returns the segments that closed with it (0, 1 or 2).
     pub fn push(&mut self, header: &Hps1Header, ev: &GameRecordEventV1) -> Vec<NarrativeSegment> {
+        let oob = self.pbp_context.observe(ev);
         let role = event_role(&ev.payload);
         let mut out = Vec::new();
 
@@ -578,7 +721,11 @@ impl TacticalPbpNarrator {
         });
         c.end_tick = ev.tick;
         c.seqs.push(ev.event_seq);
-        Self::absorb(header, c, ev);
+        if let Some(oob) = oob {
+            c.whistle = Some(oob.text());
+        } else {
+            Self::absorb(header, c, ev);
+        }
 
         // The restart that ends a dead-ball segment belongs to that segment.
         if restart_joins_dead_ball {
@@ -702,6 +849,16 @@ impl TacticalPbpNarrator {
                 ));
             }
             GameRecordEventPayload::RefereeInitialCall {
+                initial_rule_code, ..
+            } if *initial_rule_code == RuleCode::VIO_OOB as u16 => {
+                c.whistle = Some("裁判鸣哨：球出界".to_owned());
+            }
+            GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+                if *rule_code == RuleCode::VIO_OOB as u16 =>
+            {
+                c.whistle.get_or_insert_with(|| "球出界".to_owned());
+            }
+            GameRecordEventPayload::RefereeInitialCall {
                 offending_side,
                 offender_roster_idx,
                 initial_rule_code,
@@ -802,7 +959,7 @@ impl TacticalPbpNarrator {
                     return;
                 }
                 c.whistle = Some(format!(
-                    "跳球：{} {} 赢得球权",
+                    "跳球：{} {} 率先拨到球",
                     side_label(*tip_winner_side),
                     player_label(header, *tapper_roster_idx)
                 ));
