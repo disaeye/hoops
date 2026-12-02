@@ -1,7 +1,6 @@
 # Hoops 篮球比赛模拟引擎 — 系统架构规范
 
-> 当前已实现系统架构说明。
-> 冻结线协议、WASM ABI 与归档格式详见 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)；已知代码缺陷与校准跟踪见 [CODE_ISSUES.md](CODE_ISSUES.md)；演进目标与纵向切片见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md)。
+> 冻结线协议、WASM ABI 与归档格式详见 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)；当前未解决代码问题与校准偏差见 [CODE_ISSUES.md](CODE_ISSUES.md)。
 
 ---
 
@@ -87,12 +86,12 @@ Hoops 是一个**确定性 10 Hz（0.1 s/tick）纯整数/浮点可重现篮球�
 ### 4.2 行为决策与球场定位
 
 - **持球候选动作（[`CandidateAction`](../crates/hoops-core/src/tactics/mod.rs)）**：包含 7 个有序变体：`Hold = 0`、`Pass { target_slot, receiver_cid } = 1`、`Shoot = 2`、`Drive { corridor } = 3`、`Pivot { dir_idx } = 4`、`FollowPlay = 5`、`PumpFake = 6`（较早文档常遗漏 `PumpFake`）。
-- **无球跑位与界外制动**：结合场内/场外双层边界模型、制动包络预留与起跳前落地预测抑制越界；详情及实测数据见 [COURT_NAVIGATION.md](COURT_NAVIGATION.md)。
+- **无球跑位与界外制动**：结合场内/场外双层边界模型、制动包络预留与起跳前落地预测抑制越界；支持快攻跑道锁定（`TransitionLanes`）、半场入场交接与进攻三秒优先退区保护。
 - **协防三角（`compute_help_triangle`）**：综合球—人—筐位置与射手三分威慑阈值（如 `T_3PT_REFERENCE = 0.75`）分配弱侧 low-man 与轮转追防；与实测校准之间的行为差距记录在 [CODE_ISSUES.md](CODE_ISSUES.md) `ISS-008`。
 
 ### 4.3 物理子系统与两阶段裁判引擎
 
-- **物理层**：采用扫掠连续碰撞检测（Swept CCD）与聚簇投影缓解穿模，包含垂直起跳 `z / vz` 动力学、投篮弹道/触筐/篮板落点与传球飞行走廊检测（`PassKind` 编码细节问题见 `ISS-002`）。
+- **物理层**：采用扫掠连续碰撞检测（Swept CCD）与聚簇投影缓解穿模，包含垂直起跳 `z / vz` 动力学、投篮弹道（区分常规跳投、扣篮与短板打板上篮）/触筐/篮板落点，以及传球飞行走廊检测（`PassKind` 线协议编码见 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)）。
 - **规则与裁判（[`rules_commit.rs`](../crates/hoops-core/src/engine/rules_commit.rs)）**：支持 `RuleCode::COUNT = 38` 项冻结规则码（`0x0000..=0x0025`）。裁判判罚采用 **初判（`RefereeInitialCall`）→ 可选挑战窗口（`ChallengeWindowOpenedRecord`）→ 提交点（`RulingFinalized` / `ScoringEventAmended`）** 的两阶段设计，使教练请求、超时扣减与回表恢复可精确重现。
 
 ---

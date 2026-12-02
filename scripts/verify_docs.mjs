@@ -29,7 +29,16 @@ function extractRelativeLinks(md) {
 }
 
 // 1. Deleted legacy docs must stay gone and unreferenced
-for (const retired of ['BASELINE_HANDOFF.md', 'IMPLEMENTATION_PLAN.md']) {
+for (const retired of [
+  'BASELINE_HANDOFF.md',
+  'IMPLEMENTATION_PLAN.md',
+  'BASKETBALL_CAPABILITIES.md',
+  'COURT_NAVIGATION.md',
+  'FILMROOM_FIX_PLAN.md',
+  'FILMROOM_REGRESSION.md',
+  'FIX_PLAN.md',
+  'ROOT_CAUSE_ISS-012.md',
+]) {
   const retiredPath = path.join(DOCS_DIR, retired);
   assert.equal(fs.existsSync(retiredPath), false, `Retired doc must not exist: docs/${retired}`);
   for (const entry of fs.readdirSync(DOCS_DIR)) {
