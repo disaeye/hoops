@@ -395,10 +395,10 @@ impl Default for ContactPairs {
 
 impl ContactPairs {
     #[inline]
-    fn push(&mut self, pair: (u8, u8)) {
-        // A pair can remain touching across several TOI passes; evaluate its foul
-        // candidate once per simulation tick, not once per sub-pass.
-        if self.as_slice().contains(&pair) {
+    pub(crate) fn push(&mut self, pair: (u8, u8)) {
+        // CCD and the shoulder-contact path can report the same unordered pair.
+        // Keep the first orientation, but evaluate each pair only once per tick.
+        if self.as_slice().contains(&pair) || self.as_slice().contains(&(pair.1, pair.0)) {
             return;
         }
         assert!(

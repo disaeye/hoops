@@ -597,6 +597,7 @@ impl SimulationEngine {
         self.state.active_drive_corridor = 0;
         self.state.play_screen_contact_ds = [0, 0];
         self.state.transition_window_ds = [0, 0];
+        self.state.transition_lanes = None;
         self.state.ball.last_passer_roster_idx = None;
         self.state.ball.last_pass_completed_tick = 0;
         self.state.screen_ready_ticks = [0, 0];

@@ -2373,6 +2373,106 @@ fn free_throw_rebound_starts_game_clock_and_three_tenths_at_first_control() {
     }
 }
 
+fn step_perimeter_scramble(
+    ball_offset_m: f64,
+    ball_z_m: f64,
+    ball_vx_m_s: f64,
+    loose_pass: bool,
+    scramble_ticks: u8,
+) -> (SimulationEngine, VecSimSink, u8) {
+    let spec = make_init_spec_with_ruleset(312, RuleSet::nba_default(), "h", "a", 12);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    engine.teams[0].tactics.orb_crash_count = 0;
+    engine.state.game_phase = GamePhase::ReboundScramble;
+    engine.state.possession_side = Some(CommandSide::Home);
+    let rebounder = engine.state.team_states[0].active_lineup_slots[2];
+    engine.state.scramble_origin = Some(if loose_pass {
+        ScrambleOrigin::FromLoosePass {
+            prior_offense: CommandSide::Home,
+            passer_roster_idx: engine.state.team_states[0].active_lineup_slots[0],
+        }
+    } else {
+        ScrambleOrigin::FromRimContact {
+            prior_offense: CommandSide::Home,
+        }
+    });
+    engine.state.scramble_ticks = scramble_ticks;
+    engine.state.ball.ball_state = BallState::Loose;
+    engine.state.ball.owner_slot = None;
+    engine.tunables.rebound_tip_continue_prob = 0.0;
+    set_clocks_exact_ds(&mut engine.state, 600, Some(100));
+    engine.state.game_clock_running = true;
+    engine.state.shot_clock_running = true;
+
+    // Slot 2 is already exactly at its non-crasher balance point.
+    let balance_x = engine.geom.rim_xy(1.0).0 - 6.5;
+    let balance_y = 1.3;
+    engine.state.ball.position_m = [balance_x + ball_offset_m, balance_y, ball_z_m];
+    engine.state.ball.velocity_m_s = [ball_vx_m_s, 0.0, -0.4];
+    for (team, state) in engine.state.team_states.iter().enumerate() {
+        for (slot, &id) in state.active_lineup_slots.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(id)];
+            (p.x_m, p.y_m) = if id == rebounder {
+                (balance_x, balance_y)
+            } else {
+                (
+                    -10.0 + slot as f64 * 2.0,
+                    if team == 0 { -5.0 } else { 5.0 },
+                )
+            };
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.z_m = 0.0;
+            p.vz_m_s = 0.0;
+            p.action_state = PlayerActionState::Idle;
+            p.action_timer_ds = 0;
+        }
+    }
+    assert!(matches!(
+        engine.step(&mut sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    (engine, sink, rebounder)
+}
+
+#[test]
+fn rebound_jump_depends_on_ball_reach_not_perimeter_balance_point() {
+    for (offset, z, vx, loose_pass, should_jump) in [
+        (6.5, 2.85, 0.0, false, false), // stationary at balance; ball by the rim
+        (0.5, 2.85, 0.0, false, true),  // near descending ball
+        (2.6, 2.85, -4.0, false, true), // long carom reaches the perimeter
+        (0.5, 5.0, 0.0, false, false),  // overhead but out of reach
+        (0.5, 2.85, 0.0, true, false),  // loose pass, not a rebound jump
+    ] {
+        let (engine, _, id) = step_perimeter_scramble(offset, z, vx, loose_pass, 0);
+        let player = &engine.state.players[usize::from(id)];
+        assert_eq!(
+            player.vz_m_s > 0.0,
+            should_jump,
+            "offset={offset} z={z} vx={vx} loose_pass={loose_pass}"
+        );
+        assert_eq!(
+            player.action_state == PlayerActionState::ReboundJump,
+            should_jump
+        );
+    }
+}
+
+#[test]
+fn perimeter_player_recovers_low_carom_without_jumping() {
+    let (engine, sink, id) = step_perimeter_scramble(0.25, 0.35, 0.0, false, 3);
+    assert_eq!(engine.state.ball.owner_slot, Some(2));
+    let p = &engine.state.players[usize::from(id)];
+    assert_eq!(p.vz_m_s, 0.0);
+    assert_ne!(p.action_state, PlayerActionState::ReboundJump);
+    assert!(sink.events.iter().any(|event| matches!(
+        event.payload,
+        GameRecordEventPayload::ReboundSecured { rebounder_roster_idx, .. }
+            if rebounder_roster_idx == id
+    )));
+}
+
 #[test]
 fn missed_shot_oob_after_long_scramble_is_team_rebound_not_turnover() {
     let spec = make_init_spec_with_ruleset(311, RuleSet::nba_default(), "h", "a", 12);
@@ -3766,4 +3866,139 @@ fn field_goal_windup_keeps_ball_held_and_honors_both_horns() {
         }
     }
     assert!(released, "固定种子的比赛必须产生一次完成前摇的出手");
+}
+
+#[test]
+fn backcourt_to_frontcourt_pass_grazing_midcourt_does_not_flip_frontcourt_before_catch() {
+    let spec = make_init_spec_with_ruleset(120, RuleSet::nba_default(), "h", "a", 12);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    engine.state.game_phase = GamePhase::LiveBall;
+    engine.state.possession_side = Some(CommandSide::Home);
+    engine.state.ball_in_frontcourt = false;
+    engine.state.q1_game_clock_ever_started = true;
+    engine.state.game_clock_running = true;
+    engine.state.shot_clock_running = true;
+    set_clocks_exact_ds(&mut engine.state, 6000, Some(220));
+    engine.state.ball.last_team_control_side = Some(CommandSide::Home);
+    engine.state.ball.ball_state = BallState::PassFlight;
+    engine.state.ball.owner_slot = None;
+
+    let passer_r = engine.state.team_states[0].active_lineup_slots[0];
+    let recv_r = engine.state.team_states[0].active_lineup_slots[1];
+    for r in 0..30usize {
+        let p = &mut engine.state.players[r];
+        p.vx_m_s = 0.0;
+        p.vy_m_s = 0.0;
+        p.z_m = 0.0;
+        p.vz_m_s = 0.0;
+        if r == usize::from(passer_r) {
+            p.x_m = -2.0;
+            p.y_m = 0.0;
+            p.facing_rad = 0.0;
+        } else if r == usize::from(recv_r) {
+            p.x_m = 0.45;
+            p.y_m = 0.0;
+            p.facing_rad = 0.0;
+        } else {
+            p.x_m = if r < 15 { -8.0 } else { 10.0 };
+            p.y_m = ((r % 5) as f64 - 2.0) * 2.5;
+        }
+    }
+    engine.state.ball.position_m = [-0.53, 0.0, 1.25];
+    engine.state.ball.pass_ctx = Some(PassFlightContext {
+        passer_slot: 0,
+        target_slot: 1,
+        pass_kind: 0,
+        is_extra_pass: false,
+        will_bobble: false,
+        intercepted_by: None,
+        start_pos_m: [-2.0, 0.0, 1.25],
+        target_pos_m: [0.45, 0.0, 1.25],
+        ticks_elapsed: 3,
+        total_flight_ticks: 5,
+    });
+
+    // Tick while airborne grazing midcourt (-0.04 m): ball_in_frontcourt must stay false until catch
+    let status = engine.step(&mut sink);
+    assert!(matches!(status, StepStatus::TickCompleted { .. }));
+    assert!(
+        !engine.state.ball_in_frontcourt,
+        "airborne pass must not prematurely establish frontcourt control"
+    );
+
+    // Tick to catch in frontcourt: establishes frontcourt cleanly with zero VIO_BACKCOURT
+    let status2 = engine.step(&mut sink);
+    assert!(matches!(status2, StepStatus::TickCompleted { .. }));
+    assert!(
+        engine.state.ball_in_frontcourt,
+        "expected catch in frontcourt; recv=({:.2},{:.2}), ball={:?}, events={:?}",
+        engine.state.players[usize::from(recv_r)].x_m,
+        engine.state.players[usize::from(recv_r)].y_m,
+        engine.state.ball,
+        sink.events
+    );
+    assert!(!sink.events.iter().any(|e| matches!(
+        e.payload,
+        GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+            if rule_code == RuleCode::VIO_BACKCOURT as u16
+    )));
+}
+
+#[test]
+fn ball_handler_in_paint_early_in_shot_clock_clears_before_three_seconds() {
+    let spec = make_init_spec_with_ruleset(119, RuleSet::nba_default(), "h", "a", 12);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    engine.state.game_phase = GamePhase::LiveBall;
+    engine.state.possession_side = Some(CommandSide::Home);
+    engine.state.ball_in_frontcourt = true;
+    engine.state.game_clock_running = true;
+    engine.state.shot_clock_running = true;
+    set_clocks_exact_ds(&mut engine.state, 6000, Some(220));
+    engine.state.ball.ball_state = BallState::Held;
+    engine.state.ball.owner_slot = Some(0);
+    engine.state.ball.last_team_control_side = Some(CommandSide::Home);
+
+    let hr = engine.state.team_states[0].active_lineup_slots[0];
+    for pos in 0..5 {
+        let r = engine.state.team_states[0].active_lineup_slots[pos];
+        let p = &mut engine.state.players[usize::from(r)];
+        p.vx_m_s = 0.0;
+        p.vy_m_s = 0.0;
+        p.z_m = 0.0;
+        p.vz_m_s = 0.0;
+        if r == hr {
+            p.x_m = 9.8;
+            p.y_m = 1.0;
+            p.paint_timer_ds = 17;
+            p.facing_rad = 0.0;
+            p.footwork = FootworkRecord::default();
+            p.footwork.dribble_status = DribbleStatus::Dribbling;
+            p.feet_set_ticks = 10;
+        } else {
+            p.x_m = 5.5;
+            p.y_m = ((pos as f64) - 2.0) * 3.0;
+        }
+        let dr = engine.state.team_states[1].active_lineup_slots[pos];
+        let dp = &mut engine.state.players[usize::from(dr)];
+        dp.x_m = 12.2;
+        dp.y_m = ((pos as f64) - 2.0) * 2.2;
+        dp.vx_m_s = 0.0;
+        dp.vy_m_s = 0.0;
+    }
+    engine.state.ball.position_m = [10.0, 1.0, 1.1];
+
+    let mut cmds = Vec::new();
+    for _ in 0..20 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+        assert!(
+            !sink.events.iter().any(|e| matches!(
+                e.payload,
+                GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+                    if rule_code == RuleCode::VIO_OFF_3S as u16
+            )),
+            "handler should shoot, pass, or exit the paint before VIO_OFF_3S"
+        );
+    }
 }

@@ -1,5 +1,8 @@
 //! Hoops deterministic 10 Hz basketball simulation core (zero-IO, wasm32-compatible).
 
+#[cfg(test)]
+extern crate self as hoops_core;
+
 pub mod canonical_le_bytes;
 pub mod engine;
 pub mod hash;

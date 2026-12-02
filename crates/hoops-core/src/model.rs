@@ -42,6 +42,23 @@ pub struct PnrAuditEvent {
     pub big_forced_iso: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayHandoffMode {
+    Continue,
+    ShortReset,
+    Release,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayHandoffAudit {
+    pub from_phase: u8,
+    pub to_phase: u8,
+    pub handler_roster: u8,
+    pub handler_role: Option<u8>,
+    pub mode: PlayHandoffMode,
+    pub outlet_slot: Option<u8>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AuditGroundTruthRecord {
     pub tick: u32,
@@ -49,6 +66,7 @@ pub struct AuditGroundTruthRecord {
     pub ccd_sub_segments: Vec<CcdSubSegment>,
     pub shots: Vec<ShotAuditSample>,
     pub pnr_events: Vec<PnrAuditEvent>,
+    pub play_handoff: Option<PlayHandoffAudit>,
     pub fiba_def_paint_gt_3s_legal: u32,
     pub spacing_min_dist_m: Option<f64>,
     pub wing_def_dist_m: Option<f64>,
@@ -64,6 +82,7 @@ impl AuditGroundTruthRecord {
         self.ccd_sub_segments.clear();
         self.shots.clear();
         self.pnr_events.clear();
+        self.play_handoff = None;
         self.fiba_def_paint_gt_3s_legal = 0;
         self.spacing_min_dist_m = None;
         self.wing_def_dist_m = None;

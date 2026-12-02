@@ -1,6 +1,6 @@
 //! Own-side coach sidecar (P2.2, ARCH §10.5): a fixed 45-byte little-endian record with zero
 //! padding, emitted every tick for each side and delivered only to that side's authenticated
-//! coach. It carries the own handler's last decision (best action, EPV, top-2 pass candidates
+//! coach. It carries the current own handler's last valid decision (action, EPV, top-2 pass candidates
 //! with intercept risk) plus own-team state; it never reads the opponent's private plan.
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 
@@ -15,12 +15,14 @@ pub struct SelfCoachFrameSidecar {
     pub side: u8,
     /// Own ball handler's team-local slot, or -1.
     pub handler_slot: i8,
-    /// `CandidateAction::order_key().0` of the last decision (0 Hold .. 6 PumpFake), 0xFF none.
+    /// `CandidateAction::order_key().0` for the current continuous holder (0 Hold .. 6 PumpFake), 0xFF none.
     pub decision_action: u8,
     pub handler_epv_centi: i16,
+    /// Global court slot: home 0–4, away 5–9, 0xFF none.
     pub pass1_slot: u8,
     pub pass1_value_centi: i16,
     pub pass1_intercept_permille: u16,
+    /// Same global slot convention as `pass1_slot`.
     pub pass2_slot: u8,
     pub pass2_value_centi: i16,
     pub pass2_intercept_permille: u16,
@@ -69,6 +71,18 @@ impl SelfCoachFrameSidecar {
             side,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn clear_decision(&mut self) {
+        self.decision_action = SELF_COACH_NONE;
+        self.handler_epv_centi = 0;
+        self.pass1_slot = SELF_COACH_NONE;
+        self.pass1_value_centi = 0;
+        self.pass1_intercept_permille = 0;
+        self.pass2_slot = SELF_COACH_NONE;
+        self.pass2_value_centi = 0;
+        self.pass2_intercept_permille = 0;
+        self.decision_tick = 0;
     }
 
     pub fn write_le(&self, out: &mut Vec<u8>) {

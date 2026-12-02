@@ -1613,6 +1613,63 @@ impl CanonicalLeBytes for TeamRuntimeState {
 }
 
 /// Complete 7-category deterministic `GameState` (§2.3 / §2.4).
+/// One live fast break's lane permutation, bound to the lineup and possession.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransitionLanes {
+    pub possession_id: u32,
+    pub side: u8,
+    pub lineup: [u8; 5],
+    /// 0–3: perimeter/trailer lanes, 4: rim runner, 5: handler, 0xFF: vacant.
+    pub lanes: [u8; 5],
+    pub rim_y_positive: bool,
+}
+
+impl CanonicalLeBytes for TransitionLanes {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.possession_id.write_canonical_le(out);
+        self.side.write_canonical_le(out);
+        self.lineup.write_canonical_le(out);
+        self.lanes.write_canonical_le(out);
+        self.rim_y_positive.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let plan = Self {
+            possession_id: u32::read_canonical_le(reader)?,
+            side: u8::read_canonical_le(reader)?,
+            lineup: <[u8; 5]>::read_canonical_le(reader)?,
+            lanes: <[u8; 5]>::read_canonical_le(reader)?,
+            rim_y_positive: bool::read_canonical_le(reader)?,
+        };
+        let mut seen = 0u8;
+        for (roster, lane) in plan.lineup.into_iter().zip(plan.lanes) {
+            if roster == 0xff && lane == 0xff {
+                continue;
+            }
+            if plan.side > 1
+                || roster >= 30
+                || roster / 15 != plan.side
+                || lane > 5
+                || seen & (1 << lane) != 0
+            {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "TransitionLanes",
+                });
+            }
+            seen |= 1 << lane;
+        }
+        if seen & (1 << 5) == 0 {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "TransitionLanes.handler",
+            });
+        }
+        Ok(plan)
+    }
+}
+
+// Extension after the old payload, absent on historical checkpoints (including mid-break).
+const TRANSITION_STATE_TAG: &[u8; 4] = b"TRL1";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GameState {
     // 1. Clocks & Global Counters
@@ -1689,6 +1746,8 @@ pub struct GameState {
     pub active_drive_corridor: u8,
     pub play_screen_contact_ds: [u8; 2],
     pub transition_window_ds: [u8; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_lanes: Option<TransitionLanes>,
     pub shot_sub_stage: u8,
     pub shot_stage_ticks: u8,
     pub shot_gc_expired_pending: bool,
@@ -1727,14 +1786,39 @@ pub struct GameState {
 impl CanonicalLeBytes for GameState {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
         self.write_fields(out, true);
+        self.write_transition_extension(out);
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Self::read_canonical_le_with_new_fields(reader, true)
+        let mut state = Self::read_canonical_le_with_new_fields(reader, true)?;
+        state.read_transition_extension(reader)?;
+        Ok(state)
     }
 }
 
 impl GameState {
+    fn write_transition_extension(&self, out: &mut Vec<u8>) {
+        if let Some(plan) = &self.transition_lanes {
+            out.extend_from_slice(TRANSITION_STATE_TAG);
+            plan.write_canonical_le(out);
+        }
+    }
+
+    fn read_transition_extension(
+        &mut self,
+        reader: &mut CanonicalReader<'_>,
+    ) -> Result<(), DecodeError> {
+        if reader.remaining() > 0 {
+            if reader.read_bytes(TRANSITION_STATE_TAG.len())? != TRANSITION_STATE_TAG {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "TransitionLanes.tag",
+                });
+            }
+            self.transition_lanes = Some(TransitionLanes::read_canonical_le(reader)?);
+        }
+        Ok(())
+    }
+
     /// Write the game state, optionally including the V2 per-player and per-ball
     /// physics fields that revision 1 payloads do not carry.
     fn write_fields(&self, out: &mut Vec<u8>, include_new_fields: bool) {
@@ -1924,6 +2008,7 @@ impl GameState {
             active_drive_corridor: u8::read_canonical_le(reader)?,
             play_screen_contact_ds: <[u8; 2]>::read_canonical_le(reader)?,
             transition_window_ds: <[u8; 2]>::read_canonical_le(reader)?,
+            transition_lanes: None,
             shot_sub_stage: u8::read_canonical_le(reader)?,
             shot_stage_ticks: u8::read_canonical_le(reader)?,
             shot_gc_expired_pending: bool::read_canonical_le(reader)?,
@@ -2010,15 +2095,20 @@ pub struct EngineCheckpointSnapshotV2 {
 
 impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.state.write_canonical_le(out);
+        self.state.write_fields(out, true);
         self.prev_rolling_hash.write_canonical_le(out);
         self.current_tick_events.write_canonical_le(out);
+        self.state.write_transition_extension(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let mut state = GameState::read_canonical_le_with_new_fields(reader, true)?;
+        let prev_rolling_hash = <[u8; 32]>::read_canonical_le(reader)?;
+        let current_tick_events = Vec::<GameRecordEventV1>::read_canonical_le(reader)?;
+        state.read_transition_extension(reader)?;
         Ok(Self {
-            state: GameState::read_canonical_le_with_new_fields(reader, true)?,
-            prev_rolling_hash: <[u8; 32]>::read_canonical_le(reader)?,
-            current_tick_events: Vec::<GameRecordEventV1>::read_canonical_le(reader)?,
+            state,
+            prev_rolling_hash,
+            current_tick_events,
         })
     }
 }

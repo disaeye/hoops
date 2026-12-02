@@ -505,11 +505,21 @@ impl SimulationEngine {
                 actor_by_slot[a.slot] = i;
             }
         }
+        self.body_screen_contacts = [0; 10];
+        self.moving_screen_attempt = [false; 10];
+        for actor in actors.iter() {
+            let r = self.state.team_states[actor.slot / 5].active_lineup_slots[actor.slot % 5];
+            if r != ROSTER_IDX_NONE
+                && self.state.players[usize::from(r)].action_state == PlayerActionState::SetScreen
+            {
+                self.moving_screen_attempt[actor.slot] = libm::hypot(actor.vx, actor.vy) > 0.75;
+            }
+        }
         self.apply_physical_body_contact_mechanics(&actor_by_slot, actors);
         // Audit trajectories are opt-in diagnostics; normal engine ticks must not push
         // per-CCD segment vectors into the audit sink.
         self.transient_contact_closing_m_s = [0.0; 10];
-        let contact_pairs = run_swept_ccd_step(
+        let mut contact_pairs = run_swept_ccd_step(
             actors,
             0.1,
             self.state.sim_tick,
@@ -517,6 +527,13 @@ impl SimulationEngine {
             &mut self.pending_audit,
             &mut self.transient_contact_closing_m_s,
         );
+        for (s, bits) in self.body_screen_contacts.into_iter().enumerate() {
+            for d in 0..5 {
+                if bits & (1 << d) != 0 {
+                    contact_pairs.push((s as u8, ((1 - s / 5) * 5 + d) as u8));
+                }
+            }
+        }
         for a in actors.iter() {
             let team_idx = a.slot / 5;
             let p_pos = a.slot % 5;
@@ -650,6 +667,11 @@ impl SimulationEngine {
                     let (tx, ty) = (-ny, nx);
                     let tangent = actors[runner].vx * tx + actors[runner].vy * ty;
                     let normal = actors[runner].vx * nx * sign + actors[runner].vy * ny * sign;
+                    if normal < -0.05 {
+                        let (setter_slot, defender_slot) =
+                            if a_hits_screen { (sa, sb) } else { (sb, sa) };
+                        self.body_screen_contacts[setter_slot] |= 1 << (defender_slot % 5);
+                    }
                     let slide = tangent * (0.65 + 0.35 * navigation);
                     let rebound = normal.max(0.0) + (-normal).max(0.0) * (0.08 + 0.15 * setting);
                     actors[runner].vx = tx * slide + nx * rebound * sign;
@@ -956,6 +978,7 @@ impl SimulationEngine {
             None,
             None,
             &[false; 5],
+            &[false; 5],
             &off_caps,
             &off_navigation,
             &mut actors[..actor_count],
@@ -973,7 +996,14 @@ impl SimulationEngine {
         self.tick_player_action_timers();
         let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
         let rim_xy = self.geom.rim_xy(attack_dir);
-        let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
+        let ball_pos = self.state.ball.position_m;
+        let ball_velocity = self.state.ball.velocity_m_s;
+        let ball_xy = (ball_pos[0], ball_pos[1]);
+        let can_jump_for_rebound = !during_shot_flight
+            && !matches!(
+                self.state.scramble_origin,
+                Some(ScrambleOrigin::FromLoosePass { .. })
+            );
         let nav_b = self.geom.inbounds_nav_bounds(0.45);
         let stop_bounds = self
             .geom
@@ -1095,7 +1125,7 @@ impl SimulationEngine {
                     max_acc,
                     &profile,
                 );
-                let dist = Self::steer_player_velocity(
+                let dist_to_nav_target = Self::steer_player_velocity(
                     &mut self.state.players[r as usize],
                     tx - px,
                     ty - py,
@@ -1129,15 +1159,21 @@ impl SimulationEngine {
                             | PlayerActionState::ContestJump
                     )
                 {
-                    p.action_state = if !during_shot_flight && dist < 1.8 {
-                        if p.z_m <= 0.01 && self.state.ball.position_m[2] > 1.75 {
-                            let vert = f64::from(snap.attributes[AttrIdx::Vertical]);
-                            p.vz_m_s = 2.1 + (vert / 99.0) * 1.1;
-                        }
+                    let vert = f64::from(snap.attributes[AttrIdx::Vertical]);
+                    let jump_vz = 2.1 + (vert / 99.0) * 1.1;
+                    p.action_state = if can_jump_for_rebound
+                        && rebound_jump_can_reach(
+                            p,
+                            ball_pos,
+                            ball_velocity,
+                            snap.physical.standing_reach_cm / 100.0,
+                            jump_vz,
+                        ) {
+                        p.vz_m_s = jump_vz;
                         PlayerActionState::ReboundJump
-                    } else if !is_off && dist < 2.2 {
+                    } else if !is_off && dist_to_nav_target < 2.2 {
                         PlayerActionState::BoxOut
-                    } else if dist > 0.6 {
+                    } else if dist_to_nav_target > 0.6 {
                         PlayerActionState::Jog
                     } else {
                         PlayerActionState::Idle
@@ -1169,6 +1205,36 @@ impl SimulationEngine {
         let _ = self.run_ccd_on_actors(&mut actors[..actor_count]);
         Ok(())
     }
+}
+
+/// Short descending-ball forecast, independent of the navigation target.
+/// A perimeter safety may still contest a long carom that reaches their lane.
+fn rebound_jump_can_reach(
+    player: &PlayerRuntimeState,
+    ball: [f64; 3],
+    ball_velocity: [f64; 3],
+    standing_reach_m: f64,
+    jump_vz: f64,
+) -> bool {
+    const MIN_JUMP_BALL_HEIGHT_M: f64 = 1.75;
+    const REBOUND_REACH_M: f64 = 1.8;
+    if ball[2] <= MIN_JUMP_BALL_HEIGHT_M {
+        return false;
+    }
+    [0.1, 0.2, 0.3].into_iter().any(|dt| {
+        let gravity_drop = 0.5 * GRAVITY_M_S2 * dt * dt;
+        let ball_z = ball[2] + ball_velocity[2] * dt - gravity_drop;
+        let jump_height = jump_vz * dt - gravity_drop;
+        if ball_velocity[2] - GRAVITY_M_S2 * dt > 0.0
+            || ball_z <= MIN_JUMP_BALL_HEIGHT_M
+            || ball_z > standing_reach_m + jump_height + BALL_RADIUS_M
+        {
+            return false;
+        }
+        let dx = ball[0] - player.x_m + (ball_velocity[0] - player.vx_m_s) * dt;
+        let dy = ball[1] - player.y_m + (ball_velocity[1] - player.vy_m_s) * dt;
+        dx * dx + dy * dy < REBOUND_REACH_M * REBOUND_REACH_M
+    })
 }
 
 #[inline]

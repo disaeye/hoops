@@ -1,5 +1,6 @@
 use super::projectile::{advance_exact, time_to_land, MAX_SUBSTEPS_PER_TICK, TERMINAL_SUBSTEP_S};
 use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2, RIM_RADIUS_M};
+use crate::resolve::ShotForm;
 use crate::wire_schema_v1::{BackboardContact, IntendedOutcomeClass};
 
 const BOARD_DEPTH_M: f64 = 0.38;
@@ -99,6 +100,103 @@ impl ShotBasket {
             }
         }
         super::direct_chance_to_score(pos, vel, self.rim_xy, self.rim_z)
+    }
+
+    /// Preserve the ordinary jumper family; finish at a separate layup or dunk window.
+    pub(crate) fn launch_field_goal(
+        self,
+        from: [f64; 3],
+        outcome: IntendedOutcomeClass,
+        form: ShotForm,
+    ) -> [f64; 3] {
+        let d = libm::hypot(self.rim_xy.0 - from[0], self.rim_xy.1 - from[1]);
+        match form {
+            ShotForm::Dunk => {
+                let direction = if d > 1.0e-6 {
+                    ((from[0] - self.rim_xy.0) / d, (from[1] - self.rim_xy.1) / d)
+                } else {
+                    (-self.attack_dir, 0.0)
+                };
+                let edge = match outcome {
+                    IntendedOutcomeClass::RimOut => {
+                        RIM_RADIUS_M - BALL_RADIUS_M - RIM_TUBE_RADIUS_M + 0.026
+                    }
+                    IntendedOutcomeClass::Airball => 0.43,
+                    _ => 0.0,
+                };
+                let vz: f64 = -1.60;
+                let fall = (from[2] - self.rim_z).max(0.02);
+                let time = (vz + libm::sqrt(vz * vz + 2.0 * GRAVITY_M_S2 * fall)) / GRAVITY_M_S2;
+                return [
+                    (self.rim_xy.0 + edge * direction.0 - from[0]) / time,
+                    (self.rim_xy.1 + edge * direction.1 - from[1]) / time,
+                    vz,
+                ];
+            }
+            ShotForm::Layup
+                if matches!(
+                    outcome,
+                    IntendedOutcomeClass::BankMake | IntendedOutcomeClass::BankMiss
+                ) =>
+            {
+                if let Some(vel) = self.layup_bank_velocity(from, outcome, d) {
+                    return vel;
+                }
+            }
+            _ => {}
+        }
+        // Outside the measured glass window, retain the original release timing.
+        // Do not alter all ordinary layups to fit the bank or dunk geometry.
+        let flight_s = if d <= 1.3 {
+            0.32
+        } else if d <= 2.3 {
+            0.52 + 0.04 * d
+        } else {
+            (0.68 + 0.082 * d).clamp(0.75, 1.42)
+        };
+        self.launch_velocity(from, outcome, flight_s)
+    }
+
+    fn layup_bank_velocity(
+        self,
+        from: [f64; 3],
+        outcome: IntendedOutcomeClass,
+        distance: f64,
+    ) -> Option<[f64; 3]> {
+        let board = self.board_contact_x();
+        let front = (board - from[0]) * self.attack_dir;
+        if front < 0.16 || (from[1] - self.rim_xy.1).abs() > 1.65 {
+            return None;
+        }
+        let finish_offset = if outcome == IntendedOutcomeClass::BankMiss {
+            0.19
+        } else {
+            0.0
+        };
+        let goal_x = self.rim_xy.0 + self.attack_dir * finish_offset;
+        let virtual_x = board + (board - goal_x) / BOARD_RESTITUTION;
+        // Solve the shortest gravity arc that still finds the glass above the
+        // cylinder; use the existing reflection coefficient and scoring plane.
+        for time in [0.58, 0.64, 0.70, 0.76].map(|t| t + 0.018 * distance) {
+            let vel = [
+                (virtual_x - from[0]) / time,
+                (self.rim_xy.1 - from[1]) / time,
+                (self.rim_z - from[2]) / time + 0.5 * GRAVITY_M_S2 * time,
+            ];
+            let Some(t) = self.board_impact_time(from, vel) else {
+                continue;
+            };
+            let y = from[1] + vel[1] * t;
+            let z = from[2] + vel[2] * t - 0.5 * GRAVITY_M_S2 * t * t;
+            if (y - self.rim_xy.1).abs() <= 0.67
+                && (0.16..=0.58).contains(&(z - self.rim_z))
+                && -(vel[2] - GRAVITY_M_S2 * time)
+                    >= 0.90 * libm::hypot(vel[0] * BOARD_RESTITUTION, vel[1])
+            {
+                return Some(vel);
+            }
+        }
+        None
     }
 
     pub fn launch_velocity(
@@ -407,6 +505,66 @@ pub(crate) fn hand_contact_time(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_goal_arcs_use_physical_rim_plane_and_bank() {
+        for dir in [-1.0, 1.0] {
+            let basket = ShotBasket {
+                rim_xy: (12.7 * dir, 0.0),
+                rim_z: 3.048,
+                attack_dir: dir,
+            };
+            for (form, from, outcome, max_t, apex_range, bank) in [
+                (
+                    ShotForm::Jumper,
+                    [5.55 * dir, 1.2, 2.84],
+                    IntendedOutcomeClass::Swish,
+                    1.42,
+                    4.3..5.4,
+                    false,
+                ),
+                (
+                    ShotForm::Layup,
+                    [11.05 * dir, 0.93, 2.82],
+                    IntendedOutcomeClass::BankMake,
+                    0.82,
+                    3.16..3.85,
+                    true,
+                ),
+                (
+                    ShotForm::Dunk,
+                    [12.40 * dir, 0.11, 3.38],
+                    IntendedOutcomeClass::Swish,
+                    0.25,
+                    3.37..3.39,
+                    false,
+                ),
+            ] {
+                let mut p = from;
+                let mut v = basket.launch_field_goal(from, outcome, form);
+                let apex = from[2] + v[2].max(0.0).powi(2) / (2.0 * GRAVITY_M_S2);
+                assert!(apex_range.contains(&apex), "{form:?} apex {apex}");
+                let mut time = 0.0;
+                let mut board = false;
+                let mut rim = false;
+                let mut terminal = ShotTerminal::InFlight;
+                for _ in 0..16 {
+                    let step = basket.advance(&mut p, &mut v, rim);
+                    time += step.elapsed_s;
+                    board |= step.board != BackboardContact::None;
+                    rim |= step.rim_touched;
+                    terminal = step.terminal;
+                    if terminal != ShotTerminal::InFlight {
+                        break;
+                    }
+                }
+                assert_eq!(terminal, ShotTerminal::Made, "{form:?} p={p:?} v={v:?}");
+                assert_eq!(board, bank, "{form:?}");
+                assert!(v[2] < 0.0 && time <= max_t, "{form:?} t={time} v={v:?}");
+                assert!((p[2] - basket.rim_z).abs() < 1e-8);
+            }
+        }
+    }
 
     #[test]
     fn hand_contact_time_returns_first_sphere_intersection() {

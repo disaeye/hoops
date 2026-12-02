@@ -1049,6 +1049,10 @@ fn concurrent_offball_screens_are_detected_in_the_live_play() {
 
     let mut commands = Vec::new();
     let _ = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
+    assert_eq!(
+        engine.state.play_screen_contact_ds[0], 0,
+        "proximity to a teammate without a defender there is not contact"
+    );
     let inspection = engine.offense_inspection();
     assert!(inspection.has_graph, "the active play must own its graph");
     assert_eq!(inspection.node_id, 0);
@@ -1229,13 +1233,13 @@ fn ghost_screen_gortat_seal_and_fake_dho_keep_change_behavior() {
         engine.state.ball.owner_slot = Some(0);
         engine.state.ball.last_team_control_side = Some(CommandSide::Home);
         engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [0.0, 0.0, 1.0];
+        engine.state.ball.position_m = [5.0, 0.0, 1.0];
         engine.state.active_play_id[0] = spec.playbooks[0].play_id;
         engine.state.play_phase_idx[0] = 0;
         engine.state.transition_window_ds[0] = 0;
 
         let handler = &mut engine.state.players[handler_pos];
-        handler.x_m = 0.0;
+        handler.x_m = 5.0;
         handler.y_m = 0.0;
         handler.z_m = 0.0;
         handler.vx_m_s = 0.0;
@@ -1258,7 +1262,7 @@ fn ghost_screen_gortat_seal_and_fake_dho_keep_change_behavior() {
         seal.action_state = PlayerActionState::Idle;
         for roster in 15..20 {
             let player = &mut engine.state.players[roster];
-            player.x_m = 0.9 + (roster - 15) as f64 * 0.05;
+            player.x_m = 5.9 + (roster - 15) as f64 * 0.05;
             player.y_m = 0.2 + (roster - 15) as f64 * 0.05;
             player.z_m = 0.0;
             player.vx_m_s = 0.0;
@@ -1267,28 +1271,18 @@ fn ghost_screen_gortat_seal_and_fake_dho_keep_change_behavior() {
         }
 
         let mut commands = Vec::new();
-        let mut screener_target = (0i16, 0i16);
-        let mut seal_target = (0i16, 0i16);
-        for _ in 0..6 {
-            let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            assert!(
-                matches!(
-                    status,
-                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-                ),
-                "{status:?}"
-            );
-            let debug = engine.last_debug_frame;
-            screener_target = (
-                debug.player_debug[ghost_pos].target_x_cm,
-                debug.player_debug[ghost_pos].target_y_cm,
-            );
-            seal_target = (
-                debug.player_debug[seal_pos].target_x_cm,
-                debug.player_debug[seal_pos].target_y_cm,
-            );
-        }
-        (screener_target, seal_target)
+        // Compare target selection from identical input geometry. At later
+        // ticks the different screen paths legitimately move help defenders.
+        let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
+        assert!(
+            matches!(status, StepStatus::TickCompleted { .. }),
+            "{status:?}"
+        );
+        let d = engine.last_debug_frame.player_debug;
+        (
+            (d[ghost_pos].target_x_cm, d[ghost_pos].target_y_cm),
+            (d[seal_pos].target_x_cm, d[seal_pos].target_y_cm),
+        )
     }
 
     let (plain_screener, plain_seal) =
@@ -1726,17 +1720,21 @@ fn live_offense_consumes_the_two_ply_model_and_the_endgame_branch() {
         // The endgame win-probability branch only engages inside the closing
         // two minutes of the fourth quarter with a small score gap.
         let game_clock_ds = if endgame { 300 } else { 3000 };
-        set_clocks_exact_ds(&mut engine.state, game_clock_ds, Some(180));
+        // Keep the shot clock below the early-clock FollowPlay utility floor so
+        // the test measures the shot comparison rather than tied play calls.
+        set_clocks_exact_ds(&mut engine.state, game_clock_ds, Some(75));
         engine.state.ball.owner_slot = Some(0);
         engine.state.ball.last_team_control_side = Some(CommandSide::Home);
         engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [0.0, 0.0, 1.0];
+        engine.state.ball.position_m = [6.3, 0.0, 1.0];
         engine.state.active_play_id[0] = spec.playbooks[0].play_id;
         engine.state.play_phase_idx[0] = 0;
         engine.state.transition_window_ds[0] = 0;
 
+        // Keep the open look in shooting range rather than relying on a
+        // fictitious screen at midcourt to separate two passing choices.
         let handler = &mut engine.state.players[0];
-        handler.x_m = 0.0;
+        handler.x_m = 6.3;
         handler.y_m = 0.0;
         handler.z_m = 0.0;
         handler.vx_m_s = 0.0;
@@ -1756,7 +1754,7 @@ fn live_offense_consumes_the_two_ply_model_and_the_endgame_branch() {
             let player = &mut engine.state.players[roster];
             if crowded && index == 0 {
                 // A defender right on the handler kills the shot quality.
-                player.x_m = 0.9;
+                player.x_m = 7.2;
                 player.y_m = 0.2;
             } else {
                 // Otherwise the defense is packed into the far corner.

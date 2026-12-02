@@ -249,7 +249,18 @@ impl SimulationEngine {
                 if self.state.ball.owner_slot == Some(slot_idx as u8) {
                     p_flags |= 0x01;
                 }
-                if p.action_state == PlayerActionState::SetScreen {
+                // SetScreen is also an internal attempt used for moving-screen
+                // foul evaluation. A moving or airborne attempt is not a planted
+                // screen cue on the public court.
+                let screen_attempt = p.action_state == PlayerActionState::SetScreen;
+                let moving_screen =
+                    screen_attempt && p.vx_m_s * p.vx_m_s + p.vy_m_s * p.vy_m_s > 0.75 * 0.75;
+                let planted_screen = screen_attempt
+                    && self.state.game_phase == GamePhase::LiveBall
+                    && p.z_m <= 0.02
+                    && p.vz_m_s <= 0.0
+                    && !moving_screen;
+                if planted_screen {
                     p_flags |= 0x02;
                 }
                 if p.z_m > 0.02 {
@@ -276,6 +287,13 @@ impl SimulationEngine {
                     facing_bin,
                     visible_action: match p.action_state {
                         PlayerActionState::PumpFake => PlayerActionState::ShootJumper as u8,
+                        PlayerActionState::SetScreen if !planted_screen => {
+                            if moving_screen {
+                                PlayerActionState::Jog as u8
+                            } else {
+                                PlayerActionState::Idle as u8
+                            }
+                        }
                         action => action as u8,
                     },
                     public_flags: p_flags,

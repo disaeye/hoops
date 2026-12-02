@@ -5,7 +5,7 @@ use crate::model::{PnrAuditEvent, ShotAuditSample, BALL_RADIUS_M, SUB_DS_UNITS};
 use crate::physics::CcdActor;
 use crate::physics::{pass, shot::ShotBasket};
 use crate::resolve::{
-    apply_badges_for_hook, compute_shot_probabilities, sample_intended_shot_outcome, shot_form_at,
+    apply_badges_for_hook, compute_shot_probabilities, sample_intended_shot_outcome,
     weak_hand_finish, ShotEvalInputs, ShotForm,
 };
 use crate::rng::{sample_u53_checked, Philox4x32_10, RngBudgetExceeded, RngPurpose};
@@ -472,14 +472,83 @@ impl SimulationEngine {
         (1000.0 * p_defl).round().clamp(0.0, 1000.0) as u16
     }
 
-    /// Dynamic five-lane fast-break assignment.
-    ///
-    /// The lanes are the two sidelines, the two wings and the middle (the
-    /// ball handler). The lane of every runner is derived from the runners'
-    /// live lateral and forward order instead of a fixed role table, so the
-    /// break adapts to the actual lineup and to the side the ball is on.
-    /// The most advanced runner takes the rim lane; the others fill the
-    /// two wings and the two corners in lateral order.
+    fn make_transition_lanes(&self, off: usize, handler: usize) -> TransitionLanes {
+        let lineup = self.state.team_states[off].active_lineup_slots;
+        let dir = if off == 0 { 1.0 } else { -1.0 };
+        let player = |slot: usize| self.state.players[usize::from(lineup[slot])];
+        let mut runners = [usize::MAX; 4];
+        let mut count = 0;
+        for (slot, roster) in lineup.into_iter().enumerate() {
+            if roster != ROSTER_IDX_NONE && slot != handler {
+                runners[count] = slot;
+                count += 1;
+            }
+        }
+        let mut lanes = [0xff; 5];
+        lanes[handler] = 5;
+        if count > 0 {
+            let leading = runners[..count]
+                .iter()
+                .copied()
+                .min_by(|&a, &b| {
+                    (player(b).x_m * dir)
+                        .total_cmp(&(player(a).x_m * dir))
+                        .then_with(|| a.cmp(&b))
+                })
+                .unwrap();
+            lanes[leading] = 4;
+            runners[..count].sort_unstable_by(|&a, &b| {
+                player(a)
+                    .y_m
+                    .total_cmp(&player(b).y_m)
+                    .then_with(|| a.cmp(&b))
+            });
+            for (lane, &slot) in runners[..count]
+                .iter()
+                .filter(|&&s| s != leading)
+                .enumerate()
+            {
+                lanes[slot] = lane as u8;
+            }
+        }
+        TransitionLanes {
+            possession_id: self.state.possession_id,
+            side: off as u8,
+            lineup,
+            lanes,
+            rim_y_positive: player(handler).y_m < 0.0,
+        }
+    }
+
+    pub(super) fn lock_transition_lanes(&mut self, off: usize, handler: usize) {
+        let lineup = self.state.team_states[off].active_lineup_slots;
+        if self.state.transition_window_ds[off] == 0 || lineup[handler] == ROSTER_IDX_NONE {
+            return;
+        }
+        self.state.transition_lanes = Some(match self.state.transition_lanes {
+            Some(mut plan)
+                if Self::transition_plan_matches(&plan, self.state.possession_id, off, lineup) =>
+            {
+                // A successful pass transfers only the two involved duties, not the whole floor.
+                let old_handler = plan.lanes.iter().position(|&lane| lane == 5).unwrap();
+                plan.lanes.swap(old_handler, handler);
+                plan
+            }
+            _ => self.make_transition_lanes(off, handler),
+        });
+    }
+
+    fn transition_plan_matches(
+        plan: &TransitionLanes,
+        possession: u32,
+        off: usize,
+        lineup: [u8; 5],
+    ) -> bool {
+        plan.possession_id == possession && usize::from(plan.side) == off && plan.lineup == lineup
+    }
+
+    /// Assign from the initial live geometry, then keep the runner, lanes and ball side.
+    /// Without a live lock this returns a provisional read for the inspection API.
     pub(super) fn transition_lane_target(
         &self,
         off_idx: usize,
@@ -491,62 +560,41 @@ impl SimulationEngine {
     ) -> (f64, f64) {
         let nav = self.geom.inbounds_nav_bounds(0.85);
         let lineup = self.state.team_states[off_idx].active_lineup_slots;
-        let mut runner_positions = [0usize; 4];
-        let mut runner_count = 0usize;
-        for pos in 0..5usize {
-            if pos == handler_pos_idx || lineup[pos] == ROSTER_IDX_NONE {
-                continue;
-            }
-            if runner_count < runner_positions.len() {
-                runner_positions[runner_count] = pos;
-                runner_count += 1;
-            }
-        }
-        if runner_count == 0 {
+        if lineup[handler_pos_idx] == ROSTER_IDX_NONE || lineup[p_pos] == ROSTER_IDX_NONE {
             return nav.clamp(rim_xy.0 - attack_dir * 2.1, handler_y.signum() * 1.55);
         }
-        let depth_of = |pos: usize| {
-            let roster = lineup[pos];
-            let player = &self.state.players[usize::from(roster)];
-            (rim_xy.0 - player.x_m) * attack_dir
+        let locked = self.state.transition_lanes.filter(|plan| {
+            self.state.transition_window_ds[off_idx] > 0
+                && Self::transition_plan_matches(plan, self.state.possession_id, off_idx, lineup)
+        });
+        let plan = locked.unwrap_or_else(|| self.make_transition_lanes(off_idx, handler_pos_idx));
+        let designated_handler = plan.lanes.iter().position(|&lane| lane == 5).unwrap();
+        let lane = if p_pos == handler_pos_idx {
+            5
+        } else if p_pos == designated_handler {
+            plan.lanes[handler_pos_idx]
+        } else {
+            plan.lanes[p_pos]
         };
-        let lateral_of = |pos: usize| self.state.players[usize::from(lineup[pos])].y_m;
-
-        // The most advanced runner owns the rim lane.
-        let mut rim_runner = runner_positions[0];
-        let mut rim_depth = depth_of(rim_runner);
-        for &pos in &runner_positions[..runner_count] {
-            let depth = depth_of(pos);
-            if depth < rim_depth {
-                rim_depth = depth;
-                rim_runner = pos;
-            }
-        }
-        if p_pos == rim_runner {
-            let sign = if handler_y >= 0.0 { -1.0 } else { 1.0 };
-            return nav.clamp(rim_xy.0 - attack_dir * 0.45, sign * 1.85);
-        }
-
-        // The remaining runners fill the two wings and the two corners in
-        // lateral order relative to the ball.
-        let mut lateral_rank = 0usize;
-        for &pos in &runner_positions[..runner_count] {
-            if pos == rim_runner {
-                continue;
-            }
-            if lateral_of(pos) < lateral_of(p_pos) {
-                lateral_rank += 1;
-            }
-        }
         let corner_x = rim_xy.0 - attack_dir * 1.15;
         let wing_x = rim_xy.0 - attack_dir * 5.4;
         let corner_y = self.geom.half_width_m - 1.15;
         let wing_y = self.geom.three_arc_radius_m * 0.80;
-        let (tx, ty) = match lateral_rank {
+        let (tx, ty) = match lane {
             0 => (corner_x, -corner_y),
             1 => (wing_x, -wing_y),
+            2 if locked.is_some() => {
+                let handler = &self.state.players[usize::from(lineup[handler_pos_idx])];
+                let depth = (handler.x_m * attack_dir + 2.8).min(wing_x * attack_dir);
+                (depth * attack_dir, wing_y)
+            }
             2 => (wing_x, wing_y),
-            _ => (corner_x, corner_y),
+            3 => (corner_x, corner_y),
+            4 => (
+                rim_xy.0 - attack_dir * 0.45,
+                if plan.rim_y_positive { 1.85 } else { -1.85 },
+            ),
+            _ => (attack_dir * 4.5, handler_y.clamp(-3.2, 3.2)),
         };
         nav.clamp(tx, ty)
     }
@@ -577,6 +625,7 @@ impl SimulationEngine {
             0
         };
         self.state.transition_window_ds[1 - off_idx] = 0;
+        self.state.transition_lanes = None;
 
         if self.playbooks.is_empty() {
             return;
@@ -799,21 +848,42 @@ impl SimulationEngine {
     /// 进攻目标分离：普通队友目标之间至少 `OFF_TARGET_MIN_SEP_M`，掩护 / 递手参与者之间至少
     /// `OFF_SCREEN_PAIR_MIN_SEP_M`；接球落点不可被队形挤走，其次保护持球人与掩护。
     #[allow(clippy::too_many_arguments)]
+    /// Return the nearest legal inbounds point outside the offensive 3-second paint footprint.
+    pub(super) fn nearest_paint_exit_target(
+        geom: &crate::physics::CourtGeometry,
+        px: f64,
+        py: f64,
+        attack_dir: f64,
+        rim_x: f64,
+    ) -> (f64, f64) {
+        let nav = geom.inbounds_nav_bounds(0.85);
+        let side_sign = if py >= 0.0 { 1.0 } else { -1.0 };
+        let lat = nav.clamp(px, side_sign * (geom.paint_width_m * 0.5 + 1.05));
+        let front = nav.clamp(rim_x - attack_dir * (geom.paint_length_m + 0.95), py);
+        if libm::hypot(front.0 - px, front.1 - py) < libm::hypot(lat.0 - px, lat.1 - py) {
+            front
+        } else {
+            lat
+        }
+    }
+
     pub(super) fn separate_offensive_targets(
         &self,
         off_idx: usize,
         handler_pos: Option<usize>,
         receiver_pos: Option<usize>,
         is_screen_or_dho: &[bool; 5],
+        must_exit_paint: &[bool; 5],
         off_xy: &[(f64, f64); 5],
         off_active: &[bool; 5],
         plans: &mut [Option<OffensePlan>; 10],
         attack_dir: f64,
         in_frontcourt: bool,
     ) {
+        let rim_x = self.geom.rim_xy(attack_dir).0;
         let bounds = self.geom.inbounds_nav_bounds(0.85);
-        let inside = |x: f64, y: f64| {
-            let (mut cx, cy) = bounds.clamp(x, y);
+        let inside = |x: f64, y: f64, exit_paint: bool| {
+            let (mut cx, mut cy) = bounds.clamp(x, y);
             if in_frontcourt {
                 cx = if attack_dir > 0.0 {
                     cx.max(1.35)
@@ -821,10 +891,17 @@ impl SimulationEngine {
                     cx.min(-1.35)
                 };
             }
+            if exit_paint
+                && self
+                    .geom
+                    .footprint_intersects_paint(cx, cy, attack_dir, 0.0, 0.40)
+            {
+                (cx, cy) = Self::nearest_paint_exit_target(&self.geom, cx, cy, attack_dir, rim_x);
+            }
             (cx, cy)
         };
         let priority = |p: usize| {
-            if receiver_pos == Some(p) || handler_pos == Some(p) {
+            if must_exit_paint[p] || receiver_pos == Some(p) || handler_pos == Some(p) {
                 0
             } else if is_screen_or_dho[p] {
                 1
@@ -857,13 +934,14 @@ impl SimulationEngine {
                     if td >= min_sep && !(cd < 2.1 && td < min_sep + 0.3) {
                         continue;
                     }
-                    let move_b = if receiver_pos == Some(b) {
+                    let move_b = if receiver_pos == Some(b) || must_exit_paint[b] {
                         false
-                    } else if receiver_pos == Some(a) {
+                    } else if receiver_pos == Some(a) || must_exit_paint[a] {
                         true
                     } else {
                         priority(a) <= priority(b)
                     };
+                    let dst_pos = if move_b { b } else { a };
                     let (src, dst_slot) = if move_b { (pa, sb) } else { (pb, sa) };
                     let dst = plans[dst_slot].unwrap();
                     let mut vx = dst.0 - src.0;
@@ -877,7 +955,11 @@ impl SimulationEngine {
                         vy /= vn;
                     }
                     let reach = min_sep + 0.15;
-                    let (mut cx, mut cy) = inside(src.0 + vx * reach, src.1 + vy * reach);
+                    let (mut cx, mut cy) = inside(
+                        src.0 + vx * reach,
+                        src.1 + vy * reach,
+                        must_exit_paint[dst_pos],
+                    );
                     if libm::hypot(cx - src.0, cy - src.1) < min_sep {
                         // 被边界挡住时改沿指向场内的切向退出
                         let (mut tx, mut ty) = (-vy, vx);
@@ -885,7 +967,11 @@ impl SimulationEngine {
                             tx = -tx;
                             ty = -ty;
                         }
-                        let (ox, oy) = inside(src.0 + tx * reach, src.1 + ty * reach);
+                        let (ox, oy) = inside(
+                            src.0 + tx * reach,
+                            src.1 + ty * reach,
+                            must_exit_paint[dst_pos],
+                        );
                         if libm::hypot(ox - src.0, oy - src.1) > libm::hypot(cx - src.0, cy - src.1)
                         {
                             cx = ox;
@@ -906,8 +992,7 @@ impl SimulationEngine {
     }
 
     /// 进攻球员速度级分离：对当前距离或 0.5 s 预测最近距离小于 2.0 m 的队友对施加分离速度。
-    /// 接球者保留来球落点；掩护者不移动；持球人只对设掩护者让路。普通队友先各让一半，
-    /// 边线一侧无法让出的空间优先由有余地的一侧补足，而不是把人推向界外。
+    /// 接球者保留来球落点；掩护者与紧急退三秒球员不让路；持球人只对设掩护者/退区者让路。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enforce_offensive_separation(
         &mut self,
@@ -915,6 +1000,7 @@ impl SimulationEngine {
         handler_pos: Option<usize>,
         receiver_pos: Option<usize>,
         holding_screen: &[bool; 5],
+        must_exit_paint: &[bool; 5],
         caps: &[f64; 5],
         navigation: &[NavigationVelocity; 5],
         actors: &mut [CcdActor],
@@ -944,8 +1030,8 @@ impl SimulationEngine {
                         continue;
                     }
                     let (hold_i, hold_j) = (
-                        holding_screen[i] || receiver_pos == Some(i),
-                        holding_screen[j] || receiver_pos == Some(j),
+                        holding_screen[i] || receiver_pos == Some(i) || must_exit_paint[i],
+                        holding_screen[j] || receiver_pos == Some(j) || must_exit_paint[j],
                     );
                     if hold_i && hold_j {
                         continue;
@@ -1159,8 +1245,34 @@ impl SimulationEngine {
             }
         }
 
-        // 1. Transition push & 3-lane fast break spacing
+        // 1. Keep a nearby moving option on walk-ups. Find the outlet once from
+        // this tick's fixed player snapshot, not from already advanced actors.
         let nav = self.geom.inbounds_nav_bounds(0.85);
+        let handler_depth = handler_xy.0 * attack_dir;
+        if !is_handler && !in_trans && !in_frontcourt {
+            let preferred = (0..5)
+                .filter(|&pos| pos != handler_pos_idx && off_active[pos])
+                .min_by(|&a, &b| {
+                    let cost = |i: usize| {
+                        let dx = (off_xy[i].0 - handler_xy.0) * attack_dir;
+                        let dy = (off_xy[i].1 - handler_xy.1).abs();
+                        (dx - 2.5).abs() + 0.75 * (dy - 2.7).abs()
+                    };
+                    cost(a).total_cmp(&cost(b)).then_with(|| a.cmp(&b))
+                });
+            if preferred == Some(p_pos) {
+                let y_sign = if handler_xy.1 > 3.8 {
+                    -1.0
+                } else if handler_xy.1 < -3.8 || py >= handler_xy.1 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let depth = handler_depth + 2.6;
+                let (x, y) = nav.clamp(depth * attack_dir, handler_xy.1 + 2.7 * y_sign);
+                return (x, y, None, 0.60, None);
+            }
+        }
         if !in_frontcourt
             || (is_handler
                 && (px * attack_dir) < 2.2
@@ -1198,7 +1310,6 @@ impl SimulationEngine {
                 );
             }
         } else if in_trans
-            && self.state.transition_window_ds[off_idx] > 8
             && !is_handler
             && !(pr.action_state == PlayerActionState::Drive && pr.action_timer_ds > 0)
         {
@@ -1346,6 +1457,21 @@ impl SimulationEngine {
             handler_xy
         };
 
+        if akind == 2 {
+            let raw_target_role = usize::from(act.3).min(4);
+            let on_ball = raw_target_role == usize::from(primary_role)
+                || phase.actions[raw_target_role].0 == 1
+                || (self.state.ball.owner_slot == Some((off_idx * 5 + target_pos) as u8));
+            let assigned = active_ball_screen.is_some_and(|(s, _)| s == p_pos)
+                || (!on_ball
+                    && offball_screens
+                        .iter()
+                        .any(|screen| screen.screener_pos == p_pos));
+            if !assigned || !self.screen_beneficiary_available(target_r) {
+                return (anchor_xy.0, anchor_xy.1, None, 0.66, None);
+            }
+        }
+
         // Active stateful off-ball cut execution (Pass&Cut, Backdoor, V-Cut, Curl, Flare)
         if !is_handler
             && pr.offball_cut_kind > 0
@@ -1442,6 +1568,25 @@ impl SimulationEngine {
             }
         }
 
+        if is_handler && in_frontcourt {
+            if let Some(plan) = self.plan_play_handoff(off_idx, phase, active_ball_screen.is_some())
+            {
+                if plan.mode != crate::model::PlayHandoffMode::Continue {
+                    return (
+                        plan.target.0,
+                        plan.target.1,
+                        None,
+                        if plan.mode == crate::model::PlayHandoffMode::Release {
+                            0.62
+                        } else {
+                            0.0
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+
         match akind {
             // SetScreen: screen directly on target's defender outer hip (never averaged with static anchor)
             2 => {
@@ -1502,9 +1647,10 @@ impl SimulationEngine {
                     };
                 }
                 let dist_spot = libm::hypot(cx - px, cy - py);
-                if dist_spot < 1.25 {
-                    let hold_spd = if dist_spot < 0.70 { 0.0 } else { 0.50 * tempo };
-                    (cx, cy, Some(PlayerActionState::SetScreen), hold_spd, None)
+                if dist_spot < 0.70 {
+                    // Request the plant now. The physics observation still rejects
+                    // a moving or airborne setter; attempted moving contact remains foulable.
+                    (cx, cy, Some(PlayerActionState::SetScreen), 0.0, None)
                 } else {
                     let ov = if dist_spot > 3.6 {
                         Some(PlayerActionState::Sprint)
@@ -2159,18 +2305,18 @@ impl SimulationEngine {
             }
         }
 
-        // First-principles 1.2s human tactical cadence in live half-court play:
-        // React immediately near rim (<=2.45m), at late clock (<=4.5s), when gathered, on initial catch read (tick 7), or every 1.2s.
+        // Legacy decision cadence before the catch-shoot candidate.
         if !endgame_wp {
             let at_rim = dist_rim <= 2.45;
             let late_clock = sc_ds <= 45 || self.state.game_clock_ds <= 35;
             let gathered = self.state.players[owner_r as usize].footwork.dribble_status
                 == DribbleStatus::Gathered;
+            let paint_urgent = self.state.players[owner_r as usize].paint_timer_ds >= 16;
             let cadence_hit = self.state.players[usize::from(owner_r)].action_state
                 == PlayerActionState::PumpFake
                 || handler_feet_ticks == 7
                 || (handler_feet_ticks > 7 && handler_feet_ticks.is_multiple_of(12));
-            if !at_rim && !late_clock && !cadence_hit && !gathered {
+            if !at_rim && !late_clock && !cadence_hit && !gathered && !paint_urgent {
                 return Ok(());
             }
         }
@@ -2217,11 +2363,52 @@ impl SimulationEngine {
             self.state.shot_clock_rem_10us,
         );
         let owner = &self.state.players[usize::from(owner_r)];
-        let is_catch_and_shoot = owner.footwork.dribble_status == DribbleStatus::LiveTripleThreat;
-        let form = shot_form_at(shooter_snap, dist_rim);
-        let shot_action = shot_action_for(form);
+        let has_unused_dribble = owner.footwork.dribble_status == DribbleStatus::LiveTripleThreat;
+        // Reuse the ordinary read. A prepared receiver can use the existing
+        // catch-and-shoot windup; no additional action-policy sample is needed.
+        let facing_rim = self.geom.rim_xy(attack_dir);
+        let rim_vec = (facing_rim.0 - ox, facing_rim.1 - oy);
+        let direct_catch = last_passer_opt.is_some()
+            && owner.footwork.gather_tick == Some(self.state.ball.last_pass_completed_tick);
+        let prepared_catch = has_unused_dribble
+            && direct_catch
+            && !in_backcourt_phase
+            && pass_age == 7
+            && owner.action_state == PlayerActionState::Catch
+            && owner.action_timer_ds == 1
+            && owner.z_m <= 0.02
+            && owner.vz_m_s <= 0.0
+            && !owner.footwork.foot_touched_down_while_lifted
+            && owner.contact_recovery_ticks == 0
+            && libm::hypot(owner.vx_m_s, owner.vy_m_s) <= 0.45
+            && min_def_d >= 2.4
+            && libm::cos(owner.facing_rad) * rim_vec.0 + libm::sin(owner.facing_rad) * rim_vec.1
+                >= 0.85 * dist_rim;
+        // Legal triple threat is not sufficient evidence of catch-and-shoot
+        // preparation. In particular, preserving Held through a moving catch
+        // must not add stationary-shot attributes, badges or assist quality.
+        let is_catch_and_shoot = has_unused_dribble && (!direct_catch || prepared_catch);
         let pivot_release_required = owner.footwork.pivot_lifted_for_shot_or_pass;
-        let windup_ticks = if self.state.ball.live_ball_03s_restricted || pivot_release_required {
+        let immediate = self.state.ball.live_ball_03s_restricted || pivot_release_required;
+        let form = if immediate {
+            super::shot_forms::field_goal_form(
+                shooter_snap,
+                owner,
+                &self.geom,
+                attack_dir,
+                owner.z_m,
+            )
+        } else {
+            super::shot_forms::planned_field_goal_form(
+                shooter_snap,
+                owner,
+                &self.geom,
+                attack_dir,
+                self.tunables.shot_windup_params[1],
+            )
+        };
+        let shot_action = shot_action_for(form);
+        let windup_ticks = if immediate {
             0
         } else {
             shot_windup_for(&self.tunables, shot_action, is_catch_and_shoot)
@@ -2235,6 +2422,9 @@ impl SimulationEngine {
         let fake_ticks = self.tunables.shot_windup_params[2] as u8;
         legal.retain(|act| match act {
             CandidateAction::FollowPlay => !switch_iso_active,
+            CandidateAction::Drive { corridor: 3 } => {
+                !in_backcourt_phase && (ox * attack_dir) >= 4.5
+            }
             CandidateAction::Shoot => clock_remaining > u32::from(windup_ticks) * SUB_DS_UNITS,
             CandidateAction::PumpFake => {
                 !in_backcourt_phase
@@ -2351,9 +2541,17 @@ impl SimulationEngine {
                 ruleset: &self.ruleset,
                 tunables: &self.tunables,
             };
+            let wp_paint_urgent = self.state.players[owner_r as usize].paint_timer_ds >= 16;
             for &act in &legal {
                 let val = match act {
-                    CandidateAction::Hold => evaluate_wp_hold(&wp_ctx).unwrap_or(0.0),
+                    CandidateAction::Hold => {
+                        let base = evaluate_wp_hold(&wp_ctx).unwrap_or(0.0);
+                        if wp_paint_urgent {
+                            base - 10.0
+                        } else {
+                            base
+                        }
+                    }
                     CandidateAction::Shoot => evaluate_wp_shoot(
                         &wp_ctx,
                         shot_probs,
@@ -2361,14 +2559,37 @@ impl SimulationEngine {
                         u16::from(windup_ticks),
                         15,
                     ),
-                    CandidateAction::Pass { .. } => evaluate_wp_hold(&wp_ctx).unwrap_or(0.5) * 0.98,
+                    CandidateAction::Pass { target_slot, .. } => {
+                        let target_pos = (target_slot as usize) % 5;
+                        let target_r =
+                            self.state.team_states[off_idx].active_lineup_slots[target_pos];
+                        let unsafe_target = target_r == ROSTER_IDX_NONE || {
+                            let tp = &self.state.players[target_r as usize];
+                            tp.oob_reentry_pending
+                                || (self.state.ball_in_frontcourt && (tp.x_m * attack_dir) <= 0.45)
+                                || self.geom.half_length_m - libm::fabs(tp.x_m) < 0.40
+                                || self.geom.half_width_m - libm::fabs(tp.y_m) < 0.40
+                        };
+                        if unsafe_target {
+                            -100.0
+                        } else {
+                            evaluate_wp_hold(&wp_ctx).unwrap_or(0.5) * 0.98
+                        }
+                    }
                     CandidateAction::Drive { corridor } => {
                         let shoot_val = if corridor == 3 { 3 } else { 2 };
                         evaluate_wp_shoot(&wp_ctx, shot_probs, shoot_val, 8, 16) * 0.96
                     }
                     CandidateAction::Pivot { .. }
                     | CandidateAction::FollowPlay
-                    | CandidateAction::PumpFake => evaluate_wp_hold(&wp_ctx).unwrap_or(0.4) * 0.94,
+                    | CandidateAction::PumpFake => {
+                        let base = evaluate_wp_hold(&wp_ctx).unwrap_or(0.4) * 0.94;
+                        if wp_paint_urgent {
+                            base - 10.0
+                        } else {
+                            base
+                        }
+                    }
                 };
                 assert!(scored_len < scored.len(), "scored action capacity exceeded");
                 scored[scored_len] = (act, val);
@@ -2411,16 +2632,24 @@ impl SimulationEngine {
                         .map(|phase| phase.actions[handler_role_idx])
                 });
             let in_transition = !in_backcourt_phase && self.state.transition_window_ds[off_idx] > 0;
-            let has_screen_advantage =
-                !in_backcourt_phase && self.state.play_screen_contact_ds[off_idx] >= 2;
+            let has_screen_advantage = !in_backcourt_phase && self.screen_used_this_tick;
             let screen_ready = !in_backcourt_phase && self.state.screen_ready_ticks[off_idx] >= 2;
             let active_pnr_cov = if screen_ready || has_screen_advantage {
                 observed_coverage.unwrap_or(PnrCoverageKind::Drop)
             } else {
                 PnrCoverageKind::Drop
             };
+            let handoff = active_phase.as_ref().and_then(|phase| {
+                self.plan_play_handoff(off_idx, phase, screen_ready || has_screen_advantage)
+            });
             let is_post_handler = handler_act.is_some_and(|a| a.0 == 1 && a.1 == 6);
-            let paint_urgent = self.state.players[owner_r as usize].paint_timer_ds >= 18;
+            let paint_timer_ds = self.state.players[owner_r as usize].paint_timer_ds;
+            let paint_urgent = paint_timer_ds >= 16;
+            let paint_passive_penalty = if paint_urgent {
+                1.15 + 0.10 * f64::from(paint_timer_ds.saturating_sub(16))
+            } else {
+                0.0
+            };
             let is_active_drive =
                 self.state.players[owner_r as usize].action_state == PlayerActionState::Drive;
 
@@ -2540,6 +2769,9 @@ impl SimulationEngine {
                                 .min(4);
                             let target_act = active_phase.map(|ph| ph.actions[target_role_idx]);
                             let mut v = pass_cache[t_idx];
+                            if handoff.is_some_and(|plan| plan.outlet == Some(target_slot)) {
+                                v += 0.25;
+                            }
                             if target_r != ROSTER_IDX_NONE {
                                 let tp = &self.state.players[target_r as usize];
                                 if tp.oob_reentry_pending
@@ -2637,6 +2869,8 @@ impl SimulationEngine {
                                     && self.geom.is_three_pointer(target_x, target_y, attack_dir)
                                 {
                                     v += 0.35;
+                                } else if paint_urgent {
+                                    v += 0.20;
                                 }
                             }
                             v
@@ -2697,26 +2931,45 @@ impl SimulationEngine {
                         }
                         // 小打大: attack the switched-on big off the dribble (any corridor,
                         // including a retreat dribble into a pull-up).
-                        dv + switch_iso_drive_bonus
+                        let paint_drive_boost = if paint_urgent && corridor != 3 {
+                            0.22
+                        } else {
+                            0.0
+                        };
+                        dv + switch_iso_drive_bonus + paint_drive_boost
                     }
                     CandidateAction::Pivot { .. } => {
-                        epv_eval.epv_hold(0.004) - self.tunables.epv_pivot_delay_cost - 0.12
+                        epv_eval.epv_hold(0.004)
+                            - self.tunables.epv_pivot_delay_cost
+                            - 0.12
+                            - paint_passive_penalty
                     }
                     CandidateAction::FollowPlay => {
-                        if !in_backcourt_phase
+                        let base_follow = if !in_backcourt_phase
                             && (screen_ready
                                 || active_phase.is_some_and(|ph| {
                                     ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted
                                         && handler_role_idx != (ph.exit_target_role as usize).min(4)
-                                }))
-                        {
+                                })) {
                             set_play_rhythm - 0.18
                         } else {
                             set_play_rhythm
-                        }
+                        };
+                        let handoff_wait = if handoff
+                            .is_some_and(|p| p.mode != crate::model::PlayHandoffMode::Continue)
+                        {
+                            0.30
+                        } else {
+                            0.0
+                        };
+                        base_follow - paint_passive_penalty - handoff_wait
                     }
-                    CandidateAction::Hold => epv_eval.epv_hold(0.004).max(set_play_rhythm - 0.22),
-                    CandidateAction::PumpFake => epv_eval.epv_hold(0.004) + 0.18 * c_geom,
+                    CandidateAction::Hold => {
+                        epv_eval.epv_hold(0.004).max(set_play_rhythm - 0.22) - paint_passive_penalty
+                    }
+                    CandidateAction::PumpFake => {
+                        epv_eval.epv_hold(0.004) + 0.18 * c_geom - paint_passive_penalty
+                    }
                 };
                 let tendencies = &shooter_snap.tendencies;
                 let tendency_cap = self.tunables.epv_tendency_bias_cap;
@@ -2806,10 +3059,13 @@ impl SimulationEngine {
             pick
         };
 
-        // Own-side coach sidecar: remember this decision (best action, EPV, top-2 passes).
+        // Own-side coach sidecar: bind the snapshot to the actual decision maker.
+        // Stage 8 invalidates it as soon as possession or control changes.
         let record = self.self_coach_decision_record(
             off_idx, def_idx, owner_slot, owner_r, chosen, scored, ox, oy,
         );
+        self.self_coach_decision_owner[off_idx] =
+            Some((self.state.possession_id, owner_slot, owner_r));
         {
             let sc = &mut self.self_coach[off_idx];
             sc.decision_action = record.0;
@@ -2995,7 +3251,14 @@ impl SimulationEngine {
                     + (shooter_speed_attr / 99.0)
                         * (self.tunables.max_offball_speed_min_max_m_s[1]
                             - self.tunables.max_offball_speed_min_max_m_s[0]);
-                let dir_x = tx - ox;
+                let dir_x = if self.state.ball_in_frontcourt
+                    && (ox * attack_dir) < 2.2
+                    && (tx - ox) * attack_dir < 0.0
+                {
+                    0.0
+                } else {
+                    tx - ox
+                };
                 let dir_y = ty - oy;
                 let dn = libm::hypot(dir_x, dir_y).max(0.1);
                 self.state.players[owner_r as usize].vx_m_s = (dir_x / dn) * (max_spd * 0.72);
@@ -3227,11 +3490,7 @@ impl SimulationEngine {
                 self.push_event(GameRecordEventPayload::PassReleased {
                     passer_roster_idx: owner_r,
                     target_roster_idx: target_r,
-                    pass_kind: if is_dho_pass && !fake_dho_keep {
-                        pass::CHEST
-                    } else {
-                        pass_kind_u8
-                    },
+                    pass_kind: pass_kind_u8,
                     is_extra_pass: if is_extra { 1 } else { 0 },
                     flight_ticks: final_flight_ticks,
                 });
@@ -3257,7 +3516,7 @@ impl SimulationEngine {
                         None,
                     );
                 }
-                let vertical = f64::from(shooter_snap.attributes[AttrIdx::Vertical]) / 99.0;
+                let takeoff = super::shot_forms::shot_takeoff(shooter_snap, form);
                 let shooter = &mut self.state.players[usize::from(owner_r)];
                 super::frames::register_gather(
                     &mut shooter.footwork,
@@ -3285,7 +3544,7 @@ impl SimulationEngine {
                 shooter.footwork.foot_touched_down_while_lifted = false;
                 shooter.footwork.release_tick = None;
                 if shooter.z_m == 0.0 && shooter.vz_m_s == 0.0 {
-                    shooter.vz_m_s = 2.2 + 1.35 * vertical;
+                    shooter.vz_m_s = takeoff;
                 }
                 self.state.ball.pending_release = Some(PendingShotRelease {
                     shooter_roster_idx: owner_r,
@@ -3590,15 +3849,16 @@ impl SimulationEngine {
         let in_backcourt_phase = !self.state.ball_in_frontcourt || ox * attack_dir < 0.9;
         let shooter_vert_attr = f64::from(shooter_snap.attributes[AttrIdx::Vertical]);
         let def_vert_attr = f64::from(def_snap.attributes[AttrIdx::Vertical]);
-        let form = shot_form_at(shooter_snap, dist_rim);
-        let z0 = shooter_snap.physical.shot_release_base_z_m()
-            + owner.z_m
-            + match form {
-                ShotForm::Dunk => 0.22,
-                ShotForm::Layup => 0.10,
-                ShotForm::Floater => 0.15,
-                ShotForm::Jumper => 0.0,
-            };
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let form = super::shot_forms::field_goal_form(
+            shooter_snap,
+            owner,
+            &self.geom,
+            attack_dir,
+            owner.z_m,
+        );
+        let release = super::shot_forms::field_goal_release(shooter_snap, owner, rim_xy, form);
+        let z0 = release[2];
         let mut contest = [0.0_f64; 2];
         for &roster in &self.state.team_states[def_idx].active_lineup_slots {
             if roster == ROSTER_IDX_NONE {
@@ -3653,9 +3913,12 @@ impl SimulationEngine {
             dist_to_rim_m: dist_rim,
             is_catch_and_shoot,
             c_geom,
-            backboard_angle_factor: self
-                .geom
-                .backboard_angle_factor(ox, oy, attack_dir, is_three),
+            backboard_angle_factor: if form == ShotForm::Dunk {
+                0.0
+            } else {
+                self.geom
+                    .backboard_angle_factor(ox, oy, attack_dir, is_three)
+            },
             fatigue_penalty: player_fatigue(owner, &self.tunables),
             rhythm_score: owner.rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25,
             // 前摇期间已判定投篮犯规时，本次出手按犯规结算（Art. 15.1.5 / OBRI 15-7）。
@@ -3866,24 +4129,14 @@ impl SimulationEngine {
                 None
             };
 
-            // Enter ShotInFlight with high-arc parabolic trajectory aimed by IntendedOutcomeClass
-            let rim_xy = self.geom.rim_xy(attack_dir);
-            let d_xy = libm::hypot(rim_xy.0 - ox, rim_xy.1 - oy);
-            let flight_s = if d_xy <= 1.3 {
-                0.32
-            } else if d_xy <= 2.3 {
-                0.52 + 0.04 * d_xy
-            } else {
-                (0.68 + 0.082 * d_xy).clamp(0.75, 1.42)
-            };
+            // All forms still use swept ball, board, rim and hand-contact resolution.
             let basket = ShotBasket {
                 rim_xy,
                 rim_z: self.geom.rim_height_m,
                 attack_dir,
             };
-            let release = [ox, oy, z0];
             self.state.ball.position_m = release;
-            self.state.ball.velocity_m_s = basket.launch_velocity(release, outcome, flight_s);
+            self.state.ball.velocity_m_s = basket.launch_field_goal(release, outcome, form);
             self.state.ball.ball_state = BallState::ShotFlight;
             self.state.ball.owner_slot = None;
             self.state.ball.rim_touched_this_shot = false;

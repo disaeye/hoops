@@ -113,7 +113,21 @@ fn engine_rejects_unsafe_revision_two_physics_tunables() {
 
 #[test]
 fn representative_engine_steps_allocation_probe() {
-    let spec = common::make_init_spec(0xB0D6E7);
+    // Preserve the original timed slice and add a second, fixed audit-covering slice.
+    let primary = measure_engine_steps(0xB0D6E7);
+    let additional = measure_engine_steps(210);
+    assert!(
+        primary.shot_records + additional.shot_records > 0,
+        "probe must exercise shot audit growth"
+    );
+    assert!(
+        primary.pnr_records + additional.pnr_records > 0,
+        "probe must exercise PnR audit growth"
+    );
+}
+
+fn measure_engine_steps(seed: u64) -> AuditCountingSink {
+    let spec = common::make_init_spec(seed);
     let mut sink = AuditCountingSink::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
     // Scope the allocator probe to this test thread and to engine stepping only.
@@ -150,7 +164,9 @@ fn representative_engine_steps_allocation_probe() {
     let p99_step = step_times[p99_index];
     let max_step = step_times[step_samples - 1];
     println!(
-        "engine_probe ticks={completed} step_calls={step_samples} allocations={allocations} p99_us={:.3} max_us={:.3}",
+        "engine_probe seed={seed} ticks={completed} step_calls={step_samples} allocations={allocations} shot={} pnr={} p99_us={:.3} max_us={:.3}",
+        sink.shot_records,
+        sink.pnr_records,
         p99_step.as_secs_f64() * 1.0e6,
         max_step.as_secs_f64() * 1.0e6,
     );
@@ -161,12 +177,8 @@ fn representative_engine_steps_allocation_probe() {
             "observed engine step exceeded the 10 Hz frame budget: {max_step:?}"
         );
     }
-    assert!(
-        sink.shot_records > 0,
-        "probe must exercise shot audit growth"
-    );
-    assert!(sink.pnr_records > 0, "probe must exercise PnR audit growth");
     assert_eq!(allocations, 0, "representative engine steps allocated");
+    sink
 }
 
 #[test]

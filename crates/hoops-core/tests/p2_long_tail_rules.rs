@@ -1520,12 +1520,16 @@ fn jump_ball_taps_only_after_the_apex_so_the_violation_cannot_occur() {
             "{:?}",
             rules.rule_id
         );
-        let mut heights: Vec<f64> = Vec::new();
-        let mut rises: Vec<f64> = Vec::new();
-        let mut tap_tick = None;
+        let mut toss_samples = Vec::new();
+        let mut tap = None;
         for _ in 0..60 {
-            heights.push(engine.state.ball.position_m[2]);
-            rises.push(engine.state.ball.velocity_m_s[2]);
+            let pre_toss = engine.state.jump_ball_context.as_ref().unwrap().ball_tossed;
+            if pre_toss {
+                toss_samples.push((
+                    engine.state.ball.position_m[2],
+                    engine.state.ball.velocity_m_s[2],
+                ));
+            }
             let status = engine.step(&mut sink);
             assert!(
                 matches!(status, StepStatus::TickCompleted { .. }),
@@ -1541,34 +1545,28 @@ fn jump_ball_taps_only_after_the_apex_so_the_violation_cannot_occur() {
                 .iter()
                 .any(|e| matches!(e.payload, GameRecordEventPayload::JumpBallTapped { .. }))
             {
-                tap_tick = Some(engine.state.sim_tick);
+                assert!(pre_toss, "a tap cannot occur before the toss");
+                tap = Some((engine.state.sim_tick, engine.state.ball.position_m[2]));
                 break;
             }
         }
-        let tap_tick = tap_tick.expect("the opening tip is tapped");
-        // The toss rises until the apex; the tap is registered on the first tick
-        // inside which the ball passes its apex (pre-step vz below one step of
-        // gravity), i.e. after the velocity-Verlet advance makes vz negative.
-        let n = heights.len();
-        let step_gravity = hoops_core::model::GRAVITY_M_S2 * 0.1;
-        assert!(n >= 2, "{:?}", rules.rule_id);
-        // Only the post-toss segment matters: the ball waits at the official's
-        // hands (z = 2.5, vz = 0) until the toss.
-        let toss = heights.iter().position(|&h| h > 2.5).unwrap_or(n);
-        for w in heights.windows(2).skip(toss).take(n - toss - 1) {
-            assert!(w[1] > w[0], "{:?}: rising ({heights:?})", rules.rule_id);
+        let (tap_tick, tap_z) = tap.expect("the opening tip is tapped");
+        let &(launch_z, launch_vz) = toss_samples.first().expect("physical toss");
+        let &(pre_tap_z, pre_tap_vz) = toss_samples.last().unwrap();
+        assert!(launch_vz > 0.0);
+        let g = hoops_core::model::GRAVITY_M_S2;
+        let apex_z = launch_z + launch_vz * launch_vz / (2.0 * g);
+        // The new toss stages the jumpers first, and physical reach can delay
+        // the tap. Verify the uninterrupted toss and that the actual tap was
+        // made on its descent, not necessarily at the first apex-crossing tick.
+        for (n, &(z, vz)) in toss_samples.iter().enumerate() {
+            let t = n as f64 * 0.1;
+            assert!((vz - (launch_vz - g * t)).abs() < 1e-9);
+            assert!((z - (launch_z + launch_vz * t - 0.5 * g * t * t)).abs() < 1e-9);
         }
-        for vz in &rises[toss..n - 1] {
-            assert!(
-                *vz >= step_gravity,
-                "{:?}: still rising after a full step ({rises:?})",
-                rules.rule_id
-            );
-        }
-
         assert!(
-            rises[n - 1] < step_gravity,
-            "{:?}: tapped at tick {tap_tick} before the apex fell inside the step ({rises:?})",
+            pre_tap_vz - g * 0.1 < 0.0 && tap_z < apex_z,
+            "{:?}: tap {tap_tick} did not follow the apex: pre_z={pre_tap_z}, pre_vz={pre_tap_vz}, tap_z={tap_z}",
             rules.rule_id
         );
     }

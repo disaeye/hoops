@@ -392,13 +392,13 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
         engine.state.ball.owner_slot = Some(0);
         engine.state.ball.last_team_control_side = Some(CommandSide::Home);
         engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [0.0, 0.0, 1.0];
-        engine.state.players[0].x_m = 0.0;
+        engine.state.ball.position_m = [6.2, 0.0, 1.0];
+        engine.state.players[0].x_m = 6.2;
         engine.state.players[0].y_m = 0.0;
         engine.state.players[0].footwork.dribble_status = DribbleStatus::Dribbling;
         engine.state.active_play_id[0] = spec.playbooks[0].play_id;
         engine.state.play_phase_idx[0] = 0;
-        engine.state.play_screen_contact_ds[0] = 1;
+        engine.state.slot_bindings[0] = [0, 1, 2, 4, 3];
         for slot in 1..5 {
             if slot == 4 {
                 continue; // role 3 is the ball-screen actor in this play
@@ -410,17 +410,10 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
             player.vy_m_s = 0.0;
             player.action_state = PlayerActionState::Idle;
         }
-        // Role 3 binds to roster slot 4 in this compiled playbook.
-        let screener = &mut engine.state.players[4];
-        screener.x_m = 2.0;
-        screener.y_m = 0.0;
-        screener.vx_m_s = 0.0;
-        screener.vy_m_s = 0.0;
-        screener.action_state = PlayerActionState::SetScreen;
         for roster in 15..20 {
             let player = &mut engine.state.players[roster];
-            player.x_m = 4.0 + (roster - 15) as f64 * 1.3;
-            player.y_m = -4.0 + (roster - 15) as f64 * 2.0;
+            player.x_m = 3.0 + (roster - 15) as f64 * 1.3;
+            player.y_m = if roster % 2 == 0 { 5.0 } else { -5.0 };
             player.vx_m_s = 0.0;
             player.vy_m_s = 0.0;
             player.action_state = PlayerActionState::Idle;
@@ -447,6 +440,22 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
                 .unwrap();
         }
         let mut recorded = Vec::new();
+        for expected in 1..=2 {
+            // Repeat the plant/closing geometry to exercise two observed contacts,
+            // independent of how far the first contact displaced these fixtures.
+            place_contact_screen(&mut engine, 4, 15);
+            let status = step_with_batch_ai(&mut engine, &mut sink, &mut recorded);
+            assert!(
+                matches!(status, StepStatus::TickCompleted { .. }),
+                "{status:?}"
+            );
+            let observed = engine.screen_observations[4];
+            assert!(
+                observed.is_some_and(|s| s.ready && s.contact && s.defender == 15),
+                "{observed:?}"
+            );
+            assert_eq!(engine.state.play_screen_contact_ds[0], expected);
+        }
         let status = step_with_batch_ai(&mut engine, &mut sink, &mut recorded);
         assert!(
             matches!(status, StepStatus::TickCompleted { .. }),
@@ -2547,6 +2556,29 @@ fn test_m3_m4_10_replay_equivalence_native_vs_wasm_host_and_rotation_locks() {
 /// ARCH §5.2 `SwitchIso`: when a recent screen ends with a new on-ball guard at least 14 cm
 /// taller or shorter than the previous one, the handler opens a bounded isolation window,
 /// read from public positions and public roster heights only (never the opponent's plan).
+// A real planted on-ball screen, with the designated defender moving toward
+// the setter instead of preloading a team-level contact counter.
+fn place_contact_screen(engine: &mut SimulationEngine, setter: usize, defender: usize) {
+    let handler = &mut engine.state.players[0];
+    handler.x_m = 6.2;
+    handler.y_m = 0.0;
+    handler.vx_m_s = 0.0;
+    handler.vy_m_s = 0.0;
+    engine.state.ball.position_m = [6.2, 0.0, 1.0];
+    let guard = &mut engine.state.players[defender];
+    guard.x_m = 8.10;
+    guard.y_m = 0.20;
+    guard.vx_m_s = 0.0;
+    guard.vy_m_s = 1.30;
+    guard.action_state = PlayerActionState::DefSlide;
+    let screen = &mut engine.state.players[setter];
+    screen.x_m = 8.13;
+    screen.y_m = 0.76;
+    screen.vx_m_s = 0.0;
+    screen.vy_m_s = 0.0;
+    screen.action_state = PlayerActionState::SetScreen;
+}
+
 mod switch_iso {
     use super::*;
 
@@ -2580,14 +2612,18 @@ mod switch_iso {
         spec.tunables.decision_softmax_temp_base = 0.02;
         spec.home_team.players[0].physical.height_cm = handler_height_cm;
         spec.home_team.players[0].physical.standing_reach_cm = handler_height_cm * 1.32;
+        spec.playbooks[0].phases[0].actions[3].3 = 0;
         let (mut engine, mut sink) = p16_live_scene(spec, HANDLER_XY, PlayerActionState::Idle);
+        engine.state.slot_bindings[0] = [0, 1, 2, 4, 3];
+        if !screen_recent {
+            engine.state.play_phase_idx[0] = 99;
+        }
         let hr = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        // Keep the read in the normal cadence but outside early-clock setup.
+        set_clocks_exact_ds(&mut engine.state, 3000, Some(120));
         // Decision cadence: feet 5 -> 6 (tick 1) -> 7 (tick 2, the read).
         engine.state.players[hr].feet_set_ticks = 5;
-        // No active play phase: the only screen signal is the one this test sets.
-        engine.state.play_phase_idx[0] = 99;
-        engine.state.play_screen_contact_ds[0] = u8::from(screen_recent);
-        // Team-mates at least 4 m from the handler so no screen is registered as ready.
+        // Keep other teammates out of the contact/drive lane.
         for (slot, &xy) in [(10.5, 6.3), (10.5, -6.3), (3.0, 6.3), (1.0, -5.0)]
             .iter()
             .enumerate()
@@ -2612,12 +2648,21 @@ mod switch_iso {
         assert_eq!(engine.switch_iso[0].prev_guard, Some(15));
         assert_eq!(engine.switch_iso[0].ticks_left, 0);
         place(&mut engine, 15, (HANDLER_XY.0 - 4.0, HANDLER_XY.1 + 3.0));
-        place(
-            &mut engine,
-            new_guard,
-            (HANDLER_XY.0 + 0.8, HANDLER_XY.1 + 0.6),
-        );
-        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+        if screen_recent {
+            place_contact_screen(&mut engine, 4, new_guard);
+        } else {
+            place(&mut engine, new_guard, (8.10, 0.20));
+        }
+        let st = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+        assert!(matches!(st, StepStatus::TickCompleted { .. }), "{st:?}");
+        if screen_recent {
+            let observed = engine.screen_observations[4];
+            assert!(
+                observed
+                    .is_some_and(|s| s.ready && s.contact && usize::from(s.defender) == new_guard),
+                "{observed:?}"
+            );
+        }
         let epv = engine.last_debug_frame.player_debug[0].epv_centi;
         let action = engine.state.players[hr].action_state;
         let branch = engine.state.pnr_read_branch[0];
@@ -2634,24 +2679,28 @@ mod switch_iso {
         // The opening tick does not decrement the window.
         assert_eq!(ticks_left, SimulationEngine::SWITCH_ISO_MAX_TICKS);
         assert_eq!(branch, 5, "the documented Switch read becomes observable");
-        // Same scene without a recent screen: identical positions, RNG and base values.
-        // Control: identical scene, but a 211 cm handler is not mismatched with the 211 cm big.
+        // Control: same screen, but a 211 cm handler is not mismatched with the 211 cm big.
         let (_ctl, _s, ctl_epv, ctl_action, ctl_branch, ctl_ticks) = two_ticks(18, true, 211.0);
         assert_eq!(ctl_ticks, 0);
         assert_eq!(ctl_branch, 0);
-        // The control keeps following the play; the isolation attacks off the dribble and
-        // never values the possession lower than the control did.
-        assert_ne!(ctl_action, PlayerActionState::Drive, "ctl_epv={ctl_epv}");
+        // The ordinary offense may also choose a drive in this geometry. The
+        // mismatch must open a distinct window and improve the actual read's
+        // value, not make Drive illegal in the same-size control.
         assert_eq!(iso_action, PlayerActionState::Drive, "iso_epv={iso_epv}");
-        assert!(iso_epv >= ctl_epv, "iso_epv={iso_epv} ctl_epv={ctl_epv}");
+        assert!(
+            iso_epv > ctl_epv,
+            "iso_epv={iso_epv} ctl_epv={ctl_epv} ctl_action={ctl_action:?}"
+        );
     }
 
     #[test]
     fn same_size_guard_change_or_no_screen_does_not_open_a_window() {
         // 15 -> 16: both 193 cm, so the guard change is not a mismatch.
-        let (_e, _s, _epv, _a, branch, ticks_left) = two_ticks(16, true, 193.0);
-        assert_eq!(ticks_left, 0);
-        assert_eq!(branch, 0);
+        for (guard, contact) in [(16, true), (18, false)] {
+            let (_e, _s, _epv, _a, branch, ticks_left) = two_ticks(guard, contact, 193.0);
+            assert_eq!(ticks_left, 0);
+            assert_eq!(branch, 0);
+        }
     }
 
     #[test]
