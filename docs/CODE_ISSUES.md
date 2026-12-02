@@ -7,8 +7,8 @@
 
 | ID | 领域 | 摘要 | 状态 |
 | --- | --- | --- | --- |
-| `ISS-001` | 引擎/争球 | 跳球仍是评级加权抽签+直线飞向预设接球人，跳球者落地无争抢 | Open |
-| `ISS-002` | 物理/遥测 | `PassKind` 编码在核心、审计与中文战报间存在断层（`HANDOFF=5`，槽位 `4` 空缺） | Open |
+| `ISS-001` | 引擎/争球 | 合法接触后拨球，实际控制才启动进攻；保留 NBA/FIBA 不同重启规则 | Fixed |
+| `ISS-002` | 遥测/战报 | `PassKind` 保留既有编码，手递手 `5` 在事件、解码及中文战报一致，历史 `4` 保留 | Fixed |
 | `ISS-003` | 物理/防守 | 抢断极低（`0.20/场`），缺持球压迫剥球、无球拨球与松球追抢 | Open |
 | `ISS-004` | 物理/投篮 | 封盖与篮筐物理耦合不足、扣篮/上篮/底角三分弹道同质化、缺进攻干扰球路径 | Open |
 | `ISS-005` | 战术/配置 | `pnr_read_branch` 语义窄化、`SwitchIso` 依赖清边启发、战术图谱 V2 尚未广泛启用 | Open |
@@ -18,9 +18,16 @@
 | `ISS-009` | 服务端/存储 | `QuotaTracker.config_cache_pool` 零写入且单文件 `wal_log.bin` 无压实归档 | Open |
 | `ISS-010` | 工具链/命令行 | 校验基准与高级自动调参需求分离，缺独立的成对回归调参工作流边界 | Open |
 | `ISS-011` | 规则/罚球 | 卡位槽位 \|y\|=2.70 m 在限制区外，轻体重占位球员被判离位 → 双方同时违例 → 每次末罚变中圈争球且命中被取消 | Fixed |
-| `ISS-012` | 规则/三秒 | 「正在离区」判据对无球慢跑绕圈无效，无球球员在限制区内 29–37 拍后被吹进攻三秒；根因未定位，试做补丁已回退 | Open |
+| `ISS-012` | 规则/三秒 | 持球与无球在限制区内停滞、目标分离与避让拉回区内致大量进攻三秒（根因见 `ROOT_CAUSE_ISS-012.md`） | Fixed |
 | `ISS-013` | 记录/事件 | 接球脱手后由目标回收走争板路径，重发同 `possession_id` 的 `PossessionEstablished(trig=4)` 且缺 `PassCompleted` | Fixed |
-| `ISS-014` | 动作/节奏 | 接球→出手被 7 拍决策节拍与固定前摇量化为 10 拍（Catch 4 拍 + dribble 1 拍 + windup 3 拍） | Open |
+| `ISS-014` | 动作/节奏 | 接球余速被误作主动运球，令合格接投在常规决策节拍下延迟到 10 拍 | Fixed |
+| `ISS-015` | 规则/回场 | 传球飞行擦中线提前置 `ball_in_frontcourt`、近中线 `Drive corridor=3` 倒退与末节 `endgame_wp` 传回后场致 `VIO_BACKCOURT` | Fixed |
+| `ISS-016` | 呈现/UI | 球场 `Arch` 后缀、基础胶囊避让、死球/得分提示、长传插值、Sidecar 排版与播放竞态的首轮修复 | Fixed（剩余问题见 `ISS-017`） |
+| `ISS-017` | 呈现/复盘 | 离散帧和 Sidecar 错拍/决策串台、客队传球候选丢弃、标签互遮、得分 FX 与播放时间同步修复（V1–V4） | Fixed |
+| `ISS-018` | 物理/篮板 | E1 外围误起跳已修；E2 投篮后防守卡位目标过度集中，移至后续专项 | Open（E2） |
+| `ISS-019` | 战术/导航 | E3 后场推进拖车与跑道锁定、E4 掩护生命周期与 `spread_pnr` 阶段交接已修复 | Fixed |
+| `ISS-020` | 输出/战报 | 投失出界按同拍团队篮板及裁决链叙述，不把通用出界事件归为射手个人违例 | Fixed |
+| `ISS-021` | 物理/CCD | 未收敛的局部约束会冻结全场位移，延误无关球员回场 | Open |
 
 ---
 
@@ -28,9 +35,8 @@
 
 ### `ISS-001`：跳球/争球物理路径脚本化与球权矢量化不足
 
-- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_jump_ball`、`step_live_ball` 拨球飞行分支）；实证见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md) 附录 A（seed 42 全场 3 次跳球）。
-- **现状**：开场/加时跳球按能力权重抽签决定拨球胜方，随后球沿预设直线飞向预设接球人并直接进入 `Held`，跳球者落地后不参与拨球区实时争抢；争球规则虽存在 `VIO_JUMP_BALL` 等枚举与 `PeriodStarted.arrow_side`，但真实物理争抢未闭环。
-- **修复方向**：对应 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md) 纵切 1：让起跳高度、触球时机与拨球方向产生真实抛物线/自由球状态，跳球者与周围球员基于位置与反应参与接球或松球争抢，明确球权交替箭头（`possession_arrow`）在开球与所有争球回合后的翻转提交点。
+- **位置**：[`crates/hoops-core/src/engine/jump_ball.rs`](../crates/hoops-core/src/engine/jump_ball.rs)；旧行为见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md) 附录 A。
+- **修复**：只在最高点之后由能够够到球的跳球者拨球；随后是双方均可争抢的自由球，不再向预设后卫传球。拨球启动比赛钟，实际控制才确认球权、启动进攻钟；NBA 加时与 FIBA 交替球权分别沿用既有规则。证据见 [录像复盘计划](FILMROOM_FIX_PLAN.md)。
 
 ### `ISS-002`：`pass_kind` 编码映射在核心、审计与战报间不一致
 
@@ -39,8 +45,7 @@
   - [`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（`select_pass_kind`、`PassReleased` 构造）
   - [`crates/hoops-audit/src/shot_mix.rs`](../crates/hoops-audit/src/shot_mix.rs)（`PASS_KIND_NAMES`）
   - [`crates/hoops-output/src/pbp_zh.rs`](../crates/hoops-output/src/pbp_zh.rs)
-- **现状**：`pass.rs` 跳过编码 `4` 并把手递手定义为 `HANDOFF=5`；而审计层 `shot_mix` 与中文战报按连续索引或默认回退处理，导致 `HANDOFF` 类型统计/文案脱节或退化为未知分类。
-- **修复方向**：将传球类型收敛为 `wire_schema_v1/enums.rs` 共享枚举或统一常量表，显式定义 `4` 的用途或让 `shot_mix` 与 `pbp_zh` 严格按同源映射解码，并补全手递手传球遥测与战报测试。
+- **修复**：共享 `PassKind` 定义现行击地 `1`、手递手 `5`。生成事件沿用传球上下文的类型，不把手递手伪装成胸前直传；Rust 和 Viewer 解码器接受 `5`。`4` 只保留历史读取，战报不再猜成界外发球，审计保留既有 `kind4` 键。早期写为 `1` 的递手事件无法事后辨识，原档不重编号。当前改动不证明递手接触，战术执行另验。
 
 ### `ISS-003`：抢断事件极稀少与松球争抢路径缺失
 
@@ -50,12 +55,12 @@
 
 ### `ISS-004`：投篮封盖判定、弹道区分与进攻干扰球路径问题
 
-- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_shot_in_flight`）；实证见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md) 附录 A。
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_shot_in_flight`）、[`crates/hoops-core/src/engine/shot_forms.rs`](../crates/hoops-core/src/engine/shot_forms.rs)、[`crates/hoops-core/src/physics/shot.rs`](../crates/hoops-core/src/physics/shot.rs)；实证见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md) 附录 A 与 [FILMROOM_FIX_PLAN.md](FILMROOM_FIX_PLAN.md) E8。
 - **现状**：
   1. 封盖缺少完整的防守人起跳高度—臂展手部轨迹与球飞行轨线在亚拍上的几何交集验证；`506008c` 50 场平均封盖仅 `1.5–1.65`/场。
-  2. `launch_velocity` 与框碰撞模板对扣篮/上篮/底角三分区分不足：seed 42 复盘中 11 次扣篮仅中 4（包含 3.1 m 空位扣篮弹筐 8 拍 `RimOut`），10 次底角三分打铁全部落在 `rim_touched=1, class=3`。
+  2. E8 已拆出 `shot_forms.rs` 与 `launch_field_goal`，按释放位置/净空校验扣篮与短板打板上篮弹道；但底角三分打铁弹筐分布与常规投篮框碰撞模板仍未关闭。
   3. 防守干扰球/goaltending 存在部分路径，但进攻方干扰球（offensive basket interference）实时触发机制不完整。
-- **修复方向**：对应纵切 3：按出手类型区分出手点高度、倾角与扣篮直接扣进路径；建立连续手-球空间扫描替代粗粒度封盖抽签，并对称补全攻防两端的圆柱体干扰球判定。
+- **修复方向**：对应纵切 3：补全连续手-球空间扫描替代粗粒度封盖抽签，对称补全攻防两端的圆柱体干扰球判定，并继续完善底角三分弹道。
 
 ### `ISS-005`：`pnr_read_branch` 标记语义过窄、`SwitchIso` 启发式与 V2 战术图采用率低
 
@@ -78,9 +83,9 @@
 
 - **位置**：[`crates/hoops-core/src/engine/rules_commit.rs`](../crates/hoops-core/src/engine/rules_commit.rs)（`VIO_JUMP_BALL` 处理、L178 `clear_path_qualifies`）、[`crates/hoops-core/tests/p2_long_tail_rules.rs`](../crates/hoops-core/tests/p2_long_tail_rules.rs)；实证见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md) 附录 A。
 - **现状**：
-  1. `VIO_JUMP_BALL` 与 `clear_path_qualifies` 虽然在 `p2_long_tail_rules.rs` 中通过人工状态注测试了提交路径，但物理/规则评估链路在常规对局中极少自然生成对应初判。
-  2. seed 42 复盘中观察到 `PossessionEstablished` 全场发射 `253` 次而实际进攻回合仅 `197` 个（防守篮板后首次接球会使用同 `possession_id` 复发 `trig=4`）。
-- **修复方向**：对齐物理争球与快攻包夹/拉人路径的自然触发条件；审计 `PossessionEstablished` 发射点，区分“回合建立”与“球权控制人转移”，避免复发破坏回合计数统计。
+  1. `VIO_JUMP_BALL` 与 `clear_path_qualifies` 虽然在 `p2_long_tail_rules.rs` 中通过人工状态注入测试了提交路径，但物理/规则评估链路在常规对局中极少自然生成对应初判。
+  2. 接球脱手回收重复发射 `PossessionEstablished(trig=4)` 的子问题已于 `ISS-013`（`7b507b9`）修复；此处仅保留第 1 项活球实时触发缺口。
+- **修复方向**：对齐物理争球与快攻包夹/拉人路径的自然触发条件。
 
 ### `ISS-008`：真实性校准长期超标项（`3PA%`、`AST%`）与决策中间动作缺失
 
@@ -113,27 +118,66 @@
 
 ### `ISS-011`：罚球卡位几何导致末罚必为争球
 
-- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_free_throws` Stage 0 槽位坐标 `y = ±2.70`；`free_throw_lane_offenders` 用 `footprint_intersects_paint` 判占位合法性）。
-- **现状**：限制区半宽 2.4384 m，槽位中心离边缘 0.2616 m；`collision_radius_m = (0.24 + (weight−75)·0.0014).clamp(0.22, 0.42)`，体重 < 95 kg 的球员足迹不与限制区相交，被判「离开槽位」。两队各有此类球员时 `double_violation` 成立 → `ResumeJumpBall`，且 `made` 被 `offense_violation` 取消。种子 7 全场 17/17 末罚→跳球，罚球命中率因此虚低到 55.9%。
-- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-011——槽位移到限制区内侧并用槽位矩形判定。
+- **状态**：Fixed（`7b507b9`）。
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_free_throws` 槽位坐标 `free_throw_lane_slot_y`）、[`crates/hoops-core/src/physics/mod.rs`](../crates/hoops-core/src/physics/mod.rs)（`lane_space_contains` 槽位带判定）。
+- **修复与验证**：将卡位槽位移到限制区内侧并用槽位带判定合法占位，不再按体重半径误判轻体重球员离位；`seed 7` 全场跳球 **19 → 2**、罚球命中率 **55.9% → 84.6%**，测试 `light_players_in_free_throw_lane_slots_are_not_violators` 通过。
 
-### `ISS-012`：进攻三秒「正在离区」与无球跑位缺口
+### `ISS-012`：进攻三秒「正在离区」与持球/无球离区路径修复
 
-- **状态**：Open；根因定位部分完成，完整目标振荡来源待定位；本报告没有引擎改动。
-- **位置**：[`crates/hoops-core/src/engine/rules_commit.rs`](../crates/hoops-core/src/engine/rules_commit.rs)（`check_paint_clocks` footprint 计时/速度 grace）；[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（`compute_offense_kinematic_target` 的 drive/cut/spacing 目标）；[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（个人计划、队友目标分离、运动执行）。
-- **证据**：种子 7 的 18 次进攻三秒里只有 3 次 offender 是当拍持球人；种子 42 第 3996 拍 Jrue (#0) 无球三秒。该拍先前目标已在区外，但队友目标分离修改有效目标；第 3992 拍与 Jokic (#19) CCD 接触把离区速度从 `(-0.608,-3.716)` m/s 改为 `(0.459,0.425)`，paint timer 27→28、grace 5→4，随后 grace 用尽而足迹仍在区内。`handler_is_driving` 时 `compute_drive_and_react_relocation` 明确会给距筐 <3.8 m 的无球球员 dunker-spot 目标，且早返回绕过调用点较晚的 paint-timer exit override。
-- **未定位**：其余回合里目标在 dunker spot、底角、spacing 之间切换的完整触发链，以及碰撞后的重规划/队友分离分别造成多少三秒。根因定位报告见 [`ROOT_CAUSE_ISS-012.md`](ROOT_CAUSE_ISS-012.md)。
-- **下一步**：先经用户确认根因报告，再写可审阅的详细设计；不调 grace 常数、不以坐标夹制代替动作。
-
+- **状态**：Fixed（2026-12-01）。
+- **位置**：[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（`evaluate_ball_handler_decision` 禁区耗时惩罚与决策即时触发、`nearest_paint_exit_target`、`separate_offensive_targets` 与 `enforce_offensive_separation` 的 `must_exit_paint` 优先保护）；[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_player_kinematics_and_ccd` 纳入非强行突分的持球人与无球退区目标，并禁止下游 `avoid_x/y` 把退区目标拉回限制区）。
+- **验证对照**（`filmroom_scan.mjs` 全场实测）：`seed 42` `VIO_OFF_3S` **19 → 0**、`seed 7` `VIO_OFF_3S` **17 → 0**；`court_navigation` 与 `m1_fsm_physics::ball_handler_in_paint_early_in_shot_clock_clears_before_three_seconds` 通过。
 
 ### `ISS-013`：接球脱手回收重复发射回合事件
 
-- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_rebound_scramble` 的 `PossessionEstablished{trigger_kind:4}` 发射点，`no_rebound_stat` 分支）。
-- **现状**：传球在接球时变为松球、由目标球员回收，走争板路径发出同 `possession_id` 的第二个 `PossessionEstablished`，且该次接球没有 `PassCompleted`。种子 42：253 次事件 / 197 回合；种子 7：287 / 236。
-- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-007 第 2 点——区分「回合建立」与「回合内控制人转移」。
+- **状态**：Fixed（`7b507b9`）。
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`step_rebound_scramble` 结算处、`loose_pass_target_roster`）。
+- **修复与验证**：进攻方重获控制（进攻篮板或救回散球）不再重发同 `possession_id` 的 `PossessionEstablished`；救回者正是传球目标时发射 `PassCompleted{bobbled_recovered: 1}`。`seed 42` 事件/唯一回合 **253/197 → 209/209**、`seed 7` **287/236 → 223/223**，`trigger_kind: 4` 不再出现（测试 `fix_plan_sg1.rs`）。
 
-### `ISS-014`：接球→出手固定 10 拍
+### `ISS-014`：接球误运球与接投延迟
 
-- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（`Catch` 态固定 4 拍）、[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（`shot_windup_for`、决策节拍）。
-- **现状**：种子 42 的 74 次接投三分里 47 次 lag 恰为 10 拍；节奏由节拍与前摇常数决定而非球员动作。
-- **修复方向**：见 [FIX_PLAN.md](FIX_PLAN.md) ISS-008 第 2 点——传球离手时预计算接投意图，前摇随球员节奏。
+- **状态**：Fixed（2026-12-01）。
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（接球检查与持球移动）、[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（决策节拍、投篮准备与 `shot_windup_for`）。
+- **修复与验证**：只为已经站稳且符合接球高度、朝向和防守距离的球员保持快投姿态；移动接球者继续调整，而不是因余速启动运球。保留正常决策节拍和原生前摇。NBA/FIBA 固定摆位由 10 拍缩至 9 拍且无误运球；两赛制各 50 场校准无新增越界。参见 [录像复盘修复方案](FILMROOM_FIX_PLAN.md) E5。
+
+### `ISS-015`：传球擦中线误吹回场、近中线回撤运球与末节回传后场
+
+- **状态**：Fixed（2026-12-01）。
+- **位置**：[`crates/hoops-core/src/engine/mod.rs`](../crates/hoops-core/src/engine/mod.rs)（移除传球飞行阶段擦过中线即提前置 `ball_in_frontcourt = true` 的逻辑；前场持球人在 `compute_offense_kinematic_target` 返回处与 `NavigationVelocity::for_player` 启用中线前场边界）；[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)（禁止 `ox * attack_dir < 4.5` 时发起后撤运球 `Drive { corridor: 3 }`；末节 `endgame_wp` 过滤回传后场或未回场/边线危险目标）；[`crates/hoops-output/src/pbp_zh.rs`](../crates/hoops-output/src/pbp_zh.rs)（非抢断 `RuleCode::NONE` 失误改为渲染“传球/丢球失误”）。
+- **验证对照**：`seed 7` `VIO_BACKCOURT` **3 → 0**、`seed 42` 维持 **0**；`m1_fsm_physics::backcourt_to_frontcourt_pass_grazing_midcourt_does_not_flip_frontcourt_before_catch` 通过。
+
+### `ISS-016`：Web 控制台画面渲染与回放交互修复
+
+- **状态**：Fixed（2026-12-01）。
+- **位置**：[`viewer/renderer.js`](../viewer/renderer.js)、[`viewer/app.js`](../viewer/app.js)、[`viewer/styles.css`](../viewer/styles.css)。
+- **修复内容**：剥离球员展示名末尾 `Arch` 后缀以恢复球场真实姓氏；改为“圆点先绘 + 二遍碰撞避让排布胶囊标签”缓解篮下互遮；补足鸣哨/挑战冻结与进球飘字反馈并放宽长传插值门限至 `22 m`；修复 `#tick-slider` 80 ms 防抖覆盖点击播放的竞态，并为 `.sidecar-grid` 增加纵向排版及己方无球过期提示。
+
+### `ISS-017`：观战/战术叠层同步、标签布局、动效与标签映射（V1–V4）
+
+- **状态**：Fixed（2026-12-01）。
+- **位置**：[`viewer/app.js`](../viewer/app.js)、[`viewer/renderer.js`](../viewer/renderer.js)、[`viewer/codec.js`](../viewer/codec.js)、[`viewer/replay-state.js`](../viewer/replay-state.js)、[`viewer/court-labels.js`](../viewer/court-labels.js)、[`viewer/playback-fx.js`](../viewer/playback-fx.js)、[`viewer/motion-projection.js`](../viewer/motion-projection.js)、[`viewer/defense-labels.js`](../viewer/defense-labels.js)、[`viewer/display-name.js`](../viewer/display-name.js)、[`crates/hoops-core/src/wire_schema_v1/sidecar.rs`](../crates/hoops-core/src/wire_schema_v1/sidecar.rs)。
+- **修复内容**：V1 统一单拍离散采样与持球决策绑定（修复 45 B `SCD1` 跨持球人串台与客队全场槽候选丢失）；V2 统一球场胶囊标签避让、`drawTextPill` 与按 `roster_idx` 隔离轨迹；V3 得分动效前景绘制/播放时间轴同步及离地视觉映射；V4 覆盖 9 个防守规则 HUD 标签、展示层去 `Arch` 与 `PassKind` 编码统一。详见 [FILMROOM_FIX_PLAN.md](FILMROOM_FIX_PLAN.md) 与 [FILMROOM_REGRESSION.md](FILMROOM_REGRESSION.md)。
+
+### `ISS-018`：外围误跳抢（E1）与投篮后篮板站位拥堵（E2）
+
+- **状态**：Open（E1 Fixed；E2 移至后续专项）。
+- **位置**：[`crates/hoops-core/src/engine/physics.rs`](../crates/hoops-core/src/engine/physics.rs)（`step_shot_or_rebound_kinematics`）。
+- **说明**：E1 已分离 `dist_to_nav_target` 与真实可触球距，修复距球 5–7 m 外围平衡点误起跳；E2 投篮飞行与打铁后防守卡位/冲板拥堵经多轮对照均未通过实际拥堵验收，候选已撤出并归档至 `target/filmroom/rebound-spacing/`，详见 [FILMROOM_FIX_PLAN.md](FILMROOM_FIX_PLAN.md) E2 与 [FILMROOM_REGRESSION.md](FILMROOM_REGRESSION.md)。
+
+### `ISS-019`：后场推进落位交接（E3）与掩护生命周期/阶段交接（E4）
+
+- **状态**：Fixed（2026-12-01）。
+- **位置**：[`crates/hoops-core/src/engine/offense.rs`](../crates/hoops-core/src/engine/offense.rs)、[`crates/hoops-core/src/engine/screens.rs`](../crates/hoops-core/src/engine/screens.rs)、[`crates/hoops-core/src/engine/play_handoff.rs`](../crates/hoops-core/src/engine/play_handoff.rs)、[`crates/hoops-core/src/wire_schema_v1/state.rs`](../crates/hoops-core/src/wire_schema_v1/state.rs)（`TransitionLanes` / `TRL1`）。
+- **修复内容**：E3 锁定快攻跑道并保留常规推进接应点与半场入场交接；E4 统一掩护站稳/接触/受益人使用生命周期（移动掩护不再误画成站稳，邻居不计接触），并修复 `spread_pnr` 阶段切换无条件把持球人拉回无球锚点的问题。详见 [FILMROOM_FIX_PLAN.md](FILMROOM_FIX_PLAN.md) E3/E4。
+
+### `ISS-020`：失投出界中文战报归因语义（E6）
+
+- **状态**：Fixed（2026-12-01）。
+- **位置**：[`crates/hoops-output/src/pbp_zh.rs`](../crates/hoops-output/src/pbp_zh.rs)（`PbpZhContext`）、[`crates/hoops-cli/src/main.rs`](../crates/hoops-cli/src/main.rs)、[`crates/hoops-server/src/live_actor.rs`](../crates/hoops-server/src/live_actor.rs)、[`crates/hoops-server/src/batch_scheduler.rs`](../crates/hoops-server/src/batch_scheduler.rs)、[`crates/hoops-server/src/whatif.rs`](../crates/hoops-server/src/whatif.rs)。
+- **修复内容**：按同拍防守死球团队篮板 + `VIO_OOB` 及 `ruling_id` 裁决链渲染“投篮不中，球出界；……获团队篮板并发球”，单条缺失上下文时保守渲染“球出界”，不把 `offender_roster_idx` 误归为个人违例。
+
+### `ISS-021`：CCD 停位冻结无关球员（独立于 E2）
+
+- **位置**：[`run_swept_ccd_step`](../crates/hoops-core/src/physics/mod.rs) 的剩余时间处理。未收敛时以当前坐标结束本拍，非接触球员也不再位移。
+- **复现**：NBA seed 42（湾区传切 vs 波士顿五外）第 22428–22430 拍的争板；`target/filmroom/rebound-spacing/reproduce-ccd-freeze.rs` 以两名相切队友和一名无关球员复现，后者每拍位移约 0.559 m→0。NBA seed 77（波士顿五外 vs 高原中枢）第 11679–11706 拍的活球越界停留也有同类症状；回场目标已经在界内，11684–11706 拍所有球员坐标不动，第 11707 拍恢复。当前版本与此前已验收二进制的该场公开流逐字节相同；CCD 探针开关的公开帧、Debug、哈希一致。证据见 `target/filmroom/deviation-review/navigation-ccd.txt`。
+- **后续验收**：独立修复求解器；在两段同状态重放和三人摆位验证无关球员持续积分、接触体不穿透，并复验原 `court_navigation` 20 拍上限、规则、热路径及 Native/WASM 确定性。不修改站位参数或放宽阈值来规避。

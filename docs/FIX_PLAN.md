@@ -1,6 +1,7 @@
 # 修改方案：基于两场整场复盘与代码问题账本
 
-> 对象：`docs/CODE_ISSUES.md` 的 `ISS-001`–`ISS-010`，加上两场整场复盘新定位的四个代码缺陷（建议登记为 `ISS-011`–`ISS-014`）。设计北极星见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md)。补能力期间门禁与标定冻结：本方案不改 tunables、不调合格线、不为了恢复绿色改模拟。
+> 对象：`docs/CODE_ISSUES.md` 的 `ISS-001`–`ISS-010`，加上两场整场复盘新定位的四个代码缺陷（`ISS-011`–`ISS-014`）。设计北极星见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md)。补能力期间门禁与标定冻结：本方案不改 tunables、不调合格线、不为了恢复绿色改模拟。
+> **文档定位**：本文件保留整场复盘后的初始修复设计；`ISS-012` 根因定位见 [ROOT_CAUSE_ISS-012.md](ROOT_CAUSE_ISS-012.md)，录像复盘专项见 [FILMROOM_FIX_PLAN.md](FILMROOM_FIX_PLAN.md)，各条目最新 `Fixed`/`Open` 状态以 [CODE_ISSUES.md](CODE_ISSUES.md) 为准。
 
 ## 0. 原则与交付物
 

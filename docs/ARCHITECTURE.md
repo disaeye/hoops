@@ -1,6 +1,6 @@
 # Hoops 篮球比赛模拟引擎 — 系统架构规范
 
-> 文档基线：`506008c`（当前已实现架构）。
+> 当前已实现系统架构说明。
 > 冻结线协议、WASM ABI 与归档格式详见 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)；已知代码缺陷与校准跟踪见 [CODE_ISSUES.md](CODE_ISSUES.md)；演进目标与纵向切片见 [BASKETBALL_CAPABILITIES.md](BASKETBALL_CAPABILITIES.md)。
 
 ---
@@ -35,7 +35,7 @@ Hoops 是一个**确定性 10 Hz（0.1 s/tick）纯整数/浮点可重现篮球�
   - `playbooks/`：8 套进攻战术配置（`ato_quick_three`、`five_out_delay`、`high_post_hub`、`horns_flare`、`post_iso`、`spain_pnr`、`split_action`、`spread_pnr`）
   - `defenses/`：4 套防守策略（`drop_base` / `switch_all` / `blitz_heavy` / `zone_2_3`）
   - `benchmarks/`：基准数据集清单与 PBP ID 列表
-- **前端目录 [`viewer/`](../viewer/)**：纯原生 ES Module SPA（无打包构建步骤），包含 `index.html`、`styles.css`、`app.js`、`codec.js`、`court.js`、`renderer.js`。
+- **前端目录 [`viewer/`](../viewer/)**：纯原生 ES Module SPA（无打包构建步骤），包含 `index.html`、`styles.css`、`app.js`、`codec.js`、`court.js`、`renderer.js`，以及可单测的纯辅助模块 `court-labels.js`、`defense-labels.js`、`display-name.js`、`motion-projection.js`、`playback-fx.js`、`replay-state.js`。
 - **验证脚本 [`scripts/`](../scripts/)**：包含统一门禁入口 `check.sh`，WASM/几何/编码/浏览器验收脚本、`filmroom_dump.mjs` / `filmroom_scan.mjs` 及文档一致性检查 `verify_docs.mjs`。
 
 ---

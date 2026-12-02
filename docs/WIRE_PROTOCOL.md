@@ -58,9 +58,13 @@
 | `FootworkTelemetryPublic` | **16 B** (`FOOTWORK_TELEMETRY_BYTES`) | 脚步与违例依据：`dribble_status`、`pivot_foot`、`steps_since_gather`、`footwork_flags & 0x3F`、`pivot_x/y_mm`、`gather_game_clock_ds`、`closely_guarded_timer_ds`、`gather_tick` |
 | `SelfCoachFrameSidecar` | **45 B** (`SELF_COACH_SIDECAR_BYTES`) | P2.2 己方教练私有帧侧栏（按单方订阅隔离下发）：`tick(u32)`、`side(u8)`、`handler_slot(i8)`、`decision_action(u8)`、`handler_epv_centi(i16)`、Top-2 传球候选（槽位+价值+拦截千分比）、`matchups[5]`、`screen_ready_ticks`、`switch_iso_ticks_left`、`observed_coverage`、`play_phase_idx`、`possession_id(u32)`、`decision_tick(u32)`、`reserved[9]` |
 
+`handler_slot` 为己方队内槽（`0–4`，`-1` 无活球持球人）；`pass1_slot`、`pass2_slot` 为全场槽（主队 `0–4`、客队 `5–9`，`0xFF` 无候选）。决策和候选只对当前连续控球球员有效，失效置 `decision_action=0xFF` 并清理决策载荷。旧档字节兼容：客户端通过同拍公开帧和连续控球记录验证旧候选的归属，无法验证时不展示。`reserved` 仍全零。
+
 ---
 
 ## 4. 事件记录负荷（`GameRecordEventPayload`）
+
+`JumpBallTapped.tip_winner_side` 只标记率先拨到球的一方，不代表该队已控球。跳球后的球队控制以 `PossessionEstablished(trigger_kind=0)` 为准，双方可能不同；拨球期间公开帧保持球权未知。帧与事件字节布局不变。
 
 源文件：[`crates/hoops-core/src/wire_schema_v1/events.rs`](../crates/hoops-core/src/wire_schema_v1/events.rs)（共 **28** 种负荷：`0x01..=0x1C`）
 
@@ -95,6 +99,8 @@
 | `0x1B` | 16 B | `FoulAssessedRecord` | `ruling_id`, `rule_code`, `offending_side`, `offender`, `foul_category`, `counts_team_foul`, `resulting_personal_fouls`, `ejected_or_fouled_out_flags` |
 | `0x1C` | 20 B | `ClockAdjusted` | `adjust_reason`, `delta_game_clock_ds_signed`, `new_game_clock_ds`, `new_shot_clock_ds`, `affected_slot_mask`, `affected_roster_indices[10]` |
 
+现行 `PassReleased.pass_kind` 单字节编码：`0` 胸前直传、`1` 击地、`2` 高吊、`3` 长传快下、`4` 历史可读保留值、`5` 手递手。引擎不产生 `4`，战报只显示通用「传球」，不推断界外发球。早期物理实现引入前曾用 `1` 记录战术递手；V1 事件没有对应的语义版本字段，读取时保留原码而不猜测或改写旧档。新生成事件的 `5` 表示引擎选择了递手类型，不单独证明真实手部接触。
+
 ---
 
 ## 5. 归档文件容器与增量流格式
@@ -109,11 +115,13 @@
 | **独立确定性回放** | `HRPL` (`v1`, zstd=1) | `16 B` 头部（magic + version + comp + `reserved=0` + uncompressed len）+ Zstd 压缩 `ReplayManifest`（`init_spec` 兼容 V1/V2 + `applied_commands` + 可选 `ReplayVerificationV1`；上限 `2,097,152 B`） | [`hreplay.rs`](../crates/hoops-output/src/hreplay.rs) |
 | **哈希轨迹文件** | `HTR1` (`v1`) | 存储 `final_rolling_hash`、`tick_step` 与逐拍哈希采样，供 `hoops-cli bisect` 对齐定位分歧拍 | [`htr.rs`](../crates/hoops-core/src/wire_schema_v1/htr.rs) |
 
+`HPS1` 保留配置中的原始球员名称、标识和球衣号码。球场、中文战报与叙述在展示层去掉内置原型阵容的 `Arch` 标记，不改头文件、比赛事件或录像字节。
+
 ---
 
 ## 6. 引擎检查点与服务端传输（WS / WAL）
 
-- **引擎检查点兼容**（[`state.rs`](../crates/hoops-core/src/wire_schema_v1/state.rs)）：写入一律使用 `EngineCheckpointSnapshotV2`，通过 `EngineCheckpointSnapshotV2::decode_compat` 先尝试 `V2`、失败回退读取 `EngineCheckpointSnapshotV1`。
+- **引擎检查点兼容**（[`state.rs`](../crates/hoops-core/src/wire_schema_v1/state.rs)）：写入一律使用 `EngineCheckpointSnapshotV2`，通过 `EngineCheckpointSnapshotV2::decode_compat` 先尝试 `V2`、失败回退读取 `EngineCheckpointSnapshotV1`。正在快攻且已锁定跑道时，V2 在事件数组后可带 `TRL1` 扩展（`u32` 回合 ID、`u8` 球队侧、5 个阵容位置、5 个跑道编号、`bool` 篮下通道侧；共 20 B 含 tag），并把它计入状态哈希；缺扩展的历史检查点按原字节解码，恢复后首次快攻移动重新分配。公开帧、事件和录像容器布局不变。
 - **WebSocket 二进制帧标签**（[`crates/hoops-server/src/ws.rs`](../crates/hoops-server/src/ws.rs)）：
   - `0x01`（`WS_TAG_HPS1`）：`Hps1Header` 流头包。
   - `0x02`（`WS_TAG_PUBLIC_FRAME`）：`PublicFrameV1`（124 B）公开帧。
