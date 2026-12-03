@@ -74,6 +74,15 @@ Hoops 是一个**确定性 10 Hz（0.1 s/tick）纯整数/浮点可重现篮球�
 
 外围配合 `[[role_defs]]` 与 `[[pnr_rules]]`（支持嵌套 `PredicateExpr` 条件表达式决定 `coverage` 覆盖策略、`on_ball_action` 与 `help_rule`），由 `DefenseStrategy` 运行期解析执行。
 
+### 3.4 赛前决策策略 Profile
+
+`hoops-cli run --policy-profile configs/policies/scripted_on_ball.toml` 可为原生比赛指定策略。也可从 Rust 通过 `PolicyProfile::compile` 和 `SimulationEngine::new_with_policies` 注入已注册的实现。未指定时使用 `heuristic_v1`。参考 [兼容配置](../configs/policies/legacy.toml)和[主队持球脚本配置](../configs/policies/scripted_on_ball.toml)。
+
+- 优先级从低到高：`global_default` → `[home]` / `[away]` 的 `default` → `[home.points]` / `[away.points]` 的决策点 → `[home.slots."0"]` 之类的阵容槽位 → `[home.players."球员ID"]` 之类的球员绑定。后两层仅适用于单人决策点。槽位是当前场上顺序 `0..=4`，不是球衣号或名单顺位；球员 ID 必须属于对应球队。
+- 决策点键使用 [`DecisionPointId`](../crates/hoops-core/src/decision.rs) 的确切名称，例如 `OnBallAction`。默认引用必须兼容所有实际继承到的决策点；未注册、不兼容、非法作用域和未知字段直接报错，不回退。`scripted_on_ball` 的 `prefer` 是 1–7 项不重复的动作类别，从当前合法候选中按优先级选取。
+- 该 Profile 不写入旧版比赛规格或回放。带 `--policy-profile` 的 `run` 当前不能同时使用 `--out-dir`，避免生成无法准确重演的旧版归档。
+- 原生 `enqueue_policy_switch` 接收球队和决策点绑定切换，在不早于请求拍的首个安全 `PreTick` 按接收顺序生效，先于原有教练命令。安全窗口为暂停、节间、球尚未可支配的发球准备、尚未抛球的跳球准备，或上一拍的 `PossessionEstablished` 事件被识别为控制方变化且本拍仍为活球持球／运球。切换不打断在途动作。切片换权本身不保证开启切换窗口，例如投篮空中拦截可能使到期切换错过新片首拍（[`DEC-048`](DECISION_DEFERRED_ISSUES.md#收尾分级与移交索引)）。具体实现见 [`policy_control.rs`](../crates/hoops-core/src/engine/policy_control.rs)。切换审计独立于旧协议，`PolicyControlSnapshot` 只保存策略控制连续性，不单独构成完整回放检查点。
+
 ---
 
 ## 4. 引擎流水线、物理、行为与裁判规则
@@ -82,9 +91,16 @@ Hoops 是一个**确定性 10 Hz（0.1 s/tick）纯整数/浮点可重现篮球�
 
 - **10 Hz 主拍推进**：`SimulationEngine::step` 以固定 100 ms（1 decisecond）为步进单位，按严格阶段依次处理：停表/指令定锚生效 → 球员决策与无球跑位意图生成 → 物理移动与扫掠碰撞（CCD）→ 球飞行/接触/投篮与篮板结算 → 规则初判/两阶段判罚提交/回放挑战窗口推进 → 死球换人与轮换 → `PublicFrameV1`/`DebugOverlayFrameV1`/`GameRecordEventV1`/`SelfCoachFrameSidecar` 与哈希输出。
 - **教练指令**：支持原生 `Batch`、在线 `Live` 以及 WASM `enqueue_command` / `replay_anchored_command`；校验拒绝枚举见 `CommandRejectReason`（28 项），延迟作废见 `CommandAbortReason`（11 项）。
+- **拍间切片定位**：[`slice::ReplayBoundary`](../crates/hoops-core/src/slice.rs) 只读观察完成拍及其已提交球权或重启资格。`PausedInPostWhistle` 和 `PendingForfeitFinalize` 都不是边界；换边拍的全部输出归原切片，下一片从 `T+1` 接手，不能置换已发生的决策。节间转换单独占一拍；终局锚点只记录已完成的最终拍，没有下一拍。该类型只记录切片位置和归属，不是完整检查点，也不依赖统计回合投影。
+- **V3 拍间检查点**：[`SliceCheckpointV3`](../crates/hoops-core/src/engine/checkpoint.rs) 用独立 `HSC3` 块封装拍间锚、原比赛规格摘要、核心状态和原哈希锚、调试帧与己方 Sidecar 的连续字段，以及已绑定策略和待生效切换。恢复需提供相同规格和注册实现/参数，不重发既有输出；校验和用于检测数据损坏，不是签名。不改变 V1 事件、原逐拍哈希或旧检查点。
+- **切片入站**：[`AcceptedSliceInput` / `SliceIngress`](../crates/hoops-core/src/engine/ingress.rs) 按实际接受游标记录输入，和请求阶段、执行拍分开。未来拍的 `PreTick` 预约可在当前 `PostWhistle` 半拍接受；归片按接受点与检查点的命令、策略双序列水位，已经接受的预约不重新注入。重放在对应游标重新检查准入与完整锚；替换流须重新准入，不借用旧锚。该记录路径不修改旧回放格式。
+- **旁路统计日志**：[`PossessionJournal`](../crates/hoops-core/src/journal.rs) 从整拍状态和有序事件增量记录统计段，并按原投篮事件序号追加改判。NBA Stats 风格、FIBA 2024 和 PBPStats 1.3.11 风格用同一日志分别计数；它们不生成或改写重演边界、帧及哈希。来源、适用范围见[三口径规范核账](POSSESSION_RULES_AUDIT.md)。
+- **原生切片执行**：[`run_slice` / `run_period_transition`](../crates/hoops-core/src/engine/slice_runner.rs) 将输出的检查点和统计日志续跑状态直接用作下一片输入；拍零输出单列，节间单独执行。单片可覆盖指定队伍的决策点默认策略，保留个人绑定、已接受命令和既成决策，覆写本身不写进下一片；缺少实际 `PostWhistle` 输入时报告错误，不自动补关窗。
+- **原生切片 CLI**（[`slice_cli.rs`](../crates/hoops-cli/src/slice_cli.rs)）：`slice-export --out match.hpsx` 录制连续批量比赛；`slice-export --input match.hpsx --possession 1 --out one.hslice` 抽取单段。`slice-replay --input one.hslice` 重演并比对摘要；`slice-diff --input one.hslice --policy profile.toml --right home:OnBallAction:script_id` 从同一边界、同一赛前种子对比。`verify-chain --input match.hpsx` 比对连续、串联与独立重演；独立文件只验证其自身。索引从 0 开始，包括开场和节间，并非统计回合编号。自定义绑定需提供原实现的 Profile。`slice-replay --policy` 只提供注册实现，不替换归档绑定；单片策略实验另传 `--override side:DecisionPoint:policy_id`。若覆写后的轨迹在重放指令时出错，CLI 报告不可比较，不修改原记录。若一侧提前换权，尚未到接受拍的指令可能留到下一片；目前 `slice-diff` 不检查两侧消费的输入是否相同。解读对比时须核对各侧的 `consumed_inputs` 与原片输入数（[`DEC-050`](DECISION_DEFERRED_ISSUES.md#收尾分级与移交索引)）。
 
 ### 4.2 行为决策与球场定位
 
+- **局部感知策略（可选）**：[严格配置](../configs/policies/strict_local.toml) 在 `StrictOffBall` 和 `StrictShotMotion` 两个决策点启用个人视角；未绑定时使用旧路径。无球先冻结个人观察，再选择和仲裁路线；目标仍交原运动、退区与碰撞代码。真假起手使用同一可见请求，近身资格和实际起跳仍由内核决定。其他个人决策点尚未迁入严格视图。
 - **持球候选动作（[`CandidateAction`](../crates/hoops-core/src/tactics/mod.rs)）**：包含 7 个有序变体：`Hold = 0`、`Pass { target_slot, receiver_cid } = 1`、`Shoot = 2`、`Drive { corridor } = 3`、`Pivot { dir_idx } = 4`、`FollowPlay = 5`、`PumpFake = 6`（较早文档常遗漏 `PumpFake`）。
 - **无球跑位与界外制动**：结合场内/场外双层边界模型、制动包络预留与起跳前落地预测抑制越界；支持快攻跑道锁定（`TransitionLanes`）、半场入场交接与进攻三秒优先退区保护。
 - **协防三角（`compute_help_triangle`）**：综合球—人—筐位置与射手三分威慑阈值（如 `T_3PT_REFERENCE = 0.75`）分配弱侧 low-man 与轮转追防；与实测校准之间的行为差距记录在 [CODE_ISSUES.md](CODE_ISSUES.md) `ISS-008`。

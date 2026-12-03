@@ -114,6 +114,15 @@
 | **原始非压缩流** | `HRW1` | `16 B` 头部（magic + `frame_count` + `has_debug` + 3B pad + `event_count`），顺序写入 `PublicFrameV1`（+ 可选 `DebugOverlayFrameV1`）后接 `GameRecordEventV1` 序列 | [`raw_stream.rs`](../crates/hoops-output/src/raw_stream.rs) |
 | **独立确定性回放** | `HRPL` (`v1`, zstd=1) | `16 B` 头部（magic + version + comp + `reserved=0` + uncompressed len）+ Zstd 压缩 `ReplayManifest`（`init_spec` 兼容 V1/V2 + `applied_commands` + 可选 `ReplayVerificationV1`；上限 `2,097,152 B`） | [`hreplay.rs`](../crates/hoops-output/src/hreplay.rs) |
 | **哈希轨迹文件** | `HTR1` (`v1`) | 存储 `final_rolling_hash`、`tick_step` 与逐拍哈希采样，供 `hoops-cli bisect` 对齐定位分歧拍 | [`htr.rs`](../crates/hoops-core/src/wire_schema_v1/htr.rs) |
+| **整场切片索引 / 独立切片** | `HPSX` / `HSLC` (`v1`, zstd=1) | 规范赛前规格、共享拍间边界、接受输入、输出摘要和旁路统计日志；`.hpsx` 从开场到终止锚，`.hslice` 包含一段及其两个锚 | [`slice_archive.rs`](../crates/hoops-output/src/slice_archive.rs) |
+
+`HPSX` / `HSLC` 的 52 B 头包含 `magic[4]`、`version:u16`、`compression:u8`、`reserved=0:u8`、`raw_len:u64`、`compressed_len:u32` 和未压缩载荷的 `sha256[32]`。载荷为单个 zstd 帧；压缩与解压上限分别为 128 MiB、256 MiB。
+
+- 解压后依次为长度前缀的规范赛前规格、`slice_count:u32`、`slice_count + 1` 个边界，以及 `slice_count` 个段。边界为两个 `u32` 长度前缀块：`HSC3` 检查点与 UTF-8 JSON 统计日志续跑状态。段 `i` 共用边界 `i` 和 `i+1`，不重建后继入口。
+- 每段依次保存长度前缀的 JSON 二元组 `[stop_reason, journal_entries]`、输出摘要 `sha256[32]`、`input_count:u32` 以及按实际接受顺序编码的输入。每个输入以 `accepted_at_tick:u32`、`accepted_phase:u8`、标签 `u8` 开头。标签 0 接规范 `AnchoredCommand`；标签 1 接 `sequence:u64`、队伍 `u8`、两个规范字符串（决策点名称和策略 ID）、`not_before_tick:u32`、参数摘要 `[u8;32]`。
+- 输出摘要域为 `HOOPS_SLICE_OUTPUT_V1` 加 NUL，接公开帧、调试帧、己方侧车、事件和逐拍三哈希的五个 `u64` 数量及相应记录。读取校验配置摘要、边界相邻性和双序列水位；输出摘要须实际重演才可验证。非内置策略仍需同一注册实现及参数。文件包含私有策略/比赛状态，不是公开回放，也不更改现有 ABI、帧和事件。
+
+- `HSC3` 可在裁判调试影响字段之后、尾部 SHA-256 之前附加 `SPS1`，随后为 `u32` 球员位图（仅低 30 位）和按名单升序的非空球员记录。记录保存可见记忆、跑位承诺、掩护进度、接触拍及个人指令；有限浮点保留原始位。无严格状态不写扩展，既有兼容检查点保持原字节。扩展计入边界摘要，不改变旧逐拍状态或事件哈希。旧读取器不支持带 `SPS1` 的检查点。
 
 `HPS1` 保留配置中的原始球员名称、标识和球衣号码。球场、中文战报与叙述在展示层去掉内置原型阵容的 `Arch` 标记，不改头文件、比赛事件或录像字节。
 

@@ -11,6 +11,12 @@
 | [TESTING.md](TESTING.md) | 验证门禁与校准流程 | `scripts/check.sh` 四门禁、JS/浏览器验证、性能容量基准、NBA 50 场标定与 `#[ignore]` 规则 | 测试与 CI 变更 |
 | [VIEWER.md](VIEWER.md) | Web 控制台操作说明 | `hoops-server` 启动、WebSocket/批量回放、临场执教面板与 P2.2 己方 Sidecar 图层 | 前端 UI 变更 |
 | [CODE_ISSUES.md](CODE_ISSUES.md) | 未解决代码问题账本 | 当前仍处于 Open 状态的已知代码缺陷、占位逻辑与校准偏差 | 引擎/服务端/审计迭代 |
+| [DECISION_AND_POSSESSION_DESIGN.md](DECISION_AND_POSSESSION_DESIGN.md) | 决策解耦与单回合切片改造设计 | 球员局部感知契约、四维可切换配置化、三口径回合边界及双轨道切片串联设计 | 决策架构与回合切片改造 |
+| [DECISION_CALLSITE_AUDIT.md](DECISION_CALLSITE_AUDIT.md) | 改造前源码核账 | 已实现选择、外部指令、内核边界及未实现能力的阶段/枚举映射 | 决策调用点、策略接口与回归测试 |
+| [POSSESSION_RULES_AUDIT.md](POSSESSION_RULES_AUDIT.md) | 三口径规范核账 | NBA/FIBA 规则出处、三套统计投影的适用范围、拍间切片判例及 V1 证据边界 | 规则口径、切片边界与统计投影 |
+| [DECISION_DEFERRED_ISSUES.md](DECISION_DEFERRED_ISSUES.md) | 本次改造延期问题 | 设计冲突、覆盖缺口与风险分级；与现有代码问题以 `ISS-*` 互引 | 改造验收与集中移交 |
+| [DECISION_DELIVERY_STATUS.md](DECISION_DELIVERY_STATUS.md) | 改造交付与验证范围 | Phase 1–3 实际交付、部分验证和未跑门禁 | 决策架构与回放改造 |
+| [SLICE_GOLDEN.md](SLICE_GOLDEN.md) | 切片样本与定向实测 | 轨道 B 夹具、复现命令、短档耗时/体积及未覆盖矩阵 | 切片格式、恢复与审计 |
 
 ## 2. 防漂移约束（Anti-Drift Rules）
 
