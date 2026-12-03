@@ -1,5 +1,6 @@
 //! Jump-ball toss, legal first touch, and symmetric loose-ball control.
 use super::{frames::footwork_for_catch, physics, SimulationEngine};
+use crate::decision;
 use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2, SUB_DS_UNITS};
 use crate::physics::{CcdActor, MAX_CCD_ACTORS};
 use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
@@ -66,7 +67,24 @@ impl SimulationEngine {
         // Jump before the toss peaks, so hand reach is evaluated while airborne.
         if old_vz > 1.4 && old_vz <= 2.3 {
             for (side, &r) in jb.jumpers.iter().enumerate() {
-                if let Some(p) = self.state.players.get_mut(usize::from(r)) {
+                if self.state.players.get(usize::from(r)).is_some() {
+                    let player = self.player_policy_observation(side, r);
+                    use decision::Reaction::{Jump, StayDown};
+                    let proposal = decision::decide_without_rng(
+                        self.policies.at_player::<decision::JumpTiming>(
+                            player,
+                            self.player_policy_slot(player.roster),
+                        ),
+                        &player,
+                        &[StayDown, Jump],
+                        &(),
+                        |_| Some(Jump),
+                        |_| true,
+                    );
+                    if self.accept_policy::<decision::JumpTiming>(side, proposal) != Some(Jump) {
+                        continue;
+                    }
+                    let p = &mut self.state.players[usize::from(r)];
                     let vertical =
                         self.teams[side].players[usize::from(r) % 15].attributes[AttrIdx::Vertical];
                     p.vz_m_s = 2.70 + f64::from(vertical) * (1.30 / 99.0);
@@ -100,13 +118,30 @@ impl SimulationEngine {
                 let r = jb.jumpers[side];
                 let sign = if side == 0 { -1.0 } else { 1.0 };
                 // A playable direction, not a homing pass to a named receiver.
-                let lateral = if (self.state.possession_id + u32::from(self.state.quarter))
+                use decision::TapDirection::{NegativeY, PositiveY};
+                let default = if (self.state.possession_id + u32::from(self.state.quarter))
                     .is_multiple_of(2)
                 {
-                    2.45
+                    PositiveY
                 } else {
-                    -2.45
+                    NegativeY
                 };
+                let player = self.player_policy_observation(side, r);
+                let proposed = decision::decide_without_rng(
+                    self.policies.at_player::<decision::JumpTap>(
+                        player,
+                        self.player_policy_slot(player.roster),
+                    ),
+                    &player,
+                    &[NegativeY, PositiveY],
+                    &default,
+                    |value| Some(*value),
+                    |_| true,
+                );
+                let direction = self
+                    .accept_policy::<decision::JumpTap>(side, proposed)
+                    .unwrap_or(default);
+                let lateral = if direction == PositiveY { 2.45 } else { -2.45 };
                 self.state.ball.velocity_m_s = [3.65 * sign, lateral, -0.80];
                 self.state.ball.last_touched_by_slot =
                     self.state.players[usize::from(r)].on_court_slot;
@@ -164,7 +199,7 @@ impl SimulationEngine {
             .then_some(reach - 0.45 * horizontal)
     }
 
-    fn jump_formation(&self, x: f64, jb: Option<JumpBallContext>) -> [[f64; 2]; 10] {
+    fn jump_formation(&mut self, x: f64, jb: Option<JumpBallContext>) -> [[f64; 2]; 10] {
         const WINGS: [[f64; 2]; 4] = [[2.7, 0.0], [2.0, -2.0], [2.0, 2.0], [3.45, -1.8]];
         let mut out = [[0.0; 2]; 10];
         for side in 0..2 {
@@ -183,6 +218,14 @@ impl SimulationEngine {
                     p
                 };
                 out[side * 5 + pos] = [x + dx * sign, y];
+            }
+            let fixed = self.state.team_states[side]
+                .active_lineup_slots
+                .map(|r| r == ROSTER_IDX_NONE || jb.is_some_and(|j| j.jumpers[side] == r));
+            let indices = self.set_piece_alignment(side, decision::AlignmentCue::JumpBall, fixed);
+            let default: [[f64; 2]; 5] = out[side * 5..side * 5 + 5].try_into().unwrap();
+            for (slot, target) in indices.into_iter().enumerate() {
+                out[side * 5 + slot] = default[usize::from(target)];
             }
         }
         out
@@ -276,21 +319,39 @@ impl SimulationEngine {
         let mut targets = self.jump_formation(jb.map_or(0.0, |j| self.jump_circle_x(j.spot)), jb);
         for side in 0..2 {
             let line = self.state.team_states[side].active_lineup_slots;
-            let nearest = line
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    **r != ROSTER_IDX_NONE
-                        && !(restrict_jumpers && jb.is_some_and(|j| j.jumpers.contains(r)))
-                })
-                .min_by(|(a, _), (b, _)| {
-                    let [ax, ay] = before[side * 5 + a];
-                    let [bx, by] = before[side * 5 + b];
-                    libm::hypot(ax - forecast[0], ay - forecast[1])
-                        .total_cmp(&libm::hypot(bx - forecast[0], by - forecast[1]))
-                });
-            if let Some((slot, _)) = nearest {
-                targets[side * 5 + slot] = forecast;
+            let mut eligible = [0; 5];
+            let mut count = 0;
+            for (slot, r) in line.into_iter().enumerate() {
+                if r != ROSTER_IDX_NONE
+                    && !(restrict_jumpers && jb.is_some_and(|j| j.jumpers.contains(&r)))
+                {
+                    eligible[count] = slot as u8;
+                    count += 1;
+                }
+            }
+            let eligible = &eligible[..count];
+            let team = self.team_policy_observation(side);
+            let observation = decision::TipRecoveryObservation {
+                team,
+                ball_forecast_m: forecast,
+            };
+            let proposed = decision::decide_without_rng(
+                self.policies.at::<decision::TipRecovery>(team.side),
+                &observation,
+                eligible,
+                &before,
+                |before| {
+                    eligible.iter().copied().min_by(|a, b| {
+                        let [ax, ay] = before[side * 5 + usize::from(*a)];
+                        let [bx, by] = before[side * 5 + usize::from(*b)];
+                        libm::hypot(ax - forecast[0], ay - forecast[1])
+                            .total_cmp(&libm::hypot(bx - forecast[0], by - forecast[1]))
+                    })
+                },
+                |slot| eligible.contains(slot),
+            );
+            if let Some(slot) = self.accept_policy::<decision::TipRecovery>(side, proposed) {
+                targets[side * 5 + usize::from(slot)] = forecast;
             }
         }
         self.move_jump_players(targets, [to[0], to[1]], jb);

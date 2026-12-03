@@ -1,6 +1,7 @@
 // 物理模块：球员竖直运动学（精确抛体与物理着地）、动作计时器、各向异性速度转向、身体朝向惯性、
 // 连续碰撞检测与前置接触力学，以及发球与抢篮板阶段的运动学推进。
 
+use crate::decision;
 use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2};
 use crate::physics::projectile::{
     advance_ball, advance_exact, advance_player_airborne, BallGroundParams,
@@ -816,8 +817,8 @@ impl SimulationEngine {
         inb_xy: (f64, f64),
         recv_xy: (f64, f64),
         inbounder_pos: usize,
+        receiver_pos: usize,
     ) -> Result<ContactPairs, RngBudgetExceeded> {
-        let receiver_pos = self.preferred_handler_pos(off_idx, Some(inbounder_pos));
         self.tick_player_action_timers();
         let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
         let rim_xy = self.geom.rim_xy(attack_dir);
@@ -1033,6 +1034,29 @@ impl SimulationEngine {
                 crash[slot] = true;
             }
         }
+        let team = self.team_policy_observation(off_idx);
+        let observation = decision::CrashObservation {
+            team,
+            max_crashers: crash_cnt as u8,
+            shot_in_flight: during_shot_flight,
+        };
+        let proposed = decision::decide_without_rng(
+            self.policies.at::<decision::CrashAssignments>(team.side),
+            &observation,
+            &[],
+            &crash,
+            |defaults| Some(*defaults),
+            |mask| {
+                mask.iter().filter(|&&assigned| assigned).count() <= crash_cnt
+                    && mask
+                        .iter()
+                        .zip(team.lineup)
+                        .all(|(&assigned, r)| !assigned || r.is_some())
+            },
+        );
+        let crash = self
+            .accept_policy::<decision::CrashAssignments>(off_idx, proposed)
+            .unwrap_or([false; 5]);
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
@@ -1091,7 +1115,6 @@ impl SimulationEngine {
                 };
                 let (tx, ty) = nav_b.clamp(raw_tx, raw_ty);
 
-                self.transient_target_xy[slot] = (tx, ty);
                 let max_spd = self.tunables.max_offball_speed_min_max_m_s[0]
                     + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
                         * (self.tunables.max_offball_speed_min_max_m_s[1]
@@ -1107,6 +1130,53 @@ impl SimulationEngine {
                 } else {
                     0.82
                 };
+                let player = self.player_policy_observation(team_idx, r);
+                let observation = decision::ReboundObservation {
+                    player,
+                    ball_position_m: ball_pos,
+                    shot_in_flight: during_shot_flight,
+                    assigned_to_crash: is_off && crash[p_pos],
+                };
+                let defaults = decision::MovementChoice {
+                    target_m: [tx, ty],
+                    tempo: reb_spd_scale,
+                    action: None,
+                    cut: None,
+                };
+                let proposed = decision::decide_without_rng(
+                    self.policies.at_player::<decision::ReboundTarget>(
+                        player,
+                        self.player_policy_slot(player.roster),
+                    ),
+                    &observation,
+                    &[],
+                    &defaults,
+                    |value| Some(*value),
+                    |movement| {
+                        let [x, y] = movement.target_m;
+                        x.is_finite()
+                            && y.is_finite()
+                            && nav_b.clamp(x, y) == (x, y)
+                            && (0.0..=1.0).contains(&movement.tempo)
+                            && movement.action.is_none()
+                            && movement.cut.is_none()
+                    },
+                );
+                let movement = Self::accept_policy_at::<decision::ReboundTarget>(
+                    &mut self.first_policy_rejection,
+                    self.state.sim_tick,
+                    team_idx,
+                    proposed,
+                )
+                .unwrap_or(decision::MovementChoice {
+                    target_m: player.position_m,
+                    tempo: 0.0,
+                    action: None,
+                    cut: None,
+                });
+                let [tx, ty] = movement.target_m;
+                let reb_spd_scale = movement.tempo;
+                self.transient_target_xy[slot] = (tx, ty);
                 let (rec_ticks, box_xy, px, py) = {
                     let p = &self.state.players[r as usize];
                     let b = if box_target != ROSTER_IDX_NONE {
@@ -1161,14 +1231,37 @@ impl SimulationEngine {
                 {
                     let vert = f64::from(snap.attributes[AttrIdx::Vertical]);
                     let jump_vz = 2.1 + (vert / 99.0) * 1.1;
-                    p.action_state = if can_jump_for_rebound
+                    let reachable = can_jump_for_rebound
                         && rebound_jump_can_reach(
                             p,
                             ball_pos,
                             ball_velocity,
                             snap.physical.standing_reach_cm / 100.0,
                             jump_vz,
-                        ) {
+                        );
+                    let jump = if reachable {
+                        use decision::Reaction::{Jump, StayDown};
+                        let proposed = decision::decide_without_rng(
+                            self.policies.at_player::<decision::ReboundJump>(
+                                player,
+                                p.on_court_slot.map(|slot| slot % 5),
+                            ),
+                            &player,
+                            &[StayDown, Jump],
+                            &(),
+                            |_| Some(Jump),
+                            |_| true,
+                        );
+                        Self::accept_policy_at::<decision::ReboundJump>(
+                            &mut self.first_policy_rejection,
+                            self.state.sim_tick,
+                            team_idx,
+                            proposed,
+                        ) == Some(Jump)
+                    } else {
+                        false
+                    };
+                    p.action_state = if jump {
                         p.vz_m_s = jump_vz;
                         PlayerActionState::ReboundJump
                     } else if !is_off && dist_to_nav_target < 2.2 {

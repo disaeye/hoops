@@ -1,5 +1,6 @@
 //! Resolve a scripted handoff from actual control, never from an off-ball anchor.
 use super::SimulationEngine;
+use crate::decision::{self, DecisionError};
 use crate::model::{PlayHandoffAudit, PlayHandoffMode};
 use crate::wire_schema_v1::{CompiledPlayPhase, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
 
@@ -51,7 +52,11 @@ impl SimulationEngine {
                         .is_some_and(|&r| r != ROSTER_IDX_NONE)
                     && (role == Some(target) || primary || phase.actions[target].0 == 1)
             });
-        let Some(plan) = self.plan_play_handoff(off, &phase, live_screen) else {
+        let proposed = self.plan_play_handoff(off, &phase, live_screen);
+        let Ok(Some(plan)) = proposed else {
+            if let Err(error) = proposed {
+                self.accept_policy::<decision::PlayHandoff>(off, Err(error));
+            }
             return;
         };
         self.pending_audit.play_handoff = Some(PlayHandoffAudit {
@@ -69,8 +74,10 @@ impl SimulationEngine {
         off: usize,
         phase: &CompiledPlayPhase,
         has_ball_screen: bool,
-    ) -> Option<HandoffPlan> {
-        let global = self.state.ball.owner_slot?;
+    ) -> Result<Option<HandoffPlan>, DecisionError> {
+        let Some(global) = self.state.ball.owner_slot else {
+            return Ok(None);
+        };
         let pos = usize::from(global) % 5;
         if usize::from(global) / 5 != off
             || !self.state.ball_in_frontcourt
@@ -78,12 +85,12 @@ impl SimulationEngine {
             || self.state.transition_window_ds[off] > 0
             || self.state.active_play_id[off].as_str() != "spread_pnr"
         {
-            return None;
+            return Ok(None);
         }
         let line = self.state.team_states[off].active_lineup_slots;
         let roster = line[pos];
         if roster == ROSTER_IDX_NONE {
-            return None;
+            return Ok(None);
         }
         let binding = self.state.slot_bindings[off];
         let role = binding
@@ -103,11 +110,11 @@ impl SimulationEngine {
             || has_ball_screen
             || matches!(own_action, 1 | 5)
         {
-            return Some(HandoffPlan {
+            return Ok(Some(HandoffPlan {
                 mode: PlayHandoffMode::Continue,
                 outlet: None,
                 target: xy,
-            });
+            }));
         }
         // Retain only an already reachable short pass to a scripted handler.
         // Don't send the current holder to the creator's place or assume a pass occurred.
@@ -146,12 +153,39 @@ impl SimulationEngine {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
             .map(|a| a.0);
-        if outlet.is_some() {
-            return Some(HandoffPlan {
-                mode: PlayHandoffMode::ShortReset,
-                outlet,
-                target: xy,
-            });
+        let team = self.team_policy_observation(off);
+        let options = if outlet.is_some() {
+            &[PlayHandoffMode::ShortReset, PlayHandoffMode::Release][..]
+        } else {
+            &[PlayHandoffMode::Release][..]
+        };
+        let mode = decision::decide_without_rng(
+            self.policies.at::<decision::PlayHandoff>(team.side),
+            &team,
+            options,
+            &outlet,
+            |outlet| {
+                Some(if outlet.is_some() {
+                    PlayHandoffMode::ShortReset
+                } else {
+                    PlayHandoffMode::Release
+                })
+            },
+            |mode| options.contains(mode),
+        )?;
+        match mode {
+            None => return Ok(None),
+            Some(PlayHandoffMode::ShortReset) => {
+                return Ok(Some(HandoffPlan {
+                    mode: PlayHandoffMode::ShortReset,
+                    outlet,
+                    target: xy,
+                }))
+            }
+            Some(PlayHandoffMode::Release) => {}
+            Some(PlayHandoffMode::Continue) => {
+                unreachable!("continuation is not a candidate after the handoff gate")
+            }
         }
         // Release the owner from the off-ball instruction. A dribbler by the
         // baseline can lift to the inside; a gathered holder stays on the pivot.
@@ -164,10 +198,10 @@ impl SimulationEngine {
         } else {
             xy
         };
-        Some(HandoffPlan {
+        Ok(Some(HandoffPlan {
             mode: PlayHandoffMode::Release,
             outlet: None,
             target,
-        })
+        }))
     }
 }

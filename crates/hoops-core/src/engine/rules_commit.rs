@@ -417,6 +417,7 @@ impl SimulationEngine {
         self.state.shot_stage_ticks = 0;
         self.state.shot_gc_expired_pending = false;
         self.state.scramble_ticks = 0;
+        self.inbound_policy_roles = None;
         self.state.inbound_sub_stage = 0;
         self.state.inbound_stage_ticks = 0;
         self.state.ft_sub_stage = 0;
@@ -539,12 +540,18 @@ impl SimulationEngine {
             self.state.ball.last_team_control_side = None;
             self.state.shot_clock_ds = None;
             self.state.shot_clock_rem_10us = None;
+            let defaults = self
+                .state
+                .team_states
+                .each_ref()
+                .map(|team| team.active_lineup_slots[4]);
+            let jumpers = self.policy_jumpers(
+                defaults,
+                crate::decision::SetPieceSelectionReason::OvertimeTip,
+            );
             self.state.jump_ball_context = Some(JumpBallContext {
                 spot: JumpBallSpot::CenterCircle,
-                jumpers: [
-                    self.state.team_states[0].active_lineup_slots[4],
-                    self.state.team_states[1].active_lineup_slots[4],
-                ],
+                jumpers,
                 toss_timer_ds: 10,
                 ball_tossed: false,
                 ball_tapped: false,
@@ -887,7 +894,24 @@ impl SimulationEngine {
                                 .on_court_slot
                                 .is_some()
                     })
-                    .unwrap_or(self.state.team_states[1 - off_idx].active_lineup_slots[0]);
+                    .unwrap_or_else(|| {
+                        let team = 1 - off_idx;
+                        let fallback = self.state.team_states[team].active_lineup_slots[0];
+                        if matches!(
+                            call.rule_code,
+                            RuleCode::FOUL_TECH_CONDUCT
+                                | RuleCode::FOUL_TECH_EXCESSIVE_TIMEOUT
+                                | RuleCode::FOUL_TECH_FLOPPING
+                        ) {
+                            self.policy_lineup_selection::<crate::decision::FreeThrowShooter>(
+                                team,
+                                fallback,
+                                crate::decision::SetPieceSelectionReason::TechnicalFreeThrow,
+                            )
+                        } else {
+                            fallback
+                        }
+                    });
                 self.state.ft_series_queue.push(FtSeriesSpec {
                     shooter_roster_idx: shooter_r,
                     total_shots: ft_cnt,
@@ -992,7 +1016,15 @@ impl SimulationEngine {
                 .filter(|&r| {
                     (r as usize) < 30 && self.state.players[r as usize].on_court_slot.is_some()
                 })
-                .unwrap_or(self.state.team_states[1 - off_idx].active_lineup_slots[0]);
+                .unwrap_or_else(|| {
+                    let team = 1 - off_idx;
+                    let fallback = self.state.team_states[team].active_lineup_slots[0];
+                    self.policy_lineup_selection::<crate::decision::FreeThrowShooter>(
+                        team,
+                        fallback,
+                        crate::decision::SetPieceSelectionReason::DefensiveThreeSeconds,
+                    )
+                });
             ft_enqueued = 1;
             self.state.ft_series_queue.push(FtSeriesSpec {
                 shooter_roster_idx: ft_shooter,
@@ -1133,6 +1165,7 @@ impl SimulationEngine {
             if self.ruleset.fouls.possession_start_mode == 0 {
                 let mut home_r = self.state.team_states[0].active_lineup_slots[4];
                 let mut away_r = self.state.team_states[1].active_lineup_slots[4];
+                let mut designated = [false; 2];
                 for rr in [Some(call.offender_roster_idx), call.victim_roster_idx]
                     .into_iter()
                     .flatten()
@@ -1141,8 +1174,10 @@ impl SimulationEngine {
                     {
                         if (rr as usize) < 15 {
                             home_r = rr;
+                            designated[0] = true;
                         } else {
                             away_r = rr;
+                            designated[1] = true;
                         }
                     }
                 }
@@ -1151,6 +1186,16 @@ impl SimulationEngine {
                 }
                 if away_r == ROSTER_IDX_NONE {
                     away_r = self.state.team_states[1].active_lineup_slots[0];
+                }
+                let mut jumpers = [home_r, away_r];
+                for (team, jumper) in jumpers.iter_mut().enumerate() {
+                    if !designated[team] {
+                        *jumper = self.policy_lineup_selection::<crate::decision::Jumper>(
+                            team,
+                            *jumper,
+                            crate::decision::SetPieceSelectionReason::WhistleRestartTip,
+                        );
+                    }
                 }
                 self.state.game_phase = GamePhase::JumpBall;
                 self.reset_substage_counters();
@@ -1161,7 +1206,7 @@ impl SimulationEngine {
                     } else {
                         JumpBallSpot::CenterCircle
                     },
-                    jumpers: [home_r, away_r],
+                    jumpers,
                     toss_timer_ds: 5,
                     ball_tossed: false,
                     ball_tapped: false,
@@ -1479,7 +1524,12 @@ impl SimulationEngine {
             ejected_or_fouled_out_flags: 0,
         });
         let team_idx = 1 - offending_side.team_index().unwrap_or(0);
-        let shooter = self.state.team_states[team_idx].active_lineup_slots[0];
+        let fallback = self.state.team_states[team_idx].active_lineup_slots[0];
+        let shooter = self.policy_lineup_selection::<crate::decision::FreeThrowShooter>(
+            team_idx,
+            fallback,
+            crate::decision::SetPieceSelectionReason::TechnicalFreeThrow,
+        );
         let retained = self
             .state
             .possession_side

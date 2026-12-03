@@ -1,0 +1,1305 @@
+//! Typed policy boundaries. No policy is given `GameState` or an engine handle.
+//!
+//! ```compile_fail
+//! use hoops_core::decision::{DecisionRequest, OnBallAction, OffBallTarget, PolicyRegistry};
+//! let mut registry = PolicyRegistry::default();
+//! registry.register::<OnBallAction, _>("wrong", |_: DecisionRequest<'_, OffBallTarget>, _| Ok(None)).unwrap();
+//! ```
+
+use std::{any::Any, collections::BTreeMap, marker::PhantomData};
+
+use crate::{
+    model::PlayHandoffMode,
+    rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose},
+    tactics::CandidateAction,
+    wire_schema_v1::{
+        AdaptiveCoverageState, ChallengeWindowSnapshotV1, PassKind, PlayId, PlayerActionState,
+        PnrCoverageKind,
+    },
+};
+
+pub const LEGACY_POLICY_ID: &str = "heuristic_v1";
+
+/// A configuration slot may contain multiple independently typed call points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DecisionSlot {
+    OffenseStrategy,
+    DefenseStrategy,
+    Rotation,
+    TimeoutAdvance,
+    Challenge,
+    SpecialSituation,
+    OnBallAction,
+    OffBallMovement,
+    DefensePositioning,
+    DefenseAction,
+    ReboundAndLoose,
+    SetPiece,
+}
+
+impl DecisionSlot {
+    pub const ALL: [Self; 12] = [
+        Self::OffenseStrategy,
+        Self::DefenseStrategy,
+        Self::Rotation,
+        Self::TimeoutAdvance,
+        Self::Challenge,
+        Self::SpecialSituation,
+        Self::OnBallAction,
+        Self::OffBallMovement,
+        Self::DefensePositioning,
+        Self::DefenseAction,
+        Self::ReboundAndLoose,
+        Self::SetPiece,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OffenseStrategy => "coach.offense_strategy",
+            Self::DefenseStrategy => "coach.defense_strategy",
+            Self::Rotation => "coach.rotation",
+            Self::TimeoutAdvance => "coach.timeout_advance",
+            Self::Challenge => "coach.challenge",
+            Self::SpecialSituation => "coach.special_situation",
+            Self::OnBallAction => "player.onball_action",
+            Self::OffBallMovement => "player.offball_movement",
+            Self::DefensePositioning => "player.defense_positioning",
+            Self::DefenseAction => "player.defense_action",
+            Self::ReboundAndLoose => "player.rebound_and_loose",
+            Self::SetPiece => "player.set_piece",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|slot| slot.as_str() == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TeamSide {
+    Home,
+    Away,
+}
+
+/// The actor is supplied by the engine; it is not inferred from the policy slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamDecision {
+    pub side: TeamSide,
+    pub game_clock_ds: u16,
+    pub shot_clock_ds: Option<u16>,
+    pub quarter: u8,
+    pub score: [u16; 2],
+    /// Team-local roster identifiers in on-court slot order, not opponent plans.
+    pub lineup: [Option<u8>; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransitionObservation {
+    pub team: TeamDecision,
+    pub remaining_ds: u8,
+    pub frontcourt_players: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchupObservation {
+    pub team: TeamDecision,
+    pub opposing_lineup: [Option<u8>; 5],
+    /// An active manual lock in on-court slot coordinates.
+    pub locked_pair: Option<(u8, u8)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageObservation {
+    pub team: TeamDecision,
+    pub current: AdaptiveCoverageState,
+    pub points_allowed: u8,
+    pub opposing_three_point_threat: bool,
+}
+
+/// Minimal personal data for a player-facing callback. Future observation
+/// projection may attach point-specific perceived cues, not a team view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerDecision {
+    pub side: TeamSide,
+    pub roster: u8,
+    pub game_clock_ds: u16,
+    pub shot_clock_ds: Option<u16>,
+    pub position_m: [f64; 2],
+    pub facing_rad: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayChoice {
+    pub play: PlayId,
+    pub mirrored: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Substitution {
+    /// Global roster indices (home 0–14, away 15–29).
+    pub out: u8,
+    pub incoming: u8,
+    pub priority_tier: u8,
+}
+
+pub type RotationPlan = [Option<Substitution>; crate::rotation::MAX_PLANNED_SUBSTITUTIONS];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotationPlayer {
+    pub roster: u8,
+    pub stamina: f64,
+    pub personal_fouls: u8,
+    pub mandatory_out: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotationObservation {
+    pub team: TeamDecision,
+    pub upcoming_offense: Option<TeamSide>,
+    pub on_court: [Option<RotationPlayer>; 5],
+    pub bench: [Option<RotationPlayer>; 15],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplacementObservation {
+    pub rotation: RotationObservation,
+    pub out: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoulActors {
+    pub defender: u8,
+    pub opponent: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntentionalFoulObservation {
+    pub team: TeamDecision,
+    pub opponent_in_bonus_after_next_foul: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetPieceSelectionReason {
+    OpeningTip,
+    OvertimeTip,
+    WhistleRestartTip,
+    PostFreeThrowTip,
+    TechnicalFreeThrow,
+    DefensiveThreeSeconds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetPieceSelectionObservation {
+    pub team: TeamDecision,
+    pub reason: SetPieceSelectionReason,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutChoice {
+    Continue,
+    /// Call a timeout without submitting a separate court-advance command.
+    Call,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutObservation {
+    pub team: TeamDecision,
+    pub remaining_timeouts: u8,
+    pub opponent_scoring_run: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeChoice {
+    NoRequest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChallengeObservation {
+    pub team: TeamDecision,
+    pub window: ChallengeWindowSnapshotV1,
+    pub remaining_challenges: u8,
+    pub remaining_timeouts: u8,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotCue {
+    MotionObserved,
+    Released,
+    InFlight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CadenceObservation {
+    pub player: PlayerDecision,
+    pub feet_set_ticks: u16,
+    pub recovering_from_fake: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwitchReadObservation {
+    pub player: PlayerDecision,
+    pub ticks_left: u8,
+    pub small_vs_big: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassStyleObservation {
+    pub player: PlayerDecision,
+    pub target_slot: u8,
+    pub receiver_distance_m: f64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reaction {
+    StayDown,
+    Jump,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapDirection {
+    NegativeY,
+    PositiveY,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MovementChoice {
+    pub target_m: [f64; 2],
+    pub tempo: f64,
+    pub action: Option<PlayerActionState>,
+    pub cut: Option<(u8, u8, i8)>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassCutChoice {
+    Stay,
+    Cut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionLaneObservation {
+    pub team: TeamDecision,
+    pub handler_slot: u8,
+    pub positions_m: [Option<[f64; 2]>; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenAssignments {
+    pub on_ball: Option<(u8, u8)>,
+    pub off_ball: [Option<(u8, u8)>; 3],
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenAssignmentObservation {
+    pub team: TeamDecision,
+    /// Lineup slots, not roster indices. These pairs meet the existing on-ball gate.
+    pub eligible_on_ball: [Option<(u8, u8)>; 5],
+    /// Off-ball pairs allowed by the current play and beneficiary checks.
+    pub eligible_off_ball: [Option<(u8, u8)>; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefenseAssignments {
+    pub double_team: Option<u8>,
+    pub sag_target: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchCue {
+    ScreenContact,
+    PreSwitch,
+    Scram,
+    Peel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchObservation {
+    pub team: TeamDecision,
+    pub cue: SwitchCue,
+    pub defender_slots: [u8; 2],
+    pub matchups: [u8; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefenseCoordinationObservation {
+    pub team: TeamDecision,
+    pub handler_slot: u8,
+    pub matchups: [u8; 5],
+    pub double_eligible: [bool; 5],
+    pub sag_eligible: [bool; 5],
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrashObservation {
+    pub team: TeamDecision,
+    pub max_crashers: u8,
+    pub shot_in_flight: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReboundObservation {
+    pub player: PlayerDecision,
+    pub ball_position_m: [f64; 3],
+    pub shot_in_flight: bool,
+    pub assigned_to_crash: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetPieceRoles {
+    /// Team lineup slots, not global roster indices.
+    pub initiator: u8,
+    pub receiver: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundRolesObservation {
+    pub team: TeamDecision,
+    pub spot: crate::InboundSpot,
+    pub suggested: SetPieceRoles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignmentCue {
+    JumpBall,
+    FreeThrow,
+    Inbound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlignmentObservation {
+    pub team: TeamDecision,
+    pub cue: AlignmentCue,
+    pub fixed_slots: [bool; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TipRecoveryObservation {
+    pub team: TeamDecision,
+    pub ball_forecast_m: [f64; 2],
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+pub trait DecisionPoint: sealed::Sealed + 'static {
+    const ID: DecisionPointId;
+    type Observation;
+    type Output;
+}
+
+macro_rules! points {
+    ($( $name:ident : $slot:ident, $obs:ty => $out:ty; )+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum DecisionPointId { $($name),+ }
+        impl DecisionPointId {
+            pub const ALL: &'static [Self] = &[$(Self::$name),+];
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name)),+ }
+            }
+            pub fn from_name(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|point| point.name() == name)
+            }
+            pub const fn slot(self) -> DecisionSlot {
+                match self { $(Self::$name => DecisionSlot::$slot),+ }
+            }
+        }
+        $(
+            pub struct $name;
+            impl sealed::Sealed for $name {}
+            impl DecisionPoint for $name {
+                const ID: DecisionPointId = DecisionPointId::$name;
+                type Observation = $obs;
+                type Output = $out;
+            }
+        )+
+    };
+}
+
+points! {
+    InitialPlay: OffenseStrategy, TeamDecision => PlayId;
+    StartPlay: OffenseStrategy, TeamDecision => PlayChoice;
+    TransitionWindow: OffenseStrategy, TeamDecision => u8;
+    EndTransition: OffenseStrategy, TransitionObservation => bool;
+    AssignRoles: OffenseStrategy, TeamDecision => [u8; 5];
+    AdvancePlay: OffenseStrategy, TeamDecision => u8;
+    PlayHandoff: OffenseStrategy, TeamDecision => PlayHandoffMode;
+    AssignScreens: OffenseStrategy, ScreenAssignmentObservation => ScreenAssignments;
+    AssignMatchups: DefenseStrategy, MatchupObservation => [u8; 5];
+    AdaptCoverage: DefenseStrategy, CoverageObservation => PnrCoverageKind;
+    FullCourtPress: DefenseStrategy, TeamDecision => bool;
+    CoordinateDefense: DefenseStrategy, DefenseCoordinationObservation => DefenseAssignments;
+    PnrCoverage: DefenseStrategy, TeamDecision => PnrCoverageKind;
+    SwitchAssignment: DefenseStrategy, SwitchObservation => bool;
+    LowMan: DefenseStrategy, TeamDecision => Option<u8>;
+    DominoRotation: DefenseStrategy, TeamDecision => [u8; 5];
+    XOut: DefenseStrategy, TeamDecision => u8;
+    ZoneRoles: DefenseStrategy, TeamDecision => [u8; 5];
+    PlanRotation: Rotation, RotationObservation => RotationPlan;
+    ReplaceDisqualified: Rotation, ReplacementObservation => Substitution;
+    CallTimeout: TimeoutAdvance, TimeoutObservation => TimeoutChoice;
+    ChallengeWindow: Challenge, ChallengeObservation => ChallengeChoice;
+    IntentionalFoulMode: SpecialSituation, IntentionalFoulObservation => bool;
+    SelectFoulActors: SpecialSituation, TeamDecision => FoulActors;
+    FreeThrowShooter: SpecialSituation, SetPieceSelectionObservation => u8;
+    Jumper: SpecialSituation, SetPieceSelectionObservation => u8;
+    OnBallCadence: OnBallAction, CadenceObservation => bool;
+    OnBallAction: OnBallAction, PlayerDecision => CandidateAction;
+    PassStyle: OnBallAction, PassStyleObservation => PassKind;
+    OnBallRead: OnBallAction, SwitchReadObservation => bool;
+    OnBallMovement: OnBallAction, PlayerDecision => MovementChoice;
+    TransitionLaneAssignment: OffBallMovement, TransitionLaneObservation => [u8; 5];
+    OffBallTarget: OffBallMovement, PlayerDecision => MovementChoice;
+    PassAndCut: OffBallMovement, PlayerDecision => PassCutChoice;
+    DefenseTarget: DefensePositioning, PlayerDecision => MovementChoice;
+    Contest: DefenseAction, (PlayerDecision, ShotCue) => Reaction;
+    CrashAssignments: ReboundAndLoose, CrashObservation => [bool; 5];
+    ReboundTarget: ReboundAndLoose, ReboundObservation => MovementChoice;
+    ReboundJump: ReboundAndLoose, PlayerDecision => Reaction;
+    InboundRoles: SetPiece, InboundRolesObservation => SetPieceRoles;
+    SetPieceAlignment: SetPiece, AlignmentObservation => [u8; 5];
+    InboundRelease: SetPiece, PlayerDecision => bool;
+    JumpTiming: SetPiece, PlayerDecision => Reaction;
+    JumpTap: SetPiece, PlayerDecision => TapDirection;
+    TipRecovery: SetPiece, TipRecoveryObservation => u8;
+    StrictOffBall: OffBallMovement, crate::offball::StrictOffBallObservation => crate::intent::OffBallMoveIntent;
+    StrictShotMotion: DefenseAction, crate::perception::request::ShotMotionObservation => crate::perception::request::ContestIntent;
+}
+
+impl DecisionPointId {
+    /// Team-level callbacks do not accept individual or lineup-slot bindings.
+    pub const fn is_personal(self) -> bool {
+        matches!(
+            self,
+            Self::OnBallCadence
+                | Self::OnBallAction
+                | Self::PassStyle
+                | Self::OnBallRead
+                | Self::OnBallMovement
+                | Self::OffBallTarget
+                | Self::PassAndCut
+                | Self::DefenseTarget
+                | Self::Contest
+                | Self::ReboundTarget
+                | Self::ReboundJump
+                | Self::InboundRelease
+                | Self::JumpTiming
+                | Self::JumpTap
+                | Self::StrictOffBall
+                | Self::StrictShotMotion
+        )
+    }
+}
+
+pub struct DecisionRequest<'a, P: DecisionPoint> {
+    pub observation: &'a P::Observation,
+    pub candidates: &'a [P::Output],
+}
+
+/// Policy-only randomness. The engine binds actor and counter; implementations
+/// cannot select a purpose, change the seed or sample physics/referee outcomes.
+pub struct DecisionRng<'a> {
+    source: Option<&'a mut dyn FnMut() -> Result<f64, RngBudgetExceeded>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionRandomError {
+    Unavailable,
+    Budget(RngBudgetExceeded),
+}
+
+impl<'a> DecisionRng<'a> {
+    pub const fn unavailable() -> Self {
+        Self { source: None }
+    }
+
+    pub fn engine_source(source: &'a mut dyn FnMut() -> Result<f64, RngBudgetExceeded>) -> Self {
+        Self {
+            source: Some(source),
+        }
+    }
+
+    pub fn sample(&mut self) -> Result<f64, DecisionRandomError> {
+        self.source
+            .as_mut()
+            .ok_or(DecisionRandomError::Unavailable)?()
+        .map_err(DecisionRandomError::Budget)
+    }
+}
+
+/// The compatibility selector consumes the legacy scores in their original
+/// order. Registered policies do not receive these omniscient scores.
+pub(crate) fn select_scored_on_ball(
+    scored: &[(CandidateAction, f64)],
+    use_argmax: bool,
+    endgame_wp: bool,
+    temperature: f64,
+    prune_delta: f64,
+    rng: &mut DecisionRng<'_>,
+) -> PolicyOutcome<CandidateAction> {
+    let Some(&first) = scored.first() else {
+        return Ok(None);
+    };
+    if use_argmax {
+        let mut best = first;
+        for &item in scored.iter().skip(1) {
+            if item.1 > best.1
+                || (item.1.to_bits() == best.1.to_bits() && item.0.order_key() < best.0.order_key())
+            {
+                best = item;
+            }
+        }
+        return Ok(Some(best.0));
+    }
+    let temp = temperature.max(0.02);
+    let max_v = scored.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
+    let mut weights = [(CandidateAction::Hold, 0.0); 16];
+    let mut sum_w = 0.0;
+    for (index, &(act, value)) in scored.iter().enumerate() {
+        let weight = if endgame_wp && value < max_v - prune_delta {
+            0.0
+        } else {
+            libm::exp(((value - max_v) / temp).clamp(-20.0, 0.0))
+        };
+        weights[index] = (act, weight);
+        sum_w += weight;
+    }
+    let u = rng.sample()?;
+    let mut pick = weights[0].0;
+    if sum_w > 0.0 {
+        let target = u * sum_w;
+        let mut acc = 0.0;
+        for &(act, weight) in &weights[..scored.len()] {
+            acc += weight;
+            if target <= acc {
+                pick = act;
+                break;
+            }
+        }
+    }
+    Ok(Some(pick))
+}
+
+/// Called by the engine adapter, not an API for reading RNG state from a policy.
+pub(crate) fn sample_legacy_on_ball(
+    key: [u32; 2],
+    possession_id: u32,
+    tick: u16,
+    counters: &mut [[u16; 9]; 33],
+    actor: u8,
+) -> Result<f64, RngBudgetExceeded> {
+    sample_u53_checked(
+        key,
+        possession_id,
+        tick,
+        counters,
+        actor,
+        RngPurpose::DecisionSoftmax,
+    )
+}
+
+/// A read-only compatibility view over the specific legacy inputs projected by
+/// the engine. Regular registered policies cannot name it in their callback.
+pub(crate) struct LegacyCompatView<'a, T> {
+    input: &'a T,
+}
+
+pub(crate) fn legacy_projection<T, O>(input: &T, choose: impl FnOnce(&T) -> O) -> O {
+    choose(LegacyCompatView { input }.input())
+}
+
+pub type PolicyOutcome<T> = Result<Option<T>, DecisionRandomError>;
+type Callback<P> = dyn for<'a, 'r> Fn(
+        DecisionRequest<'a, P>,
+        &mut DecisionRng<'r>,
+    ) -> PolicyOutcome<<P as DecisionPoint>::Output>
+    + Send
+    + Sync;
+struct Registered<P: DecisionPoint>(Box<Callback<P>>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyReferenceError {
+    #[error("policy IDs must use ASCII lowercase letters, digits, '_' or '-'")]
+    InvalidId,
+    #[error("heuristic_v1 is reserved for the compatibility policy")]
+    ReservedId,
+    #[error("policy is already registered for this call point")]
+    Duplicate,
+    #[error("unknown policy ID")]
+    Unknown,
+    #[error("policy is not registered for this call point")]
+    IncompatiblePoint,
+    #[error(
+        "individual binding needs a personal point and an in-range roster rank or lineup slot"
+    )]
+    InvalidScope,
+}
+
+#[derive(Default)]
+pub struct PolicyRegistry {
+    by_name: BTreeMap<String, BTreeMap<DecisionPointId, Box<dyn Any + Send + Sync>>>,
+    params_hashes: BTreeMap<(String, DecisionPointId), [u8; 32]>,
+    lifecycle: BTreeMap<String, Box<dyn Fn(PolicyLifecycleNotice) + Send + Sync>>,
+}
+
+impl PolicyRegistry {
+    pub fn register<P, F>(&mut self, id: &str, policy: F) -> Result<(), PolicyReferenceError>
+    where
+        P: DecisionPoint,
+        F: for<'a, 'r> Fn(DecisionRequest<'a, P>, &mut DecisionRng<'r>) -> PolicyOutcome<P::Output>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_with_params::<P, F>(id, &[], policy)
+    }
+
+    /// Parameters are canonical bytes supplied by the implementation's compiler.
+    pub fn register_with_params<P, F>(
+        &mut self,
+        id: &str,
+        params: &[u8],
+        policy: F,
+    ) -> Result<(), PolicyReferenceError>
+    where
+        P: DecisionPoint,
+        F: for<'a, 'r> Fn(DecisionRequest<'a, P>, &mut DecisionRng<'r>) -> PolicyOutcome<P::Output>
+            + Send
+            + Sync
+            + 'static,
+    {
+        check_id(id)?;
+        if id == LEGACY_POLICY_ID {
+            return Err(PolicyReferenceError::ReservedId);
+        }
+        let points = self.by_name.entry(id.into()).or_default();
+        if points.contains_key(&P::ID) {
+            return Err(PolicyReferenceError::Duplicate);
+        }
+        points.insert(P::ID, Box::new(Registered::<P>(Box::new(policy))));
+        self.params_hashes
+            .insert((id.into(), P::ID), crate::sha256_bytes(params));
+        Ok(())
+    }
+
+    /// Notification only. Callbacks must not change future choices (stateless policy contract).
+    pub fn register_lifecycle(
+        &mut self,
+        id: &str,
+        notify: impl Fn(PolicyLifecycleNotice) + Send + Sync + 'static,
+    ) -> Result<(), PolicyReferenceError> {
+        self.validate_reference(id)?;
+        if id == LEGACY_POLICY_ID {
+            return Err(PolicyReferenceError::ReservedId);
+        }
+        if self.lifecycle.contains_key(id) {
+            return Err(PolicyReferenceError::Duplicate);
+        }
+        self.lifecycle.insert(id.into(), Box::new(notify));
+        Ok(())
+    }
+
+    pub fn validate_reference(&self, id: &str) -> Result<(), PolicyReferenceError> {
+        check_id(id)?;
+        if id == LEGACY_POLICY_ID || self.by_name.contains_key(id) {
+            Ok(())
+        } else {
+            Err(PolicyReferenceError::Unknown)
+        }
+    }
+
+    fn validate_point(&self, id: &str, point: DecisionPointId) -> Result<(), PolicyReferenceError> {
+        self.validate_reference(id)?;
+        if id == LEGACY_POLICY_ID {
+            return Ok(());
+        }
+        let points = &self.by_name[id];
+        if points.contains_key(&point) {
+            Ok(())
+        } else {
+            Err(PolicyReferenceError::IncompatiblePoint)
+        }
+    }
+
+    /// Resolve an exact point. No silent fallthrough on a bad ID or wrong type.
+    pub fn resolve<P: DecisionPoint>(
+        &self,
+        id: &str,
+    ) -> Result<ResolvedPolicy<'_, P>, PolicyReferenceError> {
+        check_id(id)?;
+        let kind = if id == LEGACY_POLICY_ID {
+            Binding::Legacy(PhantomData)
+        } else {
+            let points = self.by_name.get(id).ok_or(PolicyReferenceError::Unknown)?;
+            let policy = points
+                .get(&P::ID)
+                .and_then(|p| p.downcast_ref::<Registered<P>>())
+                .ok_or(PolicyReferenceError::IncompatiblePoint)?;
+            Binding::Registered(&*policy.0)
+        };
+        Ok(ResolvedPolicy { kind })
+    }
+}
+
+/// Match-local bindings. Neither this registry nor the references are part of
+/// the legacy match spec, `GameState`, or checkpoint format.
+#[derive(Default)]
+pub struct MatchPolicies {
+    registry: PolicyRegistry,
+    points: BTreeMap<(TeamSide, DecisionPointId), String>,
+    individuals: BTreeMap<(TeamSide, DecisionPointId, PersonalScope), String>,
+    // Slice-local fallback overrides. They never enter the binding snapshot.
+    slice_overrides: BTreeMap<(TeamSide, DecisionPointId), String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PersonalScope {
+    RosterRank(u8),
+    LineupSlot(u8),
+}
+
+/// Native lifecycle notifications do not mutate engine state. Bound policy
+/// implementations must remain deterministic and stateless in this version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyLifecycleNotice {
+    Activated {
+        tick: u32,
+        side: TeamSide,
+        point: DecisionPointId,
+    },
+    ControlBoundary {
+        tick: u32,
+        possession_id: u32,
+        side: TeamSide,
+    },
+    Restored {
+        tick: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchPolicyBinding {
+    pub side: TeamSide,
+    pub point: DecisionPointId,
+    pub policy_id: String,
+    /// Earliest eligible PreTick. Live play defers, rather than drops, the request.
+    pub not_before_tick: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyBindingApplied {
+    pub sequence: u64,
+    pub tick: u32,
+    pub side: TeamSide,
+    pub point: DecisionPointId,
+    pub policy_id: String,
+    pub params_hash: [u8; 32],
+}
+
+/// A configured binding and the fingerprint expected from the caller's registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyBindingSnapshot {
+    pub side: TeamSide,
+    pub point: DecisionPointId,
+    pub scope: Option<PersonalScope>,
+    pub policy_id: String,
+    pub params_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PolicySwitchError {
+    #[error(transparent)]
+    Reference(#[from] PolicyReferenceError),
+    #[error("policy switch requires a current or future tick in an unfinished match")]
+    InvalidTick,
+    #[error("policy switch queue is full")]
+    QueueFull,
+    #[error("this point is only used at match initialization")]
+    InitializationOnly,
+    #[error("invalid policy-control snapshot at this engine cursor or tick")]
+    InvalidSnapshot,
+    #[error("policy implementation parameters do not match the snapshot")]
+    ParamsMismatch,
+}
+
+impl MatchPolicies {
+    pub(crate) fn validate_binding(
+        &self,
+        point: DecisionPointId,
+        id: &str,
+    ) -> Result<(), PolicyReferenceError> {
+        self.registry.validate_point(id, point)
+    }
+
+    pub(crate) fn params_hash(&self, id: &str, point: DecisionPointId) -> [u8; 32] {
+        self.registry
+            .params_hashes
+            .get(&(id.to_owned(), point))
+            .copied()
+            .unwrap_or_else(|| crate::sha256_bytes(&[]))
+    }
+
+    pub(crate) fn notify(&self, id: &str, notice: PolicyLifecycleNotice) {
+        if let Some(callback) = self.registry.lifecycle.get(id) {
+            callback(notice);
+        }
+    }
+
+    pub(crate) fn notify_bound(&self, notice: PolicyLifecycleNotice) {
+        for (id, callback) in &self.registry.lifecycle {
+            if self
+                .points
+                .values()
+                .chain(self.individuals.values())
+                .any(|bound| bound == id)
+            {
+                callback(notice);
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_bindings(&self) -> Vec<PolicyBindingSnapshot> {
+        let binding = |side, point, scope, id: &String| PolicyBindingSnapshot {
+            side,
+            point,
+            scope,
+            policy_id: id.clone(),
+            params_hash: self.params_hash(id, point),
+        };
+        self.points
+            .iter()
+            .map(|(&(side, point), id)| binding(side, point, None, id))
+            .chain(
+                self.individuals
+                    .iter()
+                    .map(|(&(side, point, scope), id)| binding(side, point, Some(scope), id)),
+            )
+            .collect()
+    }
+
+    pub(crate) fn restore_bindings(
+        &mut self,
+        snapshot: &[PolicyBindingSnapshot],
+    ) -> Result<(), PolicySwitchError> {
+        let mut points = BTreeMap::new();
+        let mut individuals = BTreeMap::new();
+        for binding in snapshot {
+            self.validate_binding(binding.point, &binding.policy_id)?;
+            if self.params_hash(&binding.policy_id, binding.point) != binding.params_hash {
+                return Err(PolicySwitchError::ParamsMismatch);
+            }
+            if let Some(scope) = binding.scope {
+                if !binding.point.is_personal()
+                    || match scope {
+                        PersonalScope::RosterRank(rank) => rank >= 15,
+                        PersonalScope::LineupSlot(slot) => slot >= 5,
+                    }
+                {
+                    return Err(PolicyReferenceError::InvalidScope.into());
+                }
+                if individuals
+                    .insert(
+                        (binding.side, binding.point, scope),
+                        binding.policy_id.clone(),
+                    )
+                    .is_some()
+                {
+                    return Err(PolicySwitchError::InvalidSnapshot);
+                }
+            } else if points
+                .insert((binding.side, binding.point), binding.policy_id.clone())
+                .is_some()
+            {
+                return Err(PolicySwitchError::InvalidSnapshot);
+            }
+        }
+        self.points = points;
+        self.individuals = individuals;
+        Ok(())
+    }
+
+    pub fn new(registry: PolicyRegistry) -> Self {
+        Self {
+            registry,
+            points: BTreeMap::new(),
+            individuals: BTreeMap::new(),
+            slice_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn set_slice_overrides(
+        &mut self,
+        overrides: BTreeMap<(TeamSide, DecisionPointId), String>,
+    ) {
+        self.slice_overrides = overrides;
+    }
+
+    pub fn bind(
+        &mut self,
+        side: TeamSide,
+        point: DecisionPointId,
+        id: &str,
+    ) -> Result<(), PolicyReferenceError> {
+        self.registry.validate_point(id, point)?;
+        if id == LEGACY_POLICY_ID {
+            self.points.remove(&(side, point));
+        } else {
+            self.points.insert((side, point), id.into());
+        }
+        Ok(())
+    }
+
+    pub fn bind_personal(
+        &mut self,
+        side: TeamSide,
+        point: DecisionPointId,
+        scope: PersonalScope,
+        id: &str,
+    ) -> Result<(), PolicyReferenceError> {
+        if !point.is_personal()
+            || match scope {
+                PersonalScope::RosterRank(rank) => rank >= 15,
+                PersonalScope::LineupSlot(slot) => slot >= 5,
+            }
+        {
+            return Err(PolicyReferenceError::InvalidScope);
+        }
+        self.registry.validate_point(id, point)?;
+        self.individuals.insert((side, point, scope), id.into());
+        Ok(())
+    }
+
+    /// Resolve a concrete point: player identity wins over lineup position.
+    pub fn binding_id(
+        &self,
+        side: TeamSide,
+        point: DecisionPointId,
+        actor: Option<(u8, Option<u8>)>,
+    ) -> &str {
+        if point.is_personal() {
+            if let Some((rank, slot)) = actor {
+                if let Some(id) =
+                    self.individuals
+                        .get(&(side, point, PersonalScope::RosterRank(rank)))
+                {
+                    return id;
+                }
+                if let Some(id) = slot.and_then(|s| {
+                    self.individuals
+                        .get(&(side, point, PersonalScope::LineupSlot(s)))
+                }) {
+                    return id;
+                }
+            }
+        }
+        self.points
+            .get(&(side, point))
+            .map_or(LEGACY_POLICY_ID, String::as_str)
+    }
+
+    pub(crate) fn at<P: DecisionPoint>(&self, side: TeamSide) -> ResolvedPolicy<'_, P> {
+        self.registry
+            .resolve(self.slice_binding_id(side, P::ID, None))
+            .expect("binding was checked on insertion")
+    }
+
+    pub(crate) fn at_player<P: DecisionPoint>(
+        &self,
+        player: PlayerDecision,
+        slot: Option<u8>,
+    ) -> ResolvedPolicy<'_, P> {
+        self.registry
+            .resolve(self.slice_binding_id(player.side, P::ID, Some((player.roster % 15, slot))))
+            .expect("binding was checked on insertion")
+    }
+
+    pub(crate) fn at_actor<P: DecisionPoint>(
+        &self,
+        side: TeamSide,
+        roster: u8,
+        slot: Option<u8>,
+    ) -> ResolvedPolicy<'_, P> {
+        self.registry
+            .resolve(self.slice_binding_id(side, P::ID, Some((roster % 15, slot))))
+            .expect("binding was checked on insertion")
+    }
+
+    fn slice_binding_id(
+        &self,
+        side: TeamSide,
+        point: DecisionPointId,
+        actor: Option<(u8, Option<u8>)>,
+    ) -> &str {
+        if let Some((rank, slot)) = actor {
+            if self
+                .individuals
+                .contains_key(&(side, point, PersonalScope::RosterRank(rank)))
+                || slot.is_some_and(|s| {
+                    self.individuals
+                        .contains_key(&(side, point, PersonalScope::LineupSlot(s)))
+                })
+            {
+                return self.binding_id(side, point, actor);
+            }
+        }
+        self.slice_overrides
+            .get(&(side, point))
+            .map(String::as_str)
+            .unwrap_or_else(|| self.binding_id(side, point, actor))
+    }
+}
+
+pub(crate) fn valid_role_assignment(
+    roles: &[u8; 5],
+    lineup: &[Option<u8>; 5],
+    priority: &[u8; 5],
+) -> bool {
+    let active = lineup.iter().flatten().count();
+    let mut seen = [false; 5];
+    for (role, &slot) in roles.iter().enumerate() {
+        if !priority[..active].contains(&(role as u8)) {
+            if slot != crate::wire_schema_v1::ROSTER_IDX_NONE {
+                return false;
+            }
+        } else {
+            let slot = usize::from(slot);
+            if slot >= lineup.len() || lineup[slot].is_none() || seen[slot] {
+                return false;
+            }
+            seen[slot] = true;
+        }
+    }
+    seen.into_iter().filter(|&assigned| assigned).count() == active
+}
+
+fn check_id(id: &str) -> Result<(), PolicyReferenceError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        Err(PolicyReferenceError::InvalidId)
+    } else {
+        Ok(())
+    }
+}
+
+enum Binding<'a, P: DecisionPoint> {
+    Legacy(PhantomData<P>),
+    Registered(&'a Callback<P>),
+}
+pub struct ResolvedPolicy<'a, P: DecisionPoint> {
+    kind: Binding<'a, P>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionError {
+    Random(DecisionRandomError),
+    RejectedByEngine,
+}
+
+/// Non-canonical, first rejected proposal for inspecting native policy runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyRejection {
+    pub tick: u32,
+    pub side: TeamSide,
+    pub point: DecisionPointId,
+    pub error: DecisionError,
+}
+
+pub(crate) fn decide_without_rng<P: DecisionPoint, T>(
+    policy: ResolvedPolicy<'_, P>,
+    observation: &P::Observation,
+    candidates: &[P::Output],
+    legacy_input: &T,
+    legacy: impl FnOnce(&T) -> Option<P::Output>,
+    validate: impl FnOnce(&P::Output) -> bool,
+) -> Result<Option<P::Output>, DecisionError> {
+    policy.decide(
+        DecisionRequest {
+            observation,
+            candidates,
+        },
+        &mut DecisionRng::unavailable(),
+        legacy_input,
+        |view, _| Ok(legacy(view.input())),
+        validate,
+    )
+}
+
+impl<P: DecisionPoint> ResolvedPolicy<'_, P> {
+    pub fn is_legacy(&self) -> bool {
+        matches!(self.kind, Binding::Legacy(_))
+    }
+
+    /// The engine owns both the legacy projection and final validation. An
+    /// invalid proposal never falls back to another policy or commits state.
+    pub(crate) fn decide<T>(
+        &self,
+        request: DecisionRequest<'_, P>,
+        rng: &mut DecisionRng<'_>,
+        legacy_input: &T,
+        legacy: impl FnOnce(LegacyCompatView<'_, T>, &mut DecisionRng<'_>) -> PolicyOutcome<P::Output>,
+        validate: impl FnOnce(&P::Output) -> bool,
+    ) -> Result<Option<P::Output>, DecisionError> {
+        let selected = match self.kind {
+            Binding::Legacy(_) => legacy(
+                LegacyCompatView {
+                    input: legacy_input,
+                },
+                rng,
+            ),
+            Binding::Registered(policy) => policy(request, rng),
+        }
+        .map_err(DecisionError::Random)?;
+        if selected.as_ref().is_some_and(|value| !validate(value)) {
+            return Err(DecisionError::RejectedByEngine);
+        }
+        Ok(selected)
+    }
+}
+
+impl<T> LegacyCompatView<'_, T> {
+    pub(crate) fn input(&self) -> &T {
+        self.input
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player() -> PlayerDecision {
+        PlayerDecision {
+            side: TeamSide::Home,
+            roster: 2,
+            game_clock_ds: 700,
+            shot_clock_ds: Some(130),
+            position_m: [2.0, 1.0],
+            facing_rad: 0.0,
+        }
+    }
+
+    #[test]
+    fn slots_round_trip_and_team_points_keep_a_team_observation() {
+        for slot in DecisionSlot::ALL {
+            assert_eq!(DecisionSlot::from_name(slot.as_str()), Some(slot));
+            assert!(DecisionPointId::ALL
+                .iter()
+                .any(|point| point.slot() == slot));
+        }
+        fn group<P: DecisionPoint<Observation = TeamDecision>>() {}
+        fn individual<P: DecisionPoint<Observation = PlayerDecision>>() {}
+        fn screen<P: DecisionPoint<Observation = ScreenAssignmentObservation>>() {}
+        screen::<AssignScreens>();
+        fn defense<P: DecisionPoint<Observation = DefenseCoordinationObservation>>() {}
+        defense::<CoordinateDefense>();
+        fn transition<P: DecisionPoint<Observation = TransitionLaneObservation>>() {}
+        transition::<TransitionLaneAssignment>();
+        fn crash<P: DecisionPoint<Observation = CrashObservation>>() {}
+        crash::<CrashAssignments>();
+        fn alignment<P: DecisionPoint<Observation = AlignmentObservation>>() {}
+        alignment::<SetPieceAlignment>();
+        individual::<OffBallTarget>();
+        individual::<DefenseTarget>();
+        individual::<OnBallAction>();
+    }
+
+    #[test]
+    fn registry_resolves_exact_points_and_rejects_invalid_references() {
+        let mut registry = PolicyRegistry::default();
+        assert!(matches!(
+            registry.resolve::<OnBallAction>("missing"),
+            Err(PolicyReferenceError::Unknown)
+        ));
+        assert!(matches!(
+            registry.resolve::<OnBallAction>("bad id"),
+            Err(PolicyReferenceError::InvalidId)
+        ));
+        assert!(matches!(
+            registry.register::<OnBallAction, _>(LEGACY_POLICY_ID, |_, _| Ok(None)),
+            Err(PolicyReferenceError::ReservedId)
+        ));
+        registry
+            .register::<OnBallAction, _>("scripted", |request, _| {
+                Ok(request.candidates.first().copied())
+            })
+            .unwrap();
+        assert!(matches!(
+            registry.register::<OnBallAction, _>("scripted", |_, _| Ok(None)),
+            Err(PolicyReferenceError::Duplicate)
+        ));
+        assert!(matches!(
+            registry.resolve::<PassStyle>("scripted"),
+            Err(PolicyReferenceError::IncompatiblePoint)
+        ));
+        assert!(!registry
+            .resolve::<OnBallAction>("scripted")
+            .unwrap()
+            .is_legacy());
+        assert!(registry
+            .resolve::<PassStyle>(LEGACY_POLICY_ID)
+            .unwrap()
+            .is_legacy());
+    }
+
+    #[test]
+    fn only_legacy_gets_compat_view_and_engine_rejects_invalid_output() {
+        let mut registry = PolicyRegistry::default();
+        registry
+            .register::<OnBallAction, _>("invalid_shoot", |_, _| Ok(Some(CandidateAction::Shoot)))
+            .unwrap();
+        let observation = player();
+        let candidates = [CandidateAction::Hold];
+        let mut rng = DecisionRng::unavailable();
+        let request = || DecisionRequest {
+            observation: &observation,
+            candidates: &candidates,
+        };
+        let validate = |value: &CandidateAction| candidates.contains(value);
+        assert_eq!(
+            registry
+                .resolve::<OnBallAction>("invalid_shoot")
+                .unwrap()
+                .decide(
+                    request(),
+                    &mut rng,
+                    &17,
+                    |_, _| panic!("registered policy must not get compatibility input"),
+                    validate,
+                ),
+            Err(DecisionError::RejectedByEngine),
+        );
+        assert_eq!(
+            registry
+                .resolve::<OnBallAction>(LEGACY_POLICY_ID)
+                .unwrap()
+                .decide(
+                    request(),
+                    &mut rng,
+                    &17,
+                    |legacy, _| {
+                        assert_eq!(*legacy.input(), 17);
+                        Ok(Some(CandidateAction::Hold))
+                    },
+                    validate,
+                ),
+            Ok(Some(CandidateAction::Hold)),
+        );
+    }
+
+    #[test]
+    fn decision_rng_preserves_legacy_counter_budget_and_sample() {
+        let mut actual_counters = [[0; 9]; 33];
+        let mut expected_counters = actual_counters;
+        let expected = sample_u53_checked(
+            [8, 13],
+            21,
+            34,
+            &mut expected_counters,
+            2,
+            RngPurpose::DecisionSoftmax,
+        )
+        .unwrap();
+        let mut source = || sample_legacy_on_ball([8, 13], 21, 34, &mut actual_counters, 2);
+        let mut rng = DecisionRng::engine_source(&mut source);
+        assert_eq!(rng.sample().unwrap().to_bits(), expected.to_bits());
+        assert!(matches!(rng.sample(), Err(DecisionRandomError::Budget(_))));
+        assert_eq!(actual_counters, expected_counters);
+        assert_eq!(
+            DecisionRng::unavailable().sample(),
+            Err(DecisionRandomError::Unavailable)
+        );
+    }
+}

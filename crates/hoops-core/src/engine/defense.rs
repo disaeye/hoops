@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
+use crate::decision;
 use crate::tactics::{
     assign_initial_defensive_matchups, compute_help_triangle, is_protected_defender,
     resolve_pnr_coverage, update_adaptive_coverage, PnrEvalContext,
@@ -119,6 +120,7 @@ impl DefensePlaybooks {
 /// 单拍防守协调结果：字段只在防守模块内使用，对外只暴露场上可观测量
 pub(super) struct DefenseCoordination {
     plan_index: Option<usize>,
+    zone_roles: [u8; 5],
     base_scheme: u8,
     active_pnr_cov: PnrCoverageKind,
     active_screener_pos: Option<usize>,
@@ -138,6 +140,26 @@ impl DefenseCoordination {
 }
 
 impl SimulationEngine {
+    pub(super) fn choose_contest(
+        &mut self,
+        def_idx: usize,
+        roster: u8,
+        cue: decision::ShotCue,
+    ) -> bool {
+        use decision::Reaction::{Jump, StayDown};
+        let player = self.player_policy_observation(def_idx, roster);
+        let proposed = decision::decide_without_rng(
+            self.policies
+                .at_player::<decision::Contest>(player, self.player_policy_slot(player.roster)),
+            &(player, cue),
+            &[StayDown, Jump],
+            &(),
+            |_| Some(Jump),
+            |_| true,
+        );
+        self.accept_policy::<decision::Contest>(def_idx, proposed) == Some(Jump)
+    }
+
     fn assign_matchup_pair(matchups: &mut [u8; 5], defender: usize, attacker: usize) {
         if let Some(previous) = matchups
             .iter()
@@ -203,6 +225,64 @@ impl SimulationEngine {
 
     pub(super) fn assign_team_matchups_for_defense(&mut self, def_idx: usize) {
         let off_idx = 1 - def_idx;
+        let defenders = self.state.team_states[def_idx].active_lineup_slots;
+        let attackers = self.state.team_states[off_idx].active_lineup_slots;
+        let lock = self.state.defense_plans[def_idx].manual_matchup_lock;
+        let locked_def = defenders
+            .iter()
+            .position(|&r| r != ROSTER_IDX_NONE && r == lock[0]);
+        let locked_off = attackers
+            .iter()
+            .position(|&r| r != ROSTER_IDX_NONE && r == lock[1]);
+        let observation = decision::MatchupObservation {
+            team: self.team_policy_observation(def_idx),
+            opposing_lineup: attackers.map(|r| (r != ROSTER_IDX_NONE).then_some(r % 15)),
+            locked_pair: locked_def.zip(locked_off).map(|(d, o)| (d as u8, o as u8)),
+        };
+        if lock[0] != ROSTER_IDX_NONE && observation.locked_pair.is_none() {
+            self.state.defense_plans[def_idx].manual_matchup_lock = [ROSTER_IDX_NONE; 2];
+        }
+        let policy = self
+            .policies
+            .at::<decision::AssignMatchups>(observation.team.side);
+        let compatibility = policy.is_legacy();
+        let previous = self.state.defense_plans[def_idx].matchups;
+        let proposed = decision::decide_without_rng(
+            policy,
+            &observation,
+            &[],
+            &(),
+            |_| Some(self.legacy_team_matchups(def_idx, lock)),
+            |matchups| {
+                if compatibility {
+                    return true;
+                }
+                let mut seen = [false; 5];
+                for &slot in matchups {
+                    let Some(assigned) = seen.get_mut(usize::from(slot)) else {
+                        return false;
+                    };
+                    if *assigned {
+                        return false;
+                    }
+                    *assigned = true;
+                }
+                observation
+                    .locked_pair
+                    .is_none_or(|(d, o)| matchups[usize::from(d)] == o)
+            },
+        );
+        let mut next = self
+            .accept_policy::<decision::AssignMatchups>(def_idx, proposed)
+            .unwrap_or(previous);
+        if let Some((d, o)) = observation.locked_pair {
+            Self::assign_matchup_pair(&mut next, usize::from(d), usize::from(o));
+        }
+        self.state.defense_plans[def_idx].matchups = next;
+    }
+
+    fn legacy_team_matchups(&self, def_idx: usize, lock: [u8; 2]) -> [u8; 5] {
+        let off_idx = 1 - def_idx;
         let gp_opt = self
             .defenses
             .index_of(&self.state.defense_plans[def_idx].gameplan_id)
@@ -238,15 +318,12 @@ impl SimulationEngine {
             }
         }
         // 教练手动对位锁优先于球队静态配置，直至防守人或被防守人下场或教练 Clear
-        let [locked_defender, locked_attacker] =
-            self.state.defense_plans[def_idx].manual_matchup_lock;
+        let [locked_defender, locked_attacker] = lock;
         if locked_defender != ROSTER_IDX_NONE {
             let d = defenders.iter().position(|&r| r == locked_defender);
             let o = attackers.iter().position(|&r| r == locked_attacker);
             if let (Some(d), Some(o)) = (d, o) {
                 Self::assign_matchup_pair(&mut matchups, d, o);
-            } else {
-                self.state.defense_plans[def_idx].manual_matchup_lock = [ROSTER_IDX_NONE; 2];
             }
         }
         // Opponent adjustments (§9 P5) are applied here, at matchup-assignment
@@ -269,7 +346,6 @@ impl SimulationEngine {
                     .position(|&r| r == locked_attacker)
             })
             .flatten();
-        let mut matchups = matchups;
         if let Some(adjustment) = self.opponent_adjustment_of_kind(
             def_idx,
             self.teams[off_idx].team_id.as_str(),
@@ -287,7 +363,7 @@ impl SimulationEngine {
                 matchups = adjusted;
             }
         }
-        self.state.defense_plans[def_idx].matchups = matchups;
+        matchups
     }
 
     fn reset_def_matchups(&mut self, def_idx: usize) {
@@ -333,12 +409,90 @@ impl SimulationEngine {
             .index_of(&gameplan_id)
             .map(|i| &self.defenses.0[i])
         {
-            update_adaptive_coverage(
-                &mut self.state.defense_plans[def_idx].adaptive_coverage,
-                gp,
+            let current = self.state.defense_plans[def_idx].adaptive_coverage;
+            let observation = decision::CoverageObservation {
+                team: self.team_policy_observation(def_idx),
+                current,
                 points_allowed,
-                off_has_three_threat,
-            );
+                opposing_three_point_threat: off_has_three_threat,
+            };
+            let policy = self
+                .policies
+                .at::<decision::AdaptCoverage>(observation.team.side);
+            let mut next = current;
+            if policy.is_legacy() {
+                // Compatibility updates the entire counter/cooldown state as one pure projection.
+                next = decision::legacy_projection(&(&observation, gp), |&(obs, gp)| {
+                    let mut state = obs.current;
+                    update_adaptive_coverage(
+                        &mut state,
+                        gp,
+                        obs.points_allowed,
+                        obs.opposing_three_point_threat,
+                    );
+                    state
+                });
+            } else {
+                next.n_possessions = next.n_possessions.saturating_add(1);
+                next.observed_points = next
+                    .observed_points
+                    .saturating_add(u32::from(points_allowed));
+                if current.cooldown_remaining > 0 {
+                    next.cooldown_remaining -= 1;
+                } else {
+                    let mut candidates = Vec::new();
+                    candidates.push(current.active_coverage);
+                    for trigger in &gp.adaptation_triggers {
+                        let alternate = if !current.escalated
+                            && current.active_coverage == trigger.watch_coverage
+                        {
+                            Some(trigger.escalate_to_coverage)
+                        } else if current.escalated
+                            && current.active_coverage == trigger.escalate_to_coverage
+                        {
+                            Some(trigger.watch_coverage)
+                        } else {
+                            None
+                        };
+                        if let Some(value) = alternate.filter(|value| !candidates.contains(value)) {
+                            candidates.push(value);
+                        }
+                    }
+                    let proposed = decision::decide_without_rng(
+                        policy,
+                        &observation,
+                        &candidates,
+                        &(),
+                        |_| None,
+                        |value| candidates.contains(value),
+                    );
+                    if let Some(choice) = self
+                        .accept_policy::<decision::AdaptCoverage>(def_idx, proposed)
+                        .filter(|&value| value != current.active_coverage)
+                    {
+                        let gp = &self.defenses.0[self
+                            .defenses
+                            .index_of(&gameplan_id)
+                            .expect("gameplan was found")];
+                        if let Some(trigger) = gp.adaptation_triggers.iter().find(|trigger| {
+                            if current.escalated {
+                                current.active_coverage == trigger.escalate_to_coverage
+                                    && choice == trigger.watch_coverage
+                            } else {
+                                current.active_coverage == trigger.watch_coverage
+                                    && choice == trigger.escalate_to_coverage
+                            }
+                        }) {
+                            next.active_coverage = choice;
+                            next.escalated = !current.escalated;
+                            next.n_possessions = 0;
+                            next.observed_points = 0;
+                            next.cooldown_remaining = trigger.cooldown_possessions;
+                        }
+                    }
+                }
+            }
+            self.state.defense_plans[def_idx].adaptive_coverage = next;
         }
         self.reset_def_matchups(def_idx);
     }
@@ -733,6 +887,21 @@ impl SimulationEngine {
         for index in 0..cycle_len {
             new_matchups[cycle[index]] = matchups[cycle[(index + 1) % cycle_len]];
         }
+        let observation = self.team_policy_observation(def_idx);
+        let candidates = [matchups, new_matchups];
+        let proposed = decision::decide_without_rng(
+            self.policies
+                .at::<decision::DominoRotation>(observation.side),
+            &observation,
+            &candidates,
+            &new_matchups,
+            |m| Some(*m),
+            |m| candidates.contains(m),
+        );
+        let Some(new_matchups) = self.accept_policy::<decision::DominoRotation>(def_idx, proposed)
+        else {
+            return 0;
+        };
         let moved = new_matchups
             .iter()
             .zip(matchups.iter())
@@ -772,7 +941,7 @@ impl SimulationEngine {
 
         let gp_opt = gp_idx_opt.map(|i| &self.defenses.0[i]);
         let gp_base_scheme = gp_opt.map_or(0, |gp| gp.base_scheme);
-        let (active_pnr_cov, local_rule_idx) = if gp_base_scheme == 3 {
+        let (legacy_coverage, mut local_rule_idx) = if gp_base_scheme == 3 {
             (PnrCoverageKind::Drop, 0xFFFF)
         } else if let Some(gp) = gp_opt {
             let h_def_pos = (0..5)
@@ -843,6 +1012,41 @@ impl SimulationEngine {
         } else {
             (PnrCoverageKind::Drop, 0xFFFF)
         };
+        let team = self.team_policy_observation(def_idx);
+        let active_pnr_cov = if gp_base_scheme == 3
+            || self.state.defense_plans[def_idx]
+                .pnr_rule_override
+                .is_some()
+        {
+            legacy_coverage
+        } else {
+            let choices = [
+                PnrCoverageKind::Drop,
+                PnrCoverageKind::HighShowAndRecover,
+                PnrCoverageKind::Blitz,
+                PnrCoverageKind::Switch,
+                PnrCoverageKind::Ice,
+            ];
+            let proposed = decision::decide_without_rng(
+                self.policies.at::<decision::PnrCoverage>(team.side),
+                &team,
+                &choices,
+                &legacy_coverage,
+                |cov| Some(*cov),
+                |cov| choices.contains(cov),
+            );
+            let coverage = Self::accept_policy_at::<decision::PnrCoverage>(
+                &mut self.first_policy_rejection,
+                self.state.sim_tick,
+                def_idx,
+                proposed,
+            )
+            .unwrap_or(PnrCoverageKind::Drop);
+            if coverage != legacy_coverage {
+                local_rule_idx = 0xFFFF;
+            }
+            coverage
+        };
         if let Some(plan_index) = gp_idx_opt.filter(|_| local_rule_idx != 0xFFFF) {
             let rule_index =
                 pnr_rule_dict_offset(&self.defenses.0, plan_index) + usize::from(local_rule_idx);
@@ -880,6 +1084,27 @@ impl SimulationEngine {
                 && locked_off_pos != Some(usize::from(matchups[b]))
         };
 
+        let tick = self.state.sim_tick;
+        let policies = &self.policies;
+        let rejection = &mut self.first_policy_rejection;
+        let allow_switch = |rejection: &mut _, cue, a: usize, b: usize, matchups| {
+            let observation = decision::SwitchObservation {
+                team,
+                cue,
+                defender_slots: [a as u8, b as u8],
+                matchups,
+            };
+            let proposed = decision::decide_without_rng(
+                policies.at::<decision::SwitchAssignment>(team.side),
+                &observation,
+                &[false, true],
+                &(),
+                |_| Some(true),
+                |_| true,
+            );
+            Self::accept_policy_at::<decision::SwitchAssignment>(rejection, tick, def_idx, proposed)
+                == Some(true)
+        };
         // One-shot PnR / off-ball screen defensive switch (never oscillates tick-to-tick)
         if in_frontcourt
             && gp_base_scheme != 3
@@ -928,6 +1153,13 @@ impl SimulationEngine {
                                     dh,
                                     ds,
                                 )
+                                && allow_switch(
+                                    rejection,
+                                    decision::SwitchCue::ScreenContact,
+                                    dh,
+                                    ds,
+                                    self.state.defense_plans[def_idx].matchups,
+                                )
                             {
                                 self.state.defense_plans[def_idx].matchups.swap(dh, ds);
                             }
@@ -939,6 +1171,8 @@ impl SimulationEngine {
 
         // Precompute low-man help defender slot without repeated inner scans
         let mut low_man_def_pos = None;
+        let mut low_man_choices = [None; 6];
+        let mut low_man_count = 1;
         let mut best_rim_d = 99.0_f64;
         for dp in 0..5 {
             let opp = (self.state.defense_plans[def_idx].matchups[dp] as usize).min(4);
@@ -947,6 +1181,8 @@ impl SimulationEngine {
             }
             let dr = self.state.team_states[def_idx].active_lineup_slots[dp];
             if dr != ROSTER_IDX_NONE {
+                low_man_choices[low_man_count] = Some(dp as u8);
+                low_man_count += 1;
                 let d_rim = self.geom.dist_to_rim(
                     self.state.players[dr as usize].x_m,
                     self.state.players[dr as usize].y_m,
@@ -959,6 +1195,18 @@ impl SimulationEngine {
             }
         }
 
+        let proposed = decision::decide_without_rng(
+            policies.at::<decision::LowMan>(team.side),
+            &team,
+            &low_man_choices[..low_man_count],
+            &low_man_def_pos,
+            |slot| Some(slot.map(|s| s as u8)),
+            |value| low_man_choices[..low_man_count].contains(value),
+        );
+        let low_man_def_pos =
+            Self::accept_policy_at::<decision::LowMan>(rejection, tick, def_idx, proposed)
+                .flatten()
+                .map(usize::from);
         // Dynamic Pre-Switch, Scram-Switch, and Peel-Switch (§5.3)
         if in_frontcourt && gp_base_scheme != 3 {
             if let Some(gp) = gp_opt {
@@ -1022,7 +1270,17 @@ impl SimulationEngine {
                                                 }
                                             }
                                         }
-                                        if let Some(adp) = alt_dp {
+                                        if let Some(adp) = alt_dp.filter(|&adp| {
+                                            let from =
+                                                if is_protected(dsr, ds_snap) { ds } else { dh };
+                                            allow_switch(
+                                                rejection,
+                                                decision::SwitchCue::PreSwitch,
+                                                from,
+                                                adp,
+                                                self.state.defense_plans[def_idx].matchups,
+                                            )
+                                        }) {
                                             if is_protected(dsr, ds_snap) {
                                                 self.state.defense_plans[def_idx]
                                                     .matchups
@@ -1089,6 +1347,13 @@ impl SimulationEngine {
                                         mdp,
                                         bdp,
                                     )
+                                    && allow_switch(
+                                        rejection,
+                                        decision::SwitchCue::Scram,
+                                        mdp,
+                                        bdp,
+                                        self.state.defense_plans[def_idx].matchups,
+                                    )
                                 {
                                     self.state.defense_plans[def_idx].matchups.swap(mdp, bdp);
                                     self.transient_debug_flags[def_idx * 5 + mdp] |= 1 << 1;
@@ -1123,6 +1388,13 @@ impl SimulationEngine {
                                 self.state.defense_plans[def_idx].matchups,
                                 h_def_pos,
                                 lm,
+                            )
+                            && allow_switch(
+                                rejection,
+                                decision::SwitchCue::Peel,
+                                h_def_pos,
+                                lm,
+                                self.state.defense_plans[def_idx].matchups,
                             )
                         {
                             self.state.defense_plans[def_idx]
@@ -1168,21 +1440,21 @@ impl SimulationEngine {
             && self.sideline_trap_enabled(def_idx)
             && handler_xy.1.abs() >= self.geom.half_width_m - 2.8
             && in_frontcourt;
+        let double_eligible = core::array::from_fn(|dp| {
+            (double_on_catch || sideline_press)
+                && Some(dp) != on_ball_def_pos
+                && def_active[dp]
+                && locked_def_pos != Some(dp)
+                && locked_off_pos
+                    != Some(usize::from(self.state.defense_plans[def_idx].matchups[dp]))
+        });
         let mut double_team_def_pos = None;
         if double_on_catch || sideline_press {
-            double_team_def_pos = (0..5)
-                .filter(|&dp| {
-                    Some(dp) != on_ball_def_pos
-                        && def_active[dp]
-                        && locked_def_pos != Some(dp)
-                        && locked_off_pos
-                            != Some(usize::from(self.state.defense_plans[def_idx].matchups[dp]))
-                })
-                .min_by(|&a, &b| {
-                    let da = libm::hypot(def_xy[a].0 - handler_xy.0, def_xy[a].1 - handler_xy.1);
-                    let db = libm::hypot(def_xy[b].0 - handler_xy.0, def_xy[b].1 - handler_xy.1);
-                    da.total_cmp(&db)
-                });
+            double_team_def_pos = (0..5).filter(|&dp| double_eligible[dp]).min_by(|&a, &b| {
+                let da = libm::hypot(def_xy[a].0 - handler_xy.0, def_xy[a].1 - handler_xy.1);
+                let db = libm::hypot(def_xy[b].0 - handler_xy.0, def_xy[b].1 - handler_xy.1);
+                da.total_cmp(&db)
+            });
         }
         let per_opp_sag =
             self.opponent_adjustment_of_kind(def_idx, opponent_id, OpponentAdjustmentV2::PerOppSag);
@@ -1211,7 +1483,71 @@ impl SimulationEngine {
                         })
                 })
         });
+        let sag_eligible = core::array::from_fn(|slot| {
+            per_opp_sag.is_some_and(|adjustment| adjustment.strength > 0.0)
+                && self.state.team_states[off_idx].active_lineup_slots[slot] != ROSTER_IDX_NONE
+        });
+        let observation = decision::DefenseCoordinationObservation {
+            team,
+            handler_slot: handler_pos_idx as u8,
+            matchups: self.state.defense_plans[def_idx].matchups,
+            double_eligible,
+            sag_eligible,
+        };
+        let defaults = decision::DefenseAssignments {
+            double_team: double_team_def_pos.map(|dp| dp as u8),
+            sag_target: per_opp_sag_target.map(|op| op as u8),
+        };
+        let proposed = decision::decide_without_rng(
+            self.policies.at::<decision::CoordinateDefense>(team.side),
+            &observation,
+            &[],
+            &defaults,
+            |choices| Some(*choices),
+            |choices| {
+                choices
+                    .double_team
+                    .is_none_or(|s| double_eligible.get(usize::from(s)) == Some(&true))
+                    && choices
+                        .sag_target
+                        .is_none_or(|s| sag_eligible.get(usize::from(s)) == Some(&true))
+            },
+        );
+        let choices = self.accept_policy::<decision::CoordinateDefense>(def_idx, proposed);
+        let double_team_def_pos = choices.and_then(|c| c.double_team).map(usize::from);
+        let per_opp_sag_target = choices.and_then(|c| c.sag_target).map(usize::from);
+        let zone_roles = if gp_base_scheme == 3 && in_frontcourt {
+            let legacy_roles = self.zone_role_map(def_idx);
+            let proposed = decision::decide_without_rng(
+                self.policies.at::<decision::ZoneRoles>(team.side),
+                &team,
+                &[],
+                &legacy_roles,
+                |roles| Some(*roles),
+                |roles| {
+                    let mut used = [false; 5];
+                    for (slot, &role) in roles.iter().enumerate() {
+                        if !def_active[slot] {
+                            continue;
+                        }
+                        let Some(taken) = used.get_mut(usize::from(role)) else {
+                            return false;
+                        };
+                        if *taken {
+                            return false;
+                        }
+                        *taken = true;
+                    }
+                    true
+                },
+            );
+            self.accept_policy::<decision::ZoneRoles>(def_idx, proposed)
+                .unwrap_or(legacy_roles)
+        } else {
+            [0, 1, 2, 3, 4]
+        };
         DefenseCoordination {
+            zone_roles,
             plan_index: gp_idx_opt,
             base_scheme: gp_base_scheme,
             active_pnr_cov,
@@ -1456,7 +1792,7 @@ impl SimulationEngine {
 
         // Scheme 3: true 2-3 Zone in frontcourt (guards up top, wings bottom corners, center anchors paint)
         if base_scheme == 3 && in_frontcourt {
-            let zone_role = usize::from(self.zone_role_map(def_idx)[p_pos]);
+            let zone_role = usize::from(coordination.zone_roles[p_pos]);
             let ball_shift_x = (ball_xy.0 - (rim_xy.0 - attack_dir * 6.0)).clamp(-1.4, 1.4) * 0.45;
             let ball_shift_y = (ball_xy.1 * 0.35).clamp(-1.5, 1.5);
             let zone_anchor = match zone_role {
