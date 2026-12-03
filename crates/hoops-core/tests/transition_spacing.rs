@@ -1,13 +1,25 @@
 mod common;
 
 use common::make_init_spec_with_ruleset;
+use hoops_core::decision::{
+    DecisionError, DecisionPoint, MatchPolicies, MovementChoice, OffBallTarget, PolicyRegistry,
+    TeamSide, TransitionLaneAssignment,
+};
 use hoops_core::rules::set_clocks_exact_ds;
 use hoops_core::*;
 
 fn backcourt(off: usize, is_break: bool) -> (MatchInitSpecV2, SimulationEngine, VecSimSink) {
+    backcourt_with_policies(off, is_break, MatchPolicies::default())
+}
+
+fn backcourt_with_policies(
+    off: usize,
+    is_break: bool,
+    policies: MatchPolicies,
+) -> (MatchInitSpecV2, SimulationEngine, VecSimSink) {
     let spec = make_init_spec_with_ruleset(78, RuleSet::nba_default(), "h", "a", 12);
     let mut sink = VecSimSink::default();
-    let mut eng = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut eng = SimulationEngine::new_with_policies(&spec, &mut sink, policies).unwrap();
     let dir = if off == 0 { 1.0 } else { -1.0 };
     let side = if off == 0 {
         CommandSide::Home
@@ -63,6 +75,78 @@ fn backcourt(off: usize, is_break: bool) -> (MatchInitSpecV2, SimulationEngine, 
     eng.state.players[r].action_state = PlayerActionState::Dribble;
     eng.state.players[r].footwork.dribble_status = DribbleStatus::Dribbling;
     (spec, eng, sink)
+}
+
+#[test]
+fn custom_fast_break_assignment_cannot_duplicate_a_lane() {
+    for valid in [true, false] {
+        let mut registry = PolicyRegistry::default();
+        registry
+            .register::<TransitionLaneAssignment, _>("break_lanes", move |req, _| {
+                assert_eq!(req.observation.handler_slot, 0);
+                assert_eq!(req.observation.positions_m[4], Some([-7.5, 3.1]));
+                Ok(Some(if valid {
+                    [5, 0, 4, 1, 2]
+                } else {
+                    [5, 0, 4, 1, 1]
+                }))
+            })
+            .unwrap();
+        let mut policies = MatchPolicies::new(registry);
+        policies
+            .bind(TeamSide::Home, TransitionLaneAssignment::ID, "break_lanes")
+            .unwrap();
+        let (_, mut engine, mut sink) = backcourt_with_policies(0, true, policies);
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        let plan = engine.state.transition_lanes.unwrap();
+        if valid {
+            assert_eq!(plan.lanes, [5, 0, 4, 1, 2]);
+            assert_eq!(engine.first_policy_rejection(), None);
+        } else {
+            assert_eq!(plan.lanes[0], 5);
+            assert_eq!(plan.lanes[1], 4);
+            assert_eq!(
+                engine.first_policy_rejection().unwrap().error,
+                DecisionError::RejectedByEngine
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_offball_target_does_not_bypass_inbounds_or_action_constraints() {
+    let mut registry = PolicyRegistry::default();
+    registry
+        .register::<OffBallTarget, _>("bad_target", |req, _| {
+            assert_ne!(req.observation.roster, 0);
+            Ok(Some(MovementChoice {
+                target_m: [f64::NAN, 0.0],
+                tempo: 0.8,
+                action: Some(PlayerActionState::Dunk),
+                cut: None,
+            }))
+        })
+        .unwrap();
+    let mut policies = MatchPolicies::new(registry);
+    policies
+        .bind(TeamSide::Home, OffBallTarget::ID, "bad_target")
+        .unwrap();
+    let (_, mut engine, mut sink) = backcourt_with_policies(0, false, policies);
+    assert!(matches!(
+        engine.step(&mut sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert_eq!(
+        engine.first_policy_rejection().unwrap().point,
+        OffBallTarget::ID
+    );
+    for p in &engine.state.players[1..5] {
+        assert!(p.x_m.is_finite() && p.y_m.is_finite());
+        assert_ne!(p.action_state, PlayerActionState::Dunk);
+    }
 }
 
 #[test]
