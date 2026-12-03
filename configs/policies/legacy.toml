@@ -1,0 +1,2 @@
+# Preserve the compatibility strategy for every side and decision point.
+global_default = "heuristic_v1"

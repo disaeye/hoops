@@ -1,0 +1,16 @@
+global_default = "heuristic_v1"
+
+[implementations.local_spacing]
+kind = "strict_local_spacing"
+
+[implementations.visible_contest]
+kind = "strict_contest"
+jump = true
+
+[home.points]
+StrictOffBall = "local_spacing"
+StrictShotMotion = "visible_contest"
+
+[away.points]
+StrictOffBall = "local_spacing"
+StrictShotMotion = "visible_contest"

@@ -1,0 +1,8 @@
+global_default = "heuristic_v1"
+
+[implementations.home_shoot_first]
+kind = "scripted_on_ball"
+prefer = ["shoot", "pass", "hold"]
+
+[home.points]
+OnBallAction = "home_shoot_first"
