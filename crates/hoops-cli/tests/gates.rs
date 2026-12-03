@@ -65,6 +65,135 @@ fn trace_hashes_strict_mode_rejects_prefix_before_writing_artifacts() {
 }
 
 #[test]
+fn policy_profile_changes_native_play_but_does_not_write_legacy_archives() {
+    let run = |profile: Option<&str>| {
+        let mut args = vec!["run", "--max-ticks", "500", "--hash-chain"];
+        if let Some(profile) = profile {
+            args.extend(["--policy-profile", profile]);
+        }
+        let out = cli(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let default = run(None);
+    assert_eq!(default, run(Some("configs/policies/legacy.toml")));
+    let script = "configs/policies/scripted_on_ball.toml";
+    let customized = run(Some(script));
+    assert_ne!(
+        default["final_rolling_hash"],
+        customized["final_rolling_hash"]
+    );
+    assert_eq!(customized, run(Some(script)));
+    let strict = "configs/policies/strict_local.toml";
+    let local = run(Some(strict));
+    assert_ne!(default["final_rolling_hash"], local["final_rolling_hash"]);
+    assert_eq!(local, run(Some(strict)));
+
+    let scratch = Scratch::new();
+    let archive = scratch.0.join("archive");
+    let rejected = cli(&[
+        "run",
+        "--policy-profile",
+        script,
+        "--out-dir",
+        archive.to_str().unwrap(),
+    ]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(!archive.exists());
+}
+
+#[test]
+fn slice_tools_export_replay_compare_and_diagnose_a_bad_digest() {
+    use hoops_output::slice_archive::SliceArchive;
+
+    fn run(args: &[&str]) -> serde_json::Value {
+        let output = cli(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    let dir = Scratch::new();
+    let match_path = dir.0.join("batch.hpsx");
+    let slice_path = dir.0.join("one.hslice");
+    let all = match_path.to_str().unwrap();
+    let one = slice_path.to_str().unwrap();
+    let exported = run(&["slice-export", "--out", all, "--forfeit-at", "150"]);
+    assert!(exported["slices"].as_u64().unwrap() >= 2);
+    let chain = run(&["verify-chain", "--input", all]);
+    assert_eq!(chain["continuous"], true);
+    assert_eq!(chain["chained"], true);
+    assert_eq!(chain["independent"], true);
+
+    run(&[
+        "slice-export",
+        "--input",
+        all,
+        "--possession",
+        "1",
+        "--out",
+        one,
+    ]);
+    let isolated = run(&["slice-replay", "--input", one]);
+    let indexed = run(&["slice-replay", "--input", all, "--possession", "1"]);
+    assert_eq!(isolated["archive_verified"], true);
+    assert_eq!(isolated["result"], indexed["result"]);
+    let isolated_chain = run(&["verify-chain", "--input", one]);
+    assert_eq!(isolated_chain["independent"], true);
+    assert_eq!(isolated_chain["continuous"], false);
+
+    let diff = run(&[
+        "slice-diff",
+        "--input",
+        one,
+        "--policy",
+        "configs/policies/scripted_on_ball.toml",
+        "--right",
+        "home:OnBallAction:heuristic_v1",
+    ]);
+    assert_eq!(diff["seed"], 42);
+    assert_eq!(diff["same_output"], true);
+    assert_eq!(
+        diff["left"]["output_sha256"],
+        isolated["result"]["output_sha256"]
+    );
+    assert_eq!(diff["left"]["first_tick"], diff["right"]["first_tick"]);
+    assert_eq!(diff["start_checkpoint_sha256"].as_str().unwrap().len(), 64);
+
+    // A changed trajectory can require a whistle input that the archive never recorded.
+    let incompatible = cli(&[
+        "slice-diff",
+        "--input",
+        one,
+        "--policy",
+        "configs/policies/scripted_on_ball.toml",
+        "--right",
+        "home:OnBallAction:home_shoot_first",
+    ]);
+    assert_eq!(incompatible.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&incompatible.stderr);
+    assert!(
+        stderr.contains("right slice 0, comparison unavailable"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("PostWhistle"), "{stderr}");
+
+    let mut bad = SliceArchive::from_bytes(&fs::read(all).unwrap()).unwrap();
+    bad.slices[1].output_sha256[0] ^= 1;
+    fs::write(all, bad.to_bytes().unwrap()).unwrap();
+    let failure = cli(&["verify-chain", "--input", all]);
+    assert_eq!(failure.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("continuous slice 1"));
+}
+
+#[test]
 fn lint_strict_mode_fails_on_a_clean_but_truncated_match() {
     let prefix = cli(&["lint", "--max-ticks", "2"]);
     assert!(prefix.status.success(), "{prefix:?}");

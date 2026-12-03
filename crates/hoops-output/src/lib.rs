@@ -7,6 +7,7 @@ pub mod hreplay;
 pub mod pbp_zh;
 pub mod player_cards;
 pub mod raw_stream;
+pub mod slice_archive;
 
 pub use analytics::*;
 pub use archive::*;

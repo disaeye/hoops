@@ -1,3 +1,5 @@
+mod slice_cli;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -6,7 +8,8 @@ use clap::{Parser, Subcommand};
 use hoops_audit::{
     bisect_hash_traces, evaluate_realism_batch, lint_match, run_calibration_check, run_paired_ab,
 };
-use hoops_config::ConfigBundle;
+use hoops_config::{ConfigBundle, PolicyProfile};
+use hoops_core::decision::{MatchPolicies, PolicyRegistry};
 use hoops_core::*;
 use hoops_output::{
     encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, format_clock_zh,
@@ -42,6 +45,9 @@ enum Commands {
         max_ticks: Option<usize>,
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Optional native policy profile; legacy replay archives cannot store it.
+        #[arg(long, conflicts_with = "out_dir")]
+        policy_profile: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         hash_chain: bool,
     },
@@ -120,6 +126,14 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Record a match or extract an indexed slice as a standalone file
+    SliceExport(slice_cli::ExportArgs),
+    /// Replay one physical slice, optionally overriding team fallback policies
+    SliceReplay(slice_cli::ReplayArgs),
+    /// Compare two policy selections at the same slice boundary and seed
+    SliceDiff(slice_cli::DiffArgs),
+    /// Verify continuous, chained and independent replay against the archive
+    VerifyChain(slice_cli::VerifyArgs),
     /// Throughput benchmark (headless vs FullTrace)
     Bench {
         #[arg(long, default_value = "nba")]
@@ -132,6 +146,10 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
+        Commands::SliceExport(args) => slice_cli::report(slice_cli::export(args, &cli.configs_dir)),
+        Commands::SliceReplay(args) => slice_cli::report(slice_cli::replay(args)),
+        Commands::SliceDiff(args) => slice_cli::report(slice_cli::diff(args)),
+        Commands::VerifyChain(args) => slice_cli::report(slice_cli::verify(args)),
         Commands::Bisect { a, b } => {
             let ba = fs::read(&a).expect("failed to read -a HTR1");
             let bb = fs::read(&b).expect("failed to read -b HTR1");
@@ -150,6 +168,7 @@ fn main() {
             seed,
             max_ticks,
             out_dir,
+            policy_profile,
             hash_chain,
         } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
@@ -162,7 +181,21 @@ fn main() {
                 .build_match_init_spec(&rule, &home, &away, seed, mode)
                 .expect("build init spec");
             let mut sink = VecSimSink::default();
-            let mut eng = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+            let policies = if let Some(path) = policy_profile {
+                match PolicyProfile::load(&path)
+                    .and_then(|profile| profile.compile(&spec, PolicyRegistry::default()))
+                {
+                    Ok(policies) => policies,
+                    Err(error) => {
+                        eprintln!("policy profile {}: {error}", path.display());
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                MatchPolicies::default()
+            };
+            let mut eng = SimulationEngine::new_with_policies(&spec, &mut sink, policies)
+                .expect("init engine");
             let mut cmds = Vec::new();
             let limit = max_ticks.unwrap_or(50_000);
             for _ in 0..limit {
