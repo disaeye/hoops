@@ -37,14 +37,16 @@ pub const PHASE_A_MAX_ROUNDS: usize = 4;
 pub const PHASE_A_MAX_WALL_MS: u64 = 15_000;
 pub const PHASE_B_MAX_WALL_MS: u64 = 10_000;
 
+pub const DEFAULT_DEV_JWT_SECRET: &str = "hoops-dev-hs256-secret";
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "hoops-server",
     about = "Hoops concurrent HTTP/WS simulation microservice"
 )]
 pub struct ServerConfig {
-    /// HTTP + WebSocket listen address (default 0.0.0.0:31110)
-    #[arg(long, default_value = "0.0.0.0:31110")]
+    /// HTTP + WebSocket listen address (default 127.0.0.1:31110)
+    #[arg(long, default_value = "127.0.0.1:31110")]
     pub bind: String,
 
     /// Directory containing TOML rules, teams, playbooks, defenses, tunables, and badges
@@ -60,18 +62,38 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
 
     /// HS256 JWT verification secret
-    #[arg(long, default_value = "hoops-dev-hs256-secret")]
+    #[arg(long, default_value = DEFAULT_DEV_JWT_SECRET)]
     pub jwt_secret: String,
+
+    /// Allow the unauthenticated demo-token endpoint and permissive CORS on non-loopback binds
+    #[arg(long, default_value_t = false)]
+    pub allow_demo_auth: bool,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind: "0.0.0.0:31110".to_owned(),
+            bind: "127.0.0.1:31110".to_owned(),
             configs_dir: PathBuf::from("configs"),
             viewer_dir: PathBuf::from("viewer"),
             data_dir: PathBuf::from("data/hoops-server"),
-            jwt_secret: "hoops-dev-hs256-secret".to_owned(),
+            jwt_secret: DEFAULT_DEV_JWT_SECRET.to_owned(),
+            allow_demo_auth: false,
         }
+    }
+}
+
+impl ServerConfig {
+    pub fn is_loopback_bind(&self) -> bool {
+        if let Ok(addr) = self.bind.parse::<std::net::SocketAddr>() {
+            return addr.ip().is_loopback();
+        }
+        self.bind
+            .split_once(':')
+            .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
+    }
+
+    pub fn demo_auth_enabled(&self) -> bool {
+        self.is_loopback_bind() || self.allow_demo_auth
     }
 }

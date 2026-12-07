@@ -120,6 +120,18 @@ pub struct ArchiveStore {
     entries: Mutex<BTreeMap<String, SimulationDirectoryEntry>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MatchProgressUpdate {
+    pub lease_epoch: u64,
+    pub score_home: u16,
+    pub score_away: u16,
+    pub quarter: u8,
+    pub game_clock_ds: u16,
+    pub game_phase: u8,
+    pub last_tick: u32,
+    pub lifecycle: MatchLifecycleState,
+}
+
 impl ArchiveStore {
     pub fn new(base_dir: impl Into<PathBuf>) -> Result<Self, std::io::Error> {
         let dir = base_dir.into();
@@ -130,43 +142,37 @@ impl ArchiveStore {
         })
     }
 
-    pub fn insert_entry(&self, entry: SimulationDirectoryEntry) {
+    fn lock_entries(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<String, SimulationDirectoryEntry>> {
         self.entries
             .lock()
-            .unwrap()
-            .insert(entry.sim_id.clone(), entry);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn insert_entry(&self, entry: SimulationDirectoryEntry) {
+        self.lock_entries().insert(entry.sim_id.clone(), entry);
     }
 
     pub fn get_entry(&self, sim_id: &str) -> Option<SimulationDirectoryEntry> {
-        self.entries.lock().unwrap().get(sim_id).cloned()
+        self.lock_entries().get(sim_id).cloned()
     }
 
     pub fn list_entries(&self) -> Vec<SimulationDirectoryEntry> {
-        self.entries.lock().unwrap().values().cloned().collect()
+        self.lock_entries().values().cloned().collect()
     }
 
-    pub fn update_progress(
-        &self,
-        sim_id: &str,
-        lease_epoch: u64,
-        score_home: u16,
-        score_away: u16,
-        quarter: u8,
-        game_clock_ds: u16,
-        game_phase: u8,
-        last_tick: u32,
-        lifecycle: MatchLifecycleState,
-    ) {
-        if let Some(ent) = self.entries.lock().unwrap().get_mut(sim_id) {
-            if ent.lease_epoch == lease_epoch {
-                ent.score_home = score_home;
-                ent.score_away = score_away;
-                ent.quarter = quarter;
-                ent.game_clock_ds = game_clock_ds;
-                ent.game_phase = game_phase;
-                ent.last_tick = last_tick;
-                ent.lifecycle = lifecycle;
-                if lifecycle != MatchLifecycleState::Running {
+    pub fn update_progress(&self, sim_id: &str, update: MatchProgressUpdate) {
+        if let Some(ent) = self.lock_entries().get_mut(sim_id) {
+            if ent.lease_epoch == update.lease_epoch {
+                ent.score_home = update.score_home;
+                ent.score_away = update.score_away;
+                ent.quarter = update.quarter;
+                ent.game_clock_ds = update.game_clock_ds;
+                ent.game_phase = update.game_phase;
+                ent.last_tick = update.last_tick;
+                ent.lifecycle = update.lifecycle;
+                if update.lifecycle != MatchLifecycleState::Running {
                     ent.playback_paused = false;
                 }
             }
@@ -174,7 +180,7 @@ impl ArchiveStore {
     }
 
     pub fn set_playback_paused(&self, sim_id: &str, lease_epoch: u64, paused: bool) -> bool {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.lock_entries();
         let Some(entry) = entries.get_mut(sim_id) else {
             return false;
         };
@@ -186,7 +192,7 @@ impl ArchiveStore {
     }
 
     pub fn bump_lease_epoch(&self, sim_id: &str, new_owner_node: String) -> Result<u64, CasError> {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.lock_entries();
         let ent = map.get_mut(sim_id).ok_or(CasError::NotFound)?;
         ent.lease_epoch += 1;
         ent.owner_node_id = new_owner_node;
@@ -199,7 +205,7 @@ impl ArchiveStore {
         lease_epoch: u64,
         reason: String,
     ) -> Result<(), CasError> {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.lock_entries();
         let ent = map.get_mut(sim_id).ok_or(CasError::NotFound)?;
         if ent.lease_epoch != lease_epoch {
             return Err(CasError::StaleLeaseEpoch {
@@ -222,7 +228,7 @@ impl ArchiveStore {
         lease_epoch: u64,
         new_status: ArchiveStatus,
     ) -> Result<CasOutcome, CasError> {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.lock_entries();
         let ent = map.get_mut(sim_id).ok_or(CasError::NotFound)?;
         if ent.lease_epoch != lease_epoch {
             return Err(CasError::StaleLeaseEpoch {
@@ -293,7 +299,7 @@ impl ArchiveStore {
             },
         )?;
         if let Some(d) = debug_uri {
-            if let Some(ent) = self.entries.lock().unwrap().get_mut(sim_id) {
+            if let Some(ent) = self.lock_entries().get_mut(sim_id) {
                 ent.published_debug_uri = Some(d);
             }
         }
@@ -302,7 +308,7 @@ impl ArchiveStore {
 
     /// Guarded cleanup: never delete an object referenced by published_artifact_uri or published_replay_uri or active retry/backfill.
     pub fn safe_delete_unpublished_candidate(&self, sim_id: &str, candidate_path: &str) -> bool {
-        let map = self.entries.lock().unwrap();
+        let map = self.lock_entries();
         if let Some(ent) = map.get(sim_id) {
             if ent.published_artifact_uri.as_deref() == Some(candidate_path)
                 || ent.published_replay_uri.as_deref() == Some(candidate_path)
@@ -387,5 +393,20 @@ impl ArchiveStore {
 
     pub fn read_artifact(&self, rel_path: &str) -> Result<Vec<u8>, std::io::Error> {
         fs::read(self.base_dir.join(rel_path))
+    }
+
+    pub async fn read_artifact_async(&self, rel_path: &str) -> Result<Vec<u8>, std::io::Error> {
+        tokio::fs::read(self.base_dir.join(rel_path)).await
+    }
+
+    pub async fn write_atomic_artifact_async(
+        self: &std::sync::Arc<Self>,
+        rel_path: String,
+        bytes: Vec<u8>,
+    ) -> Result<String, std::io::Error> {
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.write_atomic_artifact(&rel_path, &bytes))
+            .await
+            .map_err(|e| std::io::Error::other(format!("artifact write task panicked: {e}")))?
     }
 }

@@ -31,12 +31,13 @@ use crate::archive_store::{
 use crate::auth::{Claims, ExternalCoachCommand, ExternalCommandRequest, JwtAuth, Role};
 use crate::batch_scheduler::{run_batch_simulation, BatchMode, BatchResultRecord};
 use crate::config::{
-    ServerConfig, LIVE_POOL_ADMIT_LIMIT_BYTES, MAX_ACTIVE_LIVE_GAMES, MAX_TRACKED_WAL_SIM_SLOTS,
-    MAX_WS_CONNECTIONS,
+    ServerConfig, DEFAULT_DEV_JWT_SECRET, LIVE_POOL_ADMIT_LIMIT_BYTES, MAX_ACTIVE_LIVE_GAMES,
+    MAX_TRACKED_WAL_SIM_SLOTS, MAX_WS_CONNECTIONS,
 };
 use crate::error::ApiError;
 use crate::live_actor::{
-    decode_raw_bundle_for_browser, spawn_live_match, LiveMatchHandle, SessionTransportEvent,
+    decode_raw_bundle_for_browser, spawn_live_match, LiveMatchHandle, LiveMatchSpawnRequest,
+    SessionTransportEvent,
 };
 use crate::quota::{QuotaGuard, ServerQuotas};
 use crate::wal::{now_wall_ms, SharedDurableWalStore};
@@ -53,6 +54,7 @@ pub struct AppState {
     pub bundle: Arc<ConfigBundle>,
     pub auth: JwtAuth,
     pub quotas: Arc<ServerQuotas>,
+    pub _config_cache_guard: Option<Arc<QuotaGuard>>,
     pub wal: SharedDurableWalStore,
     pub archive_store: Arc<ArchiveStore>,
     pub live_handles: Arc<RwLock<BTreeMap<String, LiveMatchHandle>>>,
@@ -60,10 +62,36 @@ pub struct AppState {
 }
 
 pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::error::Error>> {
+    if !cfg.is_loopback_bind() && cfg.jwt_secret == DEFAULT_DEV_JWT_SECRET {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to start on non-loopback bind with default dev JWT secret; pass --jwt-secret",
+        )
+        .into());
+    }
     fs::create_dir_all(&cfg.data_dir)?;
     let bundle = Arc::new(ConfigBundle::load_from_dir(&cfg.configs_dir)?);
     let auth = JwtAuth::new(&cfg.jwt_secret);
     let quotas = Arc::new(ServerQuotas::default());
+    let config_cache_bytes = if bundle.teams.len() >= 2 {
+        bundle
+            .build_match_init_spec(
+                "nba",
+                &bundle.teams[0].team_id,
+                &bundle.teams[1].team_id,
+                0,
+                StateHashMode::Disabled,
+            )
+            .map_or(4096, |spec| {
+                spec.to_canonical_le_bytes().len() * bundle.teams.len().max(1)
+            })
+    } else {
+        4096
+    };
+    let _config_cache_guard = quotas
+        .config_cache_pool
+        .try_reserve(config_cache_bytes)
+        .map(Arc::new);
     let wal = SharedDurableWalStore::open(cfg.data_dir.join("wal"))?;
     let archive_store = Arc::new(ArchiveStore::new(cfg.data_dir.join("archives"))?);
 
@@ -72,6 +100,7 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
         bundle,
         auth,
         quotas,
+        _config_cache_guard,
         wal,
         archive_store,
         live_handles: Arc::new(RwLock::new(BTreeMap::new())),
@@ -81,6 +110,7 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
 
 pub fn build_router(state: AppState) -> Router {
     let viewer_dir = state.config.viewer_dir.clone();
+    let enable_permissive_cors = state.config.demo_auth_enabled();
     let api = Router::new()
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/catalog", get(catalog_handler))
@@ -128,8 +158,12 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state);
 
     let static_svc = ServeDir::new(viewer_dir).append_index_html_on_directories(true);
-    api.fallback_service(static_svc)
-        .layer(CorsLayer::permissive())
+    let router = api.fallback_service(static_svc);
+    if enable_permissive_cors {
+        router.layer(CorsLayer::permissive())
+    } else {
+        router
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -146,13 +180,25 @@ async fn demo_token_handler(
     State(state): State<AppState>,
     payload: Option<Json<DemoTokenRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.config.demo_auth_enabled() {
+        return Err(ApiError::forbidden(
+            "DemoAuthDisabled",
+            "demo token endpoint is disabled on non-loopback binds without --allow-demo-auth",
+        ));
+    }
     let req = payload.map(|j| j.0).unwrap_or_default();
     let role = req.role.unwrap_or(Role::Home);
+    if role == Role::ServiceAdmin {
+        return Err(ApiError::forbidden(
+            "DemoAdminDisallowed",
+            "demo token endpoint cannot mint service_admin tokens",
+        ));
+    }
     let sub = req.sub.unwrap_or_else(|| match role {
         Role::Home => "coach-home".to_owned(),
         Role::Away => "coach-away".to_owned(),
         Role::Spectator => "spectator-1".to_owned(),
-        Role::ServiceAdmin => "admin-1".to_owned(),
+        Role::ServiceAdmin => unreachable!(),
     });
     let token = state
         .auth
@@ -478,16 +524,16 @@ async fn create_simulation_handler(
             };
             state.archive_store.insert_entry(entry);
 
-            let (handle, _) = spawn_live_match(
-                sim_id.clone(),
+            let (handle, _) = spawn_live_match(LiveMatchSpawnRequest {
+                sim_id: sim_id.clone(),
                 init_spec,
-                home_pid,
-                away_pid,
-                req.pace_multiplier,
-                state.quotas.clone(),
-                state.wal.clone(),
-                state.archive_store.clone(),
-            )
+                home_participant_id: home_pid,
+                away_participant_id: away_pid,
+                pace_multiplier: req.pace_multiplier,
+                quotas: state.quotas.clone(),
+                wal: state.wal.clone(),
+                archive_store: state.archive_store.clone(),
+            })
             .await?;
 
             let resp_entry = state.archive_store.get_entry(&sim_id);
@@ -681,7 +727,8 @@ async fn frames_handler(
         })?;
         let raw_bytes = state
             .archive_store
-            .read_artifact(&dbg_uri)
+            .read_artifact_async(&dbg_uri)
+            .await
             .map_err(|e| ApiError::internal(format!("read debug artifact: {e}")))?;
 
         let (hdr_opt, frames, dbg_frames, events) = if &raw_bytes[..4] == b"HRW1" {
@@ -779,7 +826,8 @@ async fn frames_handler(
         } => {
             let zstd_bytes = state
                 .archive_store
-                .read_artifact(published_artifact_uri)
+                .read_artifact_async(published_artifact_uri)
+                .await
                 .map_err(|e| ApiError::internal(format!("read archive: {e}")))?;
             if want_coach {
                 let dec = decode_soa_zstd_archive_range(
@@ -861,7 +909,7 @@ async fn frames_handler(
                     {
                         continue;
                     }
-                    if let Ok(b) = state.archive_store.read_artifact(c_path) {
+                    if let Ok(b) = state.archive_store.read_artifact_async(c_path).await {
                         if let Ok(dec) = decode_soa_zstd_archive_range(&b, lo, hi) {
                             all_f.extend(dec.frames);
                         }
@@ -966,7 +1014,8 @@ async fn replay_handler(
     };
     let bytes = state
         .archive_store
-        .read_artifact(&uri)
+        .read_artifact_async(&uri)
+        .await
         .map_err(|e| ApiError::internal(format!("read replay: {e}")))?;
     Ok(binary_response(StatusCode::OK, bytes))
 }

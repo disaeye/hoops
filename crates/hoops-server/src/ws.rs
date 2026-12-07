@@ -247,7 +247,7 @@ async fn run_ws_session(
             for (c_start, c_count, c_path) in &snap.sealed_chunk_paths {
                 let c_end = c_start + (*c_count as u32).saturating_sub(1);
                 if c_end >= next_tick {
-                    if let Ok(bytes) = archive_store.read_artifact(c_path) {
+                    if let Ok(bytes) = archive_store.read_artifact_async(c_path).await {
                         if let Ok(dec) = decode_soa_zstd_archive_range(&bytes, 0, u32::MAX) {
                             for f in &dec.frames {
                                 if f.tick >= next_tick {

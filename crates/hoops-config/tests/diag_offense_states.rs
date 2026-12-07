@@ -425,7 +425,7 @@ fn diag_switch_coverage_read_reachability() {
                     }
                 }
                 // Control arm: a deterministic sample of ordinary handler ticks.
-                if now % 50 == 0 && !control_sampled[handler_r] {
+                if now.is_multiple_of(50) && !control_sampled[handler_r] {
                     control_sampled[handler_r] = true;
                     pending.retain(|(_, r, _, _)| *r != handler_r as u8);
                     pending.push((now, handler_r as u8, arm, "control"));

@@ -96,6 +96,8 @@ fn test_canonical_le_bytes_8_rules_and_rejections() {
 
 #[test]
 fn test_frozen_enum_counts_and_tunables_117_173() {
+    // Locks only the frozen V1/V2 wire/canonical codec layout in `wire_schema_v1`,
+    // independent of internal PIM simulation models.
     assert_eq!(RuleCode::COUNT, 38);
     assert_eq!(CommandRejectReason::COUNT, 28);
     assert_eq!(CommandAbortReason::COUNT, 11);
@@ -804,7 +806,7 @@ fn write_current_v2_golden_vectors() {
         engine.capture_checkpoint_snapshot().to_canonical_le_bytes(),
     )
     .unwrap();
-    let frame = sink.public_frames[100].clone();
+    let frame = sink.public_frames[100];
     let mut buf = Vec::new();
     frame.write_le(&mut buf);
     std::fs::write(format!("{dir}/public_frame_v2.bin"), &buf).unwrap();

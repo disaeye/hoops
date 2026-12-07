@@ -42,7 +42,8 @@ fn spacing_diagnostic_offensive_closest_pairs() {
     let mut backcourt_frames = 0u32;
     let mut backcourt_crowded = 0u32;
     let mut frontcourt_crowded = 0u32;
-    let mut samples: Vec<(u32, usize, Option<usize>, [(f64, f64); 5], (f64, f64))> = Vec::new();
+    type SpacingSample = (u32, usize, Option<usize>, [(f64, f64); 5], (f64, f64));
+    let mut samples: Vec<SpacingSample> = Vec::new();
     let mut action_counts: [u32; 20] = [0; 20];
     let mut crowded_action_counts: [u32; 20] = [0; 20];
     let mut pair_action_hist: Vec<(u8, u8, u32)> = Vec::new();

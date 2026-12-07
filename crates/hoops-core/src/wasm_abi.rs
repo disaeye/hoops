@@ -103,7 +103,14 @@ pub struct WasmEngineHandle {
     pub active_window_buf: [u8; CHALLENGE_SNAPSHOT_BYTES],
 }
 
-static HANDLES: Mutex<(u32, BTreeMap<u32, WasmEngineHandle>)> = Mutex::new((1, BTreeMap::new()));
+static HANDLES: Mutex<(u32, BTreeMap<u32, Box<WasmEngineHandle>>)> =
+    Mutex::new((1, BTreeMap::new()));
+
+fn lock_handles() -> std::sync::MutexGuard<'static, (u32, BTreeMap<u32, Box<WasmEngineHandle>>)> {
+    HANDLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn host_abi_version() -> u32 {
     WASM_ABI_VERSION
@@ -119,6 +126,10 @@ pub fn host_alloc(size: usize) -> *mut u8 {
     ptr
 }
 
+/// # Safety
+///
+/// `ptr` must have been allocated via [`host_alloc`] with the exact byte capacity `size`
+/// and not previously deallocated, or `ptr` may be null / `size == 0`.
 pub unsafe fn host_dealloc(ptr: *mut u8, size: usize) {
     if size == 0 || ptr.is_null() {
         return;
@@ -138,22 +149,22 @@ pub fn host_engine_from_manifest(spec_bytes: &[u8]) -> u32 {
         Err(_) => return 0,
     };
     wasm_sink.finalize_events_wire();
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     let h = guard.0;
     guard.0 = h.wrapping_add(1).max(1);
     guard.1.insert(
         h,
-        WasmEngineHandle {
+        Box::new(WasmEngineHandle {
             engine,
             wasm_sink,
             active_window_buf: [0u8; CHALLENGE_SNAPSHOT_BYTES],
-        },
+        }),
     );
     h
 }
 
 pub fn host_engine_destroy(handle: u32) {
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     guard.1.remove(&handle);
 }
 
@@ -167,7 +178,7 @@ pub fn host_engine_enqueue_command(
         Ok(c) => c,
         Err(_) => return CommandRejectReason::InvalidCodecOrPadding as u32,
     };
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     let h = match guard.1.get_mut(&handle) {
         Some(v) => v,
         None => return WASM_ERR_INVALID_HANDLE_OR_CODEC,
@@ -180,11 +191,7 @@ pub fn host_engine_enqueue_command(
     };
 
     let (enc_bytes, enc_len) = match &outcome {
-        PreparedOutcome::AlreadyAccepted {
-            encoded_bytes,
-            encoded_len,
-            ..
-        } => (encoded_bytes.0, *encoded_len as usize),
+        PreparedOutcome::AlreadyAccepted(acc) => (acc.encoded_bytes.0, acc.encoded_len as usize),
         PreparedOutcome::NewCommand(p) => (p.encoded_bytes.0, p.encoded_len as usize),
     };
 
@@ -200,14 +207,14 @@ pub fn host_engine_enqueue_command(
     // Phase 2: Atomic commit + reset wasm_sink
     h.wasm_sink.reset_for_mutating_call();
     match outcome {
-        PreparedOutcome::AlreadyAccepted { .. } => {
+        PreparedOutcome::AlreadyAccepted(_) => {
             // Zero mutation to GameState, refresh last_hashes
             let (sh, eh, rh) = h.engine.last_hashes;
             h.wasm_sink
                 .on_tick_hashes(h.engine.state.sim_tick, sh, eh, rh);
         }
         PreparedOutcome::NewCommand(prep) => {
-            let _ = h.engine.commit_prepared_command(prep, &mut h.wasm_sink);
+            let _ = h.engine.commit_prepared_command(*prep, &mut h.wasm_sink);
         }
     }
     h.wasm_sink.finalize_events_wire();
@@ -225,7 +232,7 @@ pub fn host_engine_replay_anchored_command(handle: u32, anchored_bytes: &[u8]) -
         Ok(c) => c,
         Err(_) => return CommandRejectReason::InvalidCodecOrPadding as u32,
     };
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     let h = match guard.1.get_mut(&handle) {
         Some(v) => v,
         None => return WASM_ERR_INVALID_HANDLE_OR_CODEC,
@@ -240,7 +247,7 @@ pub fn host_engine_replay_anchored_command(handle: u32, anchored_bytes: &[u8]) -
 }
 
 pub fn host_engine_step(handle: u32) -> u32 {
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     let h = match guard.1.get_mut(&handle) {
         Some(v) => v,
         None => return 0,
@@ -257,7 +264,7 @@ pub fn host_engine_step(handle: u32) -> u32 {
 }
 
 pub fn host_engine_last_public_frame(handle: u32) -> Option<(bool, [u8; PUBLIC_FRAME_BYTES])> {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     let h = guard.1.get(&handle)?;
     Some((
         h.wasm_sink.last_call_has_public_frame,
@@ -266,7 +273,7 @@ pub fn host_engine_last_public_frame(handle: u32) -> Option<(bool, [u8; PUBLIC_F
 }
 
 pub fn host_engine_last_debug_frame(handle: u32) -> Option<(bool, [u8; DEBUG_FRAME_BYTES])> {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     let h = guard.1.get(&handle)?;
     Some((
         h.wasm_sink.last_call_has_debug_frame,
@@ -275,19 +282,19 @@ pub fn host_engine_last_debug_frame(handle: u32) -> Option<(bool, [u8; DEBUG_FRA
 }
 
 pub fn host_engine_last_events_wire(handle: u32) -> Option<Vec<u8>> {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     let h = guard.1.get(&handle)?;
     Some(h.wasm_sink.last_call_events_wire.clone())
 }
 
 pub fn host_engine_last_hashes(handle: u32) -> Option<[u8; 96]> {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     let h = guard.1.get(&handle)?;
     Some(h.wasm_sink.last_hashes)
 }
 
 pub fn host_engine_capture_checkpoint(handle: u32) -> Option<Vec<u8>> {
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     let h = guard.1.get_mut(&handle)?;
     let bytes = h
         .engine
@@ -311,11 +318,18 @@ pub extern "C" fn hoops_wasm_alloc(size: u32) -> *mut u8 {
     host_alloc(size as usize)
 }
 
+/// # Safety
+///
+/// `ptr` must have been allocated by [`hoops_wasm_alloc`] with byte capacity `size`
+/// and not yet freed, or `ptr` may be null / `size == 0`.
 #[no_mangle]
 pub unsafe extern "C" fn hoops_wasm_dealloc(ptr: *mut u8, size: u32) {
     host_dealloc(ptr, size as usize);
 }
 
+/// # Safety
+///
+/// If non-null, `init_spec_ptr` must be valid for reads of `init_spec_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_from_manifest(
     init_spec_ptr: *const u8,
@@ -333,6 +347,10 @@ pub extern "C" fn hoops_engine_destroy(handle: u32) {
     host_engine_destroy(handle);
 }
 
+/// # Safety
+///
+/// If non-null, `ingress_ptr` must be valid for reads of `ingress_len` bytes, and when
+/// `out_anchored_cap > 0`, `out_anchored_ptr` must be valid for writes of `out_anchored_cap` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_enqueue_command(
     handle: u32,
@@ -353,6 +371,9 @@ pub unsafe extern "C" fn hoops_engine_enqueue_command(
     host_engine_enqueue_command(handle, in_slice, out_slice)
 }
 
+/// # Safety
+///
+/// If non-null, `anchored_ptr` must be valid for reads of `anchored_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_replay_anchored_command(
     handle: u32,
@@ -371,12 +392,16 @@ pub extern "C" fn hoops_engine_step(handle: u32) -> u32 {
     host_engine_step(handle)
 }
 
+/// # Safety
+///
+/// If non-null, `out_has_new_frame` must point to a writable `u8`. The returned pointer
+/// stays valid until the next mutating call on `handle` or [`hoops_engine_destroy`].
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_last_public_frame_ptr(
     handle: u32,
     out_has_new_frame: *mut u8,
 ) -> *const u8 {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     match guard.1.get(&handle) {
         Some(h) => {
             if !out_has_new_frame.is_null() {
@@ -397,12 +422,16 @@ pub unsafe extern "C" fn hoops_engine_last_public_frame_ptr(
     }
 }
 
+/// # Safety
+///
+/// If non-null, `out_has_new_frame` must point to a writable `u8`. The returned pointer
+/// stays valid until the next mutating call on `handle` or [`hoops_engine_destroy`].
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_last_debug_frame_ptr(
     handle: u32,
     out_has_new_frame: *mut u8,
 ) -> *const u8 {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     match guard.1.get(&handle) {
         Some(h) => {
             if !out_has_new_frame.is_null() {
@@ -423,9 +452,13 @@ pub unsafe extern "C" fn hoops_engine_last_debug_frame_ptr(
     }
 }
 
+/// # Safety
+///
+/// If non-null, `out_len` must point to a writable `u32`. The returned pointer stays
+/// valid until the next mutating call on `handle` or [`hoops_engine_destroy`].
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_last_events_ptr(handle: u32, out_len: *mut u32) -> *const u8 {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     match guard.1.get(&handle) {
         Some(h) => {
             if !out_len.is_null() {
@@ -442,12 +475,16 @@ pub unsafe extern "C" fn hoops_engine_last_events_ptr(handle: u32, out_len: *mut
     }
 }
 
+/// # Safety
+///
+/// If non-null, `out_len` must point to a writable `u32`. The returned pointer stays
+/// valid until the next call to this function or [`hoops_engine_destroy`].
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_active_window_ptr(
     handle: u32,
     out_len: *mut u32,
 ) -> *const u8 {
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     match guard.1.get_mut(&handle) {
         Some(h) => {
             if let Some(snap) = h.engine.active_challenge_window_snapshot() {
@@ -474,19 +511,23 @@ pub unsafe extern "C" fn hoops_engine_active_window_ptr(
 
 #[no_mangle]
 pub extern "C" fn hoops_engine_last_hashes_ptr(handle: u32) -> *const u8 {
-    let guard = HANDLES.lock().unwrap();
+    let guard = lock_handles();
     match guard.1.get(&handle) {
         Some(h) => h.wasm_sink.last_hashes.as_ptr(),
         None => core::ptr::null(),
     }
 }
 
+/// # Safety
+///
+/// If non-null, `out_len` must point to a writable `u32`. The returned pointer stays
+/// valid until the next checkpoint capture on `handle` or [`hoops_engine_destroy`].
 #[no_mangle]
 pub unsafe extern "C" fn hoops_engine_capture_checkpoint_ptr(
     handle: u32,
     out_len: *mut u32,
 ) -> *const u8 {
-    let mut guard = HANDLES.lock().unwrap();
+    let mut guard = lock_handles();
     match guard.1.get_mut(&handle) {
         Some(h) => {
             let bytes = h
@@ -505,5 +546,48 @@ pub unsafe extern "C" fn hoops_engine_capture_checkpoint_ptr(
             }
             core::ptr::null()
         }
+    }
+}
+
+#[cfg(test)]
+use crate::test_common as common;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_pointer_remains_stable_across_btree_rebalancing() {
+        let spec_bytes = super::common::make_init_spec(42).to_canonical_le_bytes();
+        let first =
+            unsafe { hoops_engine_from_manifest(spec_bytes.as_ptr(), spec_bytes.len() as u32) };
+        assert_ne!(first, 0);
+        assert_eq!(hoops_engine_step(first), 1);
+
+        let mut has_frame = 0u8;
+        let ptr_before = unsafe { hoops_engine_last_public_frame_ptr(first, &mut has_frame) };
+        assert_eq!(has_frame, 1);
+        assert!(!ptr_before.is_null());
+        let bytes_before =
+            unsafe { slice::from_raw_parts(ptr_before, PUBLIC_FRAME_BYTES) }.to_vec();
+
+        // Create and destroy 20 additional handles to force BTreeMap node splits/rebalances.
+        let mut others = Vec::new();
+        for _ in 0..20 {
+            let h =
+                unsafe { hoops_engine_from_manifest(spec_bytes.as_ptr(), spec_bytes.len() as u32) };
+            assert_ne!(h, 0);
+            others.push(h);
+        }
+        for h in others {
+            hoops_engine_destroy(h);
+        }
+
+        let bytes_after = unsafe { slice::from_raw_parts(ptr_before, PUBLIC_FRAME_BYTES) };
+        assert_eq!(bytes_after, bytes_before.as_slice());
+
+        let ptr_after = unsafe { hoops_engine_last_public_frame_ptr(first, &mut has_frame) };
+        assert_eq!(ptr_after, ptr_before);
+        hoops_engine_destroy(first);
     }
 }

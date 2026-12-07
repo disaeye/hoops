@@ -42,19 +42,18 @@ pub fn encode_raw_stream(
     out
 }
 
+pub type DecodedRawStream = (
+    Vec<PublicFrameV1>,
+    Option<Vec<DebugOverlayFrameV1>>,
+    Vec<GameRecordEventV1>,
+);
+
 pub fn decode_raw_stream(
     bytes: &[u8],
     roster_count: u8,
     play_dict_count: u16,
     def_rule_dict_count: u16,
-) -> Result<
-    (
-        Vec<PublicFrameV1>,
-        Option<Vec<DebugOverlayFrameV1>>,
-        Vec<GameRecordEventV1>,
-    ),
-    DecodeError,
-> {
+) -> Result<DecodedRawStream, DecodeError> {
     let mut r = CanonicalReader::new(bytes);
     let magic = r.read_bytes(4)?;
     if magic != RAW_MAGIC {

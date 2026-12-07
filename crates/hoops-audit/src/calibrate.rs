@@ -1,3 +1,7 @@
+//! Multi-roster basketball realism diagnostic checks.
+//! The NBA/FIBA statistical target intervals defined here are diagnostic baselines
+//! for basketball realism tuning, not PIM architecture invariants.
+
 use hoops_core::{sha256_bytes, MatchInitSpecV2};
 use serde::{Deserialize, Serialize};
 

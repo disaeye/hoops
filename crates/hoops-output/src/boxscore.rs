@@ -382,9 +382,9 @@ impl LiveBoxScoreState {
                 affected_roster_indices,
                 ..
             } => {
-                for slot in 0..10 {
+                for (slot, &r_u8) in affected_roster_indices.iter().enumerate() {
                     if (affected_slot_mask & (1 << slot)) != 0 {
-                        let r = affected_roster_indices[slot] as usize;
+                        let r = r_u8 as usize;
                         if r < 30 {
                             let new_t = (self.players[r].court_time_ds as i64)
                                 - (*delta_game_clock_ds_signed as i64);

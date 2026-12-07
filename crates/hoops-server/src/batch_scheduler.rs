@@ -10,7 +10,7 @@ use hoops_output::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::archive_store::{ArchiveStatus, ArchiveStore, MatchLifecycleState};
+use crate::archive_store::{ArchiveStatus, ArchiveStore, MatchLifecycleState, MatchProgressUpdate};
 use crate::config::BATCH_POOL_HWM_BYTES;
 use crate::error::ApiError;
 use crate::live_actor::decode_raw_bundle_for_browser;
@@ -116,14 +116,16 @@ pub async fn run_batch_simulation(
             // FastBatch: ZERO frames/events/replay artifacts persisted
             archive_store.update_progress(
                 &sim_id_clone,
-                1,
-                pf.score_home,
-                pf.score_away,
-                pf.quarter,
-                pf.game_clock_ds,
-                pf.game_phase,
-                pf.tick,
-                MatchLifecycleState::Finished,
+                MatchProgressUpdate {
+                    lease_epoch: 1,
+                    score_home: pf.score_home,
+                    score_away: pf.score_away,
+                    quarter: pf.quarter,
+                    game_clock_ds: pf.game_clock_ds,
+                    game_phase: pf.game_phase,
+                    last_tick: pf.tick,
+                    lifecycle: MatchLifecycleState::Finished,
+                },
             );
             return Ok(BatchResultRecord {
                 sim_id: sim_id_clone,
@@ -203,14 +205,16 @@ pub async fn run_batch_simulation(
 
         archive_store.update_progress(
             &sim_id_clone,
-            1,
-            pf.score_home,
-            pf.score_away,
-            pf.quarter,
-            pf.game_clock_ds,
-            pf.game_phase,
-            pf.tick,
-            MatchLifecycleState::Finished,
+            MatchProgressUpdate {
+                lease_epoch: 1,
+                score_home: pf.score_home,
+                score_away: pf.score_away,
+                quarter: pf.quarter,
+                game_clock_ds: pf.game_clock_ds,
+                game_phase: pf.game_phase,
+                last_tick: pf.tick,
+                lifecycle: MatchLifecycleState::Finished,
+            },
         );
         let _ =
             archive_store.cas_publish_complete(&sim_id_clone, 1, art_uri, rep_uri, Some(dbg_uri));

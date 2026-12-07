@@ -17,7 +17,9 @@ use hoops_output::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::archive_store::{ArchiveStatus, ArchiveStore, FinalizeOriginPath, MatchLifecycleState};
+use crate::archive_store::{
+    ArchiveStatus, ArchiveStore, FinalizeOriginPath, MatchLifecycleState, MatchProgressUpdate,
+};
 use crate::config::{
     FINALIZE_FLUSH_TIMEOUT_MS, LIVE_EVENT_LOG_BUF_BYTES, LIVE_PLAYER_CMD_BUF_BYTES,
     LIVE_SYSTEM_CMD_RESERVE_BYTES,
@@ -152,7 +154,7 @@ pub struct CatchUpPhaseBSnapshot {
 }
 
 pub enum CatchUpHandoffOutcome {
-    Ready(CatchUpPhaseBSnapshot),
+    Ready(Box<CatchUpPhaseBSnapshot>),
     AwaitSealingFlush(watch::Receiver<SealingFlushProgress>),
     RetryPhaseA,
     BudgetExhausted(String),
@@ -261,16 +263,30 @@ impl LiveMatchHandle {
     }
 }
 
+pub struct LiveMatchSpawnRequest {
+    pub sim_id: String,
+    pub init_spec: MatchInitSpecV2,
+    pub home_participant_id: String,
+    pub away_participant_id: String,
+    pub pace_multiplier: u8,
+    pub quotas: Arc<ServerQuotas>,
+    pub wal: SharedDurableWalStore,
+    pub archive_store: Arc<ArchiveStore>,
+}
+
 pub async fn spawn_live_match(
-    sim_id: String,
-    init_spec: MatchInitSpecV2,
-    home_participant_id: String,
-    away_participant_id: String,
-    pace_multiplier: u8,
-    quotas: Arc<ServerQuotas>,
-    wal: SharedDurableWalStore,
-    archive_store: Arc<ArchiveStore>,
+    req: LiveMatchSpawnRequest,
 ) -> Result<(LiveMatchHandle, Vec<QuotaGuard>), ApiError> {
+    let LiveMatchSpawnRequest {
+        sim_id,
+        init_spec,
+        home_participant_id,
+        away_participant_id,
+        pace_multiplier,
+        quotas,
+        wal,
+        archive_store,
+    } = req;
     if !matches!(pace_multiplier, 1 | 2 | 4 | 5) {
         return Err(ApiError::bad_request(
             "InvalidPaceMultiplier",
@@ -735,7 +751,7 @@ impl LiveActor {
 
         let rx = self.stream_tx.subscribe();
         let pf = &self.engine.last_public_frame;
-        CatchUpHandoffOutcome::Ready(CatchUpPhaseBSnapshot {
+        CatchUpHandoffOutcome::Ready(Box::new(CatchUpPhaseBSnapshot {
             sim_id: self.sim_id.clone(),
             lease_epoch: self.lease_epoch,
             pace_multiplier: self.pace_multiplier,
@@ -757,7 +773,7 @@ impl LiveActor {
             score_away: pf.score_away,
             _retain_guard: retain_guard,
             rx,
-        })
+        }))
     }
 
     async fn handle_external_command(
@@ -788,12 +804,10 @@ impl LiveActor {
         };
 
         match outcome {
-            PreparedOutcome::AlreadyAccepted {
-                existing_anchored, ..
-            } => {
+            PreparedOutcome::AlreadyAccepted(acc) => {
                 let _ = reply.send(SessionTransportEvent::CommandAccepted {
                     client_request_id,
-                    anchored: existing_anchored,
+                    anchored: acc.existing_anchored,
                 });
                 false
             }
@@ -882,7 +896,7 @@ impl LiveActor {
                 }
 
                 let mut cmd_sink = VecSimSink::default();
-                let anchored = self.engine.commit_prepared_command(prep, &mut cmd_sink);
+                let anchored = self.engine.commit_prepared_command(*prep, &mut cmd_sink);
                 self.applied_commands.push(anchored);
                 self.service_timer = new_timer;
 
@@ -1065,7 +1079,7 @@ impl LiveActor {
                 return true;
             }
             let mut cmd_sink = VecSimSink::default();
-            let anchored = self.engine.commit_prepared_command(prep, &mut cmd_sink);
+            let anchored = self.engine.commit_prepared_command(*prep, &mut cmd_sink);
             self.applied_commands.push(anchored);
             self.publish_immediate_events(&cmd_sink.events);
         }
@@ -1291,17 +1305,19 @@ impl LiveActor {
         let pf = &self.engine.last_public_frame;
         self.archive_store.update_progress(
             &self.sim_id,
-            self.lease_epoch,
-            pf.score_home,
-            pf.score_away,
-            pf.quarter,
-            pf.game_clock_ds,
-            pf.game_phase,
-            self.last_published_frame_tick,
-            if matches!(self.engine.state.cursor, EngineCursor::GameFinished) {
-                MatchLifecycleState::Finished
-            } else {
-                MatchLifecycleState::Running
+            MatchProgressUpdate {
+                lease_epoch: self.lease_epoch,
+                score_home: pf.score_home,
+                score_away: pf.score_away,
+                quarter: pf.quarter,
+                game_clock_ds: pf.game_clock_ds,
+                game_phase: pf.game_phase,
+                last_tick: self.last_published_frame_tick,
+                lifecycle: if matches!(self.engine.state.cursor, EngineCursor::GameFinished) {
+                    MatchLifecycleState::Finished
+                } else {
+                    MatchLifecycleState::Running
+                },
             },
         );
 
@@ -1334,7 +1350,8 @@ impl LiveActor {
                 );
                 if self
                     .archive_store
-                    .write_atomic_artifact(&dbg_chunk_rel, &zst_dbg)
+                    .write_atomic_artifact_async(dbg_chunk_rel.clone(), zst_dbg)
+                    .await
                     .is_ok()
                 {
                     self.sealed_debug_chunk_paths.push((
@@ -1372,9 +1389,11 @@ impl LiveActor {
         );
         match encode_soa_zstd_archive(&self.header_pub, &chunk_frames, &chunk_events, 3) {
             Ok(bytes) => {
+                let byte_len = bytes.len() as u32;
                 if self
                     .archive_store
-                    .write_atomic_artifact(&rel_path, &bytes)
+                    .write_atomic_artifact_async(rel_path.clone(), bytes)
+                    .await
                     .is_ok()
                 {
                     let first_es = chunk_events.first().map_or(0, |e| e.event_seq);
@@ -1385,7 +1404,7 @@ impl LiveActor {
                         first_event_seq: first_es,
                         last_event_seq: last_es,
                         writer_lease_epoch: self.lease_epoch,
-                        chunk_bytes: bytes.len() as u32,
+                        chunk_bytes: byte_len,
                     });
                     self.sealed_chunk_paths
                         .push((first_tick, chunk_frames.len() as u16, rel_path));
@@ -1442,6 +1461,9 @@ impl LiveActor {
     }
 
     async fn finish_and_publish_archives(&mut self) {
+        if self.finished {
+            return;
+        }
         self.finished = true;
         // 已封口公共分块与调试分块按首拍排序，终场归档逐块转写，内存只驻留当前分块
         let mut sealed_public = self.sealed_chunk_paths.clone();
@@ -1461,7 +1483,6 @@ impl LiveActor {
             },
             hash_trace: None,
         };
-        let replay_bytes = replay.to_bytes();
         let replay_uri = format!("{}/epoch_{}.hreplay", self.sim_id, self.lease_epoch);
         let art_uri = format!(
             "{}/epoch_{}_gen_0.hframes.zst",
@@ -1469,14 +1490,171 @@ impl LiveActor {
         );
         let dbg_uri = format!("{}/epoch_{}_gen_0.hdbg.raw", self.sim_id, self.lease_epoch);
 
-        let to_io_error = |e: hoops_output::OutputError| io::Error::other(e.to_string());
-        let archive_written = self
+        // 终场归档要逐块读取全部已封口分块并做 zstd 重编码，是秒级同步 IO；
+        // 整体移到阻塞线程池执行，避免卡住 tokio 工作线程。终场后 actor 不再
+        // 推进，这里复制而非借用，保持快照查询仍能读到尾部帧与事件。
+        let job = FinalizeArchivesJob {
+            archive_store: Arc::clone(&self.archive_store),
+            header_pub: self.header_pub.clone(),
+            header_auth: self.header_auth.clone(),
+            events_all: self.events_all.clone(),
+            open_tail_frames: self.open_tail_frames.clone(),
+            open_tail_debug: self.open_tail_debug.clone(),
+            sealed_public,
+            sealed_debug,
+            replay_bytes: replay.to_bytes(),
+            art_uri: art_uri.clone(),
+            replay_uri: replay_uri.clone(),
+            dbg_uri: dbg_uri.clone(),
+        };
+        let outcome = match tokio::task::spawn_blocking(move || job.run()).await {
+            Ok(outcome) => outcome,
+            Err(join_err) => FinalizeArchivesOutcome::ReplayFailed {
+                reason: format!("finalize archives task panicked: {join_err}"),
+            },
+        };
+
+        match outcome {
+            FinalizeArchivesOutcome::Published {
+                archive_uri: a_uri,
+                replay_uri: r_uri,
+                debug_uri: debug_saved,
+            } => {
+                if debug_saved.is_some() {
+                    self.open_tail_debug.clear();
+                    self.open_tail_debug.shrink_to_fit();
+                }
+                let _ = self.archive_store.cas_publish_complete(
+                    &self.sim_id,
+                    self.lease_epoch,
+                    a_uri,
+                    r_uri,
+                    debug_saved,
+                );
+            }
+            FinalizeArchivesOutcome::ReplayOnly { replay_uri: r_uri } => {
+                let _ = self.archive_store.cas_set_archive_status(
+                    &self.sim_id,
+                    self.lease_epoch,
+                    ArchiveStatus::ArchiveFinalizingRetry {
+                        origin_path: FinalizeOriginPath::HealthyTail,
+                        candidate_artifact_uri: art_uri,
+                        spool_uri: None,
+                        replay_uri: r_uri,
+                        attempt_count: 1,
+                        retry_started_wall_ms: now_wall_ms(),
+                    },
+                );
+            }
+            FinalizeArchivesOutcome::ReplayFailed { reason } => {
+                let _ = self.archive_store.cas_set_archive_status(
+                    &self.sim_id,
+                    self.lease_epoch,
+                    ArchiveStatus::ArchiveFailed { reason },
+                );
+            }
+        }
+        let _ = self
+            .wal
+            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
+        let _ = self.stream_tx.send(LiveStreamItem::Close {
+            code: 1000,
+            reason: "MatchFinished".to_owned(),
+        });
+        let _ = FINALIZE_FLUSH_TIMEOUT_MS;
+    }
+
+    async fn abort_storage(&mut self, reason: &str) {
+        self.finished = true;
+        let _ = self.stream_tx.send(LiveStreamItem::Close {
+            code: 4011,
+            reason: "MatchStorageAborted".to_owned(),
+        });
+        let _ = self
             .archive_store
-            .write_atomic_artifact_with(&art_uri, |file| {
+            .mark_aborted(&self.sim_id, self.lease_epoch, reason.to_owned());
+        let _ = self
+            .wal
+            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
+    }
+
+    async fn abort_determinism(&mut self) {
+        self.finished = true;
+        let _ = self.stream_tx.send(LiveStreamItem::Close {
+            code: 4012,
+            reason: "MatchDeterminismAborted".to_owned(),
+        });
+        let _ = self.archive_store.mark_aborted(
+            &self.sim_id,
+            self.lease_epoch,
+            "DeterminismInvariantViolation".to_owned(),
+        );
+        let _ = self
+            .wal
+            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
+    }
+}
+
+/// 终场归档的同步 IO 部分，整体在 `spawn_blocking` 线程上执行：逐块转写公共分块、
+/// 写回放容器、重装配调试归档。全部输入为所有权复制，不回借 actor 状态。
+struct FinalizeArchivesJob {
+    archive_store: Arc<ArchiveStore>,
+    header_pub: Hps1Header,
+    header_auth: Hps1Header,
+    events_all: Vec<GameRecordEventV1>,
+    open_tail_frames: Vec<PublicFrameV1>,
+    open_tail_debug: Vec<DebugOverlayFrameV1>,
+    sealed_public: Vec<(u32, u16, String)>,
+    sealed_debug: Vec<(u32, u16, String)>,
+    replay_bytes: Vec<u8>,
+    art_uri: String,
+    replay_uri: String,
+    dbg_uri: String,
+}
+
+enum FinalizeArchivesOutcome {
+    Published {
+        archive_uri: String,
+        replay_uri: String,
+        debug_uri: Option<String>,
+    },
+    /// 回放已落盘但帧归档失败，进入重试态
+    ReplayOnly { replay_uri: String },
+    /// 回放写失败（或阻塞任务 panic），整场归档标记失败
+    ReplayFailed { reason: String },
+}
+
+impl FinalizeArchivesJob {
+    fn run(self) -> FinalizeArchivesOutcome {
+        let archive_written = self.write_public_archive();
+        let replay_written = self
+            .archive_store
+            .write_atomic_artifact(&self.replay_uri, &self.replay_bytes);
+        match (replay_written, archive_written) {
+            (Ok(r_uri), Ok(a_uri)) => {
+                // 调试归档只在公共帧与回放都成功后才装配
+                let debug_uri = self.write_debug_archive();
+                FinalizeArchivesOutcome::Published {
+                    archive_uri: a_uri,
+                    replay_uri: r_uri,
+                    debug_uri,
+                }
+            }
+            (Ok(r_uri), Err(_)) => FinalizeArchivesOutcome::ReplayOnly { replay_uri: r_uri },
+            (Err(e), _) => FinalizeArchivesOutcome::ReplayFailed {
+                reason: e.to_string(),
+            },
+        }
+    }
+
+    fn write_public_archive(&self) -> io::Result<String> {
+        let to_io_error = |e: hoops_output::OutputError| io::Error::other(e.to_string());
+        self.archive_store
+            .write_atomic_artifact_with(&self.art_uri, |file| {
                 let mut writer = BufWriter::new(file);
                 let mut assembler =
                     SoaArchiveAssembler::new(&self.header_pub, &mut writer).map_err(to_io_error)?;
-                for (_, _, path) in &sealed_public {
+                for (_, _, path) in &self.sealed_public {
                     let bytes = self.archive_store.read_artifact(path)?;
                     assembler
                         .append_chunk_archive(&bytes)
@@ -1504,80 +1682,20 @@ impl LiveActor {
                     .map_err(to_io_error)?;
                 assembler.finish().map_err(to_io_error)?;
                 writer.flush()
-            });
-
-        match (
-            self.archive_store
-                .write_atomic_artifact(&replay_uri, &replay_bytes),
-            archive_written,
-        ) {
-            (Ok(r_uri), Ok(a_uri)) => {
-                let debug_saved = self.reassemble_and_write_debug_archive(
-                    &dbg_uri,
-                    &sealed_public,
-                    &sealed_debug,
-                );
-                if debug_saved.is_some() {
-                    self.open_tail_debug.clear();
-                    self.open_tail_debug.shrink_to_fit();
-                }
-                let _ = self.archive_store.cas_publish_complete(
-                    &self.sim_id,
-                    self.lease_epoch,
-                    a_uri,
-                    r_uri,
-                    debug_saved,
-                );
-            }
-            (Ok(r_uri), Err(_)) => {
-                let _ = self.archive_store.cas_set_archive_status(
-                    &self.sim_id,
-                    self.lease_epoch,
-                    ArchiveStatus::ArchiveFinalizingRetry {
-                        origin_path: FinalizeOriginPath::HealthyTail,
-                        candidate_artifact_uri: art_uri,
-                        spool_uri: None,
-                        replay_uri: r_uri,
-                        attempt_count: 1,
-                        retry_started_wall_ms: now_wall_ms(),
-                    },
-                );
-            }
-            (Err(e), _) => {
-                let _ = self.archive_store.cas_set_archive_status(
-                    &self.sim_id,
-                    self.lease_epoch,
-                    ArchiveStatus::ArchiveFailed {
-                        reason: e.to_string(),
-                    },
-                );
-            }
-        }
-        let _ = self
-            .wal
-            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
-        let _ = self.stream_tx.send(LiveStreamItem::Close {
-            code: 1000,
-            reason: "MatchFinished".to_owned(),
-        });
-        let _ = FINALIZE_FLUSH_TIMEOUT_MS;
+            })
     }
 
-    fn reassemble_and_write_debug_archive(
-        &self,
-        dbg_uri: &str,
-        sealed_public: &[(u32, u16, String)],
-        sealed_debug: &[(u32, u16, String)],
-    ) -> Option<String> {
+    fn write_debug_archive(&self) -> Option<String> {
         let play_dict_len = self.header_auth.play_dict.len() as u16;
         let def_dict_len = self.header_auth.def_dict.len() as u16;
-        let total_frames = sealed_debug
+        let total_frames = self
+            .sealed_debug
             .iter()
             .map(|(_, count, _)| usize::from(*count))
             .sum::<usize>()
             + self.open_tail_debug.len();
         self.archive_store
-            .write_atomic_artifact_with(dbg_uri, |file| {
+            .write_atomic_artifact_with(&self.dbg_uri, |file| {
                 let invalid = || {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1595,10 +1713,10 @@ impl LiveActor {
                 writer.write_all(&wire)?;
                 let mut public = SealedPublicFrameCursor::new(
                     &self.archive_store,
-                    sealed_public,
+                    &self.sealed_public,
                     &self.open_tail_frames,
                 );
-                for &(first_tick, count, ref path) in sealed_debug {
+                for &(first_tick, count, ref path) in &self.sealed_debug {
                     let count = usize::from(count);
                     if count == 0 || count > CHUNK_FRAMES {
                         return Err(invalid());
@@ -1650,36 +1768,6 @@ impl LiveActor {
                 writer.flush()
             })
             .ok()
-    }
-
-    async fn abort_storage(&mut self, reason: &str) {
-        self.finished = true;
-        let _ = self.stream_tx.send(LiveStreamItem::Close {
-            code: 4011,
-            reason: "MatchStorageAborted".to_owned(),
-        });
-        let _ = self
-            .archive_store
-            .mark_aborted(&self.sim_id, self.lease_epoch, reason.to_owned());
-        let _ = self
-            .wal
-            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
-    }
-
-    async fn abort_determinism(&mut self) {
-        self.finished = true;
-        let _ = self.stream_tx.send(LiveStreamItem::Close {
-            code: 4012,
-            reason: "MatchDeterminismAborted".to_owned(),
-        });
-        let _ = self.archive_store.mark_aborted(
-            &self.sim_id,
-            self.lease_epoch,
-            "DeterminismInvariantViolation".to_owned(),
-        );
-        let _ = self
-            .wal
-            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
     }
 }
 

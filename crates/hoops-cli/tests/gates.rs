@@ -125,7 +125,7 @@ fn slice_tools_export_replay_compare_and_diagnose_a_bad_digest() {
     let slice_path = dir.0.join("one.hslice");
     let all = match_path.to_str().unwrap();
     let one = slice_path.to_str().unwrap();
-    let exported = run(&["slice-export", "--out", all, "--forfeit-at", "150"]);
+    let exported = run(&["slice-export", "--out", all, "--forfeit-at", "600"]);
     assert!(exported["slices"].as_u64().unwrap() >= 2);
     let chain = run(&["verify-chain", "--input", all]);
     assert_eq!(chain["continuous"], true);
@@ -167,31 +167,61 @@ fn slice_tools_export_replay_compare_and_diagnose_a_bad_digest() {
     assert_eq!(diff["left"]["first_tick"], diff["right"]["first_tick"]);
     assert_eq!(diff["start_checkpoint_sha256"].as_str().unwrap().len(), 64);
 
-    // A replay that needs a PostWhistle input the archive never recorded cannot be
-    // compared. Which slice diverges is a property of the trajectory, so require
-    // the diagnosis on at least one recorded slice instead of pinning the index.
-    let slices = exported["slices"].as_u64().unwrap() as usize;
-    let mut diagnosed = None;
-    for possession in 1..slices {
-        let candidate = cli(&[
-            "slice-diff",
-            "--input",
-            all,
-            "--possession",
-            &possession.to_string(),
-            "--policy",
-            "configs/policies/scripted_on_ball.toml",
-            "--right",
-            "home:OnBallAction:home_shoot_first",
-        ]);
-        if candidate.status.code() == Some(2) {
-            let stderr = String::from_utf8_lossy(&candidate.stderr).to_string();
-            diagnosed = Some(stderr);
-            break;
+    // A counterfactual replay that triggers a whistle without a recorded PostWhistle
+    // input cannot be compared. Scan recorded slices of the 600-tick match first
+    // (falling back to a full natural match if needed) for both override divergence
+    // and the PostWhistle unavailable-input diagnostic.
+    let scan_diff = |path: &str, slice_count: usize| -> (bool, Option<String>) {
+        let mut diverged = false;
+        let mut found = None;
+        for possession in 1..slice_count {
+            let candidate = cli(&[
+                "slice-diff",
+                "--input",
+                path,
+                "--possession",
+                &possession.to_string(),
+                "--policy",
+                "configs/policies/scripted_on_ball.toml",
+                "--right",
+                "home:OnBallAction:home_shoot_first",
+            ]);
+            if candidate.status.code() == Some(2) {
+                let stderr = String::from_utf8_lossy(&candidate.stderr).into_owned();
+                if found.is_none()
+                    && stderr.contains("comparison unavailable")
+                    && stderr.contains("PostWhistle")
+                {
+                    found = Some(stderr);
+                }
+            } else if candidate.status.success() {
+                let json: serde_json::Value = serde_json::from_slice(&candidate.stdout).unwrap();
+                if json["same_output"] == false {
+                    diverged = true;
+                }
+            }
+            if diverged && found.is_some() {
+                break;
+            }
         }
+        (diverged, found)
+    };
+    let (mut observed_diverged, mut diagnosed) =
+        scan_diff(all, exported["slices"].as_u64().unwrap() as usize);
+    if diagnosed.is_none() {
+        let pw_all_path = dir.0.join("pw_batch.hpsx");
+        let pw_all = pw_all_path.to_str().unwrap();
+        let pw_exported = run(&["slice-export", "--out", pw_all]);
+        let (pw_div, pw_diag) = scan_diff(pw_all, pw_exported["slices"].as_u64().unwrap() as usize);
+        observed_diverged |= pw_div;
+        diagnosed = pw_diag;
     }
+    assert!(
+        observed_diverged || diagnosed.is_some(),
+        "override home_shoot_first had no observable effect on any recorded slice"
+    );
     let Some(stderr) = diagnosed else {
-        panic!("no recorded slice needed an unavailable input after the override");
+        panic!("no recorded slice needed an unavailable PostWhistle input after override");
     };
     assert!(stderr.contains("comparison unavailable"), "{stderr}");
     assert!(stderr.contains("PostWhistle"), "{stderr}");

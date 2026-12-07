@@ -183,9 +183,9 @@ pub fn evaluate_realism_batch(
                     match ev.payload {
                         GameRecordEventPayload::ReboundSecured {
                             is_offensive,
-                            is_deadball_team_reb,
+                            is_deadball_team_reb: 0,
                             ..
-                        } if is_deadball_team_reb == 0 => {
+                        } => {
                             if is_offensive != 0 {
                                 total_orb += 1;
                             } else {

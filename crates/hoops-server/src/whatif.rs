@@ -157,7 +157,7 @@ struct VariantRunOutput {
     persisted_frames: Option<Vec<PublicFrameV1>>,
     persisted_debug_frames: Option<Vec<DebugOverlayFrameV1>>,
     persisted_events: Option<Vec<GameRecordEventV1>>,
-    persisted_hashes: Option<Vec<(u32, [u8; 32], [u8; 32], [u8; 32])>>,
+    persisted_hashes: Option<Vec<hoops_core::TickHashesRecord>>,
     persisted_commands: Option<Vec<AnchoredCommand>>,
 }
 
@@ -244,7 +244,8 @@ pub async fn whatif_handler(
     let replay_uri = resolve_replay_uri(&entry)?;
     let replay_bytes = state
         .archive_store
-        .read_artifact(&replay_uri)
+        .read_artifact_async(&replay_uri)
+        .await
         .map_err(|e| ApiError::internal(format!("read replay: {e}")))?;
     let hreplay = HReplayContainer::from_bytes(&replay_bytes)
         .map_err(|e| ApiError::internal(format!("decode replay: {e}")))?;

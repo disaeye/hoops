@@ -400,13 +400,16 @@ pub struct PreparedCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcceptedOutcome {
+    pub existing_anchored: AnchoredCommand,
+    pub encoded_bytes: EncodedAnchoredBytes,
+    pub encoded_len: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PreparedOutcome {
-    AlreadyAccepted {
-        existing_anchored: AnchoredCommand,
-        encoded_bytes: EncodedAnchoredBytes,
-        encoded_len: u16,
-    },
-    NewCommand(PreparedCommand),
+    AlreadyAccepted(Box<AcceptedOutcome>),
+    NewCommand(Box<PreparedCommand>),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -388,22 +388,12 @@ fn test_soa_zstd_chunking_half_split_seek_slice_and_golden_vectors() {
     assert!(slice_f.iter().all(|f| f.tick >= 610));
     assert!(slice_e.iter().all(|e| e.event_seq > cut_seq));
 
-    // Write golden vectors into crates/hoops-output/tests/fixtures for JS codec verification
     let fixtures_dir = root.join("crates/hoops-output/tests/fixtures");
-    fs::create_dir_all(&fixtures_dir).unwrap();
     let golden_frame = &sink.public_frames[10];
-    fs::write(
-        fixtures_dir.join("frame_v1_golden.bin"),
-        golden_frame.to_bytes(),
-    )
-    .unwrap();
-    fs::write(
-        fixtures_dir.join("frame_v1_golden.json"),
-        serde_json::to_string_pretty(golden_frame).unwrap(),
-    )
-    .unwrap();
+    let golden_frame_bin = golden_frame.to_bytes();
+    let golden_frame_json = serde_json::to_string_pretty(golden_frame).unwrap();
 
-    // Small 10-tick archive golden fixture + JSON reference + uncompressed raw chunks for JS Zstd or Node decode
+    // Small 10-tick archive golden fixture + JSON reference for JS Zstd or Node decode
     let small_frames = &sink.public_frames[..10];
     let last_t = small_frames.last().unwrap().tick;
     let small_events: Vec<GameRecordEventV1> = sink
@@ -413,31 +403,66 @@ fn test_soa_zstd_chunking_half_split_seek_slice_and_golden_vectors() {
         .cloned()
         .collect();
     let small_archive = encode_soa_zstd_archive(&hdr, small_frames, &small_events, 3).unwrap();
-    fs::write(
-        fixtures_dir.join("archive_soa_zstd_v1_golden.hframes.zst"),
-        &small_archive,
-    )
-    .unwrap();
     let summary_json = serde_json::json!({
         "header": hdr,
         "frames": small_frames,
         "events": small_events,
     });
-    fs::write(
-        fixtures_dir.join("archive_soa_zstd_v1_golden.json"),
-        serde_json::to_string_pretty(&summary_json).unwrap(),
-    )
-    .unwrap();
+    let summary_json_str = serde_json::to_string_pretty(&summary_json).unwrap();
+    if std::env::var("HOOPS_UPDATE_OUTPUT_GOLDEN").as_deref() == Ok("1") {
+        // Explicit maintenance path only; default test runs verify existing golden fixtures.
+        fs::create_dir_all(&fixtures_dir).unwrap();
+        fs::write(fixtures_dir.join("frame_v1_golden.bin"), golden_frame_bin).unwrap();
+        fs::write(
+            fixtures_dir.join("frame_v1_golden.json"),
+            &golden_frame_json,
+        )
+        .unwrap();
+        fs::write(
+            fixtures_dir.join("archive_soa_zstd_v1_golden.hframes.zst"),
+            &small_archive,
+        )
+        .unwrap();
+        fs::write(
+            fixtures_dir.join("archive_soa_zstd_v1_golden.json"),
+            &summary_json_str,
+        )
+        .unwrap();
+    } else {
+        assert_eq!(
+            fs::read(fixtures_dir.join("frame_v1_golden.bin")).unwrap(),
+            golden_frame_bin.as_slice()
+        );
+        assert_eq!(
+            fs::read_to_string(fixtures_dir.join("frame_v1_golden.json")).unwrap(),
+            golden_frame_json
+        );
+        let existing_zst =
+            fs::read(fixtures_dir.join("archive_soa_zstd_v1_golden.hframes.zst")).unwrap();
+        if existing_zst != small_archive {
+            let dec_existing = decode_soa_zstd_archive(&existing_zst).unwrap();
+            let dec_current = decode_soa_zstd_archive(&small_archive).unwrap();
+            assert_eq!(dec_existing.header, dec_current.header);
+            assert_eq!(dec_existing.frames, dec_current.frames);
+            assert_eq!(dec_existing.events, dec_current.events);
+        }
+        assert_eq!(
+            fs::read_to_string(fixtures_dir.join("archive_soa_zstd_v1_golden.json")).unwrap(),
+            summary_json_str
+        );
+    }
 }
 
 #[test]
 fn same_tick_scoring_amendment_matches_projected_boxscore() {
     let mut boxscore = LiveBoxScoreState::default();
-    let mut frame = PublicFrameV1::default();
-    frame.tick = 20;
-    frame.score_home = 0;
-    frame.score_away = 0;
-    frame.ball_flags = 0;
+    let frame = PublicFrameV1 {
+        tick: 20,
+        score_home: 0,
+        score_away: 0,
+        ball_flags: 0,
+        ..PublicFrameV1::default()
+    };
 
     // A made field goal and its FIBA review correction are committed in the same
     // simulation tick. Playback projects the frame then all same-tick events;
@@ -500,8 +525,8 @@ fn same_tick_scoring_amendment_matches_projected_boxscore() {
     boxscore.apply_event(&made);
     boxscore.apply_event(&correction);
     assert_eq!(correction.tick, frame.tick);
-    assert_eq!(boxscore.home.score_on_court, u16::from(frame.score_home));
-    assert_eq!(boxscore.home.score_official, u16::from(frame.score_home));
+    assert_eq!(boxscore.home.score_on_court, frame.score_home);
+    assert_eq!(boxscore.home.score_official, frame.score_home);
     assert_eq!(boxscore.home.fgm, 0);
     assert_eq!(boxscore.home.fga, 0);
     assert_eq!(boxscore.players[2].pts, 0);
@@ -847,34 +872,53 @@ fn test_soa_zstd_v2_sidecar_chunks_round_trip_and_v1_stays_unchanged() {
     let golden =
         encode_soa_zstd_archive_with_coach_sidecars(&hdr, &head, &head_events, &head_sc, 3)
             .unwrap();
-    fs::write(
-        fixtures_dir.join("archive_soa_zstd_v2_golden.hframes.zst"),
-        &golden,
-    )
-    .unwrap();
     let golden_dec = decode_soa_zstd_archive(&golden).unwrap();
     assert_eq!(golden_dec.sidecars.len(), head_sc.len());
-    fs::write(
-        fixtures_dir.join("archive_soa_zstd_v2_golden.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "chunk_version": CHUNK_VERSION,
-            "frame_count": head.len(),
-            "event_count": head_events.len(),
-            "sidecar_count": head_sc.len(),
-            "sidecar_bytes": SELF_COACH_SIDECAR_BYTES,
-            "sidecars": golden_dec.sidecars.iter().map(|(s, sc)| serde_json::json!({
-                "side": s,
-                "tick": sc.tick,
-                "handler_slot": sc.handler_slot,
-                "decision_action": sc.decision_action,
-                "handler_epv_centi": sc.handler_epv_centi,
-                "pass1_slot": sc.pass1_slot,
-                "pass1_intercept_permille": sc.pass1_intercept_permille,
-            })).collect::<Vec<_>>(),
-        }))
-        .unwrap(),
-    )
+    let golden_json = serde_json::to_string_pretty(&serde_json::json!({
+        "chunk_version": CHUNK_VERSION,
+        "frame_count": head.len(),
+        "event_count": head_events.len(),
+        "sidecar_count": head_sc.len(),
+        "sidecar_bytes": SELF_COACH_SIDECAR_BYTES,
+        "sidecars": golden_dec.sidecars.iter().map(|(s, sc)| serde_json::json!({
+            "side": s,
+            "tick": sc.tick,
+            "handler_slot": sc.handler_slot,
+            "decision_action": sc.decision_action,
+            "handler_epv_centi": sc.handler_epv_centi,
+            "pass1_slot": sc.pass1_slot,
+            "pass1_intercept_permille": sc.pass1_intercept_permille,
+        })).collect::<Vec<_>>(),
+    }))
     .unwrap();
+    if std::env::var("HOOPS_UPDATE_OUTPUT_GOLDEN").as_deref() == Ok("1") {
+        // Explicit maintenance path only; default test runs verify existing golden fixtures.
+        fs::create_dir_all(&fixtures_dir).unwrap();
+        fs::write(
+            fixtures_dir.join("archive_soa_zstd_v2_golden.hframes.zst"),
+            &golden,
+        )
+        .unwrap();
+        fs::write(
+            fixtures_dir.join("archive_soa_zstd_v2_golden.json"),
+            &golden_json,
+        )
+        .unwrap();
+    } else {
+        let existing_v2 =
+            fs::read(fixtures_dir.join("archive_soa_zstd_v2_golden.hframes.zst")).unwrap();
+        if existing_v2 != golden {
+            let dec_existing = decode_soa_zstd_archive(&existing_v2).unwrap();
+            assert_eq!(dec_existing.header, golden_dec.header);
+            assert_eq!(dec_existing.frames, golden_dec.frames);
+            assert_eq!(dec_existing.events, golden_dec.events);
+            assert_eq!(dec_existing.sidecars, golden_dec.sidecars);
+        }
+        assert_eq!(
+            fs::read_to_string(fixtures_dir.join("archive_soa_zstd_v2_golden.json")).unwrap(),
+            golden_json
+        );
+    }
 }
 
 #[test]

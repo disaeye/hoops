@@ -58,6 +58,7 @@ fn test_config(name: &str) -> (ServerConfig, TempTestDir) {
         viewer_dir: root.join("viewer"),
         data_dir: tmp.path().to_path_buf(),
         jwt_secret: "test-secret-key".to_owned(),
+        allow_demo_auth: false,
     };
     (cfg, tmp)
 }
@@ -382,10 +383,8 @@ async fn test_live_ws_binary_frames_coach_cmd_pvp_delete_403_and_forfeit() {
                         saw_frame = true;
                     }
                 }
-                WsMsg::Text(t) => {
-                    if t.contains("session_sync") {
-                        saw_sync = true;
-                    }
+                WsMsg::Text(t) if t.contains("session_sync") => {
+                    saw_sync = true;
                 }
                 _ => {}
             }
@@ -642,7 +641,9 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
     let debug_chunk = zstd::decode_all(&compressed_debug[..]).unwrap();
     assert_eq!(debug_chunk.len(), 600 * hoops_core::DEBUG_FRAME_BYTES);
     for (tick, frame) in debug_chunk
-        .chunks_exact(hoops_core::DEBUG_FRAME_BYTES)
+        .as_chunks::<{ hoops_core::DEBUG_FRAME_BYTES }>()
+        .0
+        .iter()
         .enumerate()
     {
         assert_eq!(
@@ -1488,10 +1489,7 @@ async fn test_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure(
         outcome["anchored_tick"].as_u64().is_some_and(|t| t >= 1100),
         "{outcome}"
     );
-    assert_eq!(
-        v2["variants"][0]["final_tick"].as_u64().unwrap() > 1000,
-        true
-    );
+    assert!(v2["variants"][0]["final_tick"].as_u64().unwrap() > 1000);
 
     // Negatives: spectator, fast batch, out-of-range seed variants.
     let (st, raw) = http_req(
@@ -1683,4 +1681,50 @@ async fn test_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure(
     )
     .await;
     assert_eq!(st, 201, "admitted once a permit is free");
+}
+
+#[tokio::test]
+async fn server_rejects_default_secret_on_non_loopback_and_blocks_demo_admin_escalation() {
+    // 1. Non-loopback bind with default dev JWT secret must refuse startup.
+    let (mut bad_cfg, _tmp1) = test_config("sec_non_loopback_default_secret");
+    bad_cfg.bind = "0.0.0.0:31110".to_owned();
+    bad_cfg.jwt_secret = hoops_server::config::DEFAULT_DEV_JWT_SECRET.to_owned();
+    assert!(build_state(bad_cfg).await.is_err());
+
+    // 2. Non-loopback bind with custom secret & default allow_demo_auth=false disables demo-token.
+    let (mut non_loopback_cfg, _tmp2) = test_config("sec_demo_disabled");
+    non_loopback_cfg.bind = "0.0.0.0:31110".to_owned();
+    let non_loopback_state = build_state(non_loopback_cfg).await.unwrap();
+    assert!(non_loopback_state.quotas.config_cache_pool.used() > 0);
+    let non_loopback_app = build_router(non_loopback_state);
+    let resp = non_loopback_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/demo-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"role":"home"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Even on loopback, demo-token must never mint ServiceAdmin tokens.
+    let (loopback_cfg, _tmp3) = test_config("sec_demo_no_admin");
+    let loopback_state = build_state(loopback_cfg).await.unwrap();
+    assert!(loopback_state.quotas.config_cache_pool.used() > 0);
+    let loopback_app = build_router(loopback_state);
+    let admin_resp = loopback_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/demo-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"role":"service_admin"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), StatusCode::FORBIDDEN);
 }

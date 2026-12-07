@@ -113,7 +113,7 @@ impl SimulationEngine {
             arr[..enc.len()].copy_from_slice(&enc);
             let fp =
                 compute_request_fingerprint(&(cmd.side, cmd.phase, cmd.apply_at_tick, cmd.payload));
-            return Ok(PreparedOutcome::NewCommand(PreparedCommand {
+            return Ok(PreparedOutcome::NewCommand(Box::new(PreparedCommand {
                 ingress: cmd,
                 expected_enqueued_at_tick: self.state.sim_tick,
                 expected_enqueued_phase: cmd.phase,
@@ -123,7 +123,7 @@ impl SimulationEngine {
                 projected_manifest_delta_bytes: enc.len() as u32,
                 encoded_bytes: EncodedAnchoredBytes(arr),
                 encoded_len: enc.len() as u16,
-            }));
+            })));
         }
 
         // Player commands (Home | Away)
@@ -145,11 +145,13 @@ impl SimulationEngine {
                 let mut arr = [0u8; 182];
                 let len = enc.len().min(182);
                 arr[..len].copy_from_slice(&enc[..len]);
-                return Ok(PreparedOutcome::AlreadyAccepted {
-                    existing_anchored: existing.anchored,
-                    encoded_bytes: EncodedAnchoredBytes(arr),
-                    encoded_len: len as u16,
-                });
+                return Ok(PreparedOutcome::AlreadyAccepted(Box::new(
+                    AcceptedOutcome {
+                        existing_anchored: existing.anchored,
+                        encoded_bytes: EncodedAnchoredBytes(arr),
+                        encoded_len: len as u16,
+                    },
+                )));
             } else {
                 return Err(CommandRejectReason::IdempotencyPayloadMismatch);
             }
@@ -263,7 +265,7 @@ impl SimulationEngine {
         }
         let mut arr = [0u8; 182];
         arr[..enc.len()].copy_from_slice(&enc);
-        Ok(PreparedOutcome::NewCommand(PreparedCommand {
+        Ok(PreparedOutcome::NewCommand(Box::new(PreparedCommand {
             ingress: cmd,
             expected_enqueued_at_tick: self.state.sim_tick,
             expected_enqueued_phase: cmd.phase,
@@ -273,7 +275,7 @@ impl SimulationEngine {
             projected_manifest_delta_bytes: enc.len() as u32,
             encoded_bytes: EncodedAnchoredBytes(arr),
             encoded_len: enc.len() as u16,
-        }))
+        })))
     }
 
     fn validate_player_command_semantics(
@@ -539,10 +541,8 @@ impl SimulationEngine {
         sink: &mut impl SimSink,
     ) -> Result<AnchoredCommand, CommandRejectReason> {
         match self.prepare_command(cmd)? {
-            PreparedOutcome::AlreadyAccepted {
-                existing_anchored, ..
-            } => Ok(existing_anchored),
-            PreparedOutcome::NewCommand(prep) => Ok(self.commit_prepared_command(prep, sink)),
+            PreparedOutcome::AlreadyAccepted(acc) => Ok(acc.existing_anchored),
+            PreparedOutcome::NewCommand(prep) => Ok(self.commit_prepared_command(*prep, sink)),
         }
     }
 

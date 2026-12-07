@@ -73,12 +73,10 @@ impl SimulationEngine {
             .prepare_command(cmd)
             .map_err(SliceIngressError::CommandRejected)?
         {
-            PreparedOutcome::AlreadyAccepted {
-                existing_anchored, ..
-            } => Ok((existing_anchored, None)),
+            PreparedOutcome::AlreadyAccepted(acc) => Ok((acc.existing_anchored, None)),
             PreparedOutcome::NewCommand(prepared) => {
                 let (accepted_at_tick, accepted_phase) = self.slice_ingress_point()?;
-                let anchored = self.commit_prepared_command(prepared, sink);
+                let anchored = self.commit_prepared_command(*prepared, sink);
                 Ok((
                     anchored,
                     Some(AcceptedSliceInput {
@@ -142,7 +140,7 @@ impl SimulationEngine {
                 if prepared.candidate_anchored != *anchored {
                     return Err(SliceIngressError::AnchorMismatch);
                 }
-                self.commit_prepared_command(prepared, sink);
+                self.commit_prepared_command(*prepared, sink);
             }
             SliceInput::PolicySwitch {
                 sequence,
