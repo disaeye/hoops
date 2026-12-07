@@ -194,20 +194,12 @@ fn install_overrides(
             ));
         }
         if request.point == DecisionPointId::InboundRoles
-            && engine.inbound_policy_roles.is_none()
+            && engine.intent.inbound_roles.is_none()
             && engine.state.game_phase == GamePhase::InboundSetup
-            && (engine.state.inbound_sub_stage != 0
-                || engine
-                    .state
-                    .inbound_context
-                    .as_ref()
-                    .is_some_and(|inb| inb.inbound_ball_at_disposal))
-            && engine
-                .state
-                .inbound_context
-                .as_ref()
-                .and_then(|inb| inb.side.team_index())
-                == Some(usize::from(request.side == TeamSide::Away))
+            && engine.state.inbound_context.as_ref().is_some_and(|inb| {
+                engine.inbound_roles_started(inb)
+                    && inb.side.team_index() == Some(usize::from(request.side == TeamSide::Away))
+            })
         {
             return Err(SliceRunError::InvalidOverride(
                 "legacy inbound roles already in use",

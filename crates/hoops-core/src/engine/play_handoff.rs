@@ -35,7 +35,7 @@ impl SimulationEngine {
                 self.state.players
                     [usize::from(self.state.team_states[off].active_lineup_slots[slot])]
                 .y_m,
-                if off == 0 { 1.0 } else { -1.0 },
+                crate::rules::attack_direction(self.state.quarter, off),
             ) > 3.6
             && phase.actions.iter().enumerate().any(|(actor, a)| {
                 let target = usize::from(a.3).min(4);
@@ -100,7 +100,7 @@ impl SimulationEngine {
         let player = &self.state.players[usize::from(roster)];
         let xy = (player.x_m, player.y_m);
         let own_action = phase.actions[role].0;
-        let dir = if off == 0 { 1.0 } else { -1.0 };
+        let dir = crate::rules::attack_direction(self.state.quarter, off);
         let entry_phase = self
             .active_play_graph(off)
             .map_or(0, |graph| graph.initial_node);

@@ -18,6 +18,25 @@ pub enum ShotClockScenario {
     L2mTimeoutAdvance { gained_from_opponent_foul: bool }, // 12
 }
 
+/// Which basket a team attacks, as the sign of x it moves toward: `+1.0` is the
+/// `+x` rim. Home attacks `+x` in the first half, both leagues exchange baskets
+/// for the second half (NBA Rule 4 §I-b, FIBA Art. 9.5), and every overtime is an
+/// extension of the second half (NBA Rule 4 §I-b, FIBA Art. 9.6).
+///
+/// This is the single authority for direction. Court geometry, rulings, frontcourt
+/// classification, throw-in spots, play books and policy observations must all
+/// consume it rather than deriving direction from the team index.
+#[inline]
+pub fn attack_direction(quarter: u8, team_idx: usize) -> f64 {
+    let first_half = quarter <= 2;
+    let home_dir = if first_half { 1.0 } else { -1.0 };
+    if team_idx == 0 {
+        home_dir
+    } else {
+        -home_dir
+    }
+}
+
 /// NBA Q4/OT 最后两分钟，前场或中线发球可以直接传入后场。
 pub fn nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(
     ruleset: &RuleSet,
@@ -1043,6 +1062,32 @@ pub fn resolve_fiba_art42_penalties(penalties: &[QueuedPenalty]) -> Vec<QueuedPe
 #[cfg(test)]
 mod p0_rule_boundary_tests {
     use super::*;
+
+    #[test]
+    fn teams_change_baskets_at_halftime_and_keep_them_in_every_overtime() {
+        // NBA Rule 4 §I-b: "The teams change baskets for the second half. All
+        // overtime periods are considered extensions of the second half."
+        // FIBA Art. 9.5/9.6: exchange baskets for the second half; in all
+        // overtimes continue towards the same baskets as in the fourth quarter.
+        // Both leagues agree, so the authority does not branch on the rule set.
+        let dir = |quarter: u8, team: usize| attack_direction(quarter, team);
+        for quarter in [1u8, 2] {
+            assert_eq!(dir(quarter, 0), 1.0, "first half, home attacks +x");
+            assert_eq!(dir(quarter, 1), -1.0, "first half, away attacks -x");
+        }
+        for quarter in [3u8, 4, 5, 6, 7, 8] {
+            assert_eq!(dir(quarter, 0), -1.0, "Q{quarter}: home attacks -x");
+            assert_eq!(dir(quarter, 1), 1.0, "Q{quarter}: away attacks +x");
+        }
+        assert_eq!(
+            dir(0, 0),
+            1.0,
+            "pre-game alignment keeps the first-half basket"
+        );
+        for (quarter, team) in [(1, 0), (3, 1), (5, 0)] {
+            assert_eq!(dir(quarter, team), -dir(quarter, 1 - team));
+        }
+    }
 
     fn inbound() -> InboundContext {
         InboundContext {

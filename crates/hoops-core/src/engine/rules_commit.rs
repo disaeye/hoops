@@ -169,7 +169,7 @@ impl SimulationEngine {
         {
             return false;
         }
-        let attack_dir = if offense_idx == 0 { 1.0 } else { -1.0 };
+        let attack_dir = crate::rules::attack_direction(state.quarter, offense_idx);
         attack_dir * offender.x_m <= attack_dir * victim.x_m + 0.3
     }
 
@@ -220,7 +220,7 @@ impl SimulationEngine {
         if victim.on_court_slot != Some(owner) {
             return false;
         }
-        let attack_dir = if offense_idx == 0 { 1.0 } else { -1.0 };
+        let attack_dir = crate::rules::attack_direction(state.quarter, offense_idx);
         // NBA free-throw circle radius is six feet; use the configured lane length.
         let backcourt_circle_tip =
             -ruleset.court.length_m * 0.5 + ruleset.court.paint_length_m + 1.8288;
@@ -241,7 +241,7 @@ impl SimulationEngine {
             return;
         }
         let team = side.team_index().unwrap();
-        let attack_dir = if team == 0 { 1.0 } else { -1.0 };
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, team);
         let (origin, _) = self.inbound_spot_targets(inbound, attack_dir);
         if origin.0 * attack_dir >= 0.0 {
             return;
@@ -367,7 +367,7 @@ impl SimulationEngine {
         apply_deadtime_stamina_recovery(&mut self.state.players, dt.reason_tag, &self.tunables);
 
         // Decay team momentum on timeout
-        let decay = 1.0 - self.tunables.timeout_momentum_decay_ratio;
+        let decay = 1.0 - self.tunables.resolution.timeout_momentum_decay_ratio;
         for ts in self.state.team_states.iter_mut() {
             ts.team_momentum *= decay;
         }
@@ -417,7 +417,7 @@ impl SimulationEngine {
         self.state.shot_stage_ticks = 0;
         self.state.shot_gc_expired_pending = false;
         self.state.scramble_ticks = 0;
-        self.inbound_policy_roles = None;
+        self.intent.inbound_roles = None;
         self.state.inbound_sub_stage = 0;
         self.state.inbound_stage_ticks = 0;
         self.state.ft_sub_stage = 0;
@@ -643,11 +643,10 @@ impl SimulationEngine {
         });
         let mut spot = [self.state.ball.position_m[0], self.state.ball.position_m[1]];
         if rule_code == RuleCode::VIO_OFF_3S {
-            let attack_dir = if off_side == CommandSide::Home {
-                1.0
-            } else {
-                -1.0
-            };
+            let attack_dir = crate::rules::attack_direction(
+                self.state.quarter,
+                off_side.team_index().unwrap_or(0),
+            );
             spot = [
                 attack_dir * (self.geom.half_length_m - self.geom.paint_length_m),
                 self.state.players[usize::from(offender_r)].y_m,
@@ -1085,11 +1084,10 @@ impl SimulationEngine {
             {
                 self.state.shot_clock_ds
             } else {
-                let attack_dir = if resulting_side == CommandSide::Home {
-                    1.0
-                } else {
-                    -1.0
-                };
+                let attack_dir = crate::rules::attack_direction(
+                    self.state.quarter,
+                    resulting_side.team_index().unwrap_or(0),
+                );
                 let scenario = if self.state.oob_spot_xy[0] * attack_dir > 0.0 {
                     ShotClockScenario::TurnoverOpponentToOwnFrontcourt
                 } else {
@@ -1631,10 +1629,12 @@ impl SimulationEngine {
                         };
                     }
                     PlayerInjuryState::Healthy
-                        if contact >= 3 && speed >= 2.0 && self.tunables.injury_base_prob > 0.0 =>
+                        if contact >= 3
+                            && speed >= 2.0
+                            && self.tunables.stamina.injury_base_prob > 0.0 =>
                     {
                         let durability = f64::from(snap.attributes[AttrIdx::Durability]) / 99.0;
-                        let probability = (self.tunables.injury_base_prob
+                        let probability = (self.tunables.stamina.injury_base_prob
                             * (1.0 - 0.80 * durability)
                             * (0.25 + player_fatigue(player, &self.tunables)))
                         .clamp(0.0, 1.0);
@@ -1814,7 +1814,7 @@ impl SimulationEngine {
         }
         let off = offense.team_index().unwrap();
         let def = 1 - off;
-        let attack_dir = if off == 0 { 1.0 } else { -1.0 };
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off);
         let attackers = self.state.team_states[off].active_lineup_slots;
         let defenders = self.state.team_states[def].active_lineup_slots;
         if !self.state.ball_in_frontcourt {
@@ -1905,11 +1905,8 @@ impl SimulationEngine {
         shooter: Option<u8>,
     ) {
         let y = self.state.players[usize::from(defender)].y_m;
-        let attack_dir = if offense == CommandSide::Home {
-            1.0
-        } else {
-            -1.0
-        };
+        let attack_dir =
+            crate::rules::attack_direction(self.state.quarter, offense.team_index().unwrap_or(0));
         self.state.oob_spot_xy = [attack_dir * (self.geom.half_length_m - 8.5344), y];
         self.state.oob_is_endline = false;
         let ruling_id = self.state.next_ruling_id;

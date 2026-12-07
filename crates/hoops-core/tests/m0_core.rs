@@ -480,19 +480,19 @@ fn legacy_v1_artifacts_still_decode() {
         EngineTunables::WIRE_V2
     );
     assert_eq!(
-        spec.tunables.locomotion_params,
+        spec.tunables.physics.locomotion_params,
         hoops_core::wire_schema_v1::tunables::default_locomotion_params()
     );
     assert_eq!(
-        spec.tunables.contact_params,
+        spec.tunables.physics.contact_params,
         hoops_core::wire_schema_v1::tunables::default_contact_params()
     );
     assert_eq!(
-        spec.tunables.shot_windup_params,
+        spec.tunables.physics.shot_windup_params,
         hoops_core::wire_schema_v1::tunables::default_shot_windup_params()
     );
     assert_eq!(
-        spec.tunables.ball_ground_params,
+        spec.tunables.physics.ball_ground_params,
         hoops_core::wire_schema_v1::tunables::default_ball_ground_params()
     );
 
@@ -571,7 +571,7 @@ fn current_v2_artifacts_round_trip() {
         EngineTunables::from_canonical_le_bytes(&legacy_bytes).expect("legacy tunables");
     assert_eq!(decoded_legacy.tunables_schema_version, 1);
     assert_eq!(
-        decoded_legacy.locomotion_params,
+        decoded_legacy.physics.locomotion_params,
         hoops_core::wire_schema_v1::tunables::default_locomotion_params()
     );
 }
@@ -697,7 +697,7 @@ fn legacy_hreplay_manifest_with_v1_spec_still_decodes_and_replays() {
         EngineTunables::WIRE_V2
     );
     assert_eq!(
-        manifest.init_spec.tunables.locomotion_params,
+        manifest.init_spec.tunables.physics.locomotion_params,
         hoops_core::wire_schema_v1::tunables::default_locomotion_params()
     );
     assert!(manifest.applied_commands.is_empty());

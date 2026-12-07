@@ -24,10 +24,20 @@ pub struct OffBallRequest<'a> {
     pub own_intent: Option<ActiveMoveIntent>,
 }
 
+/// The actor's own locked fast-break lane while the team is in transition.
+/// Present only for a committed plan; it is not a projection of the whole
+/// assignment or of anyone else's lane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionLaneCue {
+    pub lane: u8,
+    pub anchor_m: [f64; 2],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrictOffBallObservation {
     pub player: PlayerObservation,
     pub own_intent: Option<ActiveMoveIntent>,
+    pub own_transition_lane: Option<TransitionLaneCue>,
 }
 
 /// Baseline for the strict lane: follow an individual assignment, or space
@@ -36,7 +46,13 @@ pub struct StrictOffBallObservation {
 pub fn local_spacing(view: &StrictOffBallObservation) -> OffBallMoveIntent {
     use crate::perception::AssignedRole;
     let player = &view.player;
-    let route = if let Some(instruction) = player.instruction {
+    let route = if let Some(lane) = view.own_transition_lane {
+        // The team already committed this actor's fast-break lane; until the
+        // transition ends the lane duty outranks a play's static spacing role.
+        OffBallRoute::CustomSpot {
+            anchor_m: lane.anchor_m,
+        }
+    } else if let Some(instruction) = player.instruction {
         match instruction.role {
             AssignedRole::Space { anchor_m } => OffBallRoute::Space { anchor_m },
             AssignedRole::Cut { anchor_m } => OffBallRoute::Cut { anchor_m },
@@ -73,6 +89,12 @@ pub fn local_spacing(view: &StrictOffBallObservation) -> OffBallMoveIntent {
 #[derive(Debug, Clone, Copy)]
 pub enum OffBallJob<'a> {
     /// The kernel owns this target (e.g. an in-flight action or a paint exit).
+    /// The actor is still asked, but its candidate is not admitted to arbitration
+    /// or reservation. The decision stays private; execution remains authoritative.
+    ObserveThenFixed {
+        target: MoveTarget,
+        observation: &'a PlayerObservation,
+    },
     Fixed(MoveTarget),
     Keep(ActiveMoveIntent),
     Ask(OffBallRequest<'a>),
@@ -101,13 +123,14 @@ pub struct ResolvedOffBall {
 pub fn plan_offball(
     geom: &CourtGeometry,
     side: CommandSide,
+    quarter: u8,
     actors: [Option<OffBallActor<'_>>; 5],
     mut policy: impl FnMut(OffBallRequest<'_>) -> Option<OffBallMoveIntent>,
 ) -> [Option<ResolvedOffBall>; 5] {
     let Some(team) = side.team_index() else {
         return [None; 5];
     };
-    let dir = if team == 0 { 1.0 } else { -1.0 };
+    let dir = crate::rules::attack_direction(quarter, team);
     let mut order = [0, 1, 2, 3, 4];
     order.sort_unstable_by_key(|&idx| actors[idx].map_or(u8::MAX, |a| a.roster));
     let mut needs = [None; 5];
@@ -118,6 +141,24 @@ pub fn plan_offball(
             continue;
         };
         needs[idx] = Some(match actor.job {
+            OffBallJob::ObserveThenFixed {
+                target,
+                observation,
+            } => {
+                if observation.own.roster == actor.roster && observation.own.side == side {
+                    let _ = policy(OffBallRequest {
+                        observation,
+                        own_intent: None,
+                    });
+                }
+                Candidate {
+                    target,
+                    priority: 0,
+                    lane: false,
+                    fixed: true,
+                    proposed: None,
+                }
+            }
             OffBallJob::Fixed(target) => Candidate {
                 target,
                 priority: 0,
@@ -241,12 +282,15 @@ fn candidate(
     let target = clamp_target(geom, xy, tempo);
     let lane = matches!(route, RollToRim | ShortRoll | Slip | GortatRoute)
         || matches!(route, Cut { .. }) && geom.is_in_paint(target.xy[0], target.xy[1], dir, 0.0);
-    let priority = match (committed, lane, route) {
-        (true, _, _) => 1,
-        (false, _, ApproachScreen { .. }) => 2,
-        (false, true, RollToRim | ShortRoll | Slip | GortatRoute) => 2,
-        (false, true, _) => 3,
-        _ => 4,
+    let priority = match (route, committed, lane) {
+        // Kernel-owned targets reserve first. A semantic Hold is the next fixed
+        // duty, before any mobile lane/cut can claim its occupied spot.
+        (Hold, _, _) => 1,
+        (_, true, _) => 2,
+        (ApproachScreen { .. }, false, _) => 3,
+        (RollToRim | ShortRoll | Slip | GortatRoute, false, true) => 3,
+        (_, false, true) => 4,
+        _ => 5,
     };
     Candidate {
         target,

@@ -4,7 +4,9 @@ use crate::decision::{
     DecisionPointId, PolicyBindingApplied, PolicyBindingSnapshot, PolicyLifecycleNotice,
     PolicySwitchError, SwitchPolicyBinding, TeamSide,
 };
-use crate::{BallState, CommandSide, EngineCursor, GamePhase, GameRecordEventPayload};
+use crate::{
+    BallState, CommandSide, EngineCursor, GamePhase, GameRecordEventPayload, IntendedOutcomeClass,
+};
 
 const MAX_PENDING_SWITCHES: usize = 64;
 
@@ -16,6 +18,7 @@ pub struct PolicyControlSnapshot {
     pub bindings: Vec<PolicyBindingSnapshot>,
     pub next_sequence: u64,
     pub pending: Vec<PendingPolicySwitchSnapshot>,
+    /// Last side notified in this period, if it has established control yet.
     pub established_control: Option<CommandSide>,
     pub control_boundary: bool,
 }
@@ -198,15 +201,47 @@ impl SimulationEngine {
         }
     }
 
+    fn committed_interception_side(&self, interceptor: u8) -> Option<CommandSide> {
+        let side = self.state.possession_side?;
+        let team = side.team_index()?;
+        let slot = usize::from(self.state.ball.owner_slot?);
+        (self.state.game_phase == GamePhase::LiveBall
+            && self.state.ball.ball_state == BallState::Held
+            && self.state.ball.last_team_control_side == Some(side)
+            && slot / 5 == team
+            && self.state.team_states[team].active_lineup_slots[slot % 5] == interceptor)
+            .then_some(side)
+    }
+
     pub(super) fn finish_policy_control_boundary(&mut self, tick: u32) {
         for event in self.current_tick_events.as_slice() {
-            let GameRecordEventPayload::PossessionEstablished {
-                possession_id,
-                side,
-                ..
-            } = event.payload
-            else {
-                continue;
+            let (possession_id, side) = match event.payload {
+                GameRecordEventPayload::PeriodStarted { .. } => {
+                    // The restart award does not establish control. Forget the old
+                    // period's side so the first actual control is reported even
+                    // when the same team gets the ball back.
+                    self.policy_last_control_side = None;
+                    self.policy_control_boundary = false;
+                    continue;
+                }
+                GameRecordEventPayload::PossessionEstablished {
+                    possession_id,
+                    side,
+                    ..
+                } => (possession_id, side),
+                GameRecordEventPayload::ShotResolved {
+                    outcome_class,
+                    blocker_roster_idx,
+                    ..
+                } if outcome_class == IntendedOutcomeClass::InterceptedLive as u8 => {
+                    // This result has no PossessionEstablished wire event. Trust the
+                    // committed live owner, not the shot outcome or restart side alone.
+                    let Some(side) = self.committed_interception_side(blocker_roster_idx) else {
+                        continue;
+                    };
+                    (self.state.possession_id, side as u8)
+                }
+                _ => continue,
             };
             let (command_side, side) = match side {
                 0 => (CommandSide::Home, TeamSide::Home),

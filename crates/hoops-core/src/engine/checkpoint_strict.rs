@@ -14,7 +14,7 @@ fn invalid() -> DecodeError {
     }
 }
 
-pub(super) fn write(state: &StrictPolicyState, out: &mut Vec<u8>) {
+pub(crate) fn write(state: &StrictPolicyState, out: &mut Vec<u8>) {
     out.extend_from_slice(TAG);
     let mask = state
         .actors
@@ -47,12 +47,37 @@ pub(super) fn write(state: &StrictPolicyState, out: &mut Vec<u8>) {
     }
 }
 
-pub(super) fn read(
+/// Write an optional strict state with an explicit presence flag, so the
+/// record is self-delimiting anywhere inside a larger payload (the intent
+/// block is not always the last thing in a slice body).
+pub(crate) fn write_opt(state: &Option<Box<StrictPolicyState>>, out: &mut Vec<u8>) {
+    state.is_some().write_canonical_le(out);
+    if let Some(state) = state {
+        write(state, out);
+    }
+}
+
+pub(crate) fn read_opt(
+    r: &mut CanonicalReader<'_>,
+) -> Result<Option<Box<StrictPolicyState>>, DecodeError> {
+    if bool::read_canonical_le(r)? {
+        read_body(r).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Legacy tail position (slice bodies up to v4): absence is "nothing follows".
+pub(crate) fn read(
     r: &mut CanonicalReader<'_>,
 ) -> Result<Option<Box<StrictPolicyState>>, DecodeError> {
     if r.remaining() == 0 {
         return Ok(None);
     }
+    read_body(r).map(Some)
+}
+
+fn read_body(r: &mut CanonicalReader<'_>) -> Result<Box<StrictPolicyState>, DecodeError> {
     if r.read_bytes(4)? != TAG {
         return Err(invalid());
     }
@@ -99,7 +124,7 @@ pub(super) fn read(
             contact_tick,
         }));
     }
-    Ok(Some(state))
+    Ok(state)
 }
 
 pub(super) fn valid_at(state: &StrictPolicyState, completed_tick: u32) -> bool {

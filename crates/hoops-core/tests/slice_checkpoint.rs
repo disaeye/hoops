@@ -139,7 +139,7 @@ fn capture_after_live_play_restores_immediate_frames_and_next_output() {
         engine.last_debug_frame.to_bytes()
     );
     assert_eq!(restored.last_hashes, engine.last_hashes);
-    assert_eq!(restored.self_coach, engine.self_coach);
+    assert_eq!(restored.intent.self_coach, engine.intent.self_coach);
     assert_eq!(
         restored.build_frames(engine.state.sim_tick),
         engine.build_frames(engine.state.sim_tick)

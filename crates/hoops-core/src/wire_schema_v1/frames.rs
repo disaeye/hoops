@@ -1,12 +1,19 @@
+pub use crate::events::{FootworkTelemetryPublic, ShotTelemetryPublic};
+
 use serde::{Deserialize, Serialize};
 
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
+
 use crate::wire_schema_v1::enums::{decode_shot_clock_opt, ROSTER_IDX_NONE};
 
 pub const PUBLIC_FRAME_BYTES: usize = 124;
+
 pub const DEBUG_FRAME_BYTES: usize = 118;
+
 pub const CHALLENGE_SNAPSHOT_BYTES: usize = 32;
+
 pub const SHOT_TELEMETRY_BYTES: usize = 20;
+
 pub const FOOTWORK_TELEMETRY_BYTES: usize = 16;
 
 /// Away-from-zero rounding helper matching §10.1.3.
@@ -544,30 +551,6 @@ impl ChallengeWindowSnapshotV1 {
     }
 }
 
-/// Fixed 20 B ShotTelemetryPublic (§10.3).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ShotTelemetryPublic {
-    pub release_tick: u32,
-    pub release_game_clock_ds: u16,
-    pub whistle_game_clock_ds: u16,
-    pub whistle_tick: u32,
-    pub flight_resolved_tick: u32,
-    pub basket_scored_tick: u32,
-}
-
-impl Default for ShotTelemetryPublic {
-    fn default() -> Self {
-        Self {
-            release_tick: 0xFFFF_FFFF,
-            release_game_clock_ds: 0xFFFF,
-            whistle_game_clock_ds: 0xFFFF,
-            whistle_tick: 0xFFFF_FFFF,
-            flight_resolved_tick: 0xFFFF_FFFF,
-            basket_scored_tick: 0xFFFF_FFFF,
-        }
-    }
-}
-
 impl ShotTelemetryPublic {
     pub fn write_le(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.release_tick.to_le_bytes());
@@ -587,36 +570,6 @@ impl ShotTelemetryPublic {
             flight_resolved_tick: u32::read_canonical_le(r)?,
             basket_scored_tick: u32::read_canonical_le(r)?,
         })
-    }
-}
-
-/// Fixed 16 B FootworkTelemetryPublic (§10.3).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FootworkTelemetryPublic {
-    pub dribble_status: u8,
-    pub pivot_foot: u8,
-    pub steps_since_gather: u8,
-    pub footwork_flags: u8,
-    pub pivot_x_mm: i16,
-    pub pivot_y_mm: i16,
-    pub gather_game_clock_ds: u16,
-    pub closely_guarded_timer_ds: u16,
-    pub gather_tick: u32,
-}
-
-impl Default for FootworkTelemetryPublic {
-    fn default() -> Self {
-        Self {
-            dribble_status: 0,
-            pivot_foot: 0,
-            steps_since_gather: 0,
-            footwork_flags: 0,
-            pivot_x_mm: i16::MIN,
-            pivot_y_mm: i16::MIN,
-            gather_game_clock_ds: 0xFFFF,
-            closely_guarded_timer_ds: 0,
-            gather_tick: 0xFFFF_FFFF,
-        }
     }
 }
 

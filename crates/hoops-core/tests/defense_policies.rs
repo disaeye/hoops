@@ -12,7 +12,7 @@ use hoops_core::*;
 fn scene(policies: MatchPolicies) -> SimulationEngine {
     let mut spec = make_init_spec(42);
     // Leave room for the defender's pre-decision movement in this fixture.
-    spec.tunables.shot_windup_params[3] = 2.0;
+    spec.tunables.physics.shot_windup_params[3] = 2.0;
     let mut e = SimulationEngine::new_with_policies(&spec, &mut NullSimSink, policies).unwrap();
     e.state.game_phase = GamePhase::LiveBall;
     e.state.possession_side = Some(CommandSide::Home);
@@ -92,7 +92,7 @@ fn fake_and_real_shot_use_the_same_motion_cue_and_release_can_be_declined() {
                 assert!(
                     req.candidates.contains(&action),
                     "{action:?} not available at {:?}: {:?}",
-                    req.observation.position_m,
+                    req.observation.player.position_m,
                     req.candidates
                 );
                 Ok(Some(action))

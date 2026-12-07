@@ -245,16 +245,73 @@ pub fn release_clears_pivot_lift(fw: &FootworkRecord) -> bool {
         && !fw.foot_touched_down_while_lifted
 }
 
+/// Score penalty for continuing a set play when the shot clock leaves no room
+/// for it. This is a strategy preference expressed as a value, never as a
+/// removal from [`legal_actions_for_holder`] (ISS-038): the action stays
+/// available and the policy decides. Returns zero once the clock is unknown or
+/// already past the threshold.
+pub fn follow_play_late_penalty(shot_clock_ds: Option<u16>, tunables: &EngineTunables) -> f64 {
+    match shot_clock_ds {
+        Some(sc) if sc <= tunables.decision.follow_play_min_shot_clock_ds => {
+            // Scale with how far past the threshold the clock already is, so a
+            // nearly expired clock outranks a merely late one without ever
+            // making the action illegal.
+            0.5 + 0.5 * f64::from(tunables.decision.follow_play_min_shot_clock_ds - sc)
+                / f64::from(tunables.decision.follow_play_min_shot_clock_ds.max(1))
+        }
+        _ => 0.0,
+    }
+}
+
+/// Kernel legality of a pump fake: it needs frontcourt geometry, must not be
+/// restricted by the live-ball 0.3 s rule, cannot be re-entered while the shot
+/// motion is already running, and must fit in the remaining clock. Whether it is
+/// a *good* fake is a strategy question and lives in [`pump_fake_gain`].
+pub fn pump_fake_is_legal(
+    in_backcourt_phase: bool,
+    live_ball_03s_restricted: bool,
+    already_pump_faking: bool,
+    clock_fits: bool,
+) -> bool {
+    !in_backcourt_phase && !live_ball_03s_restricted && !already_pump_faking && clock_fits
+}
+
+/// Strategy value of a pump fake relative to simply holding. A fake that can sell
+/// — in shooting range, feet set enough to shoot, a defender close enough and
+/// still grounded — is worth taking and scores zero here, because the existing
+/// shot-motion value already carries its upside. A fake that cannot sell stays
+/// legal and is scored down instead of being removed from the legal set, which is
+/// what keeps strategy preference out of [`legal_actions_for_holder`] and out of
+/// the kernel's legality filter (ISS-038).
+pub fn pump_fake_gain(
+    dist_rim_m: f64,
+    feet_set_ticks: u8,
+    nearest_defender_m: Option<f64>,
+    defender_airborne: bool,
+    tunables: &EngineTunables,
+) -> f64 {
+    const RANGE_M: f64 = 8.0;
+    const SET_FEET_CAP: f64 = 24.0;
+    let reach = tunables.physics.shot_windup_params[3].max(1.0e-6);
+    let out_of_range = ((dist_rim_m - RANGE_M) / RANGE_M).clamp(0.0, 1.0);
+    let no_contest = nearest_defender_m.map_or(1.0, |d| ((d - reach) / reach).clamp(0.0, 1.0));
+    let unset = (f64::from(feet_set_ticks.min(24)) / SET_FEET_CAP - 0.5).clamp(0.0, 0.5) * 2.0;
+    let airborne = if defender_airborne { 1.0 } else { 0.0 };
+    let unhelpful = out_of_range.max(no_contest).max(unset).max(airborne);
+    -0.30 * unhelpful
+}
+
 /// Legal action mask from `FootworkRecord` (§6.1.1).
+///
+/// This is rule eligibility plus physical feasibility only: footwork state,
+/// in-flight mutual exclusion and whether an active play exists to follow.
+/// Strategy preferences (endgame win-probability mode, score margin, remaining
+/// shot clock) are deliberately absent — they belong to the policy's scoring,
+/// not to what the rules allow (ISS-038).
 pub fn legal_actions_for_holder(
     fw: &FootworkRecord,
     active_teammates: &[(u8, u8)], // (slot, canonical_actor_id)
     has_active_play: bool,
-    shot_clock_ds: Option<u16>,
-    tunables: &EngineTunables,
-    endgame_wp_mode: bool,
-    score_diff: i32,
-    shot_clock_rem_10us: Option<u32>,
 ) -> CandidateActions {
     let mut out = CandidateActions::default();
     let can_pivot = fw.pivot_foot != PivotFoot::LockedBothFeetAfterStep1JumpStop
@@ -287,13 +344,9 @@ pub fn legal_actions_for_holder(
         return out;
     }
 
-    let hold_allowed_by_sc = match shot_clock_rem_10us {
-        Some(sc_u) if endgame_wp_mode => {
-            sc_u > (tunables.hold_min_shot_clock_ds as u32) * SUB_DS_UNITS
-        }
-        _ => true,
-    };
-
+    // Rule eligibility and physical feasibility only. Strategy preferences — the
+    // endgame win-probability mode, the score margin and how much shot clock is
+    // left — belong to the policy's scoring, not to this mask (ISS-038).
     match fw.dribble_status {
         DribbleStatus::None => {}
         DribbleStatus::LiveTripleThreat => {
@@ -312,15 +365,10 @@ pub fn legal_actions_for_holder(
                 out.push(CandidateAction::Pivot { dir_idx: 0 });
                 out.push(CandidateAction::Pivot { dir_idx: 1 });
             }
-            if has_active_play
-                && shot_clock_ds.is_none_or(|sc| sc > tunables.follow_play_min_shot_clock_ds)
-                && !(endgame_wp_mode && score_diff > 0 && shot_clock_ds.is_none())
-            {
+            if has_active_play {
                 out.push(CandidateAction::FollowPlay);
             }
-            if hold_allowed_by_sc {
-                out.push(CandidateAction::Hold);
-            }
+            out.push(CandidateAction::Hold);
         }
         DribbleStatus::Dribbling => {
             out.push(CandidateAction::Shoot);
@@ -333,15 +381,10 @@ pub fn legal_actions_for_holder(
             for corridor in 0..4 {
                 out.push(CandidateAction::Drive { corridor });
             }
-            if has_active_play
-                && shot_clock_ds.is_none_or(|sc| sc > tunables.follow_play_min_shot_clock_ds)
-                && !(endgame_wp_mode && score_diff > 0 && shot_clock_ds.is_none())
-            {
+            if has_active_play {
                 out.push(CandidateAction::FollowPlay);
             }
-            if hold_allowed_by_sc {
-                out.push(CandidateAction::Hold);
-            }
+            out.push(CandidateAction::Hold);
         }
         DribbleStatus::Gathered => {
             out.push(CandidateAction::Shoot);
@@ -355,9 +398,7 @@ pub fn legal_actions_for_holder(
                 out.push(CandidateAction::Pivot { dir_idx: 0 });
                 out.push(CandidateAction::Pivot { dir_idx: 1 });
             }
-            if hold_allowed_by_sc {
-                out.push(CandidateAction::Hold);
-            }
+            out.push(CandidateAction::Hold);
         }
         DribbleStatus::AirborneWithBall => {
             out.push(CandidateAction::Shoot);
@@ -751,14 +792,14 @@ pub fn compute_help_triangle(
     let d_dist = ((r_outer - r_ball) / (r_outer - r_inner).max(0.1)).clamp(0.0, 1.0);
 
     let v_toward = (ball_vel_xy.0 * ux + ball_vel_xy.1 * uy).max(0.0);
-    let d_vel = (v_toward / tunables.d_pen_norm_speed_m_s.max(0.5)).clamp(0.0, 1.0);
+    let d_vel = (v_toward / tunables.decision.d_pen_norm_speed_m_s.max(0.5)).clamp(0.0, 1.0);
 
-    let [b0, b1, b2, b3] = tunables.b_beat_params;
+    let [b0, b1, b2, b3] = tunables.decision.b_beat_params;
     let b_beat = (((r_on_def - r_ball) + b0) / b1.max(0.05))
         .max((s_lat - b2) / b3.max(0.05))
         .clamp(0.0, 1.0);
 
-    let w = tunables.d_pen_weights;
+    let w = tunables.decision.d_pen_weights;
     let d_pen = (w[0] * d_dist
         + w[1] * b_beat * (w[2] + w[3] * d_vel)
         + w[4] * d_dist * (w[5] * d_vel + w[6] * b_beat))
@@ -766,7 +807,7 @@ pub fn compute_help_triangle(
 
     let h_shrink = (help_shrink_level as f64) / 100.0;
     let t_3pt = (0.5 * (weak_shooter_three as f64) + 0.5 * (weak_shooter_catch as f64)) / 99.0;
-    let a = tunables.lambda_help_params;
+    let a = tunables.decision.lambda_help_params;
     let threat = a[4] - a[5] * t_3pt;
     // The resting gap (no penetration) follows the same threat curve as the help
     // term, normalised at an average shooter: an elite one (t ≈ 0.9) is guarded
@@ -829,35 +870,37 @@ pub fn evaluate_v_wp(
         0.0
     } else if is_03s_restricted {
         let abs_diff = libm::fabs(delta_s);
-        if abs_diff < (tunables.wp_alpha_first_03s_max_abs_diff as f64) {
-            tunables.wp_alpha_first_03s_scale
+        if abs_diff < (tunables.decision.wp_alpha_first_03s_max_abs_diff as f64) {
+            tunables.decision.wp_alpha_first_03s_scale
         } else {
             0.0
         }
     } else {
-        let [ramp, floor] = tunables.wp_alpha_first_ramp_ds_and_floor;
+        let [ramp, floor] = tunables.decision.wp_alpha_first_ramp_ds_and_floor;
         (t_rem_ds / ramp.max(1.0)).clamp(floor, 1.0)
     };
 
-    let mu_first = alpha_first * tunables.wp_first_poss_ev;
+    let mu_first = alpha_first * tunables.decision.wp_first_poss_ev;
     let sigma2_first = if hold_clock_kill {
-        let [kramp, kfloor] = tunables.wp_kill_var_ramp_ds_and_floor;
-        tunables.wp_floor_var * (t_rem_ds / kramp.max(1.0)).clamp(kfloor, 1.0)
+        let [kramp, kfloor] = tunables.decision.wp_kill_var_ramp_ds_and_floor;
+        tunables.decision.wp_floor_var * (t_rem_ds / kramp.max(1.0)).clamp(kfloor, 1.0)
     } else {
-        alpha_first * tunables.wp_first_poss_var
+        alpha_first * tunables.decision.wp_first_poss_var
     };
 
     let n_pairs = if hold_clock_kill {
         0.0
     } else {
-        ((t_rem_ds - t_rem_ds.min(tunables.wp_avg_poss_ds))
-            / (2.0 * tunables.wp_avg_poss_ds.max(1.0)))
+        ((t_rem_ds - t_rem_ds.min(tunables.decision.wp_avg_poss_ds))
+            / (2.0 * tunables.decision.wp_avg_poss_ds.max(1.0)))
         .max(0.0)
     };
 
     let mu_net = delta_s + s_owner * mu_first;
-    let sigma_tot =
-        libm::sqrt((n_pairs * tunables.wp_pair_variance + sigma2_first).max(tunables.wp_floor_var));
+    let sigma_tot = libm::sqrt(
+        (n_pairs * tunables.decision.wp_pair_variance + sigma2_first)
+            .max(tunables.decision.wp_floor_var),
+    );
     let z = -mu_net / (core::f64::consts::SQRT_2 * sigma_tot);
     (0.5 * libm::erfc(z)).clamp(0.0, 1.0)
 }
@@ -1181,10 +1224,101 @@ pub fn evaluate_wp_shoot(
         .clamp(0.0, 1.0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WpPassInput {
+    pub flight_ds: u16,
+    pub distance_m: f64,
+    pub p_clean_intercept: f64,
+    pub p_bobble: f64,
+    pub p_catch_loss: f64,
+    pub receiver_steal_per_ds: f64,
+    pub return_cost_points: f64,
+    pub receiver_shot_wp: Option<f64>,
+    pub backcourt_phase: bool,
+}
+
+/// Evaluate a live pass as a possession transition rather than valuing it as a
+/// nearly risk-free hold. The receiver's visible shot opportunity competes with
+/// a post-catch hold; route/catch failure branches to opponent control or a live
+/// loose-ball scramble. Pass travel consumes both clocks and repeat-return cost
+/// is expressed as expected score margin, not an arbitrary WP percentage.
+pub fn evaluate_wp_pass(ctx: &EndgameWpContext<'_>, input: WpPassInput) -> f64 {
+    let repeat_penalty = if input.return_cost_points > 0.0 {
+        input.return_cost_points.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut after = *ctx;
+    let flight_units = u32::from(input.flight_ds) * SUB_DS_UNITS;
+    after.gc_rem_10us = after.gc_rem_10us.saturating_sub(flight_units);
+    after.sc_rem_10us = after
+        .sc_rem_10us
+        .map(|remaining| remaining.saturating_sub(flight_units));
+    after.delta_s -= 0.05 + 0.008 * input.distance_m.max(0.0) + input.return_cost_points.max(0.0);
+    if input.backcourt_phase {
+        after.delta_s -= 0.45;
+    }
+    after.lambda_steal_per_ds = input.receiver_steal_per_ds.max(0.0);
+
+    let wp_hold_after = evaluate_wp_hold(&after).unwrap_or_else(|| {
+        let shot_clock_expired_before_game = after
+            .sc_rem_10us
+            .is_some_and(|sc| sc == 0 && sc < after.gc_rem_10us);
+        evaluate_v_wp(
+            after.delta_s,
+            ceil_10us_to_ds(after.gc_rem_10us),
+            if shot_clock_expired_before_game {
+                WpOwner::OppTeam
+            } else {
+                WpOwner::SelfTeam
+            },
+            after.sc_rem_10us.is_none_or(|sc| sc <= 240 * SUB_DS_UNITS),
+            false,
+            after.ruleset,
+            after.tunables,
+        )
+    });
+    let wp_catch = input.receiver_shot_wp.unwrap_or(wp_hold_after);
+    let remaining_ds = ceil_10us_to_ds(after.gc_rem_10us);
+    let wp_self = evaluate_v_wp(
+        after.delta_s,
+        remaining_ds,
+        WpOwner::SelfTeam,
+        after.sc_rem_10us.is_none_or(|sc| sc <= 240 * SUB_DS_UNITS),
+        false,
+        after.ruleset,
+        after.tunables,
+    );
+    let wp_opp = evaluate_v_wp(
+        after.delta_s,
+        remaining_ds,
+        WpOwner::OppTeam,
+        after.sc_rem_10us.is_none_or(|sc| sc <= 240 * SUB_DS_UNITS),
+        false,
+        after.ruleset,
+        after.tunables,
+    );
+    let wp_scramble = 0.5 * (wp_self + wp_opp);
+    let shot_clock_expired_before_game = after
+        .sc_rem_10us
+        .is_some_and(|sc| sc == 0 && sc < after.gc_rem_10us);
+
+    let p_clean = input.p_clean_intercept.clamp(0.0, 1.0);
+    let p_bobble = (1.0 - p_clean) * input.p_bobble.clamp(0.0, 1.0);
+    let p_after_bobble = 1.0 - p_clean - p_bobble;
+    let p_catch_loss = p_after_bobble * input.p_catch_loss.clamp(0.0, 1.0);
+    let p_catch = p_after_bobble - p_catch_loss;
+    let value = p_catch * wp_catch + p_clean * wp_opp + (p_bobble + p_catch_loss) * wp_scramble;
+    if shot_clock_expired_before_game {
+        return wp_opp;
+    }
+    (value * repeat_penalty).clamp(0.0, 1.0)
+}
+
 /// Evaluate `WP(Hold)` using exact `10 µs` window and competing risks (§6.1.3).
 pub fn evaluate_wp_hold(ctx: &EndgameWpContext<'_>) -> Option<f64> {
-    let hold_min_sc_10us = (ctx.tunables.hold_min_shot_clock_ds as u32) * SUB_DS_UNITS;
-    let hold_horizon_10us = (ctx.tunables.hold_eval_horizon_ds as u32) * SUB_DS_UNITS;
+    let hold_min_sc_10us = (ctx.tunables.decision.hold_min_shot_clock_ds as u32) * SUB_DS_UNITS;
+    let hold_horizon_10us = (ctx.tunables.decision.hold_eval_horizon_ds as u32) * SUB_DS_UNITS;
 
     let delta_u_hold = match ctx.sc_rem_10us {
         None => hold_horizon_10us.min(ctx.gc_rem_10us),
@@ -1243,7 +1377,7 @@ pub struct EpvEvaluator<'a> {
 
 impl<'a> EpvEvaluator<'a> {
     pub fn epv_ft(&self, p_ft: f64, p_orb_ft: f64, n_ft: u8) -> f64 {
-        (n_ft as f64) * p_ft + (1.0 - p_ft) * p_orb_ft * self.tunables.epv_putback
+        (n_ft as f64) * p_ft + (1.0 - p_ft) * p_orb_ft * self.tunables.decision.epv_putback
     }
 
     pub fn epv_shoot_at(
@@ -1302,8 +1436,8 @@ impl<'a> EpvEvaluator<'a> {
         let base_epv = probs.p_clean_make * v_pts
             + probs.p_and1 * (v_pts + e_ft_1)
             + probs.p_foul_miss * e_ft_v
-            + probs.p_clean_miss * p_orb * self.tunables.epv_putback
-            - probs.p_blk_tov * self.tunables.epv_opp_transition;
+            + probs.p_clean_miss * p_orb * self.tunables.decision.epv_putback
+            - probs.p_blk_tov * self.tunables.decision.epv_opp_transition;
 
         // Suppress unrealistic backcourt heaves unless end-of-clock desperation (<= 2.5s)
         if (x_m * self.attack_dir) < -0.5 && self.shot_clock_ds.is_none_or(|sc| sc > 25) {
@@ -1355,8 +1489,8 @@ impl<'a> EpvEvaluator<'a> {
 
         if d == 0 {
             return p_survive * shoot_val
-                - p_steal_drive * self.tunables.epv_opp_transition
-                - p_charge * self.tunables.epv_opp_halfcourt;
+                - p_steal_drive * self.tunables.decision.epv_opp_transition
+                - p_charge * self.tunables.decision.epv_opp_halfcourt;
         }
 
         let w_fin = if corridor <= 1 { 0.68 } else { 0.80 };
@@ -1377,8 +1511,8 @@ impl<'a> EpvEvaluator<'a> {
             }
         }
         p_survive * (w_fin * shoot_val + (1.0 - w_fin) * best_pass)
-            - p_steal_drive * self.tunables.epv_opp_transition
-            - p_charge * self.tunables.epv_opp_halfcourt
+            - p_steal_drive * self.tunables.decision.epv_opp_transition
+            - p_charge * self.tunables.decision.epv_opp_halfcourt
     }
 
     pub fn epv_drive(
@@ -1430,7 +1564,7 @@ impl<'a> EpvEvaluator<'a> {
         if d == 2 {
             let pass_ds = (pass_dist / 1.4).round() as u16;
             let rem_ok = self.shot_clock_ds.is_none_or(|sc| {
-                sc.saturating_sub(pass_ds) >= self.tunables.epv_extra_pass_min_rem_shot_ds
+                sc.saturating_sub(pass_ds) >= self.tunables.decision.epv_extra_pass_min_rem_shot_ds
             });
             if rem_ok {
                 for k in 0..off_team.len() {
@@ -1442,9 +1576,9 @@ impl<'a> EpvEvaluator<'a> {
                     let shoot_k =
                         self.epv_shoot_at(k_snap, kx, ky, c_k, 68.0, 62.0, 0.0, 0.0, 0.24, 0.14);
                     let drive_k = self.epv_drive(k, 0, 0, off_team, def_c_geom_fn);
-                    let extra = self.tunables.epv_gamma_extra
+                    let extra = self.tunables.decision.epv_gamma_extra
                         * ((1.0 - p_int * 0.5) * (1.0 - p_bob * 0.5) * shoot_k.max(drive_k)
-                            - p_int * 0.5 * self.tunables.epv_opp_transition);
+                            - p_int * 0.5 * self.tunables.decision.epv_opp_transition);
                     if extra > catch_val {
                         catch_val = extra;
                     }
@@ -1453,21 +1587,21 @@ impl<'a> EpvEvaluator<'a> {
         }
         let pass_friction = 0.05 + 0.008 * pass_dist;
         ((1.0 - p_int) * (1.0 - p_bob) * catch_val
-            - p_int * self.tunables.epv_opp_transition
+            - p_int * self.tunables.decision.epv_opp_transition
             - pass_friction)
             .max(0.0)
     }
 
     pub fn epv_hold(&self, p_steal_per_ds: f64) -> f64 {
-        let horizon_ds = self.tunables.epv_hold_horizon_ds as f64;
+        let horizon_ds = self.tunables.decision.epv_hold_horizon_ds as f64;
         let p_steal = 1.0 - libm::exp(-p_steal_per_ds * horizon_ds);
-        let [c0, c1, c2] = self.tunables.epv_hold_clock_params;
+        let [c0, c1, c2] = self.tunables.decision.epv_hold_clock_params;
         let gamma_clk = match self.shot_clock_ds {
             None => 1.0,
             Some(sc) => (((sc as f64) - c0) / c1.max(1.0)).clamp(c2, 1.0),
         };
-        (1.0 - p_steal) * gamma_clk * self.tunables.epv_halfcourt_base
-            - p_steal * self.tunables.epv_opp_transition
+        (1.0 - p_steal) * gamma_clk * self.tunables.decision.epv_halfcourt_base
+            - p_steal * self.tunables.decision.epv_opp_transition
     }
 }
 
@@ -1663,7 +1797,7 @@ pub fn evaluate_spacing_potential_field(
     geom: &CourtGeometry,
     tunables: &EngineTunables,
 ) -> (f64, f64) {
-    let [w_rep, d_safe, w_epv, w_def, w_lane] = tunables.spacing_field_params;
+    let [w_rep, d_safe, w_epv, w_def, w_lane] = tunables.decision.spacing_field_params;
     let bounds = geom.inbounds_nav_bounds(0.85);
     let rim_xy = geom.rim_xy(attack_dir);
     let t3 = (0.5 * f64::from(actor_snap.attributes[AttrIdx::ThreePoint])
@@ -1889,6 +2023,121 @@ pub fn compute_offball_screen_read(
 }
 
 #[cfg(test)]
+mod wp_pass_tests {
+    use super::*;
+
+    #[test]
+    fn pass_value_responds_to_score_margin_clock_pressure_and_actual_receiver_look() {
+        let rules = RuleSet::nba_default();
+        let tunables = EngineTunables::default();
+        let make = |score: f64, game_ds: u32, shot_ds: u32, pressure: f64, shot_wp: f64| {
+            let ctx = EndgameWpContext {
+                delta_s: score,
+                gc_rem_10us: game_ds * SUB_DS_UNITS,
+                sc_rem_10us: Some(shot_ds * SUB_DS_UNITS),
+                is_deadball_restart: false,
+                opp_in_bonus_on_next_foul: false,
+                intentional_foul_policy: IntentionalFoulPolicy::Disabled,
+                lambda_steal_per_ds: 0.0,
+                lambda_foul_per_ds: 0.0,
+                p_ft: 0.75,
+                p_orb: 0.24,
+                p_orb_ft: 0.14,
+                ruleset: &rules,
+                tunables: &tunables,
+            };
+            evaluate_wp_pass(
+                &ctx,
+                WpPassInput {
+                    flight_ds: 12,
+                    distance_m: 5.0,
+                    p_clean_intercept: pressure * 0.08,
+                    p_bobble: pressure * 0.1,
+                    p_catch_loss: pressure * 0.08,
+                    receiver_steal_per_ds: pressure * 0.001,
+                    return_cost_points: 0.0,
+                    receiver_shot_wp: (shot_wp >= 0.0).then_some(shot_wp),
+                    backcourt_phase: false,
+                },
+            )
+        };
+        let baseline = make(-1.0, 300, 300, 0.0, -1.0);
+        let trailing = make(-2.0, 300, 300, 0.0, -1.0);
+        let late_shot = make(-1.0, 300, 12, 0.0, -1.0);
+        let short_game = make(-1.0, 5, 300, 0.0, -1.0);
+        let trapped = make(-1.0, 300, 300, 0.8, -1.0);
+        let bad_look = make(-1.0, 300, 300, 0.0, 0.10);
+        assert_ne!(
+            baseline.to_bits(),
+            trailing.to_bits(),
+            "score margin changes possession value"
+        );
+        assert_ne!(
+            baseline.to_bits(),
+            late_shot.to_bits(),
+            "the shot clock is consumed by a pass: baseline={baseline} late={late_shot}"
+        );
+        assert_ne!(
+            baseline.to_bits(),
+            short_game.to_bits(),
+            "the game clock is consumed by a pass: baseline={baseline} short={short_game}"
+        );
+        assert!(
+            baseline > trapped,
+            "observable pressure increases interception/bobble/catch-loss cost"
+        );
+        assert!(
+            baseline > bad_look,
+            "an inferior receiver shot look lowers the pass value: good={baseline} bad={bad_look}"
+        );
+    }
+
+    #[test]
+    fn a_recent_return_pass_is_scored_below_an_otherwise_identical_outlet() {
+        let rules = RuleSet::nba_default();
+        let tunables = EngineTunables::default();
+        let ctx = EndgameWpContext {
+            delta_s: 1.0,
+            gc_rem_10us: 100 * SUB_DS_UNITS,
+            sc_rem_10us: Some(100 * SUB_DS_UNITS),
+            is_deadball_restart: false,
+            opp_in_bonus_on_next_foul: false,
+            intentional_foul_policy: IntentionalFoulPolicy::Disabled,
+            lambda_steal_per_ds: 0.0,
+            lambda_foul_per_ds: 0.0,
+            p_ft: 0.75,
+            p_orb: 0.24,
+            p_orb_ft: 0.14,
+            ruleset: &rules,
+            tunables: &tunables,
+        };
+        let input = WpPassInput {
+            flight_ds: 4,
+            distance_m: 5.0,
+            p_clean_intercept: 0.0,
+            p_bobble: 0.0,
+            p_catch_loss: 0.0,
+            receiver_steal_per_ds: 0.0,
+            return_cost_points: 0.0,
+            // The receiver holds after catching: the repeat-return cost is an
+            // expected-margin penalty on that continuation, not a rewrite of a
+            // shot the caller evaluates in its own (already adjusted) context.
+            receiver_shot_wp: None,
+            backcourt_phase: false,
+        };
+        let normal = evaluate_wp_pass(&ctx, input);
+        let returned = evaluate_wp_pass(
+            &ctx,
+            WpPassInput {
+                return_cost_points: 1.0,
+                ..input
+            },
+        );
+        assert!(returned < normal, "a quick return pays an opportunity cost");
+    }
+}
+
+#[cfg(test)]
 mod help_triangle_tests {
     use super::*;
 
@@ -1898,7 +2147,7 @@ mod help_triangle_tests {
         let geom = CourtGeometry::from_rules(&rules.court);
         let tunables = EngineTunables::default();
         let rim_xy = geom.rim_xy(1.0);
-        let [a0, a1, a2, a3, a4, a5, lo, hi] = tunables.lambda_help_params;
+        let [a0, a1, a2, a3, a4, a5, lo, hi] = tunables.decision.lambda_help_params;
         // `(d_pen, λ)` for the weak-side man at the right corner.
         let run = |three: u8, catch: u8, ball: (f64, f64), on_def: (f64, f64), vel: (f64, f64)| {
             let (d_pen, l, _) = compute_help_triangle(

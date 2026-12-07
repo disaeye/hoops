@@ -119,6 +119,8 @@ impl DefensePlaybooks {
 
 /// 单拍防守协调结果：字段只在防守模块内使用，对外只暴露场上可观测量
 pub(super) struct DefenseCoordination {
+    #[cfg(test)]
+    pub(crate) probe: DefenseResponsibilityProbe,
     plan_index: Option<usize>,
     zone_roles: [u8; 5],
     base_scheme: u8,
@@ -130,6 +132,15 @@ pub(super) struct DefenseCoordination {
     per_opp_sag_target: Option<usize>,
     per_opp_sag_strength: f64,
     on_ball_def_xy: (f64, f64),
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DefenseResponsibilityProbe {
+    pub low_man: Option<u8>,
+    pub double_team: Option<u8>,
+    pub zone_roles: [u8; 5],
+    pub matchups: [u8; 5],
 }
 
 impl DefenseCoordination {
@@ -1516,6 +1527,10 @@ impl SimulationEngine {
         let choices = self.accept_policy::<decision::CoordinateDefense>(def_idx, proposed);
         let double_team_def_pos = choices.and_then(|c| c.double_team).map(usize::from);
         let per_opp_sag_target = choices.and_then(|c| c.sag_target).map(usize::from);
+        #[cfg(test)]
+        let low_man_probe = low_man_def_pos.map(|slot| slot as u8);
+        #[cfg(test)]
+        let double_team_probe = double_team_def_pos.map(|slot| slot as u8);
         let zone_roles = if gp_base_scheme == 3 && in_frontcourt {
             let legacy_roles = self.zone_role_map(def_idx);
             let proposed = decision::decide_without_rng(
@@ -1547,6 +1562,13 @@ impl SimulationEngine {
             [0, 1, 2, 3, 4]
         };
         DefenseCoordination {
+            #[cfg(test)]
+            probe: DefenseResponsibilityProbe {
+                low_man: low_man_probe,
+                double_team: double_team_probe,
+                zone_roles,
+                matchups: self.state.defense_plans[def_idx].matchups,
+            },
             zone_roles,
             plan_index: gp_idx_opt,
             base_scheme: gp_base_scheme,

@@ -24,7 +24,7 @@ fn loose_pass_scene(
         prior_offense: CommandSide::Home,
         passer_roster_idx: passer,
     });
-    engine.loose_pass_target_roster = Some(passer + 1);
+    engine.intent.loose_pass_target = Some(passer + 1);
     engine.state.possession_side = Some(CommandSide::Home);
     engine.state.possession_id = 7;
     engine.state.q1_game_clock_ever_started = true;
@@ -90,6 +90,59 @@ fn event_counts(sink: &VecSimSink, passer: u8, recoverer: u8) -> (usize, usize) 
 }
 
 #[test]
+fn an_unreachable_pass_endpoint_remains_an_unowned_passer_last_touch_scramble() {
+    let (mut engine, mut sink) = loose_pass_scene(0, 1, 0);
+    let passer = engine.state.team_states[0].active_lineup_slots[0];
+    let receiver = engine.state.team_states[0].active_lineup_slots[1];
+    engine.state.ball.pass_ctx = Some(PassFlightContext {
+        passer_slot: 0,
+        target_slot: 1,
+        pass_kind: PassKind::Chest as u8,
+        is_extra_pass: false,
+        ticks_elapsed: 0,
+        total_flight_ticks: 1,
+        start_pos_m: [0.0, 0.0, 1.25],
+        target_pos_m: [12.0, 0.0, 2.8],
+        intercepted_by: None,
+        will_bobble: false,
+    });
+    engine.state.game_phase = GamePhase::LiveBall;
+    engine.state.ball.ball_state = BallState::PassFlight;
+    engine.state.ball.owner_slot = None;
+    engine.state.ball.last_touched_by_slot = Some(0);
+    engine.state.ball.position_m = [0.0, 0.0, 1.25];
+    engine.state.ball.velocity_m_s = [0.0; 3];
+    engine.state.players[usize::from(receiver)].x_m = -8.0;
+    engine.state.players[usize::from(receiver)].y_m = 8.0;
+    engine.state.players[usize::from(receiver)].z_m = 0.0;
+    engine.state.players[usize::from(receiver)].vx_m_s = 0.0;
+    engine.state.players[usize::from(receiver)].vy_m_s = 0.0;
+
+    assert!(matches!(
+        engine.step(&mut sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert_eq!(engine.state.game_phase, GamePhase::ReboundScramble);
+    assert_eq!(engine.state.ball.ball_state, BallState::Loose);
+    assert_eq!(engine.state.ball.owner_slot, None);
+    assert_eq!(engine.state.ball.last_touched_by_slot, Some(0));
+    assert_eq!(engine.state.possession_side, Some(CommandSide::Home));
+    assert!(!sink.events.iter().any(|event| matches!(
+        event.payload,
+        GameRecordEventPayload::PassIntercepted { .. }
+            | GameRecordEventPayload::TurnoverCommitted { .. }
+            | GameRecordEventPayload::PossessionEstablished { .. }
+    )));
+    assert_eq!(
+        engine.state.scramble_origin,
+        Some(ScrambleOrigin::FromLoosePass {
+            prior_offense: CommandSide::Home,
+            passer_roster_idx: passer
+        })
+    );
+}
+
+#[test]
 fn a_loose_pass_recovered_by_its_target_completes_the_pass_without_a_new_possession() {
     let (mut engine, mut sink) = loose_pass_scene(0, 1, 0);
     for _ in 0..6 {
@@ -111,7 +164,7 @@ fn a_loose_pass_recovered_by_its_target_completes_the_pass_without_a_new_possess
         established, 0,
         "no PossessionEstablished inside the same possession"
     );
-    assert_eq!(engine.loose_pass_target_roster, None, "scratch is cleared");
+    assert_eq!(engine.intent.loose_pass_target, None, "scratch is cleared");
 }
 
 #[test]
@@ -133,6 +186,69 @@ fn a_loose_pass_recovered_by_another_teammate_is_neither_a_pass_nor_a_new_posses
     let (completed, established) = event_counts(&sink, 0, 2);
     assert_eq!(completed, 0, "not the pass target");
     assert_eq!(established, 0);
+}
+
+#[test]
+fn a_loose_pass_going_out_before_control_is_charged_to_the_last_touch_not_a_steal() {
+    let (mut engine, mut sink) = loose_pass_scene(0, 1, 0);
+    let passer = engine.state.team_states[0].active_lineup_slots[0];
+    engine.state.scramble_origin = Some(ScrambleOrigin::FromLoosePass {
+        prior_offense: CommandSide::Home,
+        passer_roster_idx: passer,
+    });
+    engine.state.scramble_ticks = 8;
+    engine.state.ball.position_m = [0.0, engine.geom.half_width_m - 0.08, 0.11];
+    engine.state.ball.velocity_m_s = [0.0, 1.2, -0.4];
+    engine.state.ball.last_touched_by_slot = Some(0);
+    engine.state.ball.ball_state = BallState::Loose;
+    engine.state.ball.owner_slot = None;
+    for team_idx in 0..2 {
+        for (slot, roster) in engine.state.team_states[team_idx]
+            .active_lineup_slots
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            let player = &mut engine.state.players[usize::from(roster)];
+            player.x_m = -8.0 - slot as f64;
+            player.y_m = if team_idx == 0 { -5.0 } else { 5.0 };
+            player.vx_m_s = 0.0;
+            player.vy_m_s = 0.0;
+            player.vz_m_s = 0.0;
+            player.z_m = 0.0;
+        }
+    }
+
+    let status = engine.step(&mut sink);
+    assert!(
+        matches!(
+            status,
+            StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
+        ),
+        "the loose ball going out should stop at an OOB ruling window, got {status:?}"
+    );
+    assert_eq!(engine.state.game_phase, GamePhase::WhistlePendingCommit);
+    let ruling = engine
+        .state
+        .active_pending_ruling
+        .as_ref()
+        .expect("OOB ruling");
+    assert_eq!(ruling.perceived_call.rule_code, RuleCode::VIO_OOB);
+    assert_eq!(ruling.perceived_call.offending_side, CommandSide::Home);
+    assert_eq!(ruling.perceived_call.offender_roster_idx, passer);
+    assert!(sink.events.iter().any(|event| matches!(
+        event.payload,
+        GameRecordEventPayload::ViolationTriggered { offender_roster_idx, team_side, rule_code, .. }
+            if offender_roster_idx == passer && team_side == 0 && rule_code == RuleCode::VIO_OOB as u16
+    )));
+    assert!(!sink.events.iter().any(|event| matches!(
+        event.payload,
+        GameRecordEventPayload::ReboundSecured { .. }
+            | GameRecordEventPayload::TurnoverCommitted {
+                is_live_steal: 1,
+                ..
+            }
+    )));
 }
 
 #[test]

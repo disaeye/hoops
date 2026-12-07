@@ -22,11 +22,14 @@ pub enum ScreenStage {
 }
 
 /// Only confirmed own actions or felt contact, not the team's hidden screen
-/// classifier. Contact must involve this actor as the screener.
+/// classifier. Contact must involve this actor as the screener. `forced_exit`
+/// is an execution fact supplied by the kernel (for example, a paint exit),
+/// not a strategy hint.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OwnScreenFacts {
     pub planted: bool,
     pub felt_contact: bool,
+    pub forced_exit: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -137,6 +140,7 @@ impl ScreenProgress {
                                 | OffBallRoute::ShortRoll
                                 | OffBallRoute::PopOut
                                 | OffBallRoute::Slip
+                                | OffBallRoute::GortatRoute
                         )
                     )
                 } else {
@@ -230,6 +234,18 @@ impl ScreenProgress {
                 .count()
         };
 
+        // A rule or execution-owned exit must end the current planted/engaged
+        // state. Keep the assignment so a later tick can retry the screen after
+        // the forced route is complete; do not turn the exit into a strategy
+        // release event or consume the same release twice.
+        if facts.forced_exit && active.stage != ScreenStage::Released {
+            active.stage = ScreenStage::Approaching;
+            active.release_route = None;
+            return Some(ScreenDirective::Move(OffBallRoute::ApproachScreen {
+                anchor_m,
+            }));
+        }
+
         let directive = match active.stage {
             ScreenStage::Approaching => {
                 let [vx, vy, vz] = view.own.velocity_m_s;
@@ -238,7 +254,14 @@ impl ScreenProgress {
                     && vz <= 0.0
                     && libm::hypot(vx, vy) <= PLANT_SPEED_M_S;
                 if at_anchor && facts.planted {
-                    active.stage = ScreenStage::Planted;
+                    // A contact observed on the same tick that confirms the
+                    // actor planted is a valid first contact. Consume it here
+                    // instead of waiting for a later tick and losing the cue.
+                    active.stage = if facts.felt_contact {
+                        ScreenStage::Engaged
+                    } else {
+                        ScreenStage::Planted
+                    };
                     ScreenDirective::Hold
                 } else if approach_distance > PLANT_RADIUS_M && pressure(anchor_m) == 2 {
                     release(active, OffBallRoute::Slip)
@@ -252,14 +275,28 @@ impl ScreenProgress {
                 let used = crossing.is_some_and(|(before, now)| {
                     now <= USE_RADIUS_M && before - now >= 0.10 && before - now <= MAX_SEEN_STEP_M
                 });
-                if facts.planted && (facts.felt_contact || used) {
-                    active.stage = ScreenStage::Engaged;
-                } else if !facts.planted {
+                if !facts.planted {
                     active.stage = ScreenStage::Approaching;
+                    active.release_route = None;
+                    ScreenDirective::Move(OffBallRoute::ApproachScreen { anchor_m })
+                } else {
+                    if facts.felt_contact || used {
+                        active.stage = ScreenStage::Engaged;
+                    }
+                    ScreenDirective::Hold
                 }
-                ScreenDirective::Hold
             }
             ScreenStage::Engaged => {
+                // Losing the planted state invalidates the old engagement. The
+                // same assignment may approach and plant again, but it cannot
+                // remain Engaged while the actor is no longer set.
+                if !facts.planted {
+                    active.stage = ScreenStage::Approaching;
+                    active.release_route = None;
+                    return Some(ScreenDirective::Move(OffBallRoute::ApproachScreen {
+                        anchor_m,
+                    }));
+                }
                 let cleared = crossing.is_some_and(|(before, now)| {
                     before < CLEAR_RADIUS_M
                         && now >= CLEAR_RADIUS_M
@@ -267,11 +304,10 @@ impl ScreenProgress {
                 });
                 if let Some(cue) = beneficiary_cue.filter(|_| cleared) {
                     let [bx, by, _] = cue.position_m;
-                    let attack = if view.own.side.team_index() == Some(0) {
-                        1.0
-                    } else {
-                        -1.0
-                    };
+                    let attack = crate::rules::attack_direction(
+                        view.quarter,
+                        view.own.side.team_index().unwrap_or(0),
+                    );
                     let route = if pressure([bx, by]) == 2 {
                         OffBallRoute::ShortRoll
                     } else if cue.velocity_m_s[0] * attack >= 0.8 {
@@ -284,7 +320,10 @@ impl ScreenProgress {
                     ScreenDirective::Hold
                 }
             }
-            ScreenStage::Released => ScreenDirective::Released(active.release_route?),
+            // `Released` is an event, not a persistent route instruction. The
+            // first crossing emitted it when the stage changed; subsequent ticks
+            // preserve the terminal stage without rebuilding the old intent.
+            ScreenStage::Released => return None,
         };
         Some(directive)
     }

@@ -237,7 +237,7 @@ impl SimulationEngine {
         look: [f64; 2],
         jb: Option<JumpBallContext>,
     ) {
-        let locomotion = physics::LocomotionProfile::from_tunables(&self.tunables);
+        let locomotion = physics::LocomotionProfile::from_tunables(&self.tunables.physics);
         let nav_bounds = self
             .geom
             .inbounds_nav_bounds(physics::NavigationVelocity::STOP_BUFFER_M);
@@ -416,7 +416,6 @@ impl SimulationEngine {
         let prior = self.state.ball.last_team_control_side;
         self.state.possession_side = Some(side);
         self.reset_possession_epoch();
-        self.start_offensive_possession(off, false, true);
         if jb.is_some_and(|j| j.is_opening_tip) {
             self.state.opening_tip_winner = Some(side);
             self.state.possession_arrow = side.opponent();
@@ -456,6 +455,8 @@ impl SimulationEngine {
         self.state.ball.velocity_m_s = [0.0; 3];
         self.state.ball_in_frontcourt = self.player_control_is_in_frontcourt(off, r, ball[0]);
         self.state.backcourt_8s_timer_ds = 0;
+        // A tap starts game time; only committed control starts the new play.
+        self.start_offensive_possession(off, false, true);
         self.push_event(GameRecordEventPayload::PossessionEstablished {
             possession_id: self.state.possession_id,
             side: off as u8,

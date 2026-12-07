@@ -44,7 +44,7 @@ impl SimulationEngine {
         self.state.players[in_r as usize].vx_m_s = 0.0;
         self.state.players[in_r as usize].vy_m_s = 0.0;
         self.state.players[in_r as usize].stint_lock_remaining_live_ticks =
-            self.tunables.rotation_p0_stint_lock_live_ticks;
+            self.tunables.coach.rotation_p0_stint_lock_live_ticks;
 
         if self.ruleset.roster.fiba_sub_clock_run_reentry_rule {
             if !p1_forced {
@@ -410,7 +410,7 @@ impl SimulationEngine {
                         &[false, true],
                         &self.state.team_states[team_idx],
                         |team| {
-                            let mut preview = team.clone();
+                            let mut preview = *team;
                             update_clutch_coaching_flags(
                                 &mut preview,
                                 observation.team.score[opp_idx],

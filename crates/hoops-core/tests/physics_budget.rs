@@ -103,7 +103,7 @@ impl SimSink for AuditCountingSink {
 #[test]
 fn engine_rejects_unsafe_revision_two_physics_tunables() {
     let mut spec = common::make_init_spec(0xB0D6E7);
-    spec.tunables.ball_ground_params[0] = 1.01;
+    spec.tunables.physics.ball_ground_params[0] = 1.01;
     let mut sink = NullSimSink;
     assert!(matches!(
         SimulationEngine::new(&spec, &mut sink),

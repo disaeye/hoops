@@ -1,7 +1,7 @@
 mod common;
 
 use common::make_init_spec_with_ruleset;
-use hoops_core::rules::{merge_same_tick_double_foul, set_clocks_exact_ds};
+use hoops_core::rules::{attack_direction, merge_same_tick_double_foul, set_clocks_exact_ds};
 use hoops_core::*;
 
 fn test_engine(rules: RuleSet) -> SimulationEngine {
@@ -87,7 +87,7 @@ fn transition_reach_foul_is_upgraded_in_place_to_clear_path_with_two_shots_and_p
     engine.state.players[0].on_court_slot = Some(0);
     for roster in 15..20 {
         engine.state.players[roster].x_m = -9.0;
-        engine.state.players[roster].y_m = f64::from((roster - 17) as u8) * 1.5;
+        engine.state.players[roster].y_m = (roster as f64 - 17.0) * 1.5;
     }
     let status = engine.step(&mut sink);
     assert!(
@@ -685,11 +685,12 @@ fn clear_path_predicate_requires_transition_control_and_no_defender_ahead() {
     let off_side = engine.state.possession_side.unwrap();
     let off_idx = off_side.team_index().unwrap();
     let def_idx = 1 - off_idx;
-    let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
     let handler = engine.state.team_states[off_idx].active_lineup_slots[0];
     let defender = engine.state.team_states[def_idx].active_lineup_slots[0];
     engine.state.game_phase = GamePhase::LiveBall;
     engine.state.quarter = 4;
+    // Read the authoritative direction for the quarter the scene is placed in.
+    let attack_dir = attack_direction(engine.state.quarter, off_idx);
     engine.state.game_clock_ds = 90;
     engine.state.transition_window_ds[off_idx] = 20;
     engine.state.team_states[def_idx].intentional_foul_mode = true;
@@ -1057,21 +1058,23 @@ fn off_ball_take_scene(quarter: u8, game_clock_ds: u16) -> (SimulationEngine, Ve
     engine.state.ball.owner_slot = Some(0);
     engine.state.ball.last_team_control_side = Some(CommandSide::Home);
     engine.state.ball.ball_state = BallState::Dribble;
-    engine.state.ball.position_m = [8.0, 0.0, 1.0];
-    engine.state.players[0].x_m = 8.0;
+    // The scene is stated in the offense's own direction: quarters differ.
+    let dir = attack_direction(quarter, 0);
+    engine.state.ball.position_m = [dir * 8.0, 0.0, 1.0];
+    engine.state.players[0].x_m = dir * 8.0;
     engine.state.players[0].y_m = 0.0;
     engine.state.players[0].on_court_slot = Some(0);
     // every defender trails the handler by more than 3 m ...
     for roster in 15..20 {
-        engine.state.players[roster].x_m = -2.0;
-        engine.state.players[roster].y_m = f64::from((roster - 17) as u8) * 1.5;
+        engine.state.players[roster].x_m = -dir * 2.0;
+        engine.state.players[roster].y_m = (roster as f64 - 17.0) * 1.5;
     }
     // ... except that the away small forward is draped over the home shooting guard off the ball
     let team_mate = engine.state.team_states[0].active_lineup_slots[1];
     let defender = engine.state.team_states[1].active_lineup_slots[2];
-    engine.state.players[usize::from(team_mate)].x_m = 3.0;
+    engine.state.players[usize::from(team_mate)].x_m = dir * 3.0;
     engine.state.players[usize::from(team_mate)].y_m = 1.0;
-    engine.state.players[usize::from(defender)].x_m = 3.6;
+    engine.state.players[usize::from(defender)].x_m = dir * 3.6;
     engine.state.players[usize::from(defender)].y_m = 1.0;
     (engine, sink, team_mate, defender)
 }
@@ -1180,7 +1183,7 @@ fn hard_closeout_scene(
     let guard_roster = engine.state.team_states[1].active_lineup_slots[guard];
     for roster in 15..20 {
         engine.state.players[roster].x_m = -4.0;
-        engine.state.players[roster].y_m = f64::from((roster - 17) as u8) * 1.5;
+        engine.state.players[roster].y_m = (roster as f64 - 17.0) * 1.5;
     }
     // the guarding defender closes out at full speed from the side
     engine.state.players[usize::from(guard_roster)].x_m = 6.6;

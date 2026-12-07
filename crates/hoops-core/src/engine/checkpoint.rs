@@ -1,14 +1,15 @@
 //! Native, phase-boundary checkpoint; independent of the legacy checkpoint and wire hash.
 
-use super::{
-    checkpoint_strict, strict_policy::StrictPolicyState, RefereeOverride, SimulationEngine,
-    SwitchIsoState,
-};
+use super::{checkpoint_strict, RefereeOverride, SimulationEngine, SwitchIsoState};
 use crate::decision::{
     DecisionPointId, MatchPolicies, PersonalScope, PolicyBindingSnapshot, PolicySwitchError,
     SetPieceRoles, SwitchPolicyBinding, TeamSide,
 };
+use crate::intent_state::{DecisionOwner, EngineIntentState};
 use crate::slice::{ReplayBoundary, ReplayBoundaryError, ReplayPosition, ReplaySegment};
+use crate::wire_schema_v1::intent_state::{
+    read_follow_play_carry, read_hold_commitments, write_follow_play_carry, write_hold_commitments,
+};
 use crate::{
     compute_state_hash, sha256_bytes, BoundedTickEventBuf, CanonicalLeBytes, CanonicalReader,
     CommandSide, DebugOverlayFrameV1, DecodeError, EngineCheckpointSnapshotV2, EngineInitError,
@@ -17,14 +18,16 @@ use crate::{
 };
 
 const MAGIC: &[u8; 4] = b"HSC3";
-const VERSION: u16 = 3;
+/// v5: the intent block rides in the body with the single intent codec (`DEC-075`).
+const VERSION: u16 = 5;
+/// v4 added the persistent Hold commitment and FollowPlay carry as scattered fields.
+const V4: u16 = 4;
+const LEGACY_VERSION: u16 = 3;
 const MAX_BYTES: usize = 1 << 20;
 const MAX_POLICY_BINDINGS: usize = 2 * DecisionPointId::ALL.len() * 21;
 const MAX_PENDING: usize = 64;
 
 type Hash = [u8; 32];
-type DecisionOwner = Option<(u32, u8, u8)>;
-type InboundRoles = Option<(CommandSide, [u8; 5], SetPieceRoles)>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SliceCheckpointError {
@@ -42,8 +45,9 @@ pub enum SliceCheckpointError {
     Init(EngineInitError),
 }
 
-/// Full native continuation at a replay anchor. Use `encode` for canonical V3
-/// bytes; the embedded legacy core format and legacy emitted hashes stay unchanged.
+/// Full native continuation at a replay anchor. The public type name is retained
+/// for API compatibility; `encode` writes the current HSC3 container version 4.
+/// The embedded legacy core format and emitted hashes stay unchanged.
 #[derive(Debug, Clone)]
 pub struct SliceCheckpointV3 {
     anchor: ReplayBoundary,
@@ -56,16 +60,20 @@ pub struct SliceCheckpointV3 {
     frame_epv_centi: [i16; 10],
     frame_debug_flags: [u8; 10],
     frame_def_rule_idx: u16,
-    switch_iso: [SwitchIsoState; 2],
-    loose_pass_target: Option<u8>,
-    self_coach: [SelfCoachFrameSidecar; 2],
-    decision_owner: [DecisionOwner; 2],
-    observed_coverage: [u8; 2],
-    inbound_roles: InboundRoles,
+    persistent_hold_semantics: bool,
+    /// Every engine-side commitment. The v5 body carries it with the single
+    /// intent codec; v3/v4 bodies are normalised into it on decode.
+    intent: EngineIntentState,
     policies: PolicyControlSnapshot,
     ccd_hooks: (bool, bool),
     referee: Option<RefereeOverride>,
-    strict_policy: Option<Box<StrictPolicyState>>,
+}
+
+impl SliceCheckpointV3 {
+    /// The intent block a restored engine continues from.
+    pub fn intent(&self) -> &EngineIntentState {
+        &self.intent
+    }
 }
 
 impl SimulationEngine {
@@ -83,7 +91,12 @@ impl SimulationEngine {
         let c = SliceCheckpointV3 {
             anchor,
             spec_hash: self.init_spec_sha256,
-            core: self.capture_checkpoint_snapshot(),
+            // The slice body carries the intent block itself; the embedded
+            // snapshot must not repeat it.
+            core: EngineCheckpointSnapshotV2 {
+                intent: None,
+                ..self.capture_checkpoint_snapshot()
+            },
             last_hashes: self.last_hashes,
             public_frame: self.last_public_frame,
             debug_frame: self.last_debug_frame,
@@ -93,19 +106,14 @@ impl SimulationEngine {
             frame_epv_centi: self.transient_epv_centi,
             frame_debug_flags: self.transient_debug_flags,
             frame_def_rule_idx: self.transient_def_rule_idx,
-            switch_iso: self.switch_iso,
-            loose_pass_target: self.loose_pass_target_roster,
-            self_coach: self.self_coach,
-            decision_owner: self.self_coach_decision_owner,
-            observed_coverage: self.self_coach_pnr_cov,
-            inbound_roles: self.inbound_policy_roles,
+            persistent_hold_semantics: self.persistent_hold_semantics,
+            intent: self.intent.clone(),
             policies: self.snapshot_policy_control(),
             ccd_hooks: (
                 self.debug_ccd_hooks.force_dykstra_early_exit,
                 self.debug_ccd_hooks.capture_sub_segments,
             ),
             referee: self.debug_referee_override,
-            strict_policy: self.strict_policy.clone(),
         };
         c.validate()?;
         Ok(c)
@@ -143,16 +151,11 @@ impl SimulationEngine {
         engine.transient_epv_centi = checkpoint.frame_epv_centi;
         engine.transient_debug_flags = checkpoint.frame_debug_flags;
         engine.transient_def_rule_idx = checkpoint.frame_def_rule_idx;
-        engine.switch_iso = checkpoint.switch_iso;
-        engine.loose_pass_target_roster = checkpoint.loose_pass_target;
-        engine.self_coach = checkpoint.self_coach;
-        engine.self_coach_decision_owner = checkpoint.decision_owner;
-        engine.self_coach_pnr_cov = checkpoint.observed_coverage;
-        engine.inbound_policy_roles = checkpoint.inbound_roles;
+        engine.persistent_hold_semantics = checkpoint.persistent_hold_semantics;
+        engine.intent = checkpoint.intent.clone();
         engine.debug_ccd_hooks.force_dykstra_early_exit = checkpoint.ccd_hooks.0;
         engine.debug_ccd_hooks.capture_sub_segments = checkpoint.ccd_hooks.1;
         engine.debug_referee_override = checkpoint.referee;
-        engine.strict_policy = checkpoint.strict_policy.clone();
         engine.policies = policies;
         engine.restore_policy_control(&checkpoint.policies)?;
         Ok(engine)
@@ -162,6 +165,16 @@ impl SimulationEngine {
 impl SliceCheckpointV3 {
     pub fn boundary(&self) -> ReplayBoundary {
         self.anchor
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_commitments_for_test(&self) -> [Option<super::HoldCommitment>; 2] {
+        self.intent.hold_commitments
+    }
+
+    #[cfg(test)]
+    pub(super) fn persistent_hold_semantics_for_test(&self) -> bool {
+        self.persistent_hold_semantics
     }
     pub fn init_spec_sha256(&self) -> Hash {
         self.spec_hash
@@ -194,7 +207,7 @@ impl SliceCheckpointV3 {
             } => next_tick_to_execute.checked_sub(1),
             ReplayPosition::GameFinished { final_tick } => Some(final_tick),
         };
-        if self.strict_policy.as_ref().is_some_and(|state| {
+        if self.intent.strict_policy.as_ref().is_some_and(|state| {
             !frame_tick.is_some_and(|tick| checkpoint_strict::valid_at(state, tick))
         }) {
             return Err(SliceCheckpointError::Invalid("strict policy continuity"));
@@ -203,6 +216,7 @@ impl SliceCheckpointV3 {
         if frame_tick != Some(self.public_frame.tick)
             || self.debug_frame.tick != self.public_frame.tick
             || self
+                .intent
                 .self_coach
                 .iter()
                 .enumerate()
@@ -222,26 +236,58 @@ impl SliceCheckpointV3 {
                 "anchor, replay buffer, or policy counts",
             ));
         }
-        if self.loose_pass_target.is_some_and(|r| r >= 30)
-            || self.switch_iso.iter().any(|s| {
+        if self.intent.loose_pass_target.is_some_and(|r| r >= 30)
+            || self.intent.switch_iso.iter().any(|s| {
                 [s.handler, s.prev_guard, s.guard]
                     .into_iter()
                     .flatten()
                     .any(|r| r >= 30)
             })
             || self
+                .intent
                 .decision_owner
                 .iter()
                 .flatten()
                 .any(|(_, slot, r)| *slot >= 10 || *r >= 30)
-            || self.inbound_roles.is_some_and(|(side, lineup, roles)| {
-                side.team_index().is_none()
-                    || roles.initiator >= 5
-                    || roles.receiver >= 5
-                    || lineup
-                        .into_iter()
-                        .any(|r| r >= 30 && r != crate::ROSTER_IDX_NONE)
-            })
+            || self
+                .intent
+                .hold_commitments
+                .iter()
+                .enumerate()
+                .any(|(side, hold)| {
+                    hold.is_some_and(|h| {
+                        h.owner_slot >= 10
+                            || h.holder_roster >= 30
+                            || usize::from(h.owner_slot) / 5 != side
+                            || self.core.state.ball.owner_slot != Some(h.owner_slot)
+                            || self.core.state.possession_id != h.possession_id
+                            || usize::from(
+                                self.core.state.team_states[side].active_lineup_slots
+                                    [usize::from(h.owner_slot) % 5],
+                            ) != usize::from(h.holder_roster)
+                    })
+                })
+            || self
+                .intent
+                .follow_play_carry
+                .iter()
+                .enumerate()
+                .any(|(side, target)| {
+                    target.is_some_and(|(target, accepted_tick)| {
+                        !valid_follow_play_carry(target, accepted_tick, side, &self.core.state)
+                    })
+                })
+            || self
+                .intent
+                .inbound_roles
+                .is_some_and(|(side, lineup, roles)| {
+                    side.team_index().is_none()
+                        || roles.initiator >= 5
+                        || roles.receiver >= 5
+                        || lineup
+                            .into_iter()
+                            .any(|r| r >= 30 && r != crate::ROSTER_IDX_NONE)
+                })
         {
             return Err(SliceCheckpointError::Invalid("continuity slots"));
         }
@@ -258,9 +304,13 @@ impl SliceCheckpointV3 {
     }
 
     fn payload(&self) -> Vec<u8> {
+        self.payload_version(VERSION)
+    }
+
+    fn payload_version(&self, version: u16) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        VERSION.write_canonical_le(&mut out);
+        version.write_canonical_le(&mut out);
         self.spec_hash.write_canonical_le(&mut out);
         self.anchor.quarter().write_canonical_le(&mut out);
         match self.anchor.segment() {
@@ -285,27 +335,39 @@ impl SliceCheckpointV3 {
         self.frame_epv_centi.write_canonical_le(&mut out);
         self.frame_debug_flags.write_canonical_le(&mut out);
         self.frame_def_rule_idx.write_canonical_le(&mut out);
-        for iso in self.switch_iso {
-            (
-                iso.possession,
-                iso.handler,
-                iso.prev_guard,
-                iso.guard,
-                iso.ticks_left,
-                iso.flagged,
-                iso.small_vs_big,
-            )
+        if version >= VERSION {
+            self.persistent_hold_semantics.write_canonical_le(&mut out);
+            self.intent.write_canonical_le(&mut out);
+        } else {
+            // Frozen v3/v4 body: the intent fields are scattered here.
+            for iso in self.intent.switch_iso {
+                (
+                    iso.possession,
+                    iso.handler,
+                    iso.prev_guard,
+                    iso.guard,
+                    iso.ticks_left,
+                    iso.flagged,
+                    iso.small_vs_big,
+                )
+                    .write_canonical_le(&mut out);
+            }
+            self.intent.loose_pass_target.write_canonical_le(&mut out);
+            for own in self.intent.self_coach {
+                own.write_le(&mut out);
+            }
+            self.intent.decision_owner.write_canonical_le(&mut out);
+            if version >= V4 {
+                self.persistent_hold_semantics.write_canonical_le(&mut out);
+                write_hold_commitments(&self.intent.hold_commitments, &mut out);
+                write_follow_play_carry(&self.intent.follow_play_carry, &mut out);
+            }
+            self.intent.observed_coverage.write_canonical_le(&mut out);
+            self.intent
+                .inbound_roles
+                .map(|(side, lineup, roles)| (side, lineup, roles.initiator, roles.receiver))
                 .write_canonical_le(&mut out);
         }
-        self.loose_pass_target.write_canonical_le(&mut out);
-        for own in self.self_coach {
-            own.write_le(&mut out);
-        }
-        self.decision_owner.write_canonical_le(&mut out);
-        self.observed_coverage.write_canonical_le(&mut out);
-        self.inbound_roles
-            .map(|(side, lineup, roles)| (side, lineup, roles.initiator, roles.receiver))
-            .write_canonical_le(&mut out);
         write_policy(&self.policies, &mut out);
         self.ccd_hooks.write_canonical_le(&mut out);
         self.referee
@@ -316,10 +378,22 @@ impl SliceCheckpointV3 {
                 RefereeOverride::MovingScreen => 3,
             })
             .write_canonical_le(&mut out);
-        if let Some(state) = &self.strict_policy {
-            checkpoint_strict::write(state, &mut out);
+        if version < VERSION {
+            if let Some(state) = &self.intent.strict_policy {
+                checkpoint_strict::write(state, &mut out);
+            }
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(super) fn encode_legacy_v3(&self) -> Result<Vec<u8>, SliceCheckpointError> {
+        self.validate()?;
+        let mut bytes = self.payload_version(LEGACY_VERSION);
+        let checksum = sha256_bytes(&bytes);
+        bytes.extend_from_slice(&checksum);
+        check_size(bytes.len())?;
+        Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, SliceCheckpointError> {
@@ -332,7 +406,7 @@ impl SliceCheckpointV3 {
             return Err(DecodeError::InvalidMagic.into());
         }
         let version = u16::read_canonical_le(&mut r)?;
-        if version != VERSION {
+        if version != VERSION && version != V4 && version != LEGACY_VERSION {
             return Err(DecodeError::UnsupportedVersion { version }.into());
         }
         if sha256_bytes(payload).as_slice() != checksum {
@@ -362,30 +436,51 @@ impl SliceCheckpointV3 {
         let frame_epv_centi = <[i16; 10]>::read_canonical_le(&mut r)?;
         let frame_debug_flags = <[u8; 10]>::read_canonical_le(&mut r)?;
         let frame_def_rule_idx = u16::read_canonical_le(&mut r)?;
-        let mut switch_iso = [SwitchIsoState::default(); 2];
-        for iso in &mut switch_iso {
-            let (possession, handler, prev_guard, guard, ticks_left, flagged, small_vs_big) =
-                <(u32, Option<u8>, Option<u8>, Option<u8>, u8, bool, bool)>::read_canonical_le(
-                    &mut r,
-                )?;
-            *iso = SwitchIsoState {
-                possession,
-                handler,
-                prev_guard,
-                guard,
-                ticks_left,
-                flagged,
-                small_vs_big,
+        let (persistent_hold_semantics, intent) = if version >= VERSION {
+            let persistent_hold_semantics = bool::read_canonical_le(&mut r)?;
+            let intent = EngineIntentState::read_canonical_le(&mut r)?;
+            (persistent_hold_semantics, intent)
+        } else {
+            // Frozen v3/v4 body: read the scattered fields, then normalise.
+            let mut switch_iso = [SwitchIsoState::default(); 2];
+            for iso in &mut switch_iso {
+                let (possession, handler, prev_guard, guard, ticks_left, flagged, small_vs_big) =
+                    <(u32, Option<u8>, Option<u8>, Option<u8>, u8, bool, bool)>::read_canonical_le(
+                        &mut r,
+                    )?;
+                *iso = SwitchIsoState {
+                    possession,
+                    handler,
+                    prev_guard,
+                    guard,
+                    ticks_left,
+                    flagged,
+                    small_vs_big,
+                };
+            }
+            let loose_pass_target = Option::<u8>::read_canonical_le(&mut r)?;
+            let self_coach = [
+                SelfCoachFrameSidecar::read_le(&mut r)?,
+                SelfCoachFrameSidecar::read_le(&mut r)?,
+            ];
+            let decision_owner = <[DecisionOwner; 2]>::read_canonical_le(&mut r)?;
+            // V3 predates the persistent Hold commitment. Its checkpoints remain
+            // readable with the old one-tick no-op semantics; V4 carries the new
+            // continuation explicitly instead of inferring a decision that never ran.
+            let (persistent_hold_semantics, hold_commitments, follow_play_carry) = if version >= V4
+            {
+                (
+                    bool::read_canonical_le(&mut r)?,
+                    read_hold_commitments(&mut r)?,
+                    read_follow_play_carry(&mut r)?,
+                )
+            } else {
+                (false, [None; 2], [None; 2])
             };
-        }
-        let loose_pass_target = Option::<u8>::read_canonical_le(&mut r)?;
-        let self_coach = [
-            SelfCoachFrameSidecar::read_le(&mut r)?,
-            SelfCoachFrameSidecar::read_le(&mut r)?,
-        ];
-        let decision_owner = <[DecisionOwner; 2]>::read_canonical_le(&mut r)?;
-        let observed_coverage = <[u8; 2]>::read_canonical_le(&mut r)?;
-        let inbound_roles = Option::<(CommandSide, [u8; 5], u8, u8)>::read_canonical_le(&mut r)?
+            let observed_coverage = <[u8; 2]>::read_canonical_le(&mut r)?;
+            let inbound_roles = Option::<(CommandSide, [u8; 5], u8, u8)>::read_canonical_le(
+                &mut r,
+            )?
             .map(|(side, lineup, initiator, receiver)| {
                 (
                     side,
@@ -396,6 +491,19 @@ impl SliceCheckpointV3 {
                     },
                 )
             });
+            let pre_strict = EngineIntentState {
+                switch_iso,
+                loose_pass_target,
+                self_coach,
+                decision_owner,
+                hold_commitments,
+                follow_play_carry,
+                observed_coverage,
+                inbound_roles,
+                strict_policy: None,
+            };
+            (persistent_hold_semantics, pre_strict)
+        };
         let policies = read_policy(&mut r)?;
         let ccd_hooks = <(bool, bool)>::read_canonical_le(&mut r)?;
         let referee = match Option::<u8>::read_canonical_le(&mut r)? {
@@ -406,7 +514,10 @@ impl SliceCheckpointV3 {
             Some(3) => Some(RefereeOverride::MovingScreen),
             _ => return Err(SliceCheckpointError::Invalid("referee tag")),
         };
-        let strict_policy = checkpoint_strict::read(&mut r)?;
+        let mut intent = intent;
+        if version < VERSION {
+            intent.strict_policy = checkpoint_strict::read(&mut r)?;
+        }
         r.ensure_eof()?;
         let checkpoint = Self {
             anchor,
@@ -419,19 +530,14 @@ impl SliceCheckpointV3 {
             frame_epv_centi,
             frame_debug_flags,
             frame_def_rule_idx,
-            switch_iso,
-            loose_pass_target,
-            self_coach,
-            decision_owner,
-            observed_coverage,
-            inbound_roles,
+            persistent_hold_semantics,
+            intent,
             policies,
             ccd_hooks,
             referee,
-            strict_policy,
         };
         checkpoint.validate()?;
-        if checkpoint.payload() != payload {
+        if version == VERSION && checkpoint.payload() != payload {
             return Err(SliceCheckpointError::Invalid("noncanonical encoding"));
         }
         Ok(checkpoint)
@@ -493,6 +599,25 @@ fn read_reference(
         return Err(SliceCheckpointError::Invalid("policy identifier"));
     }
     Ok((side, point, id, Hash::read_canonical_le(r)?))
+}
+
+fn valid_follow_play_carry(
+    target: crate::model::FollowPlayTarget,
+    accepted_tick: u32,
+    side: usize,
+    state: &crate::wire_schema_v1::GameState,
+) -> bool {
+    accepted_tick <= state.sim_tick
+        && usize::from(target.handler_role) < 5
+        && usize::from(target.task_role) < 5
+        && target.play_id == state.active_play_id[side]
+        && target.phase_idx == state.play_phase_idx[side]
+        && state.ball.owner_slot.is_some_and(|slot| {
+            usize::from(slot) / 5 == side
+                && usize::from(slot) % 5 == usize::from(target.handler_role)
+                && state.team_states[side].active_lineup_slots[usize::from(target.handler_role)]
+                    != crate::ROSTER_IDX_NONE
+        })
 }
 
 fn write_policy(policy: &PolicyControlSnapshot, out: &mut Vec<u8>) {

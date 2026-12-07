@@ -4,10 +4,14 @@
 extern crate self as hoops_core;
 
 pub mod canonical_le_bytes;
+pub mod commands;
 pub mod decision;
 pub mod engine;
+pub mod enums;
+pub mod events;
 pub mod hash;
 pub mod intent;
+pub mod intent_state;
 pub mod journal;
 pub mod model;
 pub mod offball;
@@ -19,7 +23,9 @@ pub mod rotation;
 pub mod rules;
 pub mod screen_intent;
 pub mod slice;
+pub mod state;
 pub mod tactics;
+pub mod tunables;
 pub mod wasm_abi;
 pub mod wire_schema_v1;
 

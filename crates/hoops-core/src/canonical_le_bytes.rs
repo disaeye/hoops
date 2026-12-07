@@ -102,6 +102,13 @@ impl<'a> CanonicalReader<'a> {
         Ok(slice)
     }
 
+    /// Look ahead `len` bytes without consuming them; `None` when fewer remain.
+    /// Used to dispatch optional tagged extensions that may follow a payload
+    /// in any order.
+    pub fn peek_bytes(&self, len: usize) -> Option<&'a [u8]> {
+        self.buf.get(self.pos..self.pos + len)
+    }
+
     pub fn read_u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.read_bytes(1)?[0])
     }
@@ -355,6 +362,36 @@ impl<A: CanonicalLeBytes, B: CanonicalLeBytes> CanonicalLeBytes for (A, B) {
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         Ok((A::read_canonical_le(reader)?, B::read_canonical_le(reader)?))
+    }
+}
+
+impl<
+        A: CanonicalLeBytes,
+        B: CanonicalLeBytes,
+        C: CanonicalLeBytes,
+        D: CanonicalLeBytes,
+        E: CanonicalLeBytes,
+        F: CanonicalLeBytes,
+    > CanonicalLeBytes for (A, B, C, D, E, F)
+{
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.0.write_canonical_le(out);
+        self.1.write_canonical_le(out);
+        self.2.write_canonical_le(out);
+        self.3.write_canonical_le(out);
+        self.4.write_canonical_le(out);
+        self.5.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok((
+            A::read_canonical_le(reader)?,
+            B::read_canonical_le(reader)?,
+            C::read_canonical_le(reader)?,
+            D::read_canonical_le(reader)?,
+            E::read_canonical_le(reader)?,
+            F::read_canonical_le(reader)?,
+        ))
     }
 }
 

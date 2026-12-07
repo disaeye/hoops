@@ -1,9 +1,11 @@
 mod common;
 
 use common::make_init_spec_with_ruleset;
+use hoops_core::decision::{DecisionPoint, MatchPolicies};
 use hoops_core::rotation::*;
 use hoops_core::rules::*;
 use hoops_core::*;
+use std::sync::Arc;
 
 #[test]
 fn test_m3_nba_rule14_4_row_timeout_table_and_vi_made_basket() {
@@ -370,18 +372,38 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
 
     // Protection is behavioral: when the protected player guards the screener,
     // the defense must refuse the switch that otherwise swaps the assignments.
-    fn matchup_after_screen(protect_screener_defender: bool) -> [u8; 5] {
+    fn matchup_after_screen(
+        switch: bool,
+        protect_screener_defender: bool,
+        switch_seen: Arc<std::sync::Mutex<Vec<hoops_core::decision::SwitchObservation>>>,
+    ) -> ([u8; 5], [u8; 5], bool, (f64, f64), (f64, f64)) {
         let mut spec = make_init_spec_with_ruleset(75, RuleSet::nba_default(), "h", "a", 12);
         spec.away_team.tactics.defensive_gameplan_id = GameplanId::new("switch_all").unwrap();
-        // The test's one compiled defense plan must match the team's plan id and
-        // be an unconditional switch scheme.
         spec.defenses[0].gameplan_id = GameplanId::new("switch_all").unwrap();
-        spec.defenses[0].base_scheme = 1;
+        spec.defenses[0].base_scheme = if switch { 1 } else { 0 };
         // Role 3 screens for role 0 (the ball handler).
         spec.playbooks[0].phases[0].actions[3].3 = 0;
 
+        let mut registry = hoops_core::decision::PolicyRegistry::default();
+        registry
+            .register::<hoops_core::decision::SwitchAssignment, _>("record_switch", {
+                let switch_seen = switch_seen.clone();
+                move |request, _| {
+                    switch_seen.lock().unwrap().push(*request.observation);
+                    Ok(Some(true))
+                }
+            })
+            .unwrap();
+        let mut policies = MatchPolicies::new(registry);
+        policies
+            .bind(
+                hoops_core::decision::TeamSide::Away,
+                hoops_core::decision::SwitchAssignment::ID,
+                "record_switch",
+            )
+            .unwrap();
         let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+        let mut engine = SimulationEngine::new_with_policies(&spec, &mut sink, policies).unwrap();
         engine.state.game_phase = GamePhase::LiveBall;
         engine.state.quarter = 2;
         engine.state.possession_side = Some(CommandSide::Home);
@@ -439,6 +461,9 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
                 )
                 .unwrap();
         }
+        let initial_matchups = engine.state.defense_plans[1].matchups();
+        let mut matchups_before_contact = initial_matchups;
+        let mut contact_confirmed = false;
         let mut recorded = Vec::new();
         for expected in 1..=2 {
             // Repeat the plant/closing geometry to exercise two observed contacts,
@@ -455,28 +480,86 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
                 "{observed:?}"
             );
             assert_eq!(engine.state.play_screen_contact_ds[0], expected);
+            if expected == 1 {
+                matchups_before_contact = engine.state.defense_plans[1].matchups();
+                assert_eq!(
+                    matchups_before_contact, initial_matchups,
+                    "one contact alone is not a handoff"
+                );
+            }
+            contact_confirmed |=
+                expected == 2 && observed.is_some_and(|screen| screen.ready && screen.contact);
         }
         let status = step_with_batch_ai(&mut engine, &mut sink, &mut recorded);
         assert!(
             matches!(status, StepStatus::TickCompleted { .. }),
             "{status:?}"
         );
-        engine.state.defense_plans[1].matchups()
+        let debug = engine.build_frames(engine.state.sim_tick).1;
+        let target = |slot: usize| {
+            (
+                f64::from(debug.player_debug[slot].target_x_cm) * 0.01,
+                f64::from(debug.player_debug[slot].target_y_cm) * 0.01,
+            )
+        };
+        (
+            matchups_before_contact,
+            engine.state.defense_plans[1].matchups(),
+            contact_confirmed,
+            target(5),
+            target(9),
+        )
     }
 
-    let switched = matchup_after_screen(false);
-    let protected = matchup_after_screen(true);
-    assert_ne!(
-        switched,
-        [0, 1, 2, 3, 4],
-        "unprotected defenders should switch"
+    let switch_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (initial, switched, contact, handler_target, screener_target) =
+        matchup_after_screen(true, false, switch_seen.clone());
+    let (protected_initial, protected, protected_contact, _, _) =
+        matchup_after_screen(true, true, switch_seen.clone());
+    let (drop_initial, drop, drop_contact, _, _) =
+        matchup_after_screen(false, false, switch_seen.clone());
+    assert!(
+        contact && protected_contact && drop_contact,
+        "all branches use the same observed planted contact"
     );
     assert_eq!(
-        protected,
+        initial,
         [0, 1, 2, 3, 4],
-        "protect_targets should suppress the screen switch involving the protected defender"
+        "starting responsibility is exactly each defender's matchup"
     );
-    assert_ne!(switched, protected);
+    let observed_switch_requests = switch_seen.lock().unwrap().clone();
+    let screen_switch_requests: Vec<_> = observed_switch_requests
+        .iter()
+        .filter(|request| request.cue == hoops_core::decision::SwitchCue::ScreenContact)
+        .collect();
+    assert_eq!(
+        screen_switch_requests.len(),
+        1,
+        "only the eligible Switch branch asks for a handoff; Drop and protected mismatch do not"
+    );
+    assert_eq!(screen_switch_requests[0].defender_slots, [0, 4]);
+    assert_eq!(screen_switch_requests[0].matchups, initial);
+    assert_eq!(initial, [0, 1, 2, 3, 4]);
+    assert_eq!(protected_initial, initial);
+    assert_eq!(drop_initial, initial);
+    assert_eq!(
+        switched,
+        [4, 1, 2, 3, 0],
+        "handler defender takes screener, screener defender takes handler"
+    );
+    assert!(
+        (handler_target.0 - 8.0).abs() < 1.4,
+        "handler matchup's defender holds the on-ball target: {handler_target:?}"
+    );
+    assert!(
+        (screener_target.0 - 8.13).abs() < 1.8,
+        "screener matchup's defender retains the screener target: {screener_target:?}"
+    );
+    assert_eq!(protected, initial, "protected defender is not reassigned");
+    assert_eq!(
+        drop, initial,
+        "drop coverage does not infer a switch from contact alone"
+    );
 }
 
 #[test]
@@ -2179,6 +2262,16 @@ fn handler_walks_the_ball_up_after_a_restart_but_pushes_in_transition() {
         let (mut engine, mut sink) = p16_live_scene(spec, (-9.0, 0.0), PlayerActionState::Dribble);
         engine.state.ball_in_frontcourt = false;
         engine.state.transition_window_ds[0] = transition_window;
+        // This probe is about the handler's own movement. Teammates sit on the
+        // baseline where a pass to them is rejected as unsafe, so an outlet pass
+        // cannot replace the walk-up this test measures.
+        for slot in 1..5 {
+            let teammate = &mut engine.state.players[slot];
+            teammate.x_m = -14.0;
+            teammate.y_m = -4.0 + slot as f64 * 1.5;
+            teammate.vx_m_s = 0.0;
+            teammate.vy_m_s = 0.0;
+        }
         for _ in 0..5 {
             engine.step(&mut sink);
         }
@@ -2609,7 +2702,7 @@ mod switch_iso {
         handler_height_cm: f64,
     ) -> (SimulationEngine, VecSimSink, i16, PlayerActionState, u8, u8) {
         let mut spec = make_init_spec_with_ruleset(129, RuleSet::nba_default(), "h", "a", 12);
-        spec.tunables.decision_softmax_temp_base = 0.02;
+        spec.tunables.decision.decision_softmax_temp_base = 0.02;
         spec.home_team.players[0].physical.height_cm = handler_height_cm;
         spec.home_team.players[0].physical.standing_reach_cm = handler_height_cm * 1.32;
         spec.playbooks[0].phases[0].actions[3].3 = 0;
@@ -2645,8 +2738,8 @@ mod switch_iso {
         place(&mut engine, 15, (HANDLER_XY.0 + 0.8, HANDLER_XY.1 + 0.6));
         let mut cmds = Vec::new();
         let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
-        assert_eq!(engine.switch_iso[0].prev_guard, Some(15));
-        assert_eq!(engine.switch_iso[0].ticks_left, 0);
+        assert_eq!(engine.intent.switch_iso[0].prev_guard, Some(15));
+        assert_eq!(engine.intent.switch_iso[0].ticks_left, 0);
         place(&mut engine, 15, (HANDLER_XY.0 - 4.0, HANDLER_XY.1 + 3.0));
         if screen_recent {
             place_contact_screen(&mut engine, 4, new_guard);
@@ -2666,7 +2759,7 @@ mod switch_iso {
         let epv = engine.last_debug_frame.player_debug[0].epv_centi;
         let action = engine.state.players[hr].action_state;
         let branch = engine.state.pnr_read_branch[0];
-        let ticks_left = engine.switch_iso[0].ticks_left;
+        let ticks_left = engine.intent.switch_iso[0].ticks_left;
         (engine, sink, epv, action, branch, ticks_left)
     }
 
@@ -2674,8 +2767,8 @@ mod switch_iso {
     fn small_vs_big_switch_opens_a_window_and_lifts_the_drive_option() {
         // 小打大: the 193 cm handler is switched onto the 211 cm big.
         let (engine, _sink, iso_epv, iso_action, branch, ticks_left) = two_ticks(18, true, 193.0);
-        assert_eq!(engine.switch_iso[0].guard, Some(18));
-        assert!(engine.switch_iso[0].small_vs_big);
+        assert_eq!(engine.intent.switch_iso[0].guard, Some(18));
+        assert!(engine.intent.switch_iso[0].small_vs_big);
         // The opening tick does not decrement the window.
         assert_eq!(ticks_left, SimulationEngine::SWITCH_ISO_MAX_TICKS);
         assert_eq!(branch, 5, "the documented Switch read becomes observable");
@@ -2707,8 +2800,8 @@ mod switch_iso {
     fn big_vs_small_switch_opens_a_window_and_still_attacks_rather_than_passing() {
         // 大打小: a 211 cm handler is switched onto a 193 cm guard.
         let (engine, _sink, _epv, action, branch, ticks_left) = two_ticks(16, true, 211.0);
-        assert_eq!(engine.switch_iso[0].guard, Some(16));
-        assert!(!engine.switch_iso[0].small_vs_big);
+        assert_eq!(engine.intent.switch_iso[0].guard, Some(16));
+        assert!(!engine.intent.switch_iso[0].small_vs_big);
         assert_eq!(ticks_left, SimulationEngine::SWITCH_ISO_MAX_TICKS);
         assert_eq!(branch, 5);
         assert_ne!(
@@ -2721,7 +2814,7 @@ mod switch_iso {
     #[test]
     fn window_closes_once_the_mismatched_guard_is_no_longer_nearest() {
         let (mut engine, mut sink, ..) = two_ticks(18, true, 193.0);
-        assert!(engine.switch_iso[0].ticks_left > 0);
+        assert!(engine.intent.switch_iso[0].ticks_left > 0);
         // Help swaps onto the ball: the big is no longer the nearest defender.
         place(&mut engine, 18, (HANDLER_XY.0 - 5.0, HANDLER_XY.1 - 3.0));
         place(&mut engine, 16, (HANDLER_XY.0 + 0.8, HANDLER_XY.1 + 0.6));
@@ -2739,7 +2832,7 @@ mod switch_iso {
         let mut cmds = Vec::new();
         let st = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
         assert!(matches!(st, StepStatus::TickCompleted { .. }), "{st:?}");
-        assert_eq!(engine.switch_iso[0].ticks_left, 0);
+        assert_eq!(engine.intent.switch_iso[0].ticks_left, 0);
         assert_eq!(
             engine.state.pnr_read_branch[0], 0,
             "the window withdraws its own marker"
@@ -2747,7 +2840,10 @@ mod switch_iso {
         // A new possession or handler resets the tracker rather than carrying the window over.
         engine.state.possession_id += 1;
         let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
-        assert_eq!(engine.switch_iso[0].possession, engine.state.possession_id);
+        assert_eq!(
+            engine.intent.switch_iso[0].possession,
+            engine.state.possession_id
+        );
     }
 }
 

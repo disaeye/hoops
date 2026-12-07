@@ -13,8 +13,8 @@ use crate::{
     rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose},
     tactics::CandidateAction,
     wire_schema_v1::{
-        AdaptiveCoverageState, ChallengeWindowSnapshotV1, PassKind, PlayId, PlayerActionState,
-        PnrCoverageKind,
+        AdaptiveCoverageState, ChallengeWindowSnapshotV1, DribbleStatus, PassKind, PlayId,
+        PlayerActionState, PnrCoverageKind,
     },
 };
 
@@ -93,11 +93,67 @@ pub struct TeamDecision {
     pub lineup: [Option<u8>; 5],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Public committed court facts used to decide whether to enter a transition window.
+/// Counts are derived from current player/ball positions, never coach plans or hidden intents.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionWindowObservation {
+    pub team: TeamDecision,
+    pub handler_slot: u8,
+    pub ball_position_m: [f64; 3],
+    pub attack_direction: f64,
+    pub attackers_ahead_of_ball: u8,
+    pub defenders_ahead_of_ball: u8,
+    pub nearest_defender_m: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransitionObservation {
     pub team: TeamDecision,
     pub remaining_ds: u8,
     pub frontcourt_players: u8,
+    pub defenders_ahead_of_ball: u8,
+    pub nearest_defender_m: f64,
+}
+
+/// Once the ball is in the frontcourt, end the break only when the offense is
+/// established and the defense has recovered in front of the handler.
+pub fn should_end_transition(observation: &TransitionObservation) -> bool {
+    observation.frontcourt_players >= 4
+        && observation.defenders_ahead_of_ball >= 3
+        && observation.nearest_defender_m > 2.1
+}
+
+/// Baseline judgment of whether current geometry supports a fast break.
+/// Baseline judgment of whether current committed geometry supports a fast break.
+/// Team preference may tune urgency only after public player/ball geometry shows opportunity.
+pub fn transition_window_ticks(
+    observation: &TransitionWindowObservation,
+    transition_push: u8,
+) -> u8 {
+    let defenders_ahead = observation.defenders_ahead_of_ball;
+    let attack_advantage = observation
+        .attackers_ahead_of_ball
+        .saturating_add(1)
+        .saturating_sub(defenders_ahead);
+    let score_margin = i32::from(observation.team.score[0]) - i32::from(observation.team.score[1]);
+    let enough_time =
+        observation.team.game_clock_ds > 150 && observation.team.shot_clock_ds.unwrap_or(240) > 40;
+    let reasonable_score_context = score_margin >= -18 || observation.team.quarter < 4;
+    let progress = observation.ball_position_m[0] * observation.attack_direction;
+    let handler_close = observation.nearest_defender_m <= 2.1;
+    if progress <= -8.0 || !enough_time || !reasonable_score_context {
+        return 0;
+    }
+    match attack_advantage {
+        0 if defenders_ahead >= 1 && !handler_close => 0,
+        0 if handler_close && defenders_ahead == 1 => 24,
+        0 if transition_push >= 45 && progress < 2.5 => 16,
+        0 => 0,
+        1 if defenders_ahead >= 2 && !handler_close => 0,
+        1 if handler_close => 24,
+        1 => 20 + (u16::from(transition_push.min(100)) * 12 / 100) as u8,
+        _ => 40,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +182,51 @@ pub struct PlayerDecision {
     pub shot_clock_ds: Option<u16>,
     pub position_m: [f64; 2],
     pub facing_rad: f64,
+}
+
+/// What the ball holder can feel about its own footwork and control. All of it is
+/// the holder's own state, never an opponent read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HolderState {
+    pub dribble_status: DribbleStatus,
+    pub steps_since_gather: u8,
+    pub pivot_lifted_for_shot_or_pass: bool,
+    pub both_feet_locked: bool,
+    pub feet_set_ticks: u16,
+    pub airborne: bool,
+    pub paint_timer_ds: u8,
+}
+
+/// A teammate the holder can see: on-court position and how far the nearest
+/// defender is standing off them. Proximity is observable; the defender's plan is
+/// not part of this struct.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibleOutlet {
+    pub slot: u8,
+    pub roster: u8,
+    pub position_m: [f64; 2],
+    pub distance_m: f64,
+    pub nearest_defender_m: Option<f64>,
+}
+
+/// Observation for the on-ball action decision (`ISS-039`). It carries the facts a
+/// policy needs to explain a late-game choice: quarter, score, both clocks, the
+/// authoritative attack direction, the holder's own footwork and control state,
+/// the visible outlets, and what the engine has already committed to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OnBallObservation {
+    pub player: PlayerDecision,
+    pub quarter: u8,
+    pub score: [u16; 2],
+    /// Sign of x toward the attacked rim, from the rule authority.
+    pub attack_direction: f64,
+    pub holder: HolderState,
+    pub outlets: [Option<VisibleOutlet>; 5],
+    /// The action the holder is currently executing, if any.
+    pub action_state: PlayerActionState,
+    pub action_timer_ds: u8,
+    pub has_active_play: bool,
+    pub play_phase_idx: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +331,10 @@ pub struct CadenceObservation {
     pub player: PlayerDecision,
     pub feet_set_ticks: u16,
     pub recovering_from_fake: bool,
+    /// Whether the holder is in win-probability late-game play. The window
+    /// semantics are the same in both modes; only the legacy default frequency
+    /// differs, so the policy can see which mode it is deciding in.
+    pub endgame_wp: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -409,7 +514,7 @@ macro_rules! points {
 points! {
     InitialPlay: OffenseStrategy, TeamDecision => PlayId;
     StartPlay: OffenseStrategy, TeamDecision => PlayChoice;
-    TransitionWindow: OffenseStrategy, TeamDecision => u8;
+    TransitionWindow: OffenseStrategy, TransitionWindowObservation => u8;
     EndTransition: OffenseStrategy, TransitionObservation => bool;
     AssignRoles: OffenseStrategy, TeamDecision => [u8; 5];
     AdvancePlay: OffenseStrategy, TeamDecision => u8;
@@ -434,7 +539,7 @@ points! {
     FreeThrowShooter: SpecialSituation, SetPieceSelectionObservation => u8;
     Jumper: SpecialSituation, SetPieceSelectionObservation => u8;
     OnBallCadence: OnBallAction, CadenceObservation => bool;
-    OnBallAction: OnBallAction, PlayerDecision => CandidateAction;
+    OnBallAction: OnBallAction, OnBallObservation => CandidateAction;
     PassStyle: OnBallAction, PassStyleObservation => PassKind;
     OnBallRead: OnBallAction, SwitchReadObservation => bool;
     OnBallMovement: OnBallAction, PlayerDecision => MovementChoice;
@@ -543,13 +648,32 @@ pub(crate) fn select_scored_on_ball(
     }
     let temp = temperature.max(0.02);
     let max_v = scored.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
-    let mut weights = [(CandidateAction::Hold, 0.0); 16];
-    let mut sum_w = 0.0;
+    let mut raw_weights = [0.0; 16];
+    let mut pass_weight_sum = 0.0;
+    let mut pass_weight_max = 0.0_f64;
     for (index, &(act, value)) in scored.iter().enumerate() {
         let weight = if endgame_wp && value < max_v - prune_delta {
             0.0
         } else {
             libm::exp(((value - max_v) / temp).clamp(-20.0, 0.0))
+        };
+        raw_weights[index] = weight;
+        if matches!(act, CandidateAction::Pass { .. }) && weight > 0.0 {
+            pass_weight_sum += weight;
+            pass_weight_max = pass_weight_max.max(weight);
+        }
+    }
+    let mut weights = [(CandidateAction::Hold, 0.0); 16];
+    let mut sum_w = 0.0;
+    for (index, &(act, _)) in scored.iter().enumerate() {
+        let raw = raw_weights[index];
+        // In WP mode, receiver slots are alternative ways to pass, not independent
+        // copies of the Pass action's probability mass. Normalize their aggregate
+        // against the best single receiver while preserving relative target weights.
+        let weight = if endgame_wp && matches!(act, CandidateAction::Pass { .. }) {
+            raw * (pass_weight_max / pass_weight_sum.max(f64::MIN_POSITIVE))
+        } else {
+            raw
         };
         weights[index] = (act, weight);
         sum_w += weight;
@@ -1160,6 +1284,29 @@ impl<T> LegacyCompatView<'_, T> {
 mod tests {
     use super::*;
 
+    fn on_ball() -> OnBallObservation {
+        OnBallObservation {
+            player: player(),
+            quarter: 4,
+            score: [90, 88],
+            attack_direction: -1.0,
+            holder: HolderState {
+                dribble_status: DribbleStatus::LiveTripleThreat,
+                steps_since_gather: 0,
+                pivot_lifted_for_shot_or_pass: false,
+                both_feet_locked: false,
+                feet_set_ticks: 6,
+                airborne: false,
+                paint_timer_ds: 0,
+            },
+            outlets: [None; 5],
+            action_state: PlayerActionState::Dribble,
+            action_timer_ds: 0,
+            has_active_play: true,
+            play_phase_idx: 0,
+        }
+    }
+
     fn player() -> PlayerDecision {
         PlayerDecision {
             side: TeamSide::Home,
@@ -1172,6 +1319,92 @@ mod tests {
     }
 
     #[test]
+    fn wp_pass_candidates_share_probability_mass_without_losing_receiver_ranking() {
+        let mut draw_many = || Ok(0.45);
+        let mut draw_one = || Ok(0.45);
+        let mut rng_many = DecisionRng::engine_source(&mut draw_many);
+        let mut rng_one = DecisionRng::engine_source(&mut draw_one);
+        let single = [
+            (CandidateAction::Hold, 0.80),
+            (
+                CandidateAction::Pass {
+                    target_slot: 1,
+                    receiver_cid: 1,
+                },
+                0.90,
+            ),
+        ];
+        let four_targets = [
+            (CandidateAction::Hold, 0.80),
+            (
+                CandidateAction::Pass {
+                    target_slot: 1,
+                    receiver_cid: 1,
+                },
+                0.90,
+            ),
+            (
+                CandidateAction::Pass {
+                    target_slot: 2,
+                    receiver_cid: 2,
+                },
+                0.90,
+            ),
+            (
+                CandidateAction::Pass {
+                    target_slot: 3,
+                    receiver_cid: 3,
+                },
+                0.90,
+            ),
+            (
+                CandidateAction::Pass {
+                    target_slot: 4,
+                    receiver_cid: 4,
+                },
+                0.90,
+            ),
+        ];
+        let one = select_scored_on_ball(&single, false, true, 0.14, 0.05, &mut rng_one)
+            .unwrap()
+            .unwrap();
+        let many = select_scored_on_ball(&four_targets, false, true, 0.14, 0.05, &mut rng_many)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(one, CandidateAction::Pass { .. }));
+        assert!(matches!(many, CandidateAction::Pass { .. }));
+
+        let preferred = [
+            (CandidateAction::Hold, 0.80),
+            (
+                CandidateAction::Pass {
+                    target_slot: 1,
+                    receiver_cid: 1,
+                },
+                0.95,
+            ),
+            (
+                CandidateAction::Pass {
+                    target_slot: 2,
+                    receiver_cid: 2,
+                },
+                0.92,
+            ),
+        ];
+        let mut draw_preferred = || Ok(0.99);
+        let mut rng_preferred = DecisionRng::engine_source(&mut draw_preferred);
+        let selected =
+            select_scored_on_ball(&preferred, false, true, 0.14, 0.05, &mut rng_preferred)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(selected, CandidateAction::Pass { .. }));
+        assert_ne!(
+            selected, preferred[1].0,
+            "the lower-value open pass must not win the high quantile"
+        );
+    }
+
+    #[test]
     fn slots_round_trip_and_team_points_keep_a_team_observation() {
         for slot in DecisionSlot::ALL {
             assert_eq!(DecisionSlot::from_name(slot.as_str()), Some(slot));
@@ -1179,7 +1412,6 @@ mod tests {
                 .iter()
                 .any(|point| point.slot() == slot));
         }
-        fn group<P: DecisionPoint<Observation = TeamDecision>>() {}
         fn individual<P: DecisionPoint<Observation = PlayerDecision>>() {}
         fn screen<P: DecisionPoint<Observation = ScreenAssignmentObservation>>() {}
         screen::<AssignScreens>();
@@ -1193,7 +1425,8 @@ mod tests {
         alignment::<SetPieceAlignment>();
         individual::<OffBallTarget>();
         individual::<DefenseTarget>();
-        individual::<OnBallAction>();
+        fn on_ball_action<P: DecisionPoint<Observation = OnBallObservation>>() {}
+        on_ball_action::<OnBallAction>();
     }
 
     #[test]
@@ -1240,7 +1473,7 @@ mod tests {
         registry
             .register::<OnBallAction, _>("invalid_shoot", |_, _| Ok(Some(CandidateAction::Shoot)))
             .unwrap();
-        let observation = player();
+        let observation = on_ball();
         let candidates = [CandidateAction::Hold];
         let mut rng = DecisionRng::unavailable();
         let request = || DecisionRequest {

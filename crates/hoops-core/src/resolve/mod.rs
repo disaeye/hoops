@@ -145,19 +145,22 @@ pub fn compute_shot_probabilities(
         1 | 2 => 1,
         _ => 2,
     };
-    let mut eta_clean = tunables.shot_zone_bias_3[bias_idx]
-        + tunables.shot_alpha_zone * (a_zone - 75.0) / 25.0
-        + tunables.shot_alpha_style * (a_style - 75.0) / 25.0
-        - tunables.shot_alpha_range * (inp.dist_to_rim_m - r_range).max(0.0)
-        - tunables.shot_alpha_contest
+    let mut eta_clean = tunables.resolution.shot_zone_bias_3[bias_idx]
+        + tunables.resolution.shot_alpha_zone * (a_zone - 75.0) / 25.0
+        + tunables.resolution.shot_alpha_style * (a_style - 75.0) / 25.0
+        - tunables.resolution.shot_alpha_range * (inp.dist_to_rim_m - r_range).max(0.0)
+        - tunables.resolution.shot_alpha_contest
             * inp.c_geom
-            * (1.0 - tunables.shot_contest_attr_relief * (a_contested / 99.0))
+            * (1.0 - tunables.resolution.shot_contest_attr_relief * (a_contested / 99.0))
         - hand_penalty
-        - tunables.shot_alpha_fatigue * inp.fatigue_penalty * if inp.is_three { 1.25 } else { 1.0 }
-        + tunables.shot_alpha_rhythm
-            * inp
-                .rhythm_score
-                .clamp(-tunables.rhythm_logit_cap, tunables.rhythm_logit_cap);
+        - tunables.resolution.shot_alpha_fatigue
+            * inp.fatigue_penalty
+            * if inp.is_three { 1.25 } else { 1.0 }
+        + tunables.resolution.shot_alpha_rhythm
+            * inp.rhythm_score.clamp(
+                -tunables.resolution.rhythm_logit_cap,
+                tunables.resolution.rhythm_logit_cap,
+            );
 
     eta_clean += inp.assist_quality;
     for (hook, active) in [
@@ -181,7 +184,7 @@ pub fn compute_shot_probabilities(
     let p_foul_given_noblk = if inp.release_foul {
         1.0
     } else {
-        (tunables.shooting_foul_contact_base
+        (tunables.referee.shooting_foul_contact_base
             * (0.4 + 0.8 * inp.c_geom)
             * (0.65 + 0.7 * draw_foul)
             * (1.0 - 0.15 * (def_interior_attr / 99.0)))
@@ -197,20 +200,21 @@ pub fn compute_shot_probabilities(
     let p_clean_make = p_clean * p_make_clean;
     let p_clean_miss = p_clean * (1.0 - p_make_clean);
 
-    let p_swish = (tunables.swish_base - tunables.swish_contest_slope * inp.c_geom
-        + tunables.swish_zone_attr_coeff * (a_zone - 75.0) / 25.0)
+    let p_swish = (tunables.resolution.swish_base
+        - tunables.resolution.swish_contest_slope * inp.c_geom
+        + tunables.resolution.swish_zone_attr_coeff * (a_zone - 75.0) / 25.0)
         .clamp(
-            tunables.swish_prob_min_max[0],
-            tunables.swish_prob_min_max[1],
+            tunables.resolution.swish_prob_min_max[0],
+            tunables.resolution.swish_prob_min_max[1],
         );
 
-    let p_airball = (tunables.airball_base
-        + tunables.airball_contest_coeff * inp.c_geom * inp.c_geom
-        + tunables.airball_range_coeff * (inp.dist_to_rim_m - r_range).max(0.0)
-        - tunables.airball_attr_relief_coeff * (a_zone / 99.0))
+    let p_airball = (tunables.resolution.airball_base
+        + tunables.resolution.airball_contest_coeff * inp.c_geom * inp.c_geom
+        + tunables.resolution.airball_range_coeff * (inp.dist_to_rim_m - r_range).max(0.0)
+        - tunables.resolution.airball_attr_relief_coeff * (a_zone / 99.0))
         .clamp(
-            tunables.airball_prob_min_max[0],
-            tunables.airball_prob_min_max[1],
+            tunables.resolution.airball_prob_min_max[0],
+            tunables.resolution.airball_prob_min_max[1],
         );
 
     ShotOutcomeProbs {
@@ -263,8 +267,8 @@ pub fn sample_intended_shot_outcome(
     };
 
     if made {
-        let q_bank = (inp.backboard_angle_factor * tunables.bank_make_max_prob)
-            .clamp(0.0, tunables.bank_make_max_prob);
+        let q_bank = (inp.backboard_angle_factor * tunables.resolution.bank_make_max_prob)
+            .clamp(0.0, tunables.resolution.bank_make_max_prob);
         if u2 < q_bank {
             Ok((IntendedOutcomeClass::BankMake, true))
         } else {
@@ -277,8 +281,9 @@ pub fn sample_intended_shot_outcome(
         }
     } else {
         let p_ab = probs.p_airball_given_miss;
-        let q_bb_only = (inp.backboard_angle_factor * tunables.backboard_only_miss_max_prob)
-            .clamp(0.0, tunables.backboard_only_miss_max_prob);
+        let q_bb_only = (inp.backboard_angle_factor
+            * tunables.resolution.backboard_only_miss_max_prob)
+            .clamp(0.0, tunables.resolution.backboard_only_miss_max_prob);
         if u2 < p_ab {
             Ok((IntendedOutcomeClass::Airball, false))
         } else if u2 < p_ab + q_bb_only {
@@ -286,8 +291,8 @@ pub fn sample_intended_shot_outcome(
         } else {
             let rem = (1.0 - p_ab - q_bb_only).max(1.0e-9);
             let u_rem = (u2 - p_ab - q_bb_only) / rem;
-            let q_bank_miss = (inp.backboard_angle_factor * tunables.bank_miss_max_prob)
-                .clamp(0.0, tunables.bank_miss_max_prob);
+            let q_bank_miss = (inp.backboard_angle_factor * tunables.resolution.bank_miss_max_prob)
+                .clamp(0.0, tunables.resolution.bank_miss_max_prob);
             if u_rem < q_bank_miss {
                 Ok((IntendedOutcomeClass::BankMiss, false))
             } else {
@@ -307,18 +312,19 @@ pub fn compute_rebound_weight(
     fatigue_penalty: f64,
     tunables: &EngineTunables,
 ) -> f64 {
-    let w = tunables.rebound_attr_weights;
-    let spatial = libm::exp(-dist_to_land_m / tunables.rebound_sigma_m.max(0.25));
+    let w = tunables.resolution.rebound_attr_weights;
+    let spatial = libm::exp(-dist_to_land_m / tunables.resolution.rebound_sigma_m.max(0.25));
     let attr_term = w[0].max(1.0e-4)
         + w[1] * (reb_attr as f64 / 99.0)
         + w[2] * (vertical_attr as f64 / 99.0)
-        + w[3] * (hustle_attr as f64 / 99.0) * tunables.hustle_loose_ball_scale;
+        + w[3] * (hustle_attr as f64 / 99.0) * tunables.resolution.hustle_loose_ball_scale;
     let box_mult = if boxout_disadvantaged {
-        tunables.boxout_disadvantage_factor
+        tunables.resolution.boxout_disadvantage_factor
     } else {
         1.0
     };
-    let fat_mult = (1.0 - tunables.rebound_fatigue_penalty_coeff * fatigue_penalty).max(0.1);
+    let fat_mult =
+        (1.0 - tunables.resolution.rebound_fatigue_penalty_coeff * fatigue_penalty).max(0.1);
     (spatial * attr_term * box_mult * fat_mult).max(0.0)
 }
 
@@ -387,7 +393,7 @@ pub fn compute_pass_intercept_prob(
     let def_lat = f64::from(defender.attributes[AttrIdx::LateralAgility]) / 99.0;
     let pass_acc = f64::from(passer.attributes[AttrIdx::PassAccuracy]) / 99.0;
     let gamble = defender.tendencies.gamble_steal.clamp(0.0, 1.0);
-    let base = tunables.steal_hazard_base
+    let base = tunables.resolution.steal_hazard_base
         * prox
         * (0.85 + 0.3 * gamble)
         * (0.6 + 0.8 * def_steal + 0.4 * def_lat - 0.5 * pass_acc);

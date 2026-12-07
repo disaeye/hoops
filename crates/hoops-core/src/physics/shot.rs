@@ -757,4 +757,208 @@ mod tests {
             assert!((pos[2] - basket.rim_z).abs() < 1.0e-9);
         }
     }
+
+    /// ISS-018 物理侧隔离：打铁反弹的碰框、能量、落点与可接点。
+    ///
+    /// 这些判例只固定物理机制，不涉及站位/分工（那是 `p1-rebound-allocation`）。
+    /// 当前机制事实：所有 `RimOut` 都瞄向**射手一侧的篮圈边缘**（`launch_velocity` 的
+    /// `radial * edge`），碰框按法向反射（`1.64 × approach`，即法向恢复系数 0.64、切向不衰减），
+    /// 因此每一次打铁都是“前筐弹出”：球被弹高并朝射手方向飞走，直到离筐 > 1.2 m 才结算为 Missed。
+    fn carom_spots() -> [(&'static str, [f64; 3]); 5] {
+        [
+            ("top_three", [5.7, 0.0, 2.6]),
+            ("wing_three", [7.2, 4.8, 2.6]),
+            ("corner_three", [12.4, 6.6, 2.6]),
+            ("midrange", [8.5, 1.5, 2.6]),
+            ("baseline_mid", [12.2, 4.0, 2.6]),
+        ]
+    }
+
+    fn mechanical_energy(pos: [f64; 3], vel: [f64; 3]) -> f64 {
+        0.5 * (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]) + GRAVITY_M_S2 * pos[2]
+    }
+
+    #[test]
+    fn rim_out_misses_graze_the_shooter_side_rim_without_energy_gain_or_penetration() {
+        let contact_radius = BALL_RADIUS_M + RIM_TUBE_RADIUS_M;
+        for dir in [1.0, -1.0] {
+            let basket = ShotBasket {
+                rim_xy: (12.7 * dir, 0.0),
+                rim_z: 3.048,
+                attack_dir: dir,
+            };
+            for (name, from) in carom_spots() {
+                let from = [from[0] * dir, from[1] * dir, from[2]];
+                let mut vel =
+                    basket.launch_field_goal(from, IntendedOutcomeClass::RimOut, ShotForm::Jumper);
+                // 出手弹道在降到筐高时必须擦在**射手一侧**的篮圈环带上：
+                // 既不能越过筐（空气球），也不能落在命中判定边界之内。
+                let fall = from[2] - basket.rim_z;
+                let time = (vel[2] + libm::sqrt(vel[2] * vel[2] + 2.0 * GRAVITY_M_S2 * fall))
+                    / GRAVITY_M_S2;
+                let at_rim = [
+                    from[0] + vel[0] * time,
+                    from[1] + vel[1] * time,
+                    basket.rim_z,
+                ];
+                let offset = (at_rim[0] - basket.rim_xy.0, at_rim[1] - basket.rim_xy.1);
+                let radial = libm::hypot(offset.0, offset.1);
+                let to_shooter = (from[0] - basket.rim_xy.0, from[1] - basket.rim_xy.1);
+                let shooter_side = offset.0 * to_shooter.0 + offset.1 * to_shooter.1;
+                assert!(
+                    radial >= RIM_RADIUS_M - BALL_RADIUS_M - RIM_TUBE_RADIUS_M - 0.02
+                        && radial <= contact_radius + 0.02,
+                    "{name}: a rim-out must graze the rim ring (radial {radial})"
+                );
+                assert!(
+                    shooter_side > 0.0,
+                    "{name}: the miss is aimed at the shooter-side rim edge"
+                );
+
+                let mut pos = from;
+                let mut rim = false;
+                let mut terminal = ShotTerminal::InFlight;
+                for _ in 0..80 {
+                    let before = mechanical_energy(pos, vel);
+                    let step = basket.advance(&mut pos, &mut vel, rim);
+                    rim |= step.rim_touched;
+                    terminal = step.terminal;
+                    let after = mechanical_energy(pos, vel);
+                    assert!(
+                        after <= before + 0.5,
+                        "{name}: a rim/backboard contact must not add energy ({before} -> {after})"
+                    );
+                    let (_, tube_distance) = basket.rim_normal(pos);
+                    assert!(
+                        tube_distance >= contact_radius - 1.0e-3,
+                        "{name}: the ball must not stay inside the rim tube ({tube_distance})"
+                    );
+                    if terminal != ShotTerminal::InFlight {
+                        break;
+                    }
+                }
+                assert_eq!(terminal, ShotTerminal::Missed, "{name}");
+                assert!(rim, "{name}: a rim-out must actually touch the rim");
+                assert!(
+                    pos[2] > basket.rim_z,
+                    "{name}: the flight is cut while the ball is still above the rim"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn carom_catchable_distance_scales_with_shot_distance() {
+        // 可接点：球降到 2.6 m（站立摸高 + 起跳余量）以下才算可接。
+        const CATCHABLE_HEIGHT_M: f64 = 2.6;
+        for dir in [1.0, -1.0] {
+            let basket = ShotBasket {
+                rim_xy: (12.7 * dir, 0.0),
+                rim_z: 3.048,
+                attack_dir: dir,
+            };
+            for (name, from) in carom_spots() {
+                let from = [from[0] * dir, from[1] * dir, from[2]];
+                let mut pos = from;
+                let mut vel =
+                    basket.launch_field_goal(from, IntendedOutcomeClass::RimOut, ShotForm::Jumper);
+                let mut rim = false;
+                for _ in 0..80 {
+                    let step = basket.advance(&mut pos, &mut vel, rim);
+                    rim |= step.rim_touched;
+                    if step.terminal != ShotTerminal::InFlight {
+                        break;
+                    }
+                }
+                let cut_distance = libm::hypot(pos[0] - basket.rim_xy.0, pos[1] - basket.rim_xy.1);
+                assert!(
+                    cut_distance > 1.2 && cut_distance < 1.35,
+                    "{name}: the flight is cut just outside 1.2 m ({cut_distance})"
+                );
+                let drop = pos[2] - CATCHABLE_HEIGHT_M;
+                assert!(
+                    drop > 0.0,
+                    "{name}: the ball is still above catchable height"
+                );
+                let time = (vel[2] + libm::sqrt(vel[2] * vel[2] + 2.0 * GRAVITY_M_S2 * drop))
+                    / GRAVITY_M_S2;
+                let horizontal_speed = libm::hypot(vel[0], vel[1]);
+                let catchable_distance = cut_distance + horizontal_speed * time;
+                let shot_distance =
+                    libm::hypot(from[0] - basket.rim_xy.0, from[1] - basket.rim_xy.1);
+                println!(
+                    "{name}: shot {shot_distance:.2} m -> cut at {cut_distance:.2} m / z={:.2} m, catchable at {catchable_distance:.2} m (h_speed={horizontal_speed:.2} m/s, fall={time:.2} s)",
+                    pos[2]
+                );
+                // 物理规律：三分距离的碰框反弹明显更长，中距离更短（固定分组，不逐点调参）。
+                if shot_distance >= 6.0 {
+                    assert!(
+                        catchable_distance >= 2.5,
+                        "{name}: a long shot must produce a long carom ({catchable_distance})"
+                    );
+                } else {
+                    assert!(
+                        catchable_distance <= 3.0,
+                        "{name}: a short shot must not produce a long carom ({catchable_distance})"
+                    );
+                }
+                // 底角三分的反弹会横穿到球场另一侧——这是“无控出界”里越边线样本的物理来源。
+                if name == "corner_three" {
+                    assert!(
+                        pos[1] * dir < 0.0,
+                        "{name}: the corner carom crosses to the far side (y={})",
+                        pos[1]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backboard_bounces_reflect_and_never_tunnel() {
+        for dir in [1.0, -1.0] {
+            let basket = ShotBasket {
+                rim_xy: (12.7 * dir, 0.0),
+                rim_z: 3.048,
+                attack_dir: dir,
+            };
+            let board_x = basket.board_contact_x();
+            for outcome in [
+                IntendedOutcomeClass::BankMiss,
+                IntendedOutcomeClass::BackboardOnlyMiss,
+            ] {
+                let from = [10.4 * dir, 1.4, 2.6];
+                let mut pos = from;
+                let mut vel = basket.launch_velocity(from, outcome, 0.74);
+                let mut rim = false;
+                let mut touched_board = false;
+                for _ in 0..20 {
+                    let step = basket.advance(&mut pos, &mut vel, rim);
+                    if step.board != BackboardContact::None {
+                        touched_board = true;
+                        assert!(
+                            vel[0] * dir < 0.0,
+                            "a backboard bounce must reverse the normal velocity"
+                        );
+                    }
+                    rim |= step.rim_touched;
+                    let within_board_span = (pos[1] - basket.rim_xy.1).abs()
+                        <= BOARD_HALF_WIDTH_M + BALL_RADIUS_M
+                        && (basket.rim_z + BOARD_BOTTOM_OFFSET_M - BALL_RADIUS_M
+                            ..=basket.rim_z + BOARD_TOP_OFFSET_M + BALL_RADIUS_M)
+                            .contains(&pos[2]);
+                    if within_board_span {
+                        assert!(
+                            dir * (pos[0] - board_x) <= 1.0e-6,
+                            "the ball must never tunnel through the backboard plane"
+                        );
+                    }
+                    if step.terminal != ShotTerminal::InFlight {
+                        break;
+                    }
+                }
+                assert!(touched_board, "{outcome:?} must contact the backboard");
+            }
+        }
+    }
 }

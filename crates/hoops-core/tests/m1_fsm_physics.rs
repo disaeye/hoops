@@ -2243,7 +2243,7 @@ fn free_throw_rebound_starts_game_clock_and_three_tenths_at_first_control() {
         engine.state.game_clock_rem_10us = u32::from(residual_ds) * SUB_DS_UNITS;
         engine.state.game_clock_running = false;
         engine.state.shot_clock_running = false;
-        engine.tunables.rebound_tip_continue_prob = 0.0;
+        engine.tunables.resolution.rebound_tip_continue_prob = 0.0;
 
         for team_idx in 0..2 {
             for (position, roster) in engine.state.team_states[team_idx]
@@ -2321,7 +2321,7 @@ fn free_throw_rebound_starts_game_clock_and_three_tenths_at_first_control() {
         engine.state.game_clock_rem_10us = u32::from(residual_ds) * SUB_DS_UNITS;
         engine.state.game_clock_running = false;
         engine.state.shot_clock_running = false;
-        engine.tunables.rebound_tip_continue_prob = 1.0;
+        engine.tunables.resolution.rebound_tip_continue_prob = 1.0;
 
         for team_idx in 0..2 {
             for (position, roster) in engine.state.team_states[team_idx]
@@ -2400,7 +2400,7 @@ fn step_perimeter_scramble(
     engine.state.scramble_ticks = scramble_ticks;
     engine.state.ball.ball_state = BallState::Loose;
     engine.state.ball.owner_slot = None;
-    engine.tunables.rebound_tip_continue_prob = 0.0;
+    engine.tunables.resolution.rebound_tip_continue_prob = 0.0;
     set_clocks_exact_ds(&mut engine.state, 600, Some(100));
     engine.state.game_clock_running = true;
     engine.state.shot_clock_running = true;
@@ -2695,7 +2695,7 @@ fn fiba_expired_airball_waits_for_reachable_clear_defensive_control() {
         engine.state.shot_clock_rem_10us = Some(0);
         engine.state.game_clock_running = false;
         engine.state.shot_clock_running = true;
-        engine.tunables.rebound_tip_continue_prob = 0.0;
+        engine.tunables.resolution.rebound_tip_continue_prob = 0.0;
         (engine, sink)
     }
 
@@ -2881,6 +2881,9 @@ fn nba_l2m_frontcourt_inbound_backcourt_exception_is_limited_to_eligible_cases()
         inbound_spot: InboundSpot,
     ) -> (bool, bool, u8, u8) {
         let spot = inbound_spot;
+        // Home attacks -x in the second half; the fixture is written in first-half
+        // coordinates and mirrored by the authoritative direction.
+        let sign = attack_direction(quarter, 0);
         let spec = make_init_spec_with_ruleset(53, ruleset, "h", "a", 12);
         let mut sink = VecSimSink::default();
         let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
@@ -2908,12 +2911,12 @@ fn nba_l2m_frontcourt_inbound_backcourt_exception_is_limited_to_eligible_cases()
             post_made_fg: true,
             post_made_last_ft: false,
         });
-        engine.state.inbound_pass_start_m = [5.0, -4.0, 1.45];
-        engine.state.inbound_pass_target_m = [-6.0, 0.0, 1.25];
+        engine.state.inbound_pass_start_m = [sign * 5.0, -4.0, 1.45];
+        engine.state.inbound_pass_target_m = [sign * -6.0, 0.0, 1.25];
         engine.state.ball.last_team_control_side = Some(CommandSide::Home);
         for (idx, player) in engine.state.players.iter_mut().enumerate() {
             if idx < 15 {
-                player.x_m = -5.0;
+                player.x_m = sign * -5.0;
                 player.y_m = 0.0;
                 player.vx_m_s = 0.0;
                 player.vy_m_s = 0.0;
@@ -2939,11 +2942,11 @@ fn nba_l2m_frontcourt_inbound_backcourt_exception_is_limited_to_eligible_cases()
             .or_else(|| (0..5).find(|&slot| slot != 3 && lineup[slot] != ROSTER_IDX_NONE))
             .unwrap();
         let receiver = usize::from(lineup[receiver_pos]);
-        engine.state.players[receiver].x_m = -6.0;
+        engine.state.players[receiver].x_m = sign * -6.0;
         engine.state.players[receiver].y_m = 0.0;
         engine.state.players[receiver].vx_m_s = 0.0;
         engine.state.players[receiver].vy_m_s = 0.0;
-        engine.state.inbound_pass_target_m = [-6.0, 0.0, 1.25];
+        engine.state.inbound_pass_target_m = [sign * -6.0, 0.0, 1.25];
         engine.state.inbound_stage_ticks = 5;
         let status = engine.step(&mut sink);
         assert!(matches!(
@@ -3005,6 +3008,9 @@ fn nba_l2m_frontcourt_inbound_backcourt_exception_is_limited_to_eligible_cases()
 #[test]
 fn nba_l2m_inbound_pass_target_respects_quarter_clock_and_inbound_half() {
     fn inbound_target_x(ruleset: RuleSet, quarter: u8, clock_ds: u16, spot: InboundSpot) -> f64 {
+        // Expectations are expressed in Home's first-half frame; the engine now
+        // mirrors them for the second half, so undo that here.
+        let sign = attack_direction(quarter, 0);
         let spec = make_init_spec_with_ruleset(54, ruleset, "h", "a", 12);
         let mut sink = VecSimSink::default();
         let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
@@ -3046,11 +3052,12 @@ fn nba_l2m_inbound_pass_target_respects_quarter_clock_and_inbound_half() {
         );
         // A backcourt endline inbound is already in the backcourt; the L2M
         // exception matters only for frontcourt/midcourt spots.
-        let wanted_x = if l2m || spot == InboundSpot::BackcourtEndline {
-            -1.4
-        } else {
-            1.4
-        };
+        let wanted_x = sign
+            * if l2m || spot == InboundSpot::BackcourtEndline {
+                -1.4
+            } else {
+                1.4
+            };
         let lineup = engine.state.team_states[0].active_lineup_slots;
         let receiver_pos = engine.teams[0]
             .tactics
@@ -3073,7 +3080,7 @@ fn nba_l2m_inbound_pass_target_respects_quarter_clock_and_inbound_half() {
 
         for _ in 0..32 {
             if engine.state.inbound_sub_stage == 2 {
-                return engine.state.inbound_pass_target_m[0];
+                return sign * engine.state.inbound_pass_target_m[0];
             }
             let status = engine.step(&mut sink);
             assert!(matches!(
@@ -3366,7 +3373,7 @@ fn live_charge_requires_preexisting_legal_guarding_position() {
         engine.state.sim_tick = 2;
         // Drive charge probability is made certain without changing the geometric
         // requirements under test; production default remains probabilistic.
-        engine.tunables.charge_block_contact_scale = 10.0;
+        engine.tunables.referee.charge_block_contact_scale = 10.0;
 
         let attacker = engine.state.team_states[0].active_lineup_slots[0];
         let defender = engine.state.team_states[1].active_lineup_slots[0];
@@ -3710,7 +3717,7 @@ fn loose_pass_recovery_is_not_a_rebound_and_only_defensive_control_is_a_turnover
         set_clocks_exact_ds(&mut engine.state, 600, Some(18));
         engine.state.game_clock_running = true;
         engine.state.shot_clock_running = true;
-        engine.tunables.rebound_tip_continue_prob = 0.0;
+        engine.tunables.resolution.rebound_tip_continue_prob = 0.0;
 
         for team_idx in 0..2 {
             let near_ball = (team_idx == 0 && winner == CommandSide::Home)

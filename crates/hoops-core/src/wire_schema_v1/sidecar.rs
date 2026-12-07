@@ -5,64 +5,9 @@
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 
 pub const SELF_COACH_SIDECAR_BYTES: usize = 45;
-/// Sentinel for "none" in slot / coverage fields.
-pub const SELF_COACH_NONE: u8 = 0xFF;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SelfCoachFrameSidecar {
-    pub tick: u32,
-    /// Owning side (0 home, 1 away); a subscriber only receives its own side.
-    pub side: u8,
-    /// Own ball handler's team-local slot, or -1.
-    pub handler_slot: i8,
-    /// `CandidateAction::order_key().0` for the current continuous holder (0 Hold .. 6 PumpFake), 0xFF none.
-    pub decision_action: u8,
-    pub handler_epv_centi: i16,
-    /// Global court slot: home 0–4, away 5–9, 0xFF none.
-    pub pass1_slot: u8,
-    pub pass1_value_centi: i16,
-    pub pass1_intercept_permille: u16,
-    /// Same global slot convention as `pass1_slot`.
-    pub pass2_slot: u8,
-    pub pass2_value_centi: i16,
-    pub pass2_intercept_permille: u16,
-    /// Own defensive matchups: defender slot -> guarded offensive slot, 0xFF none.
-    pub matchups: [u8; 5],
-    pub screen_ready_ticks: u8,
-    pub switch_iso_ticks_left: u8,
-    /// `PnrCoverageKind` observed by the own offense against the opponent (public observation).
-    pub observed_coverage: u8,
-    pub play_phase_idx: u8,
-    pub possession_id: u32,
-    pub decision_tick: u32,
-    pub reserved: [u8; 9],
-}
-
-impl Default for SelfCoachFrameSidecar {
-    fn default() -> Self {
-        Self {
-            tick: 0,
-            side: 0,
-            handler_slot: -1,
-            decision_action: SELF_COACH_NONE,
-            handler_epv_centi: 0,
-            pass1_slot: SELF_COACH_NONE,
-            pass1_value_centi: 0,
-            pass1_intercept_permille: 0,
-            pass2_slot: SELF_COACH_NONE,
-            pass2_value_centi: 0,
-            pass2_intercept_permille: 0,
-            matchups: [SELF_COACH_NONE; 5],
-            screen_ready_ticks: 0,
-            switch_iso_ticks_left: 0,
-            observed_coverage: SELF_COACH_NONE,
-            play_phase_idx: 0,
-            possession_id: 0,
-            decision_tick: 0,
-            reserved: [0; 9],
-        }
-    }
-}
+pub use crate::intent_state::{
+    DecisionOwner, EngineIntentState, SelfCoachFrameSidecar, SELF_COACH_NONE,
+};
 
 impl SelfCoachFrameSidecar {
     pub fn empty(tick: u32, side: u8) -> Self {

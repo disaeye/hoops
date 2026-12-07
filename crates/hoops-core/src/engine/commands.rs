@@ -292,6 +292,11 @@ impl SimulationEngine {
                 if self.state.quarter == 1 && !self.state.q1_game_clock_ever_started {
                     return Err(CommandRejectReason::InvalidPhase);
                 }
+                // No timeout exists between periods: the intermission is already a
+                // dead ball and the next period has its own restart entitlement.
+                if self.state.game_phase == GamePhase::PeriodBreak {
+                    return Err(CommandRejectReason::InvalidPhase);
+                }
                 if self.state.game_phase == GamePhase::JumpBall {
                     if let Some(ref jb) = self.state.jump_ball_context {
                         if jb.ball_tossed && !jb.ball_tapped {
@@ -1093,6 +1098,17 @@ impl SimulationEngine {
                 queue_if_live_disallowed,
                 advance,
             } => {
+                // A request accepted earlier may resolve here once the period has
+                // ended. It has no window to charge: abort it without entering a timeout.
+                if self.state.game_phase == GamePhase::PeriodBreak {
+                    self.push_event(GameRecordEventPayload::AnchoredCommandAbortedRecord {
+                        ingress_seq: cmd.ingress_seq,
+                        side: cmd.side as u8,
+                        abort_reason_code: CommandAbortReason::PrerequisiteTimeoutUnavailable as u8,
+                        cmd_tag: p_cmd.cmd_tag(),
+                    });
+                    return;
+                }
                 if !self.ruleset.timeouts.live_ball_player_to_allowed
                     && matches!(
                         self.state.game_phase,

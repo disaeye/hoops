@@ -455,6 +455,65 @@ mod fixed_contact_pair_tests {
         assert_eq!(pairs.len(), MAX_CONTACT_PAIRS_PER_TICK);
         assert_eq!(pairs.len(), 25);
     }
+
+    fn actor(slot: usize, x: f64, y: f64, vx: f64, vy: f64, radius: f64) -> CcdActor {
+        let geometry = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = geometry.playable_bounds(radius);
+        CcdActor {
+            slot,
+            canonical_actor_id: slot as u8,
+            x,
+            y,
+            vx,
+            vy,
+            radius,
+            inv_mass: 1.0 / 95.0,
+            bounds,
+        }
+    }
+
+    /// ISS-021: a local component that cannot advance must not consume the
+    /// remaining time of players who are not touching anything. Ten players
+    /// pushing toward one point keep re-entering contact, so neither the TOI
+    /// passes nor the surface-lock loop can consume the pending time.
+    #[test]
+    fn an_unconverged_component_does_not_freeze_an_unrelated_player() {
+        let radius = 0.28;
+        let mut actors = [actor(0, 0.0, 0.0, 0.0, 0.0, radius); 10];
+        for (slot, a) in actors.iter_mut().enumerate() {
+            let angle = 2.0 * core::f64::consts::PI * (slot as f64) / 10.0;
+            let (sx, sy) = (libm::cos(angle), libm::sin(angle));
+            *a = actor(slot, sx * 0.9, sy * 0.9, -sx * 2.0, -sy * 2.0, radius);
+        }
+        // One untouched player far away, moving along x.
+        actors[9] = actor(9, -9.0, 4.0, 3.0, 0.0, radius);
+        let dt = 0.1;
+        let before = actors[9].x;
+        let mut audit = AuditGroundTruthRecord::default();
+        run_swept_ccd_step(
+            &mut actors,
+            dt,
+            1,
+            CcdDebugHooks::default(),
+            &mut audit,
+            &mut [0.0; 10],
+        );
+        let moved = actors[9].x - before;
+        assert!(
+            (moved - 3.0 * dt).abs() < 1.0e-9,
+            "the unrelated player must integrate its own velocity over the full tick, moved {moved}"
+        );
+        // The crowded component still separates: the fix must not introduce overlap.
+        for i in 0..9 {
+            for j in (i + 1)..9 {
+                let dist = libm::hypot(actors[j].x - actors[i].x, actors[j].y - actors[i].y);
+                assert!(
+                    dist >= 2.0 * radius - 1.0e-3,
+                    "no penetration between slots {i} and {j}, dist {dist}"
+                );
+            }
+        }
+    }
 }
 
 fn deterministic_coincident_normal(cid_a: u8, cid_b: u8) -> (f64, f64) {
@@ -1045,7 +1104,34 @@ pub fn run_swept_ccd_step(
             }
         }
         if t_rem > 1.0e-12 {
-            // Freeze remaining mutually-pressing motion and finish remaining dt safely
+            // Only the components still pressing against each other stop at their
+            // surface. Players that are not touching anything keep integrating
+            // their own velocity over the remaining time (ISS-021), so a local
+            // non-convergence cannot stall the rest of the court.
+            let mut locked = [false; MAX_CCD_ACTORS];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let (_, _, d) = pair_normal(&actors[i], &actors[j]);
+                    if d <= actors[i].radius + actors[j].radius + EPS_SEP_M {
+                        locked[i] = true;
+                        locked[j] = true;
+                    }
+                }
+            }
+            for (i, a) in actors.iter_mut().enumerate().take(n) {
+                if locked[i] {
+                    continue;
+                }
+                a.x += a.vx * t_rem;
+                a.y += a.vy * t_rem;
+                let (cx, cy) = a.bounds.clamp(a.x, a.y);
+                a.x = cx;
+                a.y = cy;
+            }
+            // The advanced players may now touch a locked component; resolve that
+            // without moving the locked ones, then drop the consumed time.
+            project_joint_depenetration(actors, tick, hooks, audit);
+            clamp_near_contact_and_wall_velocities(actors, closing_speed);
             if hooks.capture_sub_segments {
                 record_sub_segment(audit, actors, tau_prev, dt_s);
             }

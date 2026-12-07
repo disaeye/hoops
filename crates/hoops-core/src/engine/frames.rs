@@ -151,16 +151,8 @@ mod footwork_telemetry_tests {
             &ground_catch,
             PlayerActionState::Drive
         ));
-        let zero_step_actions = crate::tactics::legal_actions_for_holder(
-            &ground_catch,
-            &[(1, 1)],
-            true,
-            Some(180),
-            &EngineTunables::default(),
-            false,
-            0,
-            Some(1_800_000),
-        );
+        let zero_step_actions =
+            crate::tactics::legal_actions_for_holder(&ground_catch, &[(1, 1)], true);
         assert!(zero_step_actions.contains(&crate::tactics::CandidateAction::Drive { corridor: 0 }));
 
         let mut airborne_catch = footwork_for_catch(true, 13, 344);

@@ -46,7 +46,7 @@ pub(super) struct LocomotionProfile {
 }
 
 impl LocomotionProfile {
-    pub(super) fn from_tunables(t: &EngineTunables) -> Self {
+    pub(super) fn from_tunables(t: &PhysicsTunables) -> Self {
         Self {
             lateral_cap: t.locomotion_params[0],
             backward_cap: t.locomotion_params[1],
@@ -214,7 +214,8 @@ impl SimulationEngine {
     }
 
     pub(super) fn advance_ball_with_floor(&mut self) {
-        let [restitution, tangential_keep, roll_decel_m_s2] = self.tunables.ball_ground_params;
+        let [restitution, tangential_keep, roll_decel_m_s2] =
+            self.tunables.physics.ball_ground_params;
         let ball = &mut self.state.ball;
         advance_ball(
             &mut ball.position_m,
@@ -245,7 +246,7 @@ impl SimulationEngine {
             player.facing_rad,
             player_radius * 0.8,
             ball_x_m,
-            if team_idx == 0 { 1.0 } else { -1.0 },
+            crate::rules::attack_direction(self.state.quarter, team_idx),
         )
     }
 
@@ -264,7 +265,7 @@ impl SimulationEngine {
             player.facing_rad,
             player_radius * 0.8,
             ball_x_m,
-            if team_idx == 0 { 1.0 } else { -1.0 },
+            crate::rules::attack_direction(self.state.quarter, team_idx),
         )
     }
 
@@ -469,7 +470,7 @@ impl SimulationEngine {
     /// 球员本拍的朝向角速度：基础角速度随横移敏捷属性缩放，平衡恢复期间下降
     #[inline]
     pub(super) fn turn_rate_for(
-        t: &EngineTunables,
+        t: &PhysicsTunables,
         snap: &CompiledPlayerSnapshot,
         recovery_ticks: u8,
     ) -> f64 {
@@ -552,7 +553,7 @@ impl SimulationEngine {
     /// 两名球员接触时的平衡恢复拍数：劣势方（力量 / 体重）恢复更久，上限为 `contact_params[0]`
     #[inline]
     fn contact_recovery_ticks(&self, advantage: f64) -> u8 {
-        contact_recovery_ticks_for_advantage(advantage, self.tunables.contact_params[0])
+        contact_recovery_ticks_for_advantage(advantage, self.tunables.physics.contact_params[0])
     }
 
     fn apply_physical_body_contact_mechanics(
@@ -566,10 +567,10 @@ impl SimulationEngine {
         let rim_away = self.geom.rim_xy(-1.0);
         let mut riding = [false; 30];
         let (box_half_angle, anchor_scale, hip_ride_max, backdown_push) = (
-            self.tunables.contact_params[2],
-            self.tunables.contact_params[3],
-            self.tunables.contact_params[4],
-            self.tunables.contact_params[5],
+            self.tunables.physics.contact_params[2],
+            self.tunables.physics.contact_params[3],
+            self.tunables.physics.contact_params[4],
+            self.tunables.physics.contact_params[5],
         );
 
         for sa in 0..5 {
@@ -596,7 +597,7 @@ impl SimulationEngine {
                 let dy = by - ay;
                 let dist = libm::hypot(dx, dy);
                 let touch_thresh = actors[ia].radius + actors[ib].radius + 0.18;
-                if dist > touch_thresh + 2.0 * self.tunables.contact_params[1] {
+                if dist > touch_thresh + 2.0 * self.tunables.physics.contact_params[1] {
                     continue;
                 }
                 let pa = self.state.players[ra as usize];
@@ -614,7 +615,7 @@ impl SimulationEngine {
                     }
                     let alignment = -libm::sin(p.facing_rad) * nx + libm::cos(p.facing_rad) * ny;
                     (snap.physical.screen_half_width_m() - radius)
-                        .clamp(0.0, self.tunables.contact_params[1])
+                        .clamp(0.0, self.tunables.physics.contact_params[1])
                         * alignment.abs()
                 };
                 let extension = shoulder_extension(&pa, snap_a, actors[ia].radius)
@@ -820,7 +821,7 @@ impl SimulationEngine {
         receiver_pos: usize,
     ) -> Result<ContactPairs, RngBudgetExceeded> {
         self.tick_player_action_timers();
-        let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let nav_b = self.geom.inbounds_nav_bounds(0.55);
         let stop_bounds = self
@@ -910,8 +911,9 @@ impl SimulationEngine {
                         p.y_m,
                     )
                 };
-                let turn_rate = Self::turn_rate_for(&self.tunables, snap, rec_ticks);
-                let profile = LocomotionProfile::from_tunables(&self.tunables).for_player(snap);
+                let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap, rec_ticks);
+                let profile =
+                    LocomotionProfile::from_tunables(&self.tunables.physics).for_player(snap);
                 let navigation = if is_off && p_pos == inbounder_pos {
                     NavigationVelocity::UNRESTRICTED
                 } else {
@@ -995,11 +997,16 @@ impl SimulationEngine {
         during_shot_flight: bool,
     ) -> Result<(), RngBudgetExceeded> {
         self.tick_player_action_timers();
-        let attack_dir = if off_idx == 0 { 1.0 } else { -1.0 };
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let ball_pos = self.state.ball.position_m;
         let ball_velocity = self.state.ball.velocity_m_s;
         let ball_xy = (ball_pos[0], ball_pos[1]);
+        let rebound_landing_xy = if during_shot_flight {
+            ball_xy
+        } else {
+            predict_first_rebound_landing(ball_pos, ball_velocity)
+        };
         let can_jump_for_rebound = !during_shot_flight
             && !matches!(
                 self.state.scramble_origin,
@@ -1028,10 +1035,10 @@ impl SimulationEngine {
             ranked_crashers[slot] = (slot, priority);
         }
         ranked_crashers.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut crash = [false; 5];
+        let mut default_crash = [false; 5];
         for &(slot, _) in &ranked_crashers[..crash_cnt] {
             if slot != usize::MAX {
-                crash[slot] = true;
+                default_crash[slot] = true;
             }
         }
         let team = self.team_policy_observation(off_idx);
@@ -1044,7 +1051,7 @@ impl SimulationEngine {
             self.policies.at::<decision::CrashAssignments>(team.side),
             &observation,
             &[],
-            &crash,
+            &default_crash,
             |defaults| Some(*defaults),
             |mask| {
                 mask.iter().filter(|&&assigned| assigned).count() <= crash_cnt
@@ -1056,7 +1063,7 @@ impl SimulationEngine {
         );
         let crash = self
             .accept_policy::<decision::CrashAssignments>(off_idx, proposed)
-            .unwrap_or([false; 5]);
+            .unwrap_or(default_crash);
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
@@ -1108,17 +1115,21 @@ impl SimulationEngine {
                         let box_y = (my + (vy / vn) * 0.75) * 0.25;
                         (box_x, box_y)
                     }
-                } else if !is_off || crash[p_pos] {
+                } else if is_off && crash[p_pos] {
+                    // Offensive crashers attack the predicted first landing point; defensive
+                    // box-outs keep their existing assignment and react to the live ball.
+                    rebound_landing_xy
+                } else if !is_off {
                     ball_xy
                 } else {
                     (rim_xy.0 - attack_dir * 6.5, ((p_pos as f64) - 1.5) * 2.6)
                 };
                 let (tx, ty) = nav_b.clamp(raw_tx, raw_ty);
 
-                let max_spd = self.tunables.max_offball_speed_min_max_m_s[0]
+                let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
                     + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
-                        * (self.tunables.max_offball_speed_min_max_m_s[1]
-                            - self.tunables.max_offball_speed_min_max_m_s[0]);
+                        * (self.tunables.physics.max_offball_speed_min_max_m_s[1]
+                            - self.tunables.physics.max_offball_speed_min_max_m_s[0]);
                 let max_acc =
                     6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
                 let reb_spd_scale = if !during_shot_flight {
@@ -1187,8 +1198,9 @@ impl SimulationEngine {
                     };
                     (p.contact_recovery_ticks, b, p.x_m, p.y_m)
                 };
-                let turn_rate = Self::turn_rate_for(&self.tunables, snap, rec_ticks);
-                let profile = LocomotionProfile::from_tunables(&self.tunables).for_player(snap);
+                let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap, rec_ticks);
+                let profile =
+                    LocomotionProfile::from_tunables(&self.tunables.physics).for_player(snap);
                 let navigation = NavigationVelocity::for_player(
                     &self.state.players[r as usize],
                     stop_bounds,
@@ -1298,6 +1310,14 @@ impl SimulationEngine {
         let _ = self.run_ccd_on_actors(&mut actors[..actor_count]);
         Ok(())
     }
+}
+
+/// Project the first floor-contact point using the committed carom velocity.
+/// The ball dynamics are unchanged; this only chooses the assigned crasher's movement target.
+fn predict_first_rebound_landing(ball: [f64; 3], velocity: [f64; 3]) -> (f64, f64) {
+    let time =
+        crate::physics::projectile::time_to_land(ball[2], velocity[2], BALL_RADIUS_M, GRAVITY_M_S2);
+    (ball[0] + velocity[0] * time, ball[1] + velocity[1] * time)
 }
 
 /// Short descending-ball forecast, independent of the navigation target.
@@ -1414,7 +1434,7 @@ mod footwork_landing_tests {
 
     #[test]
     fn sideline_braking_starts_before_crossing_and_keeps_tangential_movement() {
-        let profile = LocomotionProfile::from_tunables(&EngineTunables::default());
+        let profile = LocomotionProfile::from_tunables(&PhysicsTunables::default());
         let geom = crate::physics::CourtGeometry::from_rules(&RuleSet::nba_default().court);
         let bounds = geom.inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
         for side in [-1.0, 1.0] {
@@ -1465,14 +1485,14 @@ mod footwork_landing_tests {
     #[test]
     fn locomotion_tunables_change_lateral_speed_and_contact_recovery_acceleration() {
         let mut slow_lateral = EngineTunables::default();
-        slow_lateral.locomotion_params[0] = 0.2;
+        slow_lateral.physics.locomotion_params[0] = 0.2;
         let fast_lateral = EngineTunables::default();
         let mut lateral_player = PlayerRuntimeState {
             vy_m_s: 5.0,
             ..PlayerRuntimeState::default()
         };
-        let slow_profile = LocomotionProfile::from_tunables(&slow_lateral);
-        let fast_profile = LocomotionProfile::from_tunables(&fast_lateral);
+        let slow_profile = LocomotionProfile::from_tunables(&slow_lateral.physics);
+        let fast_profile = LocomotionProfile::from_tunables(&fast_lateral.physics);
         SimulationEngine::steer_player_velocity(
             &mut lateral_player,
             0.0,
@@ -1562,16 +1582,7 @@ mod footwork_landing_tests {
             &player.footwork,
             PlayerActionState::Drive,
         ));
-        let actions = crate::tactics::legal_actions_for_holder(
-            &player.footwork,
-            &[(1, 1)],
-            false,
-            Some(140),
-            &EngineTunables::default(),
-            false,
-            0,
-            Some(1_400_000),
-        );
+        let actions = crate::tactics::legal_actions_for_holder(&player.footwork, &[(1, 1)], false);
         assert!(actions
             .iter()
             .any(|action| matches!(action, CandidateAction::Shoot)));

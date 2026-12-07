@@ -43,6 +43,16 @@ pub struct PnrAuditEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowPlayTarget {
+    pub play_id: PlayId,
+    pub phase_idx: u8,
+    pub handler_role: u8,
+    pub handler_action_kind: u8,
+    pub task_role: u8,
+    pub task_action_kind: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayHandoffMode {
     Continue,
     ShortReset,
@@ -67,6 +77,7 @@ pub struct AuditGroundTruthRecord {
     pub shots: Vec<ShotAuditSample>,
     pub pnr_events: Vec<PnrAuditEvent>,
     pub play_handoff: Option<PlayHandoffAudit>,
+    pub follow_play_target: Option<FollowPlayTarget>,
     pub fiba_def_paint_gt_3s_legal: u32,
     pub spacing_min_dist_m: Option<f64>,
     pub wing_def_dist_m: Option<f64>,
@@ -83,6 +94,7 @@ impl AuditGroundTruthRecord {
         self.shots.clear();
         self.pnr_events.clear();
         self.play_handoff = None;
+        self.follow_play_target = None;
         self.fiba_def_paint_gt_3s_legal = 0;
         self.spacing_min_dist_m = None;
         self.wing_def_dist_m = None;

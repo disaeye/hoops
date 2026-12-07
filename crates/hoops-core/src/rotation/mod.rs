@@ -9,25 +9,25 @@ pub fn update_stamina_live_tick(
     high_contact_load: bool,
     tunables: &EngineTunables,
 ) {
-    let max_spd = tunables.max_offball_speed_min_max_m_s[0]
+    let max_spd = tunables.physics.max_offball_speed_min_max_m_s[0]
         + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
-            * (tunables.max_offball_speed_min_max_m_s[1]
-                - tunables.max_offball_speed_min_max_m_s[0]);
+            * (tunables.physics.max_offball_speed_min_max_m_s[1]
+                - tunables.physics.max_offball_speed_min_max_m_s[0]);
     let stamina_rating = f64::from(snap.attributes[AttrIdx::StaminaRating]);
-    let stamina_factor =
-        tunables.stamina_factor_base - tunables.stamina_factor_slope * (stamina_rating / 99.0);
+    let stamina_factor = tunables.stamina.stamina_factor_base
+        - tunables.stamina.stamina_factor_slope * (stamina_rating / 99.0);
 
     if is_on_court {
         let u = (speed_m_s / max_spd.max(1.0)).clamp(0.0, 1.2);
         let c_load = if high_contact_load { 1.0 } else { 0.0 };
-        if u > tunables.burst_drain_speed_trigger_u || high_contact_load {
-            let drain = (tunables.burst_drain_speed_coeff
-                * (u - tunables.burst_drain_speed_offset_u).max(0.0)
-                + tunables.burst_drain_contact_coeff * c_load)
+        if u > tunables.stamina.burst_drain_speed_trigger_u || high_contact_load {
+            let drain = (tunables.stamina.burst_drain_speed_coeff
+                * (u - tunables.stamina.burst_drain_speed_offset_u).max(0.0)
+                + tunables.stamina.burst_drain_contact_coeff * c_load)
                 * stamina_factor;
             player.burst_energy = (player.burst_energy - drain).clamp(0.0, 100.0);
         } else {
-            let rec = tunables.burst_recovery_rate
+            let rec = tunables.stamina.burst_recovery_rate
                 * (1.0 - u.min(1.0))
                 * (player.cumulative_stamina / 100.0);
             player.burst_energy = (player.burst_energy + rec)
@@ -36,8 +36,8 @@ pub fn update_stamina_live_tick(
         }
 
         let ratio = ((100.0 - player.burst_energy) / 100.0).clamp(0.0, 1.0);
-        let cum_drain = (tunables.cum_stamina_base_drain_per_live_tick
-            + tunables.cum_stamina_burst_load_coeff * ratio)
+        let cum_drain = (tunables.stamina.cum_stamina_base_drain_per_live_tick
+            + tunables.stamina.cum_stamina_burst_load_coeff * ratio)
             * stamina_factor;
         player.cumulative_stamina = (player.cumulative_stamina - cum_drain).clamp(0.0, 100.0);
         if player.burst_energy > player.cumulative_stamina {
@@ -47,7 +47,7 @@ pub fn update_stamina_live_tick(
             player.stint_lock_remaining_live_ticks.saturating_sub(1);
     } else {
         player.cumulative_stamina = (player.cumulative_stamina
-            + tunables.bench_stamina_recovery_per_live_tick)
+            + tunables.stamina.bench_stamina_recovery_per_live_tick)
             .clamp(0.0, 100.0);
         player.burst_energy = player.cumulative_stamina;
     }
@@ -60,9 +60,9 @@ pub fn apply_deadtime_stamina_recovery(
     tunables: &EngineTunables,
 ) {
     let delta = match reason_tag {
-        0..=2 => tunables.timeout_stamina_recovery,
-        3 => tunables.period_break_stamina_recovery,
-        4 => tunables.halftime_stamina_recovery,
+        0..=2 => tunables.stamina.timeout_stamina_recovery,
+        3 => tunables.stamina.period_break_stamina_recovery,
+        4 => tunables.stamina.halftime_stamina_recovery,
         _ => 0.0,
     };
     if delta <= 0.0 {
@@ -78,10 +78,10 @@ pub fn apply_deadtime_stamina_recovery(
 
 #[inline]
 pub fn compute_fatigue_penalty(cum_stamina: f64, tunables: &EngineTunables) -> f64 {
-    let threshold = tunables.fatigue_penalty_threshold.clamp(1.0, 100.0);
+    let threshold = tunables.stamina.fatigue_penalty_threshold.clamp(1.0, 100.0);
     let depletion = (1.0 - cum_stamina / 100.0).clamp(0.0, 1.0);
     let overload = ((threshold - cum_stamina) / threshold).clamp(0.0, 1.0);
-    0.30 * depletion + 0.70 * libm::pow(overload, tunables.fatigue_penalty_exponent)
+    0.30 * depletion + 0.70 * libm::pow(overload, tunables.stamina.fatigue_penalty_exponent)
 }
 
 pub fn player_fatigue(player: &PlayerRuntimeState, tunables: &EngineTunables) -> f64 {
@@ -548,11 +548,12 @@ pub fn plan_ai_substitutions(
 
     // P2: Foul trouble protection
     let foul_thresholds = if is_fiba {
-        tunables.rotation_foul_trouble_fiba_q1_h1_q3
+        tunables.coach.rotation_foul_trouble_fiba_q1_h1_q3
     } else {
-        tunables.rotation_foul_trouble_nba_q1_h1_q3
+        tunables.coach.rotation_foul_trouble_nba_q1_h1_q3
     };
-    let foul_unlock = quarter >= 4 && game_clock_ds <= tunables.rotation_foul_unlock_q4_clock_ds;
+    let foul_unlock =
+        quarter >= 4 && game_clock_ds <= tunables.coach.rotation_foul_unlock_q4_clock_ds;
     if !foul_unlock {
         let limit = match quarter {
             1 => foul_thresholds[0],
@@ -587,13 +588,14 @@ pub fn plan_ai_substitutions(
 
     // P3: Stamina fatigue or garbage time
     let is_garbage = quarter >= 4
-        && score_diff.unsigned_abs() >= (tunables.garbage_time_abs_diff_and_clock_ds[0] as u32)
-        && game_clock_ds <= tunables.garbage_time_abs_diff_and_clock_ds[1];
+        && score_diff.unsigned_abs()
+            >= (tunables.coach.garbage_time_abs_diff_and_clock_ds[0] as u32)
+        && game_clock_ds <= tunables.coach.garbage_time_abs_diff_and_clock_ds[1];
     let mut next_on = [0usize; 5];
     let mut next_on_len = 0usize;
     for &r in &on_court_buf[..on_court_len] {
         let p = &players[r];
-        let fatigued = p.cumulative_stamina < tunables.rotation_sub_out_stamina;
+        let fatigued = p.cumulative_stamina < tunables.coach.rotation_sub_out_stamina;
         if (fatigued || is_garbage)
             && can_sub_out_voluntary(r, &used_in, &on_court_buf[..on_court_len], &used_out)
         {
@@ -601,7 +603,7 @@ pub fn plan_ai_substitutions(
                 let threshold = if is_garbage {
                     50.0
                 } else {
-                    tunables.rotation_sub_in_stamina
+                    tunables.coach.rotation_sub_in_stamina
                 };
                 if players[in_r].cumulative_stamina >= threshold
                     && players[in_r].cumulative_stamina > p.cumulative_stamina + 8.0
@@ -646,7 +648,7 @@ pub fn plan_ai_substitutions(
                     on_court_count,
                     false,
                 )
-                || players[target_r].cumulative_stamina < tunables.rotation_sub_in_stamina
+                || players[target_r].cumulative_stamina < tunables.coach.rotation_sub_in_stamina
             {
                 continue;
             }
@@ -685,7 +687,7 @@ pub fn plan_ai_substitutions(
                         on_court_count,
                         false,
                     )
-                    || players[target_r].cumulative_stamina < tunables.rotation_sub_in_stamina
+                    || players[target_r].cumulative_stamina < tunables.coach.rotation_sub_in_stamina
                 {
                     continue;
                 }
@@ -738,7 +740,7 @@ pub fn plan_ai_substitutions(
                 if in_pos.is_none()
                     || used_in[in_r]
                     || used_out[out_r]
-                    || players[in_r].cumulative_stamina < tunables.rotation_sub_in_stamina
+                    || players[in_r].cumulative_stamina < tunables.coach.rotation_sub_in_stamina
                     || !is_player_eligible_for_sub_in(
                         &players[in_r],
                         ruleset,
@@ -905,9 +907,9 @@ pub fn update_clutch_coaching_flags(
     tunables: &EngineTunables,
 ) -> bool {
     let diff = (team_state.score_on_court as i32) - (opp_score as i32);
-    let [min_def, max_def] = tunables.intentional_foul_deficit_min_max;
+    let [min_def, max_def] = tunables.coach.intentional_foul_deficit_min_max;
     let margin_ok = shot_clock_ds.is_none_or(|sc| {
-        game_clock_ds <= sc.saturating_add(tunables.intentional_foul_clock_margin_ds)
+        game_clock_ds <= sc.saturating_add(tunables.coach.intentional_foul_clock_margin_ds)
     });
     team_state.intentional_foul_mode = match policy {
         IntentionalFoulPolicy::Disabled => false,
@@ -924,7 +926,7 @@ pub fn update_clutch_coaching_flags(
     let foul_up_three_active = matches!(foul_up_three_policy, FoulUpThreePolicy::Under6sIfBonus)
         && quarter >= 4
         && diff == 3
-        && game_clock_ds <= tunables.foul_up_three_max_clock_ds
+        && game_clock_ds <= tunables.coach.foul_up_three_max_clock_ds
         && opp_in_bonus_on_next_foul;
 
     team_state.intentional_foul_mode || foul_up_three_active

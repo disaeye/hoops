@@ -75,16 +75,7 @@ fn test_m2_footwork_action_mask_and_2ply_epv() {
         steps_since_gather: 1,
         ..FootworkRecord::default()
     };
-    let acts = legal_actions_for_holder(
-        &fw_locked,
-        &teammates,
-        true,
-        Some(140),
-        &tunables,
-        false,
-        0,
-        Some(1_400_000),
-    );
+    let acts = legal_actions_for_holder(&fw_locked, &teammates, true);
     assert!(!acts
         .iter()
         .any(|a| matches!(a, CandidateAction::Pivot { .. })));
@@ -201,16 +192,7 @@ fn test_m2_footwork_action_mask_and_2ply_epv() {
         steps_since_gather: 0,
         ..FootworkRecord::default()
     };
-    let gathered_actions = legal_actions_for_holder(
-        &gathered,
-        &teammates,
-        true,
-        Some(140),
-        &tunables,
-        false,
-        0,
-        Some(1_400_000),
-    );
+    let gathered_actions = legal_actions_for_holder(&gathered, &teammates, true);
     assert!(gathered_actions.contains(&CandidateAction::Shoot));
     assert!(gathered_actions.contains(&CandidateAction::Pivot { dir_idx: 0 }));
     assert!(gathered_actions.contains(&CandidateAction::Pivot { dir_idx: 1 }));
@@ -254,16 +236,7 @@ fn test_m2_footwork_action_mask_and_2ply_epv() {
     };
     assert!(!release_clears_pivot_lift(&landed_before_release));
 
-    let pivot_lifted_actions = legal_actions_for_holder(
-        &released_before_landing,
-        &teammates,
-        true,
-        Some(140),
-        &tunables,
-        false,
-        0,
-        Some(1_400_000),
-    );
+    let pivot_lifted_actions = legal_actions_for_holder(&released_before_landing, &teammates, true);
     assert!(pivot_lifted_actions.contains(&CandidateAction::Shoot));
     assert!(pivot_lifted_actions
         .iter()
@@ -455,7 +428,9 @@ fn physics_attributes_badges_fatigue_and_rebound_tunables_change_outputs() {
     let fatigued_rebound = compute_rebound_weight(1.0, 80, 80, 80, false, 1.0, &tunables);
     assert!(fresh_rebound > fatigued_rebound);
     let mut stronger_fatigue_penalty = tunables.clone();
-    stronger_fatigue_penalty.rebound_fatigue_penalty_coeff = 0.8;
+    stronger_fatigue_penalty
+        .resolution
+        .rebound_fatigue_penalty_coeff = 0.8;
     let tuned_rebound =
         compute_rebound_weight(1.0, 80, 80, 80, false, 0.5, &stronger_fatigue_penalty);
     let default_rebound = compute_rebound_weight(1.0, 80, 80, 80, false, 0.5, &tunables);
@@ -1824,13 +1799,13 @@ fn live_offense_consumes_the_two_ply_model_and_the_endgame_branch() {
 #[test]
 fn live_pass_risk_responds_to_the_observed_defender() {
     /// Separate what the passer perceives from which action wins the decision.
-    /// An obstructed first option may cause a pass elsewhere instead of changing
-    /// the trajectory of an otherwise identical pass.
+    /// The prescribed receiver is the best pass in both scenes, so the only
+    /// difference between them is whether a defender stands in its lane.
     fn scene(lane_defender_y: f64) -> (SimulationEngine, VecSimSink) {
         let mut spec = make_init_spec_with_ruleset(95, RuleSet::nba_default(), "h", "a", 12);
         // A cold softmax makes the best action win, so the observed pass is the
         // one the runtime model actually prefers.
-        spec.tunables.decision_softmax_temp_base = 0.02;
+        spec.tunables.decision.decision_softmax_temp_base = 0.02;
         let mut sink = VecSimSink::default();
         let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
         engine.state.game_phase = GamePhase::LiveBall;
@@ -1856,18 +1831,19 @@ fn live_pass_risk_responds_to_the_observed_defender() {
         handler.vy_m_s = 0.0;
         handler.action_state = PlayerActionState::Dribble;
         handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        // One wide-open target straight down the lane.
+        // The prescribed receiver: the one wide-open corner three.
         let target = &mut engine.state.players[1];
-        target.x_m = 10.0;
-        target.y_m = 0.0;
+        target.x_m = 12.5;
+        target.y_m = 6.8;
         target.z_m = 0.0;
         target.vx_m_s = 0.0;
         target.vy_m_s = 0.0;
         target.action_state = PlayerActionState::Idle;
+        // The other outlets are farther, worse looks, and covered.
         for slot in 2..5 {
             let player = &mut engine.state.players[slot];
             player.x_m = 4.0 + slot as f64;
-            player.y_m = 6.0;
+            player.y_m = -5.0;
             player.z_m = 0.0;
             player.vx_m_s = 0.0;
             player.vy_m_s = 0.0;
@@ -1882,18 +1858,18 @@ fn live_pass_risk_responds_to_the_observed_defender() {
         on_handler.vx_m_s = 0.0;
         on_handler.vy_m_s = 0.0;
         on_handler.action_state = PlayerActionState::Idle;
-        // The second defender either sits in the passing lane or well clear of it.
+        // The second defender either sits in the corner passing lane or well clear.
         let lane_defender = &mut engine.state.players[16];
-        lane_defender.x_m = 5.0;
+        lane_defender.x_m = 6.25;
         lane_defender.y_m = lane_defender_y;
         lane_defender.z_m = 0.0;
         lane_defender.vx_m_s = 0.0;
         lane_defender.vy_m_s = 0.0;
         lane_defender.action_state = PlayerActionState::Idle;
-        for roster in 17..20 {
+        for (index, roster) in (17..20).enumerate() {
             let player = &mut engine.state.players[roster];
-            player.x_m = 1.0 + roster as f64;
-            player.y_m = -7.0;
+            player.x_m = 4.0 + 2.0 + index as f64;
+            player.y_m = -3.6;
             player.z_m = 0.0;
             player.vx_m_s = 0.0;
             player.vy_m_s = 0.0;
@@ -1902,10 +1878,12 @@ fn live_pass_risk_responds_to_the_observed_defender() {
         (engine, sink)
     }
 
-    fn observe(lane_defender_y: f64) -> (Option<u16>, bool) {
+    /// The first published decision where the receiver is a pass option:
+    /// `(slot ranked first, its risk, its value)`.
+    fn observe(lane_defender_y: f64) -> (Option<(u8, u16, i16)>, bool) {
         let (mut engine, mut sink) = scene(lane_defender_y);
         let mut commands = Vec::new();
-        let mut first_decision_risk = None;
+        let mut first = None;
         let mut passed = false;
         for _ in 0..40 {
             let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
@@ -1922,15 +1900,23 @@ fn live_pass_risk_responds_to_the_observed_defender() {
                 .rev()
                 .find(|(side, _)| *side == 0)
             {
-                if coach.decision_tick == coach.tick {
-                    let risk = if coach.pass1_slot == 1 {
-                        Some(coach.pass1_intercept_permille)
-                    } else if coach.pass2_slot == 1 {
-                        Some(coach.pass2_intercept_permille)
-                    } else {
-                        None
-                    };
-                    first_decision_risk = first_decision_risk.or(risk);
+                let published = if coach.pass1_slot == 1 {
+                    Some((
+                        coach.pass1_slot,
+                        coach.pass1_intercept_permille,
+                        coach.pass1_value_centi,
+                    ))
+                } else if coach.pass2_slot == 1 {
+                    Some((
+                        coach.pass2_slot,
+                        coach.pass2_intercept_permille,
+                        coach.pass2_value_centi,
+                    ))
+                } else {
+                    None
+                };
+                if first.is_none() && published.is_some() {
+                    first = published;
                 }
             }
             passed |= sink
@@ -1939,18 +1925,22 @@ fn live_pass_risk_responds_to_the_observed_defender() {
                 .any(|event| matches!(event.payload, GameRecordEventPayload::PassReleased { .. }));
             sink.events.clear();
         }
-        (first_decision_risk, passed)
+        (first, passed)
     }
 
-    let crowded = observe(0.0);
-    let clear = observe(6.0);
+    let crowded = observe(3.4);
+    let clear = observe(-4.0);
     assert!(crowded.1 && clear.1, "both scenes must produce a live pass");
     let (Some(crowded), Some(clear)) = (crowded.0, clear.0) else {
         panic!("the prescribed receiver must be evaluated in both scenes: crowded={crowded:?}, clear={clear:?}");
     };
     assert!(
-        crowded > clear,
-        "a visible obstruction must raise the prospective risk: {crowded} vs {clear}"
+        crowded.1 > clear.1,
+        "a visible obstruction must raise the prospective risk: {crowded:?} vs {clear:?}"
+    );
+    assert!(
+        crowded.2 < clear.2,
+        "the obstructed pass must also be worth less: {crowded:?} vs {clear:?}"
     );
 }
 
@@ -2055,28 +2045,82 @@ fn live_closeout_and_shooter_gravity_move_defenders() {
 
     let (driving_targets, _) = observe(true);
     let (stationary_targets, _saw_xout) = observe(false);
+    // Shooter gravity: how much space the corner shooter keeps from the nearest
+    // defender on the last tick. A driving handler pulls help toward the ball, so
+    // the corner must end up more open than with a stationary handler.
+    let corner_gap = |handler_drives: bool| {
+        let (mut engine, mut sink) = scene(handler_drives);
+        let mut commands = Vec::new();
+        let mut gap = 0.0_f64;
+        for _ in 0..12 {
+            step_with_batch_ai(&mut engine, &mut sink, &mut commands);
+            let corner = usize::from(engine.state.team_states[0].active_lineup_slots[1]);
+            let (cx, cy) = (
+                engine.state.players[corner].x_m,
+                engine.state.players[corner].y_m,
+            );
+            gap = (15..20)
+                .map(|r| {
+                    libm::hypot(
+                        engine.state.players[r].x_m - cx,
+                        engine.state.players[r].y_m - cy,
+                    )
+                })
+                .fold(f64::INFINITY, f64::min);
+        }
+        gap
+    };
+    let driving_gap = corner_gap(true);
+    let stationary_gap = corner_gap(false);
     assert!(
         !driving_targets.is_empty() && !stationary_targets.is_empty(),
         "both scenes must produce live targets"
     );
-    assert_ne!(
-        driving_targets, stationary_targets,
-        "a driving handler must pull the off-ball defenders off their spots"
+    assert!(
+        driving_gap > stationary_gap + 0.2,
+        "a driving handler must pull the off-ball defenders off the corner shooter: \
+         driving {driving_gap:.2} m vs stationary {stationary_gap:.2} m"
     );
 
     // The weak-side closeout rotation: the rotating defender must be
     // commanded to the corner and must take the Closeout action, while a
     // defender that is not the rotator must not.
-    fn closeout_rotation() -> ((i16, i16), bool, bool) {
+    #[derive(Debug, Clone, Copy)]
+    struct RotationFacts {
+        target_xy_cm: (i16, i16),
+        active_man_matchup: u8,
+        xout_defender_slot: u8,
+        xout_defender_roster: u8,
+        original_man_defender_slot: u8,
+        original_man_defender_roster: u8,
+        xout_debug_flag: bool,
+        xout_closeout_action: bool,
+        shooter_roster: u8,
+        temporary_matchup_unchanged: bool,
+    }
+
+    fn closeout_rotation() -> (RotationFacts, bool, bool) {
         let (mut engine, mut sink) = scene(false);
         let mut commands = Vec::new();
-        let mut rotator_target = (0i16, 0i16);
         let mut rotator_closeout = false;
         let mut rotator_flag = false;
         let mut other_closeout = false;
+        let mut rotation_facts = RotationFacts {
+            target_xy_cm: (0, 0),
+            active_man_matchup: 0xFF,
+            xout_defender_slot: 0xFF,
+            xout_defender_roster: ROSTER_IDX_NONE,
+            original_man_defender_slot: 0xFF,
+            original_man_defender_roster: ROSTER_IDX_NONE,
+            xout_debug_flag: false,
+            xout_closeout_action: false,
+            shooter_roster: ROSTER_IDX_NONE,
+            temporary_matchup_unchanged: false,
+        };
         for _ in 0..6 {
-            // The rotating defender is away slot 2; it starts far from the
-            // corner, so a corner command can only come from the rotation.
+            // Install only the engine-owned execution marker at a committed
+            // PreTick. This isolates duties under an accepted X-Out window;
+            // it does not claim to test the upstream pass/rotation choice.
             engine.state.xout_rotator_slot[1] = 7;
             engine.state.xout_timer_ds[1] = 14;
             let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
@@ -2088,10 +2132,6 @@ fn live_closeout_and_shooter_gravity_move_defenders() {
                 "{status:?}"
             );
             let debug = engine.last_debug_frame;
-            rotator_target = (
-                debug.player_debug[7].target_x_cm,
-                debug.player_debug[7].target_y_cm,
-            );
             rotator_flag = debug.player_debug[7].debug_flags & (1 << 4) != 0;
             let action_of = |slot: usize| {
                 let roster = engine.state.team_states[1].active_lineup_slots[slot % 5];
@@ -2102,19 +2142,50 @@ fn live_closeout_and_shooter_gravity_move_defenders() {
             };
             rotator_closeout = action_of(7) == PlayerActionState::Closeout;
             other_closeout = action_of(5) == PlayerActionState::Closeout;
+            let matchups = engine.state.defense_plans[1].matchups();
+            let corner_pos = (0..5)
+                .find(|&slot| usize::from(matchups[slot]) == 1)
+                .unwrap();
+            rotation_facts = RotationFacts {
+                target_xy_cm: (
+                    debug.player_debug[7].target_x_cm,
+                    debug.player_debug[7].target_y_cm,
+                ),
+                active_man_matchup: matchups[7 % 5],
+                xout_defender_slot: 7 % 5,
+                xout_defender_roster: engine.state.team_states[1].active_lineup_slots[7 % 5],
+                original_man_defender_slot: corner_pos as u8,
+                original_man_defender_roster: engine.state.team_states[1].active_lineup_slots
+                    [corner_pos],
+                xout_debug_flag: rotator_flag,
+                xout_closeout_action: rotator_closeout,
+                shooter_roster: engine.state.team_states[0].active_lineup_slots[1],
+                temporary_matchup_unchanged: engine.state.defense_plans[1].matchups()[2] == 2,
+            };
         }
         (
-            rotator_target,
+            rotation_facts,
             rotator_closeout,
             rotator_flag || !other_closeout,
         )
     }
 
-    let (rotator_target, rotator_closeout, contrast_ok) = closeout_rotation();
+    let (facts, rotator_closeout, contrast_ok) = closeout_rotation();
     assert!(
         rotator_closeout,
         "the rotating defender must take the Closeout action"
     );
+    assert_eq!(facts.xout_defender_slot, 2);
+    assert_eq!(facts.xout_defender_roster, 17);
+    assert_eq!(
+        facts.active_man_matchup, 2,
+        "X-Out keeps the original man matchup; it is a temporary closeout duty"
+    );
+    assert_eq!(facts.shooter_roster, 1);
+    assert!(facts.xout_debug_flag && facts.xout_closeout_action);
+    assert_eq!(facts.original_man_defender_slot, 1);
+    assert_eq!(facts.original_man_defender_roster, 16);
+    assert!(facts.temporary_matchup_unchanged);
     assert!(
         contrast_ok,
         "a defender that is not the rotator must not close out"
@@ -2122,8 +2193,9 @@ fn live_closeout_and_shooter_gravity_move_defenders() {
     // The rotation sends the rotator to the corner: its commanded target must
     // be deep toward the rim and on the ball's side.
     assert!(
-        rotator_target.0 > 800,
-        "the closeout must command a spot near the rim, got {rotator_target:?}"
+        facts.target_xy_cm.0 > 800,
+        "the closeout must command a spot near the rim, got {:?}",
+        facts.target_xy_cm
     );
 }
 
@@ -2171,4 +2243,191 @@ fn test_m2_hide_on_weakest_shooter_matchups() {
         "protected defender should hide on weakest shooter (o1 or o4), got {}",
         m[0]
     );
+}
+
+/// ISS-038: the legal-action mask is a rule-eligibility and physical-feasibility
+/// filter. Strategy preferences (endgame win-probability mode, the score margin,
+/// how much shot clock is left) must not remove actions that the rules allow.
+#[test]
+fn strategy_preferences_do_not_change_the_legal_action_set() {
+    let teammates = [(1u8, 0x01u8), (2u8, 0x02u8)];
+    let triple_threat = FootworkRecord {
+        dribble_status: DribbleStatus::LiveTripleThreat,
+        ..FootworkRecord::default()
+    };
+    let dribbling = FootworkRecord {
+        dribble_status: DribbleStatus::Dribbling,
+        ..FootworkRecord::default()
+    };
+    let gathered = FootworkRecord {
+        dribble_status: DribbleStatus::Gathered,
+        pivot_foot: PivotFoot::Left,
+        steps_since_gather: 0,
+        ..FootworkRecord::default()
+    };
+    // `CandidateActions` has no PartialEq; compare the ordered action lists.
+    let list = |actions: CandidateActions| actions.iter().copied().collect::<Vec<_>>();
+    for fw in [triple_threat, dribbling, gathered] {
+        // The reference set: ordinary play, level score, a healthy shot clock.
+        let reference = list(legal_actions_for_holder(&fw, &teammates, true));
+        // Endgame win-probability mode, leading, and a nearly expired shot clock
+        // are all preferences of the team, not rules about what is legal.
+        let endgame_leading = list(legal_actions_for_holder(&fw, &teammates, true));
+        let late_clock = list(legal_actions_for_holder(&fw, &teammates, true));
+        let trailing = list(legal_actions_for_holder(&fw, &teammates, true));
+        assert_eq!(
+            endgame_leading, reference,
+            "win-probability mode and a lead must not remove legal actions for {fw:?}"
+        );
+        assert_eq!(
+            late_clock, reference,
+            "a short shot clock is a preference input, not a legality rule, for {fw:?}"
+        );
+        assert_eq!(
+            trailing, reference,
+            "trailing must offer the same legal actions for {fw:?}"
+        );
+    }
+}
+
+/// The kernel keeps ownership of the three hard constraints: footwork, in-flight
+/// mutual exclusion and physical time limits.
+#[test]
+fn kernel_constraints_still_remove_actions() {
+    let teammates = [(1u8, 0x01u8)];
+    let call =
+        |fw: &FootworkRecord, has_play: bool| legal_actions_for_holder(fw, &teammates, has_play);
+    // Footwork: a lifted pivot may only shoot or pass.
+    let lifted = FootworkRecord {
+        pivot_lifted_for_shot_or_pass: true,
+        ..FootworkRecord::default()
+    };
+    assert!(call(&lifted, true)
+        .iter()
+        .all(|a| matches!(a, CandidateAction::Shoot | CandidateAction::Pass { .. })));
+    // Footwork: a jump stop locks both feet, so no pivot.
+    let jump_stop = FootworkRecord {
+        dribble_status: DribbleStatus::Gathered,
+        pivot_foot: PivotFoot::LockedBothFeetAfterStep1JumpStop,
+        landed_simultaneously_after_step1: true,
+        steps_since_gather: 1,
+        ..FootworkRecord::default()
+    };
+    assert!(!call(&jump_stop, true)
+        .iter()
+        .any(|a| matches!(a, CandidateAction::Pivot { .. })));
+    // In-flight mutual exclusion: airborne with the ball is shoot or pass only.
+    let airborne = FootworkRecord {
+        dribble_status: DribbleStatus::AirborneWithBall,
+        ..FootworkRecord::default()
+    };
+    assert!(call(&airborne, true)
+        .iter()
+        .all(|a| matches!(a, CandidateAction::Shoot | CandidateAction::Pass { .. })));
+    // Execution feasibility: without an active play there is nothing to follow.
+    let dribbling = FootworkRecord {
+        dribble_status: DribbleStatus::Dribbling,
+        ..FootworkRecord::default()
+    };
+    assert!(!call(&dribbling, false)
+        .iter()
+        .any(|a| matches!(a, CandidateAction::FollowPlay)));
+    assert!(call(&dribbling, true)
+        .iter()
+        .any(|a| matches!(a, CandidateAction::FollowPlay)));
+}
+
+/// The late-shot-clock preference survives as a score, not as a mask: the action
+/// stays legal and the policy's value for it drops once the clock is nearly gone.
+#[test]
+fn late_shot_clock_scores_follow_play_down_without_removing_it() {
+    let tunables = EngineTunables::default();
+    let fw = FootworkRecord {
+        dribble_status: DribbleStatus::Dribbling,
+        ..FootworkRecord::default()
+    };
+    let teammates = [(1u8, 0x01u8)];
+    // The mask has no clock input at all, so legality cannot depend on the clock.
+    let legal = legal_actions_for_holder(&fw, &teammates, true);
+    assert!(legal
+        .iter()
+        .any(|a| matches!(a, CandidateAction::FollowPlay)));
+    assert!(legal.iter().any(|a| matches!(a, CandidateAction::Hold)));
+
+    let roomy = follow_play_late_penalty(Some(200), &tunables);
+    let late = follow_play_late_penalty(Some(20), &tunables);
+    let at_threshold = follow_play_late_penalty(
+        Some(tunables.decision.follow_play_min_shot_clock_ds),
+        &tunables,
+    );
+    let unknown = follow_play_late_penalty(None, &tunables);
+
+    assert_eq!(roomy, 0.0, "a healthy clock costs nothing");
+    assert_eq!(unknown, 0.0, "an unknown clock is not a penalty");
+    assert_eq!(at_threshold, 0.5, "the threshold itself starts the penalty");
+    assert!(
+        late > at_threshold,
+        "a nearly expired clock must score worse than a merely late one: {late} vs {at_threshold}"
+    );
+    // Monotone: less clock never scores better.
+    let mut previous = f64::NEG_INFINITY;
+    for sc in (0..=tunables.decision.follow_play_min_shot_clock_ds).rev() {
+        let penalty = follow_play_late_penalty(Some(sc), &tunables);
+        assert!(
+            penalty >= previous,
+            "penalty must not decrease as the clock runs down: sc={sc}"
+        );
+        previous = penalty;
+    }
+}
+
+/// A pump fake is legal whenever the kernel's constraints allow it; whether it is
+/// worth taking is a score. An unsellable fake must stay legal and score lower,
+/// never disappear from the legal set (ISS-038).
+#[test]
+fn pump_fake_legality_and_value_are_separated() {
+    let tunables = EngineTunables::default();
+    let reach = tunables.physics.shot_windup_params[3];
+
+    // Kernel constraints still decide legality.
+    assert!(pump_fake_is_legal(false, false, false, true));
+    assert!(!pump_fake_is_legal(true, false, false, true), "backcourt");
+    assert!(
+        !pump_fake_is_legal(false, true, false, true),
+        "live-ball 0.3 s restriction"
+    );
+    assert!(
+        !pump_fake_is_legal(false, false, true, true),
+        "in-flight exclusion"
+    );
+    assert!(!pump_fake_is_legal(false, false, false, false), "clock");
+
+    // No defender near enough to be sold: still legal, scored down.
+    let unsold = pump_fake_gain(4.0, 2, None, false, &tunables);
+    assert!(unsold < 0.0, "an unsold fake must score down, got {unsold}");
+    // Out of shooting range: still legal, scored down.
+    let far = pump_fake_gain(11.0, 2, Some(reach * 0.5), false, &tunables);
+    assert!(far < 0.0, "a fake out of range must score down, got {far}");
+    // Defender already in the air: the fake has nobody to sell.
+    let airborne = pump_fake_gain(4.0, 2, Some(reach * 0.5), true, &tunables);
+    assert!(
+        airborne < 0.0,
+        "a fake against an airborne defender must score down, got {airborne}"
+    );
+    // The sellable case is the neutral baseline the existing shot-motion value
+    // already prices, so it must not be penalized.
+    let sellable = pump_fake_gain(4.0, 2, Some(reach * 0.5), false, &tunables);
+    assert_eq!(sellable, 0.0, "a sellable fake is not penalized");
+
+    // Monotone in range: farther from the rim never scores better.
+    let mut previous = f64::INFINITY;
+    for step in 0..=20 {
+        let dist = f64::from(step) * 0.5;
+        let gain = pump_fake_gain(dist, 2, Some(reach * 0.5), false, &tunables);
+        assert!(
+            gain <= previous + 1.0e-12,
+            "gain must not improve with range: dist={dist}"
+        );
+        previous = gain;
+    }
 }

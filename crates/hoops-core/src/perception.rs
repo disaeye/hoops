@@ -110,6 +110,9 @@ pub struct PlayerObservation {
     pub players: [Perceived<PlayerCue>; 30],
     pub ball: Perceived<BallCue>,
     pub instruction: Option<CoachInstruction>,
+    /// Committed stoppage, not a pending or hidden ruling: the actor can hear or
+    /// see that play has stopped.
+    pub play_stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -120,21 +123,11 @@ struct Seen<T> {
 
 /// Memory is bound to one roster identity. Invisible data cannot refresh it;
 /// previously seen data expires after a fixed number of simulation ticks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PlayerMemory {
     observer: Option<u8>,
     players: [Option<Seen<PlayerCue>>; 30],
     ball: Option<Seen<BallCue>>,
-}
-
-impl Default for PlayerMemory {
-    fn default() -> Self {
-        Self {
-            observer: None,
-            players: [None; 30],
-            ball: None,
-        }
-    }
 }
 
 /// Observe one on-court player. Calling code supplies only the instruction that
@@ -223,10 +216,11 @@ pub fn project_player_observation(
                 position_m: state.ball.position_m,
                 velocity_m_s: state.ball.velocity_m_s,
                 holder,
-                airborne: matches!(
-                    state.ball.ball_state,
-                    BallState::PassFlight | BallState::ShotFlight
-                ),
+                // Local read: an unheld ball above the floor is in the air. The
+                // internal flight class is not part of what an actor can see, so
+                // a deflection that keeps the ball up must not clear this flag.
+                airborne: holder.is_none()
+                    && state.ball.position_m[2] > crate::model::BALL_RADIUS_M + 0.02,
             },
         )
     });
@@ -256,6 +250,7 @@ pub fn project_player_observation(
         players,
         ball,
         instruction,
+        play_stopped: state.game_phase.is_committed_stoppage(),
     })
 }
 
@@ -272,6 +267,13 @@ fn on_court(state: &GameState, roster: u8, slot: u8) -> bool {
         .team_states
         .get(usize::from(slot / 5))
         .is_some_and(|team| team.active_lineup_slots[usize::from(slot % 5)] == roster)
+}
+
+/// Local sight test: can a player at `origin` with `facing` see `target`?
+/// Used by the strict path so a facing decision never reads a position the
+/// player could not have seen.
+pub(crate) fn sight_line_clear(origin: [f64; 2], facing: f64, target: [f64; 2]) -> bool {
+    is_visible(origin, facing, target)
 }
 
 fn is_visible(origin: [f64; 2], facing: f64, target: [f64; 2]) -> bool {
