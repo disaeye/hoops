@@ -74,11 +74,26 @@ fn held_scene_at(
     strict_actor: bool,
     ball_xy: [f64; 2],
 ) -> SimulationEngine {
+    held_scene_opts(policies, strict_actor, ball_xy, false)
+}
+
+/// `keep_linear_playbook = true` leaves the V1 play attached so the actor owns a
+/// phase instruction while no V2 graph exists; used by the DEC-078 differential
+/// probe that checks private-cue isolation does not depend on the actor being
+/// instruction-less.
+fn held_scene_opts(
+    policies: MatchPolicies,
+    strict_actor: bool,
+    ball_xy: [f64; 2],
+    keep_linear_playbook: bool,
+) -> SimulationEngine {
     let mut engine = scene_with(policies, None);
-    // No play or graph: the actor owns no role instruction, so the strict decision
-    // falls back to spacing/Hold and stays planted for this probe.
+    // No graph (and, unless requested, no play): without a role instruction the
+    // strict decision falls back to spacing/Hold and stays planted for this probe.
     engine.playbook_graphs.clear();
-    engine.playbooks.clear();
+    if !keep_linear_playbook {
+        engine.playbooks.clear();
+    }
     engine.state.ball.pass_ctx = None;
     engine.state.ball.ball_state = BallState::Held;
     engine.state.ball.owner_slot = Some(0);
@@ -314,6 +329,41 @@ fn a_strict_actor_does_not_turn_toward_a_ball_it_cannot_see() {
     assert!(
         (legacy_after - before).abs() > 0.05,
         "the legacy path keeps its ball-facing behaviour for contrast: {before} -> {legacy_after}"
+    );
+}
+
+#[test]
+fn a_hidden_ball_does_not_steer_a_strict_actor_that_owns_a_linear_play() {
+    // With the linear playbook attached the actor owns a phase instruction and will
+    // move, so "facing unchanged" is no longer the observable (a moving player faces
+    // its own motion). The isolation property is differential instead: move the hidden
+    // ball and the strict actor's next step must be bit-identical.
+    let run = |ball_xy: [f64; 2]| {
+        let mut strict = held_scene_opts(policies(Arc::default()), true, ball_xy, true);
+        assert!(
+            !strict.playbooks.is_empty() && strict.playbook_graphs.is_empty(),
+            "fixture must keep a linear play without a V2 graph"
+        );
+        let roster = strict.state.team_states[0].active_lineup_slots[2];
+        assert!(
+            !crate::perception::sight_line_clear([2.0, 0.0], core::f64::consts::PI, ball_xy),
+            "fixture ball must be outside the actor's sight cone"
+        );
+        apply(&mut strict);
+        let mut sink = VecSimSink::default();
+        strict.step(&mut sink);
+        let p = &strict.state.players[usize::from(roster)];
+        (p.x_m, p.y_m, p.vx_m_s, p.vy_m_s, p.facing_rad)
+    };
+    let a = run([10.0, 4.0]);
+    let b = run([10.0, -4.0]);
+    assert!(
+        a == b,
+        "a hidden ball position leaked into the strict actor's motion under a linear play: {a:?} vs {b:?}"
+    );
+    assert!(
+        a.4 != core::f64::consts::PI || a.2 != 0.0 || a.3 != 0.0,
+        "fixture must actually make the linear-play actor move"
     );
 }
 

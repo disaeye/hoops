@@ -81,7 +81,7 @@
 
 ### 2.1 领域模型（PIM）与协议编码（PSM）依赖倒置
 
-`hoops-core` 将平台无关的领域实体与平台相关的线协议编解码严格分离，由 [`tests/architecture_boundaries.rs`](../crates/hoops-core/tests/architecture_boundaries.rs) 静态守卫：**受守护的领域与引擎模块（state / config_ir / defense_plan / enums / events / commands / tunables / intent_* / perception / offball / physics / tactics / rules / resolve / rotation / engine::{mod,offense,defense,physics,commands,rules_commit,rotation,jump_ball,play_handoff,screens,strict_policy}）零引用 `wire_schema_v1`、零 `CanonicalLeBytes` 字节布局耦合，且领域状态不反向依赖 `crate::engine`**。下列四处是刻意保留的 PSM 边界，不在守卫名单内：`engine/frames.rs`（公开帧投影调用 `wire_schema_v1::frames::quantize_*` 编码器）、`engine/checkpoint.rs`（切片检查点调用 `wire_schema_v1::intent_state` codec）、`model.rs`（向后兼容的类型重导出）与 `wasm_abi.rs`（ABI 入口）。
+`hoops-core` 将平台无关的领域实体与平台相关的线协议编解码严格分离，由 [`tests/architecture_boundaries.rs`](../crates/hoops-core/tests/architecture_boundaries.rs) 静态守卫：**测试在运行时遍历 `src/` 下全部 `.rs` 文件**（新增模块自动纳入），凡不在放行名单内的模块一律零引用 `wire_schema_v1`、零 `CanonicalLeBytes` 字节布局耦合，且领域状态不反向依赖 `crate::engine`。放行名单只有两类：`wire_schema_v1/` 目录本身与 `cfg(test)` 的 `*_probe.rs`；以及 6 个刻意坐落在 PIM → PSM 接缝上的文件（`lib.rs` 声明并重导出 PSM 模块、`canonical_le_bytes.rs` 为 codec trait 本体及原生类型实现、`wasm_abi.rs` 为 ABI 入口、`model.rs` 为向后兼容重导出、`engine/frames.rs` 公开帧投影调用量化编码器、`engine/checkpoint.rs` 切片检查点调用 `wire_schema_v1::intent_state` codec）；名单条目失效时守护测试显式失败。`RngPurpose` 等领域枚举的 codec 同样只存在于 `wire_schema_v1/`（如 `rng.rs`）。
 
 - **PIM 领域层（`crates/hoops-core/src/` 根模块）**：
   - [`state.rs`](../crates/hoops-core/src/state.rs)：全量权威状态 `GameState`（时钟、球权、双方控制与阵地状态、30 人场上下运行时状态、活跃判罚与挑战窗），不含任何输出缓冲或执行/线协议依赖。

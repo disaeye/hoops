@@ -164,6 +164,12 @@ impl SimulationEngine {
 }
 
 impl SliceCheckpointV3 {
+    /// Read-only view of the embedded engine state at the boundary (diagnostics and
+    /// golden-fixture comparisons).
+    pub fn core(&self) -> &EngineCheckpointSnapshotV2 {
+        &self.core
+    }
+
     pub fn boundary(&self) -> ReplayBoundary {
         self.anchor
     }

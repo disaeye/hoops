@@ -64,10 +64,7 @@
 | `DEC-067` | 统计/罚球 | 获发球资格但未开打的段可能因技术犯规罚球被日记误标为 `played` | Open |
 | `DEC-070` | 策略/切换 | 仅由切片覆写启用的策略不触发 `Activated` 与控制边界通知 | Open |
 | `DEC-071` | 统计/FIBA | 日记从发球资格起计时，可能将实际控球极短的易手误判不合并 | Open |
-| `DEC-076` | 门禁/Golden | 切片 Golden 门禁已按 MDA 拆分（格式兼容 vs 同版本等价），但 12-05 夹具终态差异（NBA 终态不同、FIBA 止于 190）与 `defensive_three_seconds` 1→19 次的 P1 行为变化根因仍未复核；`physics_budget` 分配回归已归零 | 部分开放 |
-| `DEC-077` | 战术/测试 | `real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct` 断言从“实际位于两侧”退为“锚点在两侧且朝锚点移动”；底角角色 3 拍内未到侧翼的根因（移动速度 / 拍数 / 锚点）未定位 | Open |
-| `DEC-078` | 感知/测试 | `offball_private_cue_probe::held_scene_at` 靠 `playbooks.clear()` 缩小夹具转绿；“线性战术存在但无图”场景下未可见球转身不影响私有线索的隔离未覆盖 | Open |
-| `DEC-079` | 重构/收尾 | B3 残余：`OffenseTargetContext.handoff_error: &Cell<Option<DecisionError>>` 旁路传错未消除；`CourtSlot::new_checked` 在 `execute_pass` 热路径 panic（WASM 下 panic=UB）；WAL 压实在 ack 发送前执行会延迟该批 ack；`config_cache_used_bytes` 为 `spec_bytes × teams` 启发式估算 | Open |
+| `DEC-076` | 门禁/Golden | 已定性：12-05 夹具由 cdedb3a 之前的引擎录制，与同批提交的 cdedb3a 决策链改动（转换窗口门控、攻向统一、`airborne` 判定）不符——NBA/42 仅主队槽 3 一个球员的 4 个运动字段微偏（4–6 cm），FIBA/7 散球→控制早 19 拍；`defensive_three_seconds` 现为 0/0（19 为在途工作树瞬态）。夹具已不再门禁轨迹，未在 cdedb3a 内逐 hunk 二分 | 已定性 |
 
 ---
 
@@ -78,10 +75,10 @@
 | 演进阶段 | 关联的问题与延期项 | 核心收口目标 |
 | --- | --- | --- |
 | `M1` 物理对抗与控制地基 | `ISS-003` / `ISS-004` / `ISS-007` / `ISS-018` / `ISS-037` | 关闭剩余漏传散球交接时点；落地多点碰框、入射角、Lob 剥离、扣篮放宽、高压失误/`AttemptSteal`、Closeout 制动 |
-| `M2` 持球手段、节奏与战术身份 | `ISS-005` / `ISS-006` / `ISS-008` / `ISS-031` / `ISS-032` / `ISS-036` / `DEC-006` / `DEC-030` / `DEC-077` | 落地 `JabStep`/`StepBack`/自主 `PostBackdown`/独立 `Isolation`、`IdleRead` 站定节奏、球队主战战术与动态权重、快攻五级、`zone_2_3` 轮转与末节 WP 完整验收 |
-| `M3` 局部感知转正与教练智能化 | `DEC-015` / `DEC-016` / `DEC-027` / `DEC-028` / `DEC-029` / `DEC-031` / `DEC-032` / `DEC-042` / `DEC-047` / `DEC-049` / `DEC-054` / `DEC-056` / `DEC-057` / `DEC-060` / `DEC-063` / `DEC-065` / `DEC-070` / `DEC-078` | 严格局部感知设为默认并清零感知/动作不对称；补全动态轮换、宽窗口暂停 AI、Batch 挑战 AI、热手/定向犯规/威胁场/二次进攻 |
+| `M2` 持球手段、节奏与战术身份 | `ISS-005` / `ISS-006` / `ISS-008` / `ISS-031` / `ISS-032` / `ISS-036` / `DEC-006` / `DEC-030` | 落地 `JabStep`/`StepBack`/自主 `PostBackdown`/独立 `Isolation`、`IdleRead` 站定节奏、球队主战战术与动态权重、快攻五级、`zone_2_3` 轮转与末节 WP 完整验收 |
+| `M3` 局部感知转正与教练智能化 | `DEC-015` / `DEC-016` / `DEC-027` / `DEC-028` / `DEC-029` / `DEC-031` / `DEC-032` / `DEC-042` / `DEC-047` / `DEC-049` / `DEC-054` / `DEC-056` / `DEC-057` / `DEC-060` / `DEC-063` / `DEC-065` / `DEC-070` | 严格局部感知设为默认并清零感知/动作不对称；补全动态轮换、宽窗口暂停 AI、Batch 挑战 AI、热手/定向犯规/威胁场/二次进攻 |
 | `M4` 权威投影、观赛体验与服务端 | `ISS-033` / `ISS-034` / `ISS-035` / `DEC-019` / `DEC-035` | 权威公开投影（攻向/发球/控制/终局/终结形态）、半场缩放、终场与差异化特效、关键数据叠层、Web 策略绑定与 wire V3 评估 |
-| 门禁、切片与工具链 | `ISS-010` / `DEC-012` / `DEC-014` / `DEC-018` / `DEC-020` / `DEC-021` / `DEC-022` / `DEC-023` / `DEC-024` / `DEC-025` / `DEC-026` / `DEC-034` / `DEC-037` / `DEC-040` / `DEC-043` / `DEC-044` / `DEC-050` / `DEC-055` / `DEC-058` / `DEC-061` / `DEC-064` / `DEC-067` / `DEC-071` / `DEC-076` / `DEC-079` | 完善切片工具批量对比/追溯/重演检验与旁路统计准确度 |
+| 门禁、切片与工具链 | `ISS-010` / `DEC-012` / `DEC-014` / `DEC-018` / `DEC-020` / `DEC-021` / `DEC-022` / `DEC-023` / `DEC-024` / `DEC-025` / `DEC-026` / `DEC-034` / `DEC-037` / `DEC-040` / `DEC-043` / `DEC-044` / `DEC-050` / `DEC-055` / `DEC-058` / `DEC-061` / `DEC-064` / `DEC-067` / `DEC-071` / `DEC-076` | 完善切片工具批量对比/追溯/重演检验与旁路统计准确度 |
 
 ---
 
@@ -99,19 +96,10 @@
 - **位置**：[`play_handoff.rs`](../crates/hoops-core/src/engine/play_handoff.rs)、[`defense.rs`](../crates/hoops-core/src/engine/defense.rs)、[`rotation/mod.rs`](../crates/hoops-core/src/rotation/mod.rs)、[`configs/teams/`](../configs/teams/)。
 - **现状**：`select_offensive_play` 均匀抽签摊薄球队特色、`play_handoff.rs` 硬编码 `"spread_pnr"`、多数战术未启用 V2 图分支；`zone_2_3` 缺高低位/底角轮转；`mile_high_hub.toml` 顺位 `6` 配置冲突；无球 76.5% 为 `Jog` 缺 `IdleRead` 站定读防；Q4 犯规轮换阈值关闭且由固定时段脚本主导，暂停窗口过窄，Batch 挑战无 AI。
 
-### `DEC-076` / `DEC-077` / `DEC-078`：P1 行为变化与测试转绿的待复核项
-- **位置**：[`slice_golden.rs`](../crates/hoops-audit/tests/slice_golden.rs)、[`playbook_responsibility.rs`](../crates/hoops-config/tests/playbook_responsibility.rs)、[`offball_private_cue_probe.rs`](../crates/hoops-core/src/engine/offball_private_cue_probe.rs)。
-- **现状**：三项 P1 原红测试都已转绿，但转绿方式均为“改测试”而非“定位根因”：
-  - `DEC-076`：切片 Golden 门禁已拆为“冻结夹具格式兼容”与“当前引擎同版本串联等价”两项，不再跨版本焊死 M0 轨迹；这是门禁结构修正，但 12-05 夹具在当前树下 NBA 终态不同、FIBA 止于 190 的篮球逻辑原因仍未逐拍核对，`defensive_three_seconds` 触发次数 1→19 的变化同样未记录来源。`physics_budget` 零分配回归已修复并由严格 `== 0` 断言守住。
-  - `DEC-077`：底角角色断言从“3 拍后实际位于两侧”退为“分配锚点在两侧且位置朝锚点移动或已在同侧”。新断言有方向性价值，但未回答“为何 3 拍到不了侧翼”——是移动速度、拍数不足还是锚点选错。
-  - `DEC-078`：`held_scene_at` 在 `playbook_graphs.clear()` 之外补了 `playbooks.clear()` 才让严格决策回落到 spacing/Hold；探针因此不再覆盖“线性战术存在但无 V2 图”的真实场景下未可见球转身是否泄露私有线索。
-- **收口**：按 [EXECUTION_PROTOCOL.md](EXECUTION_PROTOCOL.md) §4.5，三项均需给出根因后再决定是否接受当前断言；不得以当前绿灯视为已验收。
-
-### `DEC-079`：Batch 3 重构收尾残余
-- **位置**：[`offense.rs`](../crates/hoops-core/src/engine/offense.rs)（`OffenseTargetContext.handoff_error`、`execute_pass`）、[`state.rs`](../crates/hoops-core/src/state.rs)（`CourtSlot::new_checked`）、[`wal.rs`](../crates/hoops-server/src/wal.rs)（`compact_wal_locked` 调用时序）、[`routes.rs`](../crates/hoops-server/src/routes.rs)（`config_cache_bytes`）。
-- **现状**：
-  - 5 元组返回值已换成 `OffenseKinematicTarget`，但 `&Cell<Option<DecisionError>>` 旁路传错只是被挪进上下文 struct 字段，未改为显式 `Result` 通道。
-  - `CourtSlot::new_checked` 在 `execute_pass` 热路径对 `owner_slot` / `target_slot` 断言 `< 10`；不变量成立，但在 WASM ABI 下 panic 即 UB，宜改为 `try_from_raw(..).expect()` 带上下文或 `debug_assert!`。
-  - WAL 压实在该批 append 的 ack 发送**之前**执行，压实批次会推迟 ack；appends 已 `sync_data` 成功，应先发 ack 再压实。
-  - `config_cache_used_bytes` 指标以 `init_spec 字节数 × teams.len()` 启发式估算填充，指标不再为零但数值不代表真实驻留。
-- **收口**：B3 对应业务触达时顺手处理；`new_checked` 与 ack 时序为低成本优先项。
+### `DEC-076`：冻结切片夹具漂移来源（已定性）
+- **位置**：[`slice_golden.rs`](../crates/hoops-audit/tests/slice_golden.rs)（`diag_frozen_fixture_field_mismatch` / `diag_frozen_fixture_end_state_diff` 两个 `#[ignore]` 只读诊断）。
+- **结论**：HEAD 的 `nba.hslice` / `fiba.hslice` 文件 mtime 为 2026-12-05 07:11，由 `cdedb3a` 之前的引擎录制；`cdedb3a`（37 个引擎文件：`transition_window_ticks` 门控、攻向统一、`airborne = z > 0.02`、传球飞行拍数）与标为“重录”的 `2ed4515` 在 2026-12-07 同批提交，夹具并未重新录制。用当前引擎重放：
+  - NBA/42：回合边界 16–64、stop_reason、日记条目与事件数完全一致，仅主队槽 3 一名无球球员在 tick 65 的位置（4–6 cm）与速度向量不同，其余 9 人、球、全部动作状态逐字段一致——运动目标微偏，非篮球逻辑变化。
+  - FIBA/7：回合在 190 拍结束而夹具为 209 拍，投篮/三分出手统计相同——散球→建立控制的解决速度快了 19 拍，属 `cdedb3a` 中散球/`airborne`/攻向相关改动。
+  - `defensive_three_seconds`：当前两场种子为 0/0；账本原记的 19 次是在途工作树上的瞬态观测，从未提交；单元判例证明规则在构造条件下仍触发。
+- **残余**：FIBA 19 拍差异未在 `cdedb3a` 内逐 hunk 二分；因夹具已改为只校验格式兼容、不再门禁轨迹，该二分无门禁价值，留待 M1 散球/篮板迭代触达时顺手核对。

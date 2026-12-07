@@ -300,6 +300,41 @@ fn real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct() {
             assigned_anchors[i]
         );
     }
+
+    // Eventual arrival (DEC-077). The three-tick window above can only show direction:
+    // the configured play now goes live on backcourt possession (control is handed off
+    // before `StartPlay`), so the corners are ~18 m away when the phase starts. Give the
+    // roles until the ball crosses half-court plus two seconds and require both corners
+    // actually occupied, on opposite flanks.
+    let mut ticks = 0usize;
+    while ticks < 120 && engine.state.ball.position_m[0] < 0.0 {
+        run_live_ticks(&mut engine, 1);
+        ticks += 1;
+    }
+    for _ in 0..20 {
+        run_live_ticks(&mut engine, 1);
+    }
+    let mut arrived = Vec::new();
+    for (i, role) in [1usize, 2].iter().enumerate() {
+        let roster = role_roster(&engine, roles, *role).unwrap();
+        let xy = [
+            engine.state.players[usize::from(roster)].x_m,
+            engine.state.players[usize::from(roster)].y_m,
+        ];
+        let d = f64::hypot(xy[0] - anchors[i][0], xy[1] - anchors[i][1]);
+        assert!(
+            d < 1.0,
+            "corner role {role} never reached its corner after half-court + 2 s: ({:.2},{:.2}) vs anchor {:?} (dist {d:.2})",
+            xy[0],
+            xy[1],
+            anchors[i]
+        );
+        arrived.push(xy);
+    }
+    assert!(
+        arrived[0][1] * arrived[1][1] < 0.0,
+        "corner roles must end up on opposite flanks: {arrived:?}"
+    );
     assert!(seen
         .lock()
         .unwrap()
@@ -411,4 +446,85 @@ fn configured_five_out_cut_task_survives_unrelated_role_movement() {
         after, before,
         "the cut actor kept moving while the assignment remained active"
     );
+}
+
+/// Read-only diagnostic for DEC-077: how far can the two corner roles travel in the
+/// three live ticks the responsibility test allows, relative to their anchors?
+/// Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "read-only diagnostic; prints geometry only"]
+fn diag_corner_role_three_tick_travel() {
+    let bundle = ConfigBundle::load_from_dir(&configs()).unwrap();
+    let seen: Requests = Arc::default();
+    let mut engine = engine(&bundle, "five_out_delay", 204, seen.clone());
+    enter_configured_play(&mut engine, "five_out_delay", 400);
+    let roles = roles_for(&engine);
+    for role in [1usize, 2, 3] {
+        let roster = role_roster(&engine, roles, role).unwrap();
+        let anchor = anchor_for_role(&engine, role);
+        let before = [
+            engine.state.players[usize::from(roster)].x_m,
+            engine.state.players[usize::from(roster)].y_m,
+        ];
+        run_live_ticks(&mut engine, 3);
+        let after = [
+            engine.state.players[usize::from(roster)].x_m,
+            engine.state.players[usize::from(roster)].y_m,
+        ];
+        let d_before = f64::hypot(before[0] - anchor[0], before[1] - anchor[1]);
+        let d_after = f64::hypot(after[0] - anchor[0], after[1] - anchor[1]);
+        let moved = f64::hypot(after[0] - before[0], after[1] - before[1]);
+        let step_m_s = moved / 0.3;
+        eprintln!(
+            "role {role} roster={roster} owner={:?} before=({:.2},{:.2}) anchor=({:.2},{:.2}) after=({:.2},{:.2}) dist {:.2}->{:.2} moved {:.2}m ({:.2} m/s over 3 ticks)",
+            engine.state.ball.owner_slot,
+            before[0], before[1], anchor[0], anchor[1], after[0], after[1],
+            d_before, d_after, moved, step_m_s
+        );
+    }
+    // Long horizon: once the offense has crossed half-court, do the corner roles
+    // actually arrive at their assigned corners?
+    let roles = roles_for(&engine);
+    let anchors: Vec<_> = [1usize, 2]
+        .iter()
+        .map(|&r| anchor_for_role(&engine, r))
+        .collect();
+    let mut ticks = 3usize;
+    while ticks < 240 && engine.state.ball.position_m[0] < 0.0 {
+        run_live_ticks(&mut engine, 1);
+        ticks += 1;
+    }
+    eprintln!(
+        "half-court crossing (or cap) after {ticks} live ticks; ball x={:.2}",
+        engine.state.ball.position_m[0]
+    );
+    for (i, role) in [1usize, 2].iter().enumerate() {
+        let roster = role_roster(&engine, roles, *role).unwrap();
+        let xy = [
+            engine.state.players[usize::from(roster)].x_m,
+            engine.state.players[usize::from(roster)].y_m,
+        ];
+        let d = f64::hypot(xy[0] - anchors[i][0], xy[1] - anchors[i][1]);
+        eprintln!(
+            "role {role} at cross: ({:.2},{:.2}) anchor=({:.2},{:.2}) dist={:.2}",
+            xy[0], xy[1], anchors[i][0], anchors[i][1], d
+        );
+    }
+    // Keep sprinting for another 2 s and re-measure.
+    for _ in 0..20 {
+        run_live_ticks(&mut engine, 1);
+    }
+    for (i, role) in [1usize, 2].iter().enumerate() {
+        let roster = role_roster(&engine, roles, *role);
+        let Some(roster) = roster else { continue };
+        let xy = [
+            engine.state.players[usize::from(roster)].x_m,
+            engine.state.players[usize::from(roster)].y_m,
+        ];
+        let d = f64::hypot(xy[0] - anchors[i][0], xy[1] - anchors[i][1]);
+        eprintln!(
+            "role {role} +2s: ({:.2},{:.2}) dist={:.2} phase_idx={}",
+            xy[0], xy[1], d, engine.state.play_phase_idx[0]
+        );
+    }
 }

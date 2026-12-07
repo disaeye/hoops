@@ -226,3 +226,148 @@ fn current_engine_slices_replay_and_chain_identically() {
         assert_eq!(standalone.kind, SliceFileKind::Standalone);
     }
 }
+
+/// Read-only diagnostic for DEC-076: replay the frozen fixture the way the
+/// pre-split gate did and report which recorded field disagrees first.
+/// Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "read-only diagnostic; prints the first field that disagrees"]
+fn diag_frozen_fixture_field_mismatch() {
+    let fixtures: &[(&[u8], u64, u32, u32)] = &[
+        (include_bytes!("fixtures/slice/nba.hslice"), 42, 16, 64),
+        (include_bytes!("fixtures/slice/fiba.hslice"), 7, 16, 209),
+    ];
+    for &(bytes, seed, first, last) in fixtures {
+        let archive = SliceArchive::from_bytes(bytes).expect("valid frozen slice");
+        let expected = &archive.slices[0];
+        let run = match run_slice(SliceRunInput {
+            init_spec: &archive.init_spec,
+            boundary: &archive.boundaries[0],
+            policies: MatchPolicies::default(),
+            inputs: &expected.inputs,
+            overrides: &[],
+        }) {
+            Ok(run) => run,
+            Err(e) => {
+                eprintln!("{seed}: run_slice error: {e:?}");
+                continue;
+            }
+        };
+        eprintln!(
+            "{seed}: ticks run=({},{}) pre-split gate expected=({first},{last})",
+            run.start_tick, run.last_completed_tick
+        );
+        eprintln!(
+            "{seed}: stop_reason run={:?} fixture={:?}",
+            run.stop_reason, expected.stop_reason
+        );
+        let sha_match = slice_output_sha256(&run) == expected.output_sha256;
+        eprintln!("{seed}: output_sha256 match={sha_match}");
+        let journal_match = run.journal_entries == expected.journal_entries;
+        eprintln!(
+            "{seed}: journal_entries match={journal_match} (run={} fixture={})",
+            run.journal_entries.len(),
+            expected.journal_entries.len()
+        );
+        if !journal_match {
+            for (i, (a, b)) in run
+                .journal_entries
+                .iter()
+                .zip(&expected.journal_entries)
+                .enumerate()
+            {
+                if a != b {
+                    eprintln!(
+                        "{seed}: first journal divergence at entry {i}: run={a:?} fixture={b:?}"
+                    );
+                    break;
+                }
+            }
+        }
+        let cp_match = run.next_boundary.checkpoint.encode().unwrap()
+            == archive.boundaries[1].checkpoint.encode().unwrap();
+        eprintln!("{seed}: next checkpoint match={cp_match}");
+        let frames_match = run.outputs.public_frames.len();
+        eprintln!(
+            "{seed}: run produced {} public frames, {} debug frames, {} events, consumed_inputs={}",
+            frames_match,
+            run.outputs.debug_frames.len(),
+            run.outputs.events.len(),
+            run.consumed_inputs
+        );
+    }
+}
+
+/// Read-only diagnostic for DEC-076: which state fields of the frozen fixture's end
+/// checkpoint disagree with the current engine's replay of the same slice?
+#[test]
+#[ignore = "read-only diagnostic; prints the first differing state fields"]
+fn diag_frozen_fixture_end_state_diff() {
+    let fixtures: &[(&[u8], u64)] = &[
+        (include_bytes!("fixtures/slice/nba.hslice"), 42),
+        (include_bytes!("fixtures/slice/fiba.hslice"), 7),
+    ];
+    for &(bytes, seed) in fixtures {
+        let archive = SliceArchive::from_bytes(bytes).expect("valid frozen slice");
+        let expected = &archive.slices[0];
+        let Ok(run) = run_slice(SliceRunInput {
+            init_spec: &archive.init_spec,
+            boundary: &archive.boundaries[0],
+            policies: MatchPolicies::default(),
+            inputs: &expected.inputs,
+            overrides: &[],
+        }) else {
+            continue;
+        };
+        let a = archive.boundaries[1].checkpoint.core();
+        let b = run.next_boundary.checkpoint.core();
+        let end_tick = a.state.sim_tick;
+        eprintln!(
+            "{seed}: fixture end tick {end_tick}, replay end tick {}",
+            b.state.sim_tick
+        );
+        if a.state.sim_tick != b.state.sim_tick {
+            eprintln!("{seed}: different end tick; skipping field diff");
+            continue;
+        }
+        let mut diffs = 0;
+        for i in 0..10 {
+            let (pa, pb) = (&a.state.players[i], &b.state.players[i]);
+            let fields = [
+                ("x", pa.x_m, pb.x_m),
+                ("y", pa.y_m, pb.y_m),
+                ("vx", pa.vx_m_s, pb.vx_m_s),
+                ("vy", pa.vy_m_s, pb.vy_m_s),
+                ("facing", pa.facing_rad, pb.facing_rad),
+                ("z", pa.z_m, pb.z_m),
+            ];
+            for (name, va, vb) in fields {
+                if (va - vb).abs() > 1e-9 {
+                    if diffs < 12 {
+                        eprintln!("{seed}: player {i} {name}: fixture={va:.4} replay={vb:.4}");
+                    }
+                    diffs += 1;
+                }
+            }
+            if pa.action_state != pb.action_state && diffs < 12 {
+                eprintln!(
+                    "{seed}: player {i} action_state: fixture={:?} replay={:?}",
+                    pa.action_state, pb.action_state
+                );
+                diffs += 1;
+            }
+        }
+        let (ba, bb) = (&a.state.ball, &b.state.ball);
+        for (name, va, vb) in [
+            ("ball_x", ba.position_m[0], bb.position_m[0]),
+            ("ball_y", ba.position_m[1], bb.position_m[1]),
+            ("ball_z", ba.position_m[2], bb.position_m[2]),
+        ] {
+            if (va - vb).abs() > 1e-9 && diffs < 12 {
+                eprintln!("{seed}: {name}: fixture={va:.4} replay={vb:.4}");
+                diffs += 1;
+            }
+        }
+        eprintln!("{seed}: total differing state fields = {diffs}");
+    }
+}
