@@ -6,8 +6,8 @@ use hoops_output::slice_archive::{slice_output_sha256, SliceArchive, SliceFileKi
 #[test]
 fn short_track_b_fixtures_replay_independently() {
     let fixtures: &[(&[u8], u64, u32, u32)] = &[
-        (include_bytes!("fixtures/slice/nba.hslice"), 42, 16, 59),
-        (include_bytes!("fixtures/slice/fiba.hslice"), 7, 16, 107),
+        (include_bytes!("fixtures/slice/nba.hslice"), 42, 16, 64),
+        (include_bytes!("fixtures/slice/fiba.hslice"), 7, 16, 209),
     ];
     for &(bytes, seed, first, last) in fixtures {
         let archive = SliceArchive::from_bytes(bytes).expect("valid frozen slice");

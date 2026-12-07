@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use hoops_core::physics::CourtGeometry;
+use hoops_core::rules::attack_direction;
 use hoops_core::{
     step_with_batch_ai, BallState, GameEndReason, GamePhase, GameRecordEventPayload,
     MatchInitSpecV2, SimulationEngine, StepStatus, VecSimSink,
@@ -298,11 +299,9 @@ pub fn lint_match(spec: &MatchInitSpecV2, max_ticks: Option<usize>) -> Result<Li
             saw_frontcourt = false;
         }
         if f.game_phase == live_phase && f.possession_side <= 1 {
-            let attack_dir = if f.possession_side == 0 {
-                1_i32
-            } else {
-                -1_i32
-            };
+            // Same single authority as the engine: baskets change at halftime
+            // and every overtime extends the second half.
+            let attack_dir = attack_direction(f.quarter, f.possession_side as usize) as i32;
             if f.ball_owner_slot >= 0 {
                 let s = f.ball_owner_slot as usize;
                 if s < 10 && f.players[s].roster_idx != 0xFF {
