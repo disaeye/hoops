@@ -1,6 +1,11 @@
 use std::path::PathBuf;
 
 use hoops_config::*;
+use hoops_core::decision::{DecisionPointId, MatchPolicies, PolicyRegistry, StartPlay, TeamSide};
+use hoops_core::engine::offense;
+use hoops_core::wire_schema_v1::{
+    CompiledPlayNodeV2, CompiledPlaybookGraphV2, PlayActionKindV2, PlayId,
+};
 use hoops_core::*;
 
 fn configs_dir() -> PathBuf {
@@ -451,6 +456,7 @@ fn full_games_count_minutes_once_and_replace_disqualified_players() {
 #[test]
 fn tied_regulation_goes_to_overtime_and_minutes_follow() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    let mut overtime_verified = 0_u32;
     for (rule, seed) in [("nba", 42_u64), ("fiba", 7_u64)] {
         let spec = bundle
             .build_match_init_spec(
@@ -466,6 +472,7 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
         let mut commands = Vec::new();
         let mut ot_ticks = 0_u32;
         let mut staged_tie = false;
+        let mut buzzer_beater_in_flight = false;
         let end = loop {
             commands.clear();
             if engine.state.quarter == 4
@@ -475,7 +482,9 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
                 // Force the tie on the very tick the clock expires, whatever live phase
                 // it runs in (live ball, shot in flight, scramble). The engine expires
                 // the game clock *before* any new scoring in that tick, so only a shot
-                // already in the air could still break the tie.
+                // already in the air could still break the tie: a legitimate buzzer-beater
+                // released before the horn still counts, so the forced tie cannot hold
+                // and that matchup legitimately ends without overtime.
                 let tied = engine.state.team_states[0].score_on_court;
                 engine.state.team_states[1].score_on_court = tied;
                 assert!(engine
@@ -484,6 +493,7 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
                     .iter()
                     .all(|ts| ts.score_official_override.is_none()));
                 staged_tie = true;
+                buzzer_beater_in_flight = engine.state.ball.ball_state == BallState::ShotFlight;
             } else if engine.state.quarter > 4 {
                 ot_ticks += 1;
             }
@@ -506,13 +516,34 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
             "{rule}: fixture needs an ordinary live-ball regulation horn"
         );
         let ot_periods = usize::from(engine.state.quarter.saturating_sub(4));
+        let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
+        if buzzer_beater_in_flight {
+            // The tie was staged while a shot released before the horn was still in the
+            // air; that basket counts, so no overtime is the correct ruling here.
+            assert_eq!(
+                ot_periods, 0,
+                "{rule}: a made buzzer-beater must not be followed by overtime"
+            );
+            assert_ne!(
+                engine.state.team_states[0].score_on_court,
+                engine.state.team_states[1].score_on_court,
+                "{rule}: the buzzer-beater must decide the game"
+            );
+            let expected = period_ds * 5;
+            assert_eq!(
+                sink.final_minutes_ds,
+                Some([expected; 2]),
+                "{rule}: regulation-only minutes"
+            );
+            continue;
+        }
         assert!(
             ot_periods >= 1,
             "{rule}: the forced tie must produce overtime"
         );
+        overtime_verified += 1;
         println!("{rule} seed={seed}: {ot_periods} OT period(s), {ot_ticks} OT ticks, minutes per team = {} ds", (u32::from(spec.ruleset.clocks.quarter_sec) * 40 + ot_periods as u32 * u32::from(spec.ruleset.clocks.ot_sec) * 10) * 5);
         assert!(ot_ticks > 0, "{rule}: overtime must actually be played");
-        let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
         let ot_ds = ot_periods as u32 * u32::from(spec.ruleset.clocks.ot_sec) * 10;
         let expected = (period_ds + ot_ds) * 5;
         assert_eq!(
@@ -528,6 +559,10 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
             );
         }
     }
+    assert!(
+        overtime_verified >= 1,
+        "at least one matchup must actually reach and play overtime"
+    );
 }
 
 #[test]
@@ -574,31 +609,31 @@ fn validate_tunables_rejects_unsafe_physics_parameters() {
     assert!(hoops_config::compiler::validate_tunables(&legacy).is_ok());
 
     let mut bad = defaults.clone();
-    bad.ball_ground_params[0] = 1.01;
+    bad.physics.ball_ground_params[0] = 1.01;
     assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 
     let mut bad = defaults.clone();
-    bad.ball_ground_params[1] = f64::NAN;
+    bad.physics.ball_ground_params[1] = f64::NAN;
     assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 
     let mut bad = defaults.clone();
-    bad.contact_params[0] = 2.5; // Contact recovery is an integral tick count.
+    bad.physics.contact_params[0] = 2.5; // Contact recovery is an integral tick count.
     assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 
     let mut bad = defaults.clone();
-    bad.contact_params[3] = 1.01; // Anchor inverse-mass ratio must remain normalized.
+    bad.physics.contact_params[3] = 1.01; // Anchor inverse-mass ratio must remain normalized.
     assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 
     let mut bad = defaults.clone();
-    bad.locomotion_params[5] = 1.01; // Recovery turn penalty is a ratio.
+    bad.physics.locomotion_params[5] = 1.01; // Recovery turn penalty is a ratio.
     assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 
     let mut bad = defaults.clone();
-    bad.shot_windup_params[0] = 2.5; // Wind-up must not silently truncate fractional ticks.
+    bad.physics.shot_windup_params[0] = 2.5; // Wind-up must not silently truncate fractional ticks.
     assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 
     let mut bad = defaults;
-    bad.shot_windup_params[3] = f64::INFINITY;
+    bad.physics.shot_windup_params[3] = f64::INFINITY;
     assert!(hoops_config::compiler::validate_tunables(&bad).is_err());
 }
 

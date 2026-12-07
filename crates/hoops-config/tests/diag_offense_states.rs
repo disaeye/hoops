@@ -330,7 +330,7 @@ fn diag_switch_coverage_read_reachability() {
             prev_action[handler_r] = h.action_state;
             let ready = s.screen_ready_ticks[off] >= 2;
             let team = if off == 0 { "home" } else { "away" };
-            let iso_open = eng.switch_iso[off].ticks_left > 0;
+            let iso_open = eng.intent.switch_iso[off].ticks_left > 0;
             let iso_key = format!("{team}/switch_iso_open_ticks");
             if iso_open {
                 bump(&mut totals, iso_key, 1);
@@ -340,7 +340,7 @@ fn diag_switch_coverage_read_reachability() {
                     &mut totals,
                     format!(
                         "{team}/switch_iso_openings/{}",
-                        if eng.switch_iso[off].small_vs_big {
+                        if eng.intent.switch_iso[off].small_vs_big {
                             "small_vs_big"
                         } else {
                             "big_vs_small"

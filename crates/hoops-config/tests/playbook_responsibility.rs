@@ -1,0 +1,392 @@
+//! Process-level checks over the actual configured V1 playbooks. These check
+//! actor-bound tasks and their continued execution; no static shape statistic is
+//! used as evidence.
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use hoops_config::ConfigBundle;
+use hoops_core::decision::{
+    self, DecisionPointId, MatchPolicies, PolicyRegistry, StartPlay, TeamSide,
+};
+use hoops_core::intent::OffBallRoute;
+use hoops_core::model::VecSimSink;
+use hoops_core::offball::local_spacing;
+use hoops_core::perception::{AssignedRole, CoachInstruction};
+use hoops_core::rules::attack_direction;
+use hoops_core::tactics::{assign_playbook_roles, resolve_anchor_coord};
+use hoops_core::wire_schema_v1::{GamePhase, ROSTER_IDX_NONE};
+use hoops_core::*;
+
+fn configs() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../configs")
+        .canonicalize()
+        .unwrap()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RequestRecord {
+    roster: u8,
+    instruction: Option<CoachInstruction>,
+    proposal: crate::intent::OffBallMoveIntent,
+}
+
+type Requests = Arc<Mutex<Vec<RequestRecord>>>;
+
+fn policies(play_id: &'static str, seen: Requests) -> MatchPolicies {
+    let mut registry = PolicyRegistry::default();
+    registry
+        .register::<StartPlay, _>("choose_configured_play", move |request, _| {
+            Ok(request
+                .candidates
+                .iter()
+                .copied()
+                .find(|choice| choice.play.as_str() == play_id))
+        })
+        .unwrap();
+    registry
+        .register::<decision::StrictOffBall, _>("observe_role", move |request, _| {
+            let proposal = local_spacing(request.observation);
+            seen.lock().unwrap().push(RequestRecord {
+                roster: request.observation.player.own.roster,
+                instruction: request.observation.player.instruction,
+                proposal,
+            });
+            Ok(Some(proposal))
+        })
+        .unwrap();
+    let mut policies = MatchPolicies::new(registry);
+    policies
+        .bind(
+            TeamSide::Home,
+            DecisionPointId::StartPlay,
+            "choose_configured_play",
+        )
+        .unwrap();
+    policies
+        .bind(
+            TeamSide::Home,
+            DecisionPointId::StrictOffBall,
+            "observe_role",
+        )
+        .unwrap();
+    policies
+}
+
+fn configured_spec(bundle: &ConfigBundle, play_id: &str, seed: u64) -> MatchInitSpecV2 {
+    let mut spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            seed,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    spec.home_team.tactics.play_weights = vec![(play_id.to_owned(), 1.0)];
+    spec
+}
+
+fn engine(
+    bundle: &ConfigBundle,
+    play_id: &'static str,
+    seed: u64,
+    seen: Requests,
+) -> SimulationEngine {
+    let spec = configured_spec(bundle, play_id, seed);
+    let mut sink = VecSimSink::default();
+    SimulationEngine::new_with_policies(&spec, &mut sink, policies(play_id, seen)).unwrap()
+}
+
+fn play_is_live(engine: &SimulationEngine, play_id: &str) -> bool {
+    engine.state.game_phase == GamePhase::LiveBall
+        && engine.state.possession_side == Some(CommandSide::Home)
+        && engine
+            .state
+            .ball
+            .owner_slot
+            .is_some_and(|slot| slot / 5 == 0)
+        && engine.state.active_play_id[0].as_str() == play_id
+        && engine.state.transition_window_ds[0] == 0
+}
+
+/// Reach the configured play through the real opening possession/start-play
+/// path. The fixture stops at the live phase rather than editing active_play_id.
+fn enter_configured_play(engine: &mut SimulationEngine, play_id: &str, max_ticks: usize) {
+    let mut sink = VecSimSink::default();
+    let mut commands = Vec::new();
+    for _ in 0..max_ticks {
+        let status = step_with_batch_ai(engine, &mut sink, &mut commands);
+        assert!(
+            matches!(
+                status,
+                StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
+            ),
+            "{status:?}"
+        );
+        if play_is_live(engine, play_id) {
+            return;
+        }
+    }
+    panic!(
+        "configured play {play_id} not reached: phase={:?} possession={:?} owner={:?} active={}",
+        engine.state.game_phase,
+        engine.state.possession_side,
+        engine.state.ball.owner_slot,
+        engine.state.active_play_id[0]
+    );
+}
+
+fn run_live_ticks(engine: &mut SimulationEngine, ticks: usize) {
+    let mut sink = VecSimSink::default();
+    let mut commands = Vec::new();
+    for _ in 0..ticks {
+        let status = step_with_batch_ai(engine, &mut sink, &mut commands);
+        assert!(
+            matches!(
+                status,
+                StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
+            ),
+            "{status:?}"
+        );
+        assert_eq!(engine.state.game_phase, GamePhase::LiveBall);
+        assert_eq!(engine.state.possession_side, Some(CommandSide::Home));
+    }
+}
+
+fn roles_for(engine: &SimulationEngine) -> [u8; 5] {
+    let play = engine
+        .playbooks
+        .iter()
+        .find(|play| play.play_id == engine.state.active_play_id[0])
+        .expect("active play is configured");
+    let active = (0..5u8)
+        .map(|slot| {
+            (
+                slot,
+                &engine.teams[0].players[usize::from(
+                    engine.state.team_states[0].active_lineup_slots[usize::from(slot)],
+                )],
+            )
+        })
+        .collect::<Vec<_>>();
+    assign_playbook_roles(play, &active)
+}
+
+fn role_action(engine: &SimulationEngine, role: usize) -> (u8, u8, u8, u8, f64, f64, f64) {
+    let play = engine
+        .playbooks
+        .iter()
+        .find(|play| play.play_id == engine.state.active_play_id[0])
+        .unwrap();
+    play.phases[usize::from(engine.state.play_phase_idx[0])].actions[role]
+}
+
+fn role_roster(engine: &SimulationEngine, roles: [u8; 5], role: usize) -> Option<u8> {
+    let slot = usize::from(roles[role]);
+    let roster = *engine.state.team_states[0].active_lineup_slots.get(slot)?;
+    (roster != ROSTER_IDX_NONE).then_some(roster)
+}
+
+fn request_for(seen: &Requests, roster: u8) -> RequestRecord {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|request| request.roster == roster)
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "configured actor roster {roster} receives no request; observed={:?}",
+                *seen.lock().unwrap()
+            )
+        })
+}
+
+fn target_xy(engine: &SimulationEngine, roster: u8) -> [i16; 2] {
+    let slot = usize::from(
+        engine.state.players[usize::from(roster)]
+            .on_court_slot
+            .unwrap(),
+    );
+    let target = engine.last_debug_frame.player_debug[slot];
+    [target.target_x_cm, target.target_y_cm]
+}
+
+fn anchor_for_role(engine: &SimulationEngine, role: usize) -> [f64; 2] {
+    let (_, anchor, side, _, dx, dy, _) = role_action(engine, role);
+    let dir = attack_direction(engine.state.quarter, 0);
+    let (x, y) = resolve_anchor_coord(
+        &engine.geom,
+        anchor,
+        side,
+        dx,
+        dy,
+        dir,
+        engine.state.play_mirrored[0],
+    );
+    [x, y]
+}
+
+#[test]
+fn real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct() {
+    let bundle = ConfigBundle::load_from_dir(&configs()).unwrap();
+    let seen: Requests = Arc::default();
+    let mut engine = engine(&bundle, "five_out_delay", 204, seen.clone());
+    enter_configured_play(&mut engine, "five_out_delay", 400);
+    assert_eq!(engine.state.play_phase_idx[0], 0);
+    let roles = roles_for(&engine);
+    let expected_slots = [1usize, 2, 3]; // both corners and the configured slot
+    let anchors: Vec<_> = expected_slots
+        .iter()
+        .map(|&r| anchor_for_role(&engine, r))
+        .collect();
+    let before: Vec<_> = expected_slots
+        .iter()
+        .map(|&role| {
+            let roster = role_roster(&engine, roles, role).unwrap();
+            [
+                engine.state.players[usize::from(roster)].x_m,
+                engine.state.players[usize::from(roster)].y_m,
+            ]
+        })
+        .collect();
+    run_live_ticks(&mut engine, 3);
+
+    let mut actual = Vec::new();
+    for (&role, &anchor) in expected_slots.iter().zip(&anchors) {
+        let roster = role_roster(&engine, roles, role).unwrap();
+        // The role can be bound to the current ball handler. That actor is
+        // intentionally absent from StrictOffBall, while its configured
+        // on-ball action still has to move toward the phase anchor.
+        if engine.state.ball.owner_slot != Some(roster) {
+            let request = request_for(&seen, roster);
+            let instruction = request
+                .instruction
+                .expect("role-specific compiled task delivered");
+            assert_eq!(instruction.recipient, roster);
+            assert!(matches!(instruction.role, AssignedRole::Space { .. }));
+            assert!(matches!(request.proposal.route, OffBallRoute::Space { .. }));
+        }
+        let xy = [
+            engine.state.players[usize::from(roster)].x_m,
+            engine.state.players[usize::from(roster)].y_m,
+        ];
+        let old_dist = f64::hypot(
+            before[actual.len()][0] - anchor[0],
+            before[actual.len()][1] - anchor[1],
+        );
+        let new_dist = f64::hypot(xy[0] - anchor[0], xy[1] - anchor[1]);
+        assert!(new_dist < old_dist, "role {role} did not execute its actual configured target: before={old_dist:.2} after={new_dist:.2}");
+        actual.push(xy);
+    }
+    assert!(
+        actual[0][1] * actual[1][1] < 0.0,
+        "the two actual corner duties remain on opposite flanks: {actual:?}"
+    );
+    assert!(seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.roster == role_roster(&engine, roles, 1).unwrap()));
+}
+
+#[test]
+fn real_high_post_entry_keeps_hub_dunker_and_perimeter_roles_separate() {
+    let bundle = ConfigBundle::load_from_dir(&configs()).unwrap();
+    let seen: Requests = Arc::default();
+    let mut engine = engine(&bundle, "high_post_hub", 205, seen.clone());
+    enter_configured_play(&mut engine, "high_post_hub", 400);
+    assert_eq!(engine.state.play_phase_idx[0], 0);
+    let roles = roles_for(&engine);
+    let duties = [1usize, 2, 3, 4];
+    let anchors: Vec<_> = duties
+        .iter()
+        .map(|&r| anchor_for_role(&engine, r))
+        .collect();
+    for role in duties {
+        let Some(roster) = role_roster(&engine, roles, role) else {
+            continue;
+        };
+        // The handler is not an off-ball recipient, but the configured hub
+        // assignment is still visible in the role action and engine target.
+        if engine.state.ball.owner_slot == Some(roster % 5) {
+            continue;
+        }
+        let request = request_for(&seen, roster);
+        let instruction = request
+            .instruction
+            .expect("configured V1 role instruction delivered");
+        assert_eq!(instruction.recipient, roster);
+        let expected_kind = role_action(&engine, role).0;
+        assert_eq!(
+            matches!(instruction.role, AssignedRole::Cut { .. }),
+            expected_kind == 4,
+            "high-post role {role} delivered the wrong Space/Cut task: {instruction:?}"
+        );
+        assert!(request.proposal.route.is_finite());
+    }
+    let hub_role = 4usize;
+    let hub_slot = usize::from(roles[hub_role]);
+    let hub_roster = engine.state.team_states[0].active_lineup_slots[hub_slot];
+    assert_ne!(hub_roster, ROSTER_IDX_NONE);
+    // If another player handles the ball, the actual high-post hub position is
+    // driven by its configured action; if the hub is handler, the same target is
+    // held by the handler task instead.
+    let hub_target = target_xy(&engine, hub_roster);
+    assert!(
+        hub_target != [0, 0],
+        "high-post hub has an actual commanded target"
+    );
+    assert_eq!(anchors.len(), duties.len());
+}
+
+#[test]
+fn configured_five_out_cut_task_survives_unrelated_role_movement() {
+    let bundle = ConfigBundle::load_from_dir(&configs()).unwrap();
+    let seen: Requests = Arc::default();
+    let mut engine = engine(&bundle, "five_out_delay", 206, seen.clone());
+    enter_configured_play(&mut engine, "five_out_delay", 400);
+    let roles = roles_for(&engine);
+    // This configured V1 process has its real phase advance; wait for the node
+    // that assigns a weak-slot cut rather than mutating a synthetic graph.
+    for _ in 0..50 {
+        if engine.state.play_phase_idx[0] == 1 {
+            break;
+        }
+        run_live_ticks(&mut engine, 1);
+    }
+    assert_eq!(
+        engine.state.play_phase_idx[0], 1,
+        "five-out transition reaches its cut phase"
+    );
+    let cutter_roster = role_roster(&engine, roles, 3).unwrap();
+    let first = request_for(&seen, cutter_roster);
+    assert!(matches!(
+        first.instruction.map(|i| i.role),
+        Some(AssignedRole::Cut { .. })
+    ));
+    assert!(matches!(first.proposal.route, OffBallRoute::Cut { .. }));
+    let other = role_roster(&engine, roles, 1).unwrap();
+    let before = [
+        engine.state.players[usize::from(cutter_roster)].x_m,
+        engine.state.players[usize::from(cutter_roster)].y_m,
+    ];
+    engine.state.players[usize::from(other)].x_m += 0.25;
+    engine.state.players[usize::from(other)].y_m -= 0.15;
+    run_live_ticks(&mut engine, 1);
+    let later = request_for(&seen, cutter_roster);
+    assert_eq!(
+        later.instruction, first.instruction,
+        "unrelated teammate motion did not replace the cut assignment"
+    );
+    assert!(later.proposal.route.is_finite());
+    let after = [
+        engine.state.players[usize::from(cutter_roster)].x_m,
+        engine.state.players[usize::from(cutter_roster)].y_m,
+    ];
+    assert_ne!(
+        after, before,
+        "the cut actor kept moving while the assignment remained active"
+    );
+}
