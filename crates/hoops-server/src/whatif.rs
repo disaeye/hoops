@@ -26,7 +26,7 @@ use crate::batch_scheduler::{BatchMode, BatchResultRecord};
 use crate::config::BATCH_POOL_HWM_BYTES;
 use crate::error::ApiError;
 use crate::live_actor::decode_raw_bundle_for_browser;
-use crate::routes::{AppState, StoredBatchEntry};
+use crate::routes::AppState;
 use crate::wal::now_wall_ms;
 
 const MAX_OVERRIDE_COMMANDS: usize = 64;
@@ -392,13 +392,7 @@ pub async fn whatif_handler(
 
     let (resp, persisted_opt) = blocking_out;
     if let (Some((cf_id, rec)), Some(pg)) = (persisted_opt, persist_guard.take()) {
-        state.batch_results.write().await.insert(
-            cf_id,
-            StoredBatchEntry {
-                record: rec,
-                _guard: pg,
-            },
-        );
+        crate::routes::retain_batch_result(&state, cf_id, rec, pg).await;
     }
     drop(runtime_guard);
     drop(_permit);

@@ -5,6 +5,7 @@ pub mod events;
 pub mod frames;
 pub mod htr;
 pub mod intent_state;
+pub mod rng;
 pub mod sidecar;
 pub mod state;
 pub mod tunables;

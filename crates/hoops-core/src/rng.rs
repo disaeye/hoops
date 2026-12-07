@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
-
 /// Philox-4x32-10 standard constants (§2.3).
 const PHILOX_M0: u32 = 0xD251_1F53;
 const PHILOX_M1: u32 = 0xCD9E_8D57;
@@ -53,19 +51,6 @@ impl RngPurpose {
             8 => Some(Self::SymmetricPerturbation),
             _ => None,
         }
-    }
-}
-
-impl CanonicalLeBytes for RngPurpose {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        out.push(*self as u8);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        let v = reader.read_u8()?;
-        Self::from_u8(v).ok_or(DecodeError::InvalidEnumValue {
-            field: "RngPurpose",
-            value: v as u32,
-        })
     }
 }
 

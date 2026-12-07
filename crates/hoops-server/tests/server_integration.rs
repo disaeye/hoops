@@ -735,25 +735,51 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
         hoops_core::GameRecordEventPayload::GameEnded { .. }
     ));
 
-    // 终场之后 Actor 只保留未封口尾部帧与尾部调试帧
-    let handle = state
-        .live_handles
-        .read()
-        .await
-        .get(&sim_id)
-        .unwrap()
-        .clone();
-    let query = handle.query_state().await.unwrap();
-    assert!(
-        query.tail_frames.len() <= 601,
-        "{}",
-        query.tail_frames.len()
+    // 终场之后 Actor 退出：句柄被回收（释放准入位与 Live 配额）、终态记录晋升到已完成缓存，
+    // WAL slot 与会话目录随之清理；只读接口继续从晋升记录服务。
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if state.live_handles.read().await.get(&sim_id).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("finished live match must be reaped from live_handles");
+    assert_eq!(
+        state.wal.active_slots_count(),
+        0,
+        "terminal sim must leave no WAL slot"
     );
     assert!(
-        query.tail_debug_frames.len() <= 601,
-        "debug tail must stay bounded after chunk sealing: {}",
-        query.tail_debug_frames.len()
+        !tmp.path().join("wal").join("sims").join(&sim_id).exists(),
+        "terminal sim session directory must be removed"
     );
+    assert!(
+        state.batch_results.read().await.get(&sim_id).is_some(),
+        "finished Live must be promoted into batch_results"
+    );
+    let (_, health) = http_req(addr, "GET", "/api/v1/health", None, None).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&health).unwrap()["active_live_games"],
+        0
+    );
+    for path in [
+        "/boxscore",
+        "/events?after_event_seq=0&limit=5",
+        "/narrative",
+    ] {
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/simulations/{sim_id}{path}"),
+            Some(&token_home),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{path}: {}", String::from_utf8_lossy(&body));
+    }
 }
 
 fn vm_hwm_kib() -> u64 {

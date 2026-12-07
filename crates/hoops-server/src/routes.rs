@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -32,7 +32,7 @@ use crate::auth::{Claims, ExternalCoachCommand, ExternalCommandRequest, JwtAuth,
 use crate::batch_scheduler::{run_batch_simulation, BatchMode, BatchResultRecord};
 use crate::config::{
     ServerConfig, DEFAULT_DEV_JWT_SECRET, LIVE_POOL_ADMIT_LIMIT_BYTES, MAX_ACTIVE_LIVE_GAMES,
-    MAX_TRACKED_WAL_SIM_SLOTS, MAX_WS_CONNECTIONS,
+    MAX_RETAINED_BATCH_RESULTS, MAX_TRACKED_WAL_SIM_SLOTS, MAX_WS_CONNECTIONS,
 };
 use crate::error::ApiError;
 use crate::live_actor::{
@@ -46,6 +46,8 @@ use crate::ws::ws_handler;
 pub struct StoredBatchEntry {
     pub record: BatchResultRecord,
     pub _guard: QuotaGuard,
+    /// Insertion order for FIFO eviction at `MAX_RETAINED_BATCH_RESULTS`.
+    pub inserted_seq: u64,
 }
 
 #[derive(Clone)]
@@ -59,6 +61,90 @@ pub struct AppState {
     pub archive_store: Arc<ArchiveStore>,
     pub live_handles: Arc<RwLock<BTreeMap<String, LiveMatchHandle>>>,
     pub batch_results: Arc<RwLock<BTreeMap<String, StoredBatchEntry>>>,
+    pub batch_results_seq: Arc<AtomicU64>,
+}
+
+/// Approximate in-memory footprint of the loaded configuration bundle, measured as
+/// the canonical byte length of every compiled component (rulesets, tunables, badges,
+/// playbooks, playbook graphs, defense strategies/gameplans, team snapshots). It
+/// backs the `config_cache_used_bytes` metric and the config-cache quota reservation.
+fn estimate_config_bundle_bytes(bundle: &ConfigBundle) -> usize {
+    let mut total = 0usize;
+    let mut add = |bytes: Vec<u8>| total += bytes.len();
+    add(bundle.nba_ruleset.to_canonical_le_bytes());
+    add(bundle.fiba_ruleset.to_canonical_le_bytes());
+    add(bundle.tunables.to_canonical_le_bytes());
+    for badge in &bundle.badges {
+        add(badge.to_canonical_le_bytes());
+    }
+    for playbook in &bundle.playbooks {
+        add(playbook.to_canonical_le_bytes());
+    }
+    for graph in &bundle.playbook_graphs {
+        add(graph.to_canonical_le_bytes());
+    }
+    for strategy in bundle.team_defense_strategies.values() {
+        add(strategy.to_canonical_le_bytes());
+    }
+    for defense in &bundle.defenses {
+        add(defense.to_canonical_le_bytes());
+    }
+    for team in &bundle.teams {
+        add(team.to_canonical_le_bytes());
+    }
+    total.max(4096)
+}
+
+/// Insert a finished result into the in-memory cache and evict the oldest entries
+/// beyond `MAX_RETAINED_BATCH_RESULTS`. Evicted matches stay reachable through the
+/// archive store; only the hot in-memory copy is dropped (and its quota released).
+pub(crate) async fn retain_batch_result(
+    state: &AppState,
+    sim_id: String,
+    record: BatchResultRecord,
+    guard: QuotaGuard,
+) {
+    let seq = state
+        .batch_results_seq
+        .fetch_add(1, Ordering::Relaxed)
+        .max(1);
+    let mut results = state.batch_results.write().await;
+    results.insert(
+        sim_id,
+        StoredBatchEntry {
+            record,
+            _guard: guard,
+            inserted_seq: seq,
+        },
+    );
+    while results.len() > MAX_RETAINED_BATCH_RESULTS {
+        let Some((oldest_id, _)) = results
+            .iter()
+            .min_by_key(|(_, entry)| entry.inserted_seq)
+            .map(|(id, entry)| (id.clone(), entry.inserted_seq))
+        else {
+            break;
+        };
+        results.remove(&oldest_id);
+    }
+}
+
+/// A finished Live match exits its actor right after publishing; move its terminal
+/// record into the finished-results cache so the read-only handlers keep serving it,
+/// then drop the live handle (releasing the Live pool quota and the admission slot).
+async fn reap_finished_live(state: &AppState, sim_id: String, record: Option<BatchResultRecord>) {
+    state.live_handles.write().await.remove(&sim_id);
+    let Some(record) = record else {
+        return;
+    };
+    // Account the retained copy against the batch pool; if it cannot be afforded the
+    // archive store still serves the match, so simply skip the in-memory copy.
+    let approx_bytes = record.events.iter().map(|(_, s)| s.len()).sum::<usize>()
+        + record.events.len() * std::mem::size_of::<hoops_core::GameRecordEventV1>()
+        + 16 * 1024;
+    if let Some(guard) = state.quotas.batch_pool.try_reserve(approx_bytes) {
+        retain_batch_result(state, sim_id, record, guard).await;
+    }
 }
 
 pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::error::Error>> {
@@ -73,21 +159,7 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
     let bundle = Arc::new(ConfigBundle::load_from_dir(&cfg.configs_dir)?);
     let auth = JwtAuth::new(&cfg.jwt_secret);
     let quotas = Arc::new(ServerQuotas::default());
-    let config_cache_bytes = if bundle.teams.len() >= 2 {
-        bundle
-            .build_match_init_spec(
-                "nba",
-                &bundle.teams[0].team_id,
-                &bundle.teams[1].team_id,
-                0,
-                StateHashMode::Disabled,
-            )
-            .map_or(4096, |spec| {
-                spec.to_canonical_le_bytes().len() * bundle.teams.len().max(1)
-            })
-    } else {
-        4096
-    };
+    let config_cache_bytes = estimate_config_bundle_bytes(&bundle);
     let _config_cache_guard = quotas
         .config_cache_pool
         .try_reserve(config_cache_bytes)
@@ -105,6 +177,7 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
         archive_store,
         live_handles: Arc::new(RwLock::new(BTreeMap::new())),
         batch_results: Arc::new(RwLock::new(BTreeMap::new())),
+        batch_results_seq: Arc::new(AtomicU64::new(1)),
     })
 }
 
@@ -464,13 +537,7 @@ async fn create_simulation_handler(
                 "directory": state.archive_store.get_entry(&sim_id),
             });
 
-            state.batch_results.write().await.insert(
-                sim_id,
-                StoredBatchEntry {
-                    record: out.record,
-                    _guard: out.guard,
-                },
-            );
+            retain_batch_result(&state, sim_id, out.record, out.guard).await;
             Ok((StatusCode::CREATED, Json(summary_json)))
         }
         "live" => {
@@ -524,7 +591,7 @@ async fn create_simulation_handler(
             };
             state.archive_store.insert_entry(entry);
 
-            let (handle, _) = spawn_live_match(LiveMatchSpawnRequest {
+            let (handle, actor_task) = spawn_live_match(LiveMatchSpawnRequest {
                 sim_id: sim_id.clone(),
                 init_spec,
                 home_participant_id: home_pid,
@@ -542,6 +609,14 @@ async fn create_simulation_handler(
                 .write()
                 .await
                 .insert(sim_id.clone(), handle);
+            // Reap the handle as soon as the actor exits (natural finish, abort or lease
+            // loss) so finished matches never hold an admission slot or Live quota.
+            let reap_state = state.clone();
+            let reap_id = sim_id.clone();
+            tokio::spawn(async move {
+                let record = actor_task.await.ok().flatten();
+                reap_finished_live(&reap_state, reap_id, record).await;
+            });
             Ok((
                 StatusCode::CREATED,
                 Json(serde_json::json!({

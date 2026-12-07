@@ -267,6 +267,14 @@ pub fn now_wall_ms() -> u64 {
 
 /// Framed binary WAL record serialized on disk:
 /// magic(4) + wal_seq(8) + sim_wal_seq(8) + lease_epoch(8) + sim_id_len(2) + sim_id + kind(1) + payload_len(4) + payload(json) + crc32(4)
+/// Turn a staged batch outcome into the ack payload: a durable IO failure overrides
+/// the per-item result for every ack in the batch.
+fn ack_with_io_err<T>(io_err: &Option<String>, res: Result<T, WalError>) -> Result<T, WalError> {
+    io_err
+        .as_ref()
+        .map_or(res, |e| Err(WalError::Io(e.clone())))
+}
+
 fn encode_wal_frame_bytes(
     sim_id: &str,
     lease_epoch: u64,
@@ -338,6 +346,9 @@ struct WalSharedState {
     fault_domain: Mutex<StorageFaultDomain>,
     wal_batches_total: AtomicU64,
     last_commit_latency_us: AtomicU64,
+    /// Test-only fault injection: the next batch's frame write is failed without
+    /// touching the file, to exercise the manifest rollback path.
+    fail_next_wal_write: AtomicBool,
 }
 
 impl WalSharedState {
@@ -437,6 +448,7 @@ impl SharedDurableWalStore {
             fault_domain: Mutex::new(StorageFaultDomain::Healthy),
             wal_batches_total: AtomicU64::new(0),
             last_commit_latency_us: AtomicU64::new(0),
+            fail_next_wal_write: AtomicBool::new(false),
         });
 
         let (tx, rx) = mpsc::channel::<CommitterMsg>();
@@ -480,6 +492,11 @@ impl SharedDurableWalStore {
 
                     let fd = *worker_shared.lock_fault_domain();
                     let mut manifest = worker_shared.lock_manifest();
+                    // Stage this batch's sequence/checkpoint changes on a copy. The
+                    // in-memory manifest is only advanced once both the WAL frames and
+                    // the manifest itself are durable, so a failed write never leaves a
+                    // sequence number that was never on disk.
+                    let mut pending = manifest.clone();
                     let mut raw_buf = Vec::with_capacity(64 * 1024);
                     let mut pending_acks: Vec<PendingAppendAck> = Vec::new();
                     let mut cp_acks: Vec<PendingCpAck> = Vec::new();
@@ -499,8 +516,8 @@ impl SharedDurableWalStore {
                                     ));
                                     continue;
                                 }
-                                let new_wal_seq = manifest.authoritative_committed_wal_seq + 1;
-                                let Some(slot) = manifest.slots.get_mut(&item.sim_id) else {
+                                let new_wal_seq = pending.authoritative_committed_wal_seq + 1;
+                                let Some(slot) = pending.slots.get_mut(&item.sim_id) else {
                                     pending_acks
                                         .push((item.ack, Err(WalError::UnknownSim(item.sim_id))));
                                     continue;
@@ -545,11 +562,11 @@ impl SharedDurableWalStore {
                                     slot.uncheckpointed_takeover_closeouts =
                                         slot.uncheckpointed_takeover_closeouts.saturating_add(1);
                                 }
-                                manifest.authoritative_committed_wal_seq = new_wal_seq;
+                                pending.authoritative_committed_wal_seq = new_wal_seq;
                                 pending_acks.push((item.ack, Ok((new_wal_seq, new_sim_seq))));
                             }
                             CommitterMsg::RegisterCheckpoint(cp) => {
-                                let Some(slot) = manifest.slots.get_mut(&cp.sim_id) else {
+                                let Some(slot) = pending.slots.get_mut(&cp.sim_id) else {
                                     cp_acks.push((cp.ack, Err(WalError::UnknownSim(cp.sim_id))));
                                     continue;
                                 };
@@ -592,22 +609,38 @@ impl SharedDurableWalStore {
 
                     let mut io_err: Option<String> = None;
                     if !raw_buf.is_empty() {
-                        if let Err(e) = wal_file.write_all(&raw_buf) {
+                        if worker_shared
+                            .fail_next_wal_write
+                            .swap(false, Ordering::AcqRel)
+                        {
+                            io_err = Some("injected WAL write failure (test)".to_owned());
+                        } else if let Err(e) = wal_file.write_all(&raw_buf) {
                             io_err = Some(e.to_string());
                         } else if let Err(e) = wal_file.sync_data() {
                             io_err = Some(e.to_string());
                         }
                     }
                     if io_err.is_none() && (!pending_acks.is_empty() || !cp_acks.is_empty()) {
-                        if let Err(e) = worker_shared.persist_manifest_locked(&mut manifest) {
+                        if let Err(e) = worker_shared.persist_manifest_locked(&mut pending) {
                             io_err = Some(e.to_string());
                         }
                     }
                     if io_err.is_none() {
+                        // Frames and manifest are both durable: commit the staged manifest.
+                        *manifest = pending;
                         for (sim_id, (keep_epoch, keep_gen)) in &prunable_sims {
                             let sdir = worker_shared.base_dir.join("sims").join(sim_id);
                             let _ = prune_superseded_checkpoints(&sdir, *keep_epoch, *keep_gen);
                         }
+                    }
+
+                    // Ack before any compaction: the batch above is already durable (or
+                    // failed), so a compaction in the same batch must not delay its acks.
+                    for (tx_ack, res) in pending_acks {
+                        let _ = tx_ack.send(ack_with_io_err(&io_err, res));
+                    }
+                    for (tx_ack, res) in cp_acks {
+                        let _ = tx_ack.send(ack_with_io_err(&io_err, res));
                     }
 
                     let mut compact_results: Vec<PendingCompactAck> =
@@ -652,10 +685,10 @@ impl SharedDurableWalStore {
                             .map(|m| m.len() >= WAL_COMPACT_THRESHOLD_BYTES)
                             .unwrap_or(false)
                     {
-                        // Best-effort: the batch's appends are already durable, so a failed
-                        // compaction must not fail their acks. `compact_wal_locked` only
-                        // swaps `wal_file` after a successful rename, so an error here
-                        // never leaves the committer holding a stale handle.
+                        // Best-effort: the batch's appends are already durable and acked, so a
+                        // failed compaction must not affect them. `compact_wal_locked` only
+                        // swaps `wal_file` after a successful rename, so an error here never
+                        // leaves the committer holding a stale handle.
                         let _ = compact_wal_locked(
                             &worker_shared,
                             &mut wal_file,
@@ -672,20 +705,6 @@ impl SharedDurableWalStore {
                         .last_commit_latency_us
                         .store(batch_start.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-                    for (tx_ack, res) in pending_acks {
-                        let out = match &io_err {
-                            Some(e) => Err(WalError::Io(e.clone())),
-                            None => res,
-                        };
-                        let _ = tx_ack.send(out);
-                    }
-                    for (tx_ack, res) in cp_acks {
-                        let out = match &io_err {
-                            Some(e) => Err(WalError::Io(e.clone())),
-                            None => res,
-                        };
-                        let _ = tx_ack.send(out);
-                    }
                     for (tx_ack, res) in compact_results {
                         let _ = tx_ack.send(res);
                     }
@@ -710,6 +729,13 @@ impl SharedDurableWalStore {
 
     pub fn fault_domain(&self) -> StorageFaultDomain {
         *self.shared.lock_fault_domain()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_write_failure(&self) {
+        self.shared
+            .fail_next_wal_write
+            .store(true, Ordering::Release);
     }
 
     pub fn stats(&self) -> (u64, u64, u64) {
@@ -773,6 +799,30 @@ impl SharedDurableWalStore {
         Ok((spec_sha, cfg_sha))
     }
 
+    /// [`Self::register_live_simulation`] off the async runtime (three file writes
+    /// plus a manifest fsync).
+    pub async fn register_live_simulation_blocking(
+        &self,
+        sim_id: String,
+        lease_epoch: u64,
+        init_spec: Arc<MatchInitSpecV2>,
+        session_cfg: LiveSessionConfigV1,
+        baseline_cp: LiveServiceCheckpointV1,
+    ) -> Result<([u8; 32], [u8; 32]), WalError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.register_live_simulation(
+                &sim_id,
+                lease_epoch,
+                &init_spec,
+                &session_cfg,
+                &baseline_cp,
+            )
+        })
+        .await
+        .map_err(|e| WalError::Io(format!("register task panicked: {e}")))?
+    }
+
     pub fn fence_new_lease(&self, sim_id: &str, new_lease_epoch: u64) -> Result<(), WalError> {
         let mut m = self.shared.lock_manifest();
         let slot = m
@@ -799,20 +849,45 @@ impl SharedDurableWalStore {
             .count()
     }
 
+    /// Mark a simulation terminal, then drop its slot and on-disk session directory.
+    ///
+    /// Finished matches live on in the archive store; keeping the WAL slot (and the
+    /// `sims/<sim_id>/` init spec + checkpoints) would grow the manifest and the data
+    /// directory without bound. The manifest is persisted *before* the directory is
+    /// removed so a crash in between leaves at worst an unreferenced directory.
     pub fn deregister_terminal_sim(&self, sim_id: &str, lease_epoch: u64) -> Result<(), WalError> {
         let mut m = self.shared.lock_manifest();
-        if let Some(slot) = m.slots.get_mut(sim_id) {
+        if let Some(slot) = m.slots.get(sim_id) {
             if slot.lease_epoch != lease_epoch {
                 return Err(WalError::StaleLeaseEpoch {
                     expected: slot.lease_epoch,
                     got: lease_epoch,
                 });
             }
-            slot.active = false;
-            slot.first_uncheckpointed_wal_seq = 0;
+            m.slots.remove(sim_id);
             self.shared.persist_manifest_locked(&mut m)?;
         }
+        drop(m);
+        let sdir = self.shared.base_dir.join("sims").join(sim_id);
+        match fs::remove_dir_all(&sdir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(WalError::Io(e.to_string())),
+        }
         Ok(())
+    }
+
+    /// [`Self::deregister_terminal_sim`] off the async runtime (it fsyncs the manifest
+    /// and removes a directory).
+    pub async fn deregister_terminal_sim_blocking(
+        &self,
+        sim_id: String,
+        lease_epoch: u64,
+    ) -> Result<(), WalError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.deregister_terminal_sim(&sim_id, lease_epoch))
+            .await
+            .map_err(|e| WalError::Io(format!("deregister task panicked: {e}")))?
     }
 
     pub async fn append_record(
@@ -1379,6 +1454,89 @@ mod tests {
         assert_eq!(final_stats.bytes_after, 0);
         assert_eq!(fs::metadata(dir.join("wal_log.bin")).unwrap().len(), 0);
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_wal_write_does_not_advance_the_in_memory_manifest() {
+        let dir = temp_sim_dir("rollback");
+        let cfg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let bundle = hoops_config::ConfigBundle::load_from_dir(&cfg_dir).unwrap();
+        let spec = bundle
+            .build_match_init_spec(
+                "nba",
+                "boston_five_out",
+                "mile_high_hub",
+                42,
+                hoops_core::StateHashMode::PerTickRolling,
+            )
+            .unwrap();
+        let mut null_sink = hoops_core::NullSimSink;
+        // `wal_engine` is the actor's engine: it steps and commits. `durable_engine`
+        // only steps after a commit is acknowledged, so it always equals what the WAL
+        // can recover — the invariant an actor upholds by aborting on a failed append.
+        let mut wal_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
+        let mut durable_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
+
+        let store = SharedDurableWalStore::open(&dir).unwrap();
+        let session_cfg = LiveSessionConfigV1 {
+            schema_version: 1,
+            sim_id: "sim-1".to_owned(),
+            tick_rate_hz: 10,
+            pace_multiplier: 1,
+            home_participant_id: "*".to_owned(),
+            away_participant_id: "*".to_owned(),
+            spectator_policy: 0,
+            film_room_policy: 0,
+        };
+        let cp0 = make_checkpoint("sim-1", 1, 0, 0, &durable_engine);
+        store
+            .register_live_simulation("sim-1", 1, &spec, &session_cfg, &cp0)
+            .unwrap();
+
+        // 1. A durable append advances the sequence to 1.
+        let (w1, _) = store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut wal_engine),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w1, 1);
+        let _ = make_step_commit(&mut durable_engine);
+        assert_eq!(store.stats().0, 1);
+
+        // 2. The next frame write fails on disk: the ack is an error and the in-memory
+        //    manifest must stay at the durable sequence instead of recording a seq that
+        //    was never written.
+        store.inject_next_write_failure();
+        let failed = store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut wal_engine),
+            )
+            .await;
+        assert!(failed.is_err(), "injected failure must reach the caller");
+        assert_eq!(
+            store.stats().0,
+            1,
+            "in-memory authoritative seq must not advance past the durable seq"
+        );
+
+        // 3. Recovery sees exactly the durable prefix (checkpoint 0 + record 1) and
+        //    matches the engine that never ran ahead of the WAL.
+        let (_, _, cp, recovered, tail) = store.recover_simulation_from_wal("sim-1").unwrap();
+        assert_eq!(cp.engine_checkpoint, cp0.engine_checkpoint);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(recovered.state.sim_tick, durable_engine.state.sim_tick);
+        assert_eq!(recovered.last_hashes, durable_engine.last_hashes);
+
+        store.deregister_terminal_sim("sim-1", 1).unwrap();
+        assert!(!dir.join("sims").join("sim-1").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

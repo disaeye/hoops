@@ -64,7 +64,46 @@ pub(super) struct OffenseTargetContext<'a> {
     pub(super) def_active: &'a [bool; 5],
     pub(super) attack_dir: f64,
     pub(super) rim_xy: (f64, f64),
-    pub(super) handoff_error: &'a std::cell::Cell<Option<decision::DecisionError>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) struct OffenseTailContext<'a> {
+    pub(super) off_idx: usize,
+    pub(super) p_pos: usize,
+    pub(super) snap: &'a CompiledPlayerSnapshot,
+    pub(super) is_handler: bool,
+    pub(super) in_frontcourt: bool,
+    pub(super) handler_pos_idx: usize,
+    pub(super) handler_xy: (f64, f64),
+    pub(super) my_def_xy: (f64, f64),
+    pub(super) handler_is_driving: bool,
+    pub(super) paint_occupied: bool,
+    pub(super) active_cutter_count: usize,
+    pub(super) observed_pnr_cov: Option<PnrCoverageKind>,
+    pub(super) offball_screens: &'a [super::OffBallScreen],
+    pub(super) off_xy: &'a [(f64, f64); 5],
+    pub(super) off_active: &'a [bool; 5],
+    pub(super) def_xy: &'a [(f64, f64); 5],
+    pub(super) def_active: &'a [bool; 5],
+    pub(super) attack_dir: f64,
+    pub(super) rim_xy: (f64, f64),
+    pub(super) akind: u8,
+    pub(super) act: (u8, u8, u8, u8, f64, f64, f64),
+    pub(super) anchor_xy: (f64, f64),
+    pub(super) bounds: crate::physics::PlayableBounds,
+    pub(super) graph_screen_role_count: usize,
+    pub(super) graph_screen_roles: [(usize, usize); 5],
+    pub(super) is_ghost_screen: bool,
+    pub(super) is_gortat_seal: bool,
+    pub(super) is_zone_high_low: bool,
+    pub(super) pr: &'a PlayerRuntimeState,
+    pub(super) px: f64,
+    pub(super) py: f64,
+    pub(super) role_idx: usize,
+    pub(super) screen_angle_rad: Option<f64>,
+    pub(super) target_pos: usize,
+    pub(super) target_xy: (f64, f64),
+    pub(super) tempo: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +113,10 @@ pub(super) struct OffenseKinematicTarget {
     pub(super) action: Option<PlayerActionState>,
     pub(super) tempo: f64,
     pub(super) cut_trigger: Option<(u8, u8, i8)>,
+    /// Play-handoff policy rejection to feed the first-rejection audit. It never
+    /// changes the kinematic target itself, so it rides on the result instead of a
+    /// `&Cell` side channel.
+    pub(super) handoff_error: Option<decision::DecisionError>,
 }
 
 impl OffenseKinematicTarget {
@@ -90,6 +133,7 @@ impl OffenseKinematicTarget {
             action,
             tempo,
             cut_trigger,
+            handoff_error: None,
         }
     }
 }
@@ -1762,7 +1806,6 @@ impl SimulationEngine {
             def_active,
             attack_dir,
             rim_xy,
-            handoff_error,
         } = ctx;
         let pr = &self.state.players[r as usize];
         let px = pr.x_m;
@@ -2164,7 +2207,7 @@ impl SimulationEngine {
             }
         }
 
-        if is_handler && in_frontcourt {
+        let handoff_error = if is_handler && in_frontcourt {
             match self.plan_play_handoff(off_idx, phase, active_ball_screen.is_some()) {
                 Ok(Some(plan)) if plan.mode != crate::model::PlayHandoffMode::Continue => {
                     return OffenseKinematicTarget::new(
@@ -2179,10 +2222,96 @@ impl SimulationEngine {
                         None,
                     );
                 }
-                Err(error) => handoff_error.set(Some(error)),
-                _ => {}
+                Err(error) => Some(error),
+                _ => None,
             }
-        }
+        } else {
+            None
+        };
+        let mut target = self.offense_kinematic_target_tail(OffenseTailContext {
+            off_idx,
+            p_pos,
+            snap,
+            is_handler,
+            in_frontcourt,
+            handler_pos_idx,
+            handler_xy,
+            my_def_xy,
+            handler_is_driving,
+            paint_occupied,
+            active_cutter_count,
+            observed_pnr_cov,
+            offball_screens,
+            off_xy,
+            off_active,
+            def_xy,
+            def_active,
+            attack_dir,
+            rim_xy,
+            akind,
+            act,
+            anchor_xy,
+            bounds,
+            graph_screen_role_count,
+            graph_screen_roles,
+            is_ghost_screen,
+            is_gortat_seal,
+            is_zone_high_low,
+            pr,
+            px,
+            py,
+            role_idx,
+            screen_angle_rad,
+            target_pos,
+            target_xy,
+            tempo,
+        });
+        target.handoff_error = handoff_error;
+        target
+    }
+
+    /// Continuation of [`Self::compute_offense_kinematic_target`] after the play-handoff
+    /// check. Destructures `ctx` into the caller's local names so the body reads the
+    /// same as before the split.
+    fn offense_kinematic_target_tail(&self, ctx: OffenseTailContext<'_>) -> OffenseKinematicTarget {
+        let OffenseTailContext {
+            off_idx,
+            p_pos,
+            snap,
+            is_handler,
+            in_frontcourt,
+            handler_pos_idx,
+            handler_xy,
+            my_def_xy,
+            handler_is_driving,
+            paint_occupied,
+            active_cutter_count,
+            observed_pnr_cov,
+            offball_screens,
+            off_xy,
+            off_active,
+            def_xy,
+            def_active,
+            attack_dir,
+            rim_xy,
+            akind,
+            act,
+            anchor_xy,
+            bounds,
+            graph_screen_role_count,
+            graph_screen_roles,
+            is_ghost_screen,
+            is_gortat_seal,
+            is_zone_high_low,
+            pr,
+            px,
+            py,
+            role_idx,
+            screen_angle_rad,
+            target_pos,
+            target_xy,
+            tempo,
+        } = ctx;
 
         match akind {
             // SetScreen: screen directly on target's defender outer hip (never averaged with static anchor)
@@ -2667,6 +2796,12 @@ impl SimulationEngine {
         (ox, oy): (f64, f64),
         attack_dir: f64,
     ) -> Result<(), RngBudgetExceeded> {
+        // Validate the handler slot once at entry (the `% 5` lineup indexing below
+        // assumes a real court slot); the later `CourtSlot` construction is then
+        // infallible and the panic, should the invariant ever break, names the cause.
+        let owner_slot = CourtSlot::try_from_raw(owner_slot)
+            .expect("ball handler must be a court slot 0..10")
+            .raw();
         #[cfg(test)]
         super::clutch_probe::entered(owner_r);
         let off_side = if off_idx == 0 {
@@ -4426,6 +4561,9 @@ impl SimulationEngine {
         ctx: &HandlerExecutionContext,
         target_slot: u8,
     ) -> Result<(), RngBudgetExceeded> {
+        let target_slot = CourtSlot::try_from_raw(target_slot)
+            .expect("pass target must be a court slot 0..10")
+            .raw();
         let target_team = (target_slot as usize) / 5;
         let target_r =
             self.state.team_states[target_team].active_lineup_slots[(target_slot as usize) % 5];

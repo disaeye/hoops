@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hoops_core::{
-    decode_shot_clock_opt, AnchoredCommand, CanonicalReader, CommandPhase, CommandRejectReason,
-    CommandSide, DebugOverlayFrameV1, EngineCursor, GameRecordEventV1, IngressCommand,
-    MatchInitSpecV2, PreparedOutcome, PublicFrameV1, ReplayManifest, ReplayVerificationV1,
-    SimulationEngine, StepStatus, SystemCommand, VecSimSink, DEBUG_FRAME_BYTES,
+    AnchoredCommand, CanonicalReader, CommandPhase, CommandRejectReason, CommandSide,
+    DebugOverlayFrameV1, EngineCursor, GameRecordEventV1, IngressCommand, MatchInitSpecV2,
+    PreparedOutcome, PublicFrameV1, ReplayManifest, ReplayVerificationV1, SimulationEngine,
+    StepStatus, SystemCommand, VecSimSink, DEBUG_FRAME_BYTES,
 };
 use hoops_output::{
     decode_soa_zstd_archive_range, encode_raw_stream, encode_soa_zstd_archive,
@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::archive_store::{
     ArchiveStatus, ArchiveStore, FinalizeOriginPath, MatchLifecycleState, MatchProgressUpdate,
 };
+use crate::batch_scheduler::{BatchMode, BatchResultRecord};
 use crate::config::{
     FINALIZE_FLUSH_TIMEOUT_MS, LIVE_EVENT_LOG_BUF_BYTES, LIVE_PLAYER_CMD_BUF_BYTES,
     LIVE_SYSTEM_CMD_RESERVE_BYTES,
@@ -276,7 +277,13 @@ pub struct LiveMatchSpawnRequest {
 
 pub async fn spawn_live_match(
     req: LiveMatchSpawnRequest,
-) -> Result<(LiveMatchHandle, Vec<QuotaGuard>), ApiError> {
+) -> Result<
+    (
+        LiveMatchHandle,
+        tokio::task::JoinHandle<Option<BatchResultRecord>>,
+    ),
+    ApiError,
+> {
     let LiveMatchSpawnRequest {
         sim_id,
         init_spec,
@@ -383,14 +390,22 @@ pub async fn spawn_live_match(
         missing_frame_ranges: Vec::new(),
     };
 
-    wal.register_live_simulation(&sim_id, lease_epoch, &init_spec, &session_cfg, &cp0)
-        .map_err(|e| ApiError::insufficient_storage("WalRegistrationFailed", e.to_string()))?;
+    // Registration writes three files and fsyncs the manifest; keep it off the runtime.
+    let init_spec_arc = Arc::new(init_spec);
+    wal.register_live_simulation_blocking(
+        sim_id.clone(),
+        lease_epoch,
+        Arc::clone(&init_spec_arc),
+        session_cfg,
+        cp0.clone(),
+    )
+    .await
+    .map_err(|e| ApiError::insufficient_storage("WalRegistrationFailed", e.to_string()))?;
 
     let (ctrl_tx, ctrl_rx) = mpsc::channel(256);
     let (stream_tx, _) = broadcast::channel(512);
     let (sealing_tx, sealing_rx) = watch::channel(SealingFlushProgress::default());
 
-    let init_spec_arc = Arc::new(init_spec);
     let handle = LiveMatchHandle {
         sim_id: sim_id.clone(),
         pace_multiplier,
@@ -440,14 +455,17 @@ pub async fn spawn_live_match(
         last_published_frame_tick: 0,
         last_published_event_seq: cp0.durable_published_event_seq,
         finished: false,
+        finished_record: None,
     };
 
-    tokio::spawn(async move {
+    // The actor task returns its terminal record on natural finish (None on abort or
+    // lease loss); the caller reaps the handle and promotes the record when it exits.
+    let join = tokio::spawn(async move {
         let _guards = guards;
-        actor.run().await;
+        actor.run().await
     });
 
-    Ok((handle, Vec::new()))
+    Ok((handle, join))
 }
 
 struct LiveActor {
@@ -488,10 +506,12 @@ struct LiveActor {
     last_published_frame_tick: u32,
     last_published_event_seq: u64,
     finished: bool,
+    /// Terminal record handed back from `run` on natural finish (never on abort).
+    finished_record: Option<BatchResultRecord>,
 }
 
 impl LiveActor {
-    async fn run(mut self) {
+    async fn run(mut self) -> Option<BatchResultRecord> {
         let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -559,13 +579,15 @@ impl LiveActor {
                             let _ = reply.send(result);
                         }
                         Some(ActorControlMsg::SubmitCommand { ingress, reply }) => {
-                            if self.handle_external_command(ingress, reply).await {
+                            let lease_lost = self.handle_external_command(ingress, reply).await;
+                            if lease_lost || self.finished {
                                 break;
                             }
                         }
                         Some(ActorControlMsg::Forfeit { mut ingress, reply }) => {
                             ingress.phase = self.forfeit_phase(&ingress);
-                            if self.handle_external_command(ingress, reply).await {
+                            let lease_lost = self.handle_external_command(ingress, reply).await;
+                            if lease_lost || self.finished {
                                 break;
                             }
                         }
@@ -575,7 +597,7 @@ impl LiveActor {
                 // (2b) ServiceTimer expiration (PostWhistle Confirm/Close or DeadTimeDwell wake)
                 _ = timer_sleep, if playback_running => {
                     let lease_lost = self.handle_service_timer_expired().await;
-                    if lease_lost {
+                    if lease_lost || self.finished {
                         break;
                     }
                 }
@@ -583,12 +605,15 @@ impl LiveActor {
                 // (3) 10 Hz simulation step timer (paused during WindowClose / GrantConfirm / DeadTimeDwell)
                 _ = tick_interval.tick(), if playback_running && !self.finished && self.service_timer.kind == ServiceTimerKind::None as u8 => {
                     let lease_lost = self.handle_step_batch().await;
-                    if lease_lost {
+                    if lease_lost || self.finished {
                         break;
                     }
                 }
             }
         }
+        // Natural finish leaves a record for the caller to promote into the finished
+        // results cache; aborts and lease loss leave nothing to serve.
+        self.finished_record
     }
 
     fn forfeit_phase(&self, ingress: &IngressCommand) -> CommandPhase {
@@ -1342,24 +1367,21 @@ impl LiveActor {
                 df.write_le(&mut raw_dbg);
             }
             drop(chunk_debug);
-            if let Ok(zst_dbg) = zstd::encode_all(&raw_dbg[..], 3) {
-                drop(raw_dbg);
-                let dbg_chunk_rel = format!(
-                    "{}/chunks/epoch_{}_dbg_{}_{}.bin.zst",
-                    self.sim_id, self.lease_epoch, first_tick, last_tick
-                );
-                if self
-                    .archive_store
-                    .write_atomic_artifact_async(dbg_chunk_rel.clone(), zst_dbg)
-                    .await
-                    .is_ok()
-                {
-                    self.sealed_debug_chunk_paths.push((
-                        first_tick,
-                        dbg_take_n as u16,
-                        dbg_chunk_rel,
-                    ));
-                }
+            let dbg_chunk_rel = format!(
+                "{}/chunks/epoch_{}_dbg_{}_{}.bin.zst",
+                self.sim_id, self.lease_epoch, first_tick, last_tick
+            );
+            // zstd compression of a chunk is CPU-bound; encode and write off the runtime.
+            let store = Arc::clone(&self.archive_store);
+            let rel = dbg_chunk_rel.clone();
+            let written = tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let zst_dbg = zstd::encode_all(&raw_dbg[..], 3)?;
+                store.write_atomic_artifact(&rel, &zst_dbg).map(|_| ())
+            })
+            .await;
+            if matches!(written, Ok(Ok(()))) {
+                self.sealed_debug_chunk_paths
+                    .push((first_tick, dbg_take_n as u16, dbg_chunk_rel));
             }
         }
 
@@ -1387,33 +1409,36 @@ impl LiveActor {
             "{}/chunks/epoch_{}_chunk_{}_{}.hframes.zst",
             self.sim_id, self.lease_epoch, first_tick, last_tick
         );
-        match encode_soa_zstd_archive(&self.header_pub, &chunk_frames, &chunk_events, 3) {
-            Ok(bytes) => {
-                let byte_len = bytes.len() as u32;
-                if self
-                    .archive_store
-                    .write_atomic_artifact_async(rel_path.clone(), bytes)
-                    .await
-                    .is_ok()
-                {
-                    let first_es = chunk_events.first().map_or(0, |e| e.event_seq);
-                    let last_es = chunk_events.last().map_or(0, |e| e.event_seq);
-                    self.sealed_chunks.push(SealedChunkMetaV1 {
-                        first_tick,
-                        tick_count: chunk_frames.len() as u16,
-                        first_event_seq: first_es,
-                        last_event_seq: last_es,
-                        writer_lease_epoch: self.lease_epoch,
-                        chunk_bytes: byte_len,
-                    });
-                    self.sealed_chunk_paths
-                        .push((first_tick, chunk_frames.len() as u16, rel_path));
-                    self.max_sealed_disk_tick = self.max_sealed_disk_tick.max(last_tick);
-                } else {
-                    self.missing_frame_ranges.push((first_tick, last_tick));
-                }
+        let chunk_len = chunk_frames.len() as u16;
+        let first_es = chunk_events.first().map_or(0, |e| e.event_seq);
+        let last_es = chunk_events.last().map_or(0, |e| e.event_seq);
+        // Encode (zstd + SoA assembly) and write the chunk off the runtime thread.
+        let store = Arc::clone(&self.archive_store);
+        let hdr = self.header_pub.clone();
+        let rel = rel_path.clone();
+        let sealed = tokio::task::spawn_blocking(move || -> io::Result<u32> {
+            let bytes = encode_soa_zstd_archive(&hdr, &chunk_frames, &chunk_events, 3)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let byte_len = bytes.len() as u32;
+            store.write_atomic_artifact(&rel, &bytes)?;
+            Ok(byte_len)
+        })
+        .await;
+        match sealed {
+            Ok(Ok(byte_len)) => {
+                self.sealed_chunks.push(SealedChunkMetaV1 {
+                    first_tick,
+                    tick_count: chunk_len,
+                    first_event_seq: first_es,
+                    last_event_seq: last_es,
+                    writer_lease_epoch: self.lease_epoch,
+                    chunk_bytes: byte_len,
+                });
+                self.sealed_chunk_paths
+                    .push((first_tick, chunk_len, rel_path));
+                self.max_sealed_disk_tick = self.max_sealed_disk_tick.max(last_tick);
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 self.missing_frame_ranges.push((first_tick, last_tick));
             }
         }
@@ -1556,10 +1581,25 @@ impl LiveActor {
         }
         let _ = self
             .wal
-            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
+            .deregister_terminal_sim_blocking(self.sim_id.clone(), self.lease_epoch)
+            .await;
         let _ = self.stream_tx.send(LiveStreamItem::Close {
             code: 1000,
             reason: "MatchFinished".to_owned(),
+        });
+        // Terminal record for the finished-results cache: after the actor exits, the
+        // /boxscore, /events and /narrative handlers serve a finished Live match from
+        // here exactly as they would a finished batch run.
+        self.finished_record = Some(BatchResultRecord {
+            sim_id: self.sim_id.clone(),
+            mode: BatchMode::FullTrace,
+            header_pub: Some(self.header_pub.clone()),
+            header_auth: Some(self.header_auth.clone()),
+            boxscore: self.boxscore.clone(),
+            events: self.events_with_pbp.clone(),
+            final_rolling_hash: hex::encode(self.engine.last_hashes.2),
+            total_ticks: self.engine.state.sim_tick,
+            _quota_guard_bytes: 0,
         });
         let _ = FINALIZE_FLUSH_TIMEOUT_MS;
     }
@@ -1575,7 +1615,8 @@ impl LiveActor {
             .mark_aborted(&self.sim_id, self.lease_epoch, reason.to_owned());
         let _ = self
             .wal
-            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
+            .deregister_terminal_sim_blocking(self.sim_id.clone(), self.lease_epoch)
+            .await;
     }
 
     async fn abort_determinism(&mut self) {
@@ -1591,7 +1632,8 @@ impl LiveActor {
         );
         let _ = self
             .wal
-            .deregister_terminal_sim(&self.sim_id, self.lease_epoch);
+            .deregister_terminal_sim_blocking(self.sim_id.clone(), self.lease_epoch)
+            .await;
     }
 }
 
@@ -1844,8 +1886,4 @@ pub fn decode_raw_bundle_for_browser(
     out.extend_from_slice(&hdr_bytes);
     out.extend_from_slice(&raw);
     out
-}
-
-pub fn _unused_shot_clock_guard(sc: u16) -> bool {
-    decode_shot_clock_opt(sc).is_ok()
 }

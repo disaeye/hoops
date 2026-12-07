@@ -8072,7 +8072,6 @@ impl SimulationEngine {
                 let is_handler = is_off && owner_slot_opt == Some(slot_idx as u8);
                 let plan = if is_off {
                     let my_def_xy = nearest_defender(off_xy[p_pos]);
-                    let handoff_error = std::cell::Cell::new(None);
                     let legacy_target = || {
                         self.compute_offense_kinematic_target(offense::OffenseTargetContext {
                             off_idx,
@@ -8100,7 +8099,6 @@ impl SimulationEngine {
                             def_active,
                             attack_dir,
                             rim_xy,
-                            handoff_error: &handoff_error,
                         })
                     };
                     let player = &self.state.players[usize::from(r)];
@@ -8109,7 +8107,7 @@ impl SimulationEngine {
                             && (player.shot_windup_ticks > 0
                                 || (player.action_state == PlayerActionState::Drive
                                     && player.action_timer_ds > 0)));
-                    let (mut tx, mut ty, mut act_ov, mut spd_scale, new_cut) =
+                    let (mut tx, mut ty, mut act_ov, mut spd_scale, new_cut, handoff_error) =
                         if engine_owned_target {
                             let target = legacy_target();
                             (
@@ -8118,9 +8116,10 @@ impl SimulationEngine {
                                 target.action,
                                 target.tempo,
                                 target.cut_trigger,
+                                target.handoff_error,
                             )
                         } else if strict_offball[p_pos] {
-                            (player.x_m, player.y_m, None, 0.0, None)
+                            (player.x_m, player.y_m, None, 0.0, None, None)
                         } else {
                             let observation = self.player_policy_observation(off_idx, r);
                             let bounds = self.geom.inbounds_nav_bounds(0.85);
@@ -8132,6 +8131,12 @@ impl SimulationEngine {
                                     cut: target.cut_trigger,
                                 }
                             };
+                            // `legacy_target` is a pure function of the current state, so
+                            // evaluate it once: the fallback choice is reused below and its
+                            // play-handoff rejection (if any) feeds the first-rejection audit.
+                            let legacy_fallback = legacy_target();
+                            let handoff_error = legacy_fallback.handoff_error;
+                            let legacy_choice = to_choice(legacy_fallback);
                             let decide = |point_is_handler: bool| {
                                 // Both points share output validation; the actor and
                                 // the selected binding remain distinct.
@@ -8175,7 +8180,7 @@ impl SimulationEngine {
                                         &observation,
                                         &[],
                                         &(),
-                                        |_| Some(to_choice(legacy_target())),
+                                        |_| Some(legacy_choice),
                                         |choice| legacy || validate(choice),
                                     )
                                 } else {
@@ -8190,7 +8195,7 @@ impl SimulationEngine {
                                         &observation,
                                         &[],
                                         &(),
-                                        |_| Some(to_choice(legacy_target())),
+                                        |_| Some(legacy_choice),
                                         |choice| legacy || validate(choice),
                                     )
                                 }
@@ -8211,11 +8216,21 @@ impl SimulationEngine {
                                     result,
                                 )
                             };
-                            target.map_or((player.x_m, player.y_m, None, 0.0, None), |m| {
-                                (m.target_m[0], m.target_m[1], m.action, m.tempo, m.cut)
-                            })
+                            target.map_or(
+                                (player.x_m, player.y_m, None, 0.0, None, handoff_error),
+                                |m| {
+                                    (
+                                        m.target_m[0],
+                                        m.target_m[1],
+                                        m.action,
+                                        m.tempo,
+                                        m.cut,
+                                        handoff_error,
+                                    )
+                                },
+                            )
                         };
-                    if let Some(error) = handoff_error.get() {
+                    if let Some(error) = handoff_error {
                         Self::accept_policy_at::<decision::PlayHandoff>(
                             &mut self.first_policy_rejection,
                             self.state.sim_tick,

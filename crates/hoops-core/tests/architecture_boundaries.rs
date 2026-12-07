@@ -1,68 +1,92 @@
 //! Architecture boundary (`DEC-074`): the domain layer (`PIM`) must not depend
 //! on the frozen wire protocol directory (`PSM`), nor may domain state depend
 //! back on engine execution modules or offense read private defense plans.
+//!
+//! The guard walks every `.rs` file under `src/` at test time, so a newly added
+//! module is covered automatically. Only the files listed in [`PSM_BOUNDARY_FILES`]
+//! (and the `wire_schema_v1/` tree itself, plus `cfg(test)` `*_probe.rs` modules)
+//! are exempt.
 
-const DOMAIN_SOURCES: &[(&str, &str)] = &[
-    ("state", include_str!("../src/state.rs")),
-    ("enums", include_str!("../src/enums.rs")),
-    ("events", include_str!("../src/events.rs")),
-    ("commands", include_str!("../src/commands.rs")),
-    ("tunables", include_str!("../src/tunables.rs")),
-    ("intent_state", include_str!("../src/intent_state.rs")),
-    ("config_ir", include_str!("../src/config_ir.rs")),
-    ("defense_plan", include_str!("../src/defense_plan.rs")),
-    ("decision", include_str!("../src/decision.rs")),
-    ("perception", include_str!("../src/perception.rs")),
-    (
-        "perception/continuity",
-        include_str!("../src/perception/continuity.rs"),
-    ),
-    (
-        "perception/request",
-        include_str!("../src/perception/request.rs"),
-    ),
-    ("offball", include_str!("../src/offball.rs")),
-    ("intent", include_str!("../src/intent.rs")),
-    ("screen_intent", include_str!("../src/screen_intent.rs")),
-    ("physics/mod", include_str!("../src/physics/mod.rs")),
-    ("physics/shot", include_str!("../src/physics/shot.rs")),
-    ("tactics/mod", include_str!("../src/tactics/mod.rs")),
-    ("rules/mod", include_str!("../src/rules/mod.rs")),
-    ("resolve/mod", include_str!("../src/resolve/mod.rs")),
-    ("rotation/mod", include_str!("../src/rotation/mod.rs")),
-    ("engine/mod", include_str!("../src/engine/mod.rs")),
-    ("engine/offense", include_str!("../src/engine/offense.rs")),
-    ("engine/defense", include_str!("../src/engine/defense.rs")),
-    ("engine/physics", include_str!("../src/engine/physics.rs")),
-    ("engine/commands", include_str!("../src/engine/commands.rs")),
-    (
-        "engine/rules_commit",
-        include_str!("../src/engine/rules_commit.rs"),
-    ),
-    ("engine/rotation", include_str!("../src/engine/rotation.rs")),
-    (
-        "engine/jump_ball",
-        include_str!("../src/engine/jump_ball.rs"),
-    ),
-    (
-        "engine/play_handoff",
-        include_str!("../src/engine/play_handoff.rs"),
-    ),
-    ("engine/screens", include_str!("../src/engine/screens.rs")),
-    (
-        "engine/strict_policy",
-        include_str!("../src/engine/strict_policy.rs"),
-    ),
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Files that legitimately sit on the PIM → PSM seam: the codec trait itself (with
+/// its primitive impls), the ABI entry point, projections that call the wire
+/// encoder, checkpoints that call a wire codec, and the crate root that
+/// declares/re-exports the PSM module.
+const PSM_BOUNDARY_FILES: &[&str] = &[
+    "lib.rs",
+    "canonical_le_bytes.rs",
+    "wasm_abi.rs",
+    "model.rs",
+    "engine/frames.rs",
+    "engine/checkpoint.rs",
 ];
+
+fn src_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn rel(path: &Path) -> String {
+    path.strip_prefix(src_dir())
+        .expect("path under src/")
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn is_psm_boundary(rel_path: &str) -> bool {
+    rel_path.starts_with("wire_schema_v1/")
+        || rel_path.ends_with("_probe.rs")
+        || PSM_BOUNDARY_FILES.contains(&rel_path)
+}
+
+/// Every non-boundary source file with its contents, in stable path order.
+fn guarded_sources() -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    collect_rust_files(&src_dir(), &mut files);
+    files
+        .iter()
+        .map(|p| rel(p))
+        .filter(|r| !is_psm_boundary(r))
+        .map(|r| {
+            let src = fs::read_to_string(src_dir().join(&r)).unwrap();
+            (r, src)
+        })
+        .collect()
+}
+
+fn code_line(line: &str) -> bool {
+    !line.trim_start().starts_with("//")
+}
 
 #[test]
 fn domain_modules_do_not_reference_the_wire_schema() {
+    let sources = guarded_sources();
+    assert!(
+        sources.len() >= 40,
+        "expected the guard to cover the whole crate, found {} files",
+        sources.len()
+    );
     let mut violations = String::new();
-    for (name, src) in DOMAIN_SOURCES {
+    for (name, src) in &sources {
         for (i, line) in src.lines().enumerate() {
-            let t = line.trim_start();
-            if !t.starts_with("//") && t.contains("wire_schema_v1") {
-                violations.push_str(&format!("{name}.rs:{}: {line}\n", i + 1));
+            if code_line(line) && line.contains("wire_schema_v1") {
+                violations.push_str(&format!("{}:{}: {}", name, i + 1, line));
             }
         }
     }
@@ -75,12 +99,12 @@ fn domain_modules_do_not_reference_the_wire_schema() {
 #[test]
 fn wire_codecs_stay_out_of_the_domain_modules() {
     let mut violations = String::new();
-    for (name, src) in DOMAIN_SOURCES {
+    for (name, src) in guarded_sources() {
         if src
             .lines()
             .any(|l| l.starts_with("impl") && l.contains("CanonicalLeBytes for"))
         {
-            violations.push_str(&format!("{name}.rs implements CanonicalLeBytes\n"));
+            violations.push_str(&format!("{name} implements CanonicalLeBytes\n"));
         }
     }
     assert!(
@@ -90,16 +114,33 @@ fn wire_codecs_stay_out_of_the_domain_modules() {
 }
 
 #[test]
+fn every_psm_boundary_entry_still_exists() {
+    // Keep the allowlist honest: a renamed or deleted boundary file must be
+    // removed from `PSM_BOUNDARY_FILES` rather than silently widening the guard.
+    for entry in PSM_BOUNDARY_FILES {
+        assert!(
+            src_dir().join(entry).is_file(),
+            "PSM_BOUNDARY_FILES lists a missing file: {entry}"
+        );
+    }
+}
+
+#[test]
 fn domain_state_does_not_depend_on_engine() {
     let mut violations = String::new();
     for (name, src) in [
-        ("state", include_str!("../src/state.rs")),
-        ("defense_plan", include_str!("../src/defense_plan.rs")),
+        (
+            "state.rs",
+            fs::read_to_string(src_dir().join("state.rs")).unwrap(),
+        ),
+        (
+            "defense_plan.rs",
+            fs::read_to_string(src_dir().join("defense_plan.rs")).unwrap(),
+        ),
     ] {
         for (i, line) in src.lines().enumerate() {
-            let t = line.trim_start();
-            if !t.starts_with("//") && t.contains("crate::engine") {
-                violations.push_str(&format!("{name}.rs:{}: {line}\n", i + 1));
+            if code_line(line) && line.contains("crate::engine") {
+                violations.push_str(&format!("{}:{}: {}", name, i + 1, line));
             }
         }
     }
@@ -111,7 +152,7 @@ fn domain_state_does_not_depend_on_engine() {
 
 #[test]
 fn offense_does_not_read_private_defense_plan_fields() {
-    let src = include_str!("../src/engine/offense.rs");
+    let src = fs::read_to_string(src_dir().join("engine/offense.rs")).unwrap();
     let forbidden = [
         "gameplan_id(",
         "protect_targets",
@@ -121,11 +162,10 @@ fn offense_does_not_read_private_defense_plan_fields() {
     ];
     let mut violations = String::new();
     for (i, line) in src.lines().enumerate() {
-        let t = line.trim_start();
-        if t.starts_with("//") {
+        if !code_line(line) {
             continue;
         }
-        if forbidden.iter().any(|needle| t.contains(needle)) {
+        if forbidden.iter().any(|needle| line.contains(needle)) {
             violations.push_str(&format!("engine/offense.rs:{}: {line}\n", i + 1));
         }
     }
