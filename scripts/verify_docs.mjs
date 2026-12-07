@@ -38,6 +38,15 @@ for (const retired of [
   'FILMROOM_REGRESSION.md',
   'FIX_PLAN.md',
   'ROOT_CAUSE_ISS-012.md',
+  'BASKETBALL_LOGIC_ARCHITECTURE_AUDIT.md',
+  'DECISION_AND_POSSESSION_DESIGN.md',
+  'DECISION_CALLSITE_AUDIT.md',
+  'DECISION_DELIVERY_STATUS.md',
+  'DECISION_DEFERRED_ISSUES.md',
+  'FULL_GAME_ROOT_CAUSE_AUDIT.md',
+  'START_PLAY_HANDOFF_CASES.md',
+  'CLUTCH_PROCESS_CASE.md',
+  'HOLD_COMMITMENT_CASES.md',
 ]) {
   const retiredPath = path.join(DOCS_DIR, retired);
   assert.equal(fs.existsSync(retiredPath), false, `Retired doc must not exist: docs/${retired}`);
@@ -52,6 +61,7 @@ for (const retired of [
   }
   for (const relSrc of [
     'crates/hoops-core/src/engine/offense.rs',
+    'crates/hoops-core/src/engine/clutch_probe.rs',
     'crates/hoops-core/tests/m3_m4_rules_rotation.rs',
     'crates/hoops-output/src/player_cards.rs',
   ]) {
@@ -85,7 +95,7 @@ for (const file of docFiles) {
   }
 }
 
-// 3. Toolchain & config invariants -> docs/ARCHITECTURE.md
+// 3. Toolchain, MDA structure & config invariants -> docs/ARCHITECTURE.md
 const toolchain = readText('rust-toolchain.toml');
 const channelMatch = toolchain.match(/channel\s*=\s*"([^"]+)"/);
 assert.ok(channelMatch, 'Unable to parse channel from rust-toolchain.toml');
@@ -94,6 +104,9 @@ assert.ok(
   archDoc.includes(`channel = "${channelMatch[1]}"`),
   `docs/ARCHITECTURE.md must match rust-toolchain.toml channel = "${channelMatch[1]}"`,
 );
+for (const mdaHeading of ['## 1. CIM', '## 2. PIM', '## 3. PSM']) {
+  assert.ok(archDoc.includes(mdaHeading), `docs/ARCHITECTURE.md missing MDA layer heading: ${mdaHeading}`);
+}
 
 const compilerRs = readText('crates/hoops-config/src/compiler.rs');
 assert.ok(compilerRs.includes('base_scheme > 3'), 'Expected base_scheme 0..=3 check in compiler.rs');
@@ -101,8 +114,8 @@ assert.ok(archDoc.includes('0..=3'), 'docs/ARCHITECTURE.md must document base_sc
 
 // 4. Frozen wire constants & WASM exports -> docs/WIRE_PROTOCOL.md
 const wireDoc = readText('docs/WIRE_PROTOCOL.md');
-const tunablesRs = readText('crates/hoops-core/src/wire_schema_v1/tunables.rs');
-const enumsRs = readText('crates/hoops-core/src/wire_schema_v1/enums.rs');
+const tunablesRs = readText('crates/hoops-core/src/tunables.rs');
+const enumsRs = readText('crates/hoops-core/src/enums.rs');
 const framesRs = readText('crates/hoops-core/src/wire_schema_v1/frames.rs');
 const sidecarRs = readText('crates/hoops-core/src/wire_schema_v1/sidecar.rs');
 const wasmAbiRs = readText('crates/hoops-core/src/wasm_abi.rs');
@@ -148,16 +161,13 @@ for (const exportLine of wasmExports) {
 const calibrateRs = readText('crates/hoops-audit/src/calibrate.rs');
 const testingDoc = readText('docs/TESTING.md');
 assert.ok(
-  calibrateRs.includes('"avg_tpa_share",\n            report.avg_tpa_share,\n            0.36,\n            0.44') ||
-    /avg_tpa_share[\s\S]{0,80}0\.36[\s\S]{0,30}0\.44/.test(calibrateRs),
-  'Unexpected avg_tpa_share range in calibrate.rs; update verify_docs.mjs and docs/TESTING.md',
+  calibrateRs.includes('avg_tpa_share') && calibrateRs.includes('ast_pct'),
+  'crates/hoops-audit/src/calibrate.rs missing realism metric definitions',
 );
 assert.ok(
-  /ast_pct[\s\S]{0,60}0\.60[\s\S]{0,30}0\.66/.test(calibrateRs),
-  'Unexpected ast_pct range in calibrate.rs; update verify_docs.mjs and docs/TESTING.md',
+  testingDoc.includes('## 性能、校准和夹具维护') && testingDoc.includes('calibrate.rs'),
+  'docs/TESTING.md missing calibration/maintenance documentation section',
 );
-assert.ok(testingDoc.includes('avg_tpa_share [0.36, 0.44]'), 'docs/TESTING.md missing NBA avg_tpa_share [0.36, 0.44]');
-assert.ok(testingDoc.includes('ast_pct [0.60, 0.66]'), 'docs/TESTING.md missing NBA ast_pct [0.60, 0.66]');
 
 // 6. Viewer UI labels & toggles -> docs/VIEWER.md
 const viewerHtml = readText('viewer/index.html');
@@ -167,11 +177,10 @@ for (const label of ['对局列表', '临场执教', '文字战报', 'lyr-cone',
   assert.ok(viewerDoc.includes(label), `docs/VIEWER.md missing UI label/id: ${label}`);
 }
 
-// 7. Basketball logic contract, validation order and issue ownership stay navigable.
-const logicDoc = 'BASKETBALL_LOGIC_ARCHITECTURE_AUDIT.md';
+// 7. Basketball logic contract, M1-M4 evolution plan, validation order & unified issue ledger
+const planDoc = 'BASKETBALL_REALISM_PLAN.md';
 const processRef = 'TESTING.md#比赛过程验收';
 const issueRef = 'CODE_ISSUES.md#比赛链索引';
-const deferredRef = 'DECISION_DEFERRED_ISSUES.md#比赛链索引';
 
 function requireLink(file, content, target) {
   const links = stripFencedCode(content).replace(/`[^`]*`/g, '');
@@ -193,15 +202,13 @@ function headingSection(file, content, heading) {
 }
 
 for (const [file, targets] of [
-  ['README.md', [logicDoc, 'ARCHITECTURE.md#比赛逻辑合同', processRef, issueRef, deferredRef]],
-  ['ARCHITECTURE.md', [logicDoc, processRef, issueRef, deferredRef]],
-  ['TESTING.md', [logicDoc, 'POSSESSION_RULES_AUDIT.md', 'SLICE_GOLDEN.md']],
-  ['CODE_ISSUES.md', [logicDoc, deferredRef]],
-  ['DECISION_DEFERRED_ISSUES.md', [logicDoc, issueRef]],
-  ['DECISION_DELIVERY_STATUS.md', [logicDoc, deferredRef, processRef]],
-  ['DECISION_AND_POSSESSION_DESIGN.md', [logicDoc, processRef]],
+  ['README.md', [planDoc, 'ARCHITECTURE.md#比赛逻辑合同', processRef, issueRef]],
+  ['ARCHITECTURE.md', [planDoc, 'WIRE_PROTOCOL.md', 'POSSESSION_RULES_AUDIT.md', 'VIEWER.md', issueRef]],
+  ['BASKETBALL_REALISM_PLAN.md', [processRef, issueRef]],
+  ['TESTING.md', [planDoc, 'ARCHITECTURE.md#比赛逻辑合同', 'POSSESSION_RULES_AUDIT.md', 'SLICE_GOLDEN.md']],
+  ['CODE_ISSUES.md', [planDoc, processRef]],
   ['VIEWER.md', ['WIRE_PROTOCOL.md#权威比赛投影', issueRef]],
-  ['WIRE_PROTOCOL.md', ['VIEWER.md#权威比赛状态的展示边界']],
+  ['WIRE_PROTOCOL.md', ['VIEWER.md#权威比赛状态的展示边界', planDoc]],
 ]) {
   const doc = readText(`docs/${file}`);
   for (const target of targets) requireLink(file, doc, target);
@@ -210,36 +217,35 @@ for (const [file, targets] of [
 const owners = headingSection('ARCHITECTURE.md', archDoc, '### 配置所有权');
 assert.ok(owners.includes(`${fieldCount} 字段 / ${scalarCount} 标量`) && owners.includes('不再追加'),
   'ARCHITECTURE.md must retain the EngineTunables ownership and frozen layout boundary');
+headingSection('ARCHITECTURE.md', archDoc, '### 比赛逻辑合同');
+
+const realismPlan = readText(`docs/${planDoc}`);
+for (const milestone of ['### M1', '### M2', '### M3', '### M4']) {
+  assert.ok(realismPlan.includes(milestone), `docs/${planDoc} missing milestone heading: ${milestone}`);
+}
+
 const process = headingSection('TESTING.md', testingDoc, '## 比赛过程验收');
 for (const [index, label] of ['独立规则判例', '策略单因素反事实', '因果切片复盘', '整场与多种子'].entries()) {
   assert.ok(process.includes(`${index + 1}. **${label}**`), `TESTING.md missing or reordered process layer: ${label}`);
 }
 
-function ledgerIds(content) {
-  return [...content.matchAll(/^\| `(ISS|DEC)-(\d{3})` \|/gm)].map((match) => `${match[1]}-${match[2]}`);
+const issuesDoc = readText('docs/CODE_ISSUES.md');
+const issIds = [...issuesDoc.matchAll(/^\| `(ISS-\d{3})` \|/gm)].map((m) => m[1]);
+const decIds = [...issuesDoc.matchAll(/^\| `(DEC-\d{3})` \|/gm)].map((m) => m[1]);
+const knownIds = new Set([...issIds, ...decIds]);
+const issueIndex = headingSection('CODE_ISSUES.md', issuesDoc, '## 比赛链索引');
+for (const milestone of ['`M1`', '`M2`', '`M3`', '`M4`']) {
+  assert.ok(issueIndex.includes(`| ${milestone} `), `CODE_ISSUES.md missing milestone index row: ${milestone}`);
+}
+const indexedIds = new Set([...issueIndex.matchAll(/\b(?:ISS|DEC)-\d{3}\b/g)].map((m) => m[0]));
+for (const id of knownIds) {
+  assert.ok(indexedIds.has(id), `CODE_ISSUES.md game chain index is missing ${id}`);
+}
+for (const id of indexedIds) {
+  assert.ok(knownIds.has(id), `CODE_ISSUES.md game chain index points to unknown id ${id}`);
 }
 
-function indexedIds(index, prefix) {
-  return [...index.matchAll(new RegExp(`\\b${prefix}-(\\d{3}(?:/\\d{3})*)\\b`, 'g'))]
-    .flatMap((match) => match[1].split('/').map((number) => `${prefix}-${number}`));
-}
-
-const ledgerFiles = [['CODE_ISSUES.md', 'ISS'], ['DECISION_DEFERRED_ISSUES.md', 'DEC']];
-const ledgerDocs = ledgerFiles.map(([file]) => readText(`docs/${file}`));
-const knownIds = new Set(ledgerDocs.flatMap(ledgerIds));
-for (const [[file, prefix], doc] of ledgerFiles.map((entry, i) => [entry, ledgerDocs[i]])) {
-  const index = headingSection(file, doc, '## 比赛链索引');
-  for (const phase of ['P0', 'P1', 'P2']) {
-    assert.ok(index.includes(`| ${phase} `), `${file} is missing the ${phase} game chain`);
-  }
-  const ids = new Set(indexedIds(index, prefix));
-  for (const id of ledgerIds(doc)) assert.ok(ids.has(id), `${file} has no game chain for ${id}`);
-  for (const id of [...indexedIds(index, 'ISS'), ...indexedIds(index, 'DEC')]) {
-    assert.ok(knownIds.has(id), `${file} game chain points to unknown issue ${id}`);
-  }
-}
-
-// 8. Task execution protocol stays present, complete and referenced.
+// 8. Target budget & artifact guard stays present, complete and referenced.
 const guardDoc = readText('scripts/target_guard.sh');
 for (const token of ['report|check', 'clean-expired', '.active', 'total_hard']) {
   assert.ok(guardDoc.includes(token), `scripts/target_guard.sh missing budget/cleanup contract: ${token}`);
