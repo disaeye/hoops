@@ -167,4 +167,107 @@ for (const label of ['对局列表', '临场执教', '文字战报', 'lyr-cone',
   assert.ok(viewerDoc.includes(label), `docs/VIEWER.md missing UI label/id: ${label}`);
 }
 
+// 7. Basketball logic contract, validation order and issue ownership stay navigable.
+const logicDoc = 'BASKETBALL_LOGIC_ARCHITECTURE_AUDIT.md';
+const processRef = 'TESTING.md#比赛过程验收';
+const issueRef = 'CODE_ISSUES.md#比赛链索引';
+const deferredRef = 'DECISION_DEFERRED_ISSUES.md#比赛链索引';
+
+function requireLink(file, content, target) {
+  const links = stripFencedCode(content).replace(/`[^`]*`/g, '');
+  assert.ok(links.includes(`](${target})`), `docs/${file} must link to ${target}`);
+  const [targetFile, anchor] = target.split('#');
+  if (anchor) {
+    const headings = stripFencedCode(readText(`docs/${targetFile}`)).split('\n');
+    assert.ok(headings.some((line) => /^#{1,6}\s/.test(line) && line.replace(/^#+\s+/, '') === anchor),
+      `docs/${targetFile} missing contract heading: ${anchor}`);
+  }
+}
+
+function headingSection(file, content, heading) {
+  const lines = stripFencedCode(content).split('\n');
+  const start = lines.indexOf(heading);
+  assert.notEqual(start, -1, `docs/${file} missing contract heading: ${heading}`);
+  const end = lines.findIndex((line, i) => i > start && /^#{1,2} /.test(line));
+  return lines.slice(start + 1, end === -1 ? undefined : end).join('\n');
+}
+
+for (const [file, targets] of [
+  ['README.md', [logicDoc, 'ARCHITECTURE.md#比赛逻辑合同', processRef, issueRef, deferredRef]],
+  ['ARCHITECTURE.md', [logicDoc, processRef, issueRef, deferredRef]],
+  ['TESTING.md', [logicDoc, 'POSSESSION_RULES_AUDIT.md', 'SLICE_GOLDEN.md']],
+  ['CODE_ISSUES.md', [logicDoc, deferredRef]],
+  ['DECISION_DEFERRED_ISSUES.md', [logicDoc, issueRef]],
+  ['DECISION_DELIVERY_STATUS.md', [logicDoc, deferredRef, processRef]],
+  ['DECISION_AND_POSSESSION_DESIGN.md', [logicDoc, processRef]],
+  ['VIEWER.md', ['WIRE_PROTOCOL.md#权威比赛投影', issueRef]],
+  ['WIRE_PROTOCOL.md', ['VIEWER.md#权威比赛状态的展示边界']],
+]) {
+  const doc = readText(`docs/${file}`);
+  for (const target of targets) requireLink(file, doc, target);
+}
+
+const owners = headingSection('ARCHITECTURE.md', archDoc, '### 配置所有权');
+assert.ok(owners.includes(`${fieldCount} 字段 / ${scalarCount} 标量`) && owners.includes('不再追加'),
+  'ARCHITECTURE.md must retain the EngineTunables ownership and frozen layout boundary');
+const process = headingSection('TESTING.md', testingDoc, '## 比赛过程验收');
+for (const [index, label] of ['独立规则判例', '策略单因素反事实', '因果切片复盘', '整场与多种子'].entries()) {
+  assert.ok(process.includes(`${index + 1}. **${label}**`), `TESTING.md missing or reordered process layer: ${label}`);
+}
+
+function ledgerIds(content) {
+  return [...content.matchAll(/^\| `(ISS|DEC)-(\d{3})` \|/gm)].map((match) => `${match[1]}-${match[2]}`);
+}
+
+function indexedIds(index, prefix) {
+  return [...index.matchAll(new RegExp(`\\b${prefix}-(\\d{3}(?:/\\d{3})*)\\b`, 'g'))]
+    .flatMap((match) => match[1].split('/').map((number) => `${prefix}-${number}`));
+}
+
+const ledgerFiles = [['CODE_ISSUES.md', 'ISS'], ['DECISION_DEFERRED_ISSUES.md', 'DEC']];
+const ledgerDocs = ledgerFiles.map(([file]) => readText(`docs/${file}`));
+const knownIds = new Set(ledgerDocs.flatMap(ledgerIds));
+for (const [[file, prefix], doc] of ledgerFiles.map((entry, i) => [entry, ledgerDocs[i]])) {
+  const index = headingSection(file, doc, '## 比赛链索引');
+  for (const phase of ['P0', 'P1', 'P2']) {
+    assert.ok(index.includes(`| ${phase} `), `${file} is missing the ${phase} game chain`);
+  }
+  const ids = new Set(indexedIds(index, prefix));
+  for (const id of ledgerIds(doc)) assert.ok(ids.has(id), `${file} has no game chain for ${id}`);
+  for (const id of [...indexedIds(index, 'ISS'), ...indexedIds(index, 'DEC')]) {
+    assert.ok(knownIds.has(id), `${file} game chain points to unknown issue ${id}`);
+  }
+}
+
+// 8. Task execution protocol stays present, complete and referenced.
+const guardDoc = readText('scripts/target_guard.sh');
+for (const token of ['report|check', 'clean-expired', '.active', 'total_hard']) {
+  assert.ok(guardDoc.includes(token), `scripts/target_guard.sh missing budget/cleanup contract: ${token}`);
+}
+for (const token of ['target_guard.sh', 'target_guard.sh check', '12/16', '.keep`/`.active']) {
+  assert.ok(testingDoc.includes(token), `docs/TESTING.md missing artifact-budget contract: ${token}`);
+}
+const checkScript = readText('scripts/check.sh');
+assert.ok(
+  checkScript.includes('target_guard.sh') && checkScript.includes('check') && checkScript.includes('trap finish_guard EXIT'),
+  'scripts/check.sh must guard validation entry and exit',
+);
+
+// 9. Task execution protocol stays present, complete and referenced.
+const protocolDoc = 'EXECUTION_PROTOCOL.md';
+const protocol = readText(`docs/${protocolDoc}`);
+for (const [file, content] of [['README.md', readText('docs/README.md')], ['TESTING.md', testingDoc]]) {
+  requireLink(file, content, protocolDoc);
+}
+for (const [heading, token] of [
+  ['## 1. 适用范围', '不改变任何运行时行为'],
+  ['## 2. 每个任务的固定前置动作', '单条判定命令'],
+  ['## 3. 编译与验证顺序（硬约束）', '--no-run'],
+  ['## 4. 红灯上限与降级路径', '两次红灯上限'],
+  ['## 5. 与验证门禁的关系', '不豁免'],
+]) {
+  const section = headingSection(protocolDoc, protocol, heading);
+  assert.ok(section.includes(token), `docs/${protocolDoc} section ${heading} missing required rule: ${token}`);
+}
+
 console.log(`verify_docs.mjs passed (${docFiles.length} docs checked, ${wasmExports.length} WASM exports verified).`);
