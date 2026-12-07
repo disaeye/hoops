@@ -210,7 +210,7 @@ fn summarize_tick(
 }
 
 #[test]
-#[ignore = "uses a local operator-authorized film and a full deterministic prefix; see docs/CLUTCH_PROCESS_CASE.md"]
+#[ignore = "uses a local operator-authorized film and a full deterministic prefix; see docs/CODE_ISSUES.md"]
 fn film_223() {
     let dir = std::env::var_os("HOOPS_CLUTCH_OUT").expect("private output directory");
     let dir = Path::new(&dir);

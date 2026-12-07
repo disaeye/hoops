@@ -4,17 +4,30 @@ use hoops_core::{
     CompiledPlaybookGraphV2, CompiledTeamSnapshot, ConfigHashes, EngineTunables, RuleSet,
 };
 
-pub fn compute_config_hashes(
-    ruleset: &RuleSet,
-    tunables: &EngineTunables,
-    playbooks: &[CompiledPlaybook],
-    playbook_graphs: &[CompiledPlaybookGraphV2],
-    defenses: &[CompiledDefenseGameplan],
-    badges: &[BadgeDef],
-    home_team: &CompiledTeamSnapshot,
-    away_team: &CompiledTeamSnapshot,
-    defense_strategy: Option<&CompiledDefenseStrategyV2>,
-) -> ConfigHashes {
+pub struct ConfigHashInputs<'a> {
+    pub ruleset: &'a RuleSet,
+    pub tunables: &'a EngineTunables,
+    pub playbooks: &'a [CompiledPlaybook],
+    pub playbook_graphs: &'a [CompiledPlaybookGraphV2],
+    pub defenses: &'a [CompiledDefenseGameplan],
+    pub badges: &'a [BadgeDef],
+    pub home_team: &'a CompiledTeamSnapshot,
+    pub away_team: &'a CompiledTeamSnapshot,
+    pub defense_strategy: Option<&'a CompiledDefenseStrategyV2>,
+}
+
+pub fn compute_config_hashes(inputs: ConfigHashInputs<'_>) -> ConfigHashes {
+    let ConfigHashInputs {
+        ruleset,
+        tunables,
+        playbooks,
+        playbook_graphs,
+        defenses,
+        badges,
+        home_team,
+        away_team,
+        defense_strategy,
+    } = inputs;
     let mut roster_bytes = home_team.to_canonical_le_bytes();
     roster_bytes.extend_from_slice(&away_team.to_canonical_le_bytes());
 

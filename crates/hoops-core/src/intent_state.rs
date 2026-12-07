@@ -88,7 +88,7 @@ pub type DecisionOwner = Option<(u32, u8, u8)>;
 
 /// Every engine-side commitment a restored engine needs in order to keep
 /// deciding and executing exactly as the original did.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineIntentState {
     /// Isolation switches live on each side (`engine::offense::SwitchIsoState`).
     pub switch_iso: [SwitchIsoState; 2],
@@ -132,29 +132,5 @@ impl EngineIntentState {
             observed_coverage: [SELF_COACH_NONE; 2],
             ..Self::default()
         }
-    }
-}
-
-impl PartialEq for EngineIntentState {
-    fn eq(&self, other: &Self) -> bool {
-        let strict_eq = match (&self.strict_policy, &other.strict_policy) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                let (mut ab, mut bb) = (Vec::new(), Vec::new());
-                crate::engine::checkpoint_strict::write(a, &mut ab);
-                crate::engine::checkpoint_strict::write(b, &mut bb);
-                ab == bb
-            }
-            _ => false,
-        };
-        self.switch_iso == other.switch_iso
-            && self.loose_pass_target == other.loose_pass_target
-            && self.self_coach == other.self_coach
-            && self.decision_owner == other.decision_owner
-            && self.hold_commitments == other.hold_commitments
-            && self.follow_play_carry == other.follow_play_carry
-            && self.observed_coverage == other.observed_coverage
-            && self.inbound_roles == other.inbound_roles
-            && strict_eq
     }
 }

@@ -2,6 +2,7 @@ mod common;
 
 use common::make_init_spec_with_ruleset;
 use hoops_core::rules::set_clocks_exact_ds;
+use hoops_core::state::RoleBindings;
 use hoops_core::tactics::assign_playbook_roles;
 use hoops_core::*;
 
@@ -80,7 +81,7 @@ fn white_766(graph: bool, paint_urgent: bool) -> (SimulationEngine, VecSimSink) 
     e.state.active_play_id[1] = id;
     e.state.play_phase_idx[1] = 0;
     e.state.play_phase_elapsed_ds[1] = 23;
-    e.state.slot_bindings[1] = bindings;
+    e.state.slot_bindings[1] = RoleBindings::from_raw_slots(bindings);
     set_clocks_exact_ds(&mut e.state, 6451, Some(167));
     e.state.game_clock_running = true;
     e.state.shot_clock_running = true;
@@ -147,12 +148,11 @@ fn planned_handler_can_continue_while_an_open_creator_offers_a_short_reset() {
     for graph in [false, true] {
         let (mut e, mut sink) = white_766(graph, false);
         // Move only the creator into a clean short outlet and leave the actual owner unchanged.
-        let role = e.state.slot_bindings[1]
-            .iter()
-            .position(|&p| p == 1)
-            .unwrap();
+        let role = e.state.slot_bindings[1].role_for_slot(1).unwrap();
         let creator_role = if role == 0 { 1 } else { 0 };
-        let creator_pos = usize::from(e.state.slot_bindings[1][creator_role]);
+        let creator_pos = e.state.slot_bindings[1]
+            .slot_for_role(creator_role)
+            .unwrap();
         let creator = usize::from(e.state.team_states[1].active_lineup_slots[creator_pos]);
         e.state.players[creator].x_m = -9.5;
         e.state.players[creator].y_m = -4.2;
@@ -193,12 +193,11 @@ fn planned_handler_can_continue_while_an_open_creator_offers_a_short_reset() {
 fn blocked_or_backcourt_creator_releases_the_actual_handler() {
     for graph in [false, true] {
         let (mut e, mut sink) = white_766(graph, false);
-        let role = e.state.slot_bindings[1]
-            .iter()
-            .position(|&p| p == 1)
-            .unwrap();
+        let role = e.state.slot_bindings[1].role_for_slot(1).unwrap();
         let creator_role = if role == 0 { 1 } else { 0 };
-        let pos = usize::from(e.state.slot_bindings[1][creator_role]);
+        let pos = e.state.slot_bindings[1]
+            .slot_for_role(creator_role)
+            .unwrap();
         let r = usize::from(e.state.team_states[1].active_lineup_slots[pos]);
         e.state.players[r].x_m = 0.5;
         assert!(matches!(

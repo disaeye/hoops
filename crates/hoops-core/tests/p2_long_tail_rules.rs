@@ -620,7 +620,7 @@ fn foul_before_the_throw_in_release_keeps_the_throw_in_team_and_restarts_the_cou
         .expect("the throw-in is re-administered");
     assert_eq!(inbound.side, side);
     assert_eq!(inbound.inbound_5s_timer_ds, 0);
-    assert_eq!(inbound.inbound_ball_at_disposal, false);
+    assert!(!inbound.inbound_ball_at_disposal);
     assert_eq!(inbound.pending_shot_clock_ds, Some(140));
     assert!(engine.state.ft_series_queue.is_empty());
 }
@@ -1266,7 +1266,6 @@ fn inadvertent_whistle_and_flopping_fire_through_the_live_ball_referee_path() {
     // team in control keeps the ball and its clock.
     let (mut engine, mut sink) = live_scene(RuleSet::nba_default());
     let side = engine.state.possession_side.unwrap();
-    let clock_at_whistle;
     engine.debug_referee_override = Some(RefereeOverride::InadvertentWhistle);
     // The referee path runs on ticks where the handler keeps the ball, so step
     // until the forced whistle opens (the override persists until it fires).
@@ -1279,7 +1278,7 @@ fn inadvertent_whistle_and_flopping_fire_through_the_live_ball_referee_path() {
         }
     }
     assert!(fired, "the inadvertent whistle must open a ruling");
-    clock_at_whistle = engine.state.shot_clock_ds;
+    let clock_at_whistle = engine.state.shot_clock_ds;
     let ruling = engine.state.active_pending_ruling.as_ref().unwrap();
     assert_eq!(
         ruling.perceived_call.rule_code,
@@ -1422,7 +1421,7 @@ fn receiver_contact_before_the_throw_in_release_re_administers_the_throw_in() {
             "{:?}",
             rules.rule_id
         );
-        let inb = engine.state.inbound_context.clone().unwrap();
+        let inb = engine.state.inbound_context.unwrap();
         assert_eq!(inb.side, side);
         // Drape a defender on every non-inbounding offensive player, so whichever
         // slot the engine picked as the receiver has a real contact pair.

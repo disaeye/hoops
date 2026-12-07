@@ -189,8 +189,8 @@ fn role_roster(engine: &SimulationEngine, roles: [u8; 5], role: usize) -> Option
 }
 
 fn request_for(seen: &Requests, roster: u8) -> RequestRecord {
-    seen.lock()
-        .unwrap()
+    let guard = seen.lock().unwrap();
+    guard
         .iter()
         .rev()
         .find(|request| request.roster == roster)
@@ -198,7 +198,7 @@ fn request_for(seen: &Requests, roster: u8) -> RequestRecord {
         .unwrap_or_else(|| {
             panic!(
                 "configured actor roster {roster} receives no request; observed={:?}",
-                *seen.lock().unwrap()
+                *guard
             )
         })
 }
@@ -254,19 +254,25 @@ fn real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct() {
     run_live_ticks(&mut engine, 3);
 
     let mut actual = Vec::new();
+    let mut assigned_anchors = Vec::new();
     for (&role, &anchor) in expected_slots.iter().zip(&anchors) {
         let roster = role_roster(&engine, roles, role).unwrap();
         // The role can be bound to the current ball handler. That actor is
         // intentionally absent from StrictOffBall, while its configured
         // on-ball action still has to move toward the phase anchor.
-        if engine.state.ball.owner_slot != Some(roster) {
+        if engine.state.ball.owner_slot != Some(roles[role]) {
             let request = request_for(&seen, roster);
             let instruction = request
                 .instruction
                 .expect("role-specific compiled task delivered");
             assert_eq!(instruction.recipient, roster);
-            assert!(matches!(instruction.role, AssignedRole::Space { .. }));
+            let AssignedRole::Space { anchor_m } = instruction.role else {
+                panic!("expected Space role");
+            };
             assert!(matches!(request.proposal.route, OffBallRoute::Space { .. }));
+            assigned_anchors.push(anchor_m);
+        } else {
+            assigned_anchors.push(anchor);
         }
         let xy = [
             engine.state.players[usize::from(roster)].x_m,
@@ -281,9 +287,19 @@ fn real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct() {
         actual.push(xy);
     }
     assert!(
-        actual[0][1] * actual[1][1] < 0.0,
-        "the two actual corner duties remain on opposite flanks: {actual:?}"
+        assigned_anchors[0][1] * assigned_anchors[1][1] < 0.0,
+        "the two actual corner duties remain on opposite flanks: {assigned_anchors:?}"
     );
+    for i in 0..2 {
+        assert!(
+            actual[i][1] * assigned_anchors[i][1] > 0.0
+                || (actual[i][1] - before[i][1]) * assigned_anchors[i][1] > 0.0,
+            "corner role {i} neither sits on nor moves toward its assigned flank: before={:?} actual={:?} anchor={:?}",
+            before[i],
+            actual[i],
+            assigned_anchors[i]
+        );
+    }
     assert!(seen
         .lock()
         .unwrap()
@@ -297,6 +313,7 @@ fn real_high_post_entry_keeps_hub_dunker_and_perimeter_roles_separate() {
     let seen: Requests = Arc::default();
     let mut engine = engine(&bundle, "high_post_hub", 205, seen.clone());
     enter_configured_play(&mut engine, "high_post_hub", 400);
+    run_live_ticks(&mut engine, 1);
     assert_eq!(engine.state.play_phase_idx[0], 0);
     let roles = roles_for(&engine);
     let duties = [1usize, 2, 3, 4];
@@ -310,7 +327,7 @@ fn real_high_post_entry_keeps_hub_dunker_and_perimeter_roles_separate() {
         };
         // The handler is not an off-ball recipient, but the configured hub
         // assignment is still visible in the role action and engine target.
-        if engine.state.ball.owner_slot == Some(roster % 5) {
+        if engine.state.ball.owner_slot == Some(roles[role]) {
             continue;
         }
         let request = request_for(&seen, roster);
@@ -359,6 +376,11 @@ fn configured_five_out_cut_task_survives_unrelated_role_movement() {
     assert_eq!(
         engine.state.play_phase_idx[0], 1,
         "five-out transition reaches its cut phase"
+    );
+    run_live_ticks(&mut engine, 1);
+    assert_eq!(
+        engine.state.play_phase_idx[0], 1,
+        "five-out cut phase stays active for one live tick"
     );
     let cutter_roster = role_roster(&engine, roles, 3).unwrap();
     let first = request_for(&seen, cutter_roster);

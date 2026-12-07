@@ -4,6 +4,7 @@ use common::make_init_spec_with_ruleset;
 use hoops_core::decision::{DecisionPoint, MatchPolicies};
 use hoops_core::rotation::*;
 use hoops_core::rules::*;
+use hoops_core::state::{CourtSlot, RoleBindings};
 use hoops_core::*;
 use std::sync::Arc;
 
@@ -127,13 +128,15 @@ fn test_m3_fiba_art17_art19_art42_and_ring_256_eviction() {
     apply_l2m_inbound_advance(
         &mut inb_stoppage,
         AdvanceOption::AdvanceTableSide,
-        CourtSideLine::OppositeTableSide,
-        4,
-        1000,
-        1,
-        false,
-        false,
-        &fiba,
+        L2mInboundAdvanceContext {
+            stoppage_sideline_side: CourtSideLine::OppositeTableSide,
+            quarter: 4,
+            game_clock_ds: 1000,
+            consecutive_tos: 1,
+            had_dribble_or_pass_since_control: false,
+            gained_from_opponent_foul: false,
+            ruleset: &fiba,
+        },
     );
     assert_eq!(inb_stoppage.spot, InboundSpot::FibaFrontcourtThrowInLine);
     assert_eq!(inb_stoppage.sideline_side, CourtSideLine::OppositeTableSide);
@@ -169,14 +172,18 @@ fn test_m3_fiba_art17_art19_art42_and_ring_256_eviction() {
     // BoundedReviewableEventRing<256> Tier-1 / Tier-2 eviction
     let mut ring = BoundedReviewableEventRing::<256>::new();
     for seq in 1..=256u64 {
-        let mut entry = ReviewableEventEntry::default();
-        entry.event_seq = seq;
-        entry.stoppage_occurred_since = seq % 2 == 0;
+        let entry = ReviewableEventEntry {
+            event_seq: seq,
+            stoppage_occurred_since: seq % 2 == 0,
+            ..ReviewableEventEntry::default()
+        };
         assert_eq!(ring.push_with_eviction(entry, &[2]), None);
     }
     // Pushing 257th with seq=2 pinned must evict oldest stoppage_occurred_since && !pinned == seq 4
-    let mut e257 = ReviewableEventEntry::default();
-    e257.event_seq = 257;
+    let e257 = ReviewableEventEntry {
+        event_seq: 257,
+        ..ReviewableEventEntry::default()
+    };
     let evicted = ring.push_with_eviction(e257, &[2]);
     assert_eq!(evicted, Some(4));
 
@@ -372,11 +379,13 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
 
     // Protection is behavioral: when the protected player guards the screener,
     // the defense must refuse the switch that otherwise swaps the assignments.
+    type SwitchMatchupSample = ([u8; 5], [u8; 5], bool, (f64, f64), (f64, f64));
+
     fn matchup_after_screen(
         switch: bool,
         protect_screener_defender: bool,
         switch_seen: Arc<std::sync::Mutex<Vec<hoops_core::decision::SwitchObservation>>>,
-    ) -> ([u8; 5], [u8; 5], bool, (f64, f64), (f64, f64)) {
+    ) -> SwitchMatchupSample {
         let mut spec = make_init_spec_with_ruleset(75, RuleSet::nba_default(), "h", "a", 12);
         spec.away_team.tactics.defensive_gameplan_id = GameplanId::new("switch_all").unwrap();
         spec.defenses[0].gameplan_id = GameplanId::new("switch_all").unwrap();
@@ -420,7 +429,7 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
         engine.state.players[0].footwork.dribble_status = DribbleStatus::Dribbling;
         engine.state.active_play_id[0] = spec.playbooks[0].play_id;
         engine.state.play_phase_idx[0] = 0;
-        engine.state.slot_bindings[0] = [0, 1, 2, 4, 3];
+        engine.state.slot_bindings[0] = RoleBindings::from_raw_slots([0, 1, 2, 4, 3]);
         for slot in 1..5 {
             if slot == 4 {
                 continue; // role 3 is the ball-screen actor in this play
@@ -869,7 +878,7 @@ fn manual_matchup_lock_holds_until_clear_or_either_player_leaves() {
     let spec = make_init_spec_with_ruleset(7, RuleSet::nba_default(), "h", "a", 12);
     let send_override =
         |engine: &mut SimulationEngine, sink: &mut VecSimSink, patch: PatchField<(u8, u8)>| {
-            let request_id = engine.state.next_ingress_seq as u64 + 1;
+            let request_id = engine.state.next_ingress_seq + 1;
             engine
                 .enqueue_command(
                     IngressCommand {
@@ -1384,7 +1393,7 @@ fn lineup_constraints_drive_the_p5_rotation_tier() {
         closing_five_small_ball_exempt: false,
     };
     let check = check_lineup_constraints(
-        &home_lineup.map(|r| usize::from(r)),
+        &home_lineup.map(usize::from),
         &engine.state.players,
         &engine.teams[0],
         0,
@@ -1407,7 +1416,7 @@ fn lineup_constraints_drive_the_p5_rotation_tier() {
         closing_five_small_ball_exempt: true,
     };
     let exempt_check = check_lineup_constraints(
-        &home_lineup.map(|r| usize::from(r)),
+        &home_lineup.map(usize::from),
         &engine.state.players,
         &engine.teams[0],
         0,
@@ -1427,7 +1436,7 @@ fn lineup_constraints_drive_the_p5_rotation_tier() {
         closing_five_small_ball_exempt: false,
     };
     let loose_check = check_lineup_constraints(
-        &home_lineup.map(|r| usize::from(r)),
+        &home_lineup.map(usize::from),
         &engine.state.players,
         &engine.teams[0],
         0,
@@ -1541,9 +1550,9 @@ fn p16_away_observations(engine: &SimulationEngine) -> (usize, [(bool, i16, i16)
         .unwrap_or(usize::MAX);
     let debug = engine.last_debug_frame;
     let mut seen = [(false, 0, 0); 5];
-    for pos in 0..5 {
+    for (pos, entry) in seen.iter_mut().enumerate() {
         let slot = &debug.player_debug[5 + pos];
-        seen[pos] = (
+        *entry = (
             slot.debug_flags & (1 << 6) != 0,
             slot.target_x_cm,
             slot.target_y_cm,
@@ -1597,8 +1606,8 @@ fn domino_rotation_follows_a_real_frontcourt_pass_completion() {
             ball.position_m = [rx, ry, 1.2];
             ball.velocity_m_s = [0.0; 3];
             ball.pass_ctx = Some(PassFlightContext {
-                passer_slot: 0,
-                target_slot: 1,
+                passer_slot: CourtSlot::new_checked(0),
+                target_slot: CourtSlot::new_checked(1),
                 pass_kind: hoops_core::physics::pass::CHEST,
                 is_extra_pass: false,
                 ticks_elapsed: 0,
@@ -1676,7 +1685,9 @@ fn double_on_catch_sends_a_second_defender_at_a_catch_above_the_break() {
     // Above the break: outside the arc but inside the corner-three line.
     const RIM_X: f64 = 28.6512 / 2.0 - 1.6002;
     let spot = (RIM_X - 7.6, 0.0);
-    fn observe(enabled: bool) -> (usize, Option<(usize, (i16, i16))>) {
+    type TrapTargetSample = (usize, Option<(usize, (i16, i16))>);
+
+    fn observe(enabled: bool) -> TrapTargetSample {
         let mut spec = make_init_spec_with_ruleset(121, RuleSet::nba_default(), "h", "a", 12);
         spec.defense_strategy = enabled.then(|| CompiledDefenseStrategyV2 {
             teams: [
@@ -2388,7 +2399,6 @@ fn p16_plan(
     p16_plan_for(engine, quarter, clock, strategy, opponent, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn p16_plan_for(
     engine: &SimulationEngine,
     quarter: u8,
@@ -2397,22 +2407,22 @@ fn p16_plan_for(
     opponent: Option<(&CompiledTeamSnapshot, [u8; 5])>,
     upcoming_offense: Option<CommandSide>,
 ) -> SubstitutionPlan {
-    plan_ai_substitutions(
-        CommandSide::Home,
-        0,
-        &engine.teams[0],
-        &engine.state.team_states[0],
-        engine.state.team_states[1].score_on_court,
-        &engine.state.players,
+    plan_ai_substitutions(&SubstitutionPlanContext {
+        team_side: CommandSide::Home,
+        team_offset: 0,
+        team_snap: &engine.teams[0],
+        team_state: &engine.state.team_states[0],
+        opp_score: engine.state.team_states[1].score_on_court,
+        players: &engine.state.players,
         quarter,
-        clock,
-        &engine.ruleset,
-        &engine.tunables,
-        engine.canonical_team_ids[0],
-        strategy,
+        game_clock_ds: clock,
+        ruleset: &engine.ruleset,
+        tunables: &engine.tunables,
+        canonical_team_id: engine.canonical_team_ids[0],
+        defense_strategy: strategy,
         opponent,
         upcoming_offense,
-    )
+    })
 }
 
 #[test]
@@ -2516,22 +2526,22 @@ fn test_m3_m4_10_replay_equivalence_native_vs_wasm_host_and_rotation_locks() {
     eng_rot.state.game_clock_ds = 3000;
     eng_rot.state.players[0].cumulative_stamina = 40.0; // low stamina -> wants P2 out
     eng_rot.state.players[0].stint_lock_remaining_live_ticks = 30; // protected by P0!
-    let subs = plan_ai_substitutions(
-        CommandSide::Home,
-        0,
-        &eng_rot.teams[0],
-        &eng_rot.state.team_states[0],
-        eng_rot.state.team_states[1].score_on_court,
-        &eng_rot.state.players,
-        eng_rot.state.quarter,
-        eng_rot.state.game_clock_ds,
-        &eng_rot.ruleset,
-        &eng_rot.tunables,
-        eng_rot.canonical_team_ids[0],
-        None,
-        None,
-        None,
-    );
+    let subs = plan_ai_substitutions(&SubstitutionPlanContext {
+        team_side: CommandSide::Home,
+        team_offset: 0,
+        team_snap: &eng_rot.teams[0],
+        team_state: &eng_rot.state.team_states[0],
+        opp_score: eng_rot.state.team_states[1].score_on_court,
+        players: &eng_rot.state.players,
+        quarter: eng_rot.state.quarter,
+        game_clock_ds: eng_rot.state.game_clock_ds,
+        ruleset: &eng_rot.ruleset,
+        tunables: &eng_rot.tunables,
+        canonical_team_id: eng_rot.canonical_team_ids[0],
+        defense_strategy: None,
+        opponent: None,
+        upcoming_offense: None,
+    });
     assert!(
         !subs.iter().any(|&(out_r, _, tier)| out_r == 0 && tier > 0),
         "P0 lock must prevent voluntary sub-out of slot 0"
@@ -2707,7 +2717,7 @@ mod switch_iso {
         spec.home_team.players[0].physical.standing_reach_cm = handler_height_cm * 1.32;
         spec.playbooks[0].phases[0].actions[3].3 = 0;
         let (mut engine, mut sink) = p16_live_scene(spec, HANDLER_XY, PlayerActionState::Idle);
-        engine.state.slot_bindings[0] = [0, 1, 2, 4, 3];
+        engine.state.slot_bindings[0] = RoleBindings::from_raw_slots([0, 1, 2, 4, 3]);
         if !screen_recent {
             engine.state.play_phase_idx[0] = 99;
         }
@@ -2980,8 +2990,7 @@ mod self_coach_sidecar {
             .iter()
             .filter(|(side, _)| *side == 0)
             .map(|(_, frame)| frame)
-            .filter(|frame| frame.handler_slot == 0)
-            .last()
+            .rfind(|frame| frame.handler_slot == 0)
             .expect("home held the ball during the window");
         assert_eq!(
             last_home.handler_slot, 0,

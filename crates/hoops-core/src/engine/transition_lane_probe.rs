@@ -6,8 +6,7 @@ use crate::model::VecSimSink;
 use crate::offball::{local_spacing, TransitionLaneCue};
 use std::sync::{Arc, Mutex};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 type Seen = Arc<Mutex<Vec<Tracked>>>;
 
@@ -109,7 +108,7 @@ fn scene_with(policies: MatchPolicies) -> SimulationEngine {
     ];
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+    engine.state.slot_bindings[0] = RoleBindings::identity();
     engine
 }
 
@@ -156,20 +155,22 @@ fn a_locked_transition_lane_reaches_only_its_own_actor() {
         *plan = Some((player.x_m, player.y_m, None, 0.8, false));
     }
     engine.apply_strict_offball(
-        0,
-        [false, true, true, true, true],
-        [false; 5],
-        &[false; 5],
+        super::strict_policy::StrictOffballSlots {
+            off: 0,
+            enabled: [false, true, true, true, true],
+            engine_owned: [false; 5],
+            must_exit: &[false; 5],
+        },
         None,
         &[],
         &mut plans,
     );
-    for slot in 1..5 {
+    for (slot, &expected_target) in targets.iter().enumerate().skip(1) {
         let roster = engine.state.team_states[0].active_lineup_slots[slot];
         let own = cue(&engine, slot).expect("every bound actor sees its own lane");
         assert_eq!(
             own.anchor_m,
-            [targets[slot].0, targets[slot].1],
+            [expected_target.0, expected_target.1],
             "slot {slot} sees another slot's target"
         );
         let tracked = last_seen(&seen, roster).expect("the actor was asked");
@@ -312,10 +313,10 @@ fn a_restored_transition_keeps_the_same_lanes_and_lane_spots() {
         restored.state.transition_window_ds[0],
         engine.state.transition_window_ds[0]
     );
-    for slot in 0..5 {
+    for (slot, &expected_cue) in cues.iter().enumerate() {
         assert_eq!(
             cue(&restored, slot),
-            cues[slot],
+            expected_cue,
             "slot {slot} must see the restored duty"
         );
     }

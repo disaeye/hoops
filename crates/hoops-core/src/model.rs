@@ -1,4 +1,8 @@
 use crate::wire_schema_v1::*;
+pub use crate::wire_schema_v1::{
+    ChallengeWindowSnapshotV1, DebugOverlayFrameV1, EngineCheckpointSnapshotV2, PublicFrameV1,
+    ReplayManifest, SelfCoachFrameSidecar,
+};
 
 pub const BALL_RADIUS_M: f64 = 0.1213;
 pub const GRAVITY_M_S2: f64 = 9.80665;
@@ -141,6 +145,8 @@ impl SimSink for NullSimSink {
     }
 }
 
+pub type TickHashesRecord = (u32, [u8; 32], [u8; 32], [u8; 32]);
+
 /// Fixed-capacity in-memory collector sink for tests & full-trace recording.
 #[derive(Debug, Default, Clone)]
 pub struct VecSimSink {
@@ -149,7 +155,7 @@ pub struct VecSimSink {
     pub events: Vec<GameRecordEventV1>,
     pub audits: Vec<AuditGroundTruthRecord>,
     pub anchored_commands: Vec<AnchoredCommand>,
-    pub hashes: Vec<(u32, [u8; 32], [u8; 32], [u8; 32])>,
+    pub hashes: Vec<TickHashesRecord>,
     pub self_coach_frames: Vec<(u8, SelfCoachFrameSidecar)>,
 }
 

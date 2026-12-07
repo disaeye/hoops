@@ -1,7 +1,7 @@
 //! Physical observations for one tick of a scripted screen. Geometry sets up
 //! the screen; a defender contact and a beneficiary's route are separate facts.
 use super::{OffBallScreen, SimulationEngine};
-use crate::wire_schema_v1::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
+use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenObservation {
@@ -61,11 +61,13 @@ impl SimulationEngine {
             let binding = self.state.slot_bindings[off];
             for (role, action) in phase.actions.into_iter().enumerate() {
                 let target_role = usize::from(action.3).min(4);
-                let onball = usize::from(binding[target_role]) == former_handler
+                let onball = binding.slot_for_role(target_role) == Some(former_handler)
                     || phase.actions[target_role].0 == 1
                     || play
                         .is_some_and(|pb| usize::from(pb.role_priority[0]).min(4) == target_role);
-                let slot = usize::from(binding[role]).min(4);
+                let Some(slot) = binding.slot_for_role(role) else {
+                    continue;
+                };
                 let r = self.state.team_states[off].active_lineup_slots[slot];
                 if action.0 == 2 && onball && r != ROSTER_IDX_NONE {
                     let p = &mut self.state.players[usize::from(r)];
@@ -175,14 +177,15 @@ impl SimulationEngine {
 }
 
 #[cfg(test)]
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_ir::RuleSet;
+    use crate::enums::{CommandSide, RuleCode};
     use crate::physics::CcdActor;
-    use crate::wire_schema_v1::{CommandSide, RuleCode, RuleSet};
+    use crate::state::RoleBindings;
 
     fn scene(moving: bool) -> (SimulationEngine, [CcdActor; 2]) {
         let spec =
@@ -268,7 +271,7 @@ mod tests {
             let (mut e, _) = scene(false);
             let line = e.state.team_states[0].active_lineup_slots;
             e.state.active_play_id[0] = e.playbooks[0].play_id;
-            e.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+            e.state.slot_bindings[0] = RoleBindings::identity();
             let phase = &mut e.playbooks[0].phases[0];
             phase.actions[0].0 = 1;
             phase.actions[1].0 = 2;

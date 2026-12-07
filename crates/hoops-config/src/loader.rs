@@ -10,7 +10,7 @@ use crate::compiler::{
     compile_team_defense_strategy, validate_badges, validate_ruleset, validate_tunables,
 };
 use crate::error::ConfigError;
-use crate::hasher::compute_config_hashes;
+use crate::hasher::{compute_config_hashes, ConfigHashInputs};
 
 #[derive(Debug, Deserialize)]
 pub struct BadgesFile {
@@ -514,17 +514,17 @@ impl ConfigBundle {
             })
         };
 
-        let config_hashes = compute_config_hashes(
-            &ruleset,
-            &self.tunables,
-            &self.playbooks,
-            &self.playbook_graphs,
-            &self.defenses,
-            &self.badges,
-            &home_team,
-            &away_team,
-            defense_strategy.as_ref(),
-        );
+        let config_hashes = compute_config_hashes(ConfigHashInputs {
+            ruleset: &ruleset,
+            tunables: &self.tunables,
+            playbooks: &self.playbooks,
+            playbook_graphs: &self.playbook_graphs,
+            defenses: &self.defenses,
+            badges: &self.badges,
+            home_team: &home_team,
+            away_team: &away_team,
+            defense_strategy: defense_strategy.as_ref(),
+        });
 
         let spec = MatchInitSpecV2 {
             schema_version: 2,

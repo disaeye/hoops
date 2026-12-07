@@ -4,7 +4,7 @@ use crate::resolve::{
     compute_pass_intercept_prob, compute_shot_probabilities, shot_form_at, weak_hand_finish,
     ShotEvalInputs, ShotOutcomeProbs,
 };
-use crate::wire_schema_v1::*;
+use crate::{commands::*, config_ir::*, enums::*, state::*, tunables::*};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -464,7 +464,7 @@ pub fn assign_playbook_roles(
     }
     // Priority-ordered roles: first K roles in `playbook.role_priority`
     let mut scores = [[0.0_f64; 5]; 5]; // scores[role_slot][player_idx]
-    for r_pos in 0..k {
+    for (r_pos, row) in scores.iter_mut().take(k).enumerate() {
         let role_id = playbook.role_priority[r_pos] as usize;
         let weights = &playbook.slot_weights[role_id.min(4)];
         for (p_idx, &(_, snap)) in active_players.iter().take(k).enumerate() {
@@ -472,7 +472,7 @@ pub fn assign_playbook_roles(
             for &(m_key, w) in weights {
                 s += w * eval_role_weight_metric(snap, m_key);
             }
-            scores[r_pos][p_idx] = s;
+            row[p_idx] = s;
         }
     }
 
@@ -574,18 +574,19 @@ pub fn resolve_safe_playbook_action(
     action_kind: u8,
     target_role: u8,
     primary_role: u8,
-    slot_bindings: &[u8; 5],
+    slot_bindings: &RoleBindings,
     has_ball: bool,
 ) -> (u8, u8) {
     if action_kind != 2 && action_kind != 5 {
         return (action_kind, target_role);
     }
-    let resolved_target =
-        if (target_role as usize) < 5 && slot_bindings[target_role as usize] != ROSTER_IDX_NONE {
-            target_role
-        } else {
-            primary_role
-        };
+    let resolved_target = if (target_role as usize) < 5
+        && slot_bindings.slot_for_role(target_role as usize).is_some()
+    {
+        target_role
+    } else {
+        primary_role
+    };
     if actor_role == resolved_target {
         // Real self-loop: downgrade to DribbleHold(1) if ball-handler or SpaceAnchor(0)
         (if has_ball { 1 } else { 0 }, resolved_target)
@@ -761,19 +762,35 @@ pub fn update_adaptive_coverage(
 /// `t_3pt` of an average shooter; the resting help gap is normalised here.
 pub const T_3PT_REFERENCE: f64 = 0.75;
 
+/// Geometry and shooter threat inputs for [`compute_help_triangle`].
+#[derive(Debug, Clone, Copy)]
+pub struct HelpTriangleInput {
+    pub ball_xy: (f64, f64),
+    pub on_def_xy: (f64, f64),
+    pub rim_xy: (f64, f64),
+    pub weak_man_xy: (f64, f64),
+    pub ball_vel_xy: (f64, f64),
+    pub help_shrink_level: u8,
+    pub weak_shooter_three: u8,
+    pub weak_shooter_catch: u8,
+}
+
 /// 2D Ball-Man-Basket help triangle calculation (§6.3).
 pub fn compute_help_triangle(
-    ball_xy: (f64, f64),
-    on_def_xy: (f64, f64),
-    rim_xy: (f64, f64),
-    weak_man_xy: (f64, f64),
-    ball_vel_xy: (f64, f64),
-    help_shrink_level: u8,
-    weak_shooter_three: u8,
-    weak_shooter_catch: u8,
+    input: HelpTriangleInput,
     geom: &CourtGeometry,
     tunables: &EngineTunables,
 ) -> (f64, f64, (f64, f64)) {
+    let HelpTriangleInput {
+        ball_xy,
+        on_def_xy,
+        rim_xy,
+        weak_man_xy,
+        ball_vel_xy,
+        help_shrink_level,
+        weak_shooter_three,
+        weak_shooter_catch,
+    } = input;
     let rx = rim_xy.0 - ball_xy.0;
     let ry = rim_xy.1 - ball_xy.1;
     let r_ball = libm::hypot(rx, ry);
@@ -1375,24 +1392,37 @@ pub struct EpvEvaluator<'a> {
     pub attack_dir: f64,
 }
 
+/// Per-candidate shot evaluation context for [`EpvEvaluator::epv_shoot_at`].
+#[derive(Debug, Clone, Copy)]
+pub struct EpvShotContext {
+    pub x_m: f64,
+    pub y_m: f64,
+    pub c_geom: f64,
+    pub def_interior: f64,
+    pub def_block: f64,
+    pub fatigue_pen: f64,
+    pub rhythm: f64,
+    pub p_orb: f64,
+    pub p_orb_ft: f64,
+}
+
 impl<'a> EpvEvaluator<'a> {
     pub fn epv_ft(&self, p_ft: f64, p_orb_ft: f64, n_ft: u8) -> f64 {
         (n_ft as f64) * p_ft + (1.0 - p_ft) * p_orb_ft * self.tunables.decision.epv_putback
     }
 
-    pub fn epv_shoot_at(
-        &self,
-        shooter: &CompiledPlayerSnapshot,
-        x_m: f64,
-        y_m: f64,
-        c_geom: f64,
-        def_interior: f64,
-        def_block: f64,
-        fatigue_pen: f64,
-        rhythm: f64,
-        p_orb: f64,
-        p_orb_ft: f64,
-    ) -> f64 {
+    pub fn epv_shoot_at(&self, shooter: &CompiledPlayerSnapshot, ctx: EpvShotContext) -> f64 {
+        let EpvShotContext {
+            x_m,
+            y_m,
+            c_geom,
+            def_interior,
+            def_block,
+            fatigue_pen,
+            rhythm,
+            p_orb,
+            p_orb_ft,
+        } = ctx;
         let zone = self.geom.shot_zone(x_m, y_m, self.attack_dir);
         let is_three = self.geom.is_three_pointer(x_m, y_m, self.attack_dir);
         let dist = self.geom.dist_to_rim(x_m, y_m, self.attack_dir);
@@ -1484,7 +1514,18 @@ impl<'a> EpvEvaluator<'a> {
 
         let c_end = def_c_geom_fn(end_x, end_y);
         let shoot_val = self.epv_shoot_at(
-            h_snap, end_x, end_y, c_end, 72.0, 68.0, 0.0, 0.0, 0.25, 0.14,
+            h_snap,
+            EpvShotContext {
+                x_m: end_x,
+                y_m: end_y,
+                c_geom: c_end,
+                def_interior: 72.0,
+                def_block: 68.0,
+                fatigue_pen: 0.0,
+                rhythm: 0.0,
+                p_orb: 0.25,
+                p_orb_ft: 0.14,
+            },
         ) * dist_factor;
 
         if d == 0 {
@@ -1552,7 +1593,20 @@ impl<'a> EpvEvaluator<'a> {
             compute_pass_intercept_prob(p_snap, t_snap, def_dist_est, reach_eff, self.tunables);
         let d_rem = d - 1;
         let c_t = def_c_geom_fn(tx, ty);
-        let shoot_t = self.epv_shoot_at(t_snap, tx, ty, c_t, 70.0, 65.0, 0.0, 0.0, 0.24, 0.14);
+        let shoot_t = self.epv_shoot_at(
+            t_snap,
+            EpvShotContext {
+                x_m: tx,
+                y_m: ty,
+                c_geom: c_t,
+                def_interior: 70.0,
+                def_block: 65.0,
+                fatigue_pen: 0.0,
+                rhythm: 0.0,
+                p_orb: 0.24,
+                p_orb_ft: 0.14,
+            },
+        );
         let mut best_drive_t = f64::NEG_INFINITY;
         for corr in 0..4 {
             let dv = self.epv_drive(target_idx, corr, d_rem, off_team, def_c_geom_fn);
@@ -1573,8 +1627,20 @@ impl<'a> EpvEvaluator<'a> {
                     }
                     let &(_, k_snap, kx, ky) = &off_team[k];
                     let c_k = (def_c_geom_fn(kx, ky) * 0.8).clamp(0.0, 1.0);
-                    let shoot_k =
-                        self.epv_shoot_at(k_snap, kx, ky, c_k, 68.0, 62.0, 0.0, 0.0, 0.24, 0.14);
+                    let shoot_k = self.epv_shoot_at(
+                        k_snap,
+                        EpvShotContext {
+                            x_m: kx,
+                            y_m: ky,
+                            c_geom: c_k,
+                            def_interior: 68.0,
+                            def_block: 62.0,
+                            fatigue_pen: 0.0,
+                            rhythm: 0.0,
+                            p_orb: 0.24,
+                            p_orb_ft: 0.14,
+                        },
+                    );
                     let drive_k = self.epv_drive(k, 0, 0, off_team, def_c_geom_fn);
                     let extra = self.tunables.decision.epv_gamma_extra
                         * ((1.0 - p_int * 0.5) * (1.0 - p_bob * 0.5) * shoot_k.max(drive_k)
@@ -2151,14 +2217,16 @@ mod help_triangle_tests {
         // `(d_pen, λ)` for the weak-side man at the right corner.
         let run = |three: u8, catch: u8, ball: (f64, f64), on_def: (f64, f64), vel: (f64, f64)| {
             let (d_pen, l, _) = compute_help_triangle(
-                ball,
-                on_def,
-                rim_xy,
-                (12.0, -7.0),
-                vel,
-                55,
-                three,
-                catch,
+                HelpTriangleInput {
+                    ball_xy: ball,
+                    on_def_xy: on_def,
+                    rim_xy,
+                    weak_man_xy: (12.0, -7.0),
+                    ball_vel_xy: vel,
+                    help_shrink_level: 55,
+                    weak_shooter_three: three,
+                    weak_shooter_catch: catch,
+                },
                 &geom,
                 &tunables,
             );
@@ -2201,14 +2269,16 @@ mod help_triangle_tests {
         // … and the clamp still bounds extreme inputs.
         assert!(run(99, 99, (7.0, 2.0), (8.2, 2.0), (0.0, 0.0)).1 >= lo);
         let full_help = compute_help_triangle(
-            (11.5, 0.5),
-            (10.0, 2.5),
-            rim_xy,
-            (12.0, -7.0),
-            (6.0, 0.0),
-            100,
-            10,
-            10,
+            HelpTriangleInput {
+                ball_xy: (11.5, 0.5),
+                on_def_xy: (10.0, 2.5),
+                rim_xy,
+                weak_man_xy: (12.0, -7.0),
+                ball_vel_xy: (6.0, 0.0),
+                help_shrink_level: 100,
+                weak_shooter_three: 10,
+                weak_shooter_catch: 10,
+            },
             &geom,
             &tunables,
         )

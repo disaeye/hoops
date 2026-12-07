@@ -6,8 +6,7 @@ use crate::model::VecSimSink;
 use crate::offball::local_spacing;
 use std::sync::{Arc, Mutex};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 type Seen = Arc<Mutex<Vec<u8>>>;
 
@@ -82,7 +81,7 @@ fn scene(seen: Seen) -> SimulationEngine {
     ];
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+    engine.state.slot_bindings[0] = RoleBindings::identity();
     engine
 }
 
@@ -104,7 +103,17 @@ fn apply(engine: &mut SimulationEngine) {
         let player = &engine.state.players[usize::from(roster)];
         *plan = Some((player.x_m, player.y_m, None, 0.8, false));
     }
-    engine.apply_strict_offball(0, enabled, [false; 5], &[false; 5], None, &[], &mut plans);
+    engine.apply_strict_offball(
+        super::strict_policy::StrictOffballSlots {
+            off: 0,
+            enabled,
+            engine_owned: [false; 5],
+            must_exit: &[false; 5],
+        },
+        None,
+        &[],
+        &mut plans,
+    );
 }
 
 fn active_route(engine: &SimulationEngine, roster: u8) -> Option<OffBallRoute> {

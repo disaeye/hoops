@@ -2,104 +2,17 @@
 // `TeamDefensePlan` 的字段只在本模块可见，进攻侧代码在类型层面无法读取对方私有防守计划；
 // 对外只开放场上可观测的对位、只读审计快照与教练指令入口。
 
-use serde::{Deserialize, Serialize};
-
-use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 use crate::decision;
+use crate::state::CourtSlot;
 use crate::tactics::{
     assign_initial_defensive_matchups, compute_help_triangle, is_protected_defender,
-    resolve_pnr_coverage, update_adaptive_coverage, PnrEvalContext,
+    resolve_pnr_coverage, update_adaptive_coverage, HelpTriangleInput, PnrEvalContext,
 };
-use crate::wire_schema_v1::*;
+use crate::{commands::*, config_ir::*, enums::*};
 
 use super::SimulationEngine;
 
-/// 球队防守计划运行态：按声明顺序进入 `GameState` 的规范字节序列化
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TeamDefensePlan {
-    gameplan_id: GameplanId,
-    protect_targets: InlinePlayerList<5>,
-    pnr_rule_override: Option<PnrRuleId>,
-    manual_matchup_lock: [u8; 2],
-    matchups: [u8; 5],
-    adaptive_coverage: AdaptiveCoverageState,
-}
-
-/// 防守计划只读审计快照，供归因投影器与测试核对
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DefensePlanInspection {
-    pub gameplan_id: GameplanId,
-    pub protect_targets_len: u8,
-    pub protect_targets: [u8; 5],
-    pub pnr_rule_override: Option<PnrRuleId>,
-    pub manual_matchup_lock: [u8; 2],
-    pub matchups: [u8; 5],
-    pub active_coverage: PnrCoverageKind,
-    pub escalated: bool,
-}
-
-impl TeamDefensePlan {
-    pub fn new(gameplan_id: GameplanId) -> Self {
-        Self {
-            gameplan_id,
-            protect_targets: InlinePlayerList::default(),
-            pnr_rule_override: None,
-            manual_matchup_lock: [ROSTER_IDX_NONE; 2],
-            matchups: [0, 1, 2, 3, 4],
-            adaptive_coverage: AdaptiveCoverageState::default(),
-        }
-    }
-
-    /// 场上可观测的对位：下标为防守位置，值为被防守的进攻位置
-    pub fn matchups(&self) -> [u8; 5] {
-        self.matchups
-    }
-
-    pub fn inspect(&self) -> DefensePlanInspection {
-        let protect_targets = self.protect_targets.as_slice();
-        let mut items = [ROSTER_IDX_NONE; 5];
-        items[..protect_targets.len()].copy_from_slice(protect_targets);
-        DefensePlanInspection {
-            gameplan_id: self.gameplan_id,
-            protect_targets_len: protect_targets.len() as u8,
-            protect_targets: items,
-            pnr_rule_override: self.pnr_rule_override,
-            manual_matchup_lock: self.manual_matchup_lock,
-            matchups: self.matchups,
-            active_coverage: self.adaptive_coverage.active_coverage,
-            escalated: self.adaptive_coverage.escalated,
-        }
-    }
-
-    /// 被锁定对位的任一球员下场即解除手动对位锁
-    pub(crate) fn release_matchup_lock_for_player(&mut self, out_r: u8) {
-        let [locked_defender, locked_attacker] = self.manual_matchup_lock;
-        if locked_defender == out_r || locked_attacker == out_r {
-            self.manual_matchup_lock = [ROSTER_IDX_NONE; 2];
-        }
-    }
-}
-
-impl CanonicalLeBytes for TeamDefensePlan {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.gameplan_id.write_canonical_le(out);
-        self.protect_targets.write_canonical_le(out);
-        self.pnr_rule_override.write_canonical_le(out);
-        self.manual_matchup_lock.write_canonical_le(out);
-        self.matchups.write_canonical_le(out);
-        self.adaptive_coverage.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            gameplan_id: GameplanId::read_canonical_le(reader)?,
-            protect_targets: InlinePlayerList::<5>::read_canonical_le(reader)?,
-            pnr_rule_override: <Option<PnrRuleId>>::read_canonical_le(reader)?,
-            manual_matchup_lock: <[u8; 2]>::read_canonical_le(reader)?,
-            matchups: <[u8; 5]>::read_canonical_le(reader)?,
-            adaptive_coverage: AdaptiveCoverageState::read_canonical_le(reader)?,
-        })
-    }
-}
+pub use crate::defense_plan::{DefensePlanInspection, TeamDefensePlan};
 
 /// 本场全部可选防守计划：只按 id 查找，活跃计划的 id 封装在 `TeamDefensePlan` 内
 #[derive(Debug, Clone)]
@@ -150,6 +63,64 @@ impl DefenseCoordination {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InboundDefenseSetup {
+    pub(super) off_idx: usize,
+    pub(super) def_idx: usize,
+    pub(super) inb_xy: (f64, f64),
+    pub(super) attack_dir: f64,
+    pub(super) rim_xy: (f64, f64),
+    pub(super) frontcourt_base: bool,
+    pub(super) inbounder_pos: usize,
+}
+
+pub(super) struct DefenseTargetContext<'a> {
+    pub(super) off_idx: usize,
+    pub(super) def_idx: usize,
+    pub(super) p_pos: usize,
+    pub(super) roster_idx: u8,
+    pub(super) in_frontcourt: bool,
+    pub(super) full_press: bool,
+    pub(super) handler_pos_idx: usize,
+    pub(super) handler_is_driving: bool,
+    pub(super) ball_xy: (f64, f64),
+    pub(super) ball_vel: (f64, f64),
+    pub(super) active_offball_screen: &'a [super::OffBallScreen],
+    pub(super) attack_dir: f64,
+    pub(super) rim_xy: (f64, f64),
+    pub(super) coordination: &'a DefenseCoordination,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DefenseKinematicTarget {
+    pub(super) x_m: f64,
+    pub(super) y_m: f64,
+    pub(super) action: Option<PlayerActionState>,
+    pub(super) tempo: f64,
+    pub(super) on_ball_flag: bool,
+    pub(super) debug_flags: u8,
+}
+
+impl DefenseKinematicTarget {
+    pub(super) const fn new(
+        x_m: f64,
+        y_m: f64,
+        action: Option<PlayerActionState>,
+        tempo: f64,
+        on_ball_flag: bool,
+        debug_flags: u8,
+    ) -> Self {
+        Self {
+            x_m,
+            y_m,
+            action,
+            tempo,
+            on_ball_flag,
+            debug_flags,
+        }
+    }
+}
+
 impl SimulationEngine {
     pub(super) fn choose_contest(
         &mut self,
@@ -183,23 +154,24 @@ impl SimulationEngine {
     /// Position the defense for a dead-ball inbound from within the defense domain.
     /// The offense setup passes public court geometry and inbound location; only
     /// this module reads the defensive matchup state used to place defenders.
-    pub(super) fn setup_defensive_inbound_formation(
-        &mut self,
-        off_idx: usize,
-        def_idx: usize,
-        inb_xy: (f64, f64),
-        attack_dir: f64,
-        rim_xy: (f64, f64),
-        frontcourt_base: bool,
-        inbounder_pos: usize,
-    ) {
+    pub(super) fn setup_defensive_inbound_formation(&mut self, setup: InboundDefenseSetup) {
+        let InboundDefenseSetup {
+            off_idx,
+            def_idx,
+            inb_xy,
+            attack_dir,
+            rim_xy,
+            frontcourt_base,
+            inbounder_pos,
+        } = setup;
         let nav_bounds = self.geom.inbounds_nav_bounds(0.65);
         for p_pos in 0..5 {
             let defender_roster = self.state.team_states[def_idx].active_lineup_slots[p_pos];
             if defender_roster == ROSTER_IDX_NONE {
                 continue;
             }
-            let opponent_pos = (self.state.defense_plans[def_idx].matchups[p_pos] as usize).min(4);
+            let opponent_pos =
+                (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
             let opponent_roster = self.state.team_states[off_idx].active_lineup_slots[opponent_pos];
             let (opponent_x, opponent_y) = if opponent_roster != ROSTER_IDX_NONE {
                 let opponent = &self.state.players[usize::from(opponent_roster)];
@@ -238,7 +210,7 @@ impl SimulationEngine {
         let off_idx = 1 - def_idx;
         let defenders = self.state.team_states[def_idx].active_lineup_slots;
         let attackers = self.state.team_states[off_idx].active_lineup_slots;
-        let lock = self.state.defense_plans[def_idx].manual_matchup_lock;
+        let lock = self.state.defense_plans[def_idx].manual_matchup_lock();
         let locked_def = defenders
             .iter()
             .position(|&r| r != ROSTER_IDX_NONE && r == lock[0]);
@@ -251,13 +223,13 @@ impl SimulationEngine {
             locked_pair: locked_def.zip(locked_off).map(|(d, o)| (d as u8, o as u8)),
         };
         if lock[0] != ROSTER_IDX_NONE && observation.locked_pair.is_none() {
-            self.state.defense_plans[def_idx].manual_matchup_lock = [ROSTER_IDX_NONE; 2];
+            self.state.defense_plans[def_idx].set_manual_matchup_lock([ROSTER_IDX_NONE; 2]);
         }
         let policy = self
             .policies
             .at::<decision::AssignMatchups>(observation.team.side);
         let compatibility = policy.is_legacy();
-        let previous = self.state.defense_plans[def_idx].matchups;
+        let previous = self.state.defense_plans[def_idx].matchups();
         let proposed = decision::decide_without_rng(
             policy,
             &observation,
@@ -289,14 +261,14 @@ impl SimulationEngine {
         if let Some((d, o)) = observation.locked_pair {
             Self::assign_matchup_pair(&mut next, usize::from(d), usize::from(o));
         }
-        self.state.defense_plans[def_idx].matchups = next;
+        self.state.defense_plans[def_idx].set_matchups(next);
     }
 
     fn legacy_team_matchups(&self, def_idx: usize, lock: [u8; 2]) -> [u8; 5] {
         let off_idx = 1 - def_idx;
         let gp_opt = self
             .defenses
-            .index_of(&self.state.defense_plans[def_idx].gameplan_id)
+            .index_of(&self.state.defense_plans[def_idx].gameplan_id())
             .map(|i| &self.defenses.0[i]);
         let mut off_snaps: [Option<&CompiledPlayerSnapshot>; 5] = [None; 5];
         let mut def_snaps: [Option<&CompiledPlayerSnapshot>; 5] = [None; 5];
@@ -381,12 +353,12 @@ impl SimulationEngine {
         let plan = &self.state.defense_plans[def_idx];
         let should_reset = self
             .defenses
-            .index_of(&plan.gameplan_id)
+            .index_of(&plan.gameplan_id())
             .map(|i| &self.defenses.0[i])
             .is_some_and(|gp| {
                 gp.base_scheme == 1
                     || gp.hide_on_weakest_shooter
-                    || plan.adaptive_coverage.active_coverage == PnrCoverageKind::Switch
+                    || plan.adaptive_coverage().active_coverage == PnrCoverageKind::Switch
                     || gp
                         .pnr_rules
                         .iter()
@@ -414,13 +386,13 @@ impl SimulationEngine {
                 .get(rank)
                 .is_some_and(|pl| pl.attributes[AttrIdx::ThreePoint] >= 78)
         });
-        let gameplan_id = self.state.defense_plans[def_idx].gameplan_id;
+        let gameplan_id = self.state.defense_plans[def_idx].gameplan_id();
         if let Some(gp) = self
             .defenses
             .index_of(&gameplan_id)
             .map(|i| &self.defenses.0[i])
         {
-            let current = self.state.defense_plans[def_idx].adaptive_coverage;
+            let current = self.state.defense_plans[def_idx].adaptive_coverage();
             let observation = decision::CoverageObservation {
                 team: self.team_policy_observation(def_idx),
                 current,
@@ -503,7 +475,7 @@ impl SimulationEngine {
                     }
                 }
             }
-            self.state.defense_plans[def_idx].adaptive_coverage = next;
+            self.state.defense_plans[def_idx].set_adaptive_coverage(next);
         }
         self.reset_def_matchups(def_idx);
     }
@@ -519,16 +491,16 @@ impl SimulationEngine {
     ) {
         let plan = &mut self.state.defense_plans[team_idx];
         if let PatchField::Set(id) = gameplan_id {
-            plan.gameplan_id = id;
+            plan.set_gameplan_id(id);
         }
         match protect_targets {
-            PatchField::Clear => plan.protect_targets = InlinePlayerList::default(),
-            PatchField::Set(l) => plan.protect_targets = l,
+            PatchField::Clear => plan.set_protect_targets(InlinePlayerList::default()),
+            PatchField::Set(l) => plan.set_protect_targets(l),
             PatchField::Keep => {}
         }
         match pnr_rule_override {
-            PatchField::Clear => plan.pnr_rule_override = None,
-            PatchField::Set(id) => plan.pnr_rule_override = Some(id),
+            PatchField::Clear => plan.set_pnr_rule_override(None),
+            PatchField::Set(id) => plan.set_pnr_rule_override(Some(id)),
             PatchField::Keep => {}
         }
         match matchup_override {
@@ -542,12 +514,12 @@ impl SimulationEngine {
                     .iter()
                     .position(|&r| r == attacker && r != ROSTER_IDX_NONE);
                 if let (Some(d), Some(o)) = (d, o) {
-                    Self::assign_matchup_pair(&mut plan.matchups, d, o);
-                    plan.manual_matchup_lock = [defender, attacker];
+                    Self::assign_matchup_pair(plan.matchups_mut(), d, o);
+                    plan.set_manual_matchup_lock([defender, attacker]);
                 }
             }
             PatchField::Clear => {
-                plan.manual_matchup_lock = [ROSTER_IDX_NONE; 2];
+                plan.set_manual_matchup_lock([ROSTER_IDX_NONE; 2]);
                 self.assign_team_matchups_for_defense(team_idx);
             }
             PatchField::Keep => {}
@@ -557,15 +529,15 @@ impl SimulationEngine {
     /// 审计用：当前生效的 PnR 掩护防守覆盖
     pub(super) fn audit_defensive_coverage(&self, defense: usize) -> PnrCoverageKind {
         let plan = &self.state.defense_plans[defense];
-        let adaptive = &plan.adaptive_coverage;
+        let adaptive = plan.adaptive_coverage();
         if adaptive.escalated {
             return adaptive.active_coverage;
         }
         let gameplan = self
             .defenses
-            .index_of(&plan.gameplan_id)
+            .index_of(&plan.gameplan_id())
             .map(|i| &self.defenses.0[i]);
-        if let (Some(gameplan), Some(rule_id)) = (gameplan, plan.pnr_rule_override) {
+        if let (Some(gameplan), Some(rule_id)) = (gameplan, plan.pnr_rule_override()) {
             if let Some(rule) = gameplan
                 .pnr_rules
                 .iter()
@@ -706,7 +678,7 @@ impl SimulationEngine {
         match adjustment.adjustment {
             OpponentAdjustmentV2::MismatchHunt => {
                 // The opponent's weakest perimeter shooter by three-point rating.
-                let Some(weakest) = (0..5)
+                let weakest = (0..5)
                     .filter(|&pos| off_lineup[pos] != ROSTER_IDX_NONE)
                     .min_by(|&a, &b| {
                         let ra = self.teams[off_idx].players[(off_lineup[a] as usize) % 15]
@@ -716,12 +688,9 @@ impl SimulationEngine {
                             .attributes[AttrIdx::ThreePoint]
                             as i32;
                         ra.cmp(&rb)
-                    })
-                else {
-                    return None;
-                };
+                    })?;
                 // The defense's best point-of-attack defender.
-                let Some(best) = (0..5)
+                let best = (0..5)
                     .filter(|&pos| def_lineup[pos] != ROSTER_IDX_NONE)
                     .max_by(|&a, &b| {
                         let sa = self.teams[def_idx].players[(def_lineup[a] as usize) % 15]
@@ -731,10 +700,7 @@ impl SimulationEngine {
                             .functional
                             .scores[6];
                         sa.total_cmp(&sb)
-                    })
-                else {
-                    return None;
-                };
+                    })?;
                 if weakest == handler_pos_idx {
                     return None;
                 }
@@ -754,7 +720,7 @@ impl SimulationEngine {
             OpponentAdjustmentV2::PerOppSag => {
                 // The defense's weakest perimeter defender sags off onto the
                 // opponent's weakest shooter.
-                let Some(weakest) = (0..5)
+                let weakest = (0..5)
                     .filter(|&pos| off_lineup[pos] != ROSTER_IDX_NONE)
                     .min_by(|&a, &b| {
                         let ra = self.teams[off_idx].players[(off_lineup[a] as usize) % 15]
@@ -764,14 +730,11 @@ impl SimulationEngine {
                             .attributes[AttrIdx::ThreePoint]
                             as i32;
                         ra.cmp(&rb)
-                    })
-                else {
-                    return None;
-                };
+                    })?;
                 if weakest == handler_pos_idx {
                     return None;
                 }
-                let Some(weakest_guard) = (0..5)
+                let weakest_guard = (0..5)
                     .filter(|&pos| def_lineup[pos] != ROSTER_IDX_NONE)
                     .min_by(|&a, &b| {
                         let sa = self.teams[def_idx].players[(def_lineup[a] as usize) % 15]
@@ -781,10 +744,7 @@ impl SimulationEngine {
                             .attributes[AttrIdx::PerimeterDefense]
                             as i32;
                         sa.cmp(&sb)
-                    })
-                else {
-                    return None;
-                };
+                    })?;
                 let current_guard = (0..5)
                     .find(|&dp| matchups[dp] as usize == weakest)
                     .unwrap_or(weakest_guard);
@@ -806,14 +766,11 @@ impl SimulationEngine {
             OpponentAdjustmentV2::HackTarget => {
                 // The foul target is the opponent's primary scorer; the defense
                 // keeps its strongest defender on that attacker.
-                let Some(target) = adjustment
+                let target = adjustment
                     .target
                     .map(usize::from)
-                    .filter(|&target| target < 5 && off_lineup[target] != ROSTER_IDX_NONE)
-                else {
-                    return None;
-                };
-                let Some(best) = (0..5)
+                    .filter(|&target| target < 5 && off_lineup[target] != ROSTER_IDX_NONE)?;
+                let best = (0..5)
                     .filter(|&pos| def_lineup[pos] != ROSTER_IDX_NONE)
                     .max_by(|&a, &b| {
                         let sa = self.teams[def_idx].players[(def_lineup[a] as usize) % 15]
@@ -823,10 +780,7 @@ impl SimulationEngine {
                             .functional
                             .scores[6];
                         sa.total_cmp(&sb)
-                    })
-                else {
-                    return None;
-                };
+                    })?;
                 let current_guard = (0..5)
                     .find(|&dp| matchups[dp] as usize == target)
                     .unwrap_or(best);
@@ -866,11 +820,11 @@ impl SimulationEngine {
         // A coach's manual matchup lock is a coach instruction and outranks the
         // automatic rotation.
         let [locked_defender, locked_attacker] =
-            self.state.defense_plans[def_idx].manual_matchup_lock;
+            self.state.defense_plans[def_idx].manual_matchup_lock();
         if locked_defender != ROSTER_IDX_NONE || locked_attacker != ROSTER_IDX_NONE {
             return 0;
         }
-        let matchups = self.state.defense_plans[def_idx].matchups;
+        let matchups = self.state.defense_plans[def_idx].matchups();
         let Some(anchor) = (0..5).find(|&dp| matchups[dp] as usize == new_handler_pos) else {
             return 0;
         };
@@ -919,7 +873,7 @@ impl SimulationEngine {
             .filter(|(a, b)| a != b)
             .count() as u8;
         if moved > 0 {
-            self.state.defense_plans[def_idx].matchups = new_matchups;
+            self.state.defense_plans[def_idx].set_matchups(new_matchups);
         }
         moved
     }
@@ -948,7 +902,7 @@ impl SimulationEngine {
     ) -> DefenseCoordination {
         let gp_idx_opt = self
             .defenses
-            .index_of(&self.state.defense_plans[def_idx].gameplan_id);
+            .index_of(&self.state.defense_plans[def_idx].gameplan_id());
 
         let gp_opt = gp_idx_opt.map(|i| &self.defenses.0[i]);
         let gp_base_scheme = gp_opt.map_or(0, |gp| gp.base_scheme);
@@ -957,12 +911,12 @@ impl SimulationEngine {
         } else if let Some(gp) = gp_opt {
             let h_def_pos = (0..5)
                 .find(|&dp| {
-                    self.state.defense_plans[def_idx].matchups[dp] as usize == handler_pos_idx
+                    self.state.defense_plans[def_idx].matchups()[dp] as usize == handler_pos_idx
                 })
                 .unwrap_or(0);
             let scr_pos = active_screener_pos.unwrap_or(4);
             let s_def_pos = (0..5)
-                .find(|&dp| self.state.defense_plans[def_idx].matchups[dp] as usize == scr_pos)
+                .find(|&dp| self.state.defense_plans[def_idx].matchups()[dp] as usize == scr_pos)
                 .unwrap_or(4);
             let h_rank = if handler_r != ROSTER_IDX_NONE {
                 (handler_r as usize).saturating_sub(off_idx * 15)
@@ -1011,10 +965,11 @@ impl SimulationEngine {
                         0.0
                     },
                 };
+                let adaptive_cov = self.state.defense_plans[def_idx].adaptive_coverage();
                 resolve_pnr_coverage(
                     gp,
-                    self.state.defense_plans[def_idx].pnr_rule_override,
-                    &self.state.defense_plans[def_idx].adaptive_coverage,
+                    self.state.defense_plans[def_idx].pnr_rule_override(),
+                    &adaptive_cov,
                     &pctx,
                 )
             } else {
@@ -1026,7 +981,7 @@ impl SimulationEngine {
         let team = self.team_policy_observation(def_idx);
         let active_pnr_cov = if gp_base_scheme == 3
             || self.state.defense_plans[def_idx]
-                .pnr_rule_override
+                .pnr_rule_override()
                 .is_some()
         {
             legacy_coverage
@@ -1064,14 +1019,14 @@ impl SimulationEngine {
             self.transient_def_rule_idx = u16::try_from(rule_index).unwrap_or(0xFFFF);
         }
 
-        let protected_targets = self.state.defense_plans[def_idx].protect_targets;
+        let protected_targets = self.state.defense_plans[def_idx].protect_targets();
         let is_protected = |roster_idx, snapshot: &CompiledPlayerSnapshot| {
             protected_targets.as_slice().contains(&roster_idx)
                 || gp_opt.is_some_and(|plan| is_protected_defender(plan, snapshot))
         };
         // 教练手动对位锁：涉及被锁定防守人或被锁定进攻人的任何换防一律跳过
         let [locked_defender, locked_attacker] =
-            self.state.defense_plans[def_idx].manual_matchup_lock;
+            self.state.defense_plans[def_idx].manual_matchup_lock();
         let locked_def_pos = (locked_defender != ROSTER_IDX_NONE)
             .then(|| {
                 self.state.team_states[def_idx]
@@ -1126,10 +1081,10 @@ impl SimulationEngine {
             {
                 if scr_pos != tgt_pos {
                     let dh_opt = (0..5).find(|&dp| {
-                        self.state.defense_plans[def_idx].matchups[dp] as usize == tgt_pos
+                        self.state.defense_plans[def_idx].matchups()[dp] as usize == tgt_pos
                     });
                     let ds_opt = (0..5).find(|&dp| {
-                        self.state.defense_plans[def_idx].matchups[dp] as usize == scr_pos
+                        self.state.defense_plans[def_idx].matchups()[dp] as usize == scr_pos
                     });
                     if let (Some(dh), Some(ds)) = (dh_opt, ds_opt) {
                         let dhr = self.state.team_states[def_idx].active_lineup_slots[dh];
@@ -1160,7 +1115,7 @@ impl SimulationEngine {
                                 && !protected_targets.as_slice().contains(&dhr)
                                 && !protected_targets.as_slice().contains(&dsr)
                                 && matchup_swap_allowed(
-                                    self.state.defense_plans[def_idx].matchups,
+                                    self.state.defense_plans[def_idx].matchups(),
                                     dh,
                                     ds,
                                 )
@@ -1169,10 +1124,12 @@ impl SimulationEngine {
                                     decision::SwitchCue::ScreenContact,
                                     dh,
                                     ds,
-                                    self.state.defense_plans[def_idx].matchups,
+                                    self.state.defense_plans[def_idx].matchups(),
                                 )
                             {
-                                self.state.defense_plans[def_idx].matchups.swap(dh, ds);
+                                self.state.defense_plans[def_idx]
+                                    .matchups_mut()
+                                    .swap(dh, ds);
                             }
                         }
                     }
@@ -1186,7 +1143,7 @@ impl SimulationEngine {
         let mut low_man_count = 1;
         let mut best_rim_d = 99.0_f64;
         for dp in 0..5 {
-            let opp = (self.state.defense_plans[def_idx].matchups[dp] as usize).min(4);
+            let opp = (self.state.defense_plans[def_idx].matchups()[dp] as usize).min(4);
             if opp == handler_pos_idx || active_screener_pos == Some(opp) {
                 continue;
             }
@@ -1232,10 +1189,10 @@ impl SimulationEngine {
                         );
                         if d_scr_h <= gp.pre_switch_trigger_radius_m && d_scr_h > 1.25 {
                             let dh_opt = (0..5).find(|&dp| {
-                                self.state.defense_plans[def_idx].matchups[dp] as usize == tgt_p
+                                self.state.defense_plans[def_idx].matchups()[dp] as usize == tgt_p
                             });
                             let ds_opt = (0..5).find(|&dp| {
-                                self.state.defense_plans[def_idx].matchups[dp] as usize == scr_p
+                                self.state.defense_plans[def_idx].matchups()[dp] as usize == scr_p
                             });
                             if let (Some(dh), Some(ds)) = (dh_opt, ds_opt) {
                                 let dhr = self.state.team_states[def_idx].active_lineup_slots[dh];
@@ -1257,12 +1214,12 @@ impl SimulationEngine {
                                             if cr != ROSTER_IDX_NONE
                                                 && def_active[cand_dp]
                                                 && matchup_swap_allowed(
-                                                    self.state.defense_plans[def_idx].matchups,
+                                                    self.state.defense_plans[def_idx].matchups(),
                                                     dh,
                                                     cand_dp,
                                                 )
                                                 && matchup_swap_allowed(
-                                                    self.state.defense_plans[def_idx].matchups,
+                                                    self.state.defense_plans[def_idx].matchups(),
                                                     ds,
                                                     cand_dp,
                                                 )
@@ -1289,17 +1246,17 @@ impl SimulationEngine {
                                                 decision::SwitchCue::PreSwitch,
                                                 from,
                                                 adp,
-                                                self.state.defense_plans[def_idx].matchups,
+                                                self.state.defense_plans[def_idx].matchups(),
                                             )
                                         }) {
                                             if is_protected(dsr, ds_snap) {
                                                 self.state.defense_plans[def_idx]
-                                                    .matchups
+                                                    .matchups_mut()
                                                     .swap(ds, adp);
                                                 self.transient_debug_flags[def_idx * 5 + ds] |= 1;
                                             } else {
                                                 self.state.defense_plans[def_idx]
-                                                    .matchups
+                                                    .matchups_mut()
                                                     .swap(dh, adp);
                                                 self.transient_debug_flags[def_idx * 5 + dh] |= 1;
                                             }
@@ -1315,7 +1272,7 @@ impl SimulationEngine {
                     let mut mismatch_dp = None;
                     for dp in 0..5 {
                         let opp_p =
-                            (self.state.defense_plans[def_idx].matchups[dp] as usize).min(4);
+                            (self.state.defense_plans[def_idx].matchups()[dp] as usize).min(4);
                         let dr = self.state.team_states[def_idx].active_lineup_slots[dp];
                         let or = self.state.team_states[off_idx].active_lineup_slots[opp_p];
                         if dr != ROSTER_IDX_NONE && or != ROSTER_IDX_NONE {
@@ -1340,7 +1297,7 @@ impl SimulationEngine {
                                 continue;
                             }
                             let opp_b =
-                                (self.state.defense_plans[def_idx].matchups[bdp] as usize).min(4);
+                                (self.state.defense_plans[def_idx].matchups()[bdp] as usize).min(4);
                             let br = self.state.team_states[def_idx].active_lineup_slots[bdp];
                             if br != ROSTER_IDX_NONE
                                 && opp_b != handler_pos_idx
@@ -1354,7 +1311,7 @@ impl SimulationEngine {
                                     [(br as usize).saturating_sub(def_idx * 15)];
                                 if b_snap.physical.height_cm >= 200.0
                                     && matchup_swap_allowed(
-                                        self.state.defense_plans[def_idx].matchups,
+                                        self.state.defense_plans[def_idx].matchups(),
                                         mdp,
                                         bdp,
                                     )
@@ -1363,10 +1320,12 @@ impl SimulationEngine {
                                         decision::SwitchCue::Scram,
                                         mdp,
                                         bdp,
-                                        self.state.defense_plans[def_idx].matchups,
+                                        self.state.defense_plans[def_idx].matchups(),
                                     )
                                 {
-                                    self.state.defense_plans[def_idx].matchups.swap(mdp, bdp);
+                                    self.state.defense_plans[def_idx]
+                                        .matchups_mut()
+                                        .swap(mdp, bdp);
                                     self.transient_debug_flags[def_idx * 5 + mdp] |= 1 << 1;
                                     self.transient_debug_flags[def_idx * 5 + bdp] |= 1 << 1;
                                     break;
@@ -1378,7 +1337,7 @@ impl SimulationEngine {
                 if gp.peel_switch_enabled && handler_is_driving {
                     if let (Some(h_def_pos), Some(lm)) = (
                         (0..5).find(|&dp| {
-                            self.state.defense_plans[def_idx].matchups[dp] as usize
+                            self.state.defense_plans[def_idx].matchups()[dp] as usize
                                 == handler_pos_idx
                         }),
                         low_man_def_pos,
@@ -1396,7 +1355,7 @@ impl SimulationEngine {
                             && libm::hypot(def_xy[lm].0 - handler_xy.0, def_xy[lm].1 - handler_xy.1)
                                 < 2.25
                             && matchup_swap_allowed(
-                                self.state.defense_plans[def_idx].matchups,
+                                self.state.defense_plans[def_idx].matchups(),
                                 h_def_pos,
                                 lm,
                             )
@@ -1405,11 +1364,11 @@ impl SimulationEngine {
                                 decision::SwitchCue::Peel,
                                 h_def_pos,
                                 lm,
-                                self.state.defense_plans[def_idx].matchups,
+                                self.state.defense_plans[def_idx].matchups(),
                             )
                         {
                             self.state.defense_plans[def_idx]
-                                .matchups
+                                .matchups_mut()
                                 .swap(h_def_pos, lm);
                             self.transient_debug_flags[def_idx * 5 + h_def_pos] |= 1 << 2;
                             self.transient_debug_flags[def_idx * 5 + lm] |= 1 << 2;
@@ -1420,7 +1379,7 @@ impl SimulationEngine {
         }
 
         let on_ball_def_pos = (0..5).find(|&dp| {
-            self.state.defense_plans[def_idx].matchups[dp] as usize == handler_pos_idx
+            self.state.defense_plans[def_idx].matchups()[dp] as usize == handler_pos_idx
                 && def_active[dp]
         });
         let on_ball_def_xy = on_ball_def_pos
@@ -1457,7 +1416,9 @@ impl SimulationEngine {
                 && def_active[dp]
                 && locked_def_pos != Some(dp)
                 && locked_off_pos
-                    != Some(usize::from(self.state.defense_plans[def_idx].matchups[dp]))
+                    != Some(usize::from(
+                        self.state.defense_plans[def_idx].matchups()[dp],
+                    ))
         });
         let mut double_team_def_pos = None;
         if double_on_catch || sideline_press {
@@ -1501,7 +1462,7 @@ impl SimulationEngine {
         let observation = decision::DefenseCoordinationObservation {
             team,
             handler_slot: handler_pos_idx as u8,
-            matchups: self.state.defense_plans[def_idx].matchups,
+            matchups: self.state.defense_plans[def_idx].matchups(),
             double_eligible,
             sag_eligible,
         };
@@ -1567,7 +1528,7 @@ impl SimulationEngine {
                 low_man: low_man_probe,
                 double_team: double_team_probe,
                 zone_roles,
-                matchups: self.state.defense_plans[def_idx].matchups,
+                matchups: self.state.defense_plans[def_idx].matchups(),
             },
             zone_roles,
             plan_index: gp_idx_opt,
@@ -1672,7 +1633,7 @@ impl SimulationEngine {
         {
             return (plan, false);
         }
-        let attack_dir = if def_idx == 1 { 1.0 } else { -1.0 };
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, 1 - def_idx);
         let radius = self.teams[def_idx].players[usize::from(r) % 15]
             .physical
             .collision_radius_m();
@@ -1708,14 +1669,12 @@ impl SimulationEngine {
             }
         }
         let (cx, cy) = Self::tap_out_exit_target(
-            p.x_m,
-            p.y_m,
+            (p.x_m, p.y_m),
             p.vy_m_s,
             radius,
             attack_dir,
             self.geom.half_length_m,
-            self.geom.paint_length_m,
-            self.geom.paint_width_m,
+            (self.geom.paint_length_m, self.geom.paint_width_m),
         );
         let (ex, ey) = self.geom.inbounds_nav_bounds(0.85).clamp(cx, cy);
         ((ex, ey, action, spd_scale.max(0.92), on_ball), true)
@@ -1728,14 +1687,12 @@ impl SimulationEngine {
     /// A travel-time estimate with velocity carry was tried instead and raised the calls from 4 to 9
     /// in the same three diagnostic games, so the plain distance rule is kept.
     pub(super) fn tap_out_exit_target(
-        px: f64,
-        py: f64,
+        (px, py): (f64, f64),
         vy: f64,
         radius: f64,
         attack_dir: f64,
         half_length_m: f64,
-        paint_length_m: f64,
-        paint_width_m: f64,
+        (paint_length_m, paint_width_m): (f64, f64),
     ) -> (f64, f64) {
         let half_w = paint_width_m * 0.5;
         let y_exit = if py + 0.35 * vy >= 0.0 {
@@ -1754,22 +1711,25 @@ impl SimulationEngine {
 
     pub(super) fn compute_defense_kinematic_target(
         &self,
-        off_idx: usize,
-        def_idx: usize,
-        p_pos: usize,
-        r: u8,
-        in_frontcourt: bool,
-        full_press: bool,
-        handler_pos_idx: usize,
-        handler_is_driving: bool,
-        ball_xy: (f64, f64),
-        ball_vel: (f64, f64),
-        active_offball_screen: &[super::OffBallScreen],
-        attack_dir: f64,
-        rim_xy: (f64, f64),
-        coordination: &DefenseCoordination,
-        debug_flags: &mut u8,
-    ) -> (f64, f64, Option<PlayerActionState>, f64, bool) {
+        ctx: DefenseTargetContext<'_>,
+    ) -> DefenseKinematicTarget {
+        let DefenseTargetContext {
+            off_idx,
+            def_idx,
+            p_pos,
+            roster_idx: r,
+            in_frontcourt,
+            full_press,
+            handler_pos_idx,
+            handler_is_driving,
+            ball_xy,
+            ball_vel,
+            active_offball_screen,
+            attack_dir,
+            rim_xy,
+            coordination,
+        } = ctx;
+        let mut debug_flags = 0u8;
         let on_ball_def_xy = coordination.on_ball_def_xy;
         let gp_opt = coordination.plan_index.map(|i| &self.defenses.0[i]);
         let active_pnr_cov = coordination.active_pnr_cov;
@@ -1779,7 +1739,7 @@ impl SimulationEngine {
         let px = self.state.players[r as usize].x_m;
         let py = self.state.players[r as usize].y_m;
         let bounds = self.geom.inbounds_nav_bounds(0.55);
-        let opp_pos = (self.state.defense_plans[def_idx].matchups[p_pos] as usize).min(4);
+        let opp_pos = (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
         let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
         let is_on_ball_def = opp_pos == handler_pos_idx;
         let base_scheme = gp_opt.map_or(0, |g| g.base_scheme);
@@ -1788,12 +1748,13 @@ impl SimulationEngine {
         if !in_frontcourt && !full_press {
             if is_on_ball_def {
                 if (ball_xy.0 * attack_dir) < -1.0 {
-                    return (
+                    return DefenseKinematicTarget::new(
                         attack_dir * 1.8,
                         ball_xy.1.clamp(-3.2, 3.2),
                         None,
                         0.96,
                         true,
+                        debug_flags,
                     );
                 }
             } else if opp_r != ROSTER_IDX_NONE {
@@ -1808,7 +1769,14 @@ impl SimulationEngine {
                 } else {
                     tx_half.min(-0.6)
                 };
-                return (final_tx, my * 0.72, None, 0.88, false);
+                return DefenseKinematicTarget::new(
+                    final_tx,
+                    my * 0.72,
+                    None,
+                    0.88,
+                    false,
+                    debug_flags,
+                );
             }
         }
 
@@ -1867,7 +1835,7 @@ impl SimulationEngine {
                     exit_y
                 };
                 let (x, y) = bounds.clamp(exit.0, exit.1);
-                return (x, y, None, 0.94, false);
+                return DefenseKinematicTarget::new(x, y, None, 0.94, false, debug_flags);
             }
             let (zx, zy) = bounds.clamp(zone_anchor.0, zone_anchor.1);
             let dist_ball_zone = libm::hypot(ball_xy.0 - zx, ball_xy.1 - zy);
@@ -1880,9 +1848,9 @@ impl SimulationEngine {
                     ball_xy.0 + (vx / vn) * cushion,
                     ball_xy.1 + (vy / vn) * cushion,
                 );
-                return (cx, cy, None, 0.92, true);
+                return DefenseKinematicTarget::new(cx, cy, None, 0.92, true, debug_flags);
             }
-            return (zx, zy, None, 0.78, false);
+            return DefenseKinematicTarget::new(zx, zy, None, 0.78, false, debug_flags);
         }
 
         let is_screener_def = active_screener_pos.is_some_and(|sp| opp_pos == sp);
@@ -1891,24 +1859,30 @@ impl SimulationEngine {
         // The configured second defender is a live trap assignment. Place the
         // helper at the ball-handler's opposite hip; do not mutate matchups.
         if coordination.double_team_def_pos == Some(p_pos) {
-            *debug_flags |= 1 << 6;
+            debug_flags |= 1 << 6;
             let side = if ball_xy.1 >= 0.0 { -1.0 } else { 1.0 };
             let (tx, ty) = bounds.clamp(ball_xy.0 + attack_dir * 0.45, ball_xy.1 + side * 0.55);
-            return (tx, ty, Some(PlayerActionState::DefSlide), 0.92, true);
+            return DefenseKinematicTarget::new(
+                tx,
+                ty,
+                Some(PlayerActionState::DefSlide),
+                0.92,
+                true,
+                debug_flags,
+            );
         }
 
         let blitz_engaged = screen_active
             && (active_pnr_cov == PnrCoverageKind::Blitz || base_scheme == 2)
             && is_screener_def;
 
-        let def_slot_u8 = (def_idx * 5 + p_pos) as u8;
         let active_xout = in_frontcourt
             && self.state.xout_timer_ds[def_idx] > 0
-            && self.state.xout_rotator_slot[def_idx] == def_slot_u8;
+            && self.state.xout_rotator_slot[def_idx] == CourtSlot::from_team_pos(def_idx, p_pos);
 
         // Compute base man-to-man / PnR / X-Out coverage assignment target
         let (mut tx, mut ty, mut spd_scale, on_ball_flag) = if active_xout {
-            *debug_flags |= 1 << 4;
+            debug_flags |= 1 << 4;
             let b_side = if ball_xy.1 >= 0.0 { 1.0 } else { -1.0 };
             (
                 rim_xy.0 - attack_dir * 1.35,
@@ -1929,7 +1903,7 @@ impl SimulationEngine {
             }
             (bx, by, 1.0, true)
         } else if blitz_engaged {
-            *debug_flags |= 1 << 6;
+            debug_flags |= 1 << 6;
             // Trap ball-handler on blitz angle opposite on-ball defender
             let trap_y = ball_xy.1 - ball_xy.1.signum() * 0.85;
             (ball_xy.0 + attack_dir * 0.55, trap_y, 0.98, true)
@@ -1996,11 +1970,25 @@ impl SimulationEngine {
                             let vn = libm::hypot(vb_x, vb_y).max(0.2);
                             let (cx, cy) =
                                 bounds.clamp(mx + (vb_x / vn) * 0.85, my + (vb_y / vn) * 0.85);
-                            return (cx, cy, None, 0.90, false);
+                            return DefenseKinematicTarget::new(
+                                cx,
+                                cy,
+                                None,
+                                0.90,
+                                false,
+                                debug_flags,
+                            );
                         } else if opp_snap.attributes[AttrIdx::ThreePoint] < 75 {
                             // Go Under weak shooter toward inside of screen
                             let (cx, cy) = bounds.clamp(s_xy.0 + attack_dir * 0.55, s_xy.1 * 0.65);
-                            return (cx, cy, None, 0.80, false);
+                            return DefenseKinematicTarget::new(
+                                cx,
+                                cy,
+                                None,
+                                0.80,
+                                false,
+                                debug_flags,
+                            );
                         }
                     }
                 }
@@ -2030,8 +2018,15 @@ impl SimulationEngine {
                         roller_xy.0 * 0.60 + (rim_xy.0 - attack_dir * 1.45) * 0.40,
                         roller_xy.1 * 0.55,
                     );
-                    *debug_flags |= 1 << 3;
-                    return (tx_lm, ty_lm, None, 0.90, false);
+                    debug_flags |= 1 << 3;
+                    return DefenseKinematicTarget::new(
+                        tx_lm,
+                        ty_lm,
+                        None,
+                        0.90,
+                        false,
+                        debug_flags,
+                    );
                 }
 
                 let ball_dist_rim = libm::hypot(rim_xy.0 - ball_xy.0, rim_xy.1 - ball_xy.1);
@@ -2043,11 +2038,11 @@ impl SimulationEngine {
                 if opp_snap.attributes[AttrIdx::ThreePoint]
                     < self.teams[def_idx].tactics.sag_off_3pt_threshold
                 {
-                    *debug_flags |= 1 << 5;
+                    debug_flags |= 1 << 5;
                     help_shrink = help_shrink.max(76.0);
                 }
                 if coordination.per_opp_sag_target == Some(opp_pos) {
-                    *debug_flags |= 1 << 5;
+                    debug_flags |= 1 << 5;
                     help_shrink = help_shrink.max(
                         (72.0 + 20.0 * coordination.per_opp_sag_strength.clamp(0.0, 1.0)).min(92.0),
                     );
@@ -2059,14 +2054,16 @@ impl SimulationEngine {
                     help_shrink = help_shrink.max(82.0);
                 }
                 let (_, _, help_xy) = compute_help_triangle(
-                    ball_xy,
-                    on_ball_def_xy,
-                    rim_xy,
-                    (mx, my),
-                    ball_vel,
-                    help_shrink.round() as u8,
-                    opp_snap.attributes[AttrIdx::ThreePoint],
-                    opp_snap.attributes[AttrIdx::CatchAndShoot],
+                    HelpTriangleInput {
+                        ball_xy,
+                        on_def_xy: on_ball_def_xy,
+                        rim_xy,
+                        weak_man_xy: (mx, my),
+                        ball_vel_xy: ball_vel,
+                        help_shrink_level: help_shrink.round() as u8,
+                        weak_shooter_three: opp_snap.attributes[AttrIdx::ThreePoint],
+                        weak_shooter_catch: opp_snap.attributes[AttrIdx::CatchAndShoot],
+                    },
                     &self.geom,
                     &self.tunables,
                 );
@@ -2115,7 +2112,7 @@ impl SimulationEngine {
         // The defensive-three-second tap-out is applied uniformly by `paint_tap_out_override`
         // at the call site, so it also covers the early-return branches above.
         let (cx, cy) = bounds.clamp(tx, ty);
-        (cx, cy, desired_action, spd_scale, on_ball_flag)
+        DefenseKinematicTarget::new(cx, cy, desired_action, spd_scale, on_ball_flag, debug_flags)
     }
 }
 
@@ -2147,14 +2144,12 @@ mod defensive_tap_out_tests {
         // Deep in the lane (11.5 m) the +y edge, 3.3 m away with the momentum, is nearer than the
         // line 3.8 m back, so the defender continues to the edge he is already moving toward.
         let (ex, ey) = SimulationEngine::tap_out_exit_target(
-            11.5,
-            -0.01,
+            (11.5, -0.01),
             3.79,
             RADIUS,
             1.0,
             HALF_LENGTH,
-            PAINT_LENGTH,
-            PAINT_WIDTH,
+            (PAINT_LENGTH, PAINT_WIDTH),
         );
         assert!(
             ey > 0.0,
@@ -2165,14 +2160,12 @@ mod defensive_tap_out_tests {
         // The same crossing closer to the line takes the line exit (2.2 m back) instead: the nearer
         // exit always wins, and it is never the far side of the lane.
         let (ex, ey) = SimulationEngine::tap_out_exit_target(
-            9.88,
-            -0.01,
+            (9.88, -0.01),
             3.79,
             RADIUS,
             1.0,
             HALF_LENGTH,
-            PAINT_LENGTH,
-            PAINT_WIDTH,
+            (PAINT_LENGTH, PAINT_WIDTH),
         );
         assert!(ex < HALF_LENGTH - PAINT_LENGTH && (ey + 0.01).abs() < 1.0e-9);
         assert!(!footprint_in_lane(ex, ey, LANE_EXTEND));
@@ -2181,14 +2174,12 @@ mod defensive_tap_out_tests {
     #[test]
     fn a_slow_defender_near_the_line_steps_back_behind_it() {
         let (ex, ey) = SimulationEngine::tap_out_exit_target(
-            8.9,
-            -0.4,
+            (8.9, -0.4),
             0.1,
             RADIUS,
             1.0,
             HALF_LENGTH,
-            PAINT_LENGTH,
-            PAINT_WIDTH,
+            (PAINT_LENGTH, PAINT_WIDTH),
         );
         let ft_line = HALF_LENGTH - PAINT_LENGTH;
         assert!(
@@ -2204,14 +2195,12 @@ mod defensive_tap_out_tests {
     #[test]
     fn lane_edge_exit_clears_the_lane_by_the_margin() {
         let (ex, ey) = SimulationEngine::tap_out_exit_target(
-            11.5,
-            1.2,
+            (11.5, 1.2),
             0.0,
             RADIUS,
             1.0,
             HALF_LENGTH,
-            PAINT_LENGTH,
-            PAINT_WIDTH,
+            (PAINT_LENGTH, PAINT_WIDTH),
         );
         // Deep in the lane the nearest exit is the +y lane edge (1.2 -> 3.31) not the line (2.8 m back).
         assert!(ey > 0.0 && (ex - 11.5).abs() < 1.0e-9);
@@ -2222,14 +2211,12 @@ mod defensive_tap_out_tests {
     #[test]
     fn the_away_end_mirrors_the_exit() {
         let (ex, _) = SimulationEngine::tap_out_exit_target(
-            -8.9,
-            -0.4,
+            (-8.9, -0.4),
             0.1,
             RADIUS,
             -1.0,
             HALF_LENGTH,
-            PAINT_LENGTH,
-            PAINT_WIDTH,
+            (PAINT_LENGTH, PAINT_WIDTH),
         );
         assert!(
             ex > -(HALF_LENGTH - PAINT_LENGTH),

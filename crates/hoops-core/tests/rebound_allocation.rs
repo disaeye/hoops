@@ -256,7 +256,7 @@ fn crash_count_changes_actor_duties_not_the_free_ball_path_or_control_rule() {
     for (_, owner, event) in outcomes {
         let (roster, team) = event.expect("actual ball control must emit ReboundSecured");
         assert_eq!(usize::from(roster) / 15, usize::from(team));
-        assert_eq!(owner, Some(u8::from(team) * 5 + roster % 5));
+        assert_eq!(owner, Some(team * 5 + roster % 5));
     }
 }
 

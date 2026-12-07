@@ -4,8 +4,7 @@ use crate::decision::{DecisionPoint, TeamSide};
 use crate::model::VecSimSink;
 use std::sync::Arc;
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 fn follow_play_spec() -> MatchInitSpecV2 {
     let mut spec = common::make_init_spec(42);
@@ -55,7 +54,7 @@ fn live_engine() -> SimulationEngine {
     engine.state.ball.position_m = [12.0, 2.6, 1.2];
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+    engine.state.slot_bindings[0] = RoleBindings::identity();
     engine
 }
 
@@ -128,8 +127,7 @@ fn accepted_follow_play_has_a_specific_target_and_continues_that_task() {
             1,
             4,
             engine.state.team_states[0].active_lineup_slots[4],
-            ox,
-            oy,
+            (ox, oy),
             crate::rules::attack_direction(engine.state.quarter, 0),
         )
         .unwrap();
@@ -204,8 +202,7 @@ fn accepted_follow_play_has_a_specific_target_and_continues_that_task() {
             1,
             4,
             owner,
-            ox,
-            oy,
+            (ox, oy),
             crate::rules::attack_direction(resumed.state.quarter, 0),
         )
         .unwrap();
@@ -236,8 +233,7 @@ fn accepted_follow_play_has_a_specific_target_and_continues_that_task() {
             1,
             4,
             owner,
-            ox,
-            oy,
+            (ox, oy),
             crate::rules::attack_direction(interrupted.state.quarter, 0),
         )
         .unwrap();

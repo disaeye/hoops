@@ -1,4 +1,4 @@
-use crate::wire_schema_v1::*;
+use crate::{config_ir::*, enums::*, state::*, tunables::*};
 
 /// Dual-layer stamina step update on live-clock ticks (`game_clock_running` advancing) (§4.2).
 pub fn update_stamina_live_tick(
@@ -346,8 +346,8 @@ pub fn check_lineup_constraints(
                 };
                 required[tier] = true;
             }
-            for tier in 0..5 {
-                if required[tier]
+            for (tier, &is_required) in required.iter().enumerate() {
+                if is_required
                     && !lineup.iter().any(|&roster| {
                         roster != ROSTER_IDX_NONE as usize
                             && roster < 30
@@ -402,24 +402,44 @@ pub fn upcoming_offense_side(state: &GameState) -> Option<CommandSide> {
     }
 }
 
+/// Context inputs for dead-ball rotation planning in [`plan_ai_substitutions`].
+pub struct SubstitutionPlanContext<'a> {
+    pub team_side: CommandSide,
+    /// Roster slice offset: `0` for Home (`0..15`), `15` for Away (`15..30`).
+    pub team_offset: usize,
+    pub team_snap: &'a CompiledTeamSnapshot,
+    pub team_state: &'a TeamRuntimeState,
+    pub opp_score: u16,
+    pub players: &'a [PlayerRuntimeState; 30],
+    pub quarter: u8,
+    pub game_clock_ds: u16,
+    pub ruleset: &'a RuleSet,
+    pub tunables: &'a EngineTunables,
+    pub canonical_team_id: u8,
+    pub defense_strategy: Option<&'a CompiledTeamDefenseStrategyV2>,
+    pub opponent: Option<(&'a CompiledTeamSnapshot, [u8; 5])>,
+    pub upcoming_offense: Option<CommandSide>,
+}
+
 /// Fills a fixed-capacity [`SubstitutionPlan`]; no heap allocation occurs on
 /// this path so the dead-ball rotation planner stays allocation-free.
-pub fn plan_ai_substitutions(
-    team_side: CommandSide,
-    team_offset: usize, // 0 for Home (0..15), 15 for Away (15..30)
-    team_snap: &CompiledTeamSnapshot,
-    team_state: &TeamRuntimeState,
-    opp_score: u16,
-    players: &[PlayerRuntimeState; 30],
-    quarter: u8,
-    game_clock_ds: u16,
-    ruleset: &RuleSet,
-    tunables: &EngineTunables,
-    canonical_team_id: u8,
-    defense_strategy: Option<&CompiledTeamDefenseStrategyV2>,
-    opponent: Option<(&CompiledTeamSnapshot, [u8; 5])>,
-    upcoming_offense: Option<CommandSide>,
-) -> SubstitutionPlan {
+pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionPlan {
+    let &SubstitutionPlanContext {
+        team_side,
+        team_offset,
+        team_snap,
+        team_state,
+        opp_score,
+        players,
+        quarter,
+        game_clock_ds,
+        ruleset,
+        tunables,
+        canonical_team_id,
+        defense_strategy,
+        opponent,
+        upcoming_offense,
+    } = ctx;
     let mut subs = SubstitutionPlan::default();
     let roster_len = team_snap.players.len().min(15);
     let score_diff = (team_state.score_on_court as i32) - (opp_score as i32);
@@ -894,18 +914,33 @@ pub fn plan_ai_substitutions(
     subs
 }
 
+/// Clock and game-situation inputs for [`update_clutch_coaching_flags`].
+pub struct ClutchCoachingContext<'a> {
+    pub opp_score: u16,
+    pub opp_in_bonus_on_next_foul: bool,
+    pub quarter: u8,
+    pub game_clock_ds: u16,
+    pub shot_clock_ds: Option<u16>,
+    pub policy: IntentionalFoulPolicy,
+    pub foul_up_three_policy: FoulUpThreePolicy,
+    pub tunables: &'a EngineTunables,
+}
+
 /// Update clutch intentional foul & foul-up-3 coaching flags (§9).
 pub fn update_clutch_coaching_flags(
     team_state: &mut TeamRuntimeState,
-    opp_score: u16,
-    opp_in_bonus_on_next_foul: bool,
-    quarter: u8,
-    game_clock_ds: u16,
-    shot_clock_ds: Option<u16>,
-    policy: IntentionalFoulPolicy,
-    foul_up_three_policy: FoulUpThreePolicy,
-    tunables: &EngineTunables,
+    ctx: ClutchCoachingContext<'_>,
 ) -> bool {
+    let ClutchCoachingContext {
+        opp_score,
+        opp_in_bonus_on_next_foul,
+        quarter,
+        game_clock_ds,
+        shot_clock_ds,
+        policy,
+        foul_up_three_policy,
+        tunables,
+    } = ctx;
     let diff = (team_state.score_on_court as i32) - (opp_score as i32);
     let [min_def, max_def] = tunables.coach.intentional_foul_deficit_min_max;
     let margin_ok = shot_clock_ds.is_none_or(|sc| {

@@ -8,6 +8,7 @@ use hoops_core::resolve::{
     weak_hand_finish, ShotEvalInputs, ShotForm, ShotOutcomeProbs,
 };
 use hoops_core::rules::set_clocks_exact_ds;
+use hoops_core::state::CourtSlot;
 use hoops_core::tactics::*;
 use hoops_core::*;
 
@@ -85,7 +86,7 @@ fn test_m2_footwork_action_mask_and_2ply_epv() {
     assert!(acts.contains(&CandidateAction::Shoot));
 
     // Order key stability for deterministic Tie-Breaking
-    let mut sorted = acts.clone();
+    let mut sorted = acts;
     sorted.sort_by_key(|a| a.order_key());
     assert!(sorted
         .windows(2)
@@ -550,38 +551,44 @@ fn test_m2_lambda_help_monotonicity() {
 
     // Three scenarios with strictly increasing help need: A (on-ball in front, perimeter) < B (beaten moderately) < C (deep rim drive beaten)
     let (_, l_a, _) = compute_help_triangle(
-        (7.0, 2.0),
-        (8.2, 2.0),
-        rim_xy,
-        (12.0, -7.0),
-        (0.0, 0.0),
-        75,
-        92,
-        90,
+        HelpTriangleInput {
+            ball_xy: (7.0, 2.0),
+            on_def_xy: (8.2, 2.0),
+            rim_xy,
+            weak_man_xy: (12.0, -7.0),
+            ball_vel_xy: (0.0, 0.0),
+            help_shrink_level: 75,
+            weak_shooter_three: 92,
+            weak_shooter_catch: 90,
+        },
         &geom,
         &tunables,
     );
     let (_, l_b, _) = compute_help_triangle(
-        (9.5, 1.5),
-        (9.0, 2.8),
-        rim_xy,
-        (12.0, -7.0),
-        (4.0, -0.5),
-        75,
-        78,
-        78,
+        HelpTriangleInput {
+            ball_xy: (9.5, 1.5),
+            on_def_xy: (9.0, 2.8),
+            rim_xy,
+            weak_man_xy: (12.0, -7.0),
+            ball_vel_xy: (4.0, -0.5),
+            help_shrink_level: 75,
+            weak_shooter_three: 78,
+            weak_shooter_catch: 78,
+        },
         &geom,
         &tunables,
     );
     let (_, l_c, _) = compute_help_triangle(
-        (11.5, 0.5),
-        (10.0, 2.5),
-        rim_xy,
-        (12.0, -7.0),
-        (6.0, 0.0),
-        75,
-        62,
-        62,
+        HelpTriangleInput {
+            ball_xy: (11.5, 0.5),
+            on_def_xy: (10.0, 2.5),
+            rim_xy,
+            weak_man_xy: (12.0, -7.0),
+            ball_vel_xy: (6.0, 0.0),
+            help_shrink_level: 75,
+            weak_shooter_three: 62,
+            weak_shooter_catch: 62,
+        },
         &geom,
         &tunables,
     );
@@ -2121,7 +2128,7 @@ fn live_closeout_and_shooter_gravity_move_defenders() {
             // Install only the engine-owned execution marker at a committed
             // PreTick. This isolates duties under an accepted X-Out window;
             // it does not claim to test the upstream pass/rotation choice.
-            engine.state.xout_rotator_slot[1] = 7;
+            engine.state.xout_rotator_slot[1] = CourtSlot::try_from_raw(7);
             engine.state.xout_timer_ds[1] = 14;
             let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
             assert!(

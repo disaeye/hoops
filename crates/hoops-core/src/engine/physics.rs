@@ -1,6 +1,7 @@
 // 物理模块：球员竖直运动学（精确抛体与物理着地）、动作计时器、各向异性速度转向、身体朝向惯性、
 // 连续碰撞检测与前置接触力学，以及发球与抢篮板阶段的运动学推进。
 
+use crate::canonical_le_bytes::quantize_mm;
 use crate::decision;
 use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2};
 use crate::physics::projectile::{
@@ -9,7 +10,7 @@ use crate::physics::projectile::{
 use crate::physics::{run_swept_ccd_step, CcdActor, ContactPairs, PlayableBounds};
 use crate::rng::RngBudgetExceeded;
 use crate::rotation::canonical_actor_id;
-use crate::wire_schema_v1::*;
+use crate::{config_ir::*, enums::*, state::*, tunables::*};
 
 use super::SimulationEngine;
 
@@ -318,10 +319,7 @@ impl SimulationEngine {
             p.footwork.pivot_foot =
                 crate::tactics::landing_pivot_foot(p.facing_rad, p.vx_m_s, p.vy_m_s);
             p.footwork.steps_since_gather = 1;
-            if let (Ok((x, _)), Ok((y, _))) = (
-                crate::wire_schema_v1::frames::quantize_mm(p.x_m),
-                crate::wire_schema_v1::frames::quantize_mm(p.y_m),
-            ) {
+            if let (Ok((x, _)), Ok((y, _))) = (quantize_mm(p.x_m), quantize_mm(p.y_m)) {
                 p.footwork.pivot_pos_mm = Some((x, y));
             }
         } else if p.footwork.dribble_status == DribbleStatus::AirborneWithBall
@@ -1071,7 +1069,7 @@ impl SimulationEngine {
 
         for team_idx in 0..2 {
             let is_off = team_idx == off_idx;
-            for p_pos in 0..5 {
+            for (p_pos, &is_crashing) in crash.iter().enumerate() {
                 let slot = team_idx * 5 + p_pos;
                 let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
                 if r == ROSTER_IDX_NONE {
@@ -1082,7 +1080,7 @@ impl SimulationEngine {
                 let mut box_target = ROSTER_IDX_NONE;
                 let (raw_tx, raw_ty) = if during_shot_flight {
                     if is_off {
-                        if crash[p_pos] {
+                        if is_crashing {
                             let side_off = if p_pos % 2 == 1 { -1.6 } else { 1.6 };
                             (rim_xy.0 - attack_dir * 2.1, side_off)
                         } else {
@@ -1563,13 +1561,15 @@ mod footwork_landing_tests {
 
     #[test]
     fn gather_jump_stop_locks_pivot_and_restricts_the_next_actions() {
-        let mut player = PlayerRuntimeState::default();
-        player.z_m = 0.1;
-        player.vz_m_s = -1.0;
+        let mut player = PlayerRuntimeState {
+            z_m: 0.1,
+            vz_m_s: -1.0,
+            action_state: PlayerActionState::ShootJumper,
+            ..PlayerRuntimeState::default()
+        };
         player.footwork.dribble_status = DribbleStatus::AirborneWithBall;
         player.footwork.pivot_foot = PivotFoot::Left;
         player.footwork.steps_since_gather = 1;
-        player.action_state = PlayerActionState::ShootJumper;
         SimulationEngine::on_player_landed(&mut player);
         assert_eq!(player.footwork.dribble_status, DribbleStatus::Gathered);
         assert_eq!(
@@ -1600,9 +1600,11 @@ mod footwork_landing_tests {
 
     #[test]
     fn pivot_lift_landing_before_release_records_travel() {
-        let mut gathered = PlayerRuntimeState::default();
-        gathered.z_m = 0.1;
-        gathered.vz_m_s = -1.0;
+        let mut gathered = PlayerRuntimeState {
+            z_m: 0.1,
+            vz_m_s: -1.0,
+            ..PlayerRuntimeState::default()
+        };
         gathered.footwork.dribble_status = DribbleStatus::Gathered;
         gathered.footwork.pivot_foot = PivotFoot::Left;
         gathered.footwork.steps_since_gather = 1;
@@ -1610,26 +1612,30 @@ mod footwork_landing_tests {
         SimulationEngine::on_player_landed(&mut gathered);
         assert!(!gathered.footwork.foot_touched_down_while_lifted);
 
-        let mut player = PlayerRuntimeState::default();
-        player.z_m = 0.1;
-        player.vz_m_s = -1.0;
+        let mut player = PlayerRuntimeState {
+            z_m: 0.1,
+            vz_m_s: -1.0,
+            action_state: PlayerActionState::Layup,
+            ..PlayerRuntimeState::default()
+        };
         player.footwork.dribble_status = DribbleStatus::AirborneWithBall;
         player.footwork.pivot_foot = PivotFoot::Left;
         player.footwork.pivot_lifted_for_shot_or_pass = true;
-        player.action_state = PlayerActionState::Layup;
         SimulationEngine::on_player_landed(&mut player);
         assert!(player.footwork.foot_touched_down_while_lifted);
         assert!(!crate::tactics::release_clears_pivot_lift(&player.footwork));
 
         // Once the shot/pass has left the hand, a later landing no longer triggers travel.
-        let mut released = PlayerRuntimeState::default();
-        released.z_m = 0.1;
-        released.vz_m_s = -1.0;
+        let mut released = PlayerRuntimeState {
+            z_m: 0.1,
+            vz_m_s: -1.0,
+            action_state: PlayerActionState::Layup,
+            ..PlayerRuntimeState::default()
+        };
         released.footwork.dribble_status = DribbleStatus::AirborneWithBall;
         released.footwork.pivot_foot = PivotFoot::Left;
         released.footwork.pivot_lifted_for_shot_or_pass = true;
         released.footwork.release_tick = Some(9);
-        released.action_state = PlayerActionState::Layup;
         SimulationEngine::on_player_landed(&mut released);
         assert!(!released.footwork.foot_touched_down_while_lifted);
         assert!(crate::tactics::release_clears_pivot_lift(

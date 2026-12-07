@@ -3,9 +3,15 @@
 #[cfg(test)]
 extern crate self as hoops_core;
 
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+pub(crate) mod test_common;
+
 pub mod canonical_le_bytes;
 pub mod commands;
+pub mod config_ir;
 pub mod decision;
+pub mod defense_plan;
 pub mod engine;
 pub mod enums;
 pub mod events;

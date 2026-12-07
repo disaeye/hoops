@@ -3,6 +3,7 @@ mod common;
 use common::make_init_spec_with_ruleset;
 use hoops_core::physics::*;
 use hoops_core::rules::*;
+use hoops_core::state::CourtSlot;
 use hoops_core::*;
 
 #[test]
@@ -693,8 +694,8 @@ fn backcourt_clock_runs_during_pass_flight() {
     set_clocks_exact_ds(&mut engine.state, 4000, Some(160));
     engine.state.ball.position_m = [-5.0, -3.0, 1.35];
     engine.state.ball.pass_ctx = Some(PassFlightContext {
-        passer_slot: 0,
-        target_slot: 1,
+        passer_slot: CourtSlot::new_checked(0),
+        target_slot: CourtSlot::new_checked(1),
         pass_kind: 0,
         is_extra_pass: false,
         ticks_elapsed: 0,
@@ -1125,7 +1126,7 @@ fn test_oob_and_backcourt_and_5s_inbound_rules() {
     let mut eng_5s = SimulationEngine::new(&spec_5s, &mut sink_5s).unwrap();
     eng_5s.state.game_phase = GamePhase::InboundSetup;
     eng_5s.state.game_clock_ds = 6000;
-    eng_5s.state.game_clock_rem_10us = 600_000_00;
+    eng_5s.state.game_clock_rem_10us = 60_000_000;
     eng_5s.state.inbound_context = Some(InboundContext {
         side: CommandSide::Home,
         spot: InboundSpot::FrontcourtSideline28ft,
@@ -1319,7 +1320,7 @@ fn foul_commit_substitutes_sixth_fouled_player_before_enqueuing_free_throws() {
         .expect("bonus FT series");
     assert_eq!(series.shooter_roster_idx, shooter);
     assert_eq!(series.total_shots, 2);
-    assert!(engine.state.ft_series_queue.is_empty() == false);
+    assert!(!engine.state.ft_series_queue.is_empty());
 
     let foul_seq = sink.events.iter().find_map(|event| matches!(
         event.payload,
@@ -3272,11 +3273,9 @@ fn shooting_motion_contact_is_called_as_a_shooting_foul_and_continues_the_shot()
                     .ball
                     .shot_ctx
                     .as_ref()
-                    .and_then(|shot| shot.deferred_foul_call.clone())
+                    .and_then(|shot| shot.deferred_foul_call)
             });
-        let Some(deferred) = foul else {
-            return None;
-        };
+        let deferred = foul?;
         assert_eq!(
             deferred.call.rule_code,
             RuleCode::FOUL_SHOOTING,
@@ -3675,10 +3674,8 @@ fn routine_passes_do_not_turn_into_out_of_bounds_turnovers() {
             GameRecordEventPayload::PassReleased { .. } => passes += 1,
             GameRecordEventPayload::TurnoverCommitted {
                 turnover_rule_code, ..
-            } => {
-                if *turnover_rule_code == RuleCode::VIO_OOB as u16 {
-                    oob_turnovers += 1;
-                }
+            } if *turnover_rule_code == RuleCode::VIO_OOB as u16 => {
+                oob_turnovers += 1;
             }
             _ => {}
         }
@@ -3914,8 +3911,8 @@ fn backcourt_to_frontcourt_pass_grazing_midcourt_does_not_flip_frontcourt_before
     }
     engine.state.ball.position_m = [-0.53, 0.0, 1.25];
     engine.state.ball.pass_ctx = Some(PassFlightContext {
-        passer_slot: 0,
-        target_slot: 1,
+        passer_slot: CourtSlot::new_checked(0),
+        target_slot: CourtSlot::new_checked(1),
         pass_kind: 0,
         is_extra_pass: false,
         will_bobble: false,

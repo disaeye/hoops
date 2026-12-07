@@ -2,8 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::perception::{read_finite, write_finite, PlayerObservation};
-use crate::{CanonicalLeBytes, CanonicalReader, DecodeError};
+use crate::perception::PlayerObservation;
 
 pub const MIN_COMMIT_TICKS: u8 = 5;
 pub const MAX_COMMIT_TICKS: u8 = 25;
@@ -36,56 +35,6 @@ impl OffBallRoute {
     }
 }
 
-impl CanonicalLeBytes for OffBallRoute {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        let (tag, anchor) = match *self {
-            Self::Hold => (0, None),
-            Self::Space { anchor_m } => (1, Some(anchor_m)),
-            Self::Cut { anchor_m } => (2, Some(anchor_m)),
-            Self::ApproachScreen { anchor_m } => (3, Some(anchor_m)),
-            Self::RollToRim => (4, None),
-            Self::ShortRoll => (5, None),
-            Self::PopOut => (6, None),
-            Self::Slip => (7, None),
-            Self::GortatRoute => (8, None),
-            Self::CustomSpot { anchor_m } => (9, Some(anchor_m)),
-        };
-        out.push(tag);
-        if let Some(anchor) = anchor {
-            write_finite(anchor, out);
-        }
-    }
-
-    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(match r.read_u8()? {
-            0 => Self::Hold,
-            1 => Self::Space {
-                anchor_m: read_finite(r)?,
-            },
-            2 => Self::Cut {
-                anchor_m: read_finite(r)?,
-            },
-            3 => Self::ApproachScreen {
-                anchor_m: read_finite(r)?,
-            },
-            4 => Self::RollToRim,
-            5 => Self::ShortRoll,
-            6 => Self::PopOut,
-            7 => Self::Slip,
-            8 => Self::GortatRoute,
-            9 => Self::CustomSpot {
-                anchor_m: read_finite(r)?,
-            },
-            value => {
-                return Err(DecodeError::InvalidEnumValue {
-                    field: "off-ball route",
-                    value: value.into(),
-                })
-            }
-        })
-    }
-}
-
 /// A request for an already supported atomic interaction. The kernel alone
 /// checks eligibility and executes it; this type is not an action-state write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +55,26 @@ pub struct ActiveMoveIntent {
     /// Exclusive; acceptance on T with a five-tick commitment lasts through T+4.
     pub until_tick: u32,
     instruction_sent_tick: Option<u32>,
+}
+
+impl ActiveMoveIntent {
+    pub(crate) fn instruction_sent_tick(&self) -> Option<u32> {
+        self.instruction_sent_tick
+    }
+
+    pub(crate) fn from_parts(
+        route: OffBallRoute,
+        accepted_at_tick: u32,
+        until_tick: u32,
+        instruction_sent_tick: Option<u32>,
+    ) -> Self {
+        Self {
+            route,
+            accepted_at_tick,
+            until_tick,
+            instruction_sent_tick,
+        }
+    }
 }
 
 /// Judge from an official stoppage that the actor can hear or see, not a
@@ -131,34 +100,10 @@ pub struct MoveCommitment {
     active: Option<ActiveMoveIntent>,
 }
 
-impl CanonicalLeBytes for MoveCommitment {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.active
-            .map(|a| {
-                (
-                    a.route,
-                    a.accepted_at_tick,
-                    a.until_tick,
-                    a.instruction_sent_tick,
-                )
-            })
-            .write_canonical_le(out);
-    }
-
-    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        let active = Option::<(OffBallRoute, u32, u32, Option<u32>)>::read_canonical_le(r)?.map(
-            |(route, accepted_at_tick, until_tick, instruction_sent_tick)| ActiveMoveIntent {
-                route,
-                accepted_at_tick,
-                until_tick,
-                instruction_sent_tick,
-            },
-        );
-        Ok(Self { active })
-    }
-}
-
 impl MoveCommitment {
+    pub(crate) fn from_active(active: Option<ActiveMoveIntent>) -> Self {
+        Self { active }
+    }
     pub(crate) fn valid_at(&self, completed_tick: u32) -> bool {
         self.active.is_none_or(|a| {
             a.accepted_at_tick <= completed_tick

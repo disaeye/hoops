@@ -311,8 +311,8 @@ impl CanonicalLeBytes for BoundedDedupWindow32 {
             });
         }
         let mut entries = [None; 32];
-        for i in 0..(len as usize) {
-            entries[i] = Option::<DedupEntry>::read_canonical_le(reader)?;
+        for slot in entries.iter_mut().take(len as usize) {
+            *slot = Option::<DedupEntry>::read_canonical_le(reader)?;
         }
         Ok(Self { head, len, entries })
     }

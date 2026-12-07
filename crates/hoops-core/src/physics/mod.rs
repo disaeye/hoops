@@ -1,7 +1,7 @@
 use crate::model::{
     AuditGroundTruthRecord, CcdSubSegment, BALL_RADIUS_M, GRAVITY_M_S2, RIM_RADIUS_M,
 };
-use crate::wire_schema_v1::*;
+use crate::{config_ir::*, enums::*};
 
 pub mod pass;
 pub mod projectile;

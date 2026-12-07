@@ -11,8 +11,7 @@ use std::sync::{
     Arc,
 };
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 const ALTERNATE: SetPieceRoles = SetPieceRoles {
     initiator: 2,

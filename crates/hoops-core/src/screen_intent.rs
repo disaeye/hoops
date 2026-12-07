@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::intent::{InteractionIntent, OffBallRoute};
-use crate::perception::{read_finite, write_finite, AssignedRole, PlayerObservation};
-use crate::{CanonicalLeBytes, CanonicalReader, DecodeError};
+use crate::perception::{AssignedRole, PlayerObservation};
 
 const PLANT_RADIUS_M: f64 = 0.55;
 const PLANT_SPEED_M_S: f64 = 0.75;
@@ -47,79 +46,25 @@ pub struct ScreenProgress {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-struct ActiveScreen {
-    roster: u8,
-    sent_tick: u32,
-    anchor_m: [f64; 2],
-    beneficiary: u8,
-    stage: ScreenStage,
-    last_tick: Option<u32>,
-    last_visible_distance: Option<f64>,
-    release_route: Option<OffBallRoute>,
-}
-
-impl CanonicalLeBytes for ScreenProgress {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.active.is_some().write_canonical_le(out);
-        if let Some(screen) = self.active {
-            screen.roster.write_canonical_le(out);
-            screen.sent_tick.write_canonical_le(out);
-            write_finite(screen.anchor_m, out);
-            screen.beneficiary.write_canonical_le(out);
-            out.push(match screen.stage {
-                ScreenStage::Approaching => 0,
-                ScreenStage::Planted => 1,
-                ScreenStage::Engaged => 2,
-                ScreenStage::Released => 3,
-            });
-            screen.last_tick.write_canonical_le(out);
-            screen
-                .last_visible_distance
-                .map(f64::to_bits)
-                .write_canonical_le(out);
-            screen.release_route.write_canonical_le(out);
-        }
-    }
-
-    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        if !bool::read_canonical_le(r)? {
-            return Ok(Self::default());
-        }
-        let roster = u8::read_canonical_le(r)?;
-        let sent_tick = u32::read_canonical_le(r)?;
-        let anchor_m = read_finite(r)?;
-        let beneficiary = u8::read_canonical_le(r)?;
-        let stage = match r.read_u8()? {
-            0 => ScreenStage::Approaching,
-            1 => ScreenStage::Planted,
-            2 => ScreenStage::Engaged,
-            3 => ScreenStage::Released,
-            value => {
-                return Err(DecodeError::InvalidEnumValue {
-                    field: "screen stage",
-                    value: value.into(),
-                })
-            }
-        };
-        let last_tick = Option::<u32>::read_canonical_le(r)?;
-        let last_visible_distance = Option::<u64>::read_canonical_le(r)?.map(f64::from_bits);
-        let release_route = Option::<OffBallRoute>::read_canonical_le(r)?;
-        Ok(Self {
-            active: Some(ActiveScreen {
-                roster,
-                sent_tick,
-                anchor_m,
-                beneficiary,
-                stage,
-                last_tick,
-                last_visible_distance,
-                release_route,
-            }),
-        })
-    }
+pub(crate) struct ActiveScreen {
+    pub(crate) roster: u8,
+    pub(crate) sent_tick: u32,
+    pub(crate) anchor_m: [f64; 2],
+    pub(crate) beneficiary: u8,
+    pub(crate) stage: ScreenStage,
+    pub(crate) last_tick: Option<u32>,
+    pub(crate) last_visible_distance: Option<f64>,
+    pub(crate) release_route: Option<OffBallRoute>,
 }
 
 impl ScreenProgress {
+    pub(crate) fn active(&self) -> Option<ActiveScreen> {
+        self.active
+    }
+
+    pub(crate) fn from_active(active: Option<ActiveScreen>) -> Self {
+        Self { active }
+    }
     pub(crate) fn valid_at(&self, roster: u8, completed_tick: u32) -> bool {
         self.active.is_none_or(|screen| {
             screen.roster == roster

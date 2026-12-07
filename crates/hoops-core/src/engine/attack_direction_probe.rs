@@ -3,8 +3,7 @@ use super::*;
 use crate::model::VecSimSink;
 use crate::slice::ReplayBoundary;
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 fn spec(ruleset: RuleSet) -> MatchInitSpecV2 {
     let mut spec = common::make_init_spec_with_ruleset(42, ruleset, "h", "a", 12);
@@ -126,8 +125,8 @@ fn assert_period_direction(ruleset: RuleSet, quarter: u8) {
     let catcher = engine.state.ball.owner_slot.expect("receiver took control");
     assert_eq!(usize::from(catcher) / 5, team_idx);
     if nba {
-        assert_eq!(
-            engine.state.ball_in_frontcourt, false,
+        assert!(
+            !engine.state.ball_in_frontcourt,
             "Q{quarter}: the baseline catch is in the inbounding team's backcourt"
         );
     }
@@ -208,10 +207,11 @@ fn overtime_keeps_the_second_half_baskets() {
                 engine.state.ball.ball_state,
                 BallState::Held | BallState::Dribble
             )
-            && engine.state.ball.owner_slot.is_some()
         {
-            controlled = Some(engine.state.ball.owner_slot.unwrap());
-            break;
+            if let Some(owner) = engine.state.ball.owner_slot {
+                controlled = Some(owner);
+                break;
+            }
         }
     }
     let owner = controlled.expect("an overtime team took control");

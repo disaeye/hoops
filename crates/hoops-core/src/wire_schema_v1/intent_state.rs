@@ -6,11 +6,16 @@
 //! exactly as they did before intent state had a home.
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 use crate::decision::SetPieceRoles;
-use crate::engine::checkpoint_strict;
 use crate::engine::offense::SwitchIsoState;
+use crate::engine::strict_policy::{StrictActorState, StrictPolicyState};
 use crate::engine::HoldCommitment;
+use crate::intent::{ActiveMoveIntent, MoveCommitment, OffBallRoute};
 use crate::intent_state::{DecisionOwner, SelfCoachFrameSidecar};
 use crate::model::FollowPlayTarget;
+use crate::perception::{
+    roster_side, AssignedRole, BallCue, BodyCue, CoachInstruction, PlayerCue, PlayerMemory, Seen,
+};
+use crate::screen_intent::{ActiveScreen, ScreenProgress, ScreenStage};
 use crate::CommandSide;
 
 /// Tag of the intent block appended to a checkpoint snapshot.
@@ -43,7 +48,7 @@ impl CanonicalLeBytes for EngineIntentState {
         self.inbound_roles
             .map(|(side, lineup, roles)| (side, lineup, roles.initiator, roles.receiver))
             .write_canonical_le(out);
-        checkpoint_strict::write_opt(&self.strict_policy, out);
+        write_strict_policy_opt(&self.strict_policy, out);
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
@@ -83,7 +88,7 @@ impl CanonicalLeBytes for EngineIntentState {
                     },
                 )
             });
-        let strict_policy = checkpoint_strict::read_opt(reader)?;
+        let strict_policy = read_strict_policy_opt(reader)?;
         Ok(Self {
             switch_iso,
             loose_pass_target,
@@ -182,4 +187,353 @@ pub(crate) fn read_follow_play_carry(
                 );
     }
     Ok(targets)
+}
+
+const SPS1_TAG: &[u8; 4] = b"SPS1";
+
+fn write_finite<const N: usize>(values: [f64; N], out: &mut Vec<u8>) {
+    values.map(f64::to_bits).write_canonical_le(out);
+}
+
+fn read_finite<const N: usize>(r: &mut CanonicalReader<'_>) -> Result<[f64; N], DecodeError> {
+    let values = <[u64; N]>::read_canonical_le(r)?.map(f64::from_bits);
+    if !values.into_iter().all(f64::is_finite) {
+        return Err(DecodeError::NonFiniteValue);
+    }
+    Ok(values)
+}
+
+impl CanonicalLeBytes for PlayerMemory {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        let (observer, players, ball) = self.parts();
+        observer.write_canonical_le(out);
+        for player in players {
+            player.is_some().write_canonical_le(out);
+            if let Some(Seen { tick, value }) = player {
+                tick.write_canonical_le(out);
+                write_finite(value.position_m, out);
+                write_finite(value.velocity_m_s, out);
+                out.push(match value.body {
+                    BodyCue::Ordinary => 0,
+                    BodyCue::ShotMotion => 1,
+                    BodyCue::PlantedScreen => 2,
+                });
+            }
+        }
+        ball.is_some().write_canonical_le(out);
+        if let Some(Seen { tick, value }) = ball {
+            tick.write_canonical_le(out);
+            write_finite(value.position_m, out);
+            write_finite(value.velocity_m_s, out);
+            value.holder.write_canonical_le(out);
+            value.airborne.write_canonical_le(out);
+        }
+    }
+
+    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let observer = Option::<u8>::read_canonical_le(r)?;
+        let mut players = [None; 30];
+        for (roster, p) in players.iter_mut().enumerate() {
+            if bool::read_canonical_le(r)? {
+                let tick = u32::read_canonical_le(r)?;
+                let position_m = read_finite(r)?;
+                let velocity_m_s = read_finite(r)?;
+                let body = match r.read_u8()? {
+                    0 => BodyCue::Ordinary,
+                    1 => BodyCue::ShotMotion,
+                    2 => BodyCue::PlantedScreen,
+                    value => {
+                        return Err(DecodeError::InvalidEnumValue {
+                            field: "body cue",
+                            value: value.into(),
+                        })
+                    }
+                };
+                let roster = roster as u8;
+                let side = roster_side(roster).expect("fixed roster array");
+                *p = Some(Seen {
+                    tick,
+                    value: PlayerCue {
+                        roster,
+                        side,
+                        position_m,
+                        velocity_m_s,
+                        body,
+                    },
+                });
+            }
+        }
+        let ball = if bool::read_canonical_le(r)? {
+            Some(Seen {
+                tick: u32::read_canonical_le(r)?,
+                value: BallCue {
+                    position_m: read_finite(r)?,
+                    velocity_m_s: read_finite(r)?,
+                    holder: Option::<u8>::read_canonical_le(r)?,
+                    airborne: bool::read_canonical_le(r)?,
+                },
+            })
+        } else {
+            None
+        };
+        Ok(Self::from_parts(observer, players, ball))
+    }
+}
+
+impl CanonicalLeBytes for OffBallRoute {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        let (tag, anchor) = match *self {
+            Self::Hold => (0, None),
+            Self::Space { anchor_m } => (1, Some(anchor_m)),
+            Self::Cut { anchor_m } => (2, Some(anchor_m)),
+            Self::ApproachScreen { anchor_m } => (3, Some(anchor_m)),
+            Self::RollToRim => (4, None),
+            Self::ShortRoll => (5, None),
+            Self::PopOut => (6, None),
+            Self::Slip => (7, None),
+            Self::GortatRoute => (8, None),
+            Self::CustomSpot { anchor_m } => (9, Some(anchor_m)),
+        };
+        out.push(tag);
+        if let Some(anchor) = anchor {
+            write_finite(anchor, out);
+        }
+    }
+
+    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(match r.read_u8()? {
+            0 => Self::Hold,
+            1 => Self::Space {
+                anchor_m: read_finite(r)?,
+            },
+            2 => Self::Cut {
+                anchor_m: read_finite(r)?,
+            },
+            3 => Self::ApproachScreen {
+                anchor_m: read_finite(r)?,
+            },
+            4 => Self::RollToRim,
+            5 => Self::ShortRoll,
+            6 => Self::PopOut,
+            7 => Self::Slip,
+            8 => Self::GortatRoute,
+            9 => Self::CustomSpot {
+                anchor_m: read_finite(r)?,
+            },
+            value => {
+                return Err(DecodeError::InvalidEnumValue {
+                    field: "off-ball route",
+                    value: value.into(),
+                })
+            }
+        })
+    }
+}
+
+impl CanonicalLeBytes for MoveCommitment {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.active()
+            .map(|a| {
+                (
+                    a.route,
+                    a.accepted_at_tick,
+                    a.until_tick,
+                    a.instruction_sent_tick(),
+                )
+            })
+            .write_canonical_le(out);
+    }
+
+    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let active = Option::<(OffBallRoute, u32, u32, Option<u32>)>::read_canonical_le(r)?.map(
+            |(route, accepted_at_tick, until_tick, instruction_sent_tick)| {
+                ActiveMoveIntent::from_parts(
+                    route,
+                    accepted_at_tick,
+                    until_tick,
+                    instruction_sent_tick,
+                )
+            },
+        );
+        Ok(Self::from_active(active))
+    }
+}
+
+impl CanonicalLeBytes for ScreenProgress {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        let active = self.active();
+        active.is_some().write_canonical_le(out);
+        if let Some(screen) = active {
+            screen.roster.write_canonical_le(out);
+            screen.sent_tick.write_canonical_le(out);
+            write_finite(screen.anchor_m, out);
+            screen.beneficiary.write_canonical_le(out);
+            out.push(match screen.stage {
+                ScreenStage::Approaching => 0,
+                ScreenStage::Planted => 1,
+                ScreenStage::Engaged => 2,
+                ScreenStage::Released => 3,
+            });
+            screen.last_tick.write_canonical_le(out);
+            screen
+                .last_visible_distance
+                .map(f64::to_bits)
+                .write_canonical_le(out);
+            screen.release_route.write_canonical_le(out);
+        }
+    }
+
+    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        if !bool::read_canonical_le(r)? {
+            return Ok(Self::default());
+        }
+        let roster = u8::read_canonical_le(r)?;
+        let sent_tick = u32::read_canonical_le(r)?;
+        let anchor_m = read_finite(r)?;
+        let beneficiary = u8::read_canonical_le(r)?;
+        let stage = match r.read_u8()? {
+            0 => ScreenStage::Approaching,
+            1 => ScreenStage::Planted,
+            2 => ScreenStage::Engaged,
+            3 => ScreenStage::Released,
+            value => {
+                return Err(DecodeError::InvalidEnumValue {
+                    field: "screen stage",
+                    value: value.into(),
+                })
+            }
+        };
+        let last_tick = Option::<u32>::read_canonical_le(r)?;
+        let last_visible_distance = Option::<u64>::read_canonical_le(r)?.map(f64::from_bits);
+        let release_route = Option::<OffBallRoute>::read_canonical_le(r)?;
+        Ok(Self::from_active(Some(ActiveScreen {
+            roster,
+            sent_tick,
+            anchor_m,
+            beneficiary,
+            stage,
+            last_tick,
+            last_visible_distance,
+            release_route,
+        })))
+    }
+}
+
+fn invalid_strict_policy() -> DecodeError {
+    DecodeError::InvalidFieldValue {
+        field: "strict policy continuity",
+    }
+}
+
+pub(crate) fn write_strict_policy(state: &StrictPolicyState, out: &mut Vec<u8>) {
+    out.extend_from_slice(SPS1_TAG);
+    let mask = state
+        .actors
+        .iter()
+        .enumerate()
+        .fold(0u32, |mask, (i, a)| mask | (u32::from(a.is_some()) << i));
+    mask.write_canonical_le(out);
+    for actor in state.actors.iter().flatten() {
+        actor.memory.write_canonical_le(out);
+        actor.movement.write_canonical_le(out);
+        actor.screen.write_canonical_le(out);
+        actor.contact_tick.write_canonical_le(out);
+        actor.assignment.is_some().write_canonical_le(out);
+        if let Some(a) = actor.assignment {
+            (a.recipient, a.sent_tick, a.expires_at_tick).write_canonical_le(out);
+            let (tag, anchor_m, beneficiary) = match a.role {
+                AssignedRole::Space { anchor_m } => (0, anchor_m, None),
+                AssignedRole::Screen {
+                    anchor_m,
+                    beneficiary,
+                } => (1, anchor_m, Some(beneficiary)),
+                AssignedRole::Cut { anchor_m } => (2, anchor_m, None),
+            };
+            out.push(tag);
+            write_finite(anchor_m, out);
+            if let Some(beneficiary) = beneficiary {
+                out.push(beneficiary);
+            }
+        }
+    }
+}
+
+/// Write an optional strict state with an explicit presence flag, so the
+/// record is self-delimiting anywhere inside a larger payload (the intent
+/// block is not always the last thing in a slice body).
+pub(crate) fn write_strict_policy_opt(state: &Option<Box<StrictPolicyState>>, out: &mut Vec<u8>) {
+    state.is_some().write_canonical_le(out);
+    if let Some(state) = state {
+        write_strict_policy(state, out);
+    }
+}
+
+pub(crate) fn read_strict_policy_opt(
+    r: &mut CanonicalReader<'_>,
+) -> Result<Option<Box<StrictPolicyState>>, DecodeError> {
+    if bool::read_canonical_le(r)? {
+        read_strict_body(r).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Legacy tail position (slice bodies up to v4): absence is "nothing follows".
+pub(crate) fn read_strict_policy(
+    r: &mut CanonicalReader<'_>,
+) -> Result<Option<Box<StrictPolicyState>>, DecodeError> {
+    if r.remaining() == 0 {
+        return Ok(None);
+    }
+    read_strict_body(r).map(Some)
+}
+
+fn read_strict_body(r: &mut CanonicalReader<'_>) -> Result<Box<StrictPolicyState>, DecodeError> {
+    if r.read_bytes(4)? != SPS1_TAG {
+        return Err(invalid_strict_policy());
+    }
+    let mask = u32::read_canonical_le(r)?;
+    if mask == 0 || mask >> 30 != 0 {
+        return Err(invalid_strict_policy());
+    }
+    let mut state = Box::<StrictPolicyState>::default();
+    for (i, actor) in state.actors.iter_mut().enumerate() {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let memory = PlayerMemory::read_canonical_le(r)?;
+        let movement = MoveCommitment::read_canonical_le(r)?;
+        let screen = ScreenProgress::read_canonical_le(r)?;
+        let contact_tick = Option::<u32>::read_canonical_le(r)?;
+        let assignment = if bool::read_canonical_le(r)? {
+            let (recipient, sent_tick, expires_at_tick) = <(u8, u32, u32)>::read_canonical_le(r)?;
+            let tag = r.read_u8()?;
+            let anchor_m = read_finite(r)?;
+            let role = match tag {
+                0 => AssignedRole::Space { anchor_m },
+                1 => AssignedRole::Screen {
+                    anchor_m,
+                    beneficiary: r.read_u8()?,
+                },
+                2 => AssignedRole::Cut { anchor_m },
+                _ => return Err(invalid_strict_policy()),
+            };
+            Some(CoachInstruction {
+                recipient,
+                sent_tick,
+                expires_at_tick,
+                role,
+            })
+        } else {
+            None
+        };
+        *actor = Some(Box::new(StrictActorState {
+            memory,
+            movement,
+            screen,
+            assignment,
+            contact_tick,
+        }));
+    }
+    Ok(state)
 }

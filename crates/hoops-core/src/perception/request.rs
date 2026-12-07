@@ -58,7 +58,8 @@ pub fn observed_contest(observation: &PlayerObservation) -> Option<ContestReques
     }
     let [x, y, _] = actor.position_m;
     let [own_x, own_y, own_z] = observation.own.position_m;
-    if !(libm::hypot(x - own_x, y - own_y) <= CONTEST_MOTION_RANGE_M) {
+    let dist = libm::hypot(x - own_x, y - own_y);
+    if !dist.is_finite() || dist > CONTEST_MOTION_RANGE_M {
         return None;
     }
     let own_vz = observation.own.velocity_m_s[2];

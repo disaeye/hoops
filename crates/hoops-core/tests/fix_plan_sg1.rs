@@ -3,6 +3,7 @@ mod common;
 
 use common::make_init_spec_with_ruleset;
 use hoops_core::rules::*;
+use hoops_core::state::CourtSlot;
 use hoops_core::*;
 
 // ---------------------------------------------------------------------------
@@ -95,8 +96,8 @@ fn an_unreachable_pass_endpoint_remains_an_unowned_passer_last_touch_scramble() 
     let passer = engine.state.team_states[0].active_lineup_slots[0];
     let receiver = engine.state.team_states[0].active_lineup_slots[1];
     engine.state.ball.pass_ctx = Some(PassFlightContext {
-        passer_slot: 0,
-        target_slot: 1,
+        passer_slot: CourtSlot::new_checked(0),
+        target_slot: CourtSlot::new_checked(1),
         pass_kind: PassKind::Chest as u8,
         is_extra_pass: false,
         ticks_elapsed: 0,

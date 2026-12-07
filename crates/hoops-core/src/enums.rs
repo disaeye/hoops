@@ -583,8 +583,9 @@ impl BallState {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DribbleStatus {
+    #[default]
     None = 0,
     LiveTripleThreat = 1,
     Dribbling = 2,
@@ -606,8 +607,9 @@ impl DribbleStatus {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PivotFoot {
+    #[default]
     Unset = 0,
     Left = 1,
     Right = 2,

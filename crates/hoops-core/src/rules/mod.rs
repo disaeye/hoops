@@ -1,5 +1,5 @@
 use crate::model::{rem_10us_to_ds, SUB_DS_UNITS};
-use crate::wire_schema_v1::*;
+use crate::{config_ir::*, enums::*, state::*};
 
 /// Shot clock reset scenario categories (§3.1 12-scenario matrix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,18 +394,32 @@ pub fn is_team_in_bonus(
                 .is_some_and(|limit| team.l2m_period_fouls.saturating_add(additional) >= limit))
 }
 
+/// Context inputs for [`apply_l2m_inbound_advance`].
+pub struct L2mInboundAdvanceContext<'a> {
+    pub stoppage_sideline_side: CourtSideLine,
+    pub quarter: u8,
+    pub game_clock_ds: u16,
+    pub consecutive_tos: u8,
+    pub had_dribble_or_pass_since_control: bool,
+    pub gained_from_opponent_foul: bool,
+    pub ruleset: &'a RuleSet,
+}
+
 /// Resolve L2M advancement on InboundContext per NBA Rule 5 §VI-g / FIBA Art. 17.2.4 & OBRI 17-16 (§3.1 / §3.3).
 pub fn apply_l2m_inbound_advance(
     inbound: &mut InboundContext,
     advance: AdvanceOption,
-    stoppage_sideline_side: CourtSideLine,
-    quarter: u8,
-    game_clock_ds: u16,
-    consecutive_tos: u8,
-    had_dribble_or_pass_since_control: bool,
-    gained_from_opponent_foul: bool,
-    ruleset: &RuleSet,
+    ctx: L2mInboundAdvanceContext<'_>,
 ) {
+    let L2mInboundAdvanceContext {
+        stoppage_sideline_side,
+        quarter,
+        game_clock_ds,
+        consecutive_tos,
+        had_dribble_or_pass_since_control,
+        gained_from_opponent_foul,
+        ruleset,
+    } = ctx;
     if quarter < 4 || game_clock_ds > 1200 {
         return;
     }
@@ -1206,13 +1220,15 @@ mod p0_rule_boundary_tests {
         apply_l2m_inbound_advance(
             &mut backcourt,
             AdvanceOption::AdvanceTableSide,
-            CourtSideLine::OppositeTableSide,
-            4,
-            1200,
-            1,
-            true,
-            false,
-            &nba,
+            L2mInboundAdvanceContext {
+                stoppage_sideline_side: CourtSideLine::OppositeTableSide,
+                quarter: 4,
+                game_clock_ds: 1200,
+                consecutive_tos: 1,
+                had_dribble_or_pass_since_control: true,
+                gained_from_opponent_foul: false,
+                ruleset: &nba,
+            },
         );
         assert_eq!(
             backcourt, nba_original,
@@ -1222,13 +1238,15 @@ mod p0_rule_boundary_tests {
         apply_l2m_inbound_advance(
             &mut backcourt,
             AdvanceOption::AdvanceOppositeSide,
-            CourtSideLine::OppositeTableSide,
-            4,
-            1200,
-            2,
-            true,
-            false,
-            &nba,
+            L2mInboundAdvanceContext {
+                stoppage_sideline_side: CourtSideLine::OppositeTableSide,
+                quarter: 4,
+                game_clock_ds: 1200,
+                consecutive_tos: 2,
+                had_dribble_or_pass_since_control: true,
+                gained_from_opponent_foul: false,
+                ruleset: &nba,
+            },
         );
         assert_eq!(backcourt.spot, InboundSpot::FrontcourtSideline28ft);
         assert_eq!(backcourt.sideline_side, CourtSideLine::OppositeTableSide);
@@ -1237,13 +1255,15 @@ mod p0_rule_boundary_tests {
         apply_l2m_inbound_advance(
             &mut fiba_stoppage,
             AdvanceOption::AdvanceTableSide,
-            CourtSideLine::OppositeTableSide,
-            4,
-            1200,
-            1,
-            true,
-            true,
-            &fiba,
+            L2mInboundAdvanceContext {
+                stoppage_sideline_side: CourtSideLine::OppositeTableSide,
+                quarter: 4,
+                game_clock_ds: 1200,
+                consecutive_tos: 1,
+                had_dribble_or_pass_since_control: true,
+                gained_from_opponent_foul: true,
+                ruleset: &fiba,
+            },
         );
         assert_eq!(fiba_stoppage.spot, InboundSpot::FibaFrontcourtThrowInLine);
         assert_eq!(
@@ -1260,13 +1280,15 @@ mod p0_rule_boundary_tests {
         apply_l2m_inbound_advance(
             &mut fiba_made_basket,
             AdvanceOption::AdvanceOppositeSide,
-            CourtSideLine::TableSide,
-            4,
-            1200,
-            0,
-            false,
-            false,
-            &fiba,
+            L2mInboundAdvanceContext {
+                stoppage_sideline_side: CourtSideLine::TableSide,
+                quarter: 4,
+                game_clock_ds: 1200,
+                consecutive_tos: 0,
+                had_dribble_or_pass_since_control: false,
+                gained_from_opponent_foul: false,
+                ruleset: &fiba,
+            },
         );
         assert_eq!(
             fiba_made_basket.spot,
@@ -1285,11 +1307,10 @@ mod p0_rule_boundary_tests {
     #[test]
     fn nba_l2m_bonus_uses_l2m_accumulator_only_inside_final_two_minutes() {
         let nba = RuleSet::nba_default();
-        let mut team = TeamRuntimeState::default();
-        // Keep period fouls below the normal threshold so this specifically tests
-        // the NBA two-foul L2M bonus path rather than the ordinary period bonus.
-        team.period_team_fouls = 0;
-        team.l2m_period_fouls = 1;
+        let mut team = TeamRuntimeState {
+            l2m_period_fouls: 1,
+            ..TeamRuntimeState::default()
+        };
         assert!(!is_team_in_bonus(&team, 4, 1201, &nba.fouls, 1));
         assert!(is_team_in_bonus(&team, 4, 1200, &nba.fouls, 1));
         assert!(!is_team_in_bonus(&team, 4, 1200, &nba.fouls, 0));
@@ -1309,10 +1330,12 @@ mod p0_rule_boundary_tests {
     fn made_basket_retention_requires_nba_rule_14_vi_facts() {
         let overturned = RuleCallSnapshot::default();
 
-        let mut defensive_foul = RuleCallSnapshot::default();
-        defensive_foul.rule_code = RuleCode::FOUL_BLOCKING;
-        defensive_foul.basket_made_on_play = true;
-        defensive_foul.foul_occurred_after_shooting_motion_started = true;
+        let mut defensive_foul = RuleCallSnapshot {
+            rule_code: RuleCode::FOUL_BLOCKING,
+            basket_made_on_play: true,
+            foul_occurred_after_shooting_motion_started: true,
+            ..RuleCallSnapshot::default()
+        };
         assert!(nba_rule_14_vi_retains_made_basket(
             &defensive_foul,
             &overturned
@@ -1330,11 +1353,13 @@ mod p0_rule_boundary_tests {
             &overturned
         ));
 
-        let mut simultaneous_oob = RuleCallSnapshot::default();
-        simultaneous_oob.rule_code = RuleCode::VIO_OOB;
-        simultaneous_oob.basket_made_on_play = true;
-        simultaneous_oob.oob_simultaneous_with_made_fg = true;
-        simultaneous_oob.whistle_after_shooting_motion_started = true;
+        let mut simultaneous_oob = RuleCallSnapshot {
+            rule_code: RuleCode::VIO_OOB,
+            basket_made_on_play: true,
+            oob_simultaneous_with_made_fg: true,
+            whistle_after_shooting_motion_started: true,
+            ..RuleCallSnapshot::default()
+        };
         assert!(nba_rule_14_vi_retains_made_basket(
             &simultaneous_oob,
             &overturned

@@ -3,8 +3,7 @@ use super::*;
 use crate::model::VecSimSink;
 use crate::tactics::{evaluate_wp_hold, EndgameWpContext};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 const TARGET_SLOT: u8 = 1;
 
@@ -53,8 +52,7 @@ fn engine() -> SimulationEngine {
     }
     engine.state.players[0].x_m = 0.0;
     engine.state.players[0].y_m = 0.0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
-    engine.state.slot_bindings[1] = [15, 16, 17, 18, 19];
+    engine.state.slot_bindings = [RoleBindings::identity(), RoleBindings::identity()];
     engine.state.ball.position_m = [8.0, 0.0, 1.2];
     engine
 }

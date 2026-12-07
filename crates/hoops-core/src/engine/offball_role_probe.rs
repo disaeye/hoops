@@ -7,8 +7,7 @@ use crate::offball::local_spacing;
 use crate::perception::AssignedRole;
 use std::sync::{Arc, Mutex};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 const SPACE_ROLE: usize = 1;
 const CUT_ROLE: usize = 2;
@@ -107,7 +106,7 @@ fn engine() -> SimulationEngine {
     ];
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+    engine.state.slot_bindings[0] = RoleBindings::identity();
     engine.state.transition_window_ds[0] = 0;
     engine
 }
@@ -144,7 +143,9 @@ fn policies(seen: Seen, proposals: Arc<Mutex<Vec<(u8, OffBallRoute)>>>) -> Match
 
 /// The lineup position bound to a play role: `slot_bindings[role]`.
 fn role_slot(engine: &SimulationEngine, role: usize) -> usize {
-    usize::from(engine.state.slot_bindings[0][role.min(4)])
+    engine.state.slot_bindings[0]
+        .slot_for_role(role)
+        .expect("role assigned")
 }
 
 fn role_roster(engine: &SimulationEngine, role: usize) -> u8 {
@@ -203,9 +204,9 @@ fn each_actor_receives_only_its_own_space_or_cut_and_can_execute_it() {
     }
     let delivered = |roster: u8| {
         seen.iter()
+            .rev()
             .filter(|(r, _)| *r == roster)
-            .filter_map(|(_, instruction)| instruction.map(|i| i.role))
-            .last()
+            .find_map(|(_, instruction)| instruction.map(|i| i.role))
     };
     assert!(matches!(
         delivered(space_roster),
@@ -278,7 +279,7 @@ fn a_phase_handoff_consumes_old_screen_contact_before_resetting_the_counter() {
     engine.state.ball.position_m = [2.0, -4.0, 1.1];
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+    engine.state.slot_bindings[0] = RoleBindings::identity();
     engine.state.transition_window_ds[0] = 0;
     let screener = role_roster(&engine, SPACE_ROLE);
     let handler = role_roster(&engine, 0);

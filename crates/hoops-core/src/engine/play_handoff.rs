@@ -1,8 +1,9 @@
 //! Resolve a scripted handoff from actual control, never from an off-ball anchor.
 use super::SimulationEngine;
+use crate::config_ir::CompiledPlayPhase;
 use crate::decision::{self, DecisionError};
+use crate::enums::{GamePhase, PlayerActionState, ROSTER_IDX_NONE};
 use crate::model::{PlayHandoffAudit, PlayHandoffMode};
-use crate::wire_schema_v1::{CompiledPlayPhase, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
 
 #[derive(Clone, Copy)]
 pub(super) struct HandoffPlan {
@@ -26,7 +27,7 @@ impl SimulationEngine {
             return;
         };
         let binding = self.state.slot_bindings[off];
-        let role = binding.iter().position(|&p| usize::from(p) == slot);
+        let role = binding.role_for_slot(slot);
         let live_screen = self.screen_has_live_handler(off, slot)
             && self.geom.dist_to_rim(
                 self.state.players
@@ -45,11 +46,13 @@ impl SimulationEngine {
                     .find(|p| p.play_id == self.state.active_play_id[off])
                     .is_some_and(|p| usize::from(p.role_priority[0]) == target);
                 a.0 == 2
-                    && binding[actor] != slot as u8
-                    && self.state.team_states[off]
-                        .active_lineup_slots
-                        .get(usize::from(binding[actor]))
-                        .is_some_and(|&r| r != ROSTER_IDX_NONE)
+                    && binding.slot_for_role(actor).is_some_and(|scr_slot| {
+                        scr_slot != slot
+                            && self.state.team_states[off]
+                                .active_lineup_slots
+                                .get(scr_slot)
+                                .is_some_and(|&r| r != ROSTER_IDX_NONE)
+                    })
                     && (role == Some(target) || primary || phase.actions[target].0 == 1)
             });
         let proposed = self.plan_play_handoff(off, &phase, live_screen);
@@ -93,10 +96,7 @@ impl SimulationEngine {
             return Ok(None);
         }
         let binding = self.state.slot_bindings[off];
-        let role = binding
-            .iter()
-            .position(|&slot| usize::from(slot) == pos)
-            .unwrap_or(pos);
+        let role = binding.role_for_slot(pos).unwrap_or(pos);
         let player = &self.state.players[usize::from(roster)];
         let xy = (player.x_m, player.y_m);
         let own_action = phase.actions[role].0;
@@ -125,7 +125,7 @@ impl SimulationEngine {
             .enumerate()
             .filter(|(_, a)| matches!(a.0, 1 | 5))
             .filter_map(|(role, _)| {
-                let slot = usize::from(binding[role]);
+                let slot = binding.slot_for_role(role)?;
                 if slot == pos {
                     return None;
                 }

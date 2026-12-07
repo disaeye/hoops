@@ -9,13 +9,12 @@
 use std::{any::Any, collections::BTreeMap, marker::PhantomData};
 
 use crate::{
-    model::PlayHandoffMode,
+    commands::PlayId,
+    enums::{DribbleStatus, PassKind, PlayerActionState, PnrCoverageKind, ROSTER_IDX_NONE},
+    model::{ChallengeWindowSnapshotV1, PlayHandoffMode},
     rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose},
+    state::AdaptiveCoverageState,
     tactics::CandidateAction,
-    wire_schema_v1::{
-        AdaptiveCoverageState, ChallengeWindowSnapshotV1, DribbleStatus, PassKind, PlayId,
-        PlayerActionState, PnrCoverageKind,
-    },
 };
 
 pub const LEGACY_POLICY_ID: &str = "heuristic_v1";
@@ -1172,7 +1171,7 @@ pub(crate) fn valid_role_assignment(
     let mut seen = [false; 5];
     for (role, &slot) in roles.iter().enumerate() {
         if !priority[..active].contains(&(role as u8)) {
-            if slot != crate::wire_schema_v1::ROSTER_IDX_NONE {
+            if slot != ROSTER_IDX_NONE {
                 return false;
             }
         } else {

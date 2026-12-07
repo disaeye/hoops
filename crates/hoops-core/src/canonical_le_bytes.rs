@@ -469,3 +469,23 @@ pub fn validate_id_string(s: &str) -> Result<(), DecodeError> {
     }
     Ok(())
 }
+
+/// Away-from-zero rounding helper matching §10.1.3.
+#[inline]
+pub fn round_away_from_zero(x: f64) -> Result<i64, DecodeError> {
+    if !x.is_finite() {
+        return Err(DecodeError::NonFiniteValue);
+    }
+    if x == 0.0 {
+        return Ok(0);
+    }
+    Ok(x.round() as i64)
+}
+
+/// Quantize a signed court meter coordinate into clamped millimeters.
+#[inline]
+pub fn quantize_mm(val_m: f64) -> Result<(i16, bool), DecodeError> {
+    let r = round_away_from_zero(val_m * 1000.0)?;
+    let clamped = !(-32767..=32767).contains(&r);
+    Ok((r.clamp(-32767, 32767) as i16, clamped))
+}

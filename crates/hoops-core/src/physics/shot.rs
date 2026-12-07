@@ -1,7 +1,7 @@
 use super::projectile::{advance_exact, time_to_land, MAX_SUBSTEPS_PER_TICK, TERMINAL_SUBSTEP_S};
+use crate::enums::{BackboardContact, IntendedOutcomeClass};
 use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2, RIM_RADIUS_M};
 use crate::resolve::ShotForm;
-use crate::wire_schema_v1::{BackboardContact, IntendedOutcomeClass};
 
 const BOARD_DEPTH_M: f64 = 0.38;
 const BOARD_HALF_WIDTH_M: f64 = 0.915;

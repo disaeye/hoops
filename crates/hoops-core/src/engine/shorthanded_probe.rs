@@ -3,12 +3,11 @@ use super::*;
 use crate::model::VecSimSink;
 use crate::tactics::assign_playbook_roles;
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 /// Remove one Home player from the court and rebind roles the way the engine
 /// does, so the unassigned role is a real `0xFF` and not a hand-written one.
-fn shorthanded(engine: &mut SimulationEngine, empty_slot: usize) -> [u8; 5] {
+fn shorthanded(engine: &mut SimulationEngine, empty_slot: usize) -> RoleBindings {
     let removed = engine.state.team_states[0].active_lineup_slots[empty_slot];
     assert_ne!(removed, ROSTER_IDX_NONE);
     engine.state.team_states[0].active_lineup_slots[empty_slot] = ROSTER_IDX_NONE;
@@ -27,9 +26,9 @@ fn shorthanded(engine: &mut SimulationEngine, empty_slot: usize) -> [u8; 5] {
         .collect();
     assert_eq!(active.len(), 4);
     let playbook = engine.playbooks[0].clone();
-    let binding = assign_playbook_roles(&playbook, &active);
+    let binding = RoleBindings::from_raw_slots(assign_playbook_roles(&playbook, &active));
     let unassigned = (0..5)
-        .filter(|&role| binding[role] == ROSTER_IDX_NONE)
+        .filter(|&role| binding.slot_for_role(role).is_none())
         .count();
     assert_eq!(
         unassigned, 1,
@@ -48,15 +47,15 @@ fn single_screen_node(screener: usize, target_role: usize) -> CompiledPlayNodeV2
     node
 }
 
-fn open_role(binding: &[u8; 5]) -> usize {
+fn open_role(binding: &RoleBindings) -> usize {
     (0..5)
-        .find(|&role| binding[role] == ROSTER_IDX_NONE)
+        .find(|&role| binding.slot_for_role(role).is_none())
         .expect("one role is unassigned")
 }
 
-fn handler_role(binding: &[u8; 5]) -> usize {
-    (0..5)
-        .find(|&role| usize::from(binding[role]) == 0)
+fn handler_role(binding: &RoleBindings) -> usize {
+    binding
+        .role_for_slot(0)
         .expect("the handler's role is assigned")
 }
 
@@ -177,7 +176,7 @@ fn five_man_binding_still_resolves_screens() {
     let mut sink = VecSimSink::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
     live_frontcourt(&mut engine);
-    assert_eq!(engine.state.slot_bindings[0], [0, 1, 2, 3, 4]);
+    assert_eq!(engine.state.slot_bindings[0], RoleBindings::identity());
     let handler = handler_role(&engine.state.slot_bindings[0]);
     let node = single_screen_node(1, handler);
     assert!(

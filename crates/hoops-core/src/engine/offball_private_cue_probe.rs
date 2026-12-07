@@ -7,8 +7,7 @@ use crate::offball::local_spacing;
 use crate::perception::{project_player_observation, PlayerMemory};
 use std::sync::{Arc, Mutex};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 #[derive(Debug, Clone, PartialEq)]
 struct RequestFact {
@@ -49,8 +48,8 @@ fn policies(seen: Seen) -> MatchPolicies {
 
 fn pass(target_slot: u8, passer_slot: u8) -> PassFlightContext {
     PassFlightContext {
-        passer_slot,
-        target_slot,
+        passer_slot: CourtSlot::new_checked(passer_slot),
+        target_slot: CourtSlot::new_checked(target_slot),
         pass_kind: 0,
         is_extra_pass: false,
         ticks_elapsed: 3,
@@ -76,9 +75,10 @@ fn held_scene_at(
     ball_xy: [f64; 2],
 ) -> SimulationEngine {
     let mut engine = scene_with(policies, None);
-    // No play graph: the actor owns no role instruction, so the strict decision
+    // No play or graph: the actor owns no role instruction, so the strict decision
     // falls back to spacing/Hold and stays planted for this probe.
     engine.playbook_graphs.clear();
+    engine.playbooks.clear();
     engine.state.ball.pass_ctx = None;
     engine.state.ball.ball_state = BallState::Held;
     engine.state.ball.owner_slot = Some(0);
@@ -170,7 +170,7 @@ fn scene_with(policies: MatchPolicies, target_slot: Option<u8>) -> SimulationEng
     engine.state.ball.velocity_m_s = [6.0, 2.0, 0.4];
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+    engine.state.slot_bindings[0] = RoleBindings::identity();
     engine
 }
 
@@ -189,8 +189,8 @@ fn apply(engine: &mut SimulationEngine) {
         .state
         .ball
         .pass_ctx
-        .filter(|pass| usize::from(pass.target_slot) / 5 == 0)
-        .map(|pass| usize::from(pass.target_slot) % 5);
+        .filter(|pass| pass.target_slot.team_index() == 0)
+        .map(|pass| pass.target_slot.lineup_pos());
     let engine_owned = core::array::from_fn(|slot| receiver == Some(slot));
     let mut plans = [None; 10];
     for (slot, plan) in plans.iter_mut().take(5).enumerate() {
@@ -198,7 +198,17 @@ fn apply(engine: &mut SimulationEngine) {
         let player = &engine.state.players[usize::from(roster)];
         *plan = Some((player.x_m, player.y_m, None, 0.8, false));
     }
-    engine.apply_strict_offball(0, enabled, engine_owned, &[false; 5], None, &[], &mut plans);
+    engine.apply_strict_offball(
+        super::strict_policy::StrictOffballSlots {
+            off: 0,
+            enabled,
+            engine_owned,
+            must_exit: &[false; 5],
+        },
+        None,
+        &[],
+        &mut plans,
+    );
 }
 
 #[test]
@@ -399,10 +409,12 @@ fn kernel_owned_targets_still_ask_without_arbitrating_the_proposal() {
             engine_owned[slot] = true;
         }
         engine.apply_strict_offball(
-            0,
-            [true; 5],
-            engine_owned,
-            &must_exit,
+            super::strict_policy::StrictOffballSlots {
+                off: 0,
+                enabled: [true; 5],
+                engine_owned,
+                must_exit: &must_exit,
+            },
             None,
             &[],
             &mut plans,

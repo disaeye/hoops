@@ -9,8 +9,7 @@ use std::sync::{
     Arc,
 };
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 /// The Hold scene's policy implementations without bindings: what a slice
 /// restore hands to `from_slice_checkpoint`, which replays the snapshot's

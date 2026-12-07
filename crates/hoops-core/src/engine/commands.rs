@@ -8,7 +8,7 @@ use crate::rules::{
     compute_shot_clock_reset, inbound_window_permissions, nba_rule_14_vi_retains_made_basket,
     validate_substitution, ShotClockScenario,
 };
-use crate::wire_schema_v1::*;
+use crate::{commands::*, enums::*, events::*, state::*};
 
 use super::{ReplayCommandError, SimulationEngine};
 

@@ -190,6 +190,11 @@ impl SimulationEngine {
                     },
                 );
             }
+            const MAX_POLICY_BINDING_AUDIT: usize = 512;
+            if self.policy_binding_audit.len() >= MAX_POLICY_BINDING_AUDIT {
+                let excess = self.policy_binding_audit.len() + 1 - MAX_POLICY_BINDING_AUDIT;
+                self.policy_binding_audit.drain(..excess);
+            }
             self.policy_binding_audit.push(PolicyBindingApplied {
                 sequence,
                 tick,

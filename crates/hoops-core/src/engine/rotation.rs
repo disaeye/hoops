@@ -5,10 +5,10 @@ use crate::decision::{
 };
 use crate::rotation::{
     is_mandatory_out, is_player_eligible_for_sub_in, plan_ai_substitutions, upcoming_offense_side,
-    update_clutch_coaching_flags,
+    update_clutch_coaching_flags, ClutchCoachingContext, SubstitutionPlanContext,
 };
 use crate::rules::{inbound_window_permissions, is_team_in_bonus, validate_substitution};
-use crate::wire_schema_v1::*;
+use crate::{enums::*, events::*};
 
 use super::SimulationEngine;
 
@@ -340,25 +340,25 @@ impl SimulationEngine {
                     &[],
                     &(),
                     |_| {
-                        let planned = plan_ai_substitutions(
-                            side,
-                            team_idx * 15,
-                            &self.teams[team_idx],
-                            &self.state.team_states[team_idx],
+                        let planned = plan_ai_substitutions(&SubstitutionPlanContext {
+                            team_side: side,
+                            team_offset: team_idx * 15,
+                            team_snap: &self.teams[team_idx],
+                            team_state: &self.state.team_states[team_idx],
                             opp_score,
-                            &self.state.players,
-                            self.state.quarter,
-                            self.state.game_clock_ds,
-                            &self.ruleset,
-                            &self.tunables,
-                            self.canonical_team_ids[team_idx],
-                            self.team_defense_strategy(team_idx),
-                            Some((
+                            players: &self.state.players,
+                            quarter: self.state.quarter,
+                            game_clock_ds: self.state.game_clock_ds,
+                            ruleset: &self.ruleset,
+                            tunables: &self.tunables,
+                            canonical_team_id: self.canonical_team_ids[team_idx],
+                            defense_strategy: self.team_defense_strategy(team_idx),
+                            opponent: Some((
                                 &self.teams[1 - team_idx],
                                 self.state.team_states[1 - team_idx].active_lineup_slots,
                             )),
                             upcoming_offense,
-                        );
+                        });
                         let mut output = [None; crate::rotation::MAX_PLANNED_SUBSTITUTIONS];
                         for (dest, &(out, incoming, priority_tier)) in
                             output.iter_mut().zip(planned.iter())
@@ -413,14 +413,18 @@ impl SimulationEngine {
                             let mut preview = *team;
                             update_clutch_coaching_flags(
                                 &mut preview,
-                                observation.team.score[opp_idx],
-                                opp_in_bonus_next,
-                                observation.team.quarter,
-                                observation.team.game_clock_ds,
-                                observation.team.shot_clock_ds,
-                                mode,
-                                self.teams[team_idx].tactics.foul_up_three_policy,
-                                &self.tunables,
+                                ClutchCoachingContext {
+                                    opp_score: observation.team.score[opp_idx],
+                                    opp_in_bonus_on_next_foul: opp_in_bonus_next,
+                                    quarter: observation.team.quarter,
+                                    game_clock_ds: observation.team.game_clock_ds,
+                                    shot_clock_ds: observation.team.shot_clock_ds,
+                                    policy: mode,
+                                    foul_up_three_policy: self.teams[team_idx]
+                                        .tactics
+                                        .foul_up_three_policy,
+                                    tunables: &self.tunables,
+                                },
                             );
                             // Preserve the actual written flag, not the combined return value.
                             Some(preview.intentional_foul_mode)

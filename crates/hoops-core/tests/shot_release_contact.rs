@@ -125,6 +125,8 @@ fn standing_reach_m(engine: &SimulationEngine, roster: u8) -> f64 {
 }
 
 /// 让球在 `t` 秒时（线性扫掠口径）正好经过防守人手部，球的弹道在 `flight_s` 秒落到篮筐中心。
+type PathJumperSample = ([f64; 3], [f64; 3], (f64, f64, f64, f64, f64));
+
 fn on_path_jumper(
     engine: &SimulationEngine,
     reach_m: f64,
@@ -133,7 +135,7 @@ fn on_path_jumper(
     distance_from_rim_m: f64,
     defender_z: f64,
     defender_vz: f64,
-) -> ([f64; 3], [f64; 3], (f64, f64, f64, f64, f64)) {
+) -> PathJumperSample {
     let rim = engine.geom.rim_xy(1.0);
     let rim_z = engine.geom.rim_height_m;
     // 手部起点高度 = 站立摸高 + 起跳高度；球在 t 时刻必须与手重合。

@@ -8,8 +8,7 @@ use crate::perception::{project_player_observation, AssignedRole, CoachInstructi
 use crate::screen_intent::{OwnScreenFacts, ScreenStage};
 use std::sync::{Arc, Mutex};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 const SCREENER_ROLE: usize = 1;
 const BENEFICIARY_ROLE: usize = 0;
@@ -119,13 +118,13 @@ fn make_scene(route: OffBallRoute, seen: SeenLog) -> (SimulationEngine, VecSimSi
     crate::rules::set_clocks_exact_ds(&mut engine.state, 450, Some(120));
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 3, 4];
+    engine.state.slot_bindings[0] = RoleBindings::identity();
     engine.state.transition_window_ds[0] = 0;
 
     let home = engine.state.team_states[0].active_lineup_slots;
     let away = engine.state.team_states[1].active_lineup_slots;
-    for slot in 0..5 {
-        let p = &mut engine.state.players[usize::from(home[slot])];
+    for (slot, &r) in home.iter().enumerate() {
+        let p = &mut engine.state.players[usize::from(r)];
         p.x_m = 2.0 + slot as f64 * 2.0;
         p.y_m = -4.0 + slot as f64 * 2.0;
         p.z_m = 0.0;
@@ -142,8 +141,8 @@ fn make_scene(route: OffBallRoute, seen: SeenLog) -> (SimulationEngine, VecSimSi
             DribbleStatus::None
         };
     }
-    for slot in 0..5 {
-        let p = &mut engine.state.players[usize::from(away[slot])];
+    for (slot, &r) in away.iter().enumerate() {
+        let p = &mut engine.state.players[usize::from(r)];
         p.x_m = 9.0 + slot as f64 * 1.5;
         p.y_m = 4.0 + slot as f64 * 1.2;
         p.z_m = 0.0;

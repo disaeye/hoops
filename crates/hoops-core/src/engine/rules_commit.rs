@@ -12,9 +12,9 @@ use crate::rules::{
     check_auto_mandatory_timeout, compute_shot_clock_reset, dead_time_duration_ds,
     eligible_challenge_sides_for_ruling, inbound_window_permissions, is_team_in_bonus,
     merge_same_tick_double_foul, set_clocks_exact_ds, try_apply_comments_iil_deduction,
-    ShotClockScenario,
+    L2mInboundAdvanceContext, ShotClockScenario,
 };
-use crate::wire_schema_v1::*;
+use crate::{config_ir::*, enums::*, events::*, state::*};
 
 use super::SimulationEngine;
 
@@ -267,13 +267,15 @@ impl SimulationEngine {
         apply_l2m_inbound_advance(
             inbound,
             advance,
-            inbound.sideline_side,
-            self.state.quarter,
-            self.state.game_clock_ds,
-            self.state.team_states[team].consecutive_timeouts_used_in_deadball,
-            dribbled_or_passed,
-            from_foul,
-            &self.ruleset,
+            L2mInboundAdvanceContext {
+                stoppage_sideline_side: inbound.sideline_side,
+                quarter: self.state.quarter,
+                game_clock_ds: self.state.game_clock_ds,
+                consecutive_tos: self.state.team_states[team].consecutive_timeouts_used_in_deadball,
+                had_dribble_or_pass_since_control: dribbled_or_passed,
+                gained_from_opponent_foul: from_foul,
+                ruleset: &self.ruleset,
+            },
         );
     }
 
@@ -610,7 +612,7 @@ impl SimulationEngine {
         self.state.screen_ready_ticks = [0, 0];
         self.state.active_drive_target_xy = [0.0, 0.0];
         self.state.pnr_read_branch = [0, 0];
-        self.state.xout_rotator_slot = [0xFF, 0xFF];
+        self.state.xout_rotator_slot = [None, None];
         self.state.xout_timer_ds = [0, 0];
         for p in self.state.players.iter_mut() {
             p.offball_cut_kind = 0;

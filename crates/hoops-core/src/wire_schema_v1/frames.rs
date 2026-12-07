@@ -1,3 +1,4 @@
+pub use crate::canonical_le_bytes::{quantize_mm, round_away_from_zero};
 pub use crate::events::{FootworkTelemetryPublic, ShotTelemetryPublic};
 
 use serde::{Deserialize, Serialize};
@@ -15,25 +16,6 @@ pub const CHALLENGE_SNAPSHOT_BYTES: usize = 32;
 pub const SHOT_TELEMETRY_BYTES: usize = 20;
 
 pub const FOOTWORK_TELEMETRY_BYTES: usize = 16;
-
-/// Away-from-zero rounding helper matching §10.1.3.
-#[inline]
-pub fn round_away_from_zero(x: f64) -> Result<i64, DecodeError> {
-    if !x.is_finite() {
-        return Err(DecodeError::NonFiniteValue);
-    }
-    if x == 0.0 {
-        return Ok(0);
-    }
-    Ok(x.round() as i64)
-}
-
-#[inline]
-pub fn quantize_mm(val_m: f64) -> Result<(i16, bool), DecodeError> {
-    let r = round_away_from_zero(val_m * 1000.0)?;
-    let clamped = !(-32767..=32767).contains(&r);
-    Ok((r.clamp(-32767, 32767) as i16, clamped))
-}
 
 #[inline]
 pub fn quantize_z_mm(val_m: f64) -> Result<i16, DecodeError> {

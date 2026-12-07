@@ -6,7 +6,7 @@ use crate::physics::{CcdActor, MAX_CCD_ACTORS};
 use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
 use crate::rotation::canonical_actor_id;
 use crate::rules::{compute_shot_clock_reset, ShotClockScenario};
-use crate::wire_schema_v1::*;
+use crate::{config_ir::*, enums::*, events::*, state::*};
 
 impl SimulationEngine {
     pub(super) fn step_jump_ball(&mut self) -> Result<(), RngBudgetExceeded> {

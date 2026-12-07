@@ -4,8 +4,7 @@ use crate::decision::{self, DecisionPoint, TeamSide};
 use crate::model::VecSimSink;
 use std::sync::{Arc, Mutex};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 #[derive(Debug, Clone, Copy)]
 struct Responsibility {
@@ -74,7 +73,7 @@ fn scene(scheme: &'static str, seen: CoordinationSeen) -> (SimulationEngine, Vec
     crate::rules::set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
     engine.state.active_play_id[0] = engine.playbooks[0].play_id;
     engine.state.play_phase_idx[0] = 0;
-    engine.state.slot_bindings[0] = [0, 1, 2, 4, 3];
+    engine.state.slot_bindings[0] = RoleBindings::from_raw_slots([0, 1, 2, 4, 3]);
     engine.state.transition_window_ds[0] = 0;
     engine.state.ball.owner_slot = Some(0);
     engine.state.ball.last_team_control_side = Some(CommandSide::Home);

@@ -95,106 +95,6 @@ pub(super) fn register_gather(
     true
 }
 
-#[cfg(test)]
-mod footwork_telemetry_tests {
-    use super::*;
-
-    #[test]
-    fn register_gather_latches_the_exact_pickup_tick_and_resets_pivot_phase() {
-        let mut fw = FootworkRecord {
-            dribble_status: DribbleStatus::Dribbling,
-            pivot_foot: PivotFoot::Right,
-            steps_since_gather: 2,
-            gather_on_air_catch: true,
-            landed_simultaneously_after_step1: true,
-            jump_tick: Some(8),
-            release_tick: Some(9),
-            pivot_lifted_for_shot_or_pass: true,
-            foot_touched_down_while_lifted: true,
-            ..FootworkRecord::default()
-        };
-        assert!(register_gather(&mut fw, 3.25, -1.5, 22, 451));
-        assert_eq!(fw.dribble_status, DribbleStatus::Gathered);
-        assert_eq!(fw.gather_tick, Some(22));
-        assert_eq!(fw.gather_game_clock_ds, Some(451));
-        assert!(!fw.gather_on_air_catch);
-        assert_eq!(fw.pivot_foot, PivotFoot::Unset);
-        assert_eq!(fw.pivot_pos_mm, Some((3250, -1500)));
-        assert_eq!(fw.steps_since_gather, 0);
-        assert!(!fw.landed_simultaneously_after_step1);
-        assert_eq!(fw.jump_tick, None);
-        assert_eq!(fw.release_tick, None);
-        assert!(!fw.pivot_lifted_for_shot_or_pass);
-        assert!(!fw.foot_touched_down_while_lifted);
-
-        let latched = fw;
-        assert!(!register_gather(&mut fw, 0.0, 0.0, 23, 450));
-        assert_eq!(
-            fw, latched,
-            "gather is a one-way transition from live dribbling"
-        );
-    }
-
-    #[test]
-    fn footwork_telemetry_encodes_gather_pivot_and_release_flags() {
-        let ground_catch = footwork_for_catch(false, 12, 345);
-        assert_eq!(ground_catch.dribble_status, DribbleStatus::LiveTripleThreat);
-        assert_eq!(ground_catch.gather_tick, Some(12));
-        assert_eq!(ground_catch.gather_game_clock_ds, Some(345));
-        assert_eq!(ground_catch.pivot_foot, PivotFoot::Unset);
-        assert_eq!(
-            ground_catch.steps_since_gather, 0,
-            "a grounded catch is the zero step"
-        );
-        assert!(!ground_catch.gather_on_air_catch);
-        assert!(!crate::tactics::violates_double_dribble(
-            &ground_catch,
-            PlayerActionState::Drive
-        ));
-        let zero_step_actions =
-            crate::tactics::legal_actions_for_holder(&ground_catch, &[(1, 1)], true);
-        assert!(zero_step_actions.contains(&crate::tactics::CandidateAction::Drive { corridor: 0 }));
-
-        let mut airborne_catch = footwork_for_catch(true, 13, 344);
-        assert_eq!(
-            airborne_catch.dribble_status,
-            DribbleStatus::AirborneWithBall
-        );
-        airborne_catch.pivot_foot = PivotFoot::Left;
-        airborne_catch.pivot_pos_mm = Some((1200, -900));
-        airborne_catch.steps_since_gather = 1;
-        airborne_catch.landed_simultaneously_after_step1 = true;
-        airborne_catch.pivot_lifted_for_shot_or_pass = true;
-        airborne_catch.jump_tick = Some(14);
-        airborne_catch.release_tick = Some(15);
-        let telemetry = footwork_telemetry(&airborne_catch, 7);
-        let mut telemetry_bytes = Vec::new();
-        telemetry.write_le(&mut telemetry_bytes);
-        assert_eq!(
-            telemetry_bytes.len(),
-            crate::wire_schema_v1::frames::FOOTWORK_TELEMETRY_BYTES
-        );
-        let mut telemetry_reader =
-            crate::canonical_le_bytes::CanonicalReader::new(&telemetry_bytes);
-        assert_eq!(
-            FootworkTelemetryPublic::read_le(&mut telemetry_reader).unwrap(),
-            telemetry
-        );
-        assert!(telemetry_reader.ensure_eof().is_ok());
-        assert_eq!(telemetry.footwork_flags, 0b0011_0111);
-        assert_eq!(telemetry.pivot_foot, PivotFoot::Left as u8);
-        assert_eq!((telemetry.pivot_x_mm, telemetry.pivot_y_mm), (1200, -900));
-        assert_eq!(
-            (telemetry.gather_game_clock_ds, telemetry.gather_tick),
-            (344, 13)
-        );
-        assert_eq!(telemetry.closely_guarded_timer_ds, 7);
-
-        let unset = footwork_telemetry(&ground_catch, 0);
-        assert_eq!((unset.pivot_x_mm, unset.pivot_y_mm), (i16::MIN, i16::MIN));
-    }
-}
-
 impl SimulationEngine {
     /// 按球员大名单索引构造脚步遥测，供规则事件携带
     pub(super) fn footwork_telemetry_for(&self, roster_idx: u8) -> FootworkTelemetryPublic {
@@ -220,9 +120,8 @@ impl SimulationEngine {
             .and_then(|side| side.team_index());
         for team_idx in 0..2 {
             let line = &self.state.team_states[team_idx].active_lineup_slots;
-            for p_pos in 0..5 {
+            for (p_pos, &r_idx) in line.iter().enumerate() {
                 let slot_idx = team_idx * 5 + p_pos;
-                let r_idx = line[p_pos];
                 if r_idx == ROSTER_IDX_NONE {
                     continue;
                 }
@@ -395,5 +294,105 @@ impl SimulationEngine {
             player_debug: dbg_players,
         };
         (pub_frame, dbg_frame)
+    }
+}
+
+#[cfg(test)]
+mod footwork_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn register_gather_latches_the_exact_pickup_tick_and_resets_pivot_phase() {
+        let mut fw = FootworkRecord {
+            dribble_status: DribbleStatus::Dribbling,
+            pivot_foot: PivotFoot::Right,
+            steps_since_gather: 2,
+            gather_on_air_catch: true,
+            landed_simultaneously_after_step1: true,
+            jump_tick: Some(8),
+            release_tick: Some(9),
+            pivot_lifted_for_shot_or_pass: true,
+            foot_touched_down_while_lifted: true,
+            ..FootworkRecord::default()
+        };
+        assert!(register_gather(&mut fw, 3.25, -1.5, 22, 451));
+        assert_eq!(fw.dribble_status, DribbleStatus::Gathered);
+        assert_eq!(fw.gather_tick, Some(22));
+        assert_eq!(fw.gather_game_clock_ds, Some(451));
+        assert!(!fw.gather_on_air_catch);
+        assert_eq!(fw.pivot_foot, PivotFoot::Unset);
+        assert_eq!(fw.pivot_pos_mm, Some((3250, -1500)));
+        assert_eq!(fw.steps_since_gather, 0);
+        assert!(!fw.landed_simultaneously_after_step1);
+        assert_eq!(fw.jump_tick, None);
+        assert_eq!(fw.release_tick, None);
+        assert!(!fw.pivot_lifted_for_shot_or_pass);
+        assert!(!fw.foot_touched_down_while_lifted);
+
+        let latched = fw;
+        assert!(!register_gather(&mut fw, 0.0, 0.0, 23, 450));
+        assert_eq!(
+            fw, latched,
+            "gather is a one-way transition from live dribbling"
+        );
+    }
+
+    #[test]
+    fn footwork_telemetry_encodes_gather_pivot_and_release_flags() {
+        let ground_catch = footwork_for_catch(false, 12, 345);
+        assert_eq!(ground_catch.dribble_status, DribbleStatus::LiveTripleThreat);
+        assert_eq!(ground_catch.gather_tick, Some(12));
+        assert_eq!(ground_catch.gather_game_clock_ds, Some(345));
+        assert_eq!(ground_catch.pivot_foot, PivotFoot::Unset);
+        assert_eq!(
+            ground_catch.steps_since_gather, 0,
+            "a grounded catch is the zero step"
+        );
+        assert!(!ground_catch.gather_on_air_catch);
+        assert!(!crate::tactics::violates_double_dribble(
+            &ground_catch,
+            PlayerActionState::Drive
+        ));
+        let zero_step_actions =
+            crate::tactics::legal_actions_for_holder(&ground_catch, &[(1, 1)], true);
+        assert!(zero_step_actions.contains(&crate::tactics::CandidateAction::Drive { corridor: 0 }));
+
+        let mut airborne_catch = footwork_for_catch(true, 13, 344);
+        assert_eq!(
+            airborne_catch.dribble_status,
+            DribbleStatus::AirborneWithBall
+        );
+        airborne_catch.pivot_foot = PivotFoot::Left;
+        airborne_catch.pivot_pos_mm = Some((1200, -900));
+        airborne_catch.steps_since_gather = 1;
+        airborne_catch.landed_simultaneously_after_step1 = true;
+        airborne_catch.pivot_lifted_for_shot_or_pass = true;
+        airborne_catch.jump_tick = Some(14);
+        airborne_catch.release_tick = Some(15);
+        let telemetry = footwork_telemetry(&airborne_catch, 7);
+        let mut telemetry_bytes = Vec::new();
+        telemetry.write_le(&mut telemetry_bytes);
+        assert_eq!(
+            telemetry_bytes.len(),
+            crate::wire_schema_v1::frames::FOOTWORK_TELEMETRY_BYTES
+        );
+        let mut telemetry_reader =
+            crate::canonical_le_bytes::CanonicalReader::new(&telemetry_bytes);
+        assert_eq!(
+            FootworkTelemetryPublic::read_le(&mut telemetry_reader).unwrap(),
+            telemetry
+        );
+        assert!(telemetry_reader.ensure_eof().is_ok());
+        assert_eq!(telemetry.footwork_flags, 0b0011_0111);
+        assert_eq!(telemetry.pivot_foot, PivotFoot::Left as u8);
+        assert_eq!((telemetry.pivot_x_mm, telemetry.pivot_y_mm), (1200, -900));
+        assert_eq!(
+            (telemetry.gather_game_clock_ds, telemetry.gather_tick),
+            (344, 13)
+        );
+        assert_eq!(telemetry.closely_guarded_timer_ds, 7);
+
+        let unset = footwork_telemetry(&ground_catch, 0);
+        assert_eq!((unset.pivot_x_mm, unset.pivot_y_mm), (i16::MIN, i16::MIN));
     }
 }

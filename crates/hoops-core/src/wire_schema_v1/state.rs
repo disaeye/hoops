@@ -7,11 +7,33 @@ use super::config_ir::MatchInitSpecV2;
 use super::intent_state::{EngineIntentState, INTENT_STATE_TAG};
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 use crate::commands::*;
-use crate::engine::defense::TeamDefensePlan;
+use crate::defense_plan::TeamDefensePlan;
 use crate::enums::*;
 use crate::events::GameRecordEventV1;
 
 pub use crate::state::*;
+
+impl CanonicalLeBytes for TeamDefensePlan {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.gameplan_id().write_canonical_le(out);
+        self.protect_targets().write_canonical_le(out);
+        self.pnr_rule_override().write_canonical_le(out);
+        self.manual_matchup_lock().write_canonical_le(out);
+        self.matchups().write_canonical_le(out);
+        self.adaptive_coverage().write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self::from_parts(
+            GameplanId::read_canonical_le(reader)?,
+            InlinePlayerList::<5>::read_canonical_le(reader)?,
+            <Option<PnrRuleId>>::read_canonical_le(reader)?,
+            <[u8; 2]>::read_canonical_le(reader)?,
+            <[u8; 5]>::read_canonical_le(reader)?,
+            AdaptiveCoverageState::read_canonical_le(reader)?,
+        ))
+    }
+}
 
 impl PlayerRuntimeState {
     /// Write the player record, optionally including the V2 physics fields that
@@ -279,7 +301,9 @@ impl GameState {
         self.play_phase_idx.write_canonical_le(out);
         self.play_phase_elapsed_ds.write_canonical_le(out);
         self.play_mirrored.write_canonical_le(out);
-        self.slot_bindings.write_canonical_le(out);
+        for binding in self.slot_bindings {
+            binding.to_raw_slots().write_canonical_le(out);
+        }
         self.defense_plans.write_canonical_le(out);
         self.active_pace.write_canonical_le(out);
         self.full_court_press.write_canonical_le(out);
@@ -308,7 +332,10 @@ impl GameState {
         self.screen_ready_ticks.write_canonical_le(out);
         self.active_drive_target_xy.write_canonical_le(out);
         self.pnr_read_branch.write_canonical_le(out);
-        self.xout_rotator_slot.write_canonical_le(out);
+        for slot in self.xout_rotator_slot {
+            slot.map_or(crate::enums::ROSTER_IDX_NONE, CourtSlot::raw)
+                .write_canonical_le(out);
+        }
         self.xout_timer_ds.write_canonical_le(out);
         // 5
         for player in &self.players {
@@ -393,7 +420,22 @@ impl GameState {
             play_phase_idx: <[u8; 2]>::read_canonical_le(reader)?,
             play_phase_elapsed_ds: <[u16; 2]>::read_canonical_le(reader)?,
             play_mirrored: <[bool; 2]>::read_canonical_le(reader)?,
-            slot_bindings: <[[u8; 5]; 2]>::read_canonical_le(reader)?,
+            slot_bindings: {
+                let raw = <[[u8; 5]; 2]>::read_canonical_le(reader)?;
+                let decode_binding = |arr: [u8; 5]| -> Result<RoleBindings, DecodeError> {
+                    RoleBindings::try_from_raw_slots(arr).ok_or_else(|| {
+                        let bad = arr
+                            .into_iter()
+                            .find(|&v| v >= 5 && v != crate::enums::ROSTER_IDX_NONE)
+                            .unwrap_or(0);
+                        DecodeError::InvalidEnumValue {
+                            field: "GameState.slot_bindings",
+                            value: u32::from(bad),
+                        }
+                    })
+                };
+                [decode_binding(raw[0])?, decode_binding(raw[1])?]
+            },
             defense_plans: <[TeamDefensePlan; 2]>::read_canonical_le(reader)?,
             active_pace: <[u8; 2]>::read_canonical_le(reader)?,
             full_court_press: <[bool; 2]>::read_canonical_le(reader)?,
@@ -423,7 +465,22 @@ impl GameState {
             screen_ready_ticks: <[u8; 2]>::read_canonical_le(reader)?,
             active_drive_target_xy: <[f64; 2]>::read_canonical_le(reader)?,
             pnr_read_branch: <[u8; 2]>::read_canonical_le(reader)?,
-            xout_rotator_slot: <[u8; 2]>::read_canonical_le(reader)?,
+            xout_rotator_slot: {
+                let raw = <[u8; 2]>::read_canonical_le(reader)?;
+                let decode_xout = |v: u8| -> Result<Option<CourtSlot>, DecodeError> {
+                    if v == crate::enums::ROSTER_IDX_NONE {
+                        Ok(None)
+                    } else {
+                        CourtSlot::try_from_raw(v)
+                            .map(Some)
+                            .ok_or(DecodeError::InvalidEnumValue {
+                                field: "GameState.xout_rotator_slot",
+                                value: u32::from(v),
+                            })
+                    }
+                };
+                [decode_xout(raw[0])?, decode_xout(raw[1])?]
+            },
             xout_timer_ds: <[u8; 2]>::read_canonical_le(reader)?,
             players: read_player_array(reader, include_new_fields)?,
             ball: BallRuntimeState::read_canonical_le_with_new_fields(reader, include_new_fields)?,
@@ -930,8 +987,8 @@ impl CanonicalLeBytes for AdaptiveCoverageState {
 
 impl CanonicalLeBytes for PassFlightContext {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.passer_slot.write_canonical_le(out);
-        self.target_slot.write_canonical_le(out);
+        self.passer_slot.raw().write_canonical_le(out);
+        self.target_slot.raw().write_canonical_le(out);
         self.pass_kind.write_canonical_le(out);
         self.is_extra_pass.write_canonical_le(out);
         self.ticks_elapsed.write_canonical_le(out);
@@ -942,9 +999,21 @@ impl CanonicalLeBytes for PassFlightContext {
         self.will_bobble.write_canonical_le(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let raw_passer = u8::read_canonical_le(reader)?;
+        let passer_slot =
+            CourtSlot::try_from_raw(raw_passer).ok_or(DecodeError::InvalidEnumValue {
+                field: "PassFlightContext.passer_slot",
+                value: u32::from(raw_passer),
+            })?;
+        let raw_target = u8::read_canonical_le(reader)?;
+        let target_slot =
+            CourtSlot::try_from_raw(raw_target).ok_or(DecodeError::InvalidEnumValue {
+                field: "PassFlightContext.target_slot",
+                value: u32::from(raw_target),
+            })?;
         Ok(Self {
-            passer_slot: u8::read_canonical_le(reader)?,
-            target_slot: u8::read_canonical_le(reader)?,
+            passer_slot,
+            target_slot,
             pass_kind: u8::read_canonical_le(reader)?,
             is_extra_pass: bool::read_canonical_le(reader)?,
             ticks_elapsed: u16::read_canonical_le(reader)?,
@@ -1185,6 +1254,13 @@ impl EngineCheckpointSnapshotV2 {
     /// revision 2 read runs out of input and the revision 1 layout is used
     /// instead. The result is always revision 2 in memory.
     pub fn decode_compat(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if let Some(hdr) = super::VersionedEnvelopeHeader::peek(bytes) {
+            if hdr.magic == super::MAGIC_CHECKPOINT_V3 {
+                return Err(DecodeError::UnsupportedVersion {
+                    version: hdr.version,
+                });
+            }
+        }
         {
             let mut reader = CanonicalReader::new(bytes);
             if let Ok(snapshot) = Self::read_canonical_le(&mut reader) {
@@ -1248,5 +1324,82 @@ impl CanonicalLeBytes for ReplayManifest {
             applied_commands: Vec::<AnchoredCommand>::read_canonical_le(reader)?,
             verification: Option::<ReplayVerificationV1>::read_canonical_le(reader)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_compat_tests {
+    use super::*;
+    use crate::wire_schema_v1::{VersionedEnvelopeHeader, MAGIC_CHECKPOINT_V3};
+
+    #[test]
+    fn checkpoint_compat_rejects_v3_envelope_magic() {
+        let mut bytes = Vec::new();
+        VersionedEnvelopeHeader::new(MAGIC_CHECKPOINT_V3, 3).write_le(&mut bytes);
+        assert_eq!(
+            EngineCheckpointSnapshotV2::decode_compat(&bytes),
+            Err(DecodeError::UnsupportedVersion { version: 3 })
+        );
+    }
+
+    #[test]
+    fn court_slot_and_role_bindings_round_trip_and_reject_invalid_bytes() {
+        let bindings = RoleBindings::from_raw_slots([2, 0, ROSTER_IDX_NONE, 4, 1]);
+        let raw = bindings.to_raw_slots();
+        assert_eq!(raw, [2, 0, ROSTER_IDX_NONE, 4, 1]);
+        assert_eq!(RoleBindings::try_from_raw_slots(raw), Some(bindings));
+        assert_eq!(bindings.slot_for_role(2), None);
+        assert_eq!(bindings.slot_for_role(3), Some(4));
+        assert_eq!(bindings.role_for_slot(0), Some(1));
+        assert!(RoleBindings::try_from_raw_slots([0, 1, 5, 3, 4]).is_none());
+
+        let pass = PassFlightContext {
+            passer_slot: CourtSlot::new_checked(0),
+            target_slot: CourtSlot::new_checked(9),
+            pass_kind: 1,
+            is_extra_pass: true,
+            ticks_elapsed: 2,
+            total_flight_ticks: 5,
+            start_pos_m: [1.0, 2.0, 1.5],
+            target_pos_m: [4.0, -1.0, 1.4],
+            intercepted_by: None,
+            will_bobble: false,
+        };
+        let mut encoded = Vec::new();
+        pass.write_canonical_le(&mut encoded);
+        let mut reader = CanonicalReader::new(&encoded);
+        assert_eq!(
+            PassFlightContext::read_canonical_le(&mut reader).unwrap(),
+            pass
+        );
+
+        let mut bad_pass = encoded.clone();
+        bad_pass[0] = 10;
+        let mut reader = CanonicalReader::new(&bad_pass);
+        assert_eq!(
+            PassFlightContext::read_canonical_le(&mut reader),
+            Err(DecodeError::InvalidEnumValue {
+                field: "PassFlightContext.passer_slot",
+                value: 10,
+            })
+        );
+
+        let mut gs = crate::engine::SimulationEngine::new(
+            &crate::test_common::make_init_spec(42),
+            &mut crate::model::NullSimSink,
+        )
+        .unwrap()
+        .state;
+        gs.slot_bindings[0] = bindings;
+        gs.xout_rotator_slot = [CourtSlot::from_team_pos(0, 3), None];
+        let mut gs_bytes = Vec::new();
+        gs.write_canonical_le(&mut gs_bytes);
+        let mut reader = CanonicalReader::new(&gs_bytes);
+        let decoded = GameState::read_canonical_le(&mut reader).unwrap();
+        assert_eq!(decoded.slot_bindings[0], bindings);
+        assert_eq!(
+            decoded.xout_rotator_slot,
+            [CourtSlot::try_from_raw(3), None]
+        );
     }
 }

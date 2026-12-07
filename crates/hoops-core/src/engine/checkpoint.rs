@@ -1,6 +1,6 @@
 //! Native, phase-boundary checkpoint; independent of the legacy checkpoint and wire hash.
 
-use super::{checkpoint_strict, RefereeOverride, SimulationEngine, SwitchIsoState};
+use super::{RefereeOverride, SimulationEngine, SwitchIsoState};
 use crate::decision::{
     DecisionPointId, MatchPolicies, PersonalScope, PolicyBindingSnapshot, PolicySwitchError,
     SetPieceRoles, SwitchPolicyBinding, TeamSide,
@@ -8,7 +8,8 @@ use crate::decision::{
 use crate::intent_state::{DecisionOwner, EngineIntentState};
 use crate::slice::{ReplayBoundary, ReplayBoundaryError, ReplayPosition, ReplaySegment};
 use crate::wire_schema_v1::intent_state::{
-    read_follow_play_carry, read_hold_commitments, write_follow_play_carry, write_hold_commitments,
+    read_follow_play_carry, read_hold_commitments, read_strict_policy, write_follow_play_carry,
+    write_hold_commitments, write_strict_policy,
 };
 use crate::{
     compute_state_hash, sha256_bytes, BoundedTickEventBuf, CanonicalLeBytes, CanonicalReader,
@@ -207,9 +208,12 @@ impl SliceCheckpointV3 {
             } => next_tick_to_execute.checked_sub(1),
             ReplayPosition::GameFinished { final_tick } => Some(final_tick),
         };
-        if self.intent.strict_policy.as_ref().is_some_and(|state| {
-            !frame_tick.is_some_and(|tick| checkpoint_strict::valid_at(state, tick))
-        }) {
+        if self
+            .intent
+            .strict_policy
+            .as_ref()
+            .is_some_and(|state| !frame_tick.is_some_and(|tick| state.valid_at(tick)))
+        {
             return Err(SliceCheckpointError::Invalid("strict policy continuity"));
         }
         let events = &self.core.current_tick_events;
@@ -380,7 +384,7 @@ impl SliceCheckpointV3 {
             .write_canonical_le(&mut out);
         if version < VERSION {
             if let Some(state) = &self.intent.strict_policy {
-                checkpoint_strict::write(state, &mut out);
+                write_strict_policy(state, &mut out);
             }
         }
         out
@@ -516,7 +520,7 @@ impl SliceCheckpointV3 {
         };
         let mut intent = intent;
         if version < VERSION {
-            intent.strict_policy = checkpoint_strict::read(&mut r)?;
+            intent.strict_policy = read_strict_policy(&mut r)?;
         }
         r.ensure_eof()?;
         let checkpoint = Self {

@@ -4,7 +4,7 @@ use core::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::commands::{BoundedCommandQueue, BoundedDedupWindow32, PlayId};
-use crate::engine::defense::TeamDefensePlan;
+use crate::defense_plan::TeamDefensePlan;
 use crate::enums::*;
 
 pub const MAX_FT_QUEUE_DEPTH: usize = 8;
@@ -585,18 +585,6 @@ pub struct FootworkRecord {
     pub foot_touched_down_while_lifted: bool,
 }
 
-impl Default for DribbleStatus {
-    fn default() -> Self {
-        Self::None
-    }
-}
-
-impl Default for PivotFoot {
-    fn default() -> Self {
-        Self::Unset
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdaptiveCoverageState {
     pub active_coverage: PnrCoverageKind,
@@ -618,10 +606,100 @@ impl Default for AdaptiveCoverageState {
     }
 }
 
+/// Validated global court slot (`0..=4` home lineup, `5..=9` away lineup).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CourtSlot(u8);
+
+impl CourtSlot {
+    pub const fn from_team_pos(team_idx: usize, lineup_pos: usize) -> Option<Self> {
+        if team_idx < 2 && lineup_pos < 5 {
+            Some(Self((team_idx * 5 + lineup_pos) as u8))
+        } else {
+            None
+        }
+    }
+
+    pub const fn try_from_raw(raw: u8) -> Option<Self> {
+        if raw < 10 {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    pub const fn new_checked(raw: u8) -> Self {
+        assert!(raw < 10, "CourtSlot out of range 0..10");
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+
+    pub const fn team_index(self) -> usize {
+        (self.0 as usize) / 5
+    }
+
+    pub const fn lineup_pos(self) -> usize {
+        (self.0 as usize) % 5
+    }
+}
+
+/// Playbook role (`0..=4`) -> lineup position (`0..=4`) mapping, where `None`
+/// marks an unassigned role on a short-handed lineup (`0xFF` on the wire).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RoleBindings([Option<u8>; 5]);
+
+impl RoleBindings {
+    pub const fn identity() -> Self {
+        Self([Some(0), Some(1), Some(2), Some(3), Some(4)])
+    }
+
+    pub const fn empty() -> Self {
+        Self([None; 5])
+    }
+
+    pub fn from_raw_slots(raw: [u8; 5]) -> Self {
+        Self(raw.map(|v| (v < 5).then_some(v)))
+    }
+
+    pub fn try_from_raw_slots(raw: [u8; 5]) -> Option<Self> {
+        let mut slots = [None; 5];
+        for (dest, v) in slots.iter_mut().zip(raw) {
+            if v < 5 {
+                *dest = Some(v);
+            } else if v == ROSTER_IDX_NONE {
+                *dest = None;
+            } else {
+                return None;
+            }
+        }
+        Some(Self(slots))
+    }
+
+    pub fn to_raw_slots(self) -> [u8; 5] {
+        self.0.map(|slot| slot.unwrap_or(ROSTER_IDX_NONE))
+    }
+
+    pub fn slot_for_role(&self, role: usize) -> Option<usize> {
+        self.0.get(role.min(4)).copied().flatten().map(usize::from)
+    }
+
+    pub fn role_for_slot(&self, lineup_pos: usize) -> Option<usize> {
+        self.0
+            .iter()
+            .position(|&slot| slot.is_some_and(|pos| usize::from(pos) == lineup_pos))
+    }
+
+    pub fn role_for_slot_or_default(&self, lineup_pos: usize) -> usize {
+        self.role_for_slot(lineup_pos).unwrap_or(lineup_pos).min(4)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct PassFlightContext {
-    pub passer_slot: u8,
-    pub target_slot: u8,
+    pub passer_slot: CourtSlot,
+    pub target_slot: CourtSlot,
     pub pass_kind: u8,
     pub is_extra_pass: bool,
     pub ticks_elapsed: u16,
@@ -816,6 +894,27 @@ pub struct TeamRuntimeState {
     pub active_lineup_slots: [u8; 5],
 }
 
+impl TeamRuntimeState {
+    pub fn roster_at(&self, lineup_pos: usize) -> Option<RosterIdx> {
+        self.active_lineup_slots
+            .get(lineup_pos)
+            .copied()
+            .filter(|&r| r != ROSTER_IDX_NONE)
+    }
+
+    pub fn roster_at_slot(&self, slot: CourtSlot) -> Option<RosterIdx> {
+        self.roster_at(slot.lineup_pos())
+    }
+
+    pub fn active_slots(&self) -> impl Iterator<Item = (usize, RosterIdx)> + '_ {
+        self.active_lineup_slots
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(pos, r)| (r != ROSTER_IDX_NONE).then_some((pos, r)))
+    }
+}
+
 impl Default for TeamRuntimeState {
     fn default() -> Self {
         Self {
@@ -917,7 +1016,7 @@ pub struct GameState {
     pub play_phase_idx: [u8; 2],
     pub play_phase_elapsed_ds: [u16; 2],
     pub play_mirrored: [bool; 2],
-    pub slot_bindings: [[u8; 5]; 2],
+    pub slot_bindings: [RoleBindings; 2],
     pub defense_plans: [TeamDefensePlan; 2],
     pub active_pace: [u8; 2],
     pub full_court_press: [bool; 2],
@@ -948,7 +1047,7 @@ pub struct GameState {
     pub screen_ready_ticks: [u8; 2],
     pub active_drive_target_xy: [f64; 2],
     pub pnr_read_branch: [u8; 2],
-    pub xout_rotator_slot: [u8; 2],
+    pub xout_rotator_slot: [Option<CourtSlot>; 2],
     pub xout_timer_ds: [u8; 2],
 
     // 5. Full Roster Players (30 fixed slots)

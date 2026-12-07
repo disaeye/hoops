@@ -6,6 +6,7 @@ use hoops_core::decision::{
     TeamSide, TransitionLaneAssignment,
 };
 use hoops_core::rules::set_clocks_exact_ds;
+use hoops_core::state::CourtSlot;
 use hoops_core::*;
 
 fn backcourt(off: usize, is_break: bool) -> (MatchInitSpecV2, SimulationEngine, VecSimSink) {
@@ -269,8 +270,8 @@ fn pass_flight_keeps_break_lanes_and_defers_halfcourt_entry_until_control() {
         eng.state.ball.owner_slot = None;
         eng.state.ball.ball_state = BallState::PassFlight;
         eng.state.ball.pass_ctx = Some(PassFlightContext {
-            passer_slot: passer,
-            target_slot: receiver,
+            passer_slot: CourtSlot::new_checked(passer),
+            target_slot: CourtSlot::new_checked(receiver),
             pass_kind: PassKind::Outlet as u8,
             is_extra_pass: false,
             ticks_elapsed: 0,

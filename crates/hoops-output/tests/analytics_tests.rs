@@ -22,7 +22,8 @@ fn ev(tick: u32, seq: u64, payload: GameRecordEventPayload) -> GameRecordEventV1
     }
 }
 
-fn shot_released(
+#[derive(Clone, Copy)]
+struct ShotReleaseSpec {
     id: u32,
     tick: u32,
     seq: u64,
@@ -32,18 +33,20 @@ fn shot_released(
     defender_slot: u8,
     dist_mm: u16,
     c_centi: u16,
-) -> GameRecordEventV1 {
+}
+
+fn shot_released(s: ShotReleaseSpec) -> GameRecordEventV1 {
     ev(
-        tick,
-        seq,
+        s.tick,
+        s.seq,
         GameRecordEventPayload::ShotReleased {
-            shot_id: id,
-            shooter_roster_idx: shooter,
-            shot_value: value,
-            release_zone: zone,
-            defender_slot,
-            nearest_def_dist_mm: dist_mm,
-            c_geom_centi: c_centi,
+            shot_id: s.id,
+            shooter_roster_idx: s.shooter,
+            shot_value: s.value,
+            release_zone: s.zone,
+            defender_slot: s.defender_slot,
+            nearest_def_dist_mm: s.dist_mm,
+            c_geom_centi: s.c_centi,
             release_x_mm: 0,
             release_y_mm: 0,
         },
@@ -162,7 +165,17 @@ fn shot_zone_cards_split_by_zone_and_qsq_is_the_shared_cell_rate() {
     // Player 0: 20 shots, value 2, zone 1, contest B1 -> 12 made. Player 1: same cell, 4 made.
     for (shooter, made) in [(0u8, 12u32), (1u8, 4u32)] {
         for i in 0..20u32 {
-            events.push(shot_released(id, 100 + i, seq, shooter, 2, 1, 5, 900, 10));
+            events.push(shot_released(ShotReleaseSpec {
+                id,
+                tick: 100 + i,
+                seq,
+                shooter,
+                value: 2,
+                zone: 1,
+                defender_slot: 5,
+                dist_mm: 900,
+                c_centi: 10,
+            }));
             seq += 1;
             events.push(shot_resolved(id, 101 + i, seq, i < made, ROSTER_IDX_NONE));
             seq += 1;
@@ -170,7 +183,17 @@ fn shot_zone_cards_split_by_zone_and_qsq_is_the_shared_cell_rate() {
         }
     }
     // Player 0 also takes one three in zone 4 that is blocked.
-    events.push(shot_released(id, 400, seq, 0, 3, 4, 5, 300, 80));
+    events.push(shot_released(ShotReleaseSpec {
+        id,
+        tick: 400,
+        seq,
+        shooter: 0,
+        value: 3,
+        zone: 4,
+        defender_slot: 5,
+        dist_mm: 300,
+        c_centi: 80,
+    }));
     events.push(shot_resolved(id, 401, seq + 1, false, 15));
     let cards = project_player_cards(&[], &events);
     let a = cards.shot_zones.iter().find(|c| c.roster_idx == 0).unwrap();
@@ -218,9 +241,29 @@ fn a_screener_within_range_before_a_make_gets_a_screen_assist_but_a_far_one_does
         ),
     ];
     let events = vec![
-        shot_released(1, 110, 1, 0, 3, 4, 5, 2000, 10),
+        shot_released(ShotReleaseSpec {
+            id: 1,
+            tick: 110,
+            seq: 1,
+            shooter: 0,
+            value: 3,
+            zone: 4,
+            defender_slot: 5,
+            dist_mm: 2000,
+            c_centi: 10,
+        }),
         shot_resolved(1, 112, 2, true, ROSTER_IDX_NONE),
-        shot_released(2, 310, 3, 0, 2, 0, 5, 2000, 10),
+        shot_released(ShotReleaseSpec {
+            id: 2,
+            tick: 310,
+            seq: 3,
+            shooter: 0,
+            value: 2,
+            zone: 0,
+            defender_slot: 5,
+            dist_mm: 2000,
+            c_centi: 10,
+        }),
         shot_resolved(2, 312, 4, true, ROSTER_IDX_NONE),
     ];
     let cards = project_player_cards(&frames, &events);
@@ -247,7 +290,17 @@ fn rim_protection_compares_each_defenders_contested_rim_rate_to_the_rest_of_the_
     // Defender 15 concedes 5/10 contested rim shots; defender 16 concedes 1/10.
     for (def_slot, made) in [(5u8, 5u32), (6u8, 1u32)] {
         for i in 0..10u32 {
-            events.push(shot_released(id, 100, seq, 0, 2, 0, def_slot, 1000, 10));
+            events.push(shot_released(ShotReleaseSpec {
+                id,
+                tick: 100,
+                seq,
+                shooter: 0,
+                value: 2,
+                zone: 0,
+                defender_slot: def_slot,
+                dist_mm: 1000,
+                c_centi: 10,
+            }));
             seq += 1;
             events.push(shot_resolved(id, 101, seq, i < made, ROSTER_IDX_NONE));
             seq += 1;
@@ -255,30 +308,30 @@ fn rim_protection_compares_each_defenders_contested_rim_rate_to_the_rest_of_the_
         }
     }
     // One rim shot with the nearest defender far away is not a contested rim attempt.
-    events.push(shot_released(
+    events.push(shot_released(ShotReleaseSpec {
         id,
-        100,
+        tick: 100,
         seq,
-        0,
-        2,
-        0,
-        5,
-        RIM_CONTEST_MAX_DIST_MM + 1,
-        10,
-    ));
+        shooter: 0,
+        value: 2,
+        zone: 0,
+        defender_slot: 5,
+        dist_mm: RIM_CONTEST_MAX_DIST_MM + 1,
+        c_centi: 10,
+    }));
     events.push(shot_resolved(id, 101, seq + 1, true, ROSTER_IDX_NONE));
     // The blocker gets credit independently of the nearest defender at release.
-    events.push(shot_released(
-        id + 1,
-        100,
-        seq + 2,
-        0,
-        2,
-        0,
-        5,
-        RIM_CONTEST_MAX_DIST_MM + 1,
-        10,
-    ));
+    events.push(shot_released(ShotReleaseSpec {
+        id: id + 1,
+        tick: 100,
+        seq: seq + 2,
+        shooter: 0,
+        value: 2,
+        zone: 0,
+        defender_slot: 5,
+        dist_mm: RIM_CONTEST_MAX_DIST_MM + 1,
+        c_centi: 10,
+    }));
     events.push(shot_resolved(id + 1, 101, seq + 3, false, 17));
     let cards = project_player_cards(&frames, &events);
     let blocker = cards
@@ -415,7 +468,7 @@ fn real_game_cards_reconcile_with_the_event_log_and_visibility_filters_sides() {
         "a real game yields at least one structured finding"
     );
     for f in &full.findings {
-        assert!(!f.code.is_empty() && !f.text.is_empty() && f.metric != "");
+        assert!(!f.code.is_empty() && !f.text.is_empty() && !f.metric.is_empty());
     }
     let steals: u16 = full.turnovers.iter().map(|t| t.steals).sum();
     let non_steals: u16 = full
@@ -534,7 +587,6 @@ fn coach_findings_fire_on_constructed_threshold_crossings() {
         roster_idx: 3,
         screen_assists: 4,
         screen_assist_pts: 9,
-        ..ScreenAssistCard::default()
     }];
     let findings = build_coach_findings(&stints, &turnovers, &shot_zones, &rim, &screens);
     let codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();

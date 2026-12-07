@@ -3,8 +3,6 @@
 mod continuity;
 pub mod request;
 
-pub(crate) use continuity::{read_finite, write_finite};
-
 use serde::{Deserialize, Serialize};
 
 use crate::{BallState, CommandSide, DribbleStatus, GameState, PivotFoot, PlayerActionState};
@@ -116,9 +114,9 @@ pub struct PlayerObservation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-struct Seen<T> {
-    tick: u32,
-    value: T,
+pub(crate) struct Seen<T> {
+    pub(crate) tick: u32,
+    pub(crate) value: T,
 }
 
 /// Memory is bound to one roster identity. Invisible data cannot refresh it;
@@ -128,6 +126,30 @@ pub struct PlayerMemory {
     observer: Option<u8>,
     players: [Option<Seen<PlayerCue>>; 30],
     ball: Option<Seen<BallCue>>,
+}
+
+pub(crate) type PlayerMemoryParts<'a> = (
+    Option<u8>,
+    &'a [Option<Seen<PlayerCue>>; 30],
+    Option<Seen<BallCue>>,
+);
+
+impl PlayerMemory {
+    pub(crate) fn parts(&self) -> PlayerMemoryParts<'_> {
+        (self.observer, &self.players, self.ball)
+    }
+
+    pub(crate) fn from_parts(
+        observer: Option<u8>,
+        players: [Option<Seen<PlayerCue>>; 30],
+        ball: Option<Seen<BallCue>>,
+    ) -> Self {
+        Self {
+            observer,
+            players,
+            ball,
+        }
+    }
 }
 
 /// Observe one on-court player. Calling code supplies only the instruction that
@@ -254,7 +276,7 @@ pub fn project_player_observation(
     })
 }
 
-fn roster_side(roster: u8) -> Option<CommandSide> {
+pub(crate) fn roster_side(roster: u8) -> Option<CommandSide> {
     match roster {
         0..=14 => Some(CommandSide::Home),
         15..=29 => Some(CommandSide::Away),

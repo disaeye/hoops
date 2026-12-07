@@ -4,8 +4,7 @@ use crate::decision::{self, DecisionPoint, MatchPolicies, PolicyRegistry, TeamSi
 use crate::model::VecSimSink;
 use std::sync::{Arc, Mutex};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use crate::test_common as common;
 
 type Seen = Arc<Mutex<Vec<decision::TransitionWindowObservation>>>;
 

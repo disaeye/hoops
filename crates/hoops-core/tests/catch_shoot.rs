@@ -2,6 +2,7 @@ mod common;
 
 use common::make_init_spec_with_ruleset;
 use hoops_core::rules::set_clocks_exact_ds;
+use hoops_core::state::CourtSlot;
 use hoops_core::*;
 
 const RECEIVER: usize = 1;
@@ -60,8 +61,8 @@ fn pass_fixture(
     e.state.ball.position_m = start;
     e.state.ball.ball_state = BallState::PassFlight;
     e.state.ball.pass_ctx = Some(PassFlightContext {
-        passer_slot: 0,
-        target_slot: 1,
+        passer_slot: CourtSlot::new_checked(0),
+        target_slot: CourtSlot::new_checked(1),
         pass_kind: PassKind::Chest as u8,
         is_extra_pass: false,
         ticks_elapsed: 0,

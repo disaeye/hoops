@@ -1,6 +1,7 @@
 //! Native strict policy adapters. Legacy call sites remain the fallback when unbound.
 
 use super::{decision, offense::OffensePlan, OffBallScreen, SimulationEngine};
+use crate::config_ir::PlayActionKindV2;
 use crate::intent::{MoveCommitment, MoveWindow, ObservedPlay, OffBallMoveIntent, OffBallRoute};
 use crate::offball::{
     plan_offball, MoveTarget, OffBallActor, OffBallJob, OffBallRequest, StrictOffBallObservation,
@@ -8,21 +9,54 @@ use crate::offball::{
 use crate::perception::request::{observed_contest, ContestIntent, ShotMotionObservation};
 use crate::perception::{project_player_observation, AssignedRole, CoachInstruction, PlayerMemory};
 use crate::screen_intent::{OwnScreenFacts, ScreenDirective, ScreenProgress};
-use crate::wire_schema_v1::PlayActionKindV2;
 use crate::{CommandSide, PlayerActionState};
 
-#[derive(Debug, Default, Clone)]
-pub(super) struct StrictActorState {
-    pub(super) memory: PlayerMemory,
-    pub(super) movement: MoveCommitment,
-    pub(super) screen: ScreenProgress,
-    pub(super) assignment: Option<CoachInstruction>,
-    pub(super) contact_tick: Option<u32>,
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct StrictActorState {
+    pub(crate) memory: PlayerMemory,
+    pub(crate) movement: MoveCommitment,
+    pub(crate) screen: ScreenProgress,
+    pub(crate) assignment: Option<CoachInstruction>,
+    pub(crate) contact_tick: Option<u32>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct StrictPolicyState {
-    pub(super) actors: [Option<Box<StrictActorState>>; 30],
+    pub(crate) actors: [Option<Box<StrictActorState>>; 30],
+}
+
+impl StrictPolicyState {
+    pub(crate) fn valid_at(&self, completed_tick: u32) -> bool {
+        self.actors.iter().any(Option::is_some)
+            && self.actors.iter().enumerate().all(|(roster, a)| {
+                a.as_ref().is_none_or(|actor| {
+                    let roster = roster as u8;
+                    actor.memory.valid_at(roster, completed_tick)
+                        && actor.movement.valid_at(completed_tick)
+                        && actor.screen.valid_at(roster, completed_tick)
+                        && actor.contact_tick.is_none_or(|t| t <= completed_tick)
+                        && actor.assignment.is_none_or(|a| {
+                            let anchor = match a.role {
+                                AssignedRole::Space { anchor_m }
+                                | AssignedRole::Cut { anchor_m } => anchor_m,
+                                AssignedRole::Screen {
+                                    anchor_m,
+                                    beneficiary,
+                                } => {
+                                    if beneficiary == roster || beneficiary / 15 != roster / 15 {
+                                        return false;
+                                    }
+                                    anchor_m
+                                }
+                            };
+                            a.recipient == roster
+                                && a.sent_tick <= completed_tick
+                                && a.expires_at_tick > a.sent_tick
+                                && anchor.into_iter().all(f64::is_finite)
+                        })
+                })
+            })
+    }
 }
 
 const SCREEN_RELEASE_CANDIDATES: [OffBallMoveIntent; 5] = [
@@ -47,6 +81,13 @@ const SCREEN_RELEASE_CANDIDATES: [OffBallMoveIntent; 5] = [
         commit_ticks: 10,
     },
 ];
+
+pub(super) struct StrictOffballSlots<'a> {
+    pub(super) off: usize,
+    pub(super) enabled: [bool; 5],
+    pub(super) engine_owned: [bool; 5],
+    pub(super) must_exit: &'a [bool; 5],
+}
 
 impl SimulationEngine {
     pub(super) fn uses_strict_offball(&self, team: usize, roster: u8) -> bool {
@@ -176,9 +217,7 @@ impl SimulationEngine {
         // a screen or roll assignment here, since those have separate engine
         // execution contracts.
         let phase = self.active_play_phase(off)?;
-        let role = self.state.slot_bindings[off]
-            .iter()
-            .position(|&bound| usize::from(bound) == slot)?;
+        let role = self.state.slot_bindings[off].role_for_slot(slot)?;
         let (kind, anchor_kind, side_tag, _, dx_m, dy_m, _) = phase.actions[role.min(4)];
         let role_kind = match kind {
             0 | 1 => 0,
@@ -239,16 +278,21 @@ impl SimulationEngine {
         .flatten()
     }
 
+    /// Strict-policy off-ball adapter for non-legacy off-ball bindings.
+    /// Legacy slots stay untouched when `enabled[slot]` is false.
     pub(super) fn apply_strict_offball(
         &mut self,
-        off: usize,
-        enabled: [bool; 5],
-        engine_owned: [bool; 5],
-        must_exit: &[bool; 5],
+        slots: StrictOffballSlots<'_>,
         on_ball_screen: Option<(usize, usize)>,
         offball_screens: &[OffBallScreen],
         plans: &mut [Option<OffensePlan>; 10],
     ) {
+        let StrictOffballSlots {
+            off,
+            enabled,
+            engine_owned,
+            must_exit,
+        } = slots;
         let side = if off == 0 {
             CommandSide::Home
         } else {

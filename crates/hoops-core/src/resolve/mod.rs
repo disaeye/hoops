@@ -1,5 +1,5 @@
 use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
-use crate::wire_schema_v1::*;
+use crate::{config_ir::*, enums::*, tunables::*};
 
 /// Deterministic badge modifier evaluation: sorted by `badge_id` ascending,
 /// accumulating all additions first, then multiplying all multipliers `(base + ΣΔ) * Πf` (§4.1).
@@ -229,22 +229,27 @@ pub fn compute_shot_probabilities(
     }
 }
 
+#[derive(Debug)]
+pub struct ShotRngContext<'a> {
+    pub philox_key: [u32; 2],
+    pub possession_id: u32,
+    pub possession_tick: u16,
+    pub counters: &'a mut [[u16; 9]; 33],
+    pub canonical_actor_id: u8,
+}
+
 pub fn sample_intended_shot_outcome(
-    philox_key: [u32; 2],
-    possession_id: u32,
-    possession_tick: u16,
-    counters: &mut [[u16; 9]; 33],
-    canonical_actor_id: u8,
+    rng: ShotRngContext<'_>,
     probs: ShotOutcomeProbs,
     tunables: &EngineTunables,
     inp: ShotEvalInputs,
 ) -> Result<(IntendedOutcomeClass, bool), RngBudgetExceeded> {
     let u1 = sample_u53_checked(
-        philox_key,
-        possession_id,
-        possession_tick,
-        counters,
-        canonical_actor_id,
+        rng.philox_key,
+        rng.possession_id,
+        rng.possession_tick,
+        rng.counters,
+        rng.canonical_actor_id,
         RngPurpose::ShotOutcome,
     )?;
     if !inp.release_foul && u1 < probs.p_blk_tov {
@@ -252,11 +257,11 @@ pub fn sample_intended_shot_outcome(
     }
 
     let u2 = sample_u53_checked(
-        philox_key,
-        possession_id,
-        possession_tick,
-        counters,
-        canonical_actor_id,
+        rng.philox_key,
+        rng.possession_id,
+        rng.possession_tick,
+        rng.counters,
+        rng.canonical_actor_id,
         RngPurpose::ShotOutcome,
     )?;
 
