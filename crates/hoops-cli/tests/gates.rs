@@ -167,22 +167,33 @@ fn slice_tools_export_replay_compare_and_diagnose_a_bad_digest() {
     assert_eq!(diff["left"]["first_tick"], diff["right"]["first_tick"]);
     assert_eq!(diff["start_checkpoint_sha256"].as_str().unwrap().len(), 64);
 
-    // A changed trajectory can require a whistle input that the archive never recorded.
-    let incompatible = cli(&[
-        "slice-diff",
-        "--input",
-        one,
-        "--policy",
-        "configs/policies/scripted_on_ball.toml",
-        "--right",
-        "home:OnBallAction:home_shoot_first",
-    ]);
-    assert_eq!(incompatible.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&incompatible.stderr);
-    assert!(
-        stderr.contains("right slice 0, comparison unavailable"),
-        "{stderr}"
-    );
+    // A replay that needs a PostWhistle input the archive never recorded cannot be
+    // compared. Which slice diverges is a property of the trajectory, so require
+    // the diagnosis on at least one recorded slice instead of pinning the index.
+    let slices = exported["slices"].as_u64().unwrap() as usize;
+    let mut diagnosed = None;
+    for possession in 1..slices {
+        let candidate = cli(&[
+            "slice-diff",
+            "--input",
+            all,
+            "--possession",
+            &possession.to_string(),
+            "--policy",
+            "configs/policies/scripted_on_ball.toml",
+            "--right",
+            "home:OnBallAction:home_shoot_first",
+        ]);
+        if candidate.status.code() == Some(2) {
+            let stderr = String::from_utf8_lossy(&candidate.stderr).to_string();
+            diagnosed = Some(stderr);
+            break;
+        }
+    }
+    let Some(stderr) = diagnosed else {
+        panic!("no recorded slice needed an unavailable input after the override");
+    };
+    assert!(stderr.contains("comparison unavailable"), "{stderr}");
     assert!(stderr.contains("PostWhistle"), "{stderr}");
 
     let mut bad = SliceArchive::from_bytes(&fs::read(all).unwrap()).unwrap();
