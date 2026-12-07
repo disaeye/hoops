@@ -6,6 +6,8 @@
 
 在仓库根目录运行。Rust 版本、组件及 WASM target 由 `rust-toolchain.toml` 指定；Node 版本见 `.node-version`。只跑 Rust 和无需浏览器的 JS 检查时，无需安装 npm 依赖。
 
+验证产物受 [`target_guard.sh`](../scripts/target_guard.sh) 约束：`bash scripts/target_guard.sh report` 只报告预算，`check` 在 `scripts/check.sh` 的验证前后执行，超出任一硬预算时拒绝开始/结束验证；软预算只告警。默认预算（GiB）为整个 target 12/16、`debug/incremental` 4/6、`verify` 1/2、`filmroom` 1/3、`measure` 0/1（软/硬）。`clean-expired` 默认只演练候选；必须显式 `--apply` 才会删除已过期的直接子目录，并尊重 `.keep`/`.active`。它不会自动清理增量缓存或整个 target；超限后的清理需先人工检查。当前若 target 已超硬限额，应优先使用精确 Rust 命令，不启动 `check.sh` 全量门禁，待人工清理后再跑。
+
 ```bash
 bash scripts/check.sh lint      # rustfmt、Clippy、Node 单测、文档一致性与球场/协议校验
 bash scripts/check.sh rust      # 全 workspace / all targets / all features + doctest（release）
@@ -22,8 +24,22 @@ bash scripts/check.sh browser   # 编译 server，运行两套真实 Chromium �
 | `rust` | 覆盖配置、物理/规则、NBA/FIBA 整场 Layer 1、协议、存档、反事实及 HTTP/WS。分配次数、算术上限和子步时长仍是硬断言。release 避免 debug 下整场模拟过慢。 |
 | `wasm` | 每次重建两端，不依赖历史 `target/verify` 文件。校验 spec 摘要、HTR1 长度与序列、冻结 ABI、命令欠容重试与幂等、64 页上限和初始化后零增长。三类哈希逐拍一致，最后一拍必须完赛；仅前缀一致不算整场通过。 |
 | `browser` | 每套用例各起一个绑定随机 loopback 端口的 server，使用临时数据目录、健康检查和超时，退出时清理。覆盖移动/桌面、直播、执教、档案、Sidecar、观战限制和书签刷新恢复。日志及截图写入 `target/verify/viewer/`，WASM 证据写入 `target/verify/wasm/`；CI 保存 7 天。 |
+| 产物预算 | `scripts/check.sh` 每次入口前后调用 `target_guard.sh check`；硬超限即停止，软超限告警。报告与过期清理见上述命令。 |
 
 手动验证前缀仍可用 `hoops-cli lint --max-ticks N` 和 `hoops-cli trace-hashes --ticks N ...`；需整场证据时应加 `--require-finished`。`lint` 的 `end_reason: null` 表示只有前缀；`passed: true` 不等于正常完赛。
+
+## 比赛过程验收
+
+按[比赛逻辑架构审计](BASKETBALL_LOGIC_ARCHITECTURE_AUDIT.md)先证明局面为什么走到下一步。每个独立问题先固定复现和可判断的证据；局部验收不能推到统一收尾。
+
+1. **独立规则判例**：从适用联赛规则和已执行事实推导权威答案，断言控制／资格、比分、两表、裁决和重启。相同事实替换策略仍同裁决；[三口径规范核账](POSSESSION_RULES_AUDIT.md)不把统计结论当规则。
+2. **策略单因素反事实**：从相同可复现局面改变一个合法输入（例如领先与落后、可见夹击或可执行的出手机会），检查观察、窗口、意图接受、持续与打断以及结果。允许合理失败，不锁命中、次数或比分。
+3. **因果切片复盘**：以真实完成拍和已接受输入串联，核对实际消费的输入。分别验证旧档可读、旧轨迹复算和新版连续／串联／独立重演；停止拍输出归旧片。轨道 A 一致是确定性／兼容证据，不是篮球正确；[短切片 Golden](SLICE_GOLDEN.md)也不是自然终局或改判恢复的证明。过程夹具独立维护，不移动或重刷冻结 Golden。
+4. **整场与多种子**：用自然比赛串起开场、进攻、争抢、裁决、恢复和终局；统计与 `calibration` 用来找反例、漏掉的窗口或退化，不用区间偏差替代复盘，也不挑种子。
+
+现有工程、校准命令及阈值保持原样。分别报告规则断言、过程反事实、重演与兼容、工程门禁、校准和未覆盖项；保留原始退出状态，区分新增回归、已在基线复现的已知失败与未跑。规则和协议兼容是硬约束，不用任何一层的通过抵消另一层的失败。
+
+**取得证据的方式**：执行任一比赛逻辑任务时，改代码与跑验证的顺序、编译闸门、精确过滤、后台回归、两次红灯上限与降级路径遵循 [EXECUTION_PROTOCOL.md](EXECUTION_PROTOCOL.md)。该协议只约束迭代方式，不减少或替代上述四类证据，也不豁免任何门禁。
 
 ## 性能、校准和夹具维护（独立于 PR）
 

@@ -1,6 +1,6 @@
 # Hoops 决策点解耦与单回合切片改造设计规范
 
-> **状态声明**：本文档保留最初的设计、示例接口与预期验收标准，不是已实现能力清单。Phase 1–3 的实际交付、局部验证和未跑门禁以[交付状态](DECISION_DELIVERY_STATUS.md)为准；当前接口、编码和问题分别见 [ARCHITECTURE.md](ARCHITECTURE.md)、[WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 和[延期问题账](DECISION_DEFERRED_ISSUES.md)。规则与统计口径以[三口径规范核账](POSSESSION_RULES_AUDIT.md)的版本和适用说明为准。
+> **状态声明**：本文档保留最初的设计、示例接口与预期验收标准，不是已实现能力清单。Phase 1–3 的实际交付、局部验证和未跑门禁以[交付状态](DECISION_DELIVERY_STATUS.md)为准；当前接口、编码和问题分别见 [ARCHITECTURE.md](ARCHITECTURE.md)、[WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) 和[延期问题账](DECISION_DEFERRED_ISSUES.md)。规则与统计口径以[三口径规范核账](POSSESSION_RULES_AUDIT.md)的版本和适用说明为准。后续实施按[比赛逻辑架构审计](BASKETBALL_LOGIC_ARCHITECTURE_AUDIT.md)的 P0–P2 因果顺序和[过程验收](TESTING.md#比赛过程验收)，不以本文的历史 Phase 顺序自动扩项。
 
 ---
 

@@ -1,6 +1,6 @@
 # 决策调用点源码核账
 
-> Goal `mx5td3ow-nbdv2b` / `p1-inventory` · 基线 `d9acc83edef8045caf9dcbe8d835aae78ea9db5f`。本表记的是改造前行为，不代表已实现可插拔接口。原设计的 25 条是对照索引，不是分母。发现的问题单列于[延期问题账](DECISION_DEFERRED_ISSUES.md)。
+> Goal `mx5td3ow-nbdv2b` / `p1-inventory` · 基线 `d9acc83edef8045caf9dcbe8d835aae78ea9db5f`。本表记的是改造前行为，不代表已实现可插拔接口。原设计的 25 条是对照索引，不是分母。发现的问题单列于[延期问题账](DECISION_DEFERRED_ISSUES.md)，后续归属看[比赛链索引](DECISION_DEFERRED_ISSUES.md#比赛链索引)。改造后应按[比赛逻辑合同](ARCHITECTURE.md#比赛逻辑合同)验证实际触发、观察、执行和交接，不以本表列出调用点证明该行为已成立。
 
 ## 范围和判据
 
@@ -73,7 +73,7 @@
 
 ### 枚举范围与可达性
 
-- [`CandidateAction`](../crates/hoops-core/src/tactics/mod.rs#L11) 的 7 项均有 P01 提交分支：`Hold`/`FollowPlay` 同为空操作（保留当前计划，各自评分和准入不同）；`Pass { target_slot, receiver_cid }` 启动飞行；`Shoot` 启动出手；`Drive { corridor }` 写入突破路径；`Pivot { dir_idx }` 固定两方向并更新脚步；`PumpFake` 写定时器并诱发防守起手反应。方向/队友参数按 [候选生成](../crates/hoops-core/src/tactics/mod.rs#L249) 和 [二次过滤](../crates/hoops-core/src/engine/offense.rs#L2424) 为准，不对全场球员开放。
+- [`CandidateAction`](../crates/hoops-core/src/tactics/mod.rs#L11) 的 7 项均有 P01 提交分支：`Hold` 接受为带有效期及实战打断的持球承诺；`FollowPlay` 绑定当前持球角色实际可继续的战术任务并抑制重复询问，见 `engine::follow_play_probe` / ISS-040；`Pass { target_slot, receiver_cid }` 启动飞行；`Shoot` 启动出手；`Drive { corridor }` 写入突破路径；`Pivot { dir_idx }` 固定两方向并更新脚步；`PumpFake` 写定时器并诱发防守起手反应。方向/队友参数按 [候选生成](../crates/hoops-core/src/tactics/mod.rs#L249) 和 [二次过滤](../crates/hoops-core/src/engine/offense.rs#L2424) 为准，不对全场球员开放。
 - [`PlayActionKindV2`](../crates/hoops-core/src/wire_schema_v1/config_ir.rs#L651) 12 项是**战术输入**，不是 12 个独立玩家决策：`SpaceAnchor`、`DribbleHold`、`SetScreen`、`RollToRim`、`HoverPaint`、`Dho` 进入 [legacy 目标分派](../crates/hoops-core/src/engine/offense.rs#L1598)；`OffballCut`/`Backdoor` 写 cut 状态，`GhostScreen` 走调整后的掩护目标，`GortatSeal` 走短路线但未提交独立封挡，`FakeDhoKeep` 影响递手判定和传球类别，`ZoneHighLow` 依据防守形状选槽位/锚点。测试参见 P02、P06、P07。
 - [`PlayerActionState`](../crates/hoops-core/src/wire_schema_v1/enums.rs#L622) 21 项是动作/运动标签：`Idle/Jog/Sprint/Dribble` 为执行标签；`Drive/PostBackdown/SetScreen/NavScreen` 由动作/战术/接触求解写入（`PostBackdown` 有低位战术路径但非自主候选）；`Pass/Catch` 为发射、接球结果；`ShootJumper/Layup/Dunk` 为投篮形态标签（Floater 非独立标签）；`DefSlide/Closeout/ContestJump/BoxOut/ReboundJump/PumpFake` 有已实现写入；`HustleDive/Fallen` 未发现生产写入，不作能力计数。
 - [`PassKind`](../crates/hoops-core/src/wire_schema_v1/enums.rs#L12) 是 P02 结果类别；只有存在选择分支且提交路径不同才纳入策略。`ShotForm` 的选择当前为执行层固定形态，参见 P03。`PlayEdgeConditionV2` 是节点准入事实，不等同于战术图选择结果（C07）。
