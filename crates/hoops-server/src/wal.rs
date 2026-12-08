@@ -1206,6 +1206,44 @@ fn validate_and_trim_wal(file: &mut File, manifest: &WalCommitManifest) -> Resul
             )));
         }
         if seq > manifest.authoritative_committed_wal_seq {
+            // A corrupted committed frame can also appear to have a large sequence.
+            // When a complete frame is present, verify its CRC before treating it
+            // as an uncommitted tail; incomplete higher-sequence tails remain
+            // recoverable once all active committed records have been found.
+            let meta_len = 30 + id_len as u64 + 5;
+            if len - offset >= meta_len {
+                let mut id_and_meta = vec![0u8; id_len + 5];
+                reader
+                    .read_exact(&mut id_and_meta)
+                    .map_err(|e| WalError::Io(e.to_string()))?;
+                let payload_len =
+                    u32::from_le_bytes(id_and_meta[id_len + 1..id_len + 5].try_into().unwrap())
+                        as u64;
+                let frame_len = meta_len + payload_len + 4;
+                if frame_len <= len - offset {
+                    let mut hasher = crc32fast::Hasher::new();
+                    hasher.update(&header);
+                    hasher.update(&id_and_meta);
+                    let mut remaining = payload_len;
+                    while remaining > 0 {
+                        let n = remaining.min(scratch.len() as u64) as usize;
+                        reader
+                            .read_exact(&mut scratch[..n])
+                            .map_err(|e| WalError::Io(e.to_string()))?;
+                        hasher.update(&scratch[..n]);
+                        remaining -= n as u64;
+                    }
+                    let mut crc = [0u8; 4];
+                    reader
+                        .read_exact(&mut crc)
+                        .map_err(|e| WalError::Io(e.to_string()))?;
+                    if hasher.finalize() != u32::from_le_bytes(crc) {
+                        return Err(WalError::Corrupted(format!(
+                            "CRC mismatch in WAL tail at byte {offset}"
+                        )));
+                    }
+                }
+            }
             uncommitted_header_read = true;
             break;
         }
@@ -1881,7 +1919,15 @@ mod tests {
         bad_magic[0] ^= 0xff;
         let mut bad_crc = good.clone();
         *bad_crc.last_mut().unwrap() ^= 0xff;
-        for damaged in [Vec::new(), good[..1].to_vec(), bad_magic, bad_crc] {
+        let mut bad_sequence = good.clone();
+        bad_sequence[11] ^= 0x80;
+        for damaged in [
+            Vec::new(),
+            good[..1].to_vec(),
+            bad_magic,
+            bad_crc,
+            bad_sequence,
+        ] {
             fs::write(&log, damaged).unwrap();
             assert!(
                 matches!(
@@ -1890,6 +1936,10 @@ mod tests {
                 ),
                 "an acknowledged but missing or corrupt record must not recover successfully"
             );
+            assert!(matches!(
+                SharedDurableWalStore::open(&dir),
+                Err(WalError::Corrupted(_))
+            ));
         }
         fs::write(&log, good).unwrap();
         store.deregister_terminal_sim("sim-1", 1).unwrap();
