@@ -311,6 +311,16 @@ fn real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct() {
         run_live_ticks(&mut engine, 1);
         ticks += 1;
     }
+    assert!(
+        engine.state.ball.position_m[0] >= 0.0,
+        "ball did not cross half-court within {ticks} ticks"
+    );
+    assert_eq!(engine.state.active_play_id[0].as_str(), "five_out_delay");
+    assert_eq!(
+        engine.state.slot_bindings[0].to_raw_slots(),
+        roles,
+        "the active role bindings must remain stable at half-court"
+    );
     for _ in 0..20 {
         run_live_ticks(&mut engine, 1);
     }
@@ -459,14 +469,20 @@ fn diag_corner_role_three_tick_travel() {
     let mut engine = engine(&bundle, "five_out_delay", 204, seen.clone());
     enter_configured_play(&mut engine, "five_out_delay", 400);
     let roles = roles_for(&engine);
-    for role in [1usize, 2, 3] {
-        let roster = role_roster(&engine, roles, role).unwrap();
-        let anchor = anchor_for_role(&engine, role);
-        let before = [
-            engine.state.players[usize::from(roster)].x_m,
-            engine.state.players[usize::from(roster)].y_m,
-        ];
-        run_live_ticks(&mut engine, 3);
+    let baselines: Vec<_> = [1usize, 2, 3]
+        .iter()
+        .map(|&role| {
+            let roster = role_roster(&engine, roles, role).unwrap();
+            let anchor = anchor_for_role(&engine, role);
+            let before = [
+                engine.state.players[usize::from(roster)].x_m,
+                engine.state.players[usize::from(roster)].y_m,
+            ];
+            (role, roster, anchor, before)
+        })
+        .collect();
+    run_live_ticks(&mut engine, 3);
+    for (role, roster, anchor, before) in baselines {
         let after = [
             engine.state.players[usize::from(roster)].x_m,
             engine.state.players[usize::from(roster)].y_m,

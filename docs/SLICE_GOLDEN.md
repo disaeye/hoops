@@ -11,7 +11,7 @@
 
 > **当前状态提示**：`slice_golden` 用例由 `cargo test --locked -p hoops-audit --test slice_golden` 运行，拆分为两项职责：`frozen_slice_archives_decode_and_validate_metadata` 验证历史 `.hslice` 格式解码与边界元数据往返兼容性（不跨演进版本锁定 M0 `output_sha256`）；`current_engine_slices_replay_and_chain_identically` 在当前引擎下验证 NBA / 42 与 FIBA / 7 连续、串联、独立重演一致。第 0 拍只校验开场检查点和日记，不逐字节比对原始 `PeriodStarted` 事件（`DEC-043`）；连续意图字段随检查点摘要校验，未进入逐拍旧哈希链（`DEC-035`）。
 >
-> 夹具若与当前引擎漂移，用 `--ignored --nocapture` 运行 `diag_frozen_fixture_field_mismatch` 与 `diag_frozen_fixture_end_state_diff` 两个只读诊断：前者报告首个不一致的字段（边界 / stop_reason / 输出哈希 / 日记 / 终态检查点），后者逐字段比较终态 `GameState`。12-05 夹具的漂移来源见 [`DEC-076`](CODE_ISSUES.md#dec-076冻结切片夹具漂移来源已定性)。
+> 夹具若与当前引擎漂移，用 `--ignored --nocapture` 运行 `diag_frozen_fixture_field_mismatch` 与 `diag_frozen_fixture_end_state_diff` 两个只读诊断：前者报告边界、stop_reason、输出哈希、日记和终态检查点的比较结果；后者仅在终态 tick 相同时比较全部 roster 位的选定运动字段、动作状态及球的位置，并非整个 `GameState` 的完整比较。12-05 夹具的漂移来源见 [`DEC-076`](CODE_ISSUES.md#dec-076冻结切片夹具漂移来源已定性)。
 
 ## 样本复现
 

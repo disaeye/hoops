@@ -298,8 +298,8 @@ fn diag_frozen_fixture_field_mismatch() {
     }
 }
 
-/// Read-only diagnostic for DEC-076: which state fields of the frozen fixture's end
-/// checkpoint disagree with the current engine's replay of the same slice?
+/// Read-only DEC-076 diagnostic for selected player motion/action and ball-position
+/// fields at the same end tick. This is not a whole-checkpoint comparison.
 #[test]
 #[ignore = "read-only diagnostic; prints the first differing state fields"]
 fn diag_frozen_fixture_end_state_diff() {
@@ -331,7 +331,7 @@ fn diag_frozen_fixture_end_state_diff() {
             continue;
         }
         let mut diffs = 0;
-        for i in 0..10 {
+        for i in 0..a.state.players.len() {
             let (pa, pb) = (&a.state.players[i], &b.state.players[i]);
             let fields = [
                 ("x", pa.x_m, pb.x_m),
@@ -349,11 +349,13 @@ fn diag_frozen_fixture_end_state_diff() {
                     diffs += 1;
                 }
             }
-            if pa.action_state != pb.action_state && diffs < 12 {
-                eprintln!(
-                    "{seed}: player {i} action_state: fixture={:?} replay={:?}",
-                    pa.action_state, pb.action_state
-                );
+            if pa.action_state != pb.action_state {
+                if diffs < 12 {
+                    eprintln!(
+                        "{seed}: player {i} action_state: fixture={:?} replay={:?}",
+                        pa.action_state, pb.action_state
+                    );
+                }
                 diffs += 1;
             }
         }
@@ -363,11 +365,13 @@ fn diag_frozen_fixture_end_state_diff() {
             ("ball_y", ba.position_m[1], bb.position_m[1]),
             ("ball_z", ba.position_m[2], bb.position_m[2]),
         ] {
-            if (va - vb).abs() > 1e-9 && diffs < 12 {
-                eprintln!("{seed}: {name}: fixture={va:.4} replay={vb:.4}");
+            if (va - vb).abs() > 1e-9 {
+                if diffs < 12 {
+                    eprintln!("{seed}: {name}: fixture={va:.4} replay={vb:.4}");
+                }
                 diffs += 1;
             }
         }
-        eprintln!("{seed}: total differing state fields = {diffs}");
+        eprintln!("{seed}: differing selected player/ball fields = {diffs}");
     }
 }

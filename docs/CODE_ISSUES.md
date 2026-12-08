@@ -99,7 +99,7 @@
 ### `DEC-076`：冻结切片夹具漂移来源（已定性）
 - **位置**：[`slice_golden.rs`](../crates/hoops-audit/tests/slice_golden.rs)（`diag_frozen_fixture_field_mismatch` / `diag_frozen_fixture_end_state_diff` 两个 `#[ignore]` 只读诊断）。
 - **结论**：HEAD 的 `nba.hslice` / `fiba.hslice` 文件 mtime 为 2026-12-05 07:11，由 `cdedb3a` 之前的引擎录制；`cdedb3a`（37 个引擎文件：`transition_window_ticks` 门控、攻向统一、`airborne = z > 0.02`、传球飞行拍数）与标为“重录”的 `2ed4515` 在 2026-12-07 同批提交，夹具并未重新录制。用当前引擎重放：
-  - NBA/42：回合边界 16–64、stop_reason、日记条目与事件数完全一致，仅主队槽 3 一名无球球员在 tick 65 的位置（4–6 cm）与速度向量不同，其余 9 人、球、全部动作状态逐字段一致——运动目标微偏，非篮球逻辑变化。
+  - NBA/42：回合边界 16–64、stop_reason、日记条目与事件数一致。tick 65 对全部 30 个 roster 位的选定运动字段、动作状态及球的位置逐项比较，仅主队 roster 3 的位置（4–6 cm）与速度向量不同；这不是对整个检查点或所有篮球逻辑字段的比较。
   - FIBA/7：回合在 190 拍结束而夹具为 209 拍，投篮/三分出手统计相同——散球→建立控制的解决速度快了 19 拍，属 `cdedb3a` 中散球/`airborne`/攻向相关改动。
   - `defensive_three_seconds`：当前两场种子为 0/0；账本原记的 19 次是在途工作树上的瞬态观测，从未提交；单元判例证明规则在构造条件下仍触发。
 - **残余**：FIBA 19 拍差异未在 `cdedb3a` 内逐 hunk 二分；因夹具已改为只校验格式兼容、不再门禁轨迹，该二分无门禁价值，留待 M1 散球/篮板迭代触达时顺手核对。
