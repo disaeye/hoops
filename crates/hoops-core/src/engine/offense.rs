@@ -66,7 +66,6 @@ pub(super) struct OffenseTargetContext<'a> {
     pub(super) rim_xy: (f64, f64),
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) struct OffenseTailContext<'a> {
     pub(super) off_idx: usize,
     pub(super) p_pos: usize,
@@ -223,7 +222,7 @@ struct HandlerExecutionContext {
     off_idx: usize,
     def_idx: usize,
     off_side: CommandSide,
-    owner_slot: u8,
+    owner_slot: CourtSlot,
     owner_r: u8,
     rank: usize,
     def_rank: usize,
@@ -2796,12 +2795,11 @@ impl SimulationEngine {
         (ox, oy): (f64, f64),
         attack_dir: f64,
     ) -> Result<(), RngBudgetExceeded> {
-        // Validate the handler slot once at entry (the `% 5` lineup indexing below
-        // assumes a real court slot); the later `CourtSlot` construction is then
-        // infallible and the panic, should the invariant ever break, names the cause.
-        let owner_slot = CourtSlot::try_from_raw(owner_slot)
-            .expect("ball handler must be a court slot 0..10")
-            .raw();
+        // Validate the handler slot once at entry; `HandlerExecutionContext` and
+        // `PassFlightContext` carry the typed `CourtSlot` cleanly without re-checking.
+        let owner_slot_checked =
+            CourtSlot::try_from_raw(owner_slot).expect("ball handler must be a court slot 0..10");
+        let owner_slot = owner_slot_checked.raw();
         #[cfg(test)]
         super::clutch_probe::entered(owner_r);
         let off_side = if off_idx == 0 {
@@ -3487,7 +3485,7 @@ impl SimulationEngine {
             off_idx,
             def_idx,
             off_side,
-            owner_slot,
+            owner_slot: owner_slot_checked,
             owner_r,
             rank,
             def_rank,
@@ -3569,6 +3567,8 @@ impl SimulationEngine {
                 self.execute_handler_drive(&exec_ctx, corridor)?;
             }
             CandidateAction::Pass { target_slot, .. } => {
+                let target_slot = CourtSlot::try_from_raw(target_slot)
+                    .expect("pass target must be a court slot 0..10");
                 self.execute_handler_pass(&exec_ctx, target_slot)?;
             }
             CandidateAction::Shoot => {
@@ -4450,7 +4450,7 @@ impl SimulationEngine {
         self.state.players[ctx.owner_r as usize].action_state = PlayerActionState::Drive;
         self.state.players[ctx.owner_r as usize].action_timer_ds = 10;
 
-        let handler_pos_idx = (ctx.owner_slot as usize) % 5;
+        let handler_pos_idx = ctx.owner_slot.lineup_pos();
         let valid_scr_r = ctx.screener.unwrap_or(ctx.owner_r);
         let cov = ctx.observed_coverage.unwrap_or(PnrCoverageKind::Drop);
 
@@ -4559,14 +4559,11 @@ impl SimulationEngine {
     fn execute_handler_pass(
         &mut self,
         ctx: &HandlerExecutionContext,
-        target_slot: u8,
+        target_slot: CourtSlot,
     ) -> Result<(), RngBudgetExceeded> {
-        let target_slot = CourtSlot::try_from_raw(target_slot)
-            .expect("pass target must be a court slot 0..10")
-            .raw();
-        let target_team = (target_slot as usize) / 5;
+        let target_team = target_slot.team_index();
         let target_r =
-            self.state.team_states[target_team].active_lineup_slots[(target_slot as usize) % 5];
+            self.state.team_states[target_team].active_lineup_slots[target_slot.lineup_pos()];
         let receiver = self.state.players[usize::from(target_r)];
         let (tx, ty) = (receiver.x_m, receiver.y_m);
         let dist = libm::hypot(tx - ctx.ox, ty - ctx.oy);
@@ -4597,10 +4594,10 @@ impl SimulationEngine {
             1.55,
             &self.tunables,
         );
-        let handler_pos_idx = (ctx.owner_slot as usize) % 5;
+        let handler_pos_idx = ctx.owner_slot.lineup_pos();
         let handler_role_idx =
             self.state.slot_bindings[ctx.off_idx].role_for_slot_or_default(handler_pos_idx);
-        let target_pos_idx = (target_slot as usize) % 5;
+        let target_pos_idx = target_slot.lineup_pos();
         let target_role_idx =
             self.state.slot_bindings[ctx.off_idx].role_for_slot_or_default(target_pos_idx);
         let handler_action = self.active_play_graph_action(ctx.off_idx, handler_pos_idx);
@@ -4630,7 +4627,7 @@ impl SimulationEngine {
         let forward_delta = (tx - ctx.ox) * ctx.attack_dir;
         let observation = decision::PassStyleObservation {
             player: self.player_policy_observation(ctx.off_idx, ctx.owner_r),
-            target_slot,
+            target_slot: target_slot.raw(),
             receiver_distance_m: dist,
         };
         let options = if is_dho_pass && !fake_dho_keep {
@@ -4808,8 +4805,8 @@ impl SimulationEngine {
         self.state.ball.owner_slot = None;
         self.state.ball.position_m = start;
         self.state.ball.pass_ctx = Some(PassFlightContext {
-            passer_slot: CourtSlot::new_checked(ctx.owner_slot),
-            target_slot: CourtSlot::new_checked(target_slot),
+            passer_slot: ctx.owner_slot,
+            target_slot,
             pass_kind: pass_kind_u8,
             is_extra_pass: is_extra,
             ticks_elapsed: 0,
@@ -4844,7 +4841,7 @@ impl SimulationEngine {
         if ctx.windup_ticks == 0 {
             return self.release_field_goal(
                 ctx.off_idx,
-                ctx.owner_slot,
+                ctx.owner_slot.raw(),
                 ctx.owner_r,
                 ctx.nearest_def_slot,
                 ctx.nearest_def_r,

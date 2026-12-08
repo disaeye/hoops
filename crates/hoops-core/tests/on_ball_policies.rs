@@ -649,3 +649,96 @@ fn a_newly_open_outlet_interrupts_a_live_hold() {
         "a newly open teammate interrupts the Hold"
     );
 }
+
+#[test]
+fn custom_on_ball_movement_keeps_legacy_target_and_play_handoff_lazy() {
+    use hoops_core::decision::{MovementChoice, OnBallMovement, PlayHandoff};
+    use hoops_core::model::PlayHandoffMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let setup = |custom_movement: bool| -> usize {
+        let handoff_calls = Arc::new(AtomicUsize::new(0));
+        let mut spec = make_init_spec(42);
+        // Second phase lets `plan_play_handoff` leave the entry-phase guard and
+        // consult `PlayHandoff` when the handler is in frontcourt on `spread_pnr`.
+        let mut p1 = spec.playbooks[0].phases[0];
+        p1.actions[0] = (0, 1, 2, 0, 0.0, 0.0, 0.82);
+        spec.playbooks[0].phases.push(p1);
+
+        let mut registry = PolicyRegistry::default();
+        let handoff_counter = Arc::clone(&handoff_calls);
+        registry
+            .register::<PlayHandoff, _>("count_handoff", move |_, _| {
+                handoff_counter.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(PlayHandoffMode::Release))
+            })
+            .unwrap();
+        // Keep Stage 4 cadence closed so only Stage 5 `compute_kinematic_plans`
+        // can invoke `compute_offense_kinematic_target`.
+        registry
+            .register::<OnBallCadence, _>("closed_cadence", |_, _| Ok(Some(false)))
+            .unwrap();
+        registry
+            .register::<OnBallMovement, _>("custom_hold_move", |req, _| {
+                Ok(Some(MovementChoice {
+                    target_m: req.observation.position_m,
+                    action: Some(PlayerActionState::Jog),
+                    tempo: 0.4,
+                    cut: None,
+                }))
+            })
+            .unwrap();
+
+        let mut policies = MatchPolicies::new(registry);
+        policies
+            .bind(TeamSide::Home, PlayHandoff::ID, "count_handoff")
+            .unwrap();
+        policies
+            .bind(TeamSide::Home, OnBallCadence::ID, "closed_cadence")
+            .unwrap();
+        if custom_movement {
+            policies
+                .bind(TeamSide::Home, OnBallMovement::ID, "custom_hold_move")
+                .unwrap();
+        }
+
+        let mut engine =
+            SimulationEngine::new_with_policies(&spec, &mut NullSimSink, policies).unwrap();
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
+        engine.state.game_clock_running = true;
+        engine.state.shot_clock_running = true;
+        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
+        engine.state.play_phase_idx[0] = 1;
+        engine.state.slot_bindings[0] = hoops_core::state::RoleBindings::identity();
+        set_clocks_exact_ds(&mut engine.state, 4800, Some(180));
+        for slot in 0..10 {
+            let p = &mut engine.state.players[(slot / 5) * 15 + slot % 5];
+            p.x_m = if slot < 5 { 6.0 } else { -2.0 };
+            p.y_m = -4.0 + f64::from((slot % 5) as u8) * 2.0;
+        }
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.position_m = [6.0, -4.0, 1.22];
+        engine.state.players[0].footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+        engine.state.players[0].feet_set_ticks = 0;
+
+        let mut sink = VecSimSink::default();
+        step_with_batch_ai(&mut engine, &mut sink, &mut Vec::new());
+        assert_eq!(engine.first_policy_rejection(), None);
+        handoff_calls.load(Ordering::Relaxed)
+    };
+
+    assert!(
+        setup(false) >= 1,
+        "legacy OnBallMovement fixture must invoke PlayHandoff through compute_offense_kinematic_target"
+    );
+    assert_eq!(
+        setup(true),
+        0,
+        "custom OnBallMovement must keep legacy_target lazy and never trigger PlayHandoff"
+    );
+}

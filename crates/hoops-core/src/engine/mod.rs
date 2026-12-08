@@ -8131,16 +8131,12 @@ impl SimulationEngine {
                                     cut: target.cut_trigger,
                                 }
                             };
-                            // `legacy_target` is a pure function of the current state, so
-                            // evaluate it once: the fallback choice is reused below and its
-                            // play-handoff rejection (if any) feeds the first-rejection audit.
-                            let legacy_fallback = legacy_target();
-                            let handoff_error = legacy_fallback.handoff_error;
-                            let legacy_choice = to_choice(legacy_fallback);
-                            let decide = |point_is_handler: bool| {
-                                // Both points share output validation; the actor and
-                                // the selected binding remain distinct.
-                                let validate = |choice: &decision::MovementChoice| {
+                            // `legacy_target` must stay lazy so custom (non-legacy)
+                            // OnBallMovement / OffBallTarget policies never trigger
+                            // `compute_offense_kinematic_target` or `PlayHandoff`.
+                            let mut handoff_error = None;
+                            let validate =
+                                |point_is_handler: bool, choice: &decision::MovementChoice| {
                                     let [x, y] = choice.target_m;
                                     x.is_finite()
                                         && y.is_finite()
@@ -8168,40 +8164,24 @@ impl SimulationEngine {
                                                 && player.offball_cut_timer_ds == 0
                                         })
                                 };
-                                if point_is_handler {
-                                    let policy =
-                                        self.policies.at_player::<decision::OnBallMovement>(
-                                            observation,
-                                            self.player_policy_slot(observation.roster),
-                                        );
-                                    let legacy = policy.is_legacy();
-                                    decision::decide_without_rng(
-                                        policy,
-                                        &observation,
-                                        &[],
-                                        &(),
-                                        |_| Some(legacy_choice),
-                                        |choice| legacy || validate(choice),
-                                    )
-                                } else {
-                                    let policy =
-                                        self.policies.at_player::<decision::OffBallTarget>(
-                                            observation,
-                                            self.player_policy_slot(observation.roster),
-                                        );
-                                    let legacy = policy.is_legacy();
-                                    decision::decide_without_rng(
-                                        policy,
-                                        &observation,
-                                        &[],
-                                        &(),
-                                        |_| Some(legacy_choice),
-                                        |choice| legacy || validate(choice),
-                                    )
-                                }
-                            };
-                            let result = decide(is_handler);
                             let target = if is_handler {
+                                let policy = self.policies.at_player::<decision::OnBallMovement>(
+                                    observation,
+                                    self.player_policy_slot(observation.roster),
+                                );
+                                let legacy = policy.is_legacy();
+                                let result = decision::decide_without_rng(
+                                    policy,
+                                    &observation,
+                                    &[],
+                                    &(),
+                                    |_| {
+                                        let target = legacy_target();
+                                        handoff_error = target.handoff_error;
+                                        Some(to_choice(target))
+                                    },
+                                    |choice| legacy || validate(true, choice),
+                                );
                                 Self::accept_policy_at::<decision::OnBallMovement>(
                                     &mut self.first_policy_rejection,
                                     self.state.sim_tick,
@@ -8209,6 +8189,23 @@ impl SimulationEngine {
                                     result,
                                 )
                             } else {
+                                let policy = self.policies.at_player::<decision::OffBallTarget>(
+                                    observation,
+                                    self.player_policy_slot(observation.roster),
+                                );
+                                let legacy = policy.is_legacy();
+                                let result = decision::decide_without_rng(
+                                    policy,
+                                    &observation,
+                                    &[],
+                                    &(),
+                                    |_| {
+                                        let target = legacy_target();
+                                        handoff_error = target.handoff_error;
+                                        Some(to_choice(target))
+                                    },
+                                    |choice| legacy || validate(false, choice),
+                                );
                                 Self::accept_policy_at::<decision::OffBallTarget>(
                                     &mut self.first_policy_rejection,
                                     self.state.sim_tick,
