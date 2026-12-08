@@ -18,6 +18,28 @@ npx --no-install playwright install chromium  # Linux 缺系统库时加 --with-
 bash scripts/check.sh browser   # 编译 server，运行两套真实 Chromium 回归
 ```
 
+### 本地快速反馈（不替代合并门禁）
+
+先针对改动构建、运行单个测试目标，避免每次迭代都以 `release` 的 `opt-level=3`、`codegen-units=1` 重编译内核：
+
+```bash
+# 当前源码；末尾 --exact 只运行完整路径与名称相等的一个用例
+bash scripts/test_fast.sh --package hoops-core --target on_ball_policies \
+  custom_on_ball_movement_keeps_legacy_target_and_play_handoff_lazy -- --exact
+bash scripts/test_fast.sh --package hoops-server --target lib \
+  wal::tests::failed_wal_write_does_not_advance_the_in_memory_manifest -- --exact
+bash scripts/test_fast.sh --package hoops-config --target playbook_responsibility \
+  real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct -- --exact
+bash scripts/test_fast.sh --package hoops-audit --target slice_golden \
+  frozen_slice_archives_decode_and_validate_metadata -- --exact
+# 如需所有集成测试目标的类型检查（不生成测试二进制，也不运行测试）：
+cargo check --locked -p hoops-server --all-targets
+```
+
+该入口调用常规 Cargo `test`/`dev` 增量配置，复用 `target/debug` 和 Cargo 指纹，始终检查源码与依赖的新鲜度；不会直接执行可能过期的测试二进制。六个 workspace 包的**惯例路径集成测试**统一附加选择 core、audit、server 的包解析范围，使依赖 feature 尽量一致，减少切包时对无哈希后缀 `hoops_core.rlib`/动态库的反复覆盖。入口先验证所请求包下的 `tests/目标名.rs` 存在，并拒绝与所选其他包重复的目标名，避免运行错包；自定义 `[[test]]` 路径请使用标准 Cargo 命令。`lib` 测试只选请求的包，以免无意编译或执行其他包的库单测，因此从这些用例切换到集成测试仍可能重新编译。测试过滤无匹配或未运行任何用例时入口返回失败，不会把 `0 passed` 当绿灯。
+
+它**不自动设置超时，也不保证 10 秒**：冷编译、内核或依赖变更、构建锁竞争，以及整场/真实时间测试可能更久。若只需编译，直接给对应 `cargo test` 命令加 `--no-run`。快速反馈不覆盖 release 优化、性能预算、WASM、浏览器或全仓回归，完成前仍须运行上面的原有门禁；整场模拟通常也应使用 release 配置。
+
 | 门禁 | 关键断言与边界 |
 | --- | --- |
 | `lint` | `hoops-core` 禁用的集合和浮点 API 违规会失败；`npm test` 额外运行 [`scripts/verify_docs.mjs`](../scripts/verify_docs.mjs) 防止文档与核心常量漂移。 |
