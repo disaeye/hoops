@@ -145,3 +145,4 @@
   - `0x04`（`WS_TAG_GAME_EVENT`）：`GameRecordEventV1` 公开事件包。
 - **服务端单机 WAL 与检查点**（[`crates/hoops-server/src/wal.rs`](../crates/hoops-server/src/wal.rs)）：
   - 根目录下持久化 `wal_log.bin`、`manifest_a.bin` / `manifest_b.bin`（JSON 清单双份轮换），按场次目录 `sims/<sim_id>/` 保存 `init_spec_v2.bin`、`live_session_config_v1.json` 及 `epoch_<E>_checkpoint_gen_<G>.bin`。
+  - WAL 帧或清单持久化发生 IO 错误后，当前 store 拒绝后续写入、检查点注册和压实；必须修复存储问题并重新打开 store。启动时流式校验已提交帧与 active slot 的检查点后连续序列，只截去可判定为未提交的尾部；清单不可用、已提交数据损坏或尾部归属不明时拒绝启动并保留文件。调用方收到 IO 错误的批次，其重启后是否已提交取决于最终落盘的清单，不得假定已执行或未执行。

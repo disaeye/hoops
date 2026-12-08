@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -344,6 +344,9 @@ struct WalSharedState {
     base_dir: PathBuf,
     manifest: Mutex<WalCommitManifest>,
     fault_domain: Mutex<StorageFaultDomain>,
+    /// Once a durable write fails, the committed boundary is uncertain. Refuse
+    /// all subsequent mutations until a new store validates the on-disk prefix.
+    poisoned: AtomicBool,
     wal_batches_total: AtomicU64,
     last_commit_latency_us: AtomicU64,
     /// Test-only fault injection: the next batch's frame write is failed without
@@ -364,7 +367,26 @@ impl WalSharedState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn ensure_writable(&self) -> Result<(), WalError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            Err(WalError::Io(
+                "WAL requires reopen after an IO failure".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn persist_manifest_locked(&self, m: &mut WalCommitManifest) -> Result<(), WalError> {
+        self.ensure_writable()?;
+        let result = self.write_manifest_locked(m);
+        if result.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn write_manifest_locked(&self, m: &mut WalCommitManifest) -> Result<(), WalError> {
         m.manifest_generation += 1;
         let bytes = serde_json::to_vec(m).map_err(|e| WalError::Io(e.to_string()))?;
         let crc = crc32fast::hash(&bytes);
@@ -384,18 +406,23 @@ impl WalSharedState {
         let mut f = File::create(&tmp).map_err(|e| WalError::Io(e.to_string()))?;
         f.write_all(&frame)
             .map_err(|e| WalError::Io(e.to_string()))?;
-        let _ = f.sync_data();
+        f.sync_all().map_err(|e| WalError::Io(e.to_string()))?;
         fs::rename(&tmp, &target).map_err(|e| WalError::Io(e.to_string()))?;
+        File::open(&self.base_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| WalError::Io(e.to_string()))?;
         Ok(())
     }
 
     fn load_latest_manifest(base_dir: &Path) -> Result<WalCommitManifest, WalError> {
         let mut best: Option<WalCommitManifest> = None;
+        let mut found_manifest = false;
         for fname in ["manifest_a.bin", "manifest_b.bin"] {
             let p = base_dir.join(fname);
             if !p.exists() {
                 continue;
             }
+            found_manifest = true;
             let data = fs::read(&p).map_err(|e| WalError::Io(e.to_string()))?;
             if data.len() < 8 {
                 continue;
@@ -418,7 +445,19 @@ impl WalSharedState {
                 }
             }
         }
-        Ok(best.unwrap_or_default())
+        match best {
+            Some(manifest) => Ok(manifest),
+            None if found_manifest => Err(WalError::Corrupted("no valid WAL manifest".to_owned())),
+            None => {
+                let log = base_dir.join("wal_log.bin");
+                if fs::metadata(log).is_ok_and(|meta| meta.len() != 0) {
+                    return Err(WalError::Corrupted(
+                        "WAL data exists without a manifest".to_owned(),
+                    ));
+                }
+                Ok(WalCommitManifest::default())
+            }
+        }
     }
 }
 
@@ -442,10 +481,19 @@ impl SharedDurableWalStore {
         let dir = base_dir.as_ref().to_path_buf();
         fs::create_dir_all(dir.join("sims")).map_err(|e| WalError::Io(e.to_string()))?;
         let manifest = WalSharedState::load_latest_manifest(&dir)?;
+        let wal_path = dir.join("wal_log.bin");
+        let mut wal_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&wal_path)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        validate_and_trim_wal(&mut wal_file, &manifest)?;
         let shared = Arc::new(WalSharedState {
             base_dir: dir,
             manifest: Mutex::new(manifest),
             fault_domain: Mutex::new(StorageFaultDomain::Healthy),
+            poisoned: AtomicBool::new(false),
             wal_batches_total: AtomicU64::new(0),
             last_commit_latency_us: AtomicU64::new(0),
             fail_next_wal_write: AtomicBool::new(false),
@@ -459,14 +507,6 @@ impl SharedDurableWalStore {
         std::thread::Builder::new()
             .name("shared-wal-group-committer".to_owned())
             .spawn(move || {
-                let wal_path = worker_shared.base_dir.join("wal_log.bin");
-                let mut wal_file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .read(true)
-                    .open(&wal_path)
-                    .expect("open wal_log.bin");
-
                 while !worker_shut.load(Ordering::Acquire) {
                     let first = match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(m) => m,
@@ -492,6 +532,7 @@ impl SharedDurableWalStore {
 
                     let fd = *worker_shared.lock_fault_domain();
                     let mut manifest = worker_shared.lock_manifest();
+                    let poisoned = worker_shared.poisoned.load(Ordering::Acquire);
                     // Stage this batch's sequence/checkpoint changes on a copy. The
                     // in-memory manifest is only advanced once both the WAL frames and
                     // the manifest itself are durable, so a failed write never leaves a
@@ -509,7 +550,7 @@ impl SharedDurableWalStore {
                     for msg in batch {
                         match msg {
                             CommitterMsg::Append(item) => {
-                                if fd == StorageFaultDomain::WalWriteStalled {
+                                if fd == StorageFaultDomain::WalWriteStalled || poisoned {
                                     pending_acks.push((
                                         item.ack,
                                         Err(WalError::Io("StorageWalUnavailable".to_owned())),
@@ -566,6 +607,13 @@ impl SharedDurableWalStore {
                                 pending_acks.push((item.ack, Ok((new_wal_seq, new_sim_seq))));
                             }
                             CommitterMsg::RegisterCheckpoint(cp) => {
+                                if fd == StorageFaultDomain::WalWriteStalled || poisoned {
+                                    cp_acks.push((
+                                        cp.ack,
+                                        Err(WalError::Io("StorageWalUnavailable".to_owned())),
+                                    ));
+                                    continue;
+                                }
                                 let Some(slot) = pending.slots.get_mut(&cp.sim_id) else {
                                     cp_acks.push((cp.ack, Err(WalError::UnknownSim(cp.sim_id))));
                                     continue;
@@ -620,10 +668,17 @@ impl SharedDurableWalStore {
                             io_err = Some(e.to_string());
                         }
                     }
-                    if io_err.is_none() && (!pending_acks.is_empty() || !cp_acks.is_empty()) {
+                    if io_err.is_none()
+                        && !poisoned
+                        && fd != StorageFaultDomain::WalWriteStalled
+                        && (!pending_acks.is_empty() || !cp_acks.is_empty())
+                    {
                         if let Err(e) = worker_shared.persist_manifest_locked(&mut pending) {
                             io_err = Some(e.to_string());
                         }
+                    }
+                    if io_err.is_some() {
+                        worker_shared.poisoned.store(true, Ordering::Release);
                     }
                     if io_err.is_none() {
                         // Frames and manifest are both durable: commit the staged manifest.
@@ -646,7 +701,7 @@ impl SharedDurableWalStore {
                     let mut compact_results: Vec<PendingCompactAck> =
                         Vec::with_capacity(compact_acks.len());
                     if !compact_acks.is_empty() {
-                        if fd == StorageFaultDomain::WalWriteStalled {
+                        if fd == StorageFaultDomain::WalWriteStalled || poisoned {
                             for ack in compact_acks {
                                 compact_results.push((
                                     ack,
@@ -681,6 +736,7 @@ impl SharedDurableWalStore {
                     } else if checkpoint_registered
                         && io_err.is_none()
                         && fd != StorageFaultDomain::WalWriteStalled
+                        && !poisoned
                         && fs::metadata(&wal_path)
                             .map(|m| m.len() >= WAL_COMPACT_THRESHOLD_BYTES)
                             .unwrap_or(false)
@@ -728,7 +784,11 @@ impl SharedDurableWalStore {
     }
 
     pub fn fault_domain(&self) -> StorageFaultDomain {
-        *self.shared.lock_fault_domain()
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            StorageFaultDomain::WalWriteStalled
+        } else {
+            *self.shared.lock_fault_domain()
+        }
     }
 
     #[cfg(test)]
@@ -755,27 +815,44 @@ impl SharedDurableWalStore {
         session_cfg: &LiveSessionConfigV1,
         baseline_cp: &LiveServiceCheckpointV1,
     ) -> Result<([u8; 32], [u8; 32]), WalError> {
+        self.shared.ensure_writable()?;
         let sdir = self.sim_dir(sim_id);
         fs::create_dir_all(&sdir).map_err(|e| WalError::Io(e.to_string()))?;
 
         let spec_bytes = init_spec.to_canonical_le_bytes();
         let spec_sha = sha256_bytes(&spec_bytes);
-        fs::write(sdir.join(INIT_SPEC_FILENAME_V2), &spec_bytes)
+        let mut spec_file = File::create(sdir.join(INIT_SPEC_FILENAME_V2))
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        spec_file
+            .write_all(&spec_bytes)
+            .and_then(|_| spec_file.sync_all())
             .map_err(|e| WalError::Io(e.to_string()))?;
 
         let cfg_bytes = serde_json::to_vec(session_cfg).map_err(|e| WalError::Io(e.to_string()))?;
         let cfg_sha = sha256_bytes(&cfg_bytes);
-        fs::write(sdir.join("live_session_config_v1.json"), &cfg_bytes)
+        let mut cfg_file = File::create(sdir.join("live_session_config_v1.json"))
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        cfg_file
+            .write_all(&cfg_bytes)
+            .and_then(|_| cfg_file.sync_all())
             .map_err(|e| WalError::Io(e.to_string()))?;
 
         let cp_bytes = serde_json::to_vec(baseline_cp).map_err(|e| WalError::Io(e.to_string()))?;
-        fs::write(
-            sdir.join(format!("epoch_{lease_epoch}_checkpoint_gen_0.bin")),
-            &cp_bytes,
-        )
-        .map_err(|e| WalError::Io(e.to_string()))?;
+        let mut cp_file =
+            File::create(sdir.join(format!("epoch_{lease_epoch}_checkpoint_gen_0.bin")))
+                .map_err(|e| WalError::Io(e.to_string()))?;
+        cp_file
+            .write_all(&cp_bytes)
+            .and_then(|_| cp_file.sync_all())
+            .map_err(|e| WalError::Io(e.to_string()))?;
 
+        File::open(&sdir)
+            .and_then(|f| f.sync_all())
+            .and_then(|_| File::open(self.shared.base_dir.join("sims")))
+            .and_then(|f| f.sync_all())
+            .map_err(|e| WalError::Io(e.to_string()))?;
         let mut m = self.shared.lock_manifest();
+        self.shared.ensure_writable()?;
         m.slots.insert(
             sim_id.to_owned(),
             WalSimSlotV1 {
@@ -825,6 +902,7 @@ impl SharedDurableWalStore {
 
     pub fn fence_new_lease(&self, sim_id: &str, new_lease_epoch: u64) -> Result<(), WalError> {
         let mut m = self.shared.lock_manifest();
+        self.shared.ensure_writable()?;
         let slot = m
             .slots
             .get_mut(sim_id)
@@ -857,6 +935,7 @@ impl SharedDurableWalStore {
     /// removed so a crash in between leaves at worst an unreferenced directory.
     pub fn deregister_terminal_sim(&self, sim_id: &str, lease_epoch: u64) -> Result<(), WalError> {
         let mut m = self.shared.lock_manifest();
+        self.shared.ensure_writable()?;
         if let Some(slot) = m.slots.get(sim_id) {
             if slot.lease_epoch != lease_epoch {
                 return Err(WalError::StaleLeaseEpoch {
@@ -924,6 +1003,7 @@ impl SharedDurableWalStore {
         lease_epoch: u64,
         cp: &LiveServiceCheckpointV1,
     ) -> Result<(), WalError> {
+        self.shared.ensure_writable()?;
         let sdir = self.sim_dir(sim_id);
         let cp_path = sdir.join(format!(
             "epoch_{lease_epoch}_checkpoint_gen_{}.bin",
@@ -940,8 +1020,14 @@ impl SharedDurableWalStore {
             let mut f = File::create(&tmp_write).map_err(|e| WalError::Io(e.to_string()))?;
             f.write_all(&bytes)
                 .map_err(|e| WalError::Io(e.to_string()))?;
-            let _ = f.sync_data();
+            f.sync_all().map_err(|e| WalError::Io(e.to_string()))?;
             fs::rename(&tmp_write, &cp_write).map_err(|e| WalError::Io(e.to_string()))?;
+            let dir = cp_write
+                .parent()
+                .ok_or_else(|| WalError::Io("checkpoint has no parent directory".to_owned()))?;
+            File::open(dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| WalError::Io(e.to_string()))?;
             Ok(())
         })
         .await
@@ -997,6 +1083,16 @@ impl SharedDurableWalStore {
         let cp_bytes = fs::read(&cp_path).map_err(|e| WalError::Io(e.to_string()))?;
         let cp: LiveServiceCheckpointV1 =
             serde_json::from_slice(&cp_bytes).map_err(|e| WalError::Corrupted(e.to_string()))?;
+        if cp.sim_id != sim_id
+            || cp.cp_gen != slot.durable_checkpoint_gen
+            || cp.writer_lease_epoch != slot.durable_checkpoint_writer_epoch
+            || cp.wal_applied_seq != slot.durable_checkpoint_wal_seq
+            || cp.sim_wal_applied_seq != slot.durable_checkpoint_sim_wal_seq
+        {
+            return Err(WalError::Corrupted(format!(
+                "checkpoint identity or WAL sequence mismatch for {sim_id}"
+            )));
+        }
 
         let mut null_sink = VecSimSink::default();
         let mut engine = SimulationEngine::from_checkpoint_snapshot(
@@ -1018,6 +1114,28 @@ impl SharedDurableWalStore {
         } else {
             Vec::new()
         };
+
+        let mut expected_sim_seq = cp.sim_wal_applied_seq;
+        let mut last_wal_seq = cp.wal_applied_seq;
+        for (wseq, sseq, _) in &tail_records {
+            expected_sim_seq = expected_sim_seq.checked_add(1).ok_or_else(|| {
+                WalError::Corrupted("simulation WAL sequence overflow".to_owned())
+            })?;
+            if *sseq != expected_sim_seq || *wseq <= last_wal_seq {
+                return Err(WalError::Corrupted(format!(
+                    "missing or duplicate WAL record for {sim_id}"
+                )));
+            }
+            last_wal_seq = *wseq;
+        }
+        if expected_sim_seq != slot.committed_sim_wal_seq
+            || (expected_sim_seq > cp.sim_wal_applied_seq
+                && last_wal_seq != slot.last_committed_wal_seq)
+        {
+            return Err(WalError::Corrupted(format!(
+                "incomplete committed WAL tail for {sim_id}"
+            )));
+        }
 
         let mut sink = VecSimSink::default();
         for (_wseq, _sseq, rec) in &tail_records {
@@ -1042,6 +1160,161 @@ impl SharedDurableWalStore {
     }
 }
 
+/// Validate all active simulations' committed tails using bounded memory, then
+/// remove bytes after the last valid committed frame before accepting new writes.
+fn validate_and_trim_wal(file: &mut File, manifest: &WalCommitManifest) -> Result<(), WalError> {
+    let len = file
+        .metadata()
+        .map_err(|e| WalError::Io(e.to_string()))?
+        .len();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| WalError::Io(e.to_string()))?;
+    let mut reader = BufReader::new(&mut *file);
+    let mut progress = BTreeMap::new();
+    for (id, slot) in &manifest.slots {
+        if slot.active {
+            if slot.durable_checkpoint_sim_wal_seq > slot.committed_sim_wal_seq {
+                return Err(WalError::Corrupted(format!(
+                    "checkpoint sequence exceeds committed sequence for {id}"
+                )));
+            }
+            progress.insert(
+                id.as_str(),
+                (
+                    slot.durable_checkpoint_sim_wal_seq,
+                    slot.durable_checkpoint_wal_seq,
+                ),
+            );
+        }
+    }
+    let mut offset = 0u64;
+    let mut previous_seq = 0u64;
+    let mut scratch = [0u8; 16 * 1024];
+    let mut uncommitted_header_read = false;
+    while len - offset >= 30 {
+        let mut header = [0u8; 30];
+        reader
+            .read_exact(&mut header)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let seq = u64::from_le_bytes(header[4..12].try_into().unwrap());
+        let sim_seq = u64::from_le_bytes(header[12..20].try_into().unwrap());
+        let id_len = u16::from_le_bytes(header[28..30].try_into().unwrap()) as usize;
+        if magic != WAL_FRAME_MAGIC {
+            return Err(WalError::Corrupted(format!(
+                "invalid WAL magic at byte {offset}; refusing to truncate ambiguous data"
+            )));
+        }
+        if seq > manifest.authoritative_committed_wal_seq {
+            uncommitted_header_read = true;
+            break;
+        }
+        if seq == 0 || seq <= previous_seq {
+            return Err(WalError::Corrupted(format!(
+                "non-increasing WAL sequence {seq}"
+            )));
+        }
+        if len - offset < 30 + id_len as u64 + 9 {
+            return Err(WalError::Corrupted(format!(
+                "truncated committed WAL header {seq}"
+            )));
+        }
+        let mut id = vec![0u8; id_len];
+        reader
+            .read_exact(&mut id)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        let mut meta = [0u8; 5];
+        reader
+            .read_exact(&mut meta)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        let payload_len = u32::from_le_bytes(meta[1..5].try_into().unwrap()) as u64;
+        let frame_len = 30 + id_len as u64 + 5 + payload_len + 4;
+        if frame_len > len - offset {
+            return Err(WalError::Corrupted(format!(
+                "truncated committed WAL payload {seq}"
+            )));
+        }
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header);
+        hasher.update(&id);
+        hasher.update(&meta);
+        let mut remaining = payload_len;
+        while remaining > 0 {
+            let n = remaining.min(scratch.len() as u64) as usize;
+            reader
+                .read_exact(&mut scratch[..n])
+                .map_err(|e| WalError::Io(e.to_string()))?;
+            hasher.update(&scratch[..n]);
+            remaining -= n as u64;
+        }
+        let mut crc = [0u8; 4];
+        reader
+            .read_exact(&mut crc)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        if hasher.finalize() != u32::from_le_bytes(crc) {
+            return Err(WalError::Corrupted(format!(
+                "CRC mismatch in committed WAL {seq}"
+            )));
+        }
+        let id = std::str::from_utf8(&id)
+            .map_err(|_| WalError::Corrupted("invalid WAL simulation id".to_owned()))?;
+        if let Some((last_sim_seq, last_wal_seq)) = progress.get_mut(id) {
+            let slot = &manifest.slots[id];
+            if seq > slot.durable_checkpoint_wal_seq {
+                let next = last_sim_seq.checked_add(1).ok_or_else(|| {
+                    WalError::Corrupted("simulation WAL sequence overflow".to_owned())
+                })?;
+                if sim_seq != next {
+                    return Err(WalError::Corrupted(format!(
+                        "missing or duplicate WAL record for {id}"
+                    )));
+                }
+                *last_sim_seq = sim_seq;
+                *last_wal_seq = seq;
+            }
+        }
+        offset += frame_len;
+        previous_seq = seq;
+    }
+    for (id, (sim_seq, wal_seq)) in progress {
+        let slot = &manifest.slots[id];
+        if sim_seq != slot.committed_sim_wal_seq
+            || (sim_seq > slot.durable_checkpoint_sim_wal_seq
+                && wal_seq != slot.last_committed_wal_seq)
+        {
+            return Err(WalError::Corrupted(format!(
+                "incomplete committed WAL tail for {id}"
+            )));
+        }
+    }
+    let remaining = len - offset;
+    if (1..30).contains(&remaining) && !uncommitted_header_read {
+        if remaining < 12 {
+            return Err(WalError::Corrupted(format!(
+                "ambiguous truncated WAL header at byte {offset}"
+            )));
+        }
+        let mut tail_header = [0u8; 12];
+        reader
+            .read_exact(&mut tail_header)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        let magic = u32::from_le_bytes(tail_header[0..4].try_into().unwrap());
+        let seq = u64::from_le_bytes(tail_header[4..12].try_into().unwrap());
+        if magic != WAL_FRAME_MAGIC || seq <= manifest.authoritative_committed_wal_seq {
+            return Err(WalError::Corrupted(format!(
+                "ambiguous truncated WAL header at byte {offset}"
+            )));
+        }
+    }
+    drop(reader);
+    if offset < len {
+        file.set_len(offset)
+            .map_err(|e| WalError::Io(e.to_string()))?;
+        file.sync_all().map_err(|e| WalError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
 struct WalFrameView<'a> {
     raw_frame: &'a [u8],
     wal_seq: u64,
@@ -1056,19 +1329,27 @@ fn for_each_committed_wal_frame<'a>(
     mut on_frame: impl FnMut(WalFrameView<'a>) -> Result<(), WalError>,
 ) -> Result<(), WalError> {
     let mut pos = 0usize;
+    let mut previous_seq = 0u64;
     while pos + 35 <= buf.len() {
         let magic = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
         if magic != WAL_FRAME_MAGIC {
-            break;
+            return Err(WalError::Corrupted(format!(
+                "invalid WAL magic at byte {pos}"
+            )));
         }
         let wal_seq = u64::from_le_bytes(buf[pos + 4..pos + 12].try_into().unwrap());
         let sim_wal_seq = u64::from_le_bytes(buf[pos + 12..pos + 20].try_into().unwrap());
         let _lease_epoch = u64::from_le_bytes(buf[pos + 20..pos + 28].try_into().unwrap());
         let id_len = u16::from_le_bytes(buf[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        if wal_seq > auth_seq {
+            return Ok(());
+        }
+        if wal_seq == 0 || wal_seq <= previous_seq {
+            return Err(WalError::Corrupted(format!(
+                "non-increasing WAL sequence {wal_seq}"
+            )));
+        }
         if pos + 30 + id_len + 5 > buf.len() {
-            if wal_seq > auth_seq {
-                break;
-            }
             return Err(WalError::Corrupted(format!(
                 "truncated committed record wal_seq={wal_seq}"
             )));
@@ -1082,9 +1363,6 @@ fn for_each_committed_wal_frame<'a>(
         let p_start = p_len_off + 4;
         let frame_end = p_start + payload_len + 4;
         if frame_end > buf.len() {
-            if wal_seq > auth_seq {
-                break;
-            }
             return Err(WalError::Corrupted(format!(
                 "truncated committed payload wal_seq={wal_seq}"
             )));
@@ -1093,18 +1371,13 @@ fn for_each_committed_wal_frame<'a>(
             u32::from_le_bytes(buf[p_start + payload_len..frame_end].try_into().unwrap());
         let actual_crc = crc32fast::hash(&buf[pos..p_start + payload_len]);
         if actual_crc != expected_crc {
-            if wal_seq > auth_seq {
-                break;
-            }
             return Err(WalError::Corrupted(format!(
                 "crc mismatch on committed wal_seq={wal_seq}"
             )));
         }
         let raw_frame = &buf[pos..frame_end];
         pos = frame_end;
-        if wal_seq > auth_seq {
-            break;
-        }
+        previous_seq = wal_seq;
         on_frame(WalFrameView {
             raw_frame,
             wal_seq,
@@ -1112,6 +1385,19 @@ fn for_each_committed_wal_frame<'a>(
             sim_id: rec_sim_id,
             payload: &buf[p_start..p_start + payload_len],
         })?;
+    }
+    if pos < buf.len() && buf.len() - pos < 35 {
+        let remaining = &buf[pos..];
+        if remaining.len() >= 12 {
+            let magic = u32::from_le_bytes(remaining[0..4].try_into().unwrap());
+            let seq = u64::from_le_bytes(remaining[4..12].try_into().unwrap());
+            if magic == WAL_FRAME_MAGIC && seq > auth_seq {
+                return Ok(());
+            }
+        }
+        return Err(WalError::Corrupted(format!(
+            "truncated WAL frame at byte {pos}"
+        )));
     }
     Ok(())
 }
@@ -1535,8 +1821,388 @@ mod tests {
         assert_eq!(recovered.state.sim_tick, durable_engine.state.sim_tick);
         assert_eq!(recovered.last_hashes, durable_engine.last_hashes);
 
-        store.deregister_terminal_sim("sim-1", 1).unwrap();
+        assert!(store.deregister_terminal_sim("sim-1", 1).is_err());
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reopened = SharedDurableWalStore::open(&dir).unwrap();
+        reopened.deregister_terminal_sim("sim-1", 1).unwrap();
         assert!(!dir.join("sims").join("sim-1").exists());
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn recovery_fixture(tag: &str) -> (PathBuf, SharedDurableWalStore, SimulationEngine) {
+        let dir = temp_sim_dir(tag);
+        let cfg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let bundle = hoops_config::ConfigBundle::load_from_dir(&cfg_dir).unwrap();
+        let spec = bundle
+            .build_match_init_spec(
+                "nba",
+                "boston_five_out",
+                "mile_high_hub",
+                42,
+                hoops_core::StateHashMode::PerTickRolling,
+            )
+            .unwrap();
+        let engine = SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap();
+        let store = SharedDurableWalStore::open(&dir).unwrap();
+        let session = LiveSessionConfigV1 {
+            schema_version: 1,
+            sim_id: "sim-1".to_owned(),
+            tick_rate_hz: 10,
+            pace_multiplier: 1,
+            home_participant_id: "*".to_owned(),
+            away_participant_id: "*".to_owned(),
+            spectator_policy: 0,
+            film_room_policy: 0,
+        };
+        let cp = make_checkpoint("sim-1", 1, 0, 0, &engine);
+        store
+            .register_live_simulation("sim-1", 1, &spec, &session, &cp)
+            .unwrap();
+        (dir, store, engine)
+    }
+
+    #[tokio::test]
+    async fn committed_frame_corruption_and_missing_tail_fail_closed() {
+        let (dir, store, mut engine) = recovery_fixture("corruption");
+        store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut engine),
+            )
+            .await
+            .unwrap();
+        let log = dir.join("wal_log.bin");
+        let good = fs::read(&log).unwrap();
+        let mut bad_magic = good.clone();
+        bad_magic[0] ^= 0xff;
+        let mut bad_crc = good.clone();
+        *bad_crc.last_mut().unwrap() ^= 0xff;
+        for damaged in [Vec::new(), good[..1].to_vec(), bad_magic, bad_crc] {
+            fs::write(&log, damaged).unwrap();
+            assert!(
+                matches!(
+                    store.recover_simulation_from_wal("sim-1"),
+                    Err(WalError::Corrupted(_))
+                ),
+                "an acknowledged but missing or corrupt record must not recover successfully"
+            );
+        }
+        fs::write(&log, good).unwrap();
+        store.deregister_terminal_sim("sim-1", 1).unwrap();
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn startup_rejects_wal_data_without_a_valid_manifest() {
+        let dir = temp_sim_dir("missing-manifest");
+        fs::write(dir.join("wal_log.bin"), b"legacy WAL data").unwrap();
+        assert!(matches!(
+            SharedDurableWalStore::open(&dir),
+            Err(WalError::Corrupted(_))
+        ));
+        assert_eq!(
+            fs::read(dir.join("wal_log.bin")).unwrap(),
+            b"legacy WAL data"
+        );
+        fs::write(dir.join("manifest_a.bin"), b"damaged").unwrap();
+        fs::write(dir.join("manifest_b.bin"), b"damaged").unwrap();
+        assert!(matches!(
+            SharedDurableWalStore::open(&dir),
+            Err(WalError::Corrupted(_))
+        ));
+        assert_eq!(
+            fs::read(dir.join("wal_log.bin")).unwrap(),
+            b"legacy WAL data"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_truncate_ambiguous_corruption_even_without_active_slots() {
+        let (dir, store, mut engine) = recovery_fixture("startup-corruption");
+        store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut engine),
+            )
+            .await
+            .unwrap();
+        store.deregister_terminal_sim("sim-1", 1).unwrap();
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let log = dir.join("wal_log.bin");
+        let original = fs::read(&log).unwrap();
+        for damaged in [original[..1].to_vec(), {
+            let mut b = original.clone();
+            b[0] ^= 0xff;
+            b
+        }] {
+            fs::write(&log, &damaged).unwrap();
+            assert!(matches!(
+                SharedDurableWalStore::open(&dir),
+                Err(WalError::Corrupted(_))
+            ));
+            assert_eq!(
+                fs::read(&log).unwrap(),
+                damaged,
+                "failed startup must not destroy ambiguous bytes"
+            );
+        }
+        fs::write(&log, &original).unwrap();
+        let reopened = SharedDurableWalStore::open(&dir).unwrap();
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn multiple_sim_tails_and_truncated_uncommitted_record_recover_without_loss() {
+        let (dir, store, mut first) = recovery_fixture("multi-sim-reopen");
+        let spec = hoops_config::ConfigBundle::load_from_dir(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs"),
+        )
+        .unwrap()
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            42,
+            hoops_core::StateHashMode::PerTickRolling,
+        )
+        .unwrap();
+        let mut second = SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap();
+        let cfg = LiveSessionConfigV1 {
+            schema_version: 1,
+            sim_id: "sim-2".to_owned(),
+            tick_rate_hz: 10,
+            pace_multiplier: 1,
+            home_participant_id: "*".to_owned(),
+            away_participant_id: "*".to_owned(),
+            spectator_policy: 0,
+            film_room_policy: 0,
+        };
+        store
+            .register_live_simulation(
+                "sim-2",
+                1,
+                &spec,
+                &cfg,
+                &make_checkpoint("sim-2", 1, 0, 0, &second),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .append_record(
+                    "sim-1",
+                    1,
+                    WalWriteClass::NormalWrite,
+                    make_step_commit(&mut first)
+                )
+                .await
+                .unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            store
+                .append_record(
+                    "sim-2",
+                    1,
+                    WalWriteClass::NormalWrite,
+                    make_step_commit(&mut second)
+                )
+                .await
+                .unwrap(),
+            (2, 1)
+        );
+        let mut cp = make_checkpoint("sim-2", 1, 1, 2, &second);
+        cp.sim_wal_applied_seq = 1;
+        store
+            .save_and_register_checkpoint("sim-2", 1, &cp)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .append_record(
+                    "sim-1",
+                    1,
+                    WalWriteClass::NormalWrite,
+                    make_step_commit(&mut first)
+                )
+                .await
+                .unwrap(),
+            (3, 2)
+        );
+        store.compact_wal().await.unwrap();
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let log = dir.join("wal_log.bin");
+        let good_len = fs::metadata(&log).unwrap().len();
+        let bogus = encode_wal_frame_bytes("sim-1", 1, 4, 3, &make_step_commit(&mut first));
+        for prefix_len in [12, 20, 30, bogus.len()] {
+            OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .unwrap()
+                .write_all(&bogus[..prefix_len])
+                .unwrap();
+            let reopened = SharedDurableWalStore::open(&dir).unwrap();
+            assert_eq!(
+                fs::metadata(&log).unwrap().len(),
+                good_len,
+                "uncommitted prefix {prefix_len}"
+            );
+            drop(reopened);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let reopened = SharedDurableWalStore::open(&dir).unwrap();
+        let (_, _, _, restored_first, tail) =
+            reopened.recover_simulation_from_wal("sim-1").unwrap();
+        assert_eq!(
+            tail.iter().map(|(w, s, _)| (*w, *s)).collect::<Vec<_>>(),
+            [(1, 1), (3, 2)]
+        );
+        assert_eq!(restored_first.state.sim_tick + 1, first.state.sim_tick);
+        let (_, _, restored_cp, restored_second, tail) =
+            reopened.recover_simulation_from_wal("sim-2").unwrap();
+        assert_eq!(restored_cp.sim_wal_applied_seq, 1);
+        assert!(tail.is_empty());
+        assert_eq!(restored_second.state.sim_tick, second.state.sim_tick);
+        assert_eq!(
+            restored_second
+                .capture_checkpoint_snapshot()
+                .to_canonical_le_bytes(),
+            second.capture_checkpoint_snapshot().to_canonical_le_bytes(),
+            "checkpoint-only recovery must restore the canonical engine snapshot"
+        );
+        let cp_path = reopened
+            .sim_dir("sim-2")
+            .join("epoch_1_checkpoint_gen_1.bin");
+        let cp_bytes = fs::read(&cp_path).unwrap();
+        let mut altered: LiveServiceCheckpointV1 = serde_json::from_slice(&cp_bytes).unwrap();
+        altered.sim_wal_applied_seq = 0;
+        fs::write(&cp_path, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(matches!(
+            reopened.recover_simulation_from_wal("sim-2"),
+            Err(WalError::Corrupted(_))
+        ));
+        fs::write(cp_path, cp_bytes).unwrap();
+        let original = fs::read(&log).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(&original)
+            .unwrap();
+        assert!(matches!(reopened.compact_wal().await, Err(WalError::Io(_))));
+        assert_eq!(fs::read(&log).unwrap().len(), original.len() * 2);
+        fs::write(&log, original).unwrap();
+        reopened.deregister_terminal_sim("sim-1", 1).unwrap();
+        reopened.deregister_terminal_sim("sim-2", 1).unwrap();
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_manifest_commit_cannot_reuse_a_sequence_before_reopen() {
+        let (dir, store, mut engine) = recovery_fixture("manifest-failure");
+        let first = store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut engine),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first, (1, 1));
+        let good_len = fs::metadata(dir.join("wal_log.bin")).unwrap().len();
+        let next_generation = store.shared.lock_manifest().manifest_generation + 1;
+        let fname = if next_generation.is_multiple_of(2) {
+            "manifest_a.bin.tmp"
+        } else {
+            "manifest_b.bin.tmp"
+        };
+        let blocker = dir.join(fname);
+        fs::create_dir(&blocker).unwrap();
+        assert!(store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut engine),
+            )
+            .await
+            .is_err());
+        fs::remove_dir(&blocker).unwrap();
+        assert_eq!(store.stats().0, 1);
+        let (_, _, _, _, committed_tail) = store.recover_simulation_from_wal("sim-1").unwrap();
+        assert_eq!(
+            committed_tail.len(),
+            1,
+            "failed manifest must not expose the uncommitted frame"
+        );
+        assert_eq!(store.fault_domain(), StorageFaultDomain::WalWriteStalled);
+        store.set_fault_domain(StorageFaultDomain::Healthy);
+        assert_eq!(store.fault_domain(), StorageFaultDomain::WalWriteStalled);
+        assert!(matches!(store.compact_wal().await, Err(WalError::Io(_))));
+        assert!(store.deregister_terminal_sim("sim-1", 1).is_err());
+        assert!(store.sim_dir("sim-1").exists());
+        assert!(
+            store
+                .append_record(
+                    "sim-1",
+                    1,
+                    WalWriteClass::NormalWrite,
+                    make_step_commit(&mut engine),
+                )
+                .await
+                .is_err(),
+            "an uncertain write must poison the committer until it is reopened"
+        );
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reopened = SharedDurableWalStore::open(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(dir.join("wal_log.bin")).unwrap().len(),
+            good_len
+        );
+        let (_, _, _, _, tail) = reopened.recover_simulation_from_wal("sim-1").unwrap();
+        assert_eq!(
+            tail.iter().map(|(w, s, _)| (*w, *s)).collect::<Vec<_>>(),
+            [(1, 1)]
+        );
+        let mut resumed = reopened.recover_simulation_from_wal("sim-1").unwrap().3;
+        assert_eq!(
+            reopened
+                .append_record(
+                    "sim-1",
+                    1,
+                    WalWriteClass::NormalWrite,
+                    make_step_commit(&mut resumed)
+                )
+                .await
+                .unwrap(),
+            (2, 2)
+        );
+        let (_, _, _, _, tail) = reopened.recover_simulation_from_wal("sim-1").unwrap();
+        assert_eq!(
+            tail.iter().map(|(w, s, _)| (*w, *s)).collect::<Vec<_>>(),
+            [(1, 1), (2, 2)]
+        );
+        reopened.compact_wal().await.unwrap();
+        let (_, _, _, _, tail) = reopened.recover_simulation_from_wal("sim-1").unwrap();
+        assert_eq!(
+            tail.iter().map(|(w, s, _)| (*w, *s)).collect::<Vec<_>>(),
+            [(1, 1), (2, 2)]
+        );
+        reopened.deregister_terminal_sim("sim-1", 1).unwrap();
+        drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
