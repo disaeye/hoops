@@ -782,6 +782,161 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
     }
 }
 
+#[tokio::test]
+async fn reap_window_dead_live_handle_falls_back_to_promoted_batch_results() {
+    use hoops_core::{GameRecordEventPayload, GameRecordEventV1};
+    use hoops_output::{Hps1Header, LiveBoxScoreState, StreamVisibility};
+    use hoops_server::archive_store::{
+        MatchLifecycleState, SimulationDirectoryEntry, SimulationKind,
+    };
+    use hoops_server::batch_scheduler::{BatchMode, BatchResultRecord};
+    use hoops_server::live_actor::LiveMatchHandle;
+    use hoops_server::routes::StoredBatchEntry;
+
+    let (cfg, _tmp) = test_config("reap_window_fallback");
+    let state = build_state(cfg).await.unwrap();
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let init_spec = Arc::new(
+        state
+            .bundle
+            .build_match_init_spec(
+                "nba",
+                "boston_five_out",
+                "mile_high_hub",
+                42,
+                StateHashMode::Disabled,
+            )
+            .unwrap(),
+    );
+    let header_pub = Hps1Header::from_init_spec(&init_spec, StreamVisibility::PublicOnly);
+    let header_auth = Hps1Header::from_init_spec(&init_spec, StreamVisibility::AuthoritativeFull);
+    let sim_id = "reap-window-sim".to_owned();
+
+    state.archive_store.insert_entry(SimulationDirectoryEntry {
+        sim_id: sim_id.clone(),
+        kind: SimulationKind::Live,
+        owner_user_id: "coach-home".to_owned(),
+        home_participant_id: "coach-home".to_owned(),
+        away_participant_id: "coach-away".to_owned(),
+        rule_id: "nba".to_owned(),
+        home_team_id: "boston_five_out".to_owned(),
+        away_team_id: "mile_high_hub".to_owned(),
+        pace_multiplier: 5,
+        playback_paused: false,
+        lease_epoch: 1,
+        owner_node_id: "node-1".to_owned(),
+        lifecycle: MatchLifecycleState::Finished,
+        abort_reason: None,
+        archive_status: ArchiveStatus::ArchiveLiveHealthy,
+        published_artifact_uri: None,
+        published_replay_uri: None,
+        published_debug_uri: None,
+        score_home: 0,
+        score_away: 0,
+        quarter: 4,
+        game_clock_ds: 0,
+        game_phase: 9,
+        last_tick: 1,
+        created_wall_ms: 0,
+    });
+
+    // Simulate the mid-reap state: `batch_results` already holds the promoted record
+    // while `live_handles` still holds a handle whose actor channel has already closed.
+    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(1);
+    drop(ctrl_rx);
+    let (_sealing_tx, sealing_rx) = tokio::sync::watch::channel(Default::default());
+    state.live_handles.write().await.insert(
+        sim_id.clone(),
+        LiveMatchHandle {
+            sim_id: sim_id.clone(),
+            pace_multiplier: 5,
+            lease_epoch: 1,
+            init_spec: Arc::clone(&init_spec),
+            header_pub: header_pub.clone(),
+            header_auth,
+            ctrl_tx,
+            sealing_rx,
+        },
+    );
+    let ev = GameRecordEventV1 {
+        event_seq: 1,
+        tick: 1,
+        quarter: 1,
+        game_clock_ds: 7200,
+        shot_clock_ds: 240,
+        payload: GameRecordEventPayload::PeriodStarted {
+            quarter: 1,
+            start_mode: 0,
+            inbounding_side: 0xFF,
+            inbound_spot: 0,
+            arrow_side: 0xFF,
+        },
+    };
+    let guard = state.quotas.batch_pool.try_reserve(16 * 1024).unwrap();
+    state.batch_results.write().await.insert(
+        sim_id.clone(),
+        StoredBatchEntry {
+            record: BatchResultRecord {
+                sim_id: sim_id.clone(),
+                mode: BatchMode::FullTrace,
+                header_pub: Some(header_pub),
+                header_auth: None,
+                boxscore: LiveBoxScoreState::from_init_spec(&init_spec),
+                events: vec![(ev, "第 1 节开始".to_owned())],
+                final_rolling_hash: String::new(),
+                total_ticks: 1,
+                _quota_guard_bytes: 0,
+            },
+            _guard: guard,
+            inserted_seq: 1,
+        },
+    );
+
+    let token_home = state
+        .auth
+        .issue_token(
+            "coach-home".to_owned(),
+            hoops_server::Role::Home,
+            Some(sim_id.clone()),
+            3600,
+        )
+        .unwrap();
+    for path in [
+        "/boxscore",
+        "/events?after_event_seq=0&limit=5",
+        "/narrative",
+    ] {
+        let (st, body) = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/simulations/{sim_id}{path}"),
+            Some(&token_home),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{path}: {}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if path.starts_with("/events") {
+            let events = v["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["event_seq"], 1);
+            assert_eq!(events[0]["pbp_zh"], "第 1 节开始");
+        } else if path == "/boxscore" {
+            assert_eq!(v["home"]["score_official"], 0);
+            assert_eq!(v["away"]["score_official"], 0);
+        } else {
+            assert_eq!(v["sim_id"], sim_id);
+            assert!(v["segments"].is_array());
+        }
+    }
+}
+
 fn vm_hwm_kib() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status

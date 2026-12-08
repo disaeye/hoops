@@ -7,8 +7,9 @@ pub const MAX_ACTIVE_BATCH_ENGINES: usize = 8;
 pub const MAX_WS_CONNECTIONS: usize = 256;
 pub const MAX_TRACKED_WAL_SIM_SLOTS: usize = 256;
 /// Finished batch runs (and promoted finished Live matches) kept in memory for the
-/// /boxscore, /events and /narrative handlers; older entries are evicted FIFO and remain
-/// available through the archive store.
+/// `/boxscore`, `/events` and `/narrative` handlers; once evicted (or if `batch_pool`
+/// declines retention), `/frames`, `/replay`, `/analytics` and `/whatif` remain available
+/// through the archive store while these three hot-cache handlers stop serving them.
 pub const MAX_RETAINED_BATCH_RESULTS: usize = 256;
 
 pub const BATCH_POOL_CAP_BYTES: usize = 192 * 1024 * 1024;

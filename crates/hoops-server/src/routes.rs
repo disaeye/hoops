@@ -95,9 +95,11 @@ fn estimate_config_bundle_bytes(bundle: &ConfigBundle) -> usize {
     total.max(4096)
 }
 
-/// Insert a finished result into the in-memory cache and evict the oldest entries
-/// beyond `MAX_RETAINED_BATCH_RESULTS`. Evicted matches stay reachable through the
-/// archive store; only the hot in-memory copy is dropped (and its quota released).
+/// Insert a finished result into the in-memory cache for `/boxscore`, `/events` and
+/// `/narrative`, evicting the oldest entries beyond `MAX_RETAINED_BATCH_RESULTS`. Once
+/// evicted, `/frames`, `/replay`, `/analytics` and `/whatif` still read from the archive
+/// store while those three hot-cache handlers stop serving the match (and its quota is
+/// released).
 pub(crate) async fn retain_batch_result(
     state: &AppState,
     sim_id: String,
@@ -129,22 +131,23 @@ pub(crate) async fn retain_batch_result(
     }
 }
 
-/// A finished Live match exits its actor right after publishing; move its terminal
-/// record into the finished-results cache so the read-only handlers keep serving it,
-/// then drop the live handle (releasing the Live pool quota and the admission slot).
+/// A finished Live match exits its actor right after publishing; promote its terminal
+/// record into `batch_results` *before* removing the live handle so `/boxscore`, `/events`
+/// and `/narrative` never observe a gap where the match is in neither map, then drop the
+/// live handle (releasing the Live pool quota and the admission slot).
 async fn reap_finished_live(state: &AppState, sim_id: String, record: Option<BatchResultRecord>) {
-    state.live_handles.write().await.remove(&sim_id);
-    let Some(record) = record else {
-        return;
-    };
-    // Account the retained copy against the batch pool; if it cannot be afforded the
-    // archive store still serves the match, so simply skip the in-memory copy.
-    let approx_bytes = record.events.iter().map(|(_, s)| s.len()).sum::<usize>()
-        + record.events.len() * std::mem::size_of::<hoops_core::GameRecordEventV1>()
-        + 16 * 1024;
-    if let Some(guard) = state.quotas.batch_pool.try_reserve(approx_bytes) {
-        retain_batch_result(state, sim_id, record, guard).await;
+    if let Some(record) = record {
+        // Account the retained copy against the batch pool; if it cannot be afforded,
+        // `/frames`, `/replay`, `/analytics` and `/whatif` still read from the archive
+        // store while the hot-cache handlers stop serving it after the handle is removed.
+        let approx_bytes = record.events.iter().map(|(_, s)| s.len()).sum::<usize>()
+            + record.events.len() * std::mem::size_of::<hoops_core::GameRecordEventV1>()
+            + 16 * 1024;
+        if let Some(guard) = state.quotas.batch_pool.try_reserve(approx_bytes) {
+            retain_batch_result(state, sim_id.clone(), record, guard).await;
+        }
     }
+    state.live_handles.write().await.remove(&sim_id);
 }
 
 pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::error::Error>> {
@@ -1125,14 +1128,28 @@ async fn events_handler(
         ));
     }
 
-    let items: Vec<(GameRecordEventV1, String)> =
-        if let Some(handle) = state.live_handles.read().await.get(&sim_id).cloned() {
-            handle.query_state().await?.events
-        } else if let Some(b) = state.batch_results.read().await.get(&sim_id) {
-            b.record.events.clone()
-        } else {
-            Vec::new()
-        };
+    let mut query_err = None;
+    let live_handle = { state.live_handles.read().await.get(&sim_id).cloned() };
+    let live_items = if let Some(handle) = live_handle {
+        match handle.query_state().await {
+            Ok(snap) => Some(snap.events),
+            Err(err) => {
+                query_err = Some(err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let items: Vec<(GameRecordEventV1, String)> = if let Some(items) = live_items {
+        items
+    } else if let Some(b) = state.batch_results.read().await.get(&sim_id) {
+        b.record.events.clone()
+    } else if let Some(err) = query_err {
+        return Err(err);
+    } else {
+        Vec::new()
+    };
 
     let start = items.partition_point(|(ev, _)| ev.event_seq <= q.after_event_seq);
     let start = q.limit.map_or(start, |limit| {
@@ -1200,27 +1217,41 @@ async fn narrative_handler(
             "narrative is locked until GameOver",
         ));
     }
-    let (header, events): (Hps1Header, Vec<GameRecordEventV1>) =
-        if let Some(handle) = state.live_handles.read().await.get(&sim_id).cloned() {
-            let snap = handle.query_state().await?;
-            (
+    let mut query_err = None;
+    let live_handle = { state.live_handles.read().await.get(&sim_id).cloned() };
+    let live_narrative = if let Some(handle) = live_handle {
+        match handle.query_state().await {
+            Ok(snap) => Some((
                 snap.header_pub,
                 snap.events.into_iter().map(|(ev, _)| ev).collect(),
-            )
-        } else if let Some(b) = state.batch_results.read().await.get(&sim_id) {
-            let header = b.record.header_pub.clone().ok_or_else(|| {
-                ApiError::not_found("SimulationNotFound", format!("no header for {sim_id}"))
-            })?;
-            (
-                header,
-                b.record.events.iter().map(|(ev, _)| ev.clone()).collect(),
-            )
-        } else {
-            return Err(ApiError::not_found(
-                "SimulationNotFound",
-                format!("unknown simulation {sim_id}"),
-            ));
-        };
+            )),
+            Err(err) => {
+                query_err = Some(err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (header, events): (Hps1Header, Vec<GameRecordEventV1>) = if let Some(pair) = live_narrative
+    {
+        pair
+    } else if let Some(b) = state.batch_results.read().await.get(&sim_id) {
+        let header = b.record.header_pub.clone().ok_or_else(|| {
+            ApiError::not_found("SimulationNotFound", format!("no header for {sim_id}"))
+        })?;
+        (
+            header,
+            b.record.events.iter().map(|(ev, _)| ev.clone()).collect(),
+        )
+    } else if let Some(err) = query_err {
+        return Err(err);
+    } else {
+        return Err(ApiError::not_found(
+            "SimulationNotFound",
+            format!("unknown simulation {sim_id}"),
+        ));
+    };
     let to_tick = q.to_tick.unwrap_or(u32::MAX);
     let segments: Vec<_> = TacticalPbpNarrator::narrate(&header, &events)
         .into_iter()
@@ -1240,11 +1271,19 @@ async fn boxscore_handler(
     headers: HeaderMap,
 ) -> Result<Json<LiveBoxScoreState>, ApiError> {
     let _claims = state.auth.extract_from_headers_or_query(&headers, None)?;
-    if let Some(handle) = state.live_handles.read().await.get(&sim_id).cloned() {
-        return Ok(Json(handle.query_state().await?.boxscore));
+    let mut query_err = None;
+    let live_handle = { state.live_handles.read().await.get(&sim_id).cloned() };
+    if let Some(handle) = live_handle {
+        match handle.query_state().await {
+            Ok(snap) => return Ok(Json(snap.boxscore)),
+            Err(err) => query_err = Some(err),
+        }
     }
     if let Some(b) = state.batch_results.read().await.get(&sim_id) {
         return Ok(Json(b.record.boxscore.clone()));
+    }
+    if let Some(err) = query_err {
+        return Err(err);
     }
     Err(ApiError::not_found(
         "SimulationNotFound",
