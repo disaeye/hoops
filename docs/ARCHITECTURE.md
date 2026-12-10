@@ -81,13 +81,13 @@
 
 ### 2.1 领域模型（PIM）与协议编码（PSM）依赖倒置
 
-`hoops-core` 将平台无关的领域实体与平台相关的线协议编解码严格分离，由 [`tests/architecture_boundaries.rs`](../crates/hoops-core/tests/architecture_boundaries.rs) 静态守卫：**测试在运行时遍历 `src/` 下全部 `.rs` 文件**（新增模块自动纳入），凡不在放行名单内的模块一律零引用 `wire_schema_v1`、零 `CanonicalLeBytes` 字节布局耦合，且领域状态不反向依赖 `crate::engine`。放行名单只有两类：`wire_schema_v1/` 目录本身与 `cfg(test)` 的 `*_probe.rs`；以及 6 个刻意坐落在 PIM → PSM 接缝上的文件（`lib.rs` 声明并重导出 PSM 模块、`canonical_le_bytes.rs` 为 codec trait 本体及原生类型实现、`wasm_abi.rs` 为 ABI 入口、`model.rs` 为向后兼容重导出、`engine/frames.rs` 公开帧投影调用量化编码器、`engine/checkpoint.rs` 切片检查点调用 `wire_schema_v1::intent_state` codec）；名单条目失效时守护测试显式失败。`RngPurpose` 等领域枚举的 codec 同样只存在于 `wire_schema_v1/`（如 `rng.rs`）。
+`hoops-core` 将平台无关的领域实体与平台相关的线协议编解码严格分离，由 [`tests/architecture_boundaries.rs`](../crates/hoops-core/tests/architecture_boundaries.rs) 静态守卫：**测试在运行时遍历 `src/` 下全部 `.rs` 文件**（新增模块自动纳入），凡不在放行名单内的模块一律零引用 `wire_schema_v1`、零 `CanonicalLeBytes` 字节布局耦合，且领域状态不反向依赖 `crate::engine`。配置规格（`enums`/`commands`/`tunables`/`config_ir` 及其 codec）已移至 `hoops-spec`，`hoops-core` 中同名模块只做重导出，架构测试同时断言该 crate 不依赖任何 workspace crate。放行名单只有两类：`wire_schema_v1/` 目录本身与 `cfg(test)` 的 `*_probe.rs`；以及 6 个刻意坐落在 PIM → PSM 接缝上的文件（`lib.rs` 声明并重导出 PSM 模块、`canonical_le_bytes.rs` 为 codec trait 的重导出、`wasm_abi.rs` 为 ABI 入口、`model.rs` 为向后兼容重导出、`engine/frames.rs` 公开帧投影调用量化编码器、`engine/checkpoint.rs` 切片检查点调用 `wire_schema_v1::intent_state` codec）；名单条目失效时守护测试显式失败。`RngPurpose` 等领域枚举的 codec 同样只存在于 `wire_schema_v1/`（如 `rng.rs`）。`SwitchIsoState`、`HoldCommitment` 和 strict-policy 的连续状态归属 `intent_state`，既有 `engine::*` 路径通过重导出兼容；架构测试同时禁止 `intent_state` 和其 INT1 codec 反向引用 `engine`。
 
 - **PIM 领域层（`crates/hoops-core/src/` 根模块）**：
   - [`state.rs`](../crates/hoops-core/src/state.rs)：全量权威状态 `GameState`（时钟、球权、双方控制与阵地状态、30 人场上下运行时状态、活跃判罚与挑战窗），不含任何输出缓冲或执行/线协议依赖。
-  - [`config_ir.rs`](../crates/hoops-core/src/config_ir.rs) / [`defense_plan.rs`](../crates/hoops-core/src/defense_plan.rs)：编译配置与合法性校验（`RuleSet`、`CompiledTeamSnapshot`、`MatchInitSpecV2`）以及防守计划运行态 `TeamDefensePlan`（字段私有化以隔断进攻侧跨队读取，只对外开放 `DefensePlanInspection` 与场上可观测对位）。
-  - [`enums.rs`](../crates/hoops-core/src/enums.rs) / [`events.rs`](../crates/hoops-core/src/events.rs) / [`commands.rs`](../crates/hoops-core/src/commands.rs)：核心枚举（`GamePhase`、38 项 `RuleCode`、28 项 `CommandRejectReason`、11 项 `CommandAbortReason`）、28 种领域事件与 9 种教练命令。
-  - [`tunables.rs`](../crates/hoops-core/src/tunables.rs)：按所有权拆分的 6 组运行参数结构（`physics`、`stamina`、`resolution`、`referee`、`decision`、`coach`）。
+  - [`config_ir.rs`](../crates/hoops-spec/src/config_ir.rs) / [`defense_plan.rs`](../crates/hoops-core/src/defense_plan.rs)：编译配置与合法性校验（`RuleSet`、`CompiledTeamSnapshot`、`MatchInitSpecV2`）以及防守计划运行态 `TeamDefensePlan`（字段私有化以隔断进攻侧跨队读取，只对外开放 `DefensePlanInspection` 与场上可观测对位）。
+  - [`enums.rs`](../crates/hoops-spec/src/enums.rs) / [`events.rs`](../crates/hoops-core/src/events.rs) / [`commands.rs`](../crates/hoops-spec/src/commands.rs)：核心枚举（`GamePhase`、38 项 `RuleCode`、28 项 `CommandRejectReason`、11 项 `CommandAbortReason`）、28 种领域事件与 9 种教练命令。
+  - [`tunables.rs`](../crates/hoops-spec/src/tunables.rs)：按所有权拆分的 6 组运行参数结构（`physics`、`stamina`、`resolution`、`referee`、`decision`、`coach`）。
   - [`perception.rs`](../crates/hoops-core/src/perception.rs) / [`intent.rs`](../crates/hoops-core/src/intent.rs) / [`screen_intent.rs`](../crates/hoops-core/src/screen_intent.rs) / [`intent_state.rs`](../crates/hoops-core/src/intent_state.rs)：严格局部感知投影、无球移动/掩护承诺与全引擎决策承诺唯一领域归宿 `EngineIntentState`（`switch_iso`、`loose_pass_target`、`self_coach`、`decision_owner`、`hold_commitments`、`follow_play_carry`、`observed_coverage`、`inbound_roles`、`strict_policy`），保证检查点/What-If 恢复后继续执行同一承诺（`pending_play_phase` 为拍内瞬态，步间恒空）。
 - **PSM 编码层（[`wire_schema_v1/`](../crates/hoops-core/src/wire_schema_v1/)）**：反向导入领域类型并拥有全部规范小端 `CanonicalLeBytes` 编码（含 `wire_schema_v1/config_ir.rs`、`wire_schema_v1/state.rs` 与承载 `SPS1`/`INT1` 严格连续态编码的 `wire_schema_v1/intent_state.rs`）、V1/V2 显式版本分派及检查点/归档记录，并通过 glob 重导出维持旧模块路径兼容。
 
@@ -146,12 +146,13 @@
 
 | Crate / 目录 | 路径 | 职责与核心限制 |
 | --- | --- | --- |
-| `hoops-core` | [`crates/hoops-core/`](../crates/hoops-core/) | 纯确定性核心（PIM 领域模块 + `wire_schema_v1` PSM codec + `Philox-4x32-10` RNG + 14 个 `wasm_abi` 导出）。仅依赖 `serde`、`libm`、`sha2`、`thiserror`；`clippy` 禁用 `HashMap`/`HashSet` 与非确定性系统数学调用。 |
+| `hoops-spec` | [`crates/hoops-spec/`](../crates/hoops-spec/) | 配置规格：`enums`、`commands`、`tunables`、`config_ir` 领域类型与各自的 `wire_schema_v1` 规范编解码及 `CanonicalLeBytes` 本体同属一个 crate；仅依赖 `serde`、`thiserror`，不依赖引擎，使核心改动时这部分无需重编。`hoops-core` 原路径全部通过重导出兼容。 |
+| `hoops-core` | [`crates/hoops-core/`](../crates/hoops-core/) | 纯确定性核心（PIM 领域模块 + `wire_schema_v1` PSM codec + `Philox-4x32-10` RNG + 14 个 `wasm_abi` 导出），依赖 `hoops-spec`。仅依赖 `serde`、`libm`、`sha2`、`thiserror`、`hoops-spec`；生产 `wasm_abi` 导出冻结为 15 个，可选的 `wasm-verify` 特性只在伴生验证器构建中追加 `hoops_engine_from_checkpoint`，不得用于生产产物（原生构建启用 `sha2` 运行时检测的硬件后端，摘要与软件实现相同；`wasm32` 保持软件实现）；`clippy` 禁用 `HashMap`/`HashSet` 与非确定性系统数学调用。 |
 | `hoops-config` | [`crates/hoops-config/`](../crates/hoops-config/) | TOML 配置加载（`loader.rs`）、DSL 编译与校验（`compiler.rs`）、五级策略解析（`policies.rs`）、哈希与 `MatchInitSpecV2` 构建。 |
-| `hoops-output` | [`crates/hoops-output/`](../crates/hoops-output/) | `HPS1` 流头、`HSAD`/`HCK1`/`SKX1` Zstd SoA 归档、`HRW1`、`HRPL`、`.hpsx`/`.hslice` 切片归档、中文战报 `pbp_zh`、Box Score 与分析卡片（零 RNG、严格隐私隔离）。 |
+| `hoops-output` | [`crates/hoops-output/`](../crates/hoops-output/) | `HPS1` 流头、`HSAD`/`HCK1`/`SKX1` Zstd SoA 归档、`HRW1`、`HRPL`、已发布回放的 `HCKP` v2 检查点索引（WhatIf 锚点、每 100 拍哈希、场地比分变化；同时绑定 `.hreplay` manifest SHA 与 HRW1 frames/debug/events SHA，不匹配则回旧路径，不覆盖旁路索引）、`.hpsx`/`.hslice` 切片归档、中文战报 `pbp_zh`、Box Score 与分析卡片（零 RNG、严格隐私隔离；助攻掩护按公开帧时间窗查找，补篮归因保留同拍事件顺序）。 |
 | `hoops-audit` | [`crates/hoops-audit/`](../crates/hoops-audit/) | 三层只读审计：L1 `linter.rs`（物理与守恒）、L2 `ab.rs`（配对 CRN Bootstrap，`n_boot = 250`）、L3 `calibrate.rs` / `shot_mix.rs`（NBA/FIBA 真实性标定与出手上下文重建）、`bisect.rs`。 |
 | `hoops-cli` | [`crates/hoops-cli/`](../crates/hoops-cli/) | 命令行工具：常规仿真与门禁（`run`、`trace-hashes`、`bisect`、`lint`、`audit`、`calibrate`、`bench`）及原生切片子命令（`slice-export`、`slice-replay`、`slice-diff`、`verify-chain`）。 |
-| `hoops-server` | [`crates/hoops-server/`](../crates/hoops-server/) | 单节点 Axum HTTP + WebSocket 服务（默认 `--bind 127.0.0.1:31110`；非回环绑定拒绝默认开发 JWT 密钥并关闭 `demo-token` 与宽松 CORS，除非显式传入 `--allow-demo-auth`），调度 `Batch` 与 `LiveActor` 房间、JWT 鉴权、`whatif` 分支重演、单机 `wal_log.bin` 崩溃原子压实（按检查点水位裁剪已固化旧帧、清理被取代检查点并用规范字节保留 `INT1`）+ 双清单 `manifest_a/b.bin`、`QuotaTracker`（含 `config_cache_pool`）及静态托管前端。 |
+| `hoops-server` | [`crates/hoops-server/`](../crates/hoops-server/) | 单节点 Axum HTTP + WebSocket 服务（默认 `--bind 127.0.0.1:31110`；非回环绑定拒绝默认开发 JWT 密钥并关闭 `demo-token` 与宽松 CORS，除非显式传入 `--allow-demo-auth`），调度 `Batch` 与 `LiveActor` 房间、JWT 鉴权、`whatif` 分支重演（基线优先由 `checkpoint_index` 的 `HCKP` v2 索引恢复最近锚点并从归档解码前缀；索引同时 SHA 绑定 `.hreplay` manifest 与规范 HRW1 raw bundle，缺失/损坏或解码异常回到整场重放，仅摘要相同而 raw bundle SHA 不符时直接拒用（不重写同 URI 索引）。`HOOPS_WHATIF_NO_INDEX=1` 或运行时开关回到整场重放；性能数字须以加固后构建重新量测）、单机 `wal_log.bin` 崩溃原子压实（按检查点水位裁剪已固化旧帧、清理被取代检查点并用规范字节保留 `INT1`）+ 双清单 `manifest_a/b.bin`、`QuotaTracker`（含 `config_cache_pool`）及静态托管前端。Viewer 直播轮询的 `/boxscore`、`/events` 经 actor 的 `GetLiveView` 只取 boxscore 与水位后的事件，不做全量快照。仅显式启用 `live-trace` 编译特性的诊断二进制可用 `HOOPS_LIVE_TRACE=1` 向 stderr 输出逐帧分段打点；默认生产构建不含该打点。 |
 | `configs/` | [`configs/`](../configs/) | `rules/`（`nba`/`fiba`）、`tunables/`（`default_v1`）、`badges/`、`teams/`（4 支样板队）、`playbooks/`（8 套战术）、`defenses/`（4 套防守方案，`base_scheme` ∈ `0..=3`：`0` 沉退、`1` 换防、`2` 强延误、`3` 2-3 联防）、`policies/`（`legacy`/`scripted_on_ball`/`strict_local`）、`benchmarks/`。 |
 | `viewer/` | [`viewer/`](../viewer/) | 无构建步骤的纯原生 ES Module SPA（`index.html`、`app.js`、`codec.js`、`court.js`、`renderer.js` 及纯辅助模块），详见 [VIEWER.md](VIEWER.md)。 |
 | `scripts/` | [`scripts/`](../scripts/) | 统一门禁 `check.sh`、构建产物预算守卫 `target_guard.sh`、本机部署 `deploy_local.sh`、WASM/几何/浏览器校验脚本及文档防漂移检查 `verify_docs.mjs`。 |
@@ -173,5 +174,9 @@
 3. 浏览器与跨端确定性核验（WASM32）
    hoops-core (wasm32-unknown-unknown) ──► 14 个 WASM ABI 导出 ──► 与 Native CLI 逐拍三哈希对齐
 ```
+
+已发布回放的目录记录独立于 Live WAL 与内存统计缓存：`archives/<sim_id>/published-v1.json` 在产物写入后原子提交，重启时只恢复有合法目录记录且产物存在的场次。没有目录记录的旧产物不会靠文件名推断归属；存量迁移须保留原授权元数据。已发布场次可在内存统计淘汰后回读归档。Unix 上完整压缩帧下载按产物世代与有效侧车权限缓存，最多 32 项、16 MiB；授权先于缓存查询，冷读取仍完整验证。
+
+CI 的 `rust-cache` 按 gate 键只在 `main` 推送时保存，并开启 `cache-on-failure` 与 `cache-workspace-crates`：失败的 gate 也为下一次运行留下依赖与 workspace crate 产物，避免 `hoops-core` 在每个 job 从零重编。缓存只影响耗时，不改变 job 结论；[`scripts/ci_workflow.test.mjs`](../scripts/ci_workflow.test.mjs)（随 `npm test` 执行）与 [`scripts/ci_routed_workflow.test.mjs`](../scripts/ci_routed_workflow.test.mjs) 冻结触发器、四个 gate、PR 影响路由的保守映射（`route` 作业用 base 版本的 `scripts/ci_routes.mjs` 选门禁，非 PR 事件与未知路径全量）、`required` 对 `route`+`checks` 的无条件聚合和证据上传，任何裁剪都会让 `lint` 失败。
 
 > **多节点扩展边界**：`hoops-server` 当前仅为单机单进程持久化实现；环形 WAL 分段淘汰、Raft 复制与跨节点同步均未在代码中落地，仅作后续演进候选。

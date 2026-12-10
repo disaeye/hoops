@@ -64,6 +64,8 @@
 | `DEC-067` | 统计/罚球 | 获发球资格但未开打的段可能因技术犯规罚球被日记误标为 `played` | Open |
 | `DEC-070` | 策略/切换 | 仅由切片覆写启用的策略不触发 `Activated` 与控制边界通知 | Open |
 | `DEC-071` | 统计/FIBA | 日记从发球资格起计时，可能将实际控球极短的易手误判不合并 | Open |
+| `DEC-077` | 统计/Live | 弃权结束的 Live 对局：`GameEnded` 在接受指令时即应用到 `/boxscore`，随后终场帧（仍带计时位）再累加 1 拍，使在场球员 `court_time_ds` 比引擎 `final_court_time_ds` 多 1；批量路径与归档回读均为引擎值（如 592 对 591）。归档无法区分「立即发布」事件，回读采用批量语义 | Open |
+| `DEC-078` | Live/回放 | Live 终场发布的 `.hreplay` 把 `verification.state_hash_checkpoints[0]` 写成构造后的 **rolling** hash（`live_actor.rs` 初始快照 `vec![(0, engine.last_hashes.2)]`，WAL 恢复路径同样），而后续每 100 拍记录的是 state hash；`HReplayContainer::replay_standalone` 对 Live 归档在第 0 拍即报 `checkpoint hash mismatch at tick 0`（弃权结束的 Live 对局实测），批量 FullTrace 归档不受影响。自然结束的 Live 归档与 CLI `verify-chain` 是否同样失败未验证；修复应改为 `last_hashes.0` 并考虑已发布归档的兼容 | Open |
 | `DEC-076` | 门禁/Golden | 已定性：12-05 夹具由 cdedb3a 之前的引擎录制，与同批提交的 cdedb3a 决策链改动（转换窗口门控、攻向统一、`airborne` 判定）不符——NBA/42 仅主队槽 3 一个球员的 4 个运动字段微偏（4–6 cm），FIBA/7 散球→控制早 19 拍；`defensive_three_seconds` 现为 0/0（19 为在途工作树瞬态）。夹具已不再门禁轨迹，未在 cdedb3a 内逐 hunk 二分 | 已定性 |
 
 ---
@@ -77,7 +79,7 @@
 | `M1` 物理对抗与控制地基 | `ISS-003` / `ISS-004` / `ISS-007` / `ISS-018` / `ISS-037` | 关闭剩余漏传散球交接时点；落地多点碰框、入射角、Lob 剥离、扣篮放宽、高压失误/`AttemptSteal`、Closeout 制动 |
 | `M2` 持球手段、节奏与战术身份 | `ISS-005` / `ISS-006` / `ISS-008` / `ISS-031` / `ISS-032` / `ISS-036` / `DEC-006` / `DEC-030` | 落地 `JabStep`/`StepBack`/自主 `PostBackdown`/独立 `Isolation`、`IdleRead` 站定节奏、球队主战战术与动态权重、快攻五级、`zone_2_3` 轮转与末节 WP 完整验收 |
 | `M3` 局部感知转正与教练智能化 | `DEC-015` / `DEC-016` / `DEC-027` / `DEC-028` / `DEC-029` / `DEC-031` / `DEC-032` / `DEC-042` / `DEC-047` / `DEC-049` / `DEC-054` / `DEC-056` / `DEC-057` / `DEC-060` / `DEC-063` / `DEC-065` / `DEC-070` | 严格局部感知设为默认并清零感知/动作不对称；补全动态轮换、宽窗口暂停 AI、Batch 挑战 AI、热手/定向犯规/威胁场/二次进攻 |
-| `M4` 权威投影、观赛体验与服务端 | `ISS-033` / `ISS-034` / `ISS-035` / `DEC-019` / `DEC-035` | 权威公开投影（攻向/发球/控制/终局/终结形态）、半场缩放、终场与差异化特效、关键数据叠层、Web 策略绑定与 wire V3 评估 |
+| `M4` 权威投影、观赛体验与服务端 | `ISS-033` / `ISS-034` / `ISS-035` / `DEC-019` / `DEC-035` / `DEC-077` / `DEC-078` | 权威公开投影（攻向/发球/控制/终局/终结形态）、半场缩放、终场与差异化特效、关键数据叠层、Web 策略绑定与 wire V3 评估 |
 | 门禁、切片与工具链 | `ISS-010` / `DEC-012` / `DEC-014` / `DEC-018` / `DEC-020` / `DEC-021` / `DEC-022` / `DEC-023` / `DEC-024` / `DEC-025` / `DEC-026` / `DEC-034` / `DEC-037` / `DEC-040` / `DEC-043` / `DEC-044` / `DEC-050` / `DEC-055` / `DEC-058` / `DEC-061` / `DEC-064` / `DEC-067` / `DEC-071` / `DEC-076` | 完善切片工具批量对比/追溯/重演检验与旁路统计准确度 |
 
 ---

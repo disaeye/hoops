@@ -6,10 +6,10 @@
 
 ## 1. 版本号与基础编码约定
 
-- 字节序：所有多字节整数与定长结构统一采用 **Little-Endian**（通过 [`CanonicalLeBytes`](../crates/hoops-core/src/canonical_le_bytes.rs) 编解码）。
+- 字节序：所有多字节整数与定长结构统一采用 **Little-Endian**（通过 [`CanonicalLeBytes`](../crates/hoops-spec/src/canonical_le_bytes.rs) 编解码）。
 - 非有限浮点防御：`round_away_from_zero` 遇到 `NaN` / `Inf` 返回 `DecodeError::NonFiniteValue`。
-- 核心领域常量（定义于 [`tunables.rs`](../crates/hoops-core/src/tunables.rs) 与 [`enums.rs`](../crates/hoops-core/src/enums.rs)，规范编解码位于 [`wire_schema_v1/tunables.rs`](../crates/hoops-core/src/wire_schema_v1/tunables.rs) 与 [`wire_schema_v1/enums.rs`](../crates/hoops-core/src/wire_schema_v1/enums.rs)）：
-  - `WIRE_V2 = 2`：当前初始化规格为 [`MatchInitSpecV2`](../crates/hoops-core/src/config_ir.rs)（编码位于 [`wire_schema_v1/config_ir.rs`](../crates/hoops-core/src/wire_schema_v1/config_ir.rs)），`read_canonical_le_compat` / `decode_compat` 先预读前导 `VersionedEnvelopeHeader` 或首 2 字节 `u16` 版本号再显式分派 `1`（历史 `MatchInitSpecV1` 升级）与 `2`（`MatchInitSpecV2`），不做推测性试探回退解码。
+- 核心领域常量（定义于 [`tunables.rs`](../crates/hoops-spec/src/tunables.rs) 与 [`enums.rs`](../crates/hoops-spec/src/enums.rs)，规范编解码位于 [`wire_schema_v1/tunables.rs`](../crates/hoops-spec/src/wire_schema_v1/tunables.rs) 与 [`wire_schema_v1/enums.rs`](../crates/hoops-spec/src/wire_schema_v1/enums.rs)）：
+  - `WIRE_V2 = 2`：当前初始化规格为 [`MatchInitSpecV2`](../crates/hoops-spec/src/config_ir.rs)（编码位于 [`wire_schema_v1/config_ir.rs`](../crates/hoops-spec/src/wire_schema_v1/config_ir.rs)），`read_canonical_le_compat` / `decode_compat` 先预读前导 `VersionedEnvelopeHeader` 或首 2 字节 `u16` 版本号再显式分派 `1`（历史 `MatchInitSpecV1` 升级）与 `2`（`MatchInitSpecV2`），不做推测性试探回退解码。
   - **V3+ 显式版本信封约定**：[`wire_schema_v1/mod.rs`](../crates/hoops-core/src/wire_schema_v1/mod.rs) 定义 6 字节定长头 `VersionedEnvelopeHeader`（`ENVELOPE_HEADER_BYTES = 6`：`magic: [u8; 4]` + `version: u16` 小端），预留 `MAGIC_CHECKPOINT_V3 = b"HCP3"` 与 `MAGIC_SPEC_V3 = b"MSP3"` 供未来 V3+ 检查点与规格载荷显式路由；当前 V1/V2 兼容解码器识别到 V3 信封魔数时直接返回 `DecodeError::UnsupportedVersion`。
   - `EngineTunables`：`FIELD_COUNT = 117`，`SCALAR_COUNT = 173`。
   - `RuleCode::COUNT = 38`
@@ -121,7 +121,11 @@
 | **原始非压缩流** | `HRW1` | `16 B` 头部（magic + `frame_count` + `has_debug` + 3B pad + `event_count`），顺序写入 `PublicFrameV1`（+ 可选 `DebugOverlayFrameV1`）后接 `GameRecordEventV1` 序列 | [`raw_stream.rs`](../crates/hoops-output/src/raw_stream.rs) |
 | **独立确定性回放** | `HRPL` (`v1`, zstd=1) | `16 B` 头部（magic + version + comp + `reserved=0` + uncompressed len）+ Zstd 压缩 `ReplayManifest`（`init_spec` 兼容 V1/V2 + `applied_commands` + 可选 `ReplayVerificationV1`；上限 `2,097,152 B`） | [`hreplay.rs`](../crates/hoops-output/src/hreplay.rs) |
 | **哈希轨迹文件** | `HTR1` (`v1`) | 存储 `final_rolling_hash`、`tick_step` 与逐拍哈希采样，供 `hoops-cli bisect` 对齐定位分歧拍 | [`htr.rs`](../crates/hoops-core/src/wire_schema_v1/htr.rs) |
+
+原生构建的 `sha2` 可用运行时检测的硬件后端（`cfg(not(target_arch = "wasm32"))`），只改变哈希耗时，不改变摘要；`wasm32` 始终用软件实现，Native↔WASM 的 `HTR1` 逐拍对齐由 `check.sh wasm` 验证。 |
 | **整场切片索引 / 独立切片** | `HPSX` / `HSLC` (`v1`, zstd=1) | 规范赛前规格、共享拍间边界、接受输入、输出摘要和旁路统计日志；`.hpsx` 从开场到终止锚，`.hslice` 包含一段及其两个锚 | [`slice_archive.rs`](../crates/hoops-output/src/slice_archive.rs) |
+
+同一 `HSAD` 可以混用 `HCK1` v1/v2。完整下载在分权投影前校验所有块及 `SKX1`/`END1`；观众版移除所有侧车，教练版仅保留己方侧车。两者复用原块的公开帧与事件压缩载荷，重建索引的偏移、块长度与尾标，不改变容器版本。调试、原始帧和范围请求不使用完整下载的缓存。
 
 `HPSX` / `HSLC` 的 52 B 头包含 `magic[4]`、`version:u16`、`compression:u8`、`reserved=0:u8`、`raw_len:u64`、`compressed_len:u32` 和未压缩载荷的 `sha256[32]`。载荷为单个 zstd 帧；压缩与解压上限分别为 128 MiB、256 MiB。
 
@@ -131,7 +135,7 @@
 
 - `HSC3` 容器当前写入版本为 **V5**（[`SliceCheckpointV3`](../crates/hoops-core/src/engine/checkpoint.rs) 为保留的 Rust API 类型名）。V5 在主体中通过统一的 [`wire_schema_v1::intent_state`](../crates/hoops-core/src/wire_schema_v1/intent_state.rs) codec 携带完整意图状态 [`EngineIntentState`](../crates/hoops-core/src/intent_state.rs)（涵盖 `switch_iso`、`loose_pass_target`、`self_coach`、`decision_owner`、`hold_commitments`、`follow_play_carry`、`observed_coverage`、`inbound_roles` 与可选严格状态）；V3/V4 历史载荷仍按原布局解码并归一化为 `EngineIntentState`，不改变冻结 V1/V2/WASM 布局或既有逐拍哈希。
 
-`HPS1` 保留配置中的原始球员名称、标识和球衣号码。球场、中文战报与叙述在展示层去掉内置原型阵容的 `Arch` 标记，不改头文件、比赛事件或录像字节。
+`HPS1` 保留配置中的原始球员名称、标识和球衣号码。球场、中文战报与叙述在展示层去掉内置原型阵容的 `Arch` 标记，不改头文件、比赛事件或录像字节。赛后分析的公开帧时间窗与补篮事件索引仅用于读取时投影，保留同拍记录顺序，不改变归档或响应字段。
 
 ---
 
@@ -143,6 +147,7 @@
   - `0x02`（`WS_TAG_PUBLIC_FRAME`）：`PublicFrameV1`（124 B）公开帧。
   - `0x03`（`WS_TAG_SELF_COACH`）：己方教练合成帧（`170 B`：`0x03 || SelfCoachFrameSidecar (45 B) || PublicFrameV1 (124 B)`，仅向认证己方教练下发）。
   - `0x04`（`WS_TAG_GAME_EVENT`）：`GameRecordEventV1` 公开事件包。
+- **已发布回放的检查点索引 `HCKP`（服务端内部派生文件，不是对外线格式）**（[`crates/hoops-output/src/checkpoint_index.rs`](../crates/hoops-output/src/checkpoint_index.rs)）：与 `.hreplay` 同目录的 `{sim_id}/epoch_<E>.<manifest-sha256-hex>.hckp`，仅用于让 `POST /whatif` 从最近的锚点恢复而不是从第 0 拍重放。规范小端布局：魔数 `HCKP`、`u16` 版本（2）、`u8` flags（0）、1 字节保留（0）、`[u8; 32]` 所描述 `ReplayManifest` 规范字节的 SHA-256、`[u8; 32]` 原始 HRW1 帧/调试/事件流的 SHA-256、`u32 frame_count`、`u32 final_tick`、三个 `u32` 计数；随后是哈希记录（`tick % 100 == 0` 的 `(u32, [u8;32] × 3)`，与回放校验的 `state_hash_checkpoints` 同一步长）、场地比分变化点 `(after_tick u32, home u16, away u16)`（仅记录变化处，取 `score_on_court`，与 WhatIf 基线口径一致，不应用官方覆盖比分）、Zstd 压缩的 `EngineCheckpointSnapshotV2` 锚点 `(anchor u32, raw_len u32, zstd_len u32, bytes)`——锚点是**该拍开始前**的状态（恢复后 `sim_tick == anchor`），首个锚点为构造完成后的第 1 拍，之后每 600 拍一个；末尾为前文全部字节的 SHA-256。读取时校验总长 ≤ 64 MiB、各计数不超过剩余字节、快照原始长度在 `1..=4 MiB`、Zstd 解压长度精确、无尾随字节、记录步长/单调性，且 `replay_digest` 必须等于旁边 `.hreplay` 的摘要，`raw_stream_sha256` 必须等于该版本 HDBG bundle 解码、重新编码后的规范 HRW1 摘要；`.hckp` 文件名包含完整 `replay_digest`，同一 epoch 的 manifest 更新自然指向另一个 sidecar。无对应 `.hreplay` 索引身份时不写派生索引。已读索引与当前 raw bundle 摘要不符则 fail-closed 并回退旧路径，不在另一 manifest 已引用的身份上静默重建；仅当索引本身结构损坏/缺失且重放当前 manifest 得到的 raw digest 与可信 bundle 相等，才原子重建该 identity sidecar。索引是派生数据：FullTrace 批量对局在引擎运行时顺带捕获；其它归档（含 Live 终场与历史归档）在第一次 What-If 时按 `.hreplay` 重建并原子写入；删除该文件或设置 `HOOPS_WHATIF_NO_INDEX=1`（或运行时 `whatif::set_whatif_index_disabled(true)`）即回到整场重放的旧路径，二者响应与保存产物逐字节相同。
 - **服务端单机 WAL 与检查点**（[`crates/hoops-server/src/wal.rs`](../crates/hoops-server/src/wal.rs)）：
   - 根目录下持久化 `wal_log.bin`、`manifest_a.bin` / `manifest_b.bin`（JSON 清单双份轮换），按场次目录 `sims/<sim_id>/` 保存 `init_spec_v2.bin`、`live_session_config_v1.json` 及 `epoch_<E>_checkpoint_gen_<G>.bin`。
   - WAL 帧或清单持久化发生 IO 错误后，当前 store 拒绝后续写入、检查点注册和压实；必须修复存储问题并重新打开 store。启动时流式校验已提交帧与 active slot 的检查点后连续序列，只截去可判定为未提交的尾部；清单不可用、已提交数据损坏或尾部归属不明时拒绝启动并保留文件。调用方收到 IO 错误的批次，其重启后是否已提交取决于最终落盘的清单，不得假定已执行或未执行。

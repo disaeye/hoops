@@ -4,7 +4,7 @@
 
 > **架构与演进优先级**：[ARCHITECTURE.md](ARCHITECTURE.md) 按 OMG MDA（CIM → PIM → PSM）描述当前系统架构与业务逻辑，其中[比赛逻辑合同](ARCHITECTURE.md#比赛逻辑合同)规定引擎红线；[BASKETBALL_REALISM_PLAN.md](BASKETBALL_REALISM_PLAN.md) 梳理现存物理、决策、战术、感知与观赛硬缺口及 M1–M4 演进路线；[CODE_ISSUES.md](CODE_ISSUES.md#比赛链索引) 统一追踪全部 Open 缺陷与延期项；[TESTING.md](TESTING.md#比赛过程验收) 规定验证层次与 CI 门禁。
 
-## 1. 文档职责矩阵（10 份核心文档）
+## 1. 文档职责矩阵（11 份核心文档）
 
 | 文档 | MDA 层次 / 定位 | 单一事实来源内容 | 维护责任 |
 | --- | --- | --- | --- |
@@ -14,6 +14,8 @@
 | [POSSESSION_RULES_AUDIT.md](POSSESSION_RULES_AUDIT.md) | **CIM 规则与三口径规范** | NBA 2023–24 / FIBA 2024 / PBPStats 1.3.11 规范出处、规则控制/重演切片/统计投影三口径分离与判例表 | 规则口径、切片边界与统计投影 |
 | [CODE_ISSUES.md](CODE_ISSUES.md) | **统一 Open 问题与债务账本** | 当前全部 Open 的代码缺陷（`ISS-*`）、延期边界与在途门禁失败（`DEC-*`）及 M1–M4 索引（已关闭项直接移除） | 引擎/服务端/工具链缺陷迭代 |
 | [TESTING.md](TESTING.md) | **验证门禁与校准流程** | `scripts/check.sh` 四门禁、`target_guard.sh` 产物预算、四层比赛过程验收、性能基准与 NBA 50 场标定区间 | 测试门禁、预算与 CI 变更 |
+| [PERFORMANCE_PLAN.md](PERFORMANCE_PLAN.md) | **性能排期与 A/B 口径** | 八域分期、可复现基线、改动验收与退出条件 | 性能基准、调优排期与独立迁移评审 |
+| [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) | **八域 Goal 收尾状态** | P2 子项准入/未准入决定、最终本地验证与批准项边界 | 更新目标状态、性能验收和路线取舍时同步 |
 | [SLICE_GOLDEN.md](SLICE_GOLDEN.md) | **切片样本与覆盖矩阵** | NBA/FIBA 短切片夹具哈希、复现命令、体积参考及未覆盖矩阵 | 切片夹具与重演工具链变更 |
 | [VIEWER.md](VIEWER.md) | **PSM-6 前端观赛与执教说明** | `hoops-server` 启动、直播/批量回放、权威状态展示边界、临场执教面板与己方 Sidecar 6 战术图层 | 前端 UI 与交互变更 |
 | [EXECUTION_PROTOCOL.md](EXECUTION_PROTOCOL.md) | **任务执行工作协议** | 任务前置动作、编译与单测过滤顺序、两次红灯上限与降级挂账约束 | 比赛逻辑任务迭代流程 |
