@@ -947,6 +947,50 @@ pub struct TransitionLanes {
     pub rim_y_positive: bool,
 }
 
+/// Independent phase of an active pre-release shot lifecycle, orthogonal to
+/// `FootworkRecord` and true vertical kinematics (`z_m`, `vz_m_s`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShotPhase {
+    #[default]
+    None = 0,
+    GroundPrep = 1,
+    AirRise = 2,
+}
+
+impl ShotPhase {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::GroundPrep),
+            2 => Some(Self::AirRise),
+            _ => None,
+        }
+    }
+}
+
+/// Authoritative pre-release shot lifecycle state attached to `GameState` via
+/// the optional `SHL1` canonical extension (preserving frozen V2 per-player,
+/// `PendingShotRelease`, and `BallRuntimeState` byte layouts).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShotLifecycleState {
+    pub phase: ShotPhase,
+    pub takeoff_at_tick: Option<u32>,
+    pub release_at_tick: Option<u32>,
+}
+
+impl ShotLifecycleState {
+    pub const fn is_none(&self) -> bool {
+        matches!(self.phase, ShotPhase::None)
+            && self.takeoff_at_tick.is_none()
+            && self.release_at_tick.is_none()
+    }
+
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.phase, ShotPhase::None)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GameState {
     // 1. Clocks & Global Counters
@@ -1025,6 +1069,8 @@ pub struct GameState {
     pub transition_window_ds: [u8; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_lanes: Option<TransitionLanes>,
+    #[serde(default, skip_serializing_if = "ShotLifecycleState::is_none")]
+    pub shot_lifecycle: ShotLifecycleState,
     pub shot_sub_stage: u8,
     pub shot_stage_ticks: u8,
     pub shot_gc_expired_pending: bool,

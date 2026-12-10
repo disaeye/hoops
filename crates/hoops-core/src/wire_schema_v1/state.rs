@@ -224,11 +224,38 @@ impl GameState {
         &mut self,
         reader: &mut CanonicalReader<'_>,
     ) -> Result<(), DecodeError> {
-        // Peek: another optional extension (the intent block) may follow a
+        // Peek: another optional extension (SHL1 or INT1) may follow a
         // state that has no live lane plan. Callers enforce EOF afterwards.
         if reader.peek_bytes(TRANSITION_STATE_TAG.len()) == Some(TRANSITION_STATE_TAG) {
             reader.read_bytes(TRANSITION_STATE_TAG.len())?;
             self.transition_lanes = Some(TransitionLanes::read_canonical_le(reader)?);
+        }
+        Ok(())
+    }
+
+    fn write_shot_lifecycle_extension(&self, out: &mut Vec<u8>) {
+        if !self.shot_lifecycle.is_none() {
+            out.extend_from_slice(SHOT_LIFECYCLE_TAG);
+            self.shot_lifecycle.write_canonical_le(out);
+        }
+    }
+
+    fn read_shot_lifecycle_extension(
+        &mut self,
+        reader: &mut CanonicalReader<'_>,
+    ) -> Result<(), DecodeError> {
+        // Peek: INT1 may follow a checkpoint that has no active shot lifecycle,
+        // and historical V2 mid-windup checkpoints omit SHL1 altogether so they
+        // decode with ShotPhase::None and keep legacy countdown semantics.
+        if reader.peek_bytes(SHOT_LIFECYCLE_TAG.len()) == Some(SHOT_LIFECYCLE_TAG) {
+            reader.read_bytes(SHOT_LIFECYCLE_TAG.len())?;
+            let lifecycle = ShotLifecycleState::read_canonical_le(reader)?;
+            if lifecycle.is_none() {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "ShotLifecycleState",
+                });
+            }
+            self.shot_lifecycle = lifecycle;
         }
         Ok(())
     }
@@ -443,6 +470,7 @@ impl GameState {
             play_screen_contact_ds: <[u8; 2]>::read_canonical_le(reader)?,
             transition_window_ds: <[u8; 2]>::read_canonical_le(reader)?,
             transition_lanes: None,
+            shot_lifecycle: ShotLifecycleState::default(),
             shot_sub_stage: u8::read_canonical_le(reader)?,
             shot_stage_ticks: u8::read_canonical_le(reader)?,
             shot_gc_expired_pending: bool::read_canonical_le(reader)?,
@@ -1141,18 +1169,66 @@ impl CanonicalLeBytes for TransitionLanes {
     }
 }
 
+impl CanonicalLeBytes for ShotPhase {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        (*self as u8).write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let raw = u8::read_canonical_le(reader)?;
+        Self::from_u8(raw).ok_or(DecodeError::InvalidEnumValue {
+            field: "ShotPhase",
+            value: u32::from(raw),
+        })
+    }
+}
+
+impl CanonicalLeBytes for ShotLifecycleState {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.phase.write_canonical_le(out);
+        self.takeoff_at_tick.write_canonical_le(out);
+        self.release_at_tick.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let state = Self {
+            phase: ShotPhase::read_canonical_le(reader)?,
+            takeoff_at_tick: Option::<u32>::read_canonical_le(reader)?,
+            release_at_tick: Option::<u32>::read_canonical_le(reader)?,
+        };
+        if state.is_none()
+            || (state.phase == ShotPhase::GroundPrep && state.takeoff_at_tick.is_none())
+            || (state.release_at_tick.is_none())
+            || state
+                .takeoff_at_tick
+                .zip(state.release_at_tick)
+                .is_some_and(|(takeoff, release)| takeoff > release)
+        {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "ShotLifecycleState",
+            });
+        }
+        Ok(state)
+    }
+}
+
 // Extension after the old payload, absent on historical checkpoints (including mid-break).
 const TRANSITION_STATE_TAG: &[u8; 4] = b"TRL1";
+// Extension after TRL1 (and before INT1 in EngineCheckpointSnapshotV2), absent on
+// historical V2 checkpoints (including legacy mid-windup pending_release snapshots).
+pub const SHOT_LIFECYCLE_TAG: &[u8; 4] = b"SHL1";
 
 impl CanonicalLeBytes for GameState {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
         self.write_fields(out, true);
         self.write_transition_extension(out);
+        self.write_shot_lifecycle_extension(out);
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         let mut state = Self::read_canonical_le_with_new_fields(reader, true)?;
         state.read_transition_extension(reader)?;
+        state.read_shot_lifecycle_extension(reader)?;
         Ok(state)
     }
 }
@@ -1222,6 +1298,7 @@ impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
         self.prev_rolling_hash.write_canonical_le(out);
         self.current_tick_events.write_canonical_le(out);
         self.state.write_transition_extension(out);
+        self.state.write_shot_lifecycle_extension(out);
         if let Some(intent) = &self.intent {
             out.extend_from_slice(INTENT_STATE_TAG);
             intent.write_canonical_le(out);
@@ -1232,6 +1309,7 @@ impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
         let prev_rolling_hash = <[u8; 32]>::read_canonical_le(reader)?;
         let current_tick_events = Vec::<GameRecordEventV1>::read_canonical_le(reader)?;
         state.read_transition_extension(reader)?;
+        state.read_shot_lifecycle_extension(reader)?;
         let intent = if reader.peek_bytes(INTENT_STATE_TAG.len()) == Some(INTENT_STATE_TAG) {
             reader.read_bytes(INTENT_STATE_TAG.len())?;
             Some(EngineIntentState::read_canonical_le(reader)?)

@@ -1,4 +1,5 @@
 //! Choose a physically reachable finish without changing shot or replay schemas.
+use crate::enums::PlayerActionState;
 use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2};
 use crate::physics::CourtGeometry;
 use crate::resolve::{shot_form_at, ShotForm};
@@ -24,6 +25,18 @@ pub(super) fn shot_takeoff(shooter: &CompiledPlayerSnapshot, form: ShotForm) -> 
         ShotForm::Dunk => 3.0 + 1.5 * vertical,
         _ => 2.2 + 1.35 * vertical,
     }
+}
+
+pub(super) fn shot_takeoff_for_action(
+    shooter: &CompiledPlayerSnapshot,
+    action: PlayerActionState,
+) -> f64 {
+    let form = if action == PlayerActionState::Dunk {
+        ShotForm::Dunk
+    } else {
+        ShotForm::Jumper
+    };
+    shot_takeoff(shooter, form)
 }
 
 pub(super) fn field_goal_form(
