@@ -1,3 +1,9 @@
+# Merge gate. `route` selects the gate matrix for pull requests (see
+# scripts/ci_routes.mjs); every other event, an unknown path or a base without a
+# router runs all four gates. `required` aggregates route + checks under
+# `always()`, so a failed or skipped route, or any red gate, is a red required
+# check. Structural guards: scripts/ci_workflow.test.mjs and
+# scripts/ci_routed_workflow.test.mjs (run by `npm test`).
 name: Quality gates
 
 on:
@@ -15,22 +21,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  route:
+    name: Route changed paths to gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.route.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          # Access the pinned base and the exact post-merge tree the gates test.
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Route (unknown paths and non-PR events run every gate)
+        id: route
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # Use the base revision's router, not PR code, for the test selection.
+        # A base predating the router uses all gates (initial rollout).
+        run: |
+          set -euo pipefail
+          full_matrix() {
+            printf '%s\n' 'matrix={"include":[{"gate":"lint","name":"Format, Clippy and JS"},{"gate":"rust","name":"Rust workspace tests"},{"gate":"wasm","name":"NBA and FIBA native/WASM parity"},{"gate":"browser","name":"Chromium viewer regression"}]}'
+          }
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            full_matrix >> "$GITHUB_OUTPUT"
+          else
+            git cat-file -e "$BASE_SHA^{commit}"
+            if git cat-file -e "$BASE_SHA:scripts/ci_routes.mjs" 2>/dev/null; then
+              git show "$BASE_SHA:scripts/ci_routes.mjs" > "$RUNNER_TEMP/hoops-ci-routes.mjs"
+              node "$RUNNER_TEMP/hoops-ci-routes.mjs" "$BASE_SHA" HEAD >> "$GITHUB_OUTPUT"
+            else
+              full_matrix >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
   checks:
     name: ${{ matrix.name }}
+    needs: route
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - gate: lint
-            name: Format, Clippy and JS
-          - gate: rust
-            name: Rust workspace tests
-          - gate: wasm
-            name: NBA and FIBA native/WASM parity
-          - gate: browser
-            name: Chromium viewer regression
+      matrix: ${{ fromJSON(needs.route.outputs.matrix) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -41,6 +78,10 @@ jobs:
         with:
           key: ${{ matrix.gate }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # A red gate still leaves reusable artifacts for the next run; workspace
+          # crates are cached so hoops-core is not rebuilt from scratch per job.
+          cache-on-failure: true
+          cache-workspace-crates: true
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: matrix.gate != 'rust'
         with:
@@ -66,10 +107,13 @@ jobs:
     name: Quality gates required
     runs-on: ubuntu-24.04
     timeout-minutes: 2
-    needs: checks
+    needs: [route, checks]
     if: ${{ always() }}
     steps:
-      - name: Require all matrix jobs to pass
+      # checks is skipped when routing fails; with always() this step still runs
+      # and a skipped or failed input is a red required check.
+      - name: Require routing and every executed matrix job to pass
         env:
+          ROUTE: ${{ needs.route.result }}
           RESULT: ${{ needs.checks.result }}
-        run: test "$RESULT" = success
+        run: test "$ROUTE" = success && test "$RESULT" = success
