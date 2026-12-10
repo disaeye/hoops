@@ -3,6 +3,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { parseArgs } from 'node:util';
 import { assertStepStatus, HTR_HEADER_BYTES, HTR_RECORD_BYTES, validateNativeTrace } from './wasm_trace.mjs';
+import { createSystemCommandDriver, lastHashes } from './wasm_step.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const { values, positionals } = parseArgs({
@@ -97,16 +98,15 @@ ex.hoops_wasm_dealloc(exactOutPtr2, needed);
 ex.hoops_wasm_dealloc(inPtr, cmdBuf.length);
 ex.hoops_engine_destroy(h2);
 
-// Create parity engine and pre-allocate fixed scratch buffers BEFORE capturing post-init page baseline
+// Create parity engine BEFORE capturing the post-init page baseline; the shared
+// step driver pre-allocates its scratch buffers so the tick loop stays allocation-free.
 const specPtr = ex.hoops_wasm_alloc(specBytes.length);
 new Uint8Array(mem.buffer, specPtr, specBytes.length).set(specBytes);
 const handle = ex.hoops_engine_from_manifest(specPtr, specBytes.length);
 ex.hoops_wasm_dealloc(specPtr, specBytes.length);
 assert.notEqual(handle, 0, 'hoops_engine_from_manifest failed');
 
-const winLenPtr = ex.hoops_wasm_alloc(4);
-const sysInPtr = ex.hoops_wasm_alloc(25);
-const sysOutPtr = ex.hoops_wasm_alloc(256);
+const driver = createSystemCommandDriver(ex, mem, handle);
 
 const pagesAfterInit = mem.buffer.byteLength / 65536;
 assert.ok(pagesAfterInit <= 64, `Pages after init ${pagesAfterInit} > 64`);
@@ -115,9 +115,8 @@ const hashNames = ['state', 'event', 'rolling'];
 const checkHashes = (t) => {
   const recOffset = HTR_HEADER_BYTES + t * HTR_RECORD_BYTES;
   const nativeHashes = htrBytes.subarray(recOffset + 4, recOffset + HTR_RECORD_BYTES);
-  const ptr = ex.hoops_engine_last_hashes_ptr(handle);
-  assert.notEqual(ptr, 0, `missing WASM hashes at tick ${t}`);
-  const wasmHashes = Buffer.from(mem.buffer, ptr, nativeHashes.length);
+  const wasmHashes = lastHashes(ex, mem, handle);
+  assert.notEqual(wasmHashes, null, `missing WASM hashes at tick ${t}`);
   if (!nativeHashes.equals(wasmHashes)) {
     for (const [i, name] of hashNames.entries()) {
       const from = 32 * i;
@@ -126,47 +125,16 @@ const checkHashes = (t) => {
   }
 };
 
-let nextIngressSeq = 1n;
-const sysBuf = new Uint8Array(25);
-const sv = new DataView(sysBuf.buffer);
-
 checkHashes(0);
 for (let t = 1; t < tickCount; t++) {
-  let st = ex.hoops_engine_step(handle);
-  let windowSteps = 0;
-  while (st === 2) {
-    assert(++windowSteps <= 48, `post-whistle loop failed to resolve at tick ${t}`);
-    // Handle PostWhistle AI Confirm/Close via SystemCommand using pre-allocated scratch buffers (0 allocations in tick loop)
-    const winPtr = ex.hoops_engine_active_window_ptr(handle, winLenPtr);
-    const winLen = new DataView(mem.buffer, winLenPtr, 4).getUint32(0, true);
-    assert.equal(winLen, 32);
-    const wv = new DataView(mem.buffer, winPtr, winLen);
-    const rulingId = wv.getBigUint64(0, true);
-    const windowEpoch = wv.getUint32(16, true);
-    const reqSeq = wv.getUint32(20, true);
-    const wState = new Uint8Array(mem.buffer, winPtr, winLen)[26];
-    // CloseChallengeWindow or ConfirmChallengeGrant
-    sv.setBigUint64(0, nextIngressSeq++, true);
-    sysBuf[8] = 0; // None
-    sysBuf[9] = 1; // PostWhistle
-    sysBuf[10] = 2; // System
-    sysBuf[11] = 1; // CommandPayload::System
-    sysBuf[12] = wState === 1 ? 0 : 1; // Confirm(0) or Close(1)
-    sv.setBigUint64(13, rulingId, true);
-    sv.setUint32(21, wState === 1 ? reqSeq : windowEpoch, true);
-    new Uint8Array(mem.buffer, sysInPtr, sysBuf.length).set(sysBuf);
-    assert.equal(ex.hoops_engine_enqueue_command(handle, sysInPtr, sysBuf.length, sysOutPtr, 256), 0);
-    st = ex.hoops_engine_step(handle);
-  }
+  const st = driver.step();
   assertStepStatus(st, t, tickCount - 1, values['require-finished']);
   checkHashes(t);
 }
 
 const finalPages = mem.buffer.byteLength / 65536;
 assert.equal(finalPages, pagesAfterInit, `Post-init memory.grow occurred: ${pagesAfterInit} -> ${finalPages}`);
-ex.hoops_wasm_dealloc(winLenPtr, 4);
-ex.hoops_wasm_dealloc(sysInPtr, 25);
-ex.hoops_wasm_dealloc(sysOutPtr, 256);
+driver.dispose();
 ex.hoops_engine_destroy(handle);
 
 console.log(`PASS verify_wasm: frozen ABI (memory + 14 functions, no imports), ${finalPages} pages (<= 64), 0 post-init growth, retry/idempotency, state/event/rolling hashes match Native at ticks 0..${tickCount - 1}${values['require-finished'] ? ' (full match)' : ''}.`);
