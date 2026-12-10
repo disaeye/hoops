@@ -23,15 +23,21 @@
 | Handler Drive starts with an active SetScreen | 18 | Detected from action state at tick sampling |
 | Those Drive starts while `screen_ready_ticks < 2` | 10 (55.56%) | A live `SetScreen` actor was present; readiness was sampled before that tick's movement |
 
-Release zones `[0..7]`: `[194, 38, 80, 45, 230, 0, 0, 0]`.
+| Action | C&S | Zone | n | Speed p50 / p90 | Displacement p50 / p90 | Facing error p50 / p90 |
+| --- | --- | --- | ---: | --- | --- | --- |
+| ShootJumper (10) | no | 0 | 28 | 3.430 / 4.798 m/s | 1.024 / 1.439 m | 0.633 / 1.280 rad |
+| ShootJumper (10) | no | 1 | 24 | 1.997 / 4.082 m/s | 0.592 / 1.225 m | 1.941 / 2.966 rad |
+| ShootJumper (10) | no | 2 | 77 | 2.269 / 4.195 m/s | 0.681 / 1.254 m | 0.738 / 1.760 rad |
+| ShootJumper (10) | no | 3 | 45 | 0.032 / 3.050 m/s | 0.062 / 0.723 m | 0.854 / 2.266 rad |
+| ShootJumper (10) | no | 4 | 187 | 1.893 / 4.290 m/s | 0.551 / 1.274 m | 0.767 / 2.287 rad |
+| ShootJumper (10) | yes | 2 | 3 | 0 / 0 m/s | 0 / 0.001 m | 0 / 0 rad |
+| ShootJumper (10) | yes | 4 | 43 | 0 / 0 m/s | 0 / 0.001 m | 0 / 0 rad |
+| Layup (11) | no | 0 | 162 | 2.205 / 4.629 m/s | 0.426 / 0.893 m | 1.047 / 2.523 rad |
+| Layup (11) | no | 1 | 14 | 2.701 / 4.937 m/s | 0.541 / 0.988 m | 2.522 / 2.954 rad |
+| Layup (11) | yes | 0 | 1 | 0.612 / 0.612 m/s | 0.122 / 0.122 m | 0.194 / 0.194 rad |
+| Dunk (12) | no | 0 | 3 | 1.892 / 2.572 m/s | 0.771 / 0.788 m | 0.671 / 0.717 rad |
 
-Per seed `(seed, final_tick, windups, releases, interrupted, drive_starts_with_screen, unready_drive_starts)`:
-
-- `(33, 30323, 197, 197, 0, 7, 3)`
-- `(34, 30579, 196, 196, 0, 3, 2)`
-- `(35, 31378, 194, 194, 0, 8, 5)`
-
-These figures support a real moving-shot trajectory question: the median shot start speed is nonzero and the 90th percentile start-to-release displacement exceeds one metre. They do **not** establish that all those attempts are stationary jumpers; the engine's public shot event does not identify pull-up/drift/layup intent. The drive/screen statistic is a screening signal, not proof of a bad decision: a handler may reject the screen, and readiness may change within the tick.
+The grouped run used action state at first observation of `pending_release`, together with `is_catch_and_shoot` and the shot event's release zone. It confirms that the large overall movement/facing errors are not solely caused by layups: non-C&S `ShootJumper` attempts in zones 2/4 retain substantial start speed and displacement, with facing-error p90 around 1.76–2.29 rad. These are descriptive cohorts only: event zone is release zone, not an independent shot-form tag, and action state reflects current internal animation state.
 
 ## Deterministic Tests
 

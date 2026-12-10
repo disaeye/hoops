@@ -15,6 +15,7 @@ struct ShotStart {
     facing_error: f64,
     windup: u8,
     catch_and_shoot: bool,
+    action_state: u8,
 }
 
 #[derive(Default)]
@@ -27,6 +28,15 @@ struct ShotStats {
     displacement: Vec<f64>,
     by_zone: [u64; 8],
     catch_and_shoot: u64,
+    groups: BTreeMap<(u8, bool, u8), ShotGroupStats>,
+}
+
+#[derive(Default)]
+struct ShotGroupStats {
+    speed: Vec<f64>,
+    facing_error: Vec<f64>,
+    displacement: Vec<f64>,
+    n: u64,
 }
 
 fn quantile(values: &mut [f64], q: f64) -> f64 {
@@ -136,6 +146,7 @@ fn boston_motion_baseline() {
                             facing_error,
                             windup: player.shot_windup_ticks,
                             catch_and_shoot,
+                            action_state: player.action_state as u8,
                         });
                         shots.started += 1;
                     }
@@ -160,10 +171,17 @@ fn boston_motion_baseline() {
                             shots.released += 1;
                             shots.speed.push(start.speed);
                             shots.facing_error.push(start.facing_error);
-                            shots.displacement.push(
-                                (f64::from(*release_x_mm) / 1000.0 - start.x)
-                                    .hypot(f64::from(*release_y_mm) / 1000.0 - start.y),
-                            );
+                            let displacement = (f64::from(*release_x_mm) / 1000.0 - start.x)
+                                .hypot(f64::from(*release_y_mm) / 1000.0 - start.y);
+                            shots.displacement.push(displacement);
+                            let group = shots
+                                .groups
+                                .entry((start.action_state, start.catch_and_shoot, *release_zone))
+                                .or_default();
+                            group.n += 1;
+                            group.speed.push(start.speed);
+                            group.facing_error.push(start.facing_error);
+                            group.displacement.push(displacement);
                             shots.catch_and_shoot += u64::from(start.catch_and_shoot);
                             shots.by_zone[usize::from(*release_zone).min(7)] += 1;
                             let _windup = start.windup;
@@ -198,6 +216,13 @@ fn boston_motion_baseline() {
         total.speed.extend(shots.speed);
         total.facing_error.extend(shots.facing_error);
         total.displacement.extend(shots.displacement);
+        for (key, group) in shots.groups {
+            let dst = total.groups.entry(key).or_default();
+            dst.n += group.n;
+            dst.speed.extend(group.speed);
+            dst.facing_error.extend(group.facing_error);
+            dst.displacement.extend(group.displacement);
+        }
         for (dst, src) in total.by_zone.iter_mut().zip(shots.by_zone) {
             *dst += src;
         }
@@ -237,6 +262,15 @@ fn boston_motion_baseline() {
     eprintln!("per_game={rows:?}");
     eprintln!("shot_intents={} released={} release_rate_pct={:.2} interrupted={} interruption_rate_pct={:.2} catch_and_shoot={} zones={:?}", total.started,total.released,100.0*total.released as f64/started,total.interrupted,100.0*total.interrupted as f64/started,total.catch_and_shoot,total.by_zone);
     eprintln!("shot_start_speed_m_s_p50={speed50:.3} p90={speed90:.3} start_to_release_displacement_m_p50={dist50:.3} p90={dist90:.3} facing_error_rad_p50={face50:.3} p90={face90:.3}");
+    for ((action, catch, zone), mut group) in total.groups {
+        let speed50 = quantile(&mut group.speed, 0.5);
+        let speed90 = quantile(&mut group.speed, 0.9);
+        let distance50 = quantile(&mut group.displacement, 0.5);
+        let distance90 = quantile(&mut group.displacement, 0.9);
+        let facing50 = quantile(&mut group.facing_error, 0.5);
+        let facing90 = quantile(&mut group.facing_error, 0.9);
+        eprintln!("shot_group action_state={action} catch_and_shoot={catch} release_zone={zone} n={} speed_p50_p90={speed50:.3}/{speed90:.3} displacement_p50_p90={distance50:.3}/{distance90:.3} facing_error_rad_p50_p90={facing50:.3}/{facing90:.3}", group.n);
+    }
     eprintln!("drive_starts_with_active_set_screen={drive_starts_with_screen} ready_lt2={drives_not_ready} not_ready_rate_pct={:.2}",100.0*drives_not_ready as f64/drive_starts_with_screen.max(1) as f64);
     eprintln!("event_type_counts={event_types:?}");
 }
