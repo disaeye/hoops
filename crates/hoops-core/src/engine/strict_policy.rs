@@ -373,6 +373,11 @@ impl SimulationEngine {
             let in_flight = p.z_m > 0.0
                 || p.vz_m_s > 0.0
                 || p.shot_windup_ticks > 0
+                || self
+                    .state
+                    .ball
+                    .pending_release
+                    .is_some_and(|pending| pending.shooter_roster_idx == roster)
                 || p.action_timer_ds > 0
                     && matches!(
                         p.action_state,

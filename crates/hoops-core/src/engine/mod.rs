@@ -68,6 +68,8 @@ mod screens;
 #[cfg(test)]
 mod shorthanded_probe;
 mod shot_forms;
+#[cfg(test)]
+mod shot_lifecycle_probe;
 pub(crate) mod slice_runner;
 #[cfg(test)]
 mod start_play_probe;
@@ -1524,6 +1526,7 @@ impl SimulationEngine {
             play_screen_contact_ds: [0, 0],
             transition_window_ds: [0, 0],
             transition_lanes: None,
+            shot_lifecycle: ShotLifecycleState::default(),
             shot_sub_stage: 0,
             shot_stage_ticks: 0,
             shot_gc_expired_pending: false,
@@ -5749,11 +5752,10 @@ impl SimulationEngine {
             // 投篮动作已启动（NBA Rule 4 §XI / FIBA Art. 15.1.2–15.1.3）：此后防守人接触投篮人
             // 一律按投篮犯规处理，并让该次投篮延续至飞行结算（OBRI 15-4/15-7：罚球数与命中与否
             // 在投篮终结时确定）。仅当防守人已建立合法防守位置（构成进攻撞人）时仍按撞人处理。
-            let shooting_motion_started = self
-                .state
-                .ball
-                .pending_release
-                .is_some_and(|pending| pending.shooter_roster_idx == or_idx);
+            // `GroundPrep` 不单凭 `pending_release` 转为投篮犯规；`AirRise` 与历史无 `SHL1`
+            // 前摇检查点（`ShotPhase::None`）沿用既有投篮动作判罚语义。
+            let shooting_motion_started = self.player_has_pending_shot(or_idx)
+                && self.state.shot_lifecycle.phase != ShotPhase::GroundPrep;
             if owner_slot_opt == Some(off_s as u8) && shooting_motion_started {
                 let has_lgp = dp
                     .lgp_established_tick
@@ -6461,11 +6463,94 @@ impl SimulationEngine {
         self.state.pnr_read_branch[off_idx] = 0;
     }
 
+    pub(super) fn player_has_pending_shot(&self, roster: u8) -> bool {
+        self.state
+            .ball
+            .pending_release
+            .is_some_and(|pending| pending.shooter_roster_idx == roster)
+    }
+
+    pub(super) fn is_player_in_shot_ground_prep(&self, roster: u8) -> bool {
+        self.state.shot_lifecycle.phase == ShotPhase::GroundPrep
+            && self.player_has_pending_shot(roster)
+    }
+
+    /// Transition an active `GroundPrep` shot into `AirRise` once `takeoff_at_tick`
+    /// is reached, immediately before vertical kinematics integrate upward flight.
+    /// Legacy mid-windup states (`pending_release.is_some()` with `ShotPhase::None`)
+    /// are intentionally skipped so pre-SHL1 V2 checkpoints retain legacy behavior.
+    fn advance_shot_phase_before_vertical(&mut self) {
+        if self.state.shot_lifecycle.phase != ShotPhase::GroundPrep {
+            return;
+        }
+        let Some(pending) = self.state.ball.pending_release else {
+            self.clear_pending_shot();
+            return;
+        };
+        let Some(takeoff_tick) = self.state.shot_lifecycle.takeoff_at_tick else {
+            return;
+        };
+        if self.state.sim_tick < takeoff_tick {
+            return;
+        }
+        let Some(owner_slot) = self.state.ball.owner_slot else {
+            return;
+        };
+        let owner_team = usize::from(owner_slot) / 5;
+        let owner_r =
+            self.state.team_states[owner_team].active_lineup_slots[usize::from(owner_slot) % 5];
+        if owner_r != pending.shooter_roster_idx || usize::from(owner_r) >= self.state.players.len()
+        {
+            return;
+        }
+        let rank = usize::from(owner_r) % 15;
+        let action_state = self.state.players[usize::from(owner_r)].action_state;
+        let takeoff = self
+            .teams
+            .get(owner_team)
+            .and_then(|team| team.players.get(rank))
+            .map_or(2.2, |snap| {
+                shot_forms::shot_takeoff_for_action(snap, action_state)
+            });
+        let sim_tick = self.state.sim_tick;
+        let game_clock_ds = self.state.game_clock_ds;
+        let shooter = &mut self.state.players[usize::from(owner_r)];
+        if shooter.footwork.foot_touched_down_while_lifted
+            && shooter.footwork.release_tick.is_none()
+        {
+            return;
+        }
+        self.state.shot_lifecycle.phase = ShotPhase::AirRise;
+        frames::register_gather(
+            &mut shooter.footwork,
+            shooter.x_m,
+            shooter.y_m,
+            sim_tick,
+            game_clock_ds,
+        );
+        shooter.footwork.gather_tick.get_or_insert(sim_tick);
+        shooter
+            .footwork
+            .gather_game_clock_ds
+            .get_or_insert(game_clock_ds);
+        shooter.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+        shooter.footwork.jump_tick = Some(sim_tick);
+        if shooter.footwork.pivot_foot != PivotFoot::Unset {
+            shooter.footwork.pivot_lifted_for_shot_or_pass = true;
+        }
+        shooter.footwork.foot_touched_down_while_lifted = false;
+        shooter.footwork.release_tick = None;
+        if shooter.z_m <= 0.0 && shooter.vz_m_s <= 0.0 {
+            shooter.vz_m_s = takeoff;
+        }
+    }
+
     fn step_live_ball(&mut self) -> Result<(), RngBudgetExceeded> {
         // Preserve the previous tick's dribble-ball observation before owner sync rebuilds
         // the nominal bounce arc at the end of this tick.
         let previous_ball_state = self.state.ball.ball_state;
         let previous_ball_z_m = self.state.ball.position_m[2];
+        self.advance_shot_phase_before_vertical();
         self.step_player_vertical_kinematics();
         // Advance clocks 1 tick (0.1 s)
         let (_, gc_exp, sc_exp) = advance_clocks_sub_ds(&mut self.state, 1.0);
@@ -7555,11 +7640,7 @@ impl SimulationEngine {
             self.revoke_onball_screen(off_idx, usize::from(owner_slot) % 5);
         }
         if closely_guarded_violation_pending {
-            let shooter_winding_up = self
-                .state
-                .ball
-                .pending_release
-                .is_some_and(|pending| pending.shooter_roster_idx == owner_r);
+            let shooter_winding_up = self.player_has_pending_shot(owner_r);
             let shot_started = self.state.ball.shot_ctx.as_ref().is_some_and(|shot| {
                 shot.shooter_roster_idx == owner_r && shot.release_tick == self.state.sim_tick
             });
@@ -8296,6 +8377,7 @@ impl SimulationEngine {
                     let engine_owned_target = receiver_pos == Some(p_pos)
                         || (is_handler
                             && (player.shot_windup_ticks > 0
+                                || self.player_has_pending_shot(r)
                                 || (player.action_state == PlayerActionState::Drive
                                     && player.action_timer_ds > 0)));
                     let (mut tx, mut ty, mut act_ov, mut spd_scale, new_cut, handoff_error) =
@@ -8447,6 +8529,7 @@ impl SimulationEngine {
                             && player_ref.action_timer_ds > 0
                             && player_ref.vx_m_s * attack_dir > 0.0)
                         && player_ref.shot_windup_ticks == 0
+                        && !self.player_has_pending_shot(r)
                         && player_ref.footwork.dribble_status != DribbleStatus::Gathered;
                     let offball_needs_exit =
                         !is_handler && !receiving && player_ref.paint_timer_ds >= 15;
@@ -8773,6 +8856,7 @@ impl SimulationEngine {
                 let last_pass_tick = self.state.ball.last_pass_completed_tick;
                 let pass_age = self.state.sim_tick.saturating_sub(last_pass_tick);
                 let has_last_passer = self.state.ball.last_passer_roster_idx.is_some();
+                let is_shot_ground_prep = self.is_player_in_shot_ground_prep(r);
                 let p = &mut self.state.players[r as usize];
                 let p_action = p.action_state;
                 let p_timer = p.action_timer_ds;
@@ -8785,6 +8869,7 @@ impl SimulationEngine {
                 let faking = p.pump_fake_ticks > 0;
                 p.pump_fake_ticks = p.pump_fake_ticks.saturating_sub(1);
                 let airborne = p.z_m > 0.0 || p.vz_m_s > 0.0;
+                let is_grounded_shot_prep = is_handler && !airborne && is_shot_ground_prep;
                 let dx = eff_tx - p.x_m;
                 let dy = eff_ty - p.y_m;
                 let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
@@ -8807,14 +8892,16 @@ impl SimulationEngine {
                 let hold_plant =
                     direct_catch && pass_age <= 7 && u32::from(p_timer) + pass_age == 9;
                 let suppress_residual_dribble = direct_catch && (pass_age <= 2 || hold_plant);
-                if hold_plant {
+                if hold_plant || is_grounded_shot_prep {
                     self.transient_target_xy[slot_idx] = (p.x_m, p.y_m);
                 }
-                if !airborne && (is_gathered_handler || hold_plant || faking) {
+                if !airborne
+                    && (is_gathered_handler || hold_plant || faking || is_grounded_shot_prep)
+                {
                     Self::brake_player(p, self.tunables.physics.shot_windup_params[4]);
                 }
                 let is_drive = is_handler && p_action == PlayerActionState::Drive && p_timer > 0;
-                let cap_spd = if is_gathered_handler {
+                let cap_spd = if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_drive {
                     max_spd * 0.99
@@ -8858,7 +8945,12 @@ impl SimulationEngine {
                     max_acc,
                     &profile,
                 );
-                let dist = if airborne || is_gathered_handler || hold_plant || faking {
+                let dist = if airborne
+                    || is_gathered_handler
+                    || hold_plant
+                    || faking
+                    || is_grounded_shot_prep
+                {
                     libm::hypot(dx, dy)
                 } else if closeout_slide {
                     Self::brake_player(p, max_acc * 0.8);
@@ -8890,7 +8982,7 @@ impl SimulationEngine {
                     {
                         // 背身单打时背对篮筐
                         libm::atan2(p.y_m - rim_xy.1, p.x_m - rim_xy.0)
-                    } else if cur_spd > 0.75 && !faking && !hold_plant {
+                    } else if cur_spd > 0.75 && !faking && !hold_plant && !is_grounded_shot_prep {
                         if !suppress_residual_dribble
                             && p.footwork.dribble_status == DribbleStatus::LiveTripleThreat
                         {
@@ -8950,6 +9042,7 @@ impl SimulationEngine {
 
                 if !airborne
                     && !faking
+                    && !is_grounded_shot_prep
                     && !(is_handler
                         && p_timer > 0
                         && matches!(
@@ -9034,20 +9127,20 @@ impl SimulationEngine {
             let r = self.state.team_states[team_idx].active_lineup_slots[(os as usize) % 5];
             if r != ROSTER_IDX_NONE {
                 let pr = &self.state.players[r as usize];
-                let z =
-                    if pr.shot_windup_ticks > 0 || pr.action_state == PlayerActionState::PumpFake {
-                        let reach = self.teams[team_idx].players[usize::from(r) % 15]
-                            .physical
-                            .standing_reach_cm;
-                        reach * 0.009
-                    } else if pr.footwork.dribble_status == DribbleStatus::Dribbling {
-                        0.82 + 0.30
-                            * libm::fabs(libm::sin(
-                                f64::from(self.state.sim_tick) * DRIBBLE_BOUNCE_PHASE_RAD_PER_TICK,
-                            ))
-                    } else {
-                        1.22
-                    };
+                let in_shot_motion = pr.shot_windup_ticks > 0 || self.player_has_pending_shot(r);
+                let z = if in_shot_motion || pr.action_state == PlayerActionState::PumpFake {
+                    let reach = self.teams[team_idx].players[usize::from(r) % 15]
+                        .physical
+                        .standing_reach_cm;
+                    reach * 0.009
+                } else if pr.footwork.dribble_status == DribbleStatus::Dribbling {
+                    0.82 + 0.30
+                        * libm::fabs(libm::sin(
+                            f64::from(self.state.sim_tick) * DRIBBLE_BOUNCE_PHASE_RAD_PER_TICK,
+                        ))
+                } else {
+                    1.22
+                };
                 let (bx, by) = self.geom.inbounds_nav_bounds(0.08).clamp(
                     pr.x_m + libm::cos(pr.facing_rad) * 0.28,
                     pr.y_m + libm::sin(pr.facing_rad) * 0.28,
@@ -9055,7 +9148,7 @@ impl SimulationEngine {
                 self.state.ball.position_m = [bx, by, z + pr.z_m];
                 self.state.ball.ball_state = if pr.footwork.dribble_status
                     == DribbleStatus::Dribbling
-                    && pr.shot_windup_ticks == 0
+                    && !in_shot_motion
                     && pr.pump_fake_ticks == 0
                 {
                     BallState::Dribble

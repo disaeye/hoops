@@ -106,6 +106,7 @@ impl SimulationEngine {
             .map_or(0, |graph| graph.initial_node);
         if self.state.play_phase_idx[off] == entry_phase
             || player.shot_windup_ticks > 0
+            || self.player_has_pending_shot(roster)
             || (player.action_state == PlayerActionState::Drive && player.action_timer_ds > 0)
             || has_ball_screen
             || matches!(own_action, 1 | 5)

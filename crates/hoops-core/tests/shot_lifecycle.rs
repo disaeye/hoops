@@ -1,0 +1,1043 @@
+mod common;
+
+use common::{make_init_spec, make_init_spec_with_ruleset};
+use hoops_core::decision::{
+    DecisionPoint, MatchPolicies, MovementChoice, OnBallAction, OnBallMovement, PolicyRegistry,
+    TeamSide,
+};
+use hoops_core::intent_state::EngineIntentState;
+use hoops_core::rules::set_clocks_exact_ds;
+use hoops_core::tactics::CandidateAction;
+use hoops_core::wire_schema_v1::intent_state::INTENT_STATE_TAG;
+use hoops_core::wire_schema_v1::state::SHOT_LIFECYCLE_TAG;
+use hoops_core::*;
+
+fn shoot_policies() -> MatchPolicies {
+    let mut registry = PolicyRegistry::default();
+    registry
+        .register::<OnBallAction, _>("always_shoot", |req, _| {
+            Ok(req
+                .candidates
+                .iter()
+                .find(|a| matches!(a, CandidateAction::Shoot))
+                .copied())
+        })
+        .unwrap();
+    registry
+        .register::<OnBallMovement, _>("hold_spot", |req, _| {
+            Ok(Some(MovementChoice {
+                target_m: req.observation.position_m,
+                action: Some(PlayerActionState::Idle),
+                tempo: 0.0,
+                cut: None,
+            }))
+        })
+        .unwrap();
+    let mut policies = MatchPolicies::new(registry);
+    policies
+        .bind(TeamSide::Home, OnBallAction::ID, "always_shoot")
+        .unwrap();
+    policies
+        .bind(TeamSide::Home, OnBallMovement::ID, "hold_spot")
+        .unwrap();
+    policies
+}
+
+fn controlled_shot_fixture(
+    seed: u64,
+    shot_release_duration_ds: u16,
+    dribble_status: DribbleStatus,
+    airborne: bool,
+) -> (MatchInitSpecV2, SimulationEngine, VecSimSink) {
+    let mut spec = make_init_spec_with_ruleset(seed, RuleSet::nba_default(), "h", "a", 12);
+    spec.tunables.physics.shot_release_duration_ds = shot_release_duration_ds;
+    let mut sink = VecSimSink::default();
+    let mut engine =
+        SimulationEngine::new_with_policies(&spec, &mut sink, shoot_policies()).unwrap();
+    engine.state.sim_tick = 100;
+    engine.state.game_phase = GamePhase::LiveBall;
+    engine.state.possession_side = Some(CommandSide::Home);
+    engine.state.ball_in_frontcourt = true;
+    engine.state.ball.last_team_control_side = Some(CommandSide::Home);
+    engine.state.game_clock_running = true;
+    engine.state.shot_clock_running = true;
+    set_clocks_exact_ds(&mut engine.state, 4_800, Some(180));
+
+    let positions = [
+        (7.5, 0.0),
+        (5.5, -5.0),
+        (6.0, 5.0),
+        (9.5, 5.5),
+        (9.5, -5.5),
+        // Keep defenders clear of contact and landing-zone radii for clean controlled shots.
+        (2.0, 0.0),
+        (2.5, -4.5),
+        (2.5, 4.5),
+        (4.0, 5.5),
+        (4.0, -5.5),
+    ];
+    for (slot, (x, y)) in positions.into_iter().enumerate() {
+        let r = usize::from(engine.state.team_states[slot / 5].active_lineup_slots[slot % 5]);
+        let p = &mut engine.state.players[r];
+        p.x_m = x;
+        p.y_m = y;
+        p.vx_m_s = 0.0;
+        p.vy_m_s = 0.0;
+        p.z_m = 0.0;
+        p.vz_m_s = 0.0;
+        p.action_state = PlayerActionState::Idle;
+        p.action_timer_ds = 0;
+        p.shot_windup_ticks = 0;
+    }
+
+    let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+    let rim = engine.geom.rim_xy(1.0);
+    {
+        let p = &mut engine.state.players[shooter];
+        p.facing_rad = libm::atan2(rim.1 - p.y_m, rim.0 - p.x_m);
+        p.feet_set_ticks = 6;
+        p.footwork = FootworkRecord {
+            dribble_status,
+            gather_tick: Some(90),
+            gather_game_clock_ds: Some(4_810),
+            pivot_pos_mm: Some((7_500, 0)),
+            ..FootworkRecord::default()
+        };
+        if airborne {
+            p.z_m = 0.45;
+            p.vz_m_s = 1.9;
+        }
+    }
+    engine.state.ball.owner_slot = Some(0);
+    engine.state.ball.ball_state = if dribble_status == DribbleStatus::Dribbling {
+        BallState::Dribble
+    } else {
+        BallState::Held
+    };
+    engine.state.ball.position_m = [
+        7.5,
+        0.0,
+        if dribble_status == DribbleStatus::Dribbling {
+            0.90
+        } else {
+            1.22
+        },
+    ];
+    engine.state.ball.velocity_m_s = [0.0; 3];
+    (spec, engine, sink)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[test]
+fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
+    let spec = make_init_spec(42);
+    let mut sink = VecSimSink::default();
+    let engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+
+    // 1. Frozen V2 per-player, PendingShotRelease, and BallRuntimeState codecs are unaffected.
+    let player_bytes = engine.state.players[0].to_canonical_le_bytes();
+    assert_eq!(
+        PlayerRuntimeState::from_canonical_le_bytes(&player_bytes).unwrap(),
+        engine.state.players[0]
+    );
+    let pending = PendingShotRelease {
+        shooter_roster_idx: 0,
+        is_catch_and_shoot: true,
+        deferred_foul: None,
+    };
+    let pending_bytes = pending.to_canonical_le_bytes();
+    assert_eq!(pending_bytes, vec![0, 1, 0]);
+    assert_eq!(
+        PendingShotRelease::from_canonical_le_bytes(&pending_bytes).unwrap(),
+        pending
+    );
+    let mut ball = engine.state.ball.clone();
+    ball.pending_release = Some(pending);
+    let ball_bytes = ball.to_canonical_le_bytes();
+    assert_eq!(
+        BallRuntimeState::from_canonical_le_bytes(&ball_bytes).unwrap(),
+        ball
+    );
+
+    // 2. Inactive ShotLifecycleState emits NO SHL1 tag and preserves canonical bytes.
+    let base_state_bytes = engine.state.to_canonical_le_bytes();
+    assert!(find_subslice(&base_state_bytes, SHOT_LIFECYCLE_TAG).is_none());
+    let base_hash = compute_state_hash(&engine.state);
+
+    // 3. Standalone GameState with SHL1 (and with TRL1 + SHL1) round-trips cleanly
+    //    and changes canonical state hash for every lifecycle field change.
+    let mut state_gp = engine.state.clone();
+    state_gp.shot_lifecycle = ShotLifecycleState {
+        phase: ShotPhase::GroundPrep,
+        takeoff_at_tick: Some(101),
+        release_at_tick: Some(103),
+    };
+    let gp_bytes = state_gp.to_canonical_le_bytes();
+    assert!(find_subslice(&gp_bytes, SHOT_LIFECYCLE_TAG).is_some());
+    assert_eq!(
+        GameState::from_canonical_le_bytes(&gp_bytes).unwrap(),
+        state_gp
+    );
+    let gp_hash = compute_state_hash(&state_gp);
+    assert_ne!(gp_hash, base_hash, "canonical hash must include ShotPhase");
+
+    let mut state_takeoff_diff = state_gp.clone();
+    state_takeoff_diff.shot_lifecycle.takeoff_at_tick = Some(102);
+    assert_ne!(
+        compute_state_hash(&state_takeoff_diff),
+        gp_hash,
+        "canonical hash must include takeoff_at_tick"
+    );
+
+    let mut state_release_diff = state_gp.clone();
+    state_release_diff.shot_lifecycle.release_at_tick = Some(104);
+    assert_ne!(
+        compute_state_hash(&state_release_diff),
+        gp_hash,
+        "canonical hash must include release_at_tick"
+    );
+
+    let mut state_air = state_gp.clone();
+    state_air.shot_lifecycle.phase = ShotPhase::AirRise;
+    assert_ne!(
+        compute_state_hash(&state_air),
+        gp_hash,
+        "canonical hash must distinguish GroundPrep vs AirRise"
+    );
+
+    // Standalone GameState with TRL1 + SHL1 preserves extension ordering TRL1 -> SHL1.
+    let mut state_both = state_gp.clone();
+    let trl = TransitionLanes {
+        possession_id: 7,
+        side: 0,
+        lineup: [0, 1, 2, 3, 4],
+        lanes: [5, 0, 1, 2, 4],
+        rim_y_positive: true,
+    };
+    state_both.transition_lanes = Some(trl);
+    let both_bytes = state_both.to_canonical_le_bytes();
+    let trl_pos = find_subslice(&both_bytes, b"TRL1").expect("TRL1 tag");
+    let shl_pos = find_subslice(&both_bytes, SHOT_LIFECYCLE_TAG).expect("SHL1 tag");
+    assert!(shl_pos > trl_pos, "SHL1 must follow TRL1 in GameState");
+    assert_eq!(
+        GameState::from_canonical_le_bytes(&both_bytes).unwrap(),
+        state_both
+    );
+
+    // 4. EngineCheckpointSnapshotV2 round-trips across TRL1 / SHL1 / INT1 combinations
+    //    with SHL1 strictly after TRL1 and before INT1.
+    for (has_trl, has_shl, has_int) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut cp = engine.capture_checkpoint_snapshot();
+        cp.state.transition_lanes = has_trl.then_some(trl);
+        cp.state.shot_lifecycle = if has_shl {
+            ShotLifecycleState {
+                phase: ShotPhase::GroundPrep,
+                takeoff_at_tick: Some(55),
+                release_at_tick: Some(57),
+            }
+        } else {
+            ShotLifecycleState::default()
+        };
+        cp.intent = has_int.then(EngineIntentState::initial);
+
+        let bytes = cp.to_canonical_le_bytes();
+        let trl_idx = find_subslice(&bytes, b"TRL1");
+        let shl_idx = find_subslice(&bytes, SHOT_LIFECYCLE_TAG);
+        let int_idx = find_subslice(&bytes, INTENT_STATE_TAG);
+        assert_eq!(trl_idx.is_some(), has_trl);
+        assert_eq!(shl_idx.is_some(), has_shl);
+        assert_eq!(int_idx.is_some(), has_int);
+        if let (Some(t), Some(s)) = (trl_idx, shl_idx) {
+            assert!(s > t, "SHL1 must follow TRL1 in EngineCheckpointSnapshotV2");
+        }
+        if let (Some(s), Some(i)) = (shl_idx, int_idx) {
+            assert!(
+                s < i,
+                "SHL1 must precede INT1 in EngineCheckpointSnapshotV2"
+            );
+        }
+
+        let decoded = EngineCheckpointSnapshotV2::decode_compat(&bytes).expect("decode v2");
+        assert_eq!(decoded, cp);
+        assert_eq!(decoded.to_canonical_le_bytes(), bytes);
+    }
+
+    // 5. Rejections: invalid ShotPhase enum byte, non-canonical all-none SHL1,
+    //    truncation, and wrong extension order (SHL1 before TRL1).
+    let mut bad_phase = gp_bytes.clone();
+    let shl_start = find_subslice(&bad_phase, SHOT_LIFECYCLE_TAG).unwrap();
+    bad_phase[shl_start + 4] = 3;
+    assert_eq!(
+        GameState::from_canonical_le_bytes(&bad_phase),
+        Err(DecodeError::InvalidEnumValue {
+            field: "ShotPhase",
+            value: 3,
+        })
+    );
+
+    let mut non_canonical_none = base_state_bytes.clone();
+    non_canonical_none.extend_from_slice(SHOT_LIFECYCLE_TAG);
+    ShotLifecycleState::default().write_canonical_le(&mut non_canonical_none);
+    assert_eq!(
+        GameState::from_canonical_le_bytes(&non_canonical_none),
+        Err(DecodeError::InvalidFieldValue {
+            field: "ShotLifecycleState",
+        })
+    );
+
+    let mut cp_with_shl = engine.capture_checkpoint_snapshot();
+    cp_with_shl.state.shot_lifecycle = ShotLifecycleState {
+        phase: ShotPhase::AirRise,
+        takeoff_at_tick: None,
+        release_at_tick: Some(77),
+    };
+    cp_with_shl.intent = None;
+    let cp_shl_bytes = cp_with_shl.to_canonical_le_bytes();
+    assert!(
+        EngineCheckpointSnapshotV2::decode_compat(&cp_shl_bytes[..cp_shl_bytes.len() - 1]).is_err()
+    );
+
+    // Swapped order (SHL1 before TRL1) must be rejected.
+    let mut swapped = base_state_bytes.clone();
+    swapped.extend_from_slice(SHOT_LIFECYCLE_TAG);
+    state_gp.shot_lifecycle.write_canonical_le(&mut swapped);
+    swapped.extend_from_slice(b"TRL1");
+    trl.write_canonical_le(&mut swapped);
+    assert!(GameState::from_canonical_le_bytes(&swapped).is_err());
+
+    // 6. Legacy V1 checkpoint compatibility remains unchanged.
+    let legacy_v1_cp = include_bytes!("fixtures/legacy_v1/engine_checkpoint_v1.bin");
+    let decoded_v1 = EngineCheckpointSnapshotV2::decode_compat(legacy_v1_cp).expect("v1 compat");
+    assert_eq!(
+        decoded_v1.state.shot_lifecycle,
+        ShotLifecycleState::default()
+    );
+}
+
+#[test]
+fn legacy_v2_mid_windup_checkpoint_preserves_countdown_and_foul_semantics() {
+    let (spec, mut engine, mut sink) =
+        controlled_shot_fixture(77, 3, DribbleStatus::AirborneWithBall, false);
+    let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+
+    // Simulate a pre-SHL1 V2 checkpoint captured mid-windup: pending_release is Some,
+    // shot_windup_ticks == 2, upward takeoff vz already set, and shot_lifecycle is default
+    // so NO SHL1 extension is written.
+    {
+        let p = &mut engine.state.players[shooter];
+        p.action_state = PlayerActionState::ShootJumper;
+        p.shot_windup_ticks = 2;
+        p.z_m = 0.0;
+        p.vz_m_s = 2.8;
+        p.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+        p.footwork.jump_tick = Some(99);
+    }
+    engine.state.ball.pending_release = Some(PendingShotRelease {
+        shooter_roster_idx: shooter as u8,
+        is_catch_and_shoot: false,
+        deferred_foul: None,
+    });
+    engine.state.shot_lifecycle = ShotLifecycleState::default();
+
+    let bytes = engine.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    assert!(
+        find_subslice(&bytes, SHOT_LIFECYCLE_TAG).is_none(),
+        "historical mid-windup V2 checkpoint has no SHL1 tail"
+    );
+
+    let decoded = EngineCheckpointSnapshotV2::decode_compat(&bytes).expect("decode legacy v2");
+    assert!(decoded.state.ball.pending_release.is_some());
+    assert_eq!(decoded.state.players[shooter].shot_windup_ticks, 2);
+    assert_eq!(
+        decoded.state.shot_lifecycle,
+        ShotLifecycleState::default(),
+        "must NOT silently promote legacy mid-windup checkpoint to GroundPrep or AirRise"
+    );
+
+    // Restored engine continues exact legacy countdown: tick 100 -> windup 1, tick 101 -> release!
+    let mut restored =
+        SimulationEngine::from_checkpoint_snapshot(&spec, decoded.clone(), &mut sink).unwrap();
+    assert!(matches!(
+        restored.step(&mut sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert!(restored.state.ball.pending_release.is_some());
+    assert_eq!(restored.state.players[shooter].shot_windup_ticks, 1);
+    assert_eq!(
+        restored.state.shot_lifecycle.phase,
+        ShotPhase::None,
+        "legacy countdown stays in ShotPhase::None"
+    );
+    assert!(
+        restored.state.players[shooter].z_m > 0.0,
+        "legacy takeoff vz integrates on the restored tick"
+    );
+    assert!(!sink
+        .events
+        .iter()
+        .any(|e| matches!(e.payload, GameRecordEventPayload::ShotReleased { .. })));
+
+    assert!(matches!(
+        restored.step(&mut sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert!(restored.state.ball.pending_release.is_none());
+    assert_eq!(restored.state.players[shooter].shot_windup_ticks, 0);
+    assert_eq!(restored.state.shot_lifecycle, ShotLifecycleState::default());
+    let release_tick = sink
+        .events
+        .iter()
+        .find_map(|e| match e.payload {
+            GameRecordEventPayload::ShotReleased {
+                shooter_roster_idx, ..
+            } if shooter_roster_idx == shooter as u8 => Some(e.tick),
+            _ => None,
+        })
+        .expect("legacy mid-windup checkpoint must release on countdown zero");
+    assert_eq!(release_tick, 101);
+
+    // Also verify that contact during a decoded legacy (no-SHL1) mid-windup checkpoint
+    // still produces a deferred shooting foul rather than losing legacy foul semantics.
+    let mut saw_legacy_shooting_foul = false;
+    for seed in 0..400u64 {
+        let (foul_spec, mut foul_eng, _) =
+            controlled_shot_fixture(seed, 3, DribbleStatus::AirborneWithBall, false);
+        let shooter_idx = usize::from(foul_eng.state.team_states[0].active_lineup_slots[0]);
+        let defender_idx = usize::from(foul_eng.state.team_states[1].active_lineup_slots[0]);
+        let shooter_r = foul_eng.teams[0].players[shooter_idx % 15]
+            .physical
+            .collision_radius_m();
+        let defender_r = foul_eng.teams[1].players[defender_idx % 15]
+            .physical
+            .collision_radius_m();
+        let rim = foul_eng.geom.rim_xy(1.0);
+        {
+            let p = &mut foul_eng.state.players[shooter_idx];
+            p.x_m = rim.0 - 1.1;
+            p.y_m = 0.0;
+            p.z_m = 0.0;
+            p.vz_m_s = 0.0;
+            p.action_state = PlayerActionState::ShootJumper;
+            p.shot_windup_ticks = 2;
+            p.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+        }
+        {
+            let d = &mut foul_eng.state.players[defender_idx];
+            d.x_m = rim.0 - 1.1 - (shooter_r + defender_r) * 0.8;
+            d.y_m = 0.0;
+            d.vx_m_s = 1.5;
+            d.vy_m_s = 0.0;
+            d.facing_rad = core::f64::consts::PI;
+            d.action_state = PlayerActionState::ContestJump;
+            d.lgp_established_tick = None;
+        }
+        foul_eng.state.ball.position_m = [rim.0 - 1.1, 0.0, 1.9];
+        foul_eng.state.ball.pending_release = Some(PendingShotRelease {
+            shooter_roster_idx: shooter_idx as u8,
+            is_catch_and_shoot: true,
+            deferred_foul: None,
+        });
+        foul_eng.state.shot_lifecycle = ShotLifecycleState::default();
+
+        let cp_bytes = foul_eng
+            .capture_checkpoint_snapshot()
+            .to_canonical_le_bytes();
+        assert!(find_subslice(&cp_bytes, SHOT_LIFECYCLE_TAG).is_none());
+        let decoded_cp = EngineCheckpointSnapshotV2::decode_compat(&cp_bytes).unwrap();
+        let mut foul_sink = VecSimSink::default();
+        let mut restored_foul =
+            SimulationEngine::from_checkpoint_snapshot(&foul_spec, decoded_cp, &mut foul_sink)
+                .unwrap();
+        let _ = restored_foul.step(&mut foul_sink);
+        if let Some(df) = restored_foul
+            .state
+            .ball
+            .pending_release
+            .and_then(|p| p.deferred_foul)
+        {
+            assert_eq!(df.call.rule_code, RuleCode::FOUL_SHOOTING);
+            assert!(df.call.is_shooting_foul);
+            saw_legacy_shooting_foul = true;
+            break;
+        }
+    }
+    assert!(
+        saw_legacy_shooting_foul,
+        "legacy mid-windup V2 checkpoint must preserve shooting-foul adjudication"
+    );
+}
+
+#[test]
+fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
+    // Windup = 0 (pivot already lifted -> immediate release on start_tick = 100)
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 3, DribbleStatus::Gathered, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        engine.state.players[shooter]
+            .footwork
+            .pivot_lifted_for_shot_or_pass = true;
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert!(engine.state.ball.pending_release.is_none());
+        assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 0);
+        assert_eq!(
+            engine.state.players[shooter].footwork.release_tick,
+            Some(100)
+        );
+        assert!(sink.events.iter().any(|e| matches!(
+            e.payload,
+            GameRecordEventPayload::ShotReleased { shooter_roster_idx, .. }
+                if shooter_roster_idx == shooter as u8 && e.tick == 100
+        )));
+    }
+
+    // Windup = 1 from Dribbling: immediate gather preserved in GroundPrep on tick 100,
+    // takeoff (AirRise + vertical rise) and release both happen on tick 101.
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 1, DribbleStatus::Dribbling, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(engine.state.sim_tick, 101);
+        assert!(engine.state.ball.pending_release.is_some());
+        assert_eq!(
+            engine.state.shot_lifecycle,
+            ShotLifecycleState {
+                phase: ShotPhase::GroundPrep,
+                takeoff_at_tick: Some(101),
+                release_at_tick: Some(101),
+            }
+        );
+        let p = &engine.state.players[shooter];
+        assert_eq!(p.shot_windup_ticks, 1);
+        assert_eq!(
+            p.z_m, 0.0,
+            "GroundPrep must stay grounded until takeoff_at_tick"
+        );
+        assert_eq!(p.vz_m_s, 0.0, "GroundPrep must not inject takeoff vz early");
+        assert_eq!(
+            p.footwork.dribble_status,
+            DribbleStatus::Gathered,
+            "Dribbling must still register immediate gather on start_tick"
+        );
+        assert_eq!(p.footwork.gather_tick, Some(100));
+        assert_eq!(p.footwork.jump_tick, None);
+
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert!(engine.state.ball.pending_release.is_none());
+        assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 0);
+        assert!(
+            engine.state.players[shooter].z_m > 0.0,
+            "takeoff_at_tick=101 must transition to AirRise before vertical integration"
+        );
+        assert_eq!(engine.state.players[shooter].footwork.jump_tick, Some(101));
+        assert_eq!(
+            engine.state.players[shooter].footwork.release_tick,
+            Some(101)
+        );
+        assert!(sink.events.iter().any(|e| matches!(
+            e.payload,
+            GameRecordEventPayload::ShotReleased { shooter_roster_idx, .. }
+                if shooter_roster_idx == shooter as u8 && e.tick == 101
+        )));
+    }
+
+    // Windup = 2 from LiveTripleThreat (C&S uses duration.saturating_sub(1).clamp(2,3) == 2
+    // when duration == 2): ordinary grounded LiveTripleThreat preserved during GroundPrep,
+    // AirRise on tick 101, release on tick 102.
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 2, DribbleStatus::LiveTripleThreat, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(
+            engine.state.shot_lifecycle,
+            ShotLifecycleState {
+                phase: ShotPhase::GroundPrep,
+                takeoff_at_tick: Some(101),
+                release_at_tick: Some(102),
+            }
+        );
+        assert_eq!(
+            engine.state.players[shooter].footwork.dribble_status,
+            DribbleStatus::LiveTripleThreat,
+            "ordinary grounded LiveTripleThreat must be preserved in GroundPrep"
+        );
+        assert_eq!(engine.state.players[shooter].z_m, 0.0);
+        assert_eq!(engine.state.players[shooter].vz_m_s, 0.0);
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 2);
+
+        // Tick 101: GroundPrep -> AirRise before vertical integration, still pending.
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::AirRise);
+        assert_eq!(engine.state.shot_lifecycle.release_at_tick, Some(102));
+        assert!(engine.state.players[shooter].z_m > 0.0);
+        assert_eq!(
+            engine.state.players[shooter].footwork.dribble_status,
+            DribbleStatus::AirborneWithBall
+        );
+        assert_eq!(engine.state.players[shooter].footwork.jump_tick, Some(101));
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 1);
+        assert!(engine.state.ball.pending_release.is_some());
+
+        // Tick 102: releases on exact authority tick 102.
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert!(engine.state.ball.pending_release.is_none());
+        assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 0);
+        assert_eq!(
+            engine.state.players[shooter].footwork.release_tick,
+            Some(102)
+        );
+        assert!(sink.events.iter().any(|e| matches!(
+            e.payload,
+            GameRecordEventPayload::ShotReleased { shooter_roster_idx, .. }
+                if shooter_roster_idx == shooter as u8 && e.tick == 102
+        )));
+    }
+
+    // Windup = 3 from Gathered with established pivot: pivot stays unlifted during GroundPrep,
+    // lifts on takeoff tick 101 (AirRise), stays AirRise on tick 102, releases on tick 103.
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 3, DribbleStatus::Gathered, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        engine.state.players[shooter].footwork.pivot_foot = PivotFoot::Left;
+
+        // Tick 100 -> GroundPrep
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(
+            engine.state.shot_lifecycle,
+            ShotLifecycleState {
+                phase: ShotPhase::GroundPrep,
+                takeoff_at_tick: Some(101),
+                release_at_tick: Some(103),
+            }
+        );
+        assert!(
+            !engine.state.players[shooter]
+                .footwork
+                .pivot_lifted_for_shot_or_pass
+        );
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 3);
+
+        // Tick 101 -> AirRise (remaining 2)
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::AirRise);
+        assert!(
+            engine.state.players[shooter]
+                .footwork
+                .pivot_lifted_for_shot_or_pass
+        );
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 2);
+        let z_101 = engine.state.players[shooter].z_m;
+        assert!(z_101 > 0.0);
+
+        // Tick 102 -> AirRise (remaining 1)
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::AirRise);
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 1);
+        assert!(engine.state.players[shooter].z_m > z_101);
+
+        // Tick 103 -> release!
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert!(engine.state.ball.pending_release.is_none());
+        assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 0);
+        assert_eq!(
+            engine.state.players[shooter].footwork.release_tick,
+            Some(103)
+        );
+        assert!(sink.events.iter().any(|e| matches!(
+            e.payload,
+            GameRecordEventPayload::ShotReleased { shooter_roster_idx, .. }
+                if shooter_roster_idx == shooter as u8 && e.tick == 103
+        )));
+    }
+
+    // Already airborne at start_tick: enters AirRise directly with takeoff_at_tick = None.
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 2, DribbleStatus::AirborneWithBall, true);
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(
+            engine.state.shot_lifecycle,
+            ShotLifecycleState {
+                phase: ShotPhase::AirRise,
+                takeoff_at_tick: None,
+                release_at_tick: Some(102),
+            }
+        );
+    }
+}
+
+#[test]
+fn ground_prep_blocks_general_translation_and_shooting_foul_conversion_and_keeps_footwork() {
+    // 1. Multi-tick grounded GroundPrep (takeoff_at_tick > sim_tick): no general translation,
+    //    no auto-dribble conversion, no landing-zone foul, and contact is NOT converted to a
+    //    deferred FOUL_SHOOTING based on pending_release alone.
+    for seed in 0..80u64 {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(seed, 3, DribbleStatus::LiveTripleThreat, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        let defender = usize::from(engine.state.team_states[1].active_lineup_slots[0]);
+        let shooter_radius = engine.teams[0].players[shooter % 15]
+            .physical
+            .collision_radius_m();
+        let defender_radius = engine.teams[1].players[defender % 15]
+            .physical
+            .collision_radius_m();
+
+        // Set up grounded GroundPrep with takeoff scheduled on a later tick (102 > 100).
+        let start_x = engine.state.players[shooter].x_m;
+        let start_y = engine.state.players[shooter].y_m;
+        {
+            let p = &mut engine.state.players[shooter];
+            p.action_state = PlayerActionState::ShootJumper;
+            p.shot_windup_ticks = 3;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.z_m = 0.0;
+            p.vz_m_s = 0.0;
+        }
+        // Defender drives into shooter to force physical contact during GroundPrep.
+        {
+            let d = &mut engine.state.players[defender];
+            d.x_m = start_x - (shooter_radius + defender_radius) * 0.85;
+            d.y_m = start_y;
+            d.vx_m_s = 1.6;
+            d.vy_m_s = 0.0;
+            d.facing_rad = 0.0;
+            d.lgp_established_tick = None;
+        }
+        engine.state.ball.pending_release = Some(PendingShotRelease {
+            shooter_roster_idx: shooter as u8,
+            is_catch_and_shoot: false,
+            deferred_foul: None,
+        });
+        engine.state.shot_lifecycle = ShotLifecycleState {
+            phase: ShotPhase::GroundPrep,
+            takeoff_at_tick: Some(102),
+            release_at_tick: Some(103),
+        };
+
+        let status = engine.step(&mut sink);
+        assert!(matches!(
+            status,
+            StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
+        ));
+        assert!(
+            engine
+                .state
+                .ball
+                .pending_release
+                .and_then(|p| p.deferred_foul)
+                .is_none(),
+            "GroundPrep contact must NOT be converted to a deferred shooting foul (seed={seed})"
+        );
+        if let Some(ruling) = &engine.state.active_pending_ruling {
+            assert_ne!(
+                ruling.perceived_call.rule_code,
+                RuleCode::FOUL_SHOOTING,
+                "GroundPrep contact must not emit FOUL_SHOOTING"
+            );
+            // Any stoppage foul during GroundPrep must cleanly clear shot-owned state.
+            assert!(engine.state.ball.pending_release.is_none());
+            assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());
+            assert_eq!(engine.state.players[shooter].shot_windup_ticks, 0);
+        } else {
+            assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+            assert_eq!(engine.state.players[shooter].z_m, 0.0);
+            assert_eq!(engine.state.players[shooter].vz_m_s, 0.0);
+            assert_eq!(
+                engine.state.players[shooter].footwork.dribble_status,
+                DribbleStatus::LiveTripleThreat
+            );
+            assert_eq!(
+                engine.state.players[shooter].action_state,
+                PlayerActionState::ShootJumper
+            );
+        }
+    }
+
+    // 2. Stationary multi-tick GroundPrep with no defender contact stays planted (no translation).
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 3, DribbleStatus::LiveTripleThreat, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        let (x0, y0) = (
+            engine.state.players[shooter].x_m,
+            engine.state.players[shooter].y_m,
+        );
+        engine.state.players[shooter].action_state = PlayerActionState::ShootJumper;
+        engine.state.players[shooter].shot_windup_ticks = 3;
+        engine.state.ball.pending_release = Some(PendingShotRelease {
+            shooter_roster_idx: shooter as u8,
+            is_catch_and_shoot: false,
+            deferred_foul: None,
+        });
+        engine.state.shot_lifecycle = ShotLifecycleState {
+            phase: ShotPhase::GroundPrep,
+            takeoff_at_tick: Some(102),
+            release_at_tick: Some(103),
+        };
+
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        let p = &engine.state.players[shooter];
+        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+        assert!(
+            libm::hypot(p.x_m - x0, p.y_m - y0) < 1.0e-6,
+            "grounded GroundPrep must not translate generally"
+        );
+        assert_eq!(p.z_m, 0.0);
+        assert_eq!(p.vz_m_s, 0.0);
+        assert_eq!(p.footwork.dribble_status, DribbleStatus::LiveTripleThreat);
+        assert_eq!(p.action_state, PlayerActionState::ShootJumper);
+    }
+
+    // 3. GroundPrep never bypasses advance_footwork_step: a gathered player displaced >= 0.95m
+    //    past an already-used step count still triggers VIO_TRAVEL and clears shot-owned state.
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 3, DribbleStatus::Gathered, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        {
+            let p = &mut engine.state.players[shooter];
+            p.action_state = PlayerActionState::ShootJumper;
+            p.shot_windup_ticks = 3;
+            p.footwork.pivot_foot = PivotFoot::LockedBothFeetAfterStep1JumpStop;
+            p.footwork.steps_since_gather = 2;
+            // Pivot anchor > 0.95m behind current position so step accounting observes a step.
+            p.footwork.pivot_pos_mm = Some((6_200, 0));
+        }
+        engine.state.ball.pending_release = Some(PendingShotRelease {
+            shooter_roster_idx: shooter as u8,
+            is_catch_and_shoot: false,
+            deferred_foul: None,
+        });
+        engine.state.shot_lifecycle = ShotLifecycleState {
+            phase: ShotPhase::GroundPrep,
+            takeoff_at_tick: Some(102),
+            release_at_tick: Some(103),
+        };
+
+        let status = engine.step(&mut sink);
+        assert!(matches!(status, StepStatus::AwaitingPostWhistle { .. }));
+        assert!(sink.events.iter().any(|e| matches!(
+            e.payload,
+            GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+                if rule_code == RuleCode::VIO_TRAVEL as u16
+        )));
+        assert!(engine.state.ball.pending_release.is_none());
+        assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 0);
+    }
+
+    // 4. Direct-clear branch on pre-release touchdown during AirRise clears shot-owned fields
+    //    (including shot_windup_ticks and shot_lifecycle) while preserving footwork telemetry & z/vz.
+    {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 3, DribbleStatus::AirborneWithBall, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        {
+            let p = &mut engine.state.players[shooter];
+            p.action_state = PlayerActionState::ShootJumper;
+            p.shot_windup_ticks = 2;
+            p.z_m = 0.0;
+            p.vz_m_s = 0.0;
+            p.footwork.pivot_foot = PivotFoot::Left;
+            p.footwork.pivot_lifted_for_shot_or_pass = true;
+            p.footwork.foot_touched_down_while_lifted = true;
+            p.footwork.jump_tick = Some(99);
+            p.footwork.release_tick = None;
+        }
+        engine.state.ball.pending_release = Some(PendingShotRelease {
+            shooter_roster_idx: shooter as u8,
+            is_catch_and_shoot: false,
+            deferred_foul: None,
+        });
+        engine.state.shot_lifecycle = ShotLifecycleState {
+            phase: ShotPhase::AirRise,
+            takeoff_at_tick: Some(99),
+            release_at_tick: Some(102),
+        };
+
+        let status = engine.step(&mut sink);
+        assert!(matches!(status, StepStatus::AwaitingPostWhistle { .. }));
+        assert!(engine.state.ball.pending_release.is_none());
+        assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());
+        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 0);
+        assert!(
+            engine.state.players[shooter]
+                .footwork
+                .foot_touched_down_while_lifted
+        );
+        assert!(sink.events.iter().any(|e| matches!(
+            e.payload,
+            GameRecordEventPayload::ViolationTriggered {
+                rule_code,
+                footwork,
+                ..
+            } if rule_code == RuleCode::VIO_TRAVEL as u16 && (footwork.footwork_flags & 0x08) != 0
+        )));
+    }
+}
+
+#[test]
+fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run() {
+    let (spec, mut live, mut live_sink) =
+        controlled_shot_fixture(42, 3, DribbleStatus::Dribbling, false);
+    let shooter = usize::from(live.state.team_states[0].active_lineup_slots[0]);
+
+    // Tick 100: enters GroundPrep.
+    assert!(matches!(
+        live.step(&mut live_sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert_eq!(live.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+    assert_eq!(live.state.shot_lifecycle.takeoff_at_tick, Some(101));
+    assert_eq!(live.state.shot_lifecycle.release_at_tick, Some(103));
+    assert_eq!(live.state.players[shooter].z_m, 0.0);
+
+    // Capture and restore a real V2 checkpoint during GroundPrep.
+    let gp_bytes = live.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    assert!(find_subslice(&gp_bytes, SHOT_LIFECYCLE_TAG).is_some());
+    let gp_cp = EngineCheckpointSnapshotV2::decode_compat(&gp_bytes).unwrap();
+    assert_eq!(gp_cp.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+    let mut from_gp_sink = VecSimSink::default();
+    let mut from_gp =
+        SimulationEngine::from_checkpoint_snapshot(&spec, gp_cp, &mut from_gp_sink).unwrap();
+
+    // Tick 101: both transition GroundPrep -> AirRise identically before vertical integration.
+    let live_ev_before_101 = live_sink.events.len();
+    assert!(matches!(
+        live.step(&mut live_sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert!(matches!(
+        from_gp.step(&mut from_gp_sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert_eq!(live.state.shot_lifecycle.phase, ShotPhase::AirRise);
+    assert_eq!(from_gp.state.shot_lifecycle, live.state.shot_lifecycle);
+    assert_eq!(
+        from_gp.state.players[shooter].z_m,
+        live.state.players[shooter].z_m
+    );
+    assert_eq!(
+        from_gp.state.players[shooter].vz_m_s,
+        live.state.players[shooter].vz_m_s
+    );
+    assert_eq!(
+        compute_state_hash(&from_gp.state),
+        compute_state_hash(&live.state)
+    );
+    assert_eq!(from_gp_sink.events, live_sink.events[live_ev_before_101..]);
+
+    // Capture and restore a real V2 checkpoint during AirRise (after tick 101).
+    let air_bytes = live.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    assert!(find_subslice(&air_bytes, SHOT_LIFECYCLE_TAG).is_some());
+    let air_cp = EngineCheckpointSnapshotV2::decode_compat(&air_bytes).unwrap();
+    assert_eq!(air_cp.state.shot_lifecycle.phase, ShotPhase::AirRise);
+    let mut from_air_sink = VecSimSink::default();
+    let mut from_air =
+        SimulationEngine::from_checkpoint_snapshot(&spec, air_cp, &mut from_air_sink).unwrap();
+
+    // Ticks 102 and 103: live, GroundPrep-restored, and AirRise-restored must match bit-for-bit!
+    for expected_tick in [102u32, 103u32] {
+        let live_ev_before = live_sink.events.len();
+        let gp_ev_before = from_gp_sink.events.len();
+        let air_ev_before = from_air_sink.events.len();
+
+        assert!(matches!(
+            live.step(&mut live_sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert!(matches!(
+            from_gp.step(&mut from_gp_sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert!(matches!(
+            from_air.step(&mut from_air_sink),
+            StepStatus::TickCompleted { .. }
+        ));
+
+        let live_hash = compute_state_hash(&live.state);
+        assert_eq!(
+            compute_state_hash(&from_gp.state),
+            live_hash,
+            "GroundPrep checkpoint diverged at tick {expected_tick}"
+        );
+        assert_eq!(
+            compute_state_hash(&from_air.state),
+            live_hash,
+            "AirRise checkpoint diverged at tick {expected_tick}"
+        );
+        assert_eq!(
+            from_gp_sink.events[gp_ev_before..],
+            live_sink.events[live_ev_before..]
+        );
+        assert_eq!(
+            from_air_sink.events[air_ev_before..],
+            live_sink.events[live_ev_before..]
+        );
+    }
+
+    assert!(live.state.ball.pending_release.is_none());
+    assert_eq!(live.state.shot_lifecycle, ShotLifecycleState::default());
+    assert!(live_sink.events.iter().any(|e| matches!(
+        e.payload,
+        GameRecordEventPayload::ShotReleased { shooter_roster_idx, .. }
+            if shooter_roster_idx == shooter as u8 && e.tick == 103
+    )));
+}

@@ -407,10 +407,17 @@ impl SimulationEngine {
         self.reset_substage_counters();
     }
 
-    fn clear_pending_shot(&mut self) {
+    pub(crate) fn clear_pending_shot(&mut self) {
         if let Some(shot) = self.state.ball.pending_release.take() {
-            self.state.players[usize::from(shot.shooter_roster_idx)].shot_windup_ticks = 0;
+            if let Some(player) = self
+                .state
+                .players
+                .get_mut(usize::from(shot.shooter_roster_idx))
+            {
+                player.shot_windup_ticks = 0;
+            }
         }
+        self.state.shot_lifecycle = ShotLifecycleState::default();
     }
 
     pub(super) fn reset_substage_counters(&mut self) {
@@ -428,6 +435,7 @@ impl SimulationEngine {
     }
 
     pub(super) fn reset_active_player_transient_states(&mut self) {
+        self.clear_pending_shot();
         for p in self.state.players.iter_mut() {
             p.z_m = 0.0;
             p.vz_m_s = 0.0;

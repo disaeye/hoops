@@ -2679,6 +2679,7 @@ impl SimulationEngine {
         let player = &self.state.players[usize::from(owner)];
         self.state.team_states[off].active_lineup_slots[handler_pos] == owner
             && player.shot_windup_ticks == 0
+            && !self.player_has_pending_shot(owner)
             && !(player.action_state == PlayerActionState::Drive && player.action_timer_ds > 0)
             && matches!(
                 player.footwork.dribble_status,
@@ -2893,18 +2894,34 @@ impl SimulationEngine {
                     .release_tick
                     .is_none()
             {
-                self.state.ball.pending_release = None;
+                self.clear_pending_shot();
                 self.trigger_turnover_stoppage(RuleCode::VIO_TRAVEL, off_side, owner_r);
                 return Ok(());
             }
-            let shooter = &mut self.state.players[usize::from(owner_r)];
-            shooter.shot_windup_ticks -= 1;
-            let windup_finished = shooter.shot_windup_ticks == 0;
+            let windup_finished = match (
+                self.state.shot_lifecycle.phase,
+                self.state.shot_lifecycle.release_at_tick,
+            ) {
+                (ShotPhase::GroundPrep | ShotPhase::AirRise, Some(release_at_tick)) => {
+                    let remaining = release_at_tick
+                        .saturating_sub(self.state.sim_tick)
+                        .min(u32::from(u8::MAX)) as u8;
+                    self.state.players[usize::from(owner_r)].shot_windup_ticks = remaining;
+                    self.state.sim_tick >= release_at_tick
+                }
+                _ => {
+                    // Explicit legacy mid-windup fallback (pre-SHL1 V2 checkpoints or
+                    // direct pending_release fixtures with ShotPhase::None).
+                    let shooter = &mut self.state.players[usize::from(owner_r)];
+                    shooter.shot_windup_ticks = shooter.shot_windup_ticks.saturating_sub(1);
+                    shooter.shot_windup_ticks == 0
+                }
+            };
             if self.landing_zone_foul_during_windup(off_idx, owner_r)? {
                 return Ok(());
             }
             if windup_finished {
-                self.state.ball.pending_release = None;
+                self.clear_pending_shot();
                 return self.release_field_goal(
                     off_idx,
                     owner_slot,
@@ -4823,6 +4840,7 @@ impl SimulationEngine {
             return Ok(());
         }
         if ctx.windup_ticks == 0 {
+            self.clear_pending_shot();
             return self.release_field_goal(
                 ctx.off_idx,
                 ctx.owner_slot.raw(),
@@ -4834,36 +4852,63 @@ impl SimulationEngine {
                 None,
             );
         }
+        let start_tick = self.state.sim_tick;
+        let release_at_tick = start_tick.saturating_add(u32::from(ctx.windup_ticks));
         let takeoff =
             super::shot_forms::shot_takeoff(&self.teams[ctx.off_idx].players[ctx.rank], ctx.form);
+        let can_ground_prep = !is_aerial_tap
+            && shooter.z_m <= 0.0
+            && shooter.vz_m_s <= 0.0
+            && !shooter.footwork.pivot_lifted_for_shot_or_pass
+            && !shooter.footwork.foot_touched_down_while_lifted
+            && matches!(
+                shooter.footwork.dribble_status,
+                DribbleStatus::LiveTripleThreat
+                    | DribbleStatus::Dribbling
+                    | DribbleStatus::Gathered
+            );
         let shooter = &mut self.state.players[usize::from(ctx.owner_r)];
         super::frames::register_gather(
             &mut shooter.footwork,
             ctx.ox,
             ctx.oy,
-            self.state.sim_tick,
+            start_tick,
             self.state.game_clock_ds,
         );
         shooter.shot_windup_ticks = ctx.windup_ticks;
         shooter.action_state = ctx.shot_action;
-        shooter
-            .footwork
-            .gather_tick
-            .get_or_insert(self.state.sim_tick);
-        shooter.footwork.dribble_status = DribbleStatus::AirborneWithBall;
-        shooter.footwork.jump_tick = Some(self.state.sim_tick);
-        shooter
-            .footwork
-            .gather_game_clock_ds
-            .get_or_insert(self.state.game_clock_ds);
-        // 起跳离手前抬起中枢脚合法，但球必须在重新触地前离手
-        if shooter.footwork.pivot_foot != PivotFoot::Unset {
-            shooter.footwork.pivot_lifted_for_shot_or_pass = true;
-        }
-        shooter.footwork.foot_touched_down_while_lifted = false;
-        shooter.footwork.release_tick = None;
-        if shooter.z_m == 0.0 && shooter.vz_m_s == 0.0 {
-            shooter.vz_m_s = takeoff;
+        if can_ground_prep {
+            // GroundPrep preserves Dribbling's immediate gather (above) and
+            // ordinary grounded LiveTripleThreat / Gathered footwork; vertical
+            // takeoff and AirborneWithBall transition on start_tick + 1 before
+            // vertical integration.
+            self.state.shot_lifecycle = ShotLifecycleState {
+                phase: ShotPhase::GroundPrep,
+                takeoff_at_tick: Some(start_tick.saturating_add(1)),
+                release_at_tick: Some(release_at_tick),
+            };
+        } else {
+            shooter.footwork.gather_tick.get_or_insert(start_tick);
+            shooter.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+            shooter.footwork.jump_tick = Some(start_tick);
+            shooter
+                .footwork
+                .gather_game_clock_ds
+                .get_or_insert(self.state.game_clock_ds);
+            // 起跳离手前抬起中枢脚合法，但球必须在重新触地前离手
+            if shooter.footwork.pivot_foot != PivotFoot::Unset {
+                shooter.footwork.pivot_lifted_for_shot_or_pass = true;
+            }
+            shooter.footwork.foot_touched_down_while_lifted = false;
+            shooter.footwork.release_tick = None;
+            if shooter.z_m == 0.0 && shooter.vz_m_s == 0.0 {
+                shooter.vz_m_s = takeoff;
+            }
+            self.state.shot_lifecycle = ShotLifecycleState {
+                phase: ShotPhase::AirRise,
+                takeoff_at_tick: None,
+                release_at_tick: Some(release_at_tick),
+            };
         }
         self.state.ball.pending_release = Some(PendingShotRelease {
             shooter_roster_idx: ctx.owner_r,
@@ -5029,6 +5074,9 @@ impl SimulationEngine {
         off_idx: usize,
         shooter_r: u8,
     ) -> Result<bool, RngBudgetExceeded> {
+        if self.state.shot_lifecycle.phase == ShotPhase::GroundPrep {
+            return Ok(false);
+        }
         let def_idx = 1 - off_idx;
         let shooter = &self.state.players[usize::from(shooter_r)];
         if shooter.z_m <= 0.05 && shooter.vz_m_s <= 0.05 {

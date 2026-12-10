@@ -27,11 +27,7 @@ impl SimulationEngine {
                 p.action_state,
                 PlayerActionState::ShootJumper | PlayerActionState::Layup | PlayerActionState::Dunk
             )
-            && !self
-                .state
-                .ball
-                .pending_release
-                .is_some_and(|shot| shot.shooter_roster_idx == roster)
+            && !self.player_has_pending_shot(roster)
     }
 
     pub(super) fn screen_has_live_handler(&self, off: usize, slot: usize) -> bool {
