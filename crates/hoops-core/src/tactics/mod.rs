@@ -458,10 +458,16 @@ pub fn assign_playbook_roles(
     playbook: &CompiledPlaybook,
     active_players: &[(u8, &CompiledPlayerSnapshot)], // (team_slot 0..5, snap)
 ) -> [u8; 5] {
+    let scores = playbook_role_scores(playbook, active_players);
+    assign_playbook_roles_from_scores(playbook, active_players, &scores)
+}
+
+/// Compute the exact input to the role permutation search without allocating.
+pub(crate) fn playbook_role_scores(
+    playbook: &CompiledPlaybook,
+    active_players: &[(u8, &CompiledPlayerSnapshot)],
+) -> [[f64; 5]; 5] {
     let k = active_players.len().min(5);
-    if k == 0 {
-        return [ROSTER_IDX_NONE; 5];
-    }
     // Priority-ordered roles: first K roles in `playbook.role_priority`
     let mut scores = [[0.0_f64; 5]; 5]; // scores[role_slot][player_idx]
     for (r_pos, row) in scores.iter_mut().take(k).enumerate() {
@@ -475,12 +481,24 @@ pub fn assign_playbook_roles(
             row[p_idx] = s;
         }
     }
+    scores
+}
 
+/// Resolve a binding from scores produced by `playbook_role_scores`.
+pub(crate) fn assign_playbook_roles_from_scores(
+    playbook: &CompiledPlaybook,
+    active_players: &[(u8, &CompiledPlayerSnapshot)],
+    scores: &[[f64; 5]; 5],
+) -> [u8; 5] {
+    let k = active_players.len().min(5);
+    if k == 0 {
+        return [ROSTER_IDX_NONE; 5];
+    }
     let mut perm: [usize; 5] = [0, 1, 2, 3, 4];
     let mut best_perm = perm;
     let mut best_score = f64::NEG_INFINITY;
 
-    permute_eval(k, 0, &mut perm, &scores, &mut best_score, &mut best_perm);
+    permute_eval(k, 0, &mut perm, scores, &mut best_score, &mut best_perm);
 
     let mut binding = [ROSTER_IDX_NONE; 5];
     for r_pos in 0..k {

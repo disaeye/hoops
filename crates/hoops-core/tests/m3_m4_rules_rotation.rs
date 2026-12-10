@@ -2547,112 +2547,141 @@ fn test_m3_m4_10_replay_equivalence_native_vs_wasm_host_and_rotation_locks() {
         "P0 lock must prevent voluntary sub-out of slot 0"
     );
 
-    // 10 multi-seed full-game ReplayManifest equivalence tests + host WASM wrapper parity
-    for seed in 1u64..=10 {
-        let ruleset = if seed % 2 == 0 {
-            RuleSet::fiba_default()
-        } else {
-            RuleSet::nba_default()
-        };
-        let spec = make_init_spec_with_ruleset(seed, ruleset, "team_a", "team_b", 12);
-        let mut rec_sink = VecSimSink::default();
-        let mut eng = SimulationEngine::new(&spec, &mut rec_sink).unwrap();
-        let mut cmds = Vec::new();
-        let mut ticks = 0usize;
-        while !matches!(eng.state.cursor, EngineCursor::GameFinished) && ticks < 35_000 {
-            let st = step_with_batch_ai(&mut eng, &mut rec_sink, &mut cmds);
-            ticks += 1;
-            if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
-                break;
+    // Every seed owns its engine, sinks and commands. The host ABI wrapper is
+    // exercised only by seed 1, so no two workers share a host handle. Limit
+    // concurrency on small runners and join every worker before returning to
+    // libtest; a worker panic still fails this test.
+    let worker_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..worker_count)
+            .map(|worker| {
+                scope.spawn(move || {
+                    // Round-robin seed assignment: worker w takes seeds 1+w, 1+w+n, ...
+                    for seed in (1u64..=10).skip(worker).step_by(worker_count) {
+                        assert_replay_equivalence(seed);
+                    }
+                })
+            })
+            .collect();
+        let mut first_panic = None;
+        for worker in workers {
+            if let Err(error) = worker.join() {
+                if first_panic.is_none() {
+                    first_panic = Some(error);
+                }
             }
         }
-        assert_eq!(
-            eng.state.cursor,
-            EngineCursor::GameFinished,
-            "seed {seed} did not finish cleanly"
-        );
-        assert!(
-            eng.state.team_states[0].score_on_court > 0
-                || eng.state.team_states[1].score_on_court > 0,
-            "seed {seed} scored 0 total points"
-        );
-        let final_hash = rec_sink.hashes.last().unwrap().3;
+        if let Some(error) = first_panic {
+            std::panic::resume_unwind(error);
+        }
+    });
+}
 
-        // Deterministic replay from AnchoredCommand log & host_engine_* wrappers must match bit-identically
-        let mut rep_sink = VecSimSink::default();
-        let mut eng_rep = SimulationEngine::new(&spec, &mut rep_sink).unwrap();
-        let mut cmd_idx = 0usize;
-        let mut rep_steps = 0usize;
-        while !matches!(eng_rep.state.cursor, EngineCursor::GameFinished) && rep_steps < 40_000 {
-            rep_steps += 1;
+fn assert_replay_equivalence(seed: u64) {
+    let ruleset = if seed.is_multiple_of(2) {
+        RuleSet::fiba_default()
+    } else {
+        RuleSet::nba_default()
+    };
+    let spec = make_init_spec_with_ruleset(seed, ruleset, "team_a", "team_b", 12);
+    let mut rec_sink = VecSimSink::default();
+    let mut eng = SimulationEngine::new(&spec, &mut rec_sink).unwrap();
+    let mut cmds = Vec::new();
+    let mut ticks = 0usize;
+    while !matches!(eng.state.cursor, EngineCursor::GameFinished) && ticks < 35_000 {
+        let st = step_with_batch_ai(&mut eng, &mut rec_sink, &mut cmds);
+        ticks += 1;
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+    }
+    assert_eq!(
+        eng.state.cursor,
+        EngineCursor::GameFinished,
+        "seed {seed} did not finish cleanly"
+    );
+    assert!(
+        eng.state.team_states[0].score_on_court > 0 || eng.state.team_states[1].score_on_court > 0,
+        "seed {seed} scored 0 total points"
+    );
+    let final_hash = rec_sink.hashes.last().unwrap().3;
+
+    // Deterministic replay from AnchoredCommand log & host_engine_* wrappers must match bit-identically
+    let mut rep_sink = VecSimSink::default();
+    let mut eng_rep = SimulationEngine::new(&spec, &mut rep_sink).unwrap();
+    let mut cmd_idx = 0usize;
+    let mut rep_steps = 0usize;
+    while !matches!(eng_rep.state.cursor, EngineCursor::GameFinished) && rep_steps < 40_000 {
+        rep_steps += 1;
+        while cmd_idx < cmds.len()
+            && cmds[cmd_idx].resolved_tick == eng_rep.state.sim_tick
+            && cmds[cmd_idx].resolved_phase == CommandPhase::PreTick
+        {
+            eng_rep
+                .replay_anchored_command(cmds[cmd_idx], &mut rep_sink)
+                .unwrap();
+            cmd_idx += 1;
+        }
+        let mut st = eng_rep.step(&mut rep_sink);
+        let mut pw_guard = 0usize;
+        while let StepStatus::AwaitingPostWhistle { .. } = st {
+            pw_guard += 1;
+            assert!(
+                pw_guard < 16,
+                "seed {seed} stuck in PostWhistle at tick={}",
+                eng_rep.state.sim_tick
+            );
             while cmd_idx < cmds.len()
                 && cmds[cmd_idx].resolved_tick == eng_rep.state.sim_tick
-                && cmds[cmd_idx].resolved_phase == CommandPhase::PreTick
+                && cmds[cmd_idx].resolved_phase == CommandPhase::PostWhistle
             {
                 eng_rep
                     .replay_anchored_command(cmds[cmd_idx], &mut rep_sink)
                     .unwrap();
                 cmd_idx += 1;
             }
-            let mut st = eng_rep.step(&mut rep_sink);
-            let mut pw_guard = 0usize;
-            while let StepStatus::AwaitingPostWhistle { .. } = st {
-                pw_guard += 1;
-                assert!(
-                    pw_guard < 16,
-                    "seed {seed} stuck in PostWhistle at tick={}",
-                    eng_rep.state.sim_tick
-                );
-                while cmd_idx < cmds.len()
-                    && cmds[cmd_idx].resolved_tick == eng_rep.state.sim_tick
-                    && cmds[cmd_idx].resolved_phase == CommandPhase::PostWhistle
-                {
-                    eng_rep
-                        .replay_anchored_command(cmds[cmd_idx], &mut rep_sink)
-                        .unwrap();
-                    cmd_idx += 1;
+            st = eng_rep.step(&mut rep_sink);
+        }
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+    }
+    assert_eq!(
+        rep_sink.hashes.last().unwrap().3,
+        final_hash,
+        "replay hash mismatch on seed {seed}"
+    );
+
+    // Check host_engine_* WASM ABI wrappers on first seed (full run bit-exactness)
+    if seed == 1 {
+        let h = host_engine_from_manifest(&spec.to_canonical_le_bytes());
+        assert_ne!(h, 0);
+        let mut ci = 0usize;
+        let mut w_steps = 0usize;
+        loop {
+            w_steps += 1;
+            assert!(w_steps < 40_000, "wasm host stuck");
+            let st_code = host_engine_step(h);
+            if st_code == 2 {
+                while ci < cmds.len() && cmds[ci].resolved_phase == CommandPhase::PostWhistle {
+                    let cb = cmds[ci].to_canonical_le_bytes();
+                    assert_eq!(host_engine_replay_anchored_command(h, &cb), 0);
+                    ci += 1;
+                    if host_engine_step(h) != 2 {
+                        break;
+                    }
                 }
-                st = eng_rep.step(&mut rep_sink);
+                continue;
             }
-            if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            if st_code == 3 || st_code == 4 {
                 break;
             }
         }
-        assert_eq!(
-            rep_sink.hashes.last().unwrap().3,
-            final_hash,
-            "replay hash mismatch on seed {seed}"
-        );
-
-        // Check host_engine_* WASM ABI wrappers on first seed (full run bit-exactness)
-        if seed == 1 {
-            let h = host_engine_from_manifest(&spec.to_canonical_le_bytes());
-            assert_ne!(h, 0);
-            let mut ci = 0usize;
-            let mut w_steps = 0usize;
-            loop {
-                w_steps += 1;
-                assert!(w_steps < 40_000, "wasm host stuck");
-                let st_code = host_engine_step(h);
-                if st_code == 2 {
-                    while ci < cmds.len() && cmds[ci].resolved_phase == CommandPhase::PostWhistle {
-                        let cb = cmds[ci].to_canonical_le_bytes();
-                        assert_eq!(host_engine_replay_anchored_command(h, &cb), 0);
-                        ci += 1;
-                        if host_engine_step(h) != 2 {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                if st_code == 3 || st_code == 4 {
-                    break;
-                }
-            }
-            let wh = host_engine_last_hashes(h).unwrap();
-            assert_eq!(&wh[64..96], &final_hash);
-            host_engine_destroy(h);
-        }
+        let wh = host_engine_last_hashes(h).unwrap();
+        assert_eq!(&wh[64..96], &final_hash);
+        host_engine_destroy(h);
     }
 }
 

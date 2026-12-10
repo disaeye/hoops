@@ -463,24 +463,8 @@ pub fn select_pass_kind(
 /// 进攻球员单拍运动计划：`(目标 x, 目标 y, 动作状态, 速度节拍, 是否冲刺)`
 pub(super) type OffensePlan = (f64, f64, Option<PlayerActionState>, f64, bool);
 
-/// On-ball switch read for the documented `SwitchIso` branch (ARCH §5.2), from public
-/// court observation only: the offense never reads the opponent's plan, it only remembers
-/// which defender was guarding the handler and compares public roster heights when that
-/// guard changes. Engine-local; never serialized.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SwitchIsoState {
-    pub possession: u32,
-    pub handler: Option<u8>,
-    /// Defender nearest to the handler (within guard distance) on the previous handler tick.
-    pub prev_guard: Option<u8>,
-    /// The mismatched guard that opened the current window.
-    pub guard: Option<u8>,
-    pub ticks_left: u8,
-    /// Whether this window is the writer of the current `pnr_read_branch == 5` marker.
-    pub flagged: bool,
-    /// `true` when the handler is shorter than the switched-on guard (小打大).
-    pub small_vs_big: bool,
-}
+// Preserve the established public path while state lives outside engine execution.
+pub use crate::intent_state::SwitchIsoState;
 
 impl SimulationEngine {
     #[allow(clippy::too_many_arguments)]

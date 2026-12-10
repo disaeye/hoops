@@ -9,11 +9,83 @@
 //! wire-revision decision: hashing it would change the identity of every
 //! frozen replay, so it is deliberately not hashed here.
 use crate::decision::SetPieceRoles;
-use crate::engine::offense::SwitchIsoState;
-use crate::engine::strict_policy::StrictPolicyState;
-use crate::engine::HoldCommitment;
+use crate::intent::MoveCommitment;
 use crate::model::FollowPlayTarget;
+use crate::perception::{AssignedRole, CoachInstruction, PlayerMemory};
+use crate::screen_intent::ScreenProgress;
 use crate::CommandSide;
+
+/// On-ball switch read from public court observation; carried in checkpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwitchIsoState {
+    pub possession: u32,
+    pub handler: Option<u8>,
+    /// Defender nearest to the handler on the previous handler tick.
+    pub prev_guard: Option<u8>,
+    /// The mismatched guard that opened the current window.
+    pub guard: Option<u8>,
+    pub ticks_left: u8,
+    /// Whether this window wrote the current `pnr_read_branch == 5` marker.
+    pub flagged: bool,
+    /// Whether the handler is shorter than the switched-on guard.
+    pub small_vs_big: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldCommitment {
+    pub possession_id: u32,
+    pub owner_slot: u8,
+    pub holder_roster: u8,
+    pub accepted_tick: u32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct StrictActorState {
+    pub(crate) memory: PlayerMemory,
+    pub(crate) movement: MoveCommitment,
+    pub(crate) screen: ScreenProgress,
+    pub(crate) assignment: Option<CoachInstruction>,
+    pub(crate) contact_tick: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct StrictPolicyState {
+    pub(crate) actors: [Option<Box<StrictActorState>>; 30],
+}
+
+impl StrictPolicyState {
+    pub(crate) fn valid_at(&self, completed_tick: u32) -> bool {
+        self.actors.iter().any(Option::is_some)
+            && self.actors.iter().enumerate().all(|(roster, a)| {
+                a.as_ref().is_none_or(|actor| {
+                    let roster = roster as u8;
+                    actor.memory.valid_at(roster, completed_tick)
+                        && actor.movement.valid_at(completed_tick)
+                        && actor.screen.valid_at(roster, completed_tick)
+                        && actor.contact_tick.is_none_or(|t| t <= completed_tick)
+                        && actor.assignment.is_none_or(|a| {
+                            let anchor = match a.role {
+                                AssignedRole::Space { anchor_m }
+                                | AssignedRole::Cut { anchor_m } => anchor_m,
+                                AssignedRole::Screen {
+                                    anchor_m,
+                                    beneficiary,
+                                } => {
+                                    if beneficiary == roster || beneficiary / 15 != roster / 15 {
+                                        return false;
+                                    }
+                                    anchor_m
+                                }
+                            };
+                            a.recipient == roster
+                                && a.sent_tick <= completed_tick
+                                && a.expires_at_tick > a.sent_tick
+                                && anchor.into_iter().all(f64::is_finite)
+                        })
+                })
+            })
+    }
+}
 
 /// Sentinel for "none" in the self-coach sidecar's slot / coverage fields.
 pub const SELF_COACH_NONE: u8 = 0xFF;

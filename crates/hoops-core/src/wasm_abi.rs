@@ -168,6 +168,41 @@ pub fn host_engine_destroy(handle: u32) {
     guard.1.remove(&handle);
 }
 
+/// Companion verifier only (never in the production export set): restore an engine
+/// from a revision 1/2 `EngineCheckpointSnapshotV2` written by
+/// `capture_checkpoint_snapshot`, so a long match can be checked in shards that
+/// each continue from the same state a continuous run reached.
+pub fn host_engine_from_checkpoint(spec_bytes: &[u8], checkpoint_bytes: &[u8]) -> u32 {
+    let init_spec = match MatchInitSpecV2::decode_compat(spec_bytes) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let snapshot = match EngineCheckpointSnapshotV2::decode_compat(checkpoint_bytes) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let mut wasm_sink = WasmSimSink::default();
+    wasm_sink.reset_for_mutating_call();
+    let engine =
+        match SimulationEngine::from_checkpoint_snapshot(&init_spec, snapshot, &mut wasm_sink) {
+            Ok(e) => e,
+            Err(_) => return 0,
+        };
+    wasm_sink.finalize_events_wire();
+    let mut guard = lock_handles();
+    let h = guard.0;
+    guard.0 = h.wrapping_add(1).max(1);
+    guard.1.insert(
+        h,
+        Box::new(WasmEngineHandle {
+            engine,
+            wasm_sink,
+            active_window_buf: [0u8; CHALLENGE_SNAPSHOT_BYTES],
+        }),
+    );
+    h
+}
+
 /// Strictly checks output buffer capacity BEFORE any state or `wasm_sink` mutation (§2.2).
 pub fn host_engine_enqueue_command(
     handle: u32,
@@ -340,6 +375,25 @@ pub unsafe extern "C" fn hoops_engine_from_manifest(
     }
     let slice = slice::from_raw_parts(init_spec_ptr, init_spec_len as usize);
     host_engine_from_manifest(slice)
+}
+
+/// # Safety
+///
+/// If non-null, `init_spec_ptr`/`checkpoint_ptr` must be valid for reads of their lengths.
+#[cfg(feature = "wasm-verify")]
+#[no_mangle]
+pub unsafe extern "C" fn hoops_engine_from_checkpoint(
+    init_spec_ptr: *const u8,
+    init_spec_len: u32,
+    checkpoint_ptr: *const u8,
+    checkpoint_len: u32,
+) -> u32 {
+    if init_spec_ptr.is_null() || checkpoint_ptr.is_null() {
+        return 0;
+    }
+    let spec = slice::from_raw_parts(init_spec_ptr, init_spec_len as usize);
+    let checkpoint = slice::from_raw_parts(checkpoint_ptr, checkpoint_len as usize);
+    host_engine_from_checkpoint(spec, checkpoint)
 }
 
 #[no_mangle]

@@ -7,57 +7,12 @@ use crate::offball::{
     plan_offball, MoveTarget, OffBallActor, OffBallJob, OffBallRequest, StrictOffBallObservation,
 };
 use crate::perception::request::{observed_contest, ContestIntent, ShotMotionObservation};
-use crate::perception::{project_player_observation, AssignedRole, CoachInstruction, PlayerMemory};
-use crate::screen_intent::{OwnScreenFacts, ScreenDirective, ScreenProgress};
+use crate::perception::{project_player_observation, AssignedRole, CoachInstruction};
+use crate::screen_intent::{OwnScreenFacts, ScreenDirective};
 use crate::{CommandSide, PlayerActionState};
 
-#[derive(Debug, Default, Clone, PartialEq)]
-pub(crate) struct StrictActorState {
-    pub(crate) memory: PlayerMemory,
-    pub(crate) movement: MoveCommitment,
-    pub(crate) screen: ScreenProgress,
-    pub(crate) assignment: Option<CoachInstruction>,
-    pub(crate) contact_tick: Option<u32>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct StrictPolicyState {
-    pub(crate) actors: [Option<Box<StrictActorState>>; 30],
-}
-
-impl StrictPolicyState {
-    pub(crate) fn valid_at(&self, completed_tick: u32) -> bool {
-        self.actors.iter().any(Option::is_some)
-            && self.actors.iter().enumerate().all(|(roster, a)| {
-                a.as_ref().is_none_or(|actor| {
-                    let roster = roster as u8;
-                    actor.memory.valid_at(roster, completed_tick)
-                        && actor.movement.valid_at(completed_tick)
-                        && actor.screen.valid_at(roster, completed_tick)
-                        && actor.contact_tick.is_none_or(|t| t <= completed_tick)
-                        && actor.assignment.is_none_or(|a| {
-                            let anchor = match a.role {
-                                AssignedRole::Space { anchor_m }
-                                | AssignedRole::Cut { anchor_m } => anchor_m,
-                                AssignedRole::Screen {
-                                    anchor_m,
-                                    beneficiary,
-                                } => {
-                                    if beneficiary == roster || beneficiary / 15 != roster / 15 {
-                                        return false;
-                                    }
-                                    anchor_m
-                                }
-                            };
-                            a.recipient == roster
-                                && a.sent_tick <= completed_tick
-                                && a.expires_at_tick > a.sent_tick
-                                && anchor.into_iter().all(f64::is_finite)
-                        })
-                })
-            })
-    }
-}
+// Preserve the established public path while state lives outside engine execution.
+pub use crate::intent_state::StrictPolicyState;
 
 const SCREEN_RELEASE_CANDIDATES: [OffBallMoveIntent; 5] = [
     OffBallMoveIntent {

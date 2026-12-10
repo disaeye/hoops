@@ -6,11 +6,11 @@
 //! exactly as they did before intent state had a home.
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 use crate::decision::SetPieceRoles;
-use crate::engine::offense::SwitchIsoState;
-use crate::engine::strict_policy::{StrictActorState, StrictPolicyState};
-use crate::engine::HoldCommitment;
 use crate::intent::{ActiveMoveIntent, MoveCommitment, OffBallRoute};
-use crate::intent_state::{DecisionOwner, SelfCoachFrameSidecar};
+use crate::intent_state::{
+    DecisionOwner, HoldCommitment, SelfCoachFrameSidecar, StrictActorState, StrictPolicyState,
+    SwitchIsoState,
+};
 use crate::model::FollowPlayTarget;
 use crate::perception::{
     roster_side, AssignedRole, BallCue, BodyCue, CoachInstruction, PlayerCue, PlayerMemory, Seen,

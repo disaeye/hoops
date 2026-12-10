@@ -114,6 +114,47 @@ fn wire_codecs_stay_out_of_the_domain_modules() {
 }
 
 #[test]
+fn spec_schema_stands_alone_and_core_only_re_exports_it() {
+    // `hoops-spec` owns the configuration domain and its codecs. It must not
+    // depend back on the engine crate, and the moved `hoops-core` modules may
+    // only forward to it (no second copy of the frozen byte layouts).
+    let manifest =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoops-spec/Cargo.toml"))
+            .unwrap();
+    let dependencies: Vec<&str> = manifest
+        .lines()
+        .filter(|l| l.contains('=') && !l.starts_with("["))
+        .filter(|l| {
+            !(l.starts_with("name") || l.starts_with("version") || l.starts_with("edition"))
+        })
+        .collect();
+    assert!(
+        !dependencies.is_empty() && dependencies.iter().all(|l| l.contains("workspace = true")),
+        "hoops-spec must only use workspace dependencies (no path or hoops-* crates): {manifest}"
+    );
+    for (name, target) in [
+        ("canonical_le_bytes.rs", "canonical_le_bytes"),
+        ("commands.rs", "commands"),
+        ("config_ir.rs", "config_ir"),
+        ("enums.rs", "enums"),
+        ("tunables.rs", "tunables"),
+        ("wire_schema_v1/config_ir.rs", "wire_schema_v1::config_ir"),
+    ] {
+        let src = fs::read_to_string(src_dir().join(name)).unwrap();
+        assert!(
+            src.contains(&format!("pub use hoops_spec::{target}::*;")),
+            "{name} must only re-export hoops-spec::{target}"
+        );
+        assert!(
+            !src.lines().any(|l| l.starts_with("impl")
+                || l.starts_with("pub struct")
+                || l.starts_with("pub enum")),
+            "{name} must not duplicate schema definitions"
+        );
+    }
+}
+
+#[test]
 fn every_psm_boundary_entry_still_exists() {
     // Keep the allowlist honest: a renamed or deleted boundary file must be
     // removed from `PSM_BOUNDARY_FILES` rather than silently widening the guard.
@@ -137,6 +178,14 @@ fn domain_state_does_not_depend_on_engine() {
             "defense_plan.rs",
             fs::read_to_string(src_dir().join("defense_plan.rs")).unwrap(),
         ),
+        (
+            "intent_state.rs",
+            fs::read_to_string(src_dir().join("intent_state.rs")).unwrap(),
+        ),
+        (
+            "wire_schema_v1/intent_state.rs",
+            fs::read_to_string(src_dir().join("wire_schema_v1/intent_state.rs")).unwrap(),
+        ),
     ] {
         for (i, line) in src.lines().enumerate() {
             if code_line(line) && line.contains("crate::engine") {
@@ -148,6 +197,16 @@ fn domain_state_does_not_depend_on_engine() {
         violations.is_empty(),
         "domain state -> engine reference(s):\n{violations}"
     );
+}
+
+#[test]
+fn engine_intent_type_paths_remain_compatible() {
+    let _: hoops_core::engine::offense::SwitchIsoState =
+        hoops_core::intent_state::SwitchIsoState::default();
+    let _: hoops_core::engine::strict_policy::StrictPolicyState =
+        hoops_core::intent_state::StrictPolicyState::default();
+    let _: Option<hoops_core::engine::HoldCommitment> =
+        None::<hoops_core::intent_state::HoldCommitment>;
 }
 
 #[test]

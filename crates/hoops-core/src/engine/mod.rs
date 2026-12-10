@@ -21,7 +21,9 @@ use crate::rules::{
     advance_clocks_sub_ds, charge_team_timeout_with_mandatory_slots, compute_shot_clock_reset,
     inbound_window_permissions, set_clocks_exact_ds, ShotClockScenario,
 };
-use crate::tactics::{assign_playbook_roles, observe_pnr_coverage};
+#[cfg(test)]
+use crate::tactics::assign_playbook_roles;
+use crate::tactics::observe_pnr_coverage;
 use crate::{commands::*, config_ir::*, enums::*, events::*, state::*, tunables::*};
 use thiserror::Error;
 #[cfg(test)]
@@ -56,6 +58,8 @@ pub mod offense;
 mod physics;
 mod play_handoff;
 mod policy_control;
+#[cfg(test)]
+mod restore_probe;
 mod rotation;
 mod rules_commit;
 mod screens;
@@ -1064,19 +1068,122 @@ pub const INADVERTENT_WHISTLE_PROB_PER_LIVE_TICK: f64 = 2.0e-6;
 /// (Rule 10 §XVII / FIBA Art. 36.2.1): about 0.03 per game.
 pub const FLOPPING_PROB_PER_UNCALLED_CONTACT: f64 = 3.0e-5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HoldCommitment {
-    pub possession_id: u32,
-    pub owner_slot: u8,
-    pub holder_roster: u8,
-    pub accepted_tick: u32,
-}
+// Preserve the established public path while state lives outside engine execution.
+pub use crate::intent_state::HoldCommitment;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HoldCommitmentStatus {
     None,
     Active,
     Reevaluate,
+}
+
+/// Single-slot memo for the legacy `AssignRoles` binding. Public engine config
+/// can be mutated in place between ticks, so identity/pointer keys are unsound.
+/// The exact score matrix is the complete numerical input to the permutation
+/// search; compare its bit patterns, priority order and slots with no hash
+/// collisions, allocations, or assumptions about config immutability.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RoleBindingMemo {
+    key: Option<RoleMemoKey>,
+    value: [u8; 5],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RoleMemoKey {
+    count: usize,
+    priority: [u8; 5],
+    slots: [u8; 5],
+    scores: [[u64; 5]; 5],
+}
+
+impl RoleBindingMemo {
+    fn get_or_compute(
+        &mut self,
+        playbook: &CompiledPlaybook,
+        players: &[(u8, &CompiledPlayerSnapshot)],
+    ) -> [u8; 5] {
+        let count = players.len().min(5);
+        let mut slots = [ROSTER_IDX_NONE; 5];
+        for (slot, &(team_slot, _)) in slots.iter_mut().zip(players).take(count) {
+            *slot = team_slot;
+        }
+        let scores = crate::tactics::playbook_role_scores(playbook, players);
+        let full = RoleMemoKey {
+            count,
+            priority: playbook.role_priority,
+            slots,
+            scores: scores.map(|row| row.map(f64::to_bits)),
+        };
+        if self.key.as_ref() == Some(&full) {
+            return self.value;
+        }
+        let value = crate::tactics::assign_playbook_roles_from_scores(playbook, players, &scores);
+        self.key = Some(full);
+        self.value = value;
+        value
+    }
+}
+
+#[cfg(test)]
+mod role_binding_memo_tests {
+    use super::*;
+
+    #[test]
+    fn memo_tracks_in_place_player_and_playbook_mutations() {
+        let mut play = crate::test_common::make_init_spec(42).playbooks[0].clone();
+        play.role_priority = [0, 1, 2, 3, 4];
+        play.slot_weights = core::array::from_fn(|_| Vec::new());
+        play.slot_weights[0].push((0, 1.0));
+        let mut players = [
+            crate::test_common::make_player("short", 0, false, 80, 80),
+            crate::test_common::make_player("tall", 1, true, 80, 80),
+        ];
+        players[0].physical.height_cm = 185.0;
+        players[1].physical.height_cm = 215.0;
+        let mut memo = RoleBindingMemo::default();
+        let refs = [(0, &players[0]), (1, &players[1])];
+        let first = memo.get_or_compute(&play, &refs);
+        assert_eq!(first, assign_playbook_roles(&play, &refs));
+        players[0].physical.height_cm = 218.0;
+        players[1].physical.height_cm = 180.0;
+        let refs = [(0, &players[0]), (1, &players[1])];
+        let expected = assign_playbook_roles(&play, &refs);
+        assert_ne!(first, expected, "test must change the best binding");
+        assert_eq!(
+            memo.get_or_compute(&play, &refs),
+            expected,
+            "player mutated in place"
+        );
+        play.slot_weights[0][0].1 = -1.0;
+        let expected = assign_playbook_roles(&play, &refs);
+        assert_ne!(
+            memo.value, expected,
+            "weight change must change the test result"
+        );
+        assert_eq!(
+            memo.get_or_compute(&play, &refs),
+            expected,
+            "weights mutated in place"
+        );
+        play.role_priority = [2, 1, 0, 3, 4];
+        let expected = assign_playbook_roles(&play, &refs);
+        assert_ne!(
+            memo.value, expected,
+            "priority change must change the test result"
+        );
+        assert_eq!(
+            memo.get_or_compute(&play, &refs),
+            expected,
+            "priority mutated in place"
+        );
+        let reversed = [(1, &players[1]), (0, &players[0])];
+        assert_eq!(
+            memo.get_or_compute(&play, &reversed),
+            assign_playbook_roles(&play, &reversed)
+        );
+        assert_eq!(memo.get_or_compute(&play, &[]), [ROSTER_IDX_NONE; 5]);
+    }
 }
 
 pub struct SimulationEngine {
@@ -1119,6 +1226,8 @@ pub struct SimulationEngine {
     pub debug_ccd_hooks: CcdDebugHooks,
     pub debug_referee_override: Option<RefereeOverride>,
     transient_target_xy: [(f64, f64); 10],
+    // Memo of the pure legacy AssignRoles binding (see `RoleBindingMemo`).
+    role_binding_memo: RoleBindingMemo,
     transient_epv_centi: [i16; 10],
     transient_debug_flags: [u8; 10],
     /// 散球起源于传球时的接球目标（ISS-013）：同一回合内由目标球员救回时记为
@@ -1502,6 +1611,7 @@ impl SimulationEngine {
             last_hashes: ([0u8; 32], [0u8; 32], [0u8; 32]),
             last_public_frame: PublicFrameV1::default(),
             last_debug_frame: DebugOverlayFrameV1::default(),
+            role_binding_memo: RoleBindingMemo::default(),
             pending_audit: AuditGroundTruthRecord {
                 // A single offensive decision can emit at most one shot and one PnR
                 // audit sample in a tick. Warm these hot-path channels before stepping.
@@ -7089,12 +7199,13 @@ impl SimulationEngine {
             let observation = self.team_policy_observation(off_idx);
             let policy = self.policies.at::<decision::AssignRoles>(observation.side);
             let compatibility = policy.is_legacy();
+            let memo = &mut self.role_binding_memo;
             let proposed = decision::decide_without_rng(
                 policy,
                 &observation,
                 &[],
                 &(playbook, active),
-                |&(play, players)| Some(assign_playbook_roles(play, players)),
+                |&(play, players)| Some(memo.get_or_compute(play, players)),
                 |roles| {
                     compatibility
                         || decision::valid_role_assignment(
