@@ -5590,6 +5590,85 @@ fn shot_windup_for(
 }
 
 #[cfg(test)]
+mod offensive_play_selection_tests {
+    use super::select_offensive_play;
+    use crate::test_common::make_playbook;
+    use crate::PlayId;
+
+    fn fixture() -> (Vec<crate::CompiledPlaybook>, Vec<(String, f64)>) {
+        let ids = [
+            "spread_pnr",
+            "five_out_delay",
+            "horns_flare",
+            "spain_pnr",
+            "ato_quick_three",
+        ];
+        let weights = [0.35, 0.30, 0.20, 0.10, 0.05];
+        (
+            ids.iter().map(|id| make_playbook(id)).collect(),
+            ids.iter()
+                .zip(weights)
+                .map(|(id, w)| ((*id).to_owned(), w))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn boston_style_weights_have_exact_repeat_discount_and_cdf() {
+        let (plays, weights) = fixture();
+        let previous = PlayId::new("spread_pnr").unwrap();
+        let expected = [0.1225, 0.30, 0.20, 0.10, 0.05];
+        let total: f64 = expected.iter().sum();
+        let probabilities = expected.map(|w| w / total);
+        for (i, p) in probabilities.iter().enumerate() {
+            let lo = probabilities[..i].iter().sum::<f64>();
+            let u = (lo + *p * 0.5).clamp(0.0, 1.0);
+            assert_eq!(
+                select_offensive_play(&plays, &weights, previous, 200, false, u),
+                plays[i].play_id,
+                "fixed sample inside play {i} CDF interval"
+            );
+        }
+        assert_eq!(
+            select_offensive_play(&plays, &weights, previous, 200, false, 0.0),
+            plays[0].play_id
+        );
+        assert!(total < 1.0, "previous-play discount lowers the total mass");
+    }
+
+    #[test]
+    fn unlisted_play_gets_normal_and_fallback_weights_separately() {
+        let plays = vec![make_playbook("spread_pnr"), make_playbook("five_out_delay")];
+        let only_spread = vec![("spread_pnr".to_owned(), 1.0)];
+        // Normal path: unlisted play receives 0.05; fallback is entered only if
+        // every configured play is filtered/zero-weight, then it receives 0.1.
+        assert_eq!(
+            select_offensive_play(
+                &plays,
+                &only_spread,
+                PlayId::new("missing").unwrap(),
+                200,
+                false,
+                0.99
+            ),
+            plays[1].play_id
+        );
+        let zero = vec![("spread_pnr".to_owned(), 0.0)];
+        assert_eq!(
+            select_offensive_play(
+                &plays,
+                &zero,
+                PlayId::new("missing").unwrap(),
+                20,
+                false,
+                0.99
+            ),
+            plays[1].play_id
+        );
+    }
+}
+
+#[cfg(test)]
 mod navigation_spacing_tests {
     use super::*;
     use crate::engine::physics::LocomotionProfile;

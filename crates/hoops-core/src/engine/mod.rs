@@ -28,6 +28,8 @@ use crate::{commands::*, config_ir::*, enums::*, events::*, state::*, tunables::
 use thiserror::Error;
 #[cfg(test)]
 mod attack_direction_probe;
+#[cfg(test)]
+mod baseline_probe;
 mod checkpoint;
 #[cfg(test)]
 mod clutch_probe;
@@ -7879,6 +7881,20 @@ impl SimulationEngine {
             );
         }
         // 进攻目标分离在前后场均生效：普通队友 2.5 m，掩护 / 递手参与者 1.95 m
+        #[cfg(test)]
+        for p_pos in 0..5 {
+            if let Some((x, y, _, _, _)) = kinematic_plans.plans[p_pos] {
+                baseline_probe::record_pipeline(
+                    self.state.sim_tick,
+                    (off_idx * 5 + p_pos) as u8,
+                    0,
+                    x,
+                    y,
+                    0.0,
+                    0.0,
+                );
+            }
+        }
         self.separate_offensive_targets(
             offense::TargetSeparationContext {
                 off_idx,
@@ -7893,6 +7909,20 @@ impl SimulationEngine {
             },
             &mut kinematic_plans.plans,
         );
+        #[cfg(test)]
+        for p_pos in 0..5 {
+            if let Some((x, y, _, _, _)) = kinematic_plans.plans[p_pos] {
+                baseline_probe::record_pipeline(
+                    self.state.sim_tick,
+                    (off_idx * 5 + p_pos) as u8,
+                    1,
+                    x,
+                    y,
+                    0.0,
+                    0.0,
+                );
+            }
+        }
         for (p_pos, &trigger) in kinematic_plans.cut_triggers.iter().enumerate() {
             if let Some((ck, ct, cs)) = trigger {
                 let r = self.state.team_states[off_idx].active_lineup_slots[p_pos];
@@ -7927,6 +7957,15 @@ impl SimulationEngine {
         });
 
         // 进攻球员速度级分离在 CCD 之前施加，保证队友之间保持 2.0 m 的预测间距
+        #[cfg(test)]
+        let before_sep: [(f64, f64); 5] = core::array::from_fn(|p| {
+            let i = batch.off_actor_idx[p];
+            if i == usize::MAX {
+                (0.0, 0.0)
+            } else {
+                (batch.actors[i].vx, batch.actors[i].vy)
+            }
+        });
         self.enforce_offensive_separation(
             off_idx,
             handler_pos_opt,
@@ -7938,6 +7977,31 @@ impl SimulationEngine {
             &mut batch.actors[..batch.actor_count],
             &batch.off_actor_idx,
         );
+        #[cfg(test)]
+        for p_pos in 0..5 {
+            let i = batch.off_actor_idx[p_pos];
+            if i != usize::MAX {
+                let a = batch.actors[i];
+                baseline_probe::record_pipeline(
+                    self.state.sim_tick,
+                    (off_idx * 5 + p_pos) as u8,
+                    2,
+                    a.x,
+                    a.y,
+                    a.vx,
+                    a.vy,
+                );
+                baseline_probe::record_pipeline(
+                    self.state.sim_tick,
+                    (off_idx * 5 + p_pos) as u8,
+                    3,
+                    a.x,
+                    a.y,
+                    a.vx - before_sep[p_pos].0,
+                    a.vy - before_sep[p_pos].1,
+                );
+            }
+        }
         let contact_pairs = self.run_ccd_on_actors(&mut batch.actors[..batch.actor_count]);
         if strict_offball.contains(&true) {
             self.record_strict_screen_contacts(off_idx, strict_offball, contact_pairs.as_slice());
@@ -7951,6 +8015,22 @@ impl SimulationEngine {
             &def_xy,
         );
         self.sync_ball_with_owner();
+        #[cfg(test)]
+        for p_pos in 0..5 {
+            let roster = self.state.team_states[off_idx].active_lineup_slots[p_pos];
+            if roster != ROSTER_IDX_NONE {
+                let player = self.state.players[usize::from(roster)];
+                baseline_probe::record_pipeline(
+                    self.state.sim_tick,
+                    (off_idx * 5 + p_pos) as u8,
+                    7,
+                    player.x_m,
+                    player.y_m,
+                    player.vx_m_s,
+                    player.vy_m_s,
+                );
+            }
+        }
 
         Ok(contact_pairs)
     }

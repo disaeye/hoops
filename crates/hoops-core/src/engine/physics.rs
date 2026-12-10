@@ -515,7 +515,31 @@ impl SimulationEngine {
                 self.moving_screen_attempt[actor.slot] = libm::hypot(actor.vx, actor.vy) > 0.75;
             }
         }
+        #[cfg(test)]
+        for actor in actors.iter() {
+            super::baseline_probe::record_pipeline(
+                self.state.sim_tick,
+                actor.slot as u8,
+                4,
+                actor.x,
+                actor.y,
+                actor.vx,
+                actor.vy,
+            );
+        }
         self.apply_physical_body_contact_mechanics(&actor_by_slot, actors);
+        #[cfg(test)]
+        for actor in actors.iter() {
+            super::baseline_probe::record_pipeline(
+                self.state.sim_tick,
+                actor.slot as u8,
+                5,
+                actor.x,
+                actor.y,
+                actor.vx,
+                actor.vy,
+            );
+        }
         // Audit trajectories are opt-in diagnostics; normal engine ticks must not push
         // per-CCD segment vectors into the audit sink.
         self.transient_contact_closing_m_s = [0.0; 10];
@@ -533,6 +557,18 @@ impl SimulationEngine {
                     contact_pairs.push((s as u8, ((1 - s / 5) * 5 + d) as u8));
                 }
             }
+        }
+        #[cfg(test)]
+        for actor in actors.iter() {
+            super::baseline_probe::record_pipeline(
+                self.state.sim_tick,
+                actor.slot as u8,
+                6,
+                actor.x,
+                actor.y,
+                actor.vx,
+                actor.vy,
+            );
         }
         for a in actors.iter() {
             let team_idx = a.slot / 5;
