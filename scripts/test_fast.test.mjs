@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -7,7 +7,7 @@ import test from 'node:test';
 
 const script = path.join(import.meta.dirname, 'test_fast.sh');
 
-function runFast(args, { stdout = '', code = 0 } = {}) {
+function runFast(args, { stdout = '', code = 0, fastDev = '0' } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'hoops-fast-test-'));
   const fakeCargo = path.join(dir, 'cargo');
   const calls = path.join(dir, 'calls');
@@ -22,6 +22,10 @@ function runFast(args, { stdout = '', code = 0 } = {}) {
         CALLS: calls,
         FAKE_STDOUT: stdout,
         FAKE_STATUS: String(code),
+        HOOPS_FAST_DEV: fastDev,
+        RUSTFLAGS: '',
+        CARGO_ENCODED_RUSTFLAGS: '',
+        CARGO_BUILD_TARGET: '',
       },
     });
     assert.equal(result.error, undefined, result.error?.message);
@@ -86,6 +90,24 @@ test('fast runner fails on missing or zero-test summaries and preserves cargo fa
   }
   const failure = runFast(['--package', 'hoops-core', '--target', 'on_ball_policies'], { stdout: 'compile error\n', code: 101 });
   assert.equal(failure.status, 101);
+});
+
+const rustHost = spawnSync('rustc', ['-vV'], { encoding: 'utf8' });
+const rustSysroot = spawnSync('rustc', ['--print', 'sysroot'], { encoding: 'utf8' });
+const rustTarget = rustHost.stdout?.match(/^host: (.*)$/m)?.[1];
+const hasDevLld = process.platform === 'linux' && /^(aarch64|x86_64)-unknown-linux-gnu$/.test(rustTarget ?? '')
+  && existsSync(path.join(rustSysroot.stdout?.trim() ?? '', 'lib/rustlib', rustTarget, 'bin/gcc-ld/ld.lld'));
+
+test('opt-in native profile preserves exact selection and zero-test/failure guards', { skip: !hasDevLld }, () => {
+  const args = ['--package', 'hoops-core', '--target', 'on_ball_policies', 'my_test', '--', '--exact'];
+  const r = runFast(args, { stdout: pass, fastDev: '1' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.argv.slice(0, 5), ['--config', 'profile.dev.debug="line-tables-only"', '--config', r.argv[3], 'test']);
+  assert.match(r.argv[3], /^target\.(aarch64|x86_64)-unknown-linux-gnu\.rustflags=/);
+  assert.deepEqual(r.argv.slice(5), ['--locked', '--package', 'hoops-core', '--package', 'hoops-audit', '--package', 'hoops-server', '--test', 'on_ball_policies', 'my_test', '--', '--exact']);
+  assert.equal(runFast(args, { stdout: '', fastDev: '1' }).status, 1);
+  assert.equal(runFast(args, { stdout: 'compile error\n', code: 101, fastDev: '1' }).status, 101);
+  assert.equal(runFast(args, { stdout: pass, fastDev: 'yes' }).status, 2);
 });
 
 test('fast runner rejects malformed or summary-hiding arguments', () => {

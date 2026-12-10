@@ -64,6 +64,11 @@ pub(super) struct DiffArgs {
     input: PathBuf,
     #[arg(long, default_value_t = 0)]
     possession: usize,
+    /// Compare every physical slice of the archive from one load. A slice whose
+    /// counterfactual cannot be compared is reported in place; the exit status is 3
+    /// when any slice was unavailable and 2 when the archive itself cannot be read.
+    #[arg(long, conflicts_with = "possession")]
+    all_slices: bool,
     #[arg(long)]
     policy: Option<PathBuf>,
     #[arg(long = "left", value_parser = parse_override)]
@@ -133,6 +138,20 @@ pub(super) fn report(result: Result<Value>) {
             eprintln!("slice command: {error}");
             std::process::exit(2);
         }
+    }
+}
+
+/// A finished `slice-diff` keeps its full report on stdout even when some slices
+/// could not be compared; only that partial outcome uses a distinct exit status.
+pub(super) fn report_diff(result: Result<(Value, usize)>) {
+    match result {
+        Ok((value, unavailable)) => {
+            println!("{value}");
+            if unavailable > 0 {
+                std::process::exit(3);
+            }
+        }
+        Err(error) => report(Err(error)),
     }
 }
 
@@ -410,16 +429,69 @@ pub(super) fn replay(args: ReplayArgs) -> Result<Value> {
     )
 }
 
-pub(super) fn diff(args: DiffArgs) -> Result<Value> {
+/// Returns the comparison and the number of slices that could not be compared.
+pub(super) fn diff(args: DiffArgs) -> Result<(Value, usize)> {
     let a = load(&args.input)?;
-    let index = args.possession;
-    let start = a.boundaries.get(index).ok_or("slice index out of range")?;
+    if args.all_slices {
+        return diff_all(&a, args.policy.as_deref(), &args.left, &args.right);
+    }
+    compare_slice(
+        &a,
+        args.possession,
+        args.policy.as_deref(),
+        &args.left,
+        &args.right,
+    )
+    .map(|value| (value, 0))
+}
+
+/// Every physical slice from one loaded archive. A slice whose counterfactual cannot
+/// run to its recorded boundary (for example an unrecorded PostWhistle input after an
+/// override) is reported in place with the same message a single comparison would
+/// exit with, so a scan never hides it and never aborts the remaining slices.
+fn diff_all(
+    archive: &SliceArchive,
+    profile: Option<&Path>,
+    left: &[SlicePolicyOverride],
+    right: &[SlicePolicyOverride],
+) -> Result<(Value, usize)> {
+    let mut slices = Vec::with_capacity(archive.slices.len());
+    let mut unavailable = 0usize;
+    for index in 0..archive.slices.len() {
+        match compare_slice(archive, index, profile, left, right) {
+            Ok(value) => slices.push(value),
+            Err(error) => {
+                unavailable += 1;
+                slices.push(json!({ "slice": index, "unavailable": error.to_string() }));
+            }
+        }
+    }
+    Ok((
+        json!({ "slices": slices, "compared": archive.slices.len() - unavailable, "unavailable": unavailable }),
+        unavailable,
+    ))
+}
+
+/// One comparison shared by the single-slice and batch entry points, so both report
+/// identical fields for the same slice. The left side runs first; if it cannot be
+/// replayed, the right side is not run.
+fn compare_slice(
+    archive: &SliceArchive,
+    index: usize,
+    profile: Option<&Path>,
+    left: &[SlicePolicyOverride],
+    right: &[SlicePolicyOverride],
+) -> Result<Value> {
+    let start = archive
+        .boundaries
+        .get(index)
+        .ok_or("slice index out of range")?;
     let run = |label, overrides| {
-        replay_segment(&a, index, start, args.policy.as_deref(), overrides)
+        replay_segment(archive, index, start, profile, overrides)
             .map_err(|e| format!("{label} slice {index}, comparison unavailable: {e}"))
     };
-    let left = run("left", &args.left)?;
-    let right = run("right", &args.right)?;
+    let left = run("left", left)?;
+    let right = run("right", right)?;
     let first_difference = left
         .outputs
         .hashes
@@ -435,7 +507,7 @@ pub(super) fn diff(args: DiffArgs) -> Result<Value> {
                 .map(|h| h.0)
         });
     Ok(
-        json!({ "slice": index, "seed": a.init_spec.seed, "start_checkpoint_sha256": hex::encode(start.checkpoint.boundary_hash()),
+        json!({ "slice": index, "seed": archive.init_spec.seed, "start_checkpoint_sha256": hex::encode(start.checkpoint.boundary_hash()),
         "same_output": slice_output_sha256(&left) == slice_output_sha256(&right),
         "first_hash_difference_tick": first_difference, "left": summary(&left), "right": summary(&right) }),
     )

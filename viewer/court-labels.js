@@ -1,7 +1,7 @@
 const offsets = [
-  (w, h, r, d) => [-w / 2, r + 3 * d],
+  (w, _h, r, d) => [-w / 2, r + 3 * d],
   (w, h, r, d) => [-w / 2, -r - h - 5 * d],
-  (w, h, r, d) => [r + 4 * d, -h / 2],
+  (_w, h, r, d) => [r + 4 * d, -h / 2],
   (w, h, r, d) => [-r - w - 4 * d, -h / 2],
   (w, h, r, d) => [-w / 2, r + h + 7 * d],
   (w, h, r, d) => [-w / 2, -r - h * 2 - 9 * d],
@@ -88,6 +88,33 @@ export function measureCourtLabel(ctx, text, font, dpr) {
   const descent = Math.max(m.actualBoundingBoxDescent || 0, m.fontBoundingBoxDescent || 0);
   return { text, font, w: Math.ceil(left + right + 8 * dpr), h: Math.ceil(ascent + descent + 4 * dpr),
     insetX: left + 4 * dpr, baseline: ascent + 2 * dpr };
+}
+
+// Immutable font metrics are shared across frames but never across contexts.
+// Nested maps avoid serializing keys on the render path; insertion-order eviction
+// bounds memory, and the renderer clears the cache after font changes.
+export function createCourtLabelMeasurer(ctx, capacity = 512) {
+  let fonts = new Map();
+  let count = 0;
+  return {
+    measure(text, font, dpr) {
+      let byDpr = fonts.get(font);
+      let byText = byDpr?.get(dpr);
+      const found = byText?.get(text);
+      if (found) return found;
+      const result = measureCourtLabel(ctx, text, font, dpr);
+      if (capacity <= 0) return result;
+      // A wholesale reset is bounded and avoids per-frame LRU churn. A miss
+      // recomputes exactly the same metrics, so eviction cannot change output.
+      if (count >= capacity) { fonts = new Map(); count = 0; byDpr = null; byText = null; }
+      if (!byDpr) { byDpr = new Map(); fonts.set(font, byDpr); }
+      if (!byText) { byText = new Map(); byDpr.set(dpr, byText); }
+      byText.set(text, result);
+      count += 1;
+      return result;
+    },
+    clear() { fonts.clear(); count = 0; },
+  };
 }
 
 export function drawCourtLabel(ctx, label) {

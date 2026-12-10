@@ -70,6 +70,13 @@ enum Commands {
         out_htr: PathBuf,
         #[arg(long)]
         out_spec: Option<PathBuf>,
+        /// Also write an `EngineCheckpointSnapshotV2` after construction and whenever
+        /// the engine's `sim_tick` reaches a multiple of N, i.e. the state right before
+        /// that tick runs (plus an `anchors.json` manifest), for sharded WASM verification.
+        #[arg(long, requires = "out_checkpoints")]
+        checkpoint_every: Option<u32>,
+        #[arg(long)]
+        out_checkpoints: Option<PathBuf>,
     },
     /// Binary-search two HTR1 files for first diverged tick
     Bisect {
@@ -148,7 +155,7 @@ fn main() {
     match cli.cmd {
         Commands::SliceExport(args) => slice_cli::report(slice_cli::export(args, &cli.configs_dir)),
         Commands::SliceReplay(args) => slice_cli::report(slice_cli::replay(args)),
-        Commands::SliceDiff(args) => slice_cli::report(slice_cli::diff(args)),
+        Commands::SliceDiff(args) => slice_cli::report_diff(slice_cli::diff(args)),
         Commands::VerifyChain(args) => slice_cli::report(slice_cli::verify(args)),
         Commands::Bisect { a, b } => {
             let ba = fs::read(&a).expect("failed to read -a HTR1");
@@ -290,6 +297,8 @@ fn main() {
             require_finished,
             out_htr,
             out_spec,
+            out_checkpoints,
+            checkpoint_every,
         } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
             let spec = bundle
@@ -299,8 +308,35 @@ fn main() {
             let mut sink = VecSimSink::default();
             let mut eng = SimulationEngine::new(&spec, &mut sink).expect("init engine");
             let mut cmds = Vec::new();
+            let every = checkpoint_every.map(|n| n.max(1));
+            let mut anchors = Vec::new();
+            let checkpoint =
+                |eng: &SimulationEngine, tick: u32, anchors: &mut Vec<serde_json::Value>| {
+                    let Some(dir) = &out_checkpoints else { return };
+                    let bytes = eng.capture_checkpoint_snapshot().to_canonical_le_bytes();
+                    let file = format!("{tick:06}.ckpt");
+                    fs::write(dir.join(&file), &bytes).expect("write checkpoint");
+                    anchors.push(serde_json::json!({
+                        "tick": tick,
+                        "next_ingress_seq": eng.state.next_ingress_seq,
+                        "file": file,
+                        "bytes": bytes.len(),
+                        "sha256": hex::encode(sha256_bytes(&bytes)),
+                    }));
+                };
+            if let Some(dir) = &out_checkpoints {
+                fs::create_dir_all(dir).expect("create checkpoint directory");
+            }
+            // Construction already ran Stage 8 for tick 0, so this anchor is the
+            // state before tick 1: label it with the engine's actual sim_tick.
+            if every.is_some() {
+                checkpoint(&eng, eng.state.sim_tick, &mut anchors);
+            }
             for _ in 0..ticks {
                 let st = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
+                if every.is_some_and(|n| eng.state.sim_tick.is_multiple_of(n)) {
+                    checkpoint(&eng, eng.state.sim_tick, &mut anchors);
+                }
                 if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
                     break;
                 }
@@ -342,6 +378,21 @@ fn main() {
                     .collect(),
             };
             fs::write(&out_htr, htr.to_bytes()).expect("write htr");
+            if let Some(dir) = &out_checkpoints {
+                let manifest = serde_json::json!({
+                    "format": "hoops-trace-anchors-v1",
+                    "rule": rule, "home": home, "away": away, "seed": seed,
+                    "init_spec_sha256": hex::encode(htr.init_spec_sha256),
+                    "tick_count": htr.tick_count,
+                    "checkpoint_every": every,
+                    "anchors": anchors,
+                });
+                fs::write(
+                    dir.join("anchors.json"),
+                    serde_json::to_vec_pretty(&manifest).unwrap(),
+                )
+                .expect("write anchors manifest");
+            }
             println!(
                 "{{\"records\":{},\"final_rolling_hash\":\"{}\"}}",
                 htr.records.len(),

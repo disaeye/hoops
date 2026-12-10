@@ -114,8 +114,8 @@ assert.ok(archDoc.includes('0..=3'), 'docs/ARCHITECTURE.md must document base_sc
 
 // 4. Frozen wire constants & WASM exports -> docs/WIRE_PROTOCOL.md
 const wireDoc = readText('docs/WIRE_PROTOCOL.md');
-const tunablesRs = readText('crates/hoops-core/src/tunables.rs');
-const enumsRs = readText('crates/hoops-core/src/enums.rs');
+const tunablesRs = readText('crates/hoops-spec/src/tunables.rs');
+const enumsRs = readText('crates/hoops-spec/src/enums.rs');
 const framesRs = readText('crates/hoops-core/src/wire_schema_v1/frames.rs');
 const sidecarRs = readText('crates/hoops-core/src/wire_schema_v1/sidecar.rs');
 const wasmAbiRs = readText('crates/hoops-core/src/wasm_abi.rs');
@@ -135,7 +135,13 @@ const sidecarBytes = matchConst(sidecarRs, /pub const SELF_COACH_SIDECAR_BYTES:\
 const ruleCount = matchConst(enumsRs, /impl RuleCode[\s\S]*?pub const COUNT:\s*usize\s*=\s*(\d+);/, 'RuleCode::COUNT');
 const rejectCount = matchConst(enumsRs, /impl CommandRejectReason[\s\S]*?pub const COUNT:\s*usize\s*=\s*(\d+);/, 'CommandRejectReason::COUNT');
 const abortCount = matchConst(enumsRs, /impl CommandAbortReason[\s\S]*?pub const COUNT:\s*usize\s*=\s*(\d+);/, 'CommandAbortReason::COUNT');
-const wasmExports = wasmAbiRs.match(/pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([a-zA-Z0-9_]+)/g) || [];
+// Only the frozen production export set is documented; exports gated behind an
+// optional feature (the companion verifier) are excluded from the count.
+const productionAbiRs = wasmAbiRs.replace(
+  /#\[cfg\(feature = "[^"]+"\)\]\s*#\[no_mangle\]\s*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+[a-zA-Z0-9_]+/g,
+  '',
+);
+const wasmExports = productionAbiRs.match(/pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([a-zA-Z0-9_]+)/g) || [];
 
 for (const [token, desc] of [
   [`WIRE_V2 = ${wireV2}`, 'WIRE_V2'],

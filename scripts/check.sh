@@ -2,8 +2,6 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-target=${CARGO_TARGET_DIR:-target}
-out="$target/verify"
 guard=(bash scripts/target_guard.sh)
 # Refuse expensive work before compilation; a post-check catches outputs created by this run.
 "${guard[@]}" check
@@ -32,20 +30,11 @@ case "${1:-}" in
   wasm)
     cargo build --locked --release -p hoops-cli
     cargo build --locked --release -p hoops-core --target wasm32-unknown-unknown
-    mkdir -p "$out/wasm"
-    for matchup in nba:42 fiba:7; do
-      rule=${matchup%:*}
-      seed=${matchup#*:}
-      spec="$out/wasm/$rule.spec.bin"
-      htr="$out/wasm/$rule.native.htr"
-      "$target/release/hoops-cli" trace-hashes --rule "$rule" --seed "$seed" \
-        --ticks 200000 --require-finished --out-spec "$spec" --out-htr "$htr"
-      node scripts/verify_wasm.mjs "$spec" "$htr" --require-finished \
-        --wasm "$target/wasm32-unknown-unknown/release/hoops_core.wasm"
-    done
+    bash scripts/verify_wasm_matches.sh
     ;;
   browser)
     cargo build --locked --release -p hoops-server
+    node scripts/test_dev_local.mjs
     npm run test:browser
     ;;
   perf)

@@ -129,11 +129,14 @@ try {
   const awayItems = await loc('#narrative-list .narrative-jump').allTextContents();
   assert(awayItems.length > 0 && awayItems.every((t) => t.includes('客队')), 'away-related segments only');
   await loc('#narr-filter').selectOption('all');
-  const jumpTarget = await loc('#narrative-list .narrative-jump').nth(300).textContent();
+  const jump = loc('#narrative-list .narrative-jump').nth(300);
+  const jumpTarget = await jump.textContent();
   const startTick = Number(/拍 (\d+)–/.exec(jumpTarget)?.[1] ?? -1);
-  assert(startTick > 0, jumpTarget);
-  await loc('#narrative-list .narrative-jump').nth(300).click();
-  await page.waitForFunction((t) => Number(document.querySelector('#sb-tick').textContent) >= t, startTick, { timeout: 15_000 });
+  const beforeJump = await currentTick();
+  assert(startTick > 0 && startTick < beforeJump, `expected a backward jump from ${beforeJump}: ${jumpTarget}`);
+  await jump.click();
+  // The old (later) tick can stay visible until the archive window loads.
+  await page.waitForFunction((t) => Number(document.querySelector('#sb-tick').textContent) === t, startTick, { timeout: 15_000 });
   assert.equal(await currentTick(), startTick, 'narrative jump lands on the segment start');
 
   // Bookmarks: add the current tick, reload persistence, then remove.

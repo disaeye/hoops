@@ -68,6 +68,15 @@ if (( $# )); then
   cargo_args+=(-- "$@")
 fi
 
+# The opt-in fast native profile keeps the same target selection, filter and
+# zero-test guard; it does not replace the normal release/CI checks.
+cargo_cmd=(cargo)
+case "${HOOPS_FAST_DEV:-0}" in
+  0) ;;
+  1) cargo_cmd=(bash scripts/cargo_dev.sh) ;;
+  *) echo 'HOOPS_FAST_DEV must be 0 or 1' >&2; exit 2 ;;
+esac
+
 # Keep libtest's summary in its stable human-readable form for the zero-test guard.
 export RUST_TEST_FORMAT=pretty
 printf '%s\n' 'Fast feedback: Cargo test/dev profile; not a release, WASM, browser or full-workspace gate.' >&2
@@ -78,7 +87,7 @@ printf '%s\n' 'First builds, changed dependencies, full-game tests and contended
 output=$(mktemp "${TMPDIR:-/tmp}/hoops-fast.XXXXXXXX")
 trap 'rm -f -- "$output"' EXIT
 set +e
-cargo "${cargo_args[@]}" 2>&1 | tee "$output"
+"${cargo_cmd[@]}" "${cargo_args[@]}" 2>&1 | tee "$output"
 statuses=("${PIPESTATUS[@]}")
 set -e
 if (( statuses[0] != 0 )); then

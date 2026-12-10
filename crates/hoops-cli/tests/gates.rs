@@ -235,6 +235,116 @@ fn slice_tools_export_replay_compare_and_diagnose_a_bad_digest() {
 }
 
 #[test]
+fn slice_diff_all_slices_reports_what_single_comparisons_report() {
+    fn json(output: &Output) -> serde_json::Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    let dir = Scratch::new();
+    let all = dir.0.join("short.hpsx");
+    let all = all.to_str().unwrap();
+    let count = json(&cli(&["slice-export", "--out", all, "--forfeit-at", "600"]))["slices"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(count >= 2, "the scan needs several recorded slices");
+
+    let single = |possession: usize, right: &str| {
+        cli(&[
+            "slice-diff",
+            "--input",
+            all,
+            "--possession",
+            &possession.to_string(),
+            "--right",
+            right,
+        ])
+    };
+    let scan = |right: &str| {
+        cli(&[
+            "slice-diff",
+            "--input",
+            all,
+            "--all-slices",
+            "--right",
+            right,
+        ])
+    };
+
+    // The identity comparison completes every slice and the exit status stays 0.
+    let identity = scan("home:OnBallAction:heuristic_v1");
+    let identity_report = json(&identity);
+    assert_eq!(identity_report["slices"].as_array().unwrap().len(), count);
+    assert_eq!(identity_report["unavailable"], 0);
+    assert_eq!(identity_report["compared"], count);
+    assert!(identity_report["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["same_output"] == true));
+
+    // Every slice of a batch equals the single comparison of that slice, and a slice
+    // a single run refuses is reported with the message that run exits with.
+    for right in [
+        "home:OnBallAction:heuristic_v1",
+        "home:OnBallAction:home_shoot_first",
+    ] {
+        let batch = scan(right);
+        let report =
+            serde_json::from_slice::<serde_json::Value>(&batch.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "{error}: exit {:?}, {}",
+                    batch.status.code(),
+                    String::from_utf8_lossy(&batch.stderr)
+                )
+            });
+        let items = report["slices"].as_array().unwrap();
+        assert_eq!(items.len(), count);
+        let mut unavailable = 0usize;
+        for (index, item) in items.iter().enumerate() {
+            assert_eq!(item["slice"], index);
+            let one = single(index, right);
+            if let Some(message) = item.get("unavailable") {
+                unavailable += 1;
+                assert_eq!(one.status.code(), Some(2));
+                assert_eq!(
+                    String::from_utf8_lossy(&one.stderr),
+                    format!("slice command: {}\n", message.as_str().unwrap())
+                );
+                assert!(message.as_str().unwrap().contains("comparison unavailable"));
+            } else {
+                assert_eq!(item, &json(&one), "slice {index} with {right}");
+            }
+        }
+        assert_eq!(report["unavailable"], unavailable);
+        assert_eq!(report["compared"], count - unavailable);
+        assert_eq!(
+            batch.status.code(),
+            if unavailable == 0 { Some(0) } else { Some(3) },
+            "{right}"
+        );
+    }
+
+    // An explicit slice and the full scan are mutually exclusive.
+    let conflict = cli(&[
+        "slice-diff",
+        "--input",
+        all,
+        "--all-slices",
+        "--possession",
+        "1",
+        "--right",
+        "home:OnBallAction:heuristic_v1",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(conflict.stdout.is_empty());
+}
+
+#[test]
 fn lint_strict_mode_fails_on_a_clean_but_truncated_match() {
     let prefix = cli(&["lint", "--max-ticks", "2"]);
     assert!(prefix.status.success(), "{prefix:?}");

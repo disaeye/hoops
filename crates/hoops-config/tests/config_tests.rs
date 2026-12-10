@@ -383,8 +383,7 @@ impl SimSink for FullGameChecks {
 #[test]
 fn full_games_count_minutes_once_and_replace_disqualified_players() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
-    let mut forced_substitutions = 0;
-    for (rule, seed) in [
+    let cases = [
         ("nba", 42_u64),
         ("fiba", 1),
         ("fiba", 2),
@@ -398,51 +397,87 @@ fn full_games_count_minutes_once_and_replace_disqualified_players() {
         ("fiba", 10),
         ("fiba", 11),
         ("fiba", 12),
-    ] {
-        let spec = bundle
-            .build_match_init_spec(
-                rule,
-                "boston_five_out",
-                "twin_towers_grit",
-                seed,
-                StateHashMode::Disabled,
-            )
-            .unwrap();
-        let mut sink = FullGameChecks::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        let mut commands = Vec::new();
-        let end = loop {
-            commands.clear();
-            let step = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            if !matches!(step, StepStatus::TickCompleted { .. }) {
-                break step;
+    ];
+    // Only immutable configuration is shared; every game retains its own spec,
+    // engine and observer. Join every worker even when an assertion panics.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    let forced_substitutions = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                let bundle = &bundle;
+                let cases = &cases;
+                scope.spawn(move || {
+                    cases
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| i % workers == worker)
+                        .map(|(_, &(rule, seed))| check_full_game(bundle, rule, seed))
+                        .sum::<u32>()
+                })
+            })
+            .collect();
+        let mut forced = 0u32;
+        let mut first_panic = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(count) => forced += count,
+                Err(error) if first_panic.is_none() => first_panic = Some(error),
+                Err(_) => {}
             }
-        };
-        assert!(
-            matches!(end, StepStatus::Finished { .. }),
-            "{rule}: {end:?}"
-        );
-        assert_eq!(
-            engine.state.end_reason,
-            Some(GameEndReason::Normal),
-            "{rule}"
-        );
-        let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
-        let ot_ds = u32::from(engine.state.quarter.saturating_sub(4))
-            * u32::from(spec.ruleset.clocks.ot_sec)
-            * 10;
-        let expected = (period_ds + ot_ds) * 5;
-        assert_eq!(sink.final_minutes_ds, Some([expected; 2]), "{rule}");
-        for team in 0..2 {
-            assert_eq!(
-                sink.frame_minutes_ds[team].saturating_add_signed(sink.clock_adjustments_ds[team]),
-                expected,
-                "{rule} team {team}"
-            );
         }
-        forced_substitutions += sink.forced_substitutions;
-    }
+        if let Some(error) = first_panic {
+            std::panic::resume_unwind(error);
+        }
+        forced
+    });
     assert!(forced_substitutions > 0);
+}
+
+fn check_full_game(bundle: &ConfigBundle, rule: &str, seed: u64) -> u32 {
+    let spec = bundle
+        .build_match_init_spec(
+            rule,
+            "boston_five_out",
+            "twin_towers_grit",
+            seed,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    let mut sink = FullGameChecks::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut commands = Vec::new();
+    let end = loop {
+        commands.clear();
+        let step = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
+        if !matches!(step, StepStatus::TickCompleted { .. }) {
+            break step;
+        }
+    };
+    assert!(
+        matches!(end, StepStatus::Finished { .. }),
+        "{rule}: {end:?}"
+    );
+    assert_eq!(
+        engine.state.end_reason,
+        Some(GameEndReason::Normal),
+        "{rule}"
+    );
+    let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
+    let ot_ds = u32::from(engine.state.quarter.saturating_sub(4))
+        * u32::from(spec.ruleset.clocks.ot_sec)
+        * 10;
+    let expected = (period_ds + ot_ds) * 5;
+    assert_eq!(sink.final_minutes_ds, Some([expected; 2]), "{rule}");
+    for team in 0..2 {
+        assert_eq!(
+            sink.frame_minutes_ds[team].saturating_add_signed(sink.clock_adjustments_ds[team]),
+            expected,
+            "{rule} team {team}"
+        );
+    }
+    sink.forced_substitutions
 }
 
 /// Overtime is a real period: a regulation tie at the buzzer must lead to an

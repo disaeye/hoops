@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { continuousTrack, drawCourtLabel, measureCourtLabel, placeCourtLabels } from '../viewer/court-labels.js';
+import { continuousTrack, createCourtLabelMeasurer, drawCourtLabel, measureCourtLabel, placeCourtLabels } from '../viewer/court-labels.js';
 
 const bounds = { w: 390, h: 210, dpr: 1 };
 const variant = (text, w, h = 16) => ({ text, w, h });
@@ -47,6 +47,28 @@ test('trails stop at gaps, inactive slots, and substitutions even if the same pl
   assert.deepEqual(continuousTrack(history.slice(0, 4), 0, 0, 23).map(p => p.x_mm), [22, 23]);
   assert.deepEqual(continuousTrack(history, 0, 0, 28).map(p => p.x_mm), [27, 28]);
   assert.deepEqual(continuousTrack([...history, f(29, 255)], 0, 0, 29), []);
+});
+
+test('bounded font metric cache matches direct measurement and invalidates', () => {
+  let calls = 0;
+  let width = 20;
+  const ctx = { save() {}, restore() {}, measureText() { calls += 1; return { width }; } };
+  const cache = createCourtLabelMeasurer(ctx, 2);
+  const direct = measureCourtLabel(ctx, 'A', '12px sans-serif', 1);
+  assert.deepEqual(cache.measure('A', '12px sans-serif', 1), direct);
+  assert.deepEqual(cache.measure('A', '12px sans-serif', 1), direct);
+  assert.equal(calls, 2);
+  cache.measure('A', '12px sans-serif', 2);
+  cache.measure('B', '12px sans-serif', 1);
+  cache.measure('A', '12px sans-serif', 1);
+  assert.equal(calls, 5, 'DPR is a key and bounded eviction remeasures');
+  width = 40;
+  cache.clear();
+  assert.equal(cache.measure('A', '12px sans-serif', 1).w, 48);
+  const disabled = createCourtLabelMeasurer(ctx, 0);
+  disabled.measure('A', '12px sans-serif', 1);
+  disabled.measure('A', '12px sans-serif', 1);
+  assert.equal(calls, 8);
 });
 
 test('measured glyph extents fit the pill, regardless of the preceding Canvas alignment', () => {

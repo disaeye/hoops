@@ -1,6 +1,6 @@
 import { courtGeometry, drawCourt } from './court.js';
 import { COVERAGE_LABELS, DECISION_LABELS } from './codec.js';
-import { continuousTrack, drawCourtLabel, measureCourtLabel, placeCourtLabels } from './court-labels.js';
+import { continuousTrack, createCourtLabelMeasurer, drawCourtLabel, placeCourtLabels } from './court-labels.js';
 import { ballTrailFor, playerLift, projectBall, sampleBall } from './motion-projection.js';
 import { activeDefenseLabel } from './defense-labels.js';
 import { displayPlayerName } from './display-name.js';
@@ -49,6 +49,9 @@ export class CourtRenderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
+    this.labelMeasurer = createCourtLabelMeasurer(this.ctx);
+    document.fonts?.addEventListener('loadingdone', () => this.labelMeasurer.clear());
+    document.fonts?.addEventListener('loadingerror', () => this.labelMeasurer.clear());
     this.floor = document.createElement('canvas');
     this.court = null;
     this.header = null;
@@ -275,7 +278,7 @@ export class CourtRenderer {
       && previous.game_phase === baseFrame.game_phase;
     const queueLabel = (id, x, y, r, priority, color, texts, size) => {
       const font = `600 ${size}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-      const variants = [...new Set(texts.filter(Boolean))].map((text) => measureCourtLabel(ctx, text, font, dpr));
+      const variants = [...new Set(texts.filter(Boolean))].map((text) => this.labelMeasurer.measure(text, font, dpr));
       if (variants.length) pendingLabels.push({ id, x, y, r, priority, color, variants });
     };
     for (const item of interpPlayers) {
