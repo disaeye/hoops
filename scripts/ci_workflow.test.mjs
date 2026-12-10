@@ -53,5 +53,7 @@ test('evidence and caches are configured without weakening the gates', () => {
   assert.match(cache, /key: \$\{\{ matrix\.gate \}\}/);
   assert.match(cache, /save-if: \$\{\{ github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' \}\}/);
   assert.match(cache, /cache-on-failure: true/);
-  assert.match(cache, /cache-workspace-crates: true/);
+  // Measured on hosted runners (run 48462987203): cargo rebuilds path crates
+  // after checkout regardless of the cache, so caching them only grows the cache.
+  assert.doesNotMatch(cache, /cache-workspace-crates:\s*true/);
 });

@@ -78,10 +78,12 @@ jobs:
         with:
           key: ${{ matrix.gate }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          # A red gate still leaves reusable artifacts for the next run; workspace
-          # crates are cached so hoops-core is not rebuilt from scratch per job.
+          # A red gate still leaves reusable artifacts for the next run. Workspace
+          # crates are deliberately not cached: on hosted runners cargo rebuilds
+          # path crates after checkout (source mtimes are newer than the restored
+          # dep-info), so run 48462987203 attempt 2 recompiled them despite a full
+          # cache hit and only the cache grew. See docs/PERFORMANCE_PLAN.md (P1b CI).
           cache-on-failure: true
-          cache-workspace-crates: true
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: matrix.gate != 'rust'
         with:
