@@ -848,6 +848,67 @@ fn test_soa_zstd_v2_sidecar_chunks_round_trip_and_v1_stays_unchanged() {
         part.sidecars.iter().filter(|(s, _)| *s == 1).count()
     );
 
+    // A first v1 chunk is not evidence that the archive has no sidecars.
+    let mixed_sidecars: Vec<_> = sink
+        .self_coach_frames
+        .iter()
+        .copied()
+        .filter(|(_, sc)| sc.tick >= 600)
+        .collect();
+    let mixed = encode_soa_zstd_archive_with_coach_sidecars(
+        &hdr,
+        &sink.public_frames,
+        &sink.events,
+        &mixed_sidecars,
+        3,
+    )
+    .unwrap();
+    let (_, mixed_seek, footer) = parse_seek_index(&mixed).unwrap();
+    assert_eq!(mixed_seek.len(), 2);
+    for (entry, version) in mixed_seek.iter().zip([LEGACY_CHUNK_VERSION, CHUNK_VERSION]) {
+        let offset = entry.file_offset as usize;
+        assert_eq!(&mixed[offset + 4..offset + 6], &version.to_le_bytes());
+    }
+    let public = project_soa_archive(mixed.clone(), ArchiveSidecars::None).unwrap();
+    assert_eq!(
+        public, v1,
+        "retain the exact public payload and relocate its seek footer"
+    );
+    for (policy, side) in [(ArchiveSidecars::Home, 0), (ArchiveSidecars::Away, 1)] {
+        let projected = project_soa_archive(mixed.clone(), policy).unwrap();
+        let dec = decode_soa_zstd_archive(&projected).unwrap();
+        assert_eq!(dec.header, hdr);
+        assert_eq!(dec.frames, sink.public_frames);
+        assert_eq!(dec.events, sink.events);
+        assert_eq!(
+            dec.sidecars,
+            mixed_sidecars
+                .iter()
+                .copied()
+                .filter(|(s, _)| *s == side)
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        project_soa_archive(mixed.clone(), ArchiveSidecars::All).unwrap(),
+        mixed
+    );
+    // Invalid seek count, extent, range or payload must not return an unfiltered file.
+    for (offset, value) in [
+        (footer + 4, 255),
+        (footer + 8, 1),
+        (footer + 8 + 22, 0),
+        (mixed_seek[1].file_offset as usize + 24, 0),
+    ] {
+        let mut broken = mixed.clone();
+        assert_ne!(broken[offset], value);
+        broken[offset] = value;
+        assert!(
+            project_soa_archive(broken, ArchiveSidecars::None).is_err(),
+            "accepted corruption at {offset}"
+        );
+    }
+
     // A truncated sidecar payload is rejected rather than silently dropped.
     let mut cut = v2.clone();
     cut.truncate(v2.len() - 40);

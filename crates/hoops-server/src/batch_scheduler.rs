@@ -1,16 +1,18 @@
 use std::sync::Arc;
 
 use hoops_core::{
-    step_with_batch_ai, EngineCursor, GameRecordEventV1, MatchInitSpecV2, ReplayManifest,
-    ReplayVerificationV1, SimulationEngine, StepStatus, VecSimSink,
+    GameRecordEventV1, MatchInitSpecV2, ReplayManifest, ReplayVerificationV1, VecSimSink,
 };
 use hoops_output::{
-    encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, HReplayContainer, Hps1Header,
-    LiveBoxScoreState, PbpZhContext, StreamVisibility,
+    encode_soa_zstd_archive_with_coach_sidecars, HReplayContainer, Hps1Header, LiveBoxScoreState,
+    PbpZhContext, StreamVisibility,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::archive_store::{ArchiveStatus, ArchiveStore, MatchLifecycleState, MatchProgressUpdate};
+use crate::checkpoint_index::{
+    checkpoint_index_uri, run_full_trace_with_index, write_index_strict,
+};
 use crate::config::BATCH_POOL_HWM_BYTES;
 use crate::error::ApiError;
 use crate::live_actor::decode_raw_bundle_for_browser;
@@ -79,38 +81,39 @@ pub async fn run_batch_simulation(
     let sim_id_clone = sim_id.clone();
 
     let res = tokio::task::spawn_blocking(move || -> Result<BatchResultRecord, ApiError> {
-        let mut sink = VecSimSink::default();
-        let mut eng = SimulationEngine::new(&init_spec, &mut sink)
-            .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?;
-        let mut cmds = Vec::new();
-        for _ in 0..limit {
-            if matches!(eng.state.cursor, EngineCursor::GameFinished) {
-                break;
-            }
-            let st = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
-            if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
-                break;
-            }
-        }
+        // The run also captures the What-If checkpoint index while the engine is live.
+        let mut run = run_full_trace_with_index(&init_spec, limit)?;
+        let VecSimSink {
+            public_frames,
+            events,
+            debug_frames,
+            self_coach_frames,
+            hashes,
+            ..
+        } = &mut run.sink;
+        let eng_final_tick = run.final_tick;
+        let game_finished = run.finished;
 
         let header_pub = Hps1Header::from_init_spec(&init_spec, StreamVisibility::PublicOnly);
         let mut boxscore = LiveBoxScoreState::from_init_spec(&init_spec);
         let mut ev_idx = 0usize;
-        for f in &sink.public_frames {
+        for f in public_frames.iter() {
             boxscore.on_frame(f);
-            while ev_idx < sink.events.len() && sink.events[ev_idx].tick <= f.tick {
-                boxscore.apply_event(&sink.events[ev_idx]);
+            while ev_idx < events.len() && events[ev_idx].tick <= f.tick {
+                boxscore.apply_event(&events[ev_idx]);
                 ev_idx += 1;
             }
         }
-        while ev_idx < sink.events.len() {
-            boxscore.apply_event(&sink.events[ev_idx]);
+        while ev_idx < events.len() {
+            boxscore.apply_event(&events[ev_idx]);
             ev_idx += 1;
         }
 
-        let pf = &eng.last_public_frame;
-        let final_rh = hex::encode(eng.last_hashes.2);
-        let total_ticks = sink.public_frames.len() as u32;
+        let pf = public_frames
+            .last()
+            .ok_or_else(|| ApiError::internal("full trace produced no frames"))?;
+        let final_rh = hex::encode(run.final_rolling_hash);
+        let total_ticks = public_frames.len() as u32;
 
         if mode == BatchMode::FastBatch {
             // FastBatch: ZERO frames/events/replay artifacts persisted
@@ -143,30 +146,52 @@ pub async fn run_batch_simulation(
         let header_auth =
             Hps1Header::from_init_spec(&init_spec, StreamVisibility::AuthoritativeFull);
         let mut pbp_context = PbpZhContext::default();
-        let events_with_pbp: Vec<_> = sink
-            .events
+        let events_with_pbp: Vec<_> = events
             .iter()
             .map(|e| (e.clone(), pbp_context.render(&header_pub, e)))
             .collect();
 
         let zstd_arc = encode_soa_zstd_archive_with_coach_sidecars(
             &header_pub,
-            &sink.public_frames,
-            &sink.events,
-            &sink.self_coach_frames,
+            public_frames,
+            events,
+            self_coach_frames,
             3,
         )
         .map_err(|e| ApiError::internal(format!("encode archive: {e}")))?;
 
-        let raw_dbg_bundle = decode_raw_bundle_for_browser(
-            &header_auth,
-            &sink.public_frames,
-            Some(&sink.debug_frames),
-            &sink.events,
-        );
+        let raw_dbg_bundle =
+            decode_raw_bundle_for_browser(&header_auth, public_frames, Some(debug_frames), events);
+        let mut builder = run.builder;
+        // Hash the exact raw payload that the HPS1 wrapper carries; HDBG is persisted
+        // before its index so a failed bundle write cannot publish a successful match.
+        let hps_len = u32::from_le_bytes(
+            raw_dbg_bundle
+                .get(..4)
+                .ok_or_else(|| ApiError::internal("short HDBG bundle"))?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let hps_end = 4usize
+            .checked_add(hps_len)
+            .ok_or_else(|| ApiError::internal("HDBG offset overflow"))?;
+        let hps_bytes = raw_dbg_bundle
+            .get(4..hps_end)
+            .ok_or_else(|| ApiError::internal("short HDBG header"))?;
+        let hps = Hps1Header::from_bytes(hps_bytes)
+            .map_err(|e| ApiError::internal(format!("invalid HDBG HPS1 header: {e}")))?;
+        if hps != header_auth {
+            return Err(ApiError::internal(
+                "HDBG HPS1 header does not match the init spec",
+            ));
+        }
+        let raw_stream = raw_dbg_bundle
+            .get(hps_end..)
+            .ok_or_else(|| ApiError::internal("short HDBG raw stream"))?;
+        let raw_stream_sha256 = hoops_core::sha256_bytes(raw_stream);
+        builder.set_raw_stream_sha256(raw_stream_sha256);
 
-        let checkpoints: Vec<(u32, [u8; 32])> = sink
-            .hashes
+        let checkpoints: Vec<(u32, [u8; 32])> = hashes
             .iter()
             .filter(|&&(t, _, _, _)| t % 100 == 0)
             .map(|&(t, sh, _, _)| (t, sh))
@@ -175,12 +200,12 @@ pub async fn run_batch_simulation(
         let replay = HReplayContainer {
             manifest: ReplayManifest {
                 init_spec,
-                applied_commands: cmds,
-                verification: if matches!(eng.state.cursor, EngineCursor::GameFinished) {
+                applied_commands: std::mem::take(&mut run.commands),
+                verification: if game_finished {
                     Some(ReplayVerificationV1 {
                         state_hash_checkpoints: checkpoints,
-                        final_tick: eng.state.sim_tick,
-                        final_state_hash: eng.last_hashes.0,
+                        final_tick: eng_final_tick,
+                        final_state_hash: run.final_state_hash,
                     })
                 } else {
                     None
@@ -199,9 +224,13 @@ pub async fn run_batch_simulation(
         archive_store
             .write_atomic_artifact(&rep_uri, &replay_bytes)
             .map_err(|e| ApiError::insufficient_storage("ReplayWriteFailed", e.to_string()))?;
+        let index_uri = checkpoint_index_uri(&rep_uri, &replay.manifest)
+            .expect("replay uri ends with .hreplay");
+        let index = builder.finish(&replay.manifest);
         archive_store
             .write_atomic_artifact(&dbg_uri, &raw_dbg_bundle)
             .map_err(|e| ApiError::insufficient_storage("DebugWriteFailed", e.to_string()))?;
+        write_index_strict(&archive_store, &index_uri, &index)?;
 
         archive_store.update_progress(
             &sim_id_clone,
@@ -216,11 +245,15 @@ pub async fn run_batch_simulation(
                 lifecycle: MatchLifecycleState::Finished,
             },
         );
-        let _ =
-            archive_store.cas_publish_complete(&sim_id_clone, 1, art_uri, rep_uri, Some(dbg_uri));
-
-        // Free raw helper import warning cleanly
-        let _ = encode_raw_stream;
+        archive_store
+            .cas_publish_complete(&sim_id_clone, 1, art_uri, rep_uri, Some(dbg_uri))
+            .map_err(|e| {
+                ApiError::service_unavailable(
+                    "ArchivePublicationFailed",
+                    format!("publish archive: {e:?}"),
+                    None,
+                )
+            })?;
 
         Ok(BatchResultRecord {
             sim_id: sim_id_clone,

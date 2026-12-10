@@ -1,6 +1,8 @@
 pub mod archive_store;
 pub mod auth;
 pub mod batch_scheduler;
+pub mod checkpoint_index;
+pub mod clock;
 pub mod config;
 pub mod error;
 pub mod live_actor;

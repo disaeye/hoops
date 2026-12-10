@@ -7,9 +7,8 @@ pub const MAX_ACTIVE_BATCH_ENGINES: usize = 8;
 pub const MAX_WS_CONNECTIONS: usize = 256;
 pub const MAX_TRACKED_WAL_SIM_SLOTS: usize = 256;
 /// Finished batch runs (and promoted finished Live matches) kept in memory for the
-/// `/boxscore`, `/events` and `/narrative` handlers; once evicted (or if `batch_pool`
-/// declines retention), `/frames`, `/replay`, `/analytics` and `/whatif` remain available
-/// through the archive store while these three hot-cache handlers stop serving them.
+/// `/boxscore`, `/events` and `/narrative` handlers. Published matches fall back
+/// to the archive after eviction or if `batch_pool` declines retention.
 pub const MAX_RETAINED_BATCH_RESULTS: usize = 256;
 
 pub const BATCH_POOL_CAP_BYTES: usize = 192 * 1024 * 1024;
@@ -73,6 +72,10 @@ pub struct ServerConfig {
     /// Allow the unauthenticated demo-token endpoint and permissive CORS on non-loopback binds
     #[arg(long, default_value_t = false)]
     pub allow_demo_auth: bool,
+
+    /// On Unix, enable SIGHUP to validate and reload configs for future matches (loopback only)
+    #[arg(long, default_value_t = false)]
+    pub dev_reload: bool,
 }
 
 impl Default for ServerConfig {
@@ -84,6 +87,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("data/hoops-server"),
             jwt_secret: DEFAULT_DEV_JWT_SECRET.to_owned(),
             allow_demo_auth: false,
+            dev_reload: false,
         }
     }
 }

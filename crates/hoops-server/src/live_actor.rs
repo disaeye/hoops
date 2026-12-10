@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "live-trace")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hoops_core::{
     AnchoredCommand, CanonicalReader, CommandPhase, CommandRejectReason, CommandSide,
@@ -21,6 +23,7 @@ use crate::archive_store::{
     ArchiveStatus, ArchiveStore, FinalizeOriginPath, MatchLifecycleState, MatchProgressUpdate,
 };
 use crate::batch_scheduler::{BatchMode, BatchResultRecord};
+use crate::clock::{production_clock, ServiceClock};
 use crate::config::{
     FINALIZE_FLUSH_TIMEOUT_MS, LIVE_EVENT_LOG_BUF_BYTES, LIVE_PLAYER_CMD_BUF_BYTES,
     LIVE_SYSTEM_CMD_RESERVE_BYTES,
@@ -183,6 +186,18 @@ pub enum ActorControlMsg {
     GetSnapshotState {
         reply: oneshot::Sender<LiveSnapshotQuery>,
     },
+    /// Hot view for the live Viewer polls: the boxscore plus only the events after
+    /// `after_event_seq` (bounded by `limit`, at most 1,000) with the same partition
+    /// semantics as `GET /events`. No headers, tail frames or debug frames are cloned.
+    GetLiveView {
+        after_event_seq: u64,
+        limit: Option<usize>,
+        reply: oneshot::Sender<LiveViewQuery>,
+    },
+    #[cfg(any(test, feature = "test-clock"))]
+    GetTimerState {
+        reply: oneshot::Sender<(ServiceTimerState, u32)>,
+    },
     FenceLoseLease,
 }
 
@@ -196,6 +211,12 @@ pub struct LiveSnapshotQuery {
     pub tail_debug_frames: Vec<DebugOverlayFrameV1>,
     pub sealed_chunk_paths: Vec<(u32, u16, String)>,
     pub finished: bool,
+}
+
+/// Reply of [`ActorControlMsg::GetLiveView`].
+pub struct LiveViewQuery {
+    pub boxscore: LiveBoxScoreState,
+    pub events: Vec<(GameRecordEventV1, String)>,
 }
 
 #[derive(Clone)]
@@ -253,6 +274,37 @@ impl LiveMatchHandle {
             .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor dropped reply"))?
     }
 
+    /// Test-only barrier: returns after all earlier actor commands have completed.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub async fn timer_state_for_test(&self) -> Result<(ServiceTimerState, u32), ApiError> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(ActorControlMsg::GetTimerState { reply: tx })
+            .await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor has terminated"))?;
+        rx.await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor dropped reply"))
+    }
+
+    /// Boxscore plus the events after `after_event_seq`, without the full snapshot clone.
+    pub async fn query_live_view(
+        &self,
+        after_event_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<LiveViewQuery, ApiError> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(ActorControlMsg::GetLiveView {
+                after_event_seq,
+                limit,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor has terminated"))?;
+        rx.await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor dropped reply"))
+    }
+
     pub async fn query_state(&self) -> Result<LiveSnapshotQuery, ApiError> {
         let (tx, rx) = oneshot::channel();
         self.ctrl_tx
@@ -277,6 +329,19 @@ pub struct LiveMatchSpawnRequest {
 
 pub async fn spawn_live_match(
     req: LiveMatchSpawnRequest,
+) -> Result<
+    (
+        LiveMatchHandle,
+        tokio::task::JoinHandle<Option<BatchResultRecord>>,
+    ),
+    ApiError,
+> {
+    spawn_live_match_with_clock(req, production_clock()).await
+}
+
+pub(crate) async fn spawn_live_match_with_clock(
+    req: LiveMatchSpawnRequest,
+    clock: Arc<dyn ServiceClock>,
 ) -> Result<
     (
         LiveMatchHandle,
@@ -423,6 +488,7 @@ pub async fn spawn_live_match(
         pace_multiplier,
         init_spec: init_spec_arc,
         engine,
+        clock,
         header_pub,
         header_auth,
         boxscore,
@@ -456,6 +522,8 @@ pub async fn spawn_live_match(
         last_published_event_seq: cp0.durable_published_event_seq,
         finished: false,
         finished_record: None,
+        #[cfg(feature = "live-trace")]
+        trace: LiveTrace::from_env(),
     };
 
     // The actor task returns its terminal record on natural finish (None on abort or
@@ -474,6 +542,7 @@ struct LiveActor {
     pace_multiplier: u8,
     init_spec: Arc<MatchInitSpecV2>,
     engine: SimulationEngine,
+    clock: Arc<dyn ServiceClock>,
     header_pub: Hps1Header,
     header_auth: Hps1Header,
     boxscore: LiveBoxScoreState,
@@ -508,26 +577,82 @@ struct LiveActor {
     finished: bool,
     /// Terminal record handed back from `run` on natural finish (never on abort).
     finished_record: Option<BatchResultRecord>,
+    #[cfg(feature = "live-trace")]
+    trace: LiveTrace,
+}
+
+/// Opt-in per-frame stage trace (`HOOPS_LIVE_TRACE=1`): one JSON line on stderr per
+/// published frame with Unix-microsecond marks for the end of the engine step batch,
+/// the durable WAL acknowledgement and the broadcast enqueue. Probes join these marks
+/// with client arrival times by `(sim_id, tick)`. Off by default; no wire, ordering or
+/// durability change.
+#[cfg(feature = "live-trace")]
+#[derive(Default)]
+struct LiveTrace {
+    enabled: bool,
+    step_at_us: Option<u64>,
+    durable_at_us: Option<u64>,
+}
+
+#[cfg(feature = "live-trace")]
+impl LiveTrace {
+    fn from_env() -> Self {
+        Self {
+            enabled: std::env::var_os("HOOPS_LIVE_TRACE")
+                .is_some_and(|v| v != "0" && !v.is_empty()),
+            ..Default::default()
+        }
+    }
+
+    fn now_us() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64)
+    }
+
+    fn mark_step(&mut self) {
+        if self.enabled {
+            self.step_at_us = Some(Self::now_us());
+        }
+    }
+
+    fn mark_durable(&mut self) {
+        if self.enabled {
+            self.durable_at_us = Some(Self::now_us());
+        }
+    }
+
+    fn frame(&self, sim_id: &str, tick: u32) {
+        if self.enabled {
+            let now = Self::now_us();
+            eprintln!(
+                "{{\"sim\":\"{sim_id}\",\"tick\":{tick},\"step_us\":{},\"durable_us\":{},\"enqueue_us\":{now}}}",
+                self.step_at_us.unwrap_or(0),
+                self.durable_at_us.unwrap_or(0)
+            );
+        }
+    }
 }
 
 impl LiveActor {
     async fn run(mut self) -> Option<BatchResultRecord> {
+        let clock = Arc::clone(&self.clock);
+        // Keep production pacing on Tokio's monotonic interval. Only the explicit
+        // test clock uses a manually advanced deadline for stepping.
         let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        #[cfg(any(test, feature = "test-clock"))]
+        let manual_pacing = clock.manual_pacing();
+        #[cfg(not(any(test, feature = "test-clock")))]
+        let manual_pacing = false;
+        let mut next_manual_tick = clock.now_ms();
 
         loop {
             let playback_running = self.paused_at_wall_ms.is_none();
+            let timer = self.service_timer;
             let timer_sleep = async {
-                if self.service_timer.kind != ServiceTimerKind::None as u8
-                    && self.service_timer.deadline_wall_ms > 0
-                {
-                    let now = now_wall_ms();
-                    if now < self.service_timer.deadline_wall_ms {
-                        tokio::time::sleep(Duration::from_millis(
-                            self.service_timer.deadline_wall_ms - now,
-                        ))
-                        .await;
-                    }
+                if timer.kind != ServiceTimerKind::None as u8 && timer.deadline_wall_ms > 0 {
+                    clock.sleep_until(timer.deadline_wall_ms).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -558,6 +683,21 @@ impl LiveActor {
                                 finished: self.finished,
                             });
                         }
+                        Some(ActorControlMsg::GetLiveView {
+                            after_event_seq,
+                            limit,
+                            reply,
+                        }) => {
+                            let events = self.events_after(after_event_seq, limit);
+                            let _ = reply.send(LiveViewQuery {
+                                boxscore: self.boxscore.clone(),
+                                events,
+                            });
+                        }
+                        #[cfg(any(test, feature = "test-clock"))]
+                        Some(ActorControlMsg::GetTimerState { reply }) => {
+                            let _ = reply.send((self.service_timer, self.last_published_frame_tick));
+                        }
                         Some(ActorControlMsg::TransitionPhaseAToB {
                             from_tick,
                             after_event_seq,
@@ -575,6 +715,7 @@ impl LiveActor {
                             let result = self.set_playback_paused(paused);
                             if result.is_ok() && !paused && !playback_running {
                                 tick_interval.reset();
+                                next_manual_tick = clock.now_ms().saturating_add(100);
                             }
                             let _ = reply.send(result);
                         }
@@ -603,7 +744,17 @@ impl LiveActor {
                 }
 
                 // (3) 10 Hz simulation step timer (paused during WindowClose / GrantConfirm / DeadTimeDwell)
-                _ = tick_interval.tick(), if playback_running && !self.finished && self.service_timer.kind == ServiceTimerKind::None as u8 => {
+                _ = async {
+                    if manual_pacing {
+                        clock.sleep_until(next_manual_tick).await;
+                    } else {
+                        tick_interval.tick().await;
+                    }
+                }, if playback_running && !self.finished && self.service_timer.kind == ServiceTimerKind::None as u8 => {
+                    if manual_pacing {
+                        let elapsed = clock.now_ms().saturating_sub(next_manual_tick);
+                        next_manual_tick = next_manual_tick.saturating_add((elapsed / 100 + 1).saturating_mul(100));
+                    }
                     let lease_lost = self.handle_step_batch().await;
                     if lease_lost || self.finished {
                         break;
@@ -645,7 +796,7 @@ impl LiveActor {
             ));
         }
         if paused != self.paused_at_wall_ms.is_some() {
-            let now = now_wall_ms();
+            let now = self.clock.now_ms();
             if paused {
                 self.paused_at_wall_ms = Some(now);
             } else if let Some(start) = self.paused_at_wall_ms.take() {
@@ -949,7 +1100,7 @@ impl LiveActor {
 
     fn update_timer_for_window(&mut self) {
         if let Some(snap) = self.engine.active_challenge_window_snapshot() {
-            let now = now_wall_ms();
+            let now = self.clock.now_ms();
             if snap.window_state == 1 {
                 // PendingRefereeGrant -> 2s GrantConfirm timer; preserve paused remaining time
                 let rem = if self.service_timer.kind == ServiceTimerKind::WindowClose as u8 {
@@ -1008,6 +1159,8 @@ impl LiveActor {
         let pre_cursor = self.engine.state.cursor;
         let _ = self.engine.step(&mut sink);
         self.service_timer = ServiceTimerState::default();
+        #[cfg(feature = "live-trace")]
+        self.trace.mark_step();
 
         let pf = self.engine.last_public_frame;
         let (sh, _eh, rh) = self.engine.last_hashes;
@@ -1047,6 +1200,8 @@ impl LiveActor {
             let _ = e;
             return true;
         }
+        #[cfg(feature = "live-trace")]
+        self.trace.mark_durable();
 
         self.consume_and_broadcast_sink(sink).await;
         self.finish_and_publish_archives().await;
@@ -1138,7 +1293,7 @@ impl LiveActor {
                 } => {
                     // Flush-on-Window: break batch immediately
                     if let Some(ruling) = self.engine.state.active_pending_ruling.as_ref() {
-                        let now = now_wall_ms();
+                        let now = self.clock.now_ms();
                         new_timer = match window_state {
                             hoops_core::ChallengeWindowState::PendingRefereeGrant { .. } => {
                                 ServiceTimerState {
@@ -1190,7 +1345,7 @@ impl LiveActor {
                             ruling_id: 0,
                             window_epoch: 0,
                             request_seq: 0,
-                            deadline_wall_ms: now_wall_ms() + dwell_ms.min(8_000),
+                            deadline_wall_ms: self.clock.now_ms() + dwell_ms.min(8_000),
                             paused_open_remaining_ms: 0,
                         };
                         break;
@@ -1203,6 +1358,8 @@ impl LiveActor {
             .public_frames
             .last()
             .map_or(self.last_published_frame_tick, |f| f.tick);
+        #[cfg(feature = "live-trace")]
+        self.trace.mark_step();
         let last_ev_seq = sink
             .events
             .last()
@@ -1238,6 +1395,8 @@ impl LiveActor {
             .await
         {
             Ok((wal_seq, sim_wal_seq)) => {
+                #[cfg(feature = "live-trace")]
+                self.trace.mark_durable();
                 self.service_timer = new_timer;
                 self.consume_and_broadcast_sink(sink).await;
                 if new_timer.kind != ServiceTimerKind::None as u8 {
@@ -1267,12 +1426,29 @@ impl LiveActor {
         }
     }
 
+    /// Events with play-by-play after `after_event_seq`, limited to the last
+    /// `limit` (at most 1,000) of them: the `GET /events` partition on the actor side.
+    fn events_after(
+        &self,
+        after_event_seq: u64,
+        limit: Option<usize>,
+    ) -> Vec<(GameRecordEventV1, String)> {
+        let items = &self.events_with_pbp;
+        let start = items.partition_point(|(ev, _)| ev.event_seq <= after_event_seq);
+        let start = limit.map_or(start, |l| {
+            start.max(items.len().saturating_sub(l.min(1_000)))
+        });
+        items[start..].to_vec()
+    }
+
     async fn consume_and_broadcast_sink(&mut self, sink: VecSimSink) {
         let mut ev_idx = 0usize;
         let mut sc_idx = 0usize;
         for f in &sink.public_frames {
             self.boxscore.on_frame(f);
             let _ = self.stream_tx.send(LiveStreamItem::PublicFrame(*f));
+            #[cfg(feature = "live-trace")]
+            self.trace.frame(&self.sim_id, f.tick);
             self.last_published_frame_tick = self.last_published_frame_tick.max(f.tick);
             self.open_tail_frames.push(*f);
 
@@ -1549,13 +1725,30 @@ impl LiveActor {
                     self.open_tail_debug.clear();
                     self.open_tail_debug.shrink_to_fit();
                 }
-                let _ = self.archive_store.cas_publish_complete(
-                    &self.sim_id,
-                    self.lease_epoch,
-                    a_uri,
-                    r_uri,
-                    debug_saved,
-                );
+                let store = Arc::clone(&self.archive_store);
+                let sim_id = self.sim_id.clone();
+                let epoch = self.lease_epoch;
+                let published = tokio::task::spawn_blocking(move || {
+                    store.cas_publish_complete(&sim_id, epoch, a_uri, r_uri, debug_saved)
+                })
+                .await;
+                if !matches!(published, Ok(Ok(_))) {
+                    tracing::error!(sim_id = %self.sim_id, ?published, "archive publication failed");
+                    let _ = self.archive_store.cas_set_archive_status(
+                        &self.sim_id,
+                        self.lease_epoch,
+                        ArchiveStatus::ArchiveFailed {
+                            reason: "archive publication failed".to_owned(),
+                        },
+                    );
+                    // Leave the durable slot available; an uncertain publication
+                    // is not a successful terminal deregistration.
+                    let _ = self.stream_tx.send(LiveStreamItem::Close {
+                        code: 4011,
+                        reason: "MatchStorageAborted".to_owned(),
+                    });
+                    return;
+                }
             }
             FinalizeArchivesOutcome::ReplayOnly { replay_uri: r_uri } => {
                 let _ = self.archive_store.cas_set_archive_status(

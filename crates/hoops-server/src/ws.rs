@@ -191,6 +191,40 @@ async fn send_close_out_of_band(
     let _ = sink.close().await;
 }
 
+/// `HOOPS_LIVE_TRACE=1`: mark each frame's socket write on stderr (Unix µs) so a
+/// probe can split the actor's broadcast enqueue from the session's write and the
+/// client's arrival. Off by default.
+#[cfg(feature = "live-trace")]
+static SENT_TRACE_CONNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "live-trace")]
+fn sent_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("HOOPS_LIVE_TRACE").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+#[cfg(feature = "live-trace")]
+fn trace_sent(sim_id: &str, conn: usize, tick: u32) {
+    let sent_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64);
+    eprintln!("{{\"sim\":\"{sim_id}\",\"conn\":{conn},\"tick\":{tick},\"sent_us\":{sent_us}}}");
+}
+
+/// Tick of a queued `0x02` frame or `0x03` coach composite payload.
+#[cfg(feature = "live-trace")]
+fn frame_tick_of(payload: &[u8]) -> Option<u32> {
+    let offset = match *payload.first()? {
+        WS_TAG_PUBLIC_FRAME => 1,
+        WS_TAG_SELF_COACH => 1 + 45,
+        _ => return None,
+    };
+    let bytes = payload.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
 /// Send a held frame as a plain 0x02 message; returns false when the session must close.
 async fn flush_pending_frame(
     queue: &mut BoundedWsQueue,
@@ -388,6 +422,12 @@ async fn run_ws_session(
     drop(pb._retain_guard.take());
 
     let mut queue = BoundedWsQueue::new();
+    #[cfg(feature = "live-trace")]
+    let trace_sent = sent_trace_enabled().then(|| {
+        let sim_id = handle.sim_id.clone();
+        let conn = SENT_TRACE_CONNS.fetch_add(1, Ordering::Relaxed);
+        move |tick: u32| trace_sent(&sim_id, conn, tick)
+    });
     let mut stall_check = tokio::time::interval(Duration::from_millis(250));
     stall_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Only Home/Away coaches receive their own sidecar; spectators and admins never do, and
@@ -403,6 +443,10 @@ async fn run_ws_session(
     loop {
         // Flush any queued messages
         while let Some(item) = queue.pop_front() {
+            #[cfg(feature = "live-trace")]
+            let frame_tick = trace_sent
+                .as_ref()
+                .and_then(|_| frame_tick_of(&item.payload));
             let msg = if item.is_binary {
                 Message::Binary(item.payload.into())
             } else {
@@ -410,6 +454,10 @@ async fn run_ws_session(
             };
             if ws_tx.send(msg).await.is_err() {
                 return;
+            }
+            #[cfg(feature = "live-trace")]
+            if let (Some(trace), Some(tick)) = (trace_sent.as_ref(), frame_tick) {
+                trace(tick);
             }
         }
 

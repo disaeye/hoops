@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod archive;
 pub mod boxscore;
+pub mod checkpoint_index;
 pub mod error;
 pub mod header;
 pub mod hreplay;
@@ -12,6 +13,7 @@ pub mod slice_archive;
 pub use analytics::*;
 pub use archive::*;
 pub use boxscore::*;
+pub use checkpoint_index::*;
 pub use error::*;
 pub use header::*;
 pub use hreplay::*;

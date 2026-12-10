@@ -6,7 +6,7 @@ use hoops_core::{
 };
 
 use crate::error::OutputError;
-use crate::header::Hps1Header;
+use crate::header::{Hps1Header, StreamVisibility};
 
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"HSAD";
 pub const CHUNK_MAGIC: [u8; 4] = *b"HCK1";
@@ -19,6 +19,8 @@ pub const SEEK_MAGIC: [u8; 4] = *b"SKX1";
 pub const FOOTER_END_MAGIC: [u8; 4] = *b"END1";
 pub const CHUNK_MAX_TICKS: usize = 600;
 pub const MAX_CHUNK_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const CHUNK_HEADER_BYTES: usize = 24;
+const SEEK_ENTRY_BYTES: usize = 34;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkSeekEntry {
@@ -519,21 +521,24 @@ pub fn encode_soa_zstd_archive_with_sidecars(
         chunk_size = CHUNK_MAX_TICKS;
     }
 
-    // Write SeekIndexFooterV1
     let footer_start = out.len() as u64;
-    out.extend_from_slice(&SEEK_MAGIC);
-    (seek_entries.len() as u32).write_canonical_le(&mut out);
-    for se in &seek_entries {
-        se.start_tick.write_canonical_le(&mut out);
-        se.tick_count.write_canonical_le(&mut out);
-        se.first_event_seq.write_canonical_le(&mut out);
-        se.last_event_seq.write_canonical_le(&mut out);
-        se.file_offset.write_canonical_le(&mut out);
-        se.chunk_bytes.write_canonical_le(&mut out);
-    }
-    footer_start.write_canonical_le(&mut out);
-    out.extend_from_slice(&FOOTER_END_MAGIC);
+    write_seek_footer(&mut out, footer_start, &seek_entries);
     Ok(out)
+}
+
+fn write_seek_footer(out: &mut Vec<u8>, footer_start: u64, entries: &[ChunkSeekEntry]) {
+    out.extend_from_slice(&SEEK_MAGIC);
+    (entries.len() as u32).write_canonical_le(out);
+    for se in entries {
+        se.start_tick.write_canonical_le(out);
+        se.tick_count.write_canonical_le(out);
+        se.first_event_seq.write_canonical_le(out);
+        se.last_event_seq.write_canonical_le(out);
+        se.file_offset.write_canonical_le(out);
+        se.chunk_bytes.write_canonical_le(out);
+    }
+    footer_start.write_canonical_le(out);
+    out.extend_from_slice(&FOOTER_END_MAGIC);
 }
 
 /// 增量拼装完整 `SoADeltaZstd600` 归档：按 SeekIndex 顺序转写已封口分块归档中的压缩分块，全程只驻留当前分块
@@ -595,20 +600,8 @@ impl<'a> SoaArchiveAssembler<'a> {
     }
 
     pub fn finish(self) -> Result<(), OutputError> {
-        let footer_start = self.offset;
-        let mut footer = Vec::with_capacity(16 + self.seek_entries.len() * 30);
-        footer.extend_from_slice(&SEEK_MAGIC);
-        (self.seek_entries.len() as u32).write_canonical_le(&mut footer);
-        for se in &self.seek_entries {
-            se.start_tick.write_canonical_le(&mut footer);
-            se.tick_count.write_canonical_le(&mut footer);
-            se.first_event_seq.write_canonical_le(&mut footer);
-            se.last_event_seq.write_canonical_le(&mut footer);
-            se.file_offset.write_canonical_le(&mut footer);
-            se.chunk_bytes.write_canonical_le(&mut footer);
-        }
-        footer_start.write_canonical_le(&mut footer);
-        footer.extend_from_slice(&FOOTER_END_MAGIC);
+        let mut footer = Vec::with_capacity(20 + self.seek_entries.len() * SEEK_ENTRY_BYTES);
+        write_seek_footer(&mut footer, self.offset, &self.seek_entries);
         self.writer
             .write_all(&footer)
             .map_err(|e| OutputError::Io(e.to_string()))?;
@@ -640,40 +633,84 @@ pub fn parse_seek_index(
         }));
     }
     let hdr_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    if 12 + hdr_len > bytes.len() {
-        return Err(OutputError::Decode(DecodeError::UnexpectedEof {
+    let header_end = 12usize
+        .checked_add(hdr_len)
+        .filter(|&n| n <= bytes.len())
+        .ok_or(DecodeError::UnexpectedEof {
             offset: bytes.len(),
-        }));
-    }
-    let header = Hps1Header::from_bytes(&bytes[12..12 + hdr_len])?;
+        })?;
+    let header = Hps1Header::from_bytes(&bytes[12..header_end])?;
 
     let end_len = bytes.len();
     if bytes[end_len - 4..end_len] != FOOTER_END_MAGIC {
         return Err(OutputError::Decode(DecodeError::InvalidMagic));
     }
-    let footer_start =
-        u64::from_le_bytes(bytes[end_len - 12..end_len - 4].try_into().unwrap()) as usize;
-    if footer_start < 12 + hdr_len || footer_start >= end_len - 12 {
-        return Err(OutputError::Decode(DecodeError::InvalidFieldValue {
-            field: "SeekIndexFooterV1.footer_start",
-        }));
-    }
+    let footer_start = usize::try_from(u64::from_le_bytes(
+        bytes[end_len - 12..end_len - 4].try_into().unwrap(),
+    ))
+    .ok()
+    .filter(|&n| n >= header_end && n < end_len - 12)
+    .ok_or(DecodeError::InvalidFieldValue {
+        field: "SeekIndexFooterV1.footer_start",
+    })?;
     let mut fr = CanonicalReader::new(&bytes[footer_start..end_len - 12]);
     let sm = fr.read_bytes(4)?;
     if sm != SEEK_MAGIC {
         return Err(OutputError::Decode(DecodeError::InvalidMagic));
     }
     let num_chunks = u32::read_canonical_le(&mut fr)? as usize;
+    if num_chunks.checked_mul(SEEK_ENTRY_BYTES) != Some(fr.remaining()) {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "SeekIndexFooterV1.chunk_count",
+        }
+        .into());
+    }
     let mut entries = Vec::with_capacity(num_chunks);
+    let mut next_offset = header_end;
+    let mut prev_last_tick = None;
     for _ in 0..num_chunks {
-        entries.push(ChunkSeekEntry {
+        let entry = ChunkSeekEntry {
             start_tick: u32::read_canonical_le(&mut fr)?,
             tick_count: u16::read_canonical_le(&mut fr)?,
             first_event_seq: u64::read_canonical_le(&mut fr)?,
             last_event_seq: u64::read_canonical_le(&mut fr)?,
             file_offset: u64::read_canonical_le(&mut fr)?,
             chunk_bytes: u32::read_canonical_le(&mut fr)?,
-        });
+        };
+        // No hidden payload, aliasing or overlap between the header, chunks and footer.
+        if entry.file_offset != next_offset as u64
+            || (entry.chunk_bytes as usize) < CHUNK_HEADER_BYTES
+        {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "SeekIndexFooterV1.chunk_extent",
+            }
+            .into());
+        }
+        next_offset = next_offset
+            .checked_add(entry.chunk_bytes as usize)
+            .filter(|&n| n <= footer_start)
+            .ok_or(DecodeError::InvalidFieldValue {
+                field: "SeekIndexFooterV1.chunk_extent",
+            })?;
+        prev_last_tick = Some(
+            u32::from(entry.tick_count)
+                .checked_sub(1)
+                .and_then(|n| entry.start_tick.checked_add(n))
+                .filter(|_| {
+                    usize::from(entry.tick_count) <= CHUNK_MAX_TICKS
+                        && prev_last_tick.is_none_or(|prev| entry.start_tick > prev)
+                })
+                .ok_or(DecodeError::InvalidFieldValue {
+                    field: "SeekIndexFooterV1.tick_range",
+                })?,
+        );
+        entries.push(entry);
+    }
+    if next_offset != footer_start {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "SeekIndexFooterV1.chunk_extent",
+        }
+        .into());
     }
     fr.ensure_eof()?;
     Ok((header, entries, footer_start))
@@ -735,6 +772,12 @@ pub fn decode_soa_zstd_archive_range(
         }
         let start_tick = u32::read_canonical_le(&mut cr)?;
         let tick_count = u16::read_canonical_le(&mut cr)? as usize;
+        if start_tick != entry.start_tick || tick_count != usize::from(entry.tick_count) {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "Hck1Chunk.seek_tick_range",
+            }
+            .into());
+        }
         let event_count = u16::read_canonical_le(&mut cr)? as usize;
         let raw_len = u32::read_canonical_le(&mut cr)? as usize;
         if raw_len > MAX_CHUNK_UNCOMPRESSED_BYTES {
@@ -789,6 +832,12 @@ pub fn decode_soa_zstd_archive_range(
                         value: record.side,
                     }));
                 }
+                if !(start_tick..=last_tick).contains(&record.tick) {
+                    return Err(DecodeError::InvalidFieldValue {
+                        field: "Hck1Chunk.sidecar_tick",
+                    }
+                    .into());
+                }
                 if (from_tick..=to_tick).contains(&record.tick) {
                     all_sidecars.push((side, record));
                 }
@@ -809,6 +858,14 @@ pub fn decode_soa_zstd_archive_range(
             start_tick,
             header.roster_count,
         )?;
+        if events.first().map_or(0, |ev| ev.event_seq) != entry.first_event_seq
+            || events.last().map_or(0, |ev| ev.event_seq) != entry.last_event_seq
+        {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "Hck1Chunk.seek_event_range",
+            }
+            .into());
+        }
         all_frames.extend(
             frames
                 .into_iter()
@@ -825,9 +882,14 @@ pub fn decode_soa_zstd_archive_range(
         .first()
         .map_or(0, |event| event.event_seq.saturating_sub(1));
     for ev in &all_events {
-        if ev.event_seq != prev_seq + 1 {
+        let expected = prev_seq
+            .checked_add(1)
+            .ok_or(DecodeError::InvalidFieldValue {
+                field: "GameRecordEventV1.event_seq",
+            })?;
+        if ev.event_seq != expected {
             return Err(OutputError::Decode(DecodeError::EventSequenceGap {
-                expected: prev_seq + 1,
+                expected,
                 got: ev.event_seq,
                 tick: ev.tick,
                 frame_tick: ev.tick,
@@ -843,6 +905,99 @@ pub fn decode_soa_zstd_archive_range(
         seek_index,
         sidecars: all_sidecars,
     })
+}
+
+/// Sidecars to retain when projecting an archive with a public header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveSidecars {
+    None,
+    Home,
+    Away,
+    All,
+}
+
+/// Project a complete public-header archive, keeping the main payload of each
+/// chunk byte for byte. Validate the whole source first, including the sidecars
+/// we discard. The caller must authorize `keep` separately. Only retained coach
+/// records are re-encoded; seek offsets and sizes reflect the new file.
+pub fn project_soa_archive(bytes: Vec<u8>, keep: ArchiveSidecars) -> Result<Vec<u8>, OutputError> {
+    // A range decoder accepts live archives whose initial event sequence or tick
+    // need not be 1 or 0; retain that contract for a full download.
+    let decoded = decode_soa_zstd_archive_range(&bytes, 0, u32::MAX)?;
+    if decoded.header.stream_visibility != StreamVisibility::PublicOnly {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "Hps1Header.stream_visibility",
+        }
+        .into());
+    }
+    drop(decoded.frames);
+    drop(decoded.events);
+    let mut entries = decoded.seek_index;
+    let header_end = 12 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut records = decoded.sidecars.into_iter().peekable();
+    if keep == ArchiveSidecars::All
+        || entries.iter().all(|entry| {
+            let start = entry.file_offset as usize;
+            bytes[start + 4..start + 6] == LEGACY_CHUNK_VERSION.to_le_bytes()
+        })
+    {
+        return Ok(bytes);
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..header_end]);
+    let mut retained = Vec::new();
+    for entry in &mut entries {
+        let start = entry.file_offset as usize;
+        let payload_start = start + CHUNK_HEADER_BYTES;
+        let payload_len =
+            u32::from_le_bytes(bytes[start + 20..payload_start].try_into().unwrap()) as usize;
+        let last_tick = entry.start_tick + (u32::from(entry.tick_count) - 1);
+        let offset = out.len();
+        out.extend_from_slice(&bytes[start..payload_start + payload_len]);
+        retained.clear();
+        let mut count = 0u16;
+        while records.peek().is_some_and(|(_, sc)| sc.tick <= last_tick) {
+            let (side, sc) = records.next().unwrap();
+            if (side == 0 && keep == ArchiveSidecars::Home)
+                || (side == 1 && keep == ArchiveSidecars::Away)
+            {
+                retained.extend_from_slice(&sc.to_bytes());
+                count += 1;
+            }
+        }
+        if retained.is_empty() {
+            out[offset + 4..offset + 6].copy_from_slice(&LEGACY_CHUNK_VERSION.to_le_bytes());
+        } else {
+            let flags = u16::from_le_bytes(out[offset + 6..offset + 8].try_into().unwrap());
+            let payload = if flags == 1 {
+                zstd::bulk::compress(&retained, 3).map_err(|e| OutputError::Zstd(e.to_string()))?
+            } else {
+                retained.clone()
+            };
+            (if keep == ArchiveSidecars::Home {
+                count
+            } else {
+                0
+            })
+            .write_canonical_le(&mut out);
+            (if keep == ArchiveSidecars::Away {
+                count
+            } else {
+                0
+            })
+            .write_canonical_le(&mut out);
+            (retained.len() as u32).write_canonical_le(&mut out);
+            (payload.len() as u32).write_canonical_le(&mut out);
+            out.extend_from_slice(&payload);
+        }
+        entry.file_offset = offset as u64;
+        entry.chunk_bytes = (out.len() - offset) as u32;
+    }
+    debug_assert!(records.next().is_none());
+    let footer_start = out.len() as u64;
+    write_seek_footer(&mut out, footer_start, &entries);
+    Ok(out)
 }
 
 /// Extract post-disconnect frames & events for Phase B reconnect (`from_tick`, `after_event_seq`).

@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
+use hoops_core::NullSimSink;
 use hoops_core::{
     sha256_bytes, AnchoredCommand, ChallengeWindowState, CommandPayload, CommandPhase, CommandSide,
     DebugOverlayFrameV1, EngineCheckpointSnapshotV2, EngineCursor, GameRecordEventV1,
@@ -12,8 +15,9 @@ use hoops_core::{
 use hoops_output::{
     compute_whatif_causal_delta, decode_raw_stream, decode_soa_zstd_archive,
     decode_soa_zstd_archive_range, encode_soa_zstd_archive, project_match_analytics,
-    AnalyticsVisibility, HReplayContainer, Hps1Header, LiveBoxScoreState, MatchAnalyticsSummary,
-    PbpZhContext, StreamVisibility, WhatIfCausalDelta,
+    AnalyticsVisibility, CheckpointIndex, HReplayContainer, Hps1Header, LiveBoxScoreState,
+    MatchAnalyticsSummary, PbpZhContext, StreamVisibility, WhatIfCausalDelta,
+    CHECKPOINT_INDEX_INTERVAL,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -23,6 +27,7 @@ use crate::archive_store::{
 };
 use crate::auth::{Claims, ExternalCoachCommand, ExternalCommandRequest, Role};
 use crate::batch_scheduler::{BatchMode, BatchResultRecord};
+use crate::checkpoint_index::load_or_build_checkpoint_index;
 use crate::config::BATCH_POOL_HWM_BYTES;
 use crate::error::ApiError;
 use crate::live_actor::decode_raw_bundle_for_browser;
@@ -129,6 +134,38 @@ pub struct AnalyticsResponse {
     pub side: Option<CommandSide>,
     #[serde(flatten)]
     pub summary: MatchAnalyticsSummary,
+}
+
+/// Opt-in phase timing for `/whatif` (`HOOPS_WHATIF_TIMING=1`): JSON lines to stderr for
+/// attribution probes. Off by default; the production path pays one `OnceLock` read.
+static WHATIF_TIMING: OnceLock<bool> = OnceLock::new();
+fn whatif_timing() -> bool {
+    *WHATIF_TIMING.get_or_init(|| std::env::var_os("HOOPS_WHATIF_TIMING").is_some())
+}
+
+/// Rollback lever: `HOOPS_WHATIF_NO_INDEX=1` keeps every What-If on the full-replay
+/// path regardless of any `HCKP` sidecar (deleting the sidecars has the same effect
+/// for one match).
+static WHATIF_NO_INDEX: OnceLock<bool> = OnceLock::new();
+static WHATIF_INDEX_DISABLED: AtomicBool = AtomicBool::new(false);
+fn whatif_index_disabled() -> bool {
+    WHATIF_INDEX_DISABLED.load(Ordering::Relaxed)
+        || *WHATIF_NO_INDEX.get_or_init(|| std::env::var_os("HOOPS_WHATIF_NO_INDEX").is_some())
+}
+
+/// Runtime rollback lever for the What-If checkpoint index: `true` keeps every
+/// What-If on the full-replay path without a restart. `false` restores the index.
+pub fn set_whatif_index_disabled(disabled: bool) {
+    WHATIF_INDEX_DISABLED.store(disabled, Ordering::Relaxed);
+}
+
+fn whatif_phase(sim_id: &str, phase: &str, started: Instant, detail: u64) {
+    if whatif_timing() {
+        eprintln!(
+            "{{\"whatif_timing\":\"{sim_id}\",\"phase\":\"{phase}\",\"ms\":{},\"detail\":{detail}}}",
+            started.elapsed().as_millis()
+        );
+    }
 }
 
 struct PreparedOverrideCommand {
@@ -324,11 +361,15 @@ pub async fn whatif_handler(
 
     let blocking_out = tokio::task::spawn_blocking(
         move || -> Result<(WhatIfResponse, Option<(String, BatchResultRecord)>), ApiError> {
-            let baseline = replay_baseline_to_branch_and_finish(
+            let baseline = baseline_for_branch(
+                &orig_sim_id,
+                &archive_store,
+                &base_entry,
                 hreplay.manifest,
                 branch_tick,
                 horizon_cutoff,
             )?;
+            let sim_id = orig_sim_id.as_str();
 
             let baseline_margin_from_side =
                 margin_for_side(side, baseline.baseline_score[0], baseline.baseline_score[1]);
@@ -342,7 +383,9 @@ pub async fn whatif_handler(
                     derive_crn_seed(baseline.init_spec.seed, branch_tick, v_idx)
                 };
 
+                let phase_started = Instant::now();
                 let out = execute_single_variant(
+                    sim_id,
                     &baseline,
                     post_branch_cmds,
                     side,
@@ -353,6 +396,7 @@ pub async fn whatif_handler(
                     &prepared_overrides,
                     persist_replay && v_idx == 0,
                 )?;
+                whatif_phase(sim_id, "variant_total", phase_started, u64::from(v_idx));
                 variant_outputs.push(out);
             }
 
@@ -361,6 +405,7 @@ pub async fn whatif_handler(
             if persist_replay {
                 if let Some(v0) = variant_outputs.first_mut() {
                     let cf_id = format!("whatif_{}", Uuid::new_v4().simple());
+                    let phase_started = Instant::now();
                     let rec = persist_variant_zero_artifacts(
                         &cf_id,
                         &owner_sub,
@@ -369,6 +414,7 @@ pub async fn whatif_handler(
                         v0,
                         &archive_store,
                     )?;
+                    whatif_phase(sim_id, "persist_variant_zero", phase_started, 0);
                     counterfactual_sim_id = Some(cf_id.clone());
                     persisted_record = Some((cf_id, rec));
                 }
@@ -776,7 +822,279 @@ fn resolve_replay_uri(entry: &SimulationDirectoryEntry) -> Result<String, ApiErr
     })
 }
 
-fn replay_baseline_to_branch_and_finish(
+/// Baseline context for a branch: the published checkpoint index plus the archive
+/// prefix when both are available, otherwise the full replay from tick 0.
+fn baseline_for_branch(
+    sim_id: &str,
+    store: &ArchiveStore,
+    entry: &SimulationDirectoryEntry,
+    manifest: ReplayManifest,
+    branch_tick: u32,
+    horizon_cutoff: Option<u32>,
+) -> Result<BaselineReplayOutput, ApiError> {
+    if whatif_index_disabled() {
+        return replay_fallback(sim_id, manifest, branch_tick, horizon_cutoff);
+    }
+    let Some(bundle) = decode_published_debug_bundle(store, entry, &manifest.init_spec) else {
+        tracing::warn!(
+            sim_id,
+            "no decodable debug bundle; replaying the baseline from tick 0"
+        );
+        return replay_fallback(sim_id, manifest, branch_tick, horizon_cutoff);
+    };
+    let phase_started = Instant::now();
+    match load_or_build_checkpoint_index(store, entry, &manifest, bundle.raw_stream_sha256) {
+        Ok(index) => {
+            whatif_phase(
+                sim_id,
+                "checkpoint_index",
+                phase_started,
+                index.snapshots.len() as u64,
+            );
+            let phase_started = Instant::now();
+            whatif_phase(
+                sim_id,
+                "bundle_decode",
+                phase_started,
+                bundle.frames.len() as u64,
+            );
+            let phase_started = Instant::now();
+            match baseline_from_checkpoint_index(
+                &index,
+                &manifest,
+                bundle.frames,
+                bundle.debug,
+                bundle.events,
+                branch_tick,
+                horizon_cutoff,
+            ) {
+                Ok(baseline) => {
+                    whatif_phase(sim_id, "baseline_from_index", phase_started, 1);
+                    return Ok(baseline);
+                }
+                Err(e) => tracing::warn!(
+                    sim_id,
+                    error = ?e,
+                    "checkpoint index path failed; replaying the baseline from tick 0"
+                ),
+            }
+        }
+        Err(e) => {
+            tracing::warn!(sim_id, error = ?e, "no trusted checkpoint index; replaying the baseline from tick 0");
+            return replay_fallback(sim_id, manifest, branch_tick, horizon_cutoff);
+        }
+    }
+    replay_fallback(sim_id, manifest, branch_tick, horizon_cutoff)
+}
+
+fn replay_fallback(
+    sim_id: &str,
+    manifest: ReplayManifest,
+    branch_tick: u32,
+    horizon_cutoff: Option<u32>,
+) -> Result<BaselineReplayOutput, ApiError> {
+    let phase_started = Instant::now();
+    let baseline = replay_baseline_from_tick_zero(manifest, branch_tick, horizon_cutoff)?;
+    whatif_phase(
+        sim_id,
+        "baseline_replay_from_tick_zero",
+        phase_started,
+        baseline.base_sink.public_frames.len() as u64,
+    );
+    Ok(baseline)
+}
+
+/// `(frames, debug, events, raw HRW1 digest)` from one read of the published HDBG bundle.
+struct DecodedWhatIfDebugBundle {
+    frames: Vec<PublicFrameV1>,
+    debug: Vec<DebugOverlayFrameV1>,
+    events: Vec<GameRecordEventV1>,
+    raw_stream_sha256: [u8; 32],
+}
+
+fn decode_published_debug_bundle(
+    store: &ArchiveStore,
+    entry: &SimulationDirectoryEntry,
+    init_spec: &MatchInitSpecV2,
+) -> Option<DecodedWhatIfDebugBundle> {
+    let dbg_uri = entry.published_debug_uri.as_deref()?;
+    let raw = store.read_artifact(dbg_uri).ok()?;
+    let expected = Hps1Header::from_init_spec(init_spec, StreamVisibility::AuthoritativeFull);
+    let (frames, debug, events) = decode_whatif_raw_bundle(&raw, &expected)?;
+    let raw_stream = raw_whatif_payload(&raw)?;
+    Some(DecodedWhatIfDebugBundle {
+        frames,
+        debug: debug?,
+        events,
+        raw_stream_sha256: hoops_core::sha256_bytes(raw_stream),
+    })
+}
+
+fn raw_whatif_payload(raw: &[u8]) -> Option<&[u8]> {
+    if raw.starts_with(b"HRW1") {
+        return Some(raw);
+    }
+    let hlen = u32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as usize;
+    raw.get(4usize.checked_add(hlen)?..)
+}
+
+fn decode_whatif_raw_bundle(
+    raw: &[u8],
+    expected: &Hps1Header,
+) -> Option<hoops_output::DecodedRawStream> {
+    let payload = if raw.starts_with(b"HRW1") {
+        raw
+    } else {
+        let hlen = u32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as usize;
+        let end = 4usize.checked_add(hlen)?;
+        if Hps1Header::from_bytes(raw.get(4..end)?).ok()? != *expected {
+            return None;
+        }
+        raw.get(end..)?
+    };
+    decode_raw_stream(
+        payload,
+        expected.roster_count,
+        expected.play_dict.len() as u16,
+        expected.def_dict.len() as u16,
+    )
+    .ok()
+}
+
+/// Baseline from the checkpoint index: restore the nearest anchor, catch up at most one
+/// interval with the recorded commands, and take frames, debug frames, events, hash
+/// records and scores from the published archive instead of replaying the prefix.
+#[allow(clippy::too_many_arguments)]
+fn baseline_from_checkpoint_index(
+    index: &CheckpointIndex,
+    manifest: &ReplayManifest,
+    mut frames: Vec<PublicFrameV1>,
+    mut debug: Vec<DebugOverlayFrameV1>,
+    mut events: Vec<GameRecordEventV1>,
+    branch_tick: u32,
+    horizon_cutoff: Option<u32>,
+) -> Result<BaselineReplayOutput, ApiError> {
+    let init_spec = &manifest.init_spec;
+    let cmds = &manifest.applied_commands;
+    let effective_branch = branch_tick.max(1);
+    let horizon_tick = horizon_cutoff.unwrap_or(u32::MAX);
+    let internal = |msg: &str| ApiError::internal(msg);
+
+    let anchor_tick = index
+        .anchor_tick_for(effective_branch)
+        .ok_or_else(|| internal("checkpoint index has no anchor"))?;
+    let snapshot = index
+        .anchor_for(effective_branch)
+        .ok_or_else(|| internal("checkpoint index has no anchor"))?;
+    if frames.len() != index.frame_count as usize
+        || debug.len() != frames.len()
+        || frames
+            .iter()
+            .zip(&debug)
+            .enumerate()
+            .any(|(tick, (p, d))| p.tick as usize != tick || d.tick != p.tick)
+    {
+        return Err(internal("archive frame range disagrees with the index"));
+    }
+    let n = frames.partition_point(|f| f.tick <= horizon_tick);
+    let m = debug.partition_point(|d| d.tick <= horizon_tick);
+    let k = events.partition_point(|e| e.tick <= horizon_tick);
+    frames.truncate(n);
+    debug.truncate(m);
+    events.truncate(k);
+    if frames.last().is_none_or(|f| f.tick + 1 < effective_branch) {
+        return Err(internal("archive ends before the branch tick"));
+    }
+
+    let mut sink = NullSimSink;
+    let mut eng =
+        SimulationEngine::from_checkpoint_snapshot(init_spec, snapshot.clone(), &mut sink)
+            .map_err(|e| internal(&format!("index engine restore: {e:?}")))?;
+    if eng.state.sim_tick != anchor_tick {
+        return Err(internal("restored engine tick disagrees with its anchor"));
+    }
+    let mut ci = cmds.partition_point(|c| c.resolved_tick < anchor_tick);
+    // Reject snapshots containing an anchored command at this very tick (including
+    // any index built before PreTick anchoring was corrected), even for zero catch-up.
+    let expected_ingress = cmds.get(ci).map_or_else(
+        || cmds.last().map_or(1, |c| c.ingress_seq.saturating_add(1)),
+        |c| c.ingress_seq,
+    );
+    if expected_ingress != eng.state.next_ingress_seq {
+        return Err(internal(
+            "checkpoint ingress watermark disagrees with replay",
+        ));
+    }
+    let mut guard = 0usize;
+    while eng.state.sim_tick < effective_branch && guard <= CHECKPOINT_INDEX_INTERVAL as usize {
+        guard += 1;
+        while ci < cmds.len()
+            && cmds[ci].resolved_tick == eng.state.sim_tick
+            && cmds[ci].resolved_phase == CommandPhase::PreTick
+        {
+            eng.replay_anchored_command(cmds[ci], &mut sink)
+                .map_err(|e| internal(&format!("index catch-up pretick cmd: {e:?}")))?;
+            ci += 1;
+        }
+        let mut st = eng.step(&mut sink);
+        while let StepStatus::AwaitingPostWhistle { .. } = st {
+            while ci < cmds.len()
+                && cmds[ci].resolved_tick == eng.state.sim_tick
+                && cmds[ci].resolved_phase == CommandPhase::PostWhistle
+            {
+                eng.replay_anchored_command(cmds[ci], &mut sink)
+                    .map_err(|e| internal(&format!("index catch-up postwhistle cmd: {e:?}")))?;
+                ci += 1;
+            }
+            st = eng.step(&mut sink);
+        }
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+    }
+    if eng.state.sim_tick != effective_branch {
+        return Err(internal(
+            "match ended before the branch tick during index catch-up",
+        ));
+    }
+    let branch_snapshot = eng.capture_checkpoint_snapshot();
+    let branch_prefix_frames = frames.partition_point(|f| f.tick < effective_branch);
+    let branch_prefix_debug = debug.partition_point(|d| d.tick < effective_branch);
+    let branch_prefix_events = events.partition_point(|e| e.tick < effective_branch);
+    let branch_prefix_hashes = index
+        .hash_records
+        .partition_point(|r| r.0 < effective_branch);
+    let branch_cmd_split_idx = cmds.partition_point(|c| c.resolved_tick < effective_branch);
+
+    let baseline_analytics = project_match_analytics(
+        init_spec,
+        &frames,
+        Some(&debug),
+        &events,
+        AnalyticsVisibility::PostGameFull,
+    );
+    Ok(BaselineReplayOutput {
+        init_spec: init_spec.clone(),
+        applied_commands: cmds.clone(),
+        base_sink: VecSimSink {
+            public_frames: frames,
+            debug_frames: debug,
+            events,
+            hashes: index.hash_records.clone(),
+            ..VecSimSink::default()
+        },
+        branch_snapshot,
+        branch_prefix_frames,
+        branch_prefix_debug,
+        branch_prefix_events,
+        branch_prefix_hashes,
+        branch_cmd_split_idx,
+        baseline_score: index.score_after(horizon_tick),
+        baseline_analytics,
+    })
+}
+
+fn replay_baseline_from_tick_zero(
     manifest: ReplayManifest,
     branch_tick: u32,
     horizon_cutoff: Option<u32>,
@@ -883,6 +1201,7 @@ fn replay_baseline_to_branch_and_finish(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_single_variant(
+    sim_id: &str,
     baseline: &BaselineReplayOutput,
     post_branch_cmds: &[AnchoredCommand],
     side: CommandSide,
@@ -907,6 +1226,7 @@ fn execute_single_variant(
             .filter(|c| matches!(c.payload, CommandPayload::Player(_)))
             .copied()
             .collect();
+        let phase_started = Instant::now();
         let paired_res = run_from_branch_checkpoint(
             &variant_spec,
             baseline.branch_snapshot.clone(),
@@ -914,6 +1234,13 @@ fn execute_single_variant(
             &[],
             horizon_cutoff,
         )?;
+        whatif_phase(
+            sim_id,
+            "paired_run",
+            phase_started,
+            paired_res.sink.public_frames.len() as u64,
+        );
+        let phase_started = Instant::now();
         let (pf, df, ev) = stitch_prefix_and_suffix(baseline, &paired_res.sink);
         let analytics = project_match_analytics(
             &variant_spec,
@@ -922,11 +1249,13 @@ fn execute_single_variant(
             &ev,
             AnalyticsVisibility::PostGameFull,
         );
+        whatif_phase(sim_id, "paired_analytics", phase_started, pf.len() as u64);
         (
             [paired_res.score_home, paired_res.score_away],
             Some(analytics),
         )
     };
+    let phase_started = Instant::now();
 
     let cf_hist: Vec<AnchoredCommand> = post_branch_cmds
         .iter()
@@ -945,6 +1274,13 @@ fn execute_single_variant(
         horizon_cutoff,
     )?;
 
+    whatif_phase(
+        sim_id,
+        "cf_run",
+        phase_started,
+        cf_res.sink.public_frames.len() as u64,
+    );
+    let phase_started = Instant::now();
     let (full_frames, full_debug, full_events) = stitch_prefix_and_suffix(baseline, &cf_res.sink);
     let cf_analytics = project_match_analytics(
         &variant_spec,
@@ -952,6 +1288,12 @@ fn execute_single_variant(
         Some(&full_debug),
         &full_events,
         AnalyticsVisibility::PostGameFull,
+    );
+    whatif_phase(
+        sim_id,
+        "cf_analytics",
+        phase_started,
+        full_frames.len() as u64,
     );
 
     let baseline_ref = paired_baseline_analytics
@@ -1460,36 +1802,44 @@ fn persist_variant_zero_artifacts(
             (event, narration)
         })
         .collect();
-    store.insert_entry(SimulationDirectoryEntry {
-        sim_id: sim_id.to_owned(),
-        kind: SimulationKind::BatchFullTrace,
-        owner_user_id: owner_sub.to_owned(),
-        home_participant_id: owner_sub.to_owned(),
-        away_participant_id: owner_sub.to_owned(),
-        rule_id: original.rule_id.clone(),
-        home_team_id: original.home_team_id.clone(),
-        away_team_id: original.away_team_id.clone(),
-        pace_multiplier: 1,
-        playback_paused: false,
-        lease_epoch: 1,
-        owner_node_id: original.owner_node_id.clone(),
-        lifecycle: MatchLifecycleState::Finished,
-        abort_reason: None,
-        archive_status: ArchiveStatus::ArchiveComplete {
-            published_artifact_uri: archive_uri.clone(),
-            published_replay_uri: replay_uri.clone(),
-        },
-        published_artifact_uri: Some(archive_uri),
-        published_replay_uri: Some(replay_uri),
-        published_debug_uri: Some(debug_uri),
-        score_home: final_frame.score_home,
-        score_away: final_frame.score_away,
-        quarter: final_frame.quarter,
-        game_clock_ds: final_frame.game_clock_ds,
-        game_phase: final_frame.game_phase,
-        last_tick: final_frame.tick,
-        created_wall_ms: now_wall_ms(),
-    });
+    store
+        .insert_published_entry(SimulationDirectoryEntry {
+            sim_id: sim_id.to_owned(),
+            kind: SimulationKind::BatchFullTrace,
+            owner_user_id: owner_sub.to_owned(),
+            home_participant_id: owner_sub.to_owned(),
+            away_participant_id: owner_sub.to_owned(),
+            rule_id: original.rule_id.clone(),
+            home_team_id: original.home_team_id.clone(),
+            away_team_id: original.away_team_id.clone(),
+            pace_multiplier: 1,
+            playback_paused: false,
+            lease_epoch: 1,
+            owner_node_id: original.owner_node_id.clone(),
+            lifecycle: MatchLifecycleState::Finished,
+            abort_reason: None,
+            archive_status: ArchiveStatus::ArchiveComplete {
+                published_artifact_uri: archive_uri.clone(),
+                published_replay_uri: replay_uri.clone(),
+            },
+            published_artifact_uri: Some(archive_uri),
+            published_replay_uri: Some(replay_uri),
+            published_debug_uri: Some(debug_uri),
+            score_home: final_frame.score_home,
+            score_away: final_frame.score_away,
+            quarter: final_frame.quarter,
+            game_clock_ds: final_frame.game_clock_ds,
+            game_phase: final_frame.game_phase,
+            last_tick: final_frame.tick,
+            created_wall_ms: now_wall_ms(),
+        })
+        .map_err(|e| {
+            ApiError::service_unavailable(
+                "ArchivePublicationFailed",
+                format!("publish counterfactual: {e}"),
+                None,
+            )
+        })?;
     Ok(BatchResultRecord {
         sim_id: sim_id.to_owned(),
         mode: BatchMode::FullTrace,
@@ -1501,4 +1851,515 @@ fn persist_variant_zero_artifacts(
         total_ticks: frames.len() as u32,
         _quota_guard_bytes: WHATIF_PERSIST_RESERVE_BYTES,
     })
+}
+
+#[cfg(test)]
+mod baseline_differential_tests {
+    use super::*;
+    use crate::checkpoint_index::{build_checkpoint_index, run_full_trace_with_index};
+    use hoops_core::{
+        CanonicalLeBytes, PlayerCoachCommand, SimulationEngine, StateHashMode, TickHashesRecord,
+        VecSimSink,
+    };
+
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    type Published = (
+        ReplayManifest,
+        CheckpointIndex,
+        Vec<PublicFrameV1>,
+        Vec<DebugOverlayFrameV1>,
+        Vec<GameRecordEventV1>,
+    );
+
+    /// A finished FullTrace match exactly as the batch scheduler publishes it:
+    /// manifest, eagerly captured index, and the debug bundle decoded back.
+    fn published_match(rule: &str, seed: u64) -> Published {
+        let bundle =
+            hoops_config::ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
+        let spec = bundle
+            .build_match_init_spec(
+                rule,
+                "boston_five_out",
+                "mile_high_hub",
+                seed,
+                StateHashMode::PerTickRolling,
+            )
+            .unwrap();
+        let mut run = run_full_trace_with_index(&spec, 200_000).unwrap();
+        assert!(run.finished, "the fixture match must finish");
+        let header_auth = Hps1Header::from_init_spec(&spec, StreamVisibility::AuthoritativeFull);
+        let raw = crate::live_actor::decode_raw_bundle_for_browser(
+            &header_auth,
+            &run.sink.public_frames,
+            Some(&run.sink.debug_frames),
+            &run.sink.events,
+        );
+        let (frames, debug, events) = decode_raw_stream(
+            &raw[4 + u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize..],
+            header_auth.roster_count,
+            header_auth.play_dict.len() as u16,
+            header_auth.def_dict.len() as u16,
+        )
+        .unwrap();
+        let manifest = ReplayManifest {
+            init_spec: spec,
+            applied_commands: std::mem::take(&mut run.commands),
+            verification: Some(ReplayVerificationV1 {
+                state_hash_checkpoints: run
+                    .sink
+                    .hashes
+                    .iter()
+                    .filter(|&&(t, _, _, _)| t % 100 == 0)
+                    .map(|&(t, sh, _, _)| (t, sh))
+                    .collect(),
+                final_tick: run.final_tick,
+                final_state_hash: run.final_state_hash,
+            }),
+        };
+        let raw_stream = hoops_output::encode_raw_stream(
+            &run.sink.public_frames,
+            Some(&run.sink.debug_frames),
+            &run.sink.events,
+        );
+        run.builder
+            .set_raw_stream_sha256(hoops_core::sha256_bytes(&raw_stream));
+        let index = run.builder.finish(&manifest);
+        (manifest, index, frames, debug.unwrap(), events)
+    }
+
+    fn assert_prefix<T: PartialEq + std::fmt::Debug>(a: &[T], b: &[T], label: &str, name: &str) {
+        assert_eq!(a, b, "{label}: {name} prefix");
+    }
+
+    fn assert_same_baseline(old: &BaselineReplayOutput, new: &BaselineReplayOutput, label: &str) {
+        assert_eq!(
+            old.branch_snapshot, new.branch_snapshot,
+            "{label}: snapshot"
+        );
+        assert_eq!(
+            old.branch_cmd_split_idx, new.branch_cmd_split_idx,
+            "{label}: command split"
+        );
+        assert_eq!(old.baseline_score, new.baseline_score, "{label}: score");
+        assert_eq!(
+            serde_json::to_vec(&old.baseline_analytics).unwrap(),
+            serde_json::to_vec(&new.baseline_analytics).unwrap(),
+            "{label}: analytics"
+        );
+        assert_prefix(
+            &old.base_sink.public_frames[..old.branch_prefix_frames],
+            &new.base_sink.public_frames[..new.branch_prefix_frames],
+            label,
+            "frames",
+        );
+        assert_prefix(
+            &old.base_sink.debug_frames[..old.branch_prefix_debug],
+            &new.base_sink.debug_frames[..new.branch_prefix_debug],
+            label,
+            "debug",
+        );
+        assert_prefix(
+            &old.base_sink.events[..old.branch_prefix_events],
+            &new.base_sink.events[..new.branch_prefix_events],
+            label,
+            "events",
+        );
+        let keep = |r: &&TickHashesRecord| r.0.is_multiple_of(100);
+        let old_hashes: Vec<_> = old.base_sink.hashes[..old.branch_prefix_hashes]
+            .iter()
+            .filter(keep)
+            .collect();
+        let new_hashes: Vec<_> = new.base_sink.hashes[..new.branch_prefix_hashes]
+            .iter()
+            .filter(keep)
+            .collect();
+        assert_eq!(
+            old_hashes, new_hashes,
+            "{label}: persisted hash checkpoints"
+        );
+        let cmd_bytes = |c: &AnchoredCommand| c.to_canonical_le_bytes();
+        assert_eq!(
+            old.applied_commands[..old.branch_cmd_split_idx]
+                .iter()
+                .map(cmd_bytes)
+                .collect::<Vec<_>>(),
+            new.applied_commands[..new.branch_cmd_split_idx]
+                .iter()
+                .map(cmd_bytes)
+                .collect::<Vec<_>>(),
+            "{label}: prefix commands"
+        );
+    }
+
+    #[test]
+    fn malformed_or_wrong_spec_debug_bundle_fails_closed() {
+        let bundle =
+            hoops_config::ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
+        let spec = bundle
+            .build_match_init_spec(
+                "nba",
+                "boston_five_out",
+                "mile_high_hub",
+                42,
+                StateHashMode::PerTickRolling,
+            )
+            .unwrap();
+        let mut sink = VecSimSink::default();
+        SimulationEngine::new(&spec, &mut sink).unwrap();
+        let header = Hps1Header::from_init_spec(&spec, StreamVisibility::AuthoritativeFull);
+        let stream = hoops_output::encode_raw_stream(
+            &sink.public_frames,
+            Some(&sink.debug_frames),
+            &sink.events,
+        );
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&(header.to_bytes().len() as u32).to_le_bytes());
+        valid.extend_from_slice(&header.to_bytes());
+        valid.extend_from_slice(&stream);
+        let decoded =
+            decode_whatif_raw_bundle(&valid, &header).expect("well-formed matching bundle");
+        assert_eq!(decoded.0.len(), sink.public_frames.len());
+        assert_eq!(decoded.1.as_ref().unwrap().len(), sink.debug_frames.len());
+        assert_eq!(decoded.2, sink.events);
+
+        let other_spec = bundle
+            .build_match_init_spec(
+                "nba",
+                "boston_five_out",
+                "bay_motion_split",
+                42,
+                StateHashMode::PerTickRolling,
+            )
+            .unwrap();
+        let wrong_header =
+            Hps1Header::from_init_spec(&other_spec, StreamVisibility::AuthoritativeFull);
+        let mut wrong = Vec::new();
+        wrong.extend_from_slice(&(wrong_header.to_bytes().len() as u32).to_le_bytes());
+        wrong.extend_from_slice(&wrong_header.to_bytes());
+        wrong.extend_from_slice(&stream);
+        assert!(decode_whatif_raw_bundle(&wrong, &header).is_none());
+        assert!(decode_whatif_raw_bundle(&valid[..7], &header).is_none());
+        let mut oversized_header = valid.clone();
+        oversized_header[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_whatif_raw_bundle(&oversized_header, &header).is_none());
+        assert!(decode_whatif_raw_bundle(&valid[..valid.len() - 1], &header).is_none());
+    }
+
+    /// A queued PreTick receipt resolved on an anchor tick is accepted before the
+    /// step, while the legacy What-If branch is captured first. The lazy index builder
+    /// must preserve that same pre-receipt anchor and ingress watermark.
+    #[test]
+    fn index_anchor_on_pretick_receipt_matches_legacy_branch_snapshot() {
+        let (mut manifest, _, _, _, _) = published_match("fiba", 7);
+        let tick = CHECKPOINT_INDEX_INTERVAL;
+        let legacy = replay_baseline_from_tick_zero(manifest.clone(), tick, None).unwrap();
+        let ingress = legacy.branch_snapshot.state.next_ingress_seq;
+        let insertion = manifest
+            .applied_commands
+            .partition_point(|c| c.ingress_seq < ingress);
+        for cmd in manifest.applied_commands.iter_mut().skip(insertion) {
+            cmd.ingress_seq = cmd.ingress_seq.saturating_add(1);
+        }
+        manifest.applied_commands.insert(
+            insertion,
+            AnchoredCommand {
+                client_request_id: 900,
+                enqueued_at_tick: tick,
+                enqueued_phase: CommandPhase::PreTick,
+                requested_apply_at_tick: None,
+                resolved_tick: tick,
+                resolved_phase: CommandPhase::PreTick,
+                ingress_seq: ingress,
+                side: CommandSide::Home,
+                payload: CommandPayload::Player(PlayerCoachCommand::ForfeitMatch),
+            },
+        );
+        let old = replay_baseline_from_tick_zero(manifest.clone(), tick, None).unwrap();
+        let index = build_checkpoint_index(&manifest, [0; 32]).unwrap();
+        let snapshot = index
+            .snapshots
+            .iter()
+            .find(|(anchor, _)| *anchor == tick)
+            .map(|(_, snapshot)| snapshot)
+            .expect("periodic anchor at receipt tick");
+        assert_eq!(old.branch_snapshot, *snapshot);
+        assert_eq!(snapshot.state.next_ingress_seq, ingress);
+        assert_eq!(old.branch_cmd_split_idx, insertion);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scheduled_fulltrace_index_matches_lazy_index_and_fails_closed_on_wrong_bundle() {
+        use crate::archive_store::ArchiveStore;
+        use crate::batch_scheduler::{run_batch_simulation, BatchMode};
+        use crate::checkpoint_index::checkpoint_index_uri;
+        use crate::quota::ByteQuotaPool;
+        use crate::quota::ServerQuotas;
+
+        let dir = std::env::temp_dir().join(format!("hoops-hckp-scheduled-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("archives").join("whatif-index-test")).unwrap();
+        let store = Arc::new(ArchiveStore::new(dir.join("archives")).unwrap());
+        let quotas = Arc::new(ServerQuotas {
+            batch_pool: Arc::new(ByteQuotaPool::new(512 * 1024 * 1024)),
+            live_pool: Arc::new(ByteQuotaPool::new(512 * 1024 * 1024)),
+            config_cache_pool: Arc::new(ByteQuotaPool::new(64 * 1024 * 1024)),
+            phase_b_retain_pool: Arc::new(ByteQuotaPool::new(64 * 1024 * 1024)),
+            batch_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_connections: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let bundle =
+            hoops_config::ConfigBundle::load_from_dir(&repo_root().join("configs")).unwrap();
+        let spec = bundle
+            .build_match_init_spec(
+                "fiba",
+                "boston_five_out",
+                "mile_high_hub",
+                7,
+                StateHashMode::PerTickRolling,
+            )
+            .unwrap();
+        let entry = SimulationDirectoryEntry {
+            sim_id: "whatif-index-test".into(),
+            kind: SimulationKind::BatchFullTrace,
+            owner_user_id: "coach".into(),
+            home_participant_id: "coach".into(),
+            away_participant_id: "away".into(),
+            rule_id: "fiba".into(),
+            home_team_id: "boston_five_out".into(),
+            away_team_id: "mile_high_hub".into(),
+            pace_multiplier: 1,
+            playback_paused: false,
+            lease_epoch: 1,
+            owner_node_id: "test".into(),
+            lifecycle: MatchLifecycleState::Running,
+            abort_reason: None,
+            archive_status: ArchiveStatus::ArchiveLiveHealthy,
+            published_artifact_uri: None,
+            published_replay_uri: None,
+            published_debug_uri: None,
+            score_home: 0,
+            score_away: 0,
+            quarter: 0,
+            game_clock_ds: 0,
+            game_phase: 0,
+            last_tick: 0,
+            created_wall_ms: now_wall_ms(),
+        };
+        std::fs::create_dir_all(dir.join("archives").join(&entry.sim_id)).unwrap();
+        store.insert_entry(entry.clone());
+        let wal = crate::wal::SharedDurableWalStore::open(dir.join("wal")).unwrap();
+        let sim_id = entry.sim_id.clone();
+        let result = run_batch_simulation(
+            sim_id.clone(),
+            BatchMode::FullTrace,
+            spec,
+            Some(40_000),
+            Arc::clone(&quotas),
+            Arc::clone(&store),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.record.mode, BatchMode::FullTrace);
+        let live_entry = store
+            .get_entry(&sim_id)
+            .unwrap_or_else(|| panic!("FullTrace archive was not published"));
+        let replay_uri = live_entry.published_replay_uri.as_deref().unwrap();
+        let replay =
+            HReplayContainer::from_bytes(&store.read_artifact(replay_uri).unwrap()).unwrap();
+        let index_uri = checkpoint_index_uri(replay_uri, &replay.manifest).unwrap();
+        let hckp = dir.join("archives").join(&index_uri);
+        let raw = store
+            .read_artifact(live_entry.published_debug_uri.as_deref().unwrap())
+            .unwrap();
+        let header = Hps1Header::from_init_spec(
+            &replay.manifest.init_spec,
+            StreamVisibility::AuthoritativeFull,
+        );
+        let body_start = 4 + u32::from_le_bytes(raw.get(..4).unwrap().try_into().unwrap()) as usize;
+        let decoded = decode_raw_stream(
+            &raw[body_start..],
+            header.roster_count,
+            header.play_dict.len() as u16,
+            header.def_dict.len() as u16,
+        )
+        .unwrap();
+        let canonical =
+            hoops_output::encode_raw_stream(&decoded.0, decoded.1.as_deref(), &decoded.2);
+        assert!(store.read_artifact(&index_uri).is_ok());
+        let scheduled = CheckpointIndex::from_bytes(&std::fs::read(&hckp).unwrap()).unwrap();
+        assert!(scheduled.matches_replay(&replay.manifest));
+        assert!(scheduled.matches_raw_stream(&canonical));
+        assert_eq!(
+            scheduled,
+            build_checkpoint_index(&replay.manifest, sha256_bytes(&canonical)).unwrap()
+        );
+
+        let wrong_manifest = ReplayManifest {
+            init_spec: {
+                let mut s = replay.manifest.init_spec.clone();
+                s.seed = s.seed.wrapping_add(1);
+                s
+            },
+            applied_commands: replay.manifest.applied_commands.clone(),
+            verification: replay.manifest.verification.clone(),
+        };
+        let wrong_digest = sha256_bytes(&wrong_manifest.to_canonical_le_bytes());
+        assert_ne!(wrong_digest, scheduled.replay_digest);
+        let mut changed_raw = canonical.clone();
+        *changed_raw.last_mut().unwrap() ^= 1;
+        assert!(!scheduled.matches_raw_stream(&changed_raw));
+
+        // A valid-HCKP but different raw bundle must be refused, and the existing
+        // derived index is not overwritten with an index for the mismatched bundle.
+        let original_index = std::fs::read(&hckp).unwrap();
+        let mut tampered = CheckpointIndex::from_bytes(&original_index).unwrap();
+        tampered.raw_stream_sha256 = sha256_bytes(&changed_raw);
+        std::fs::write(&hckp, tampered.to_bytes()).unwrap();
+        assert!(CheckpointIndex::from_bytes(&std::fs::read(&hckp).unwrap())
+            .unwrap()
+            .matches_replay(&replay.manifest));
+        let opened = ArchiveStore::new(dir.join("archives")).unwrap();
+        let entry_after_restart = opened.get_entry(&sim_id).unwrap();
+        assert!(load_or_build_checkpoint_index(
+            &opened,
+            &entry_after_restart,
+            &replay.manifest,
+            sha256_bytes(&canonical)
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(&hckp).unwrap(),
+            tampered.to_bytes(),
+            "fail closed without rewriting a still-referenced sidecar"
+        );
+
+        // A structurally corrupt derived index is diagnostic only; rebuild from the
+        // verified authoritative manifest+raw bundle and atomically repair that sidecar.
+        std::fs::write(&hckp, b"HCKP broken").unwrap();
+        let opened = ArchiveStore::new(dir.join("archives")).unwrap();
+        let entry_after_restart = opened.get_entry(&sim_id).unwrap();
+        let repaired = load_or_build_checkpoint_index(
+            &opened,
+            &entry_after_restart,
+            &replay.manifest,
+            sha256_bytes(&canonical),
+        )
+        .unwrap();
+        assert_eq!(repaired, scheduled);
+        assert_eq!(std::fs::read(&hckp).unwrap(), scheduled.to_bytes());
+
+        // Keep the WAL open through the end of the test to make shutdown deterministic.
+        drop(wal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_index_baseline_matches_full_replay_byte_for_byte() {
+        let full = !cfg!(debug_assertions);
+        let cases: Vec<(&str, u64)> = if full {
+            vec![("nba", 42), ("fiba", 7)]
+        } else {
+            vec![("fiba", 7)]
+        };
+        for (rule, seed) in cases {
+            let (manifest, index, frames, debug, events) = published_match(rule, seed);
+            // The published bundle is a lossless copy of the engine output, and the
+            // lazy builder (replay from the manifest) reproduces the eager index.
+            let eager_run = run_full_trace_with_index(&manifest.init_spec, 200_000).unwrap();
+            assert_eq!(
+                frames, eager_run.sink.public_frames,
+                "{rule}: bundle frames"
+            );
+            assert_eq!(
+                debug, eager_run.sink.debug_frames,
+                "{rule}: bundle debug frames"
+            );
+            assert_eq!(events, eager_run.sink.events, "{rule}: bundle events");
+            assert_eq!(
+                build_checkpoint_index(&manifest, index.raw_stream_sha256).unwrap(),
+                index,
+                "{rule}: lazy index"
+            );
+
+            let final_tick = manifest.verification.as_ref().unwrap().final_tick;
+            let ticks: Vec<u32> = if full {
+                vec![0, 1, 599, 600, 601, 1_200, final_tick / 2, final_tick]
+            } else {
+                vec![1, 600, final_tick]
+            };
+            let horizons: Vec<Option<u32>> = if full {
+                vec![None, Some(2_000), Some(final_tick)]
+            } else {
+                vec![None]
+            };
+            // Every case pairs one full replay (the old path, seconds each) with the
+            // index path; cases are independent, so they run on the test threads.
+            let cases: Vec<(u32, Option<u32>)> = ticks
+                .iter()
+                .flat_map(|b| {
+                    horizons
+                        .iter()
+                        .map(move |h| (*b, h.map(|x| x.saturating_add(*b))))
+                })
+                .collect();
+            let (manifest, index, frames, debug, events) =
+                (&manifest, &index, &frames, &debug, &events);
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(4);
+            let chunks: Vec<&[(u32, Option<u32>)]> =
+                cases.chunks(cases.len().div_ceil(workers)).collect();
+            let failures: Vec<String> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .filter_map(|(branch_tick, horizon)| {
+                                    let label = format!(
+                                        "{rule}/{seed} branch {branch_tick} horizon {horizon:?}"
+                                    );
+                                    let old = replay_baseline_from_tick_zero(
+                                        manifest.clone(),
+                                        *branch_tick,
+                                        *horizon,
+                                    )
+                                    .unwrap();
+                                    match baseline_from_checkpoint_index(
+                                        index,
+                                        manifest,
+                                        frames.clone(),
+                                        debug.clone(),
+                                        events.clone(),
+                                        *branch_tick,
+                                        *horizon,
+                                    ) {
+                                        Ok(new) => {
+                                            assert_same_baseline(&old, &new, &label);
+                                            None
+                                        }
+                                        Err(e) => Some(format!("{label}: {e:?}")),
+                                    }
+                                })
+                                .collect::<Vec<String>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap())
+                    .collect()
+            });
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+    }
 }

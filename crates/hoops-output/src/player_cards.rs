@@ -111,6 +111,7 @@ struct Shot {
     defender_slot: u8,
     defender_dist_mm: u16,
     release_tick: u32,
+    is_putback: bool,
 }
 
 #[derive(Default)]
@@ -154,9 +155,20 @@ pub fn project_player_cards(frames: &[PublicFrameV1], events: &[GameRecordEventV
     let mut released: BTreeMap<u32, Shot> = BTreeMap::new();
     let mut resolved: BTreeMap<u32, (bool, bool, u8)> = BTreeMap::new(); // id -> (made, blocked, blocker)
     let mut turnovers: BTreeMap<u8, TurnoverBreakdown> = BTreeMap::new();
+    let ordered_events = events.windows(2).all(|w| w[0].tick <= w[1].tick);
+    let ordered_frames = frames.windows(2).all(|w| w[0].tick <= w[1].tick);
+    let mut last_offensive_rebound = [None; 256];
+    let mut first_release_at_tick = [None; 256];
 
     for ev in events {
         match &ev.payload {
+            GameRecordEventPayload::ReboundSecured {
+                rebounder_roster_idx,
+                is_offensive,
+                ..
+            } if ordered_events && *is_offensive != 0 => {
+                last_offensive_rebound[usize::from(*rebounder_roster_idx)] = Some(ev.tick);
+            }
             GameRecordEventPayload::ShotReleased {
                 shot_id,
                 shooter_roster_idx,
@@ -168,6 +180,22 @@ pub fn project_player_cards(frames: &[PublicFrameV1], events: &[GameRecordEventV
                 ..
             } => {
                 let zone = (*release_zone as usize).min(ZONES - 1);
+                let shooter = usize::from(*shooter_roster_idx);
+                let is_putback = if ordered_events {
+                    // The old scan stops at the first release by this shooter on
+                    // this tick, even if more releases or rebounds share the tick.
+                    match first_release_at_tick[shooter] {
+                        Some((tick, putback)) if tick == ev.tick => putback,
+                        _ => {
+                            let putback = last_offensive_rebound[shooter]
+                                .is_some_and(|tick| ev.tick - tick <= PUTBACK_WINDOW_TICKS);
+                            first_release_at_tick[shooter] = Some((ev.tick, putback));
+                            putback
+                        }
+                    }
+                } else {
+                    false
+                };
                 released.insert(
                     *shot_id,
                     Shot {
@@ -180,6 +208,7 @@ pub fn project_player_cards(frames: &[PublicFrameV1], events: &[GameRecordEventV
                         defender_slot: *defender_slot,
                         defender_dist_mm: *nearest_def_dist_mm,
                         release_tick: ev.tick,
+                        is_putback,
                     },
                 );
             }
@@ -391,18 +420,30 @@ pub fn project_player_cards(frames: &[PublicFrameV1], events: &[GameRecordEventV
     // ---- screen assists from SetScreen flags in the frames before a make ----
     let mut screens: BTreeMap<u8, ScreenAssistCard> = BTreeMap::new();
     for s in shots.iter().filter(|s| s.made) {
-        if released_is_putback(events, s) {
+        if s.is_putback || (!ordered_events && released_is_putback(events, s)) {
             continue;
         }
-        let Some(shooter_slot) = (0..10).find(|&i| {
-            frame_index_at(frames, s.release_tick)
-                .is_some_and(|fi| frames[fi].players[i].roster_idx == s.shooter)
-        }) else {
+        let Some(fi) = frame_index_at(frames, s.release_tick) else {
+            continue;
+        };
+        let Some(shooter_slot) = frames[fi]
+            .players
+            .iter()
+            .position(|p| p.roster_idx == s.shooter)
+        else {
             continue;
         };
         let lo = s.release_tick.saturating_sub(SCREEN_ASSIST_WINDOW_TICKS);
+        let window = if ordered_frames {
+            let first = frames.partition_point(|f| f.tick < lo);
+            // `fi` is the last frame at or before the release, including all
+            // equal-tick frames. A gap may leave the entire window empty.
+            &frames[first..fi + 1]
+        } else {
+            frames
+        };
         let mut credit: Option<(u32, u8)> = None; // (tick, roster)
-        for frame in frames
+        for frame in window
             .iter()
             .filter(|f| f.tick >= lo && f.tick <= s.release_tick)
         {

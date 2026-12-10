@@ -59,8 +59,134 @@ fn test_config(name: &str) -> (ServerConfig, TempTestDir) {
         data_dir: tmp.path().to_path_buf(),
         jwt_secret: "test-secret-key".to_owned(),
         allow_demo_auth: false,
+        dev_reload: false,
     };
     (cfg, tmp)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_reload_is_validated_and_only_changes_future_matches() {
+    let (mut cfg, tmp) = test_config("dev_reload");
+    let configs = tmp.path().join("configs");
+    for dir in [
+        "rules",
+        "tunables",
+        "badges",
+        "playbooks",
+        "defenses",
+        "teams",
+    ] {
+        std::fs::create_dir_all(configs.join(dir)).unwrap();
+        for file in std::fs::read_dir(cfg.configs_dir.join(dir)).unwrap() {
+            let file = file.unwrap();
+            if file.path().extension().is_some_and(|ext| ext == "toml") {
+                std::fs::copy(file.path(), configs.join(dir).join(file.file_name())).unwrap();
+            }
+        }
+    }
+    cfg.configs_dir = configs.clone();
+    let normal = build_state(cfg.clone()).await.unwrap();
+    assert_eq!(
+        normal.reload_dev_config().await.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let mut modified_clone = normal.clone();
+    modified_clone.config.dev_reload = true;
+    assert_eq!(
+        modified_clone.reload_dev_config().await.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "a clone cannot enable reload on a production state"
+    );
+    drop(modified_clone);
+    drop(normal);
+    cfg.dev_reload = true;
+    let mut remote = cfg.clone();
+    remote.bind = "0.0.0.0:0".to_owned();
+    assert!(build_state(remote).await.is_err());
+    let state = build_state(cfg).await.unwrap();
+    let app = build_router(state.clone());
+    let request = |method: &'static str, uri: &'static str, body: &'static str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    state
+                        .auth
+                        .issue_token("coach".into(), hoops_server::Role::Home, None, 3600)
+                        .unwrap()
+                ),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    let start = || async {
+        let res = request("POST", "/api/v1/simulations", r#"{"mode":"live"}"#)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = json["sim_id"].as_str().unwrap();
+        state.live_handles.read().await.get(id).unwrap().clone()
+    };
+    let mut redirected = state.clone();
+    redirected.config.configs_dir = tmp.path().join("nonexistent-override");
+    redirected.reload_dev_config().await.unwrap();
+    let old = start().await;
+    let old_quarter = old.init_spec.ruleset.clocks.quarter_sec;
+    let rules = configs.join("rules/nba.toml");
+    let original = std::fs::read_to_string(&rules).unwrap();
+    let updated = original.replace("quarter_sec = 720", "quarter_sec = 600");
+    assert_ne!(original, updated);
+    let snapshot = state.config_snapshot().await;
+    let old_usage = state.quotas.config_cache_pool.used();
+    let available = state.quotas.config_cache_pool.cap() - old_usage;
+    let reserve = state
+        .quotas
+        .config_cache_pool
+        .try_reserve(available)
+        .unwrap();
+    assert!(
+        state.reload_dev_config().await.is_err(),
+        "reload must respect the configuration quota"
+    );
+    assert!(Arc::ptr_eq(&snapshot, &state.config_snapshot().await));
+    drop(reserve);
+    assert_eq!(state.quotas.config_cache_pool.used(), old_usage);
+    std::fs::write(&rules, "invalid = [").unwrap();
+    assert!(state.reload_dev_config().await.is_err());
+    assert!(Arc::ptr_eq(&snapshot, &state.config_snapshot().await));
+    std::fs::write(&rules, updated).unwrap();
+    state.reload_dev_config().await.unwrap();
+    assert!(!Arc::ptr_eq(&snapshot, &state.config_snapshot().await));
+    assert!(
+        state.quotas.config_cache_pool.used() > old_usage,
+        "old snapshot must remain accounted while in use"
+    );
+    drop(snapshot);
+    assert_eq!(state.quotas.config_cache_pool.used(), old_usage);
+    assert_eq!(old.init_spec.ruleset.clocks.quarter_sec, old_quarter);
+    let new = start().await;
+    assert_eq!(new.init_spec.ruleset.clocks.quarter_sec, 600);
+    std::fs::write(&rules, original).unwrap();
+    state.reload_dev_config().await.unwrap();
+    assert_eq!(
+        state
+            .config_snapshot()
+            .await
+            .bundle
+            .nba_ruleset
+            .clocks
+            .quarter_sec,
+        old_quarter
+    );
+    assert_eq!(new.init_spec.ruleset.clocks.quarter_sec, 600);
 }
 
 async fn http_req(
@@ -567,10 +693,172 @@ async fn test_live_ws_binary_frames_coach_cmd_pvp_delete_403_and_forfeit() {
     ));
 }
 
+/// Advance only the actor clock, then wait for the actor to acknowledge the
+/// resulting durable step/timer transition. WAL and wall-time timeouts remain real.
+#[cfg(feature = "test-clock")]
+async fn advance_live_actor(
+    clock: &hoops_server::clock::manual::ManualClock,
+    handle: &hoops_server::LiveMatchHandle,
+) {
+    use hoops_server::clock::ServiceClock;
+    use hoops_server::wal::ServiceTimerKind;
+
+    let (timer, tick) = handle.timer_state_for_test().await.unwrap();
+    let advance = if timer.kind == ServiceTimerKind::None as u8 {
+        100
+    } else {
+        timer.deadline_wall_ms.saturating_sub(clock.now_ms())
+    };
+    clock.advance_ms(advance);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (after, new_tick) = handle.timer_state_for_test().await.unwrap();
+            if after != timer || new_tick != tick {
+                break;
+            }
+            // The actor prioritizes control messages. Yield long enough for its
+            // clock branch to run, without relying on real match pacing.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("actor did not observe the clock advance");
+}
+
+/// Exercise a real actor and durable WAL against a controllable clock. This is
+/// in addition to, not a replacement for, the real-time WS integration tests.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn manual_clock_preserves_deadlines_pause_and_wal_recovery() {
+    use hoops_server::clock::{manual::ManualClock, ServiceClock};
+    use hoops_server::wal::ServiceTimerKind;
+
+    let (cfg, _tmp) = test_config("manual_clock");
+    let mut state = build_state(cfg).await.unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    state.set_live_clock_for_test(clock.clone());
+    let app = build_router(state.clone());
+    let token = state
+        .auth
+        .issue_token("coach-home".into(), hoops_server::Role::Home, None, 3600)
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/simulations")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"mode":"live","rule_id":"nba","seed":3,"pace_multiplier":5}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let sim_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let handle = state
+        .live_handles
+        .read()
+        .await
+        .get(&sim_id)
+        .unwrap()
+        .clone();
+
+    // Find an actual service deadline, not a fabricated timer. Bound both real
+    // execution time and the number of virtual steps to make hangs observable.
+    let (timer, tick) = tokio::time::timeout(Duration::from_secs(15), async {
+        for _ in 0..500 {
+            let (timer, tick) = handle.timer_state_for_test().await.unwrap();
+            if timer.kind != ServiceTimerKind::None as u8 {
+                return (timer, tick);
+            }
+            advance_live_actor(&clock, &handle).await;
+        }
+        panic!("the recorded game did not reach a service timer");
+    })
+    .await
+    .unwrap();
+    assert!(timer.deadline_wall_ms > clock.now_ms());
+    let (paused, paused_tick) = handle.set_playback_paused(true).await.unwrap();
+    assert!(paused);
+    assert_eq!(paused_tick, tick);
+    let pause_advance = timer.deadline_wall_ms - clock.now_ms() + 700;
+    clock.advance_ms(pause_advance);
+    assert_eq!(
+        handle.timer_state_for_test().await.unwrap(),
+        (timer, tick),
+        "paused time must not expire the timer"
+    );
+    let (paused, resumed_tick) = handle.set_playback_paused(false).await.unwrap();
+    assert!(!paused);
+    assert_eq!(resumed_tick, tick);
+    let (resumed_timer, _) = handle.timer_state_for_test().await.unwrap();
+    assert_eq!(resumed_timer.kind, timer.kind);
+    assert_eq!(
+        resumed_timer.deadline_wall_ms,
+        timer.deadline_wall_ms + pause_advance
+    );
+
+    let remaining = resumed_timer.deadline_wall_ms - clock.now_ms();
+    assert!(remaining > 0);
+    clock.advance_ms(remaining - 1);
+    assert_eq!(
+        handle.timer_state_for_test().await.unwrap(),
+        (resumed_timer, tick),
+        "timer fired before its deadline"
+    );
+    clock.advance_ms(1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (after, next_tick) = handle.timer_state_for_test().await.unwrap();
+            if after != resumed_timer || next_tick != tick {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("timer did not fire at the deadline");
+
+    let snapshot = handle.query_state().await.unwrap();
+    let last_tick = snapshot.tail_frames.last().unwrap().tick;
+    let (_, _, checkpoint, recovered, tail) =
+        state.wal.recover_simulation_from_wal(&sim_id).unwrap();
+    let durable_tick = tail
+        .iter()
+        .rev()
+        .find_map(|(_, _, record)| match record {
+            hoops_server::wal::WalRecord::StepCommit {
+                durable_completed_frame_tick,
+                ..
+            } => Some(*durable_completed_frame_tick),
+            _ => None,
+        })
+        .unwrap_or(checkpoint.durable_published_frame_tick);
+    assert_eq!(
+        durable_tick, last_tick,
+        "published frame must be durable before it is observed"
+    );
+    assert!(recovered.state.sim_tick >= last_tick);
+}
+
 #[tokio::test]
 async fn test_live_sealed_chunks_stream_into_final_archives() {
     let (cfg, tmp) = test_config("live_chunks");
     let state = build_state(cfg).await.unwrap();
+    #[cfg(feature = "test-clock")]
+    let (state, clock) = {
+        let mut state = state;
+        let clock = Arc::new(hoops_server::clock::manual::ManualClock::new(1_000_000));
+        state.set_live_clock_for_test(clock.clone());
+        (state, clock)
+    };
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -611,7 +899,27 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
         .unwrap()
         .to_owned();
 
-    // 越过 600 帧，使公共分块与调试分块各至少封口一次
+    // Cross 600 frames, preserving the same chunk, archive and WAL assertions.
+    // Only the all-features test build injects virtual actor time; default builds
+    // continue to exercise the original real-time path.
+    #[cfg(feature = "test-clock")]
+    {
+        let handle = state
+            .live_handles
+            .read()
+            .await
+            .get(&sim_id)
+            .unwrap()
+            .clone();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while handle.timer_state_for_test().await.unwrap().1 <= 600 {
+                advance_live_actor(&clock, &handle).await;
+            }
+        })
+        .await
+        .expect("manual clock must reach and seal the first 600 frames");
+    }
+    #[cfg(not(feature = "test-clock"))]
     tokio::time::timeout(Duration::from_secs(180), async {
         loop {
             if state.archive_store.get_entry(&sim_id).unwrap().last_tick > 600 {
@@ -765,10 +1073,12 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
         serde_json::from_slice::<serde_json::Value>(&health).unwrap()["active_live_games"],
         0
     );
+    let mut finished_responses = Vec::new();
     for path in [
         "/boxscore",
         "/events?after_event_seq=0&limit=5",
         "/narrative",
+        "/frames?stream=debug&from_tick=600&to_tick=600",
     ] {
         let (st, body) = http_req(
             addr,
@@ -778,7 +1088,54 @@ async fn test_live_sealed_chunks_stream_into_final_archives() {
             None,
         )
         .await;
-        assert_eq!(st, 200, "{path}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            st,
+            if path.starts_with("/frames") {
+                206
+            } else {
+                200
+            },
+            "{path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        finished_responses.push((path, st, body));
+    }
+    assert!(state.batch_results.write().await.remove(&sim_id).is_some());
+    for (path, status, body) in finished_responses {
+        let after = http_req(
+            addr,
+            "GET",
+            &format!("/api/v1/simulations/{sim_id}{path}"),
+            Some(&token_home),
+            None,
+        )
+        .await;
+        if path == "/boxscore" {
+            // The archive fallback follows batch semantics and reports the engine's
+            // final court time. The hot Live record applied the forfeit's GameEnded
+            // before the last frame and then counted that frame (`DEC-077`).
+            let Some(hoops_core::GameRecordEventPayload::GameEnded {
+                final_court_time_ds,
+                ..
+            }) = public.events.iter().rev().find_map(|ev| match &ev.payload {
+                ended @ hoops_core::GameRecordEventPayload::GameEnded { .. } => Some(ended.clone()),
+                _ => None,
+            })
+            else {
+                unreachable!()
+            };
+            let mut hot: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let cold: serde_json::Value = serde_json::from_slice(&after.1).unwrap();
+            for line in hot["players"].as_array_mut().unwrap() {
+                line["court_time_ds"] = serde_json::json!(
+                    final_court_time_ds.0[line["roster_idx"].as_u64().unwrap() as usize]
+                );
+            }
+            assert_eq!(after.0, status);
+            assert_eq!(hot, cold, "after eviction: {path}");
+            continue;
+        }
+        assert_eq!(after, (status, body), "after eviction: {path}");
     }
 }
 
@@ -804,6 +1161,8 @@ async fn reap_window_dead_live_handle_falls_back_to_promoted_batch_results() {
 
     let init_spec = Arc::new(
         state
+            .config_snapshot()
+            .await
             .bundle
             .build_match_init_spec(
                 "nba",
@@ -1133,6 +1492,19 @@ async fn test_wal_fencing_cas_guards_and_byte_quota_pool() {
         .cas_publish_complete("s1", 1, "a".into(), "r".into(), None)
         .is_err());
 
+    assert!(store
+        .cas_publish_complete(
+            "s1",
+            2,
+            "s1/missing.hframes.zst".into(),
+            "s1/missing.hreplay".into(),
+            None
+        )
+        .is_err());
+    assert!(!store.get_entry("s1").unwrap().archive_status.is_terminal());
+    for uri in ["s1/epoch_2_gen_0.hframes.zst", "s1/epoch_2.hreplay"] {
+        store.write_atomic_artifact(uri, b"test artifact").unwrap();
+    }
     let c1 = store
         .cas_publish_complete(
             "s1",
@@ -1167,6 +1539,14 @@ async fn test_wal_fencing_cas_guards_and_byte_quota_pool() {
     assert!(matches!(c3, CasOutcome::AlreadyCompleted { .. }));
 
     assert!(!store.safe_delete_unpublished_candidate("s1", "s1/epoch_2.hreplay"));
+    let recovered = ArchiveStore::new(store.base_dir.clone()).unwrap();
+    let entry = recovered.get_entry("s1").unwrap();
+    assert_eq!(entry.owner_user_id, "u1");
+    assert_eq!(entry.lease_epoch, 2);
+    assert_eq!(
+        entry.archive_status,
+        store.get_entry("s1").unwrap().archive_status
+    );
     let _ = wal;
 }
 
@@ -1523,6 +1903,167 @@ async fn test_narrative_endpoint_locks_live_matches_and_serves_finished_ones() {
         .unwrap()
         .sidecars;
     assert!(!sidecars.is_empty() && sidecars.iter().all(|(s, _)| *s == 0));
+}
+
+#[tokio::test]
+async fn published_frame_projections_survive_eviction_and_restart_without_crossing_roles() {
+    use hoops_server::Role;
+
+    async fn request(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: &str,
+    ) -> (StatusCode, Vec<u8>) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        (
+            status,
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+
+    let (cfg, _tmp) = test_config("archive_projections");
+    let state = build_state(cfg.clone()).await.unwrap();
+    let app = build_router(state.clone());
+    let token = |role, bound| {
+        state
+            .auth
+            .issue_token("coach".to_owned(), role, bound, 3600)
+            .unwrap()
+    };
+    let home = token(Role::Home, None);
+    let away = token(Role::Away, None);
+    let fan = token(Role::Spectator, None);
+    let admin = token(Role::ServiceAdmin, None);
+    let invalid = token(Role::Home, Some("other_match".into()));
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/simulations",
+        &home,
+        r#"{"mode":"full_trace","seed":42,"max_ticks":620}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let id = body["sim_id"].as_str().unwrap();
+    let path = format!("/api/v1/simulations/{id}/frames");
+    let uri = state
+        .archive_store
+        .get_entry(id)
+        .unwrap()
+        .published_artifact_uri
+        .unwrap();
+
+    let mut initial = Vec::new();
+    for (token, side_mask) in [(&home, 1), (&fan, 0), (&away, 2), (&admin, 3)] {
+        let (status, body) = request(&app, "GET", &path, token, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded = decode_soa_zstd_archive(&body).unwrap();
+        assert_eq!(
+            decoded
+                .sidecars
+                .iter()
+                .fold(0, |mask, (side, _)| mask | (1 << side)),
+            side_mask
+        );
+        assert_eq!(
+            request(&app, "GET", &path, token, "").await.1,
+            body,
+            "warm response changed"
+        );
+        initial.push(body);
+    }
+    assert_eq!(
+        request(&app, "GET", &path, &invalid, "").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&app, "GET", &format!("{path}?stream=coach"), &fan, "")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut summaries = Vec::new();
+    for suffix in ["boxscore", "events?limit=5", "narrative"] {
+        let endpoint = format!("/api/v1/simulations/{id}/{suffix}");
+        let response = request(&app, "GET", &endpoint, &fan, "").await;
+        assert_eq!(response.0, StatusCode::OK);
+        summaries.push((endpoint, response));
+    }
+    assert!(
+        state.batch_results.write().await.remove(id).is_some(),
+        "simulate hot result eviction"
+    );
+    assert_eq!(request(&app, "GET", &path, &fan, "").await.1, initial[1]);
+    for (endpoint, expected) in &summaries {
+        assert_eq!(&request(&app, "GET", endpoint, &fan, "").await, expected);
+    }
+
+    // Replacing the file at the same URI must invalidate every role's projection.
+    state
+        .archive_store
+        .write_atomic_artifact(&uri, b"broken")
+        .unwrap();
+    for token in [&home, &fan, &away, &admin] {
+        assert_eq!(
+            request(&app, "GET", &path, token, "").await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+    state
+        .archive_store
+        .write_atomic_artifact(&uri, &initial[3])
+        .unwrap();
+    assert_eq!(request(&app, "GET", &path, &away, "").await.1, initial[2]);
+    drop(app);
+    drop(state);
+
+    let restarted = build_state(cfg).await.unwrap();
+    assert!(restarted.batch_results.read().await.is_empty());
+    assert_eq!(
+        restarted.archive_store.get_entry(id).unwrap().owner_user_id,
+        "coach"
+    );
+    let app = build_router(restarted);
+    for (token, expected) in [&home, &fan, &away, &admin].into_iter().zip(initial) {
+        assert_eq!(
+            request(&app, "GET", &path, token, "").await,
+            (StatusCode::OK, expected)
+        );
+    }
+    for (endpoint, expected) in summaries {
+        assert_eq!(request(&app, "GET", &endpoint, &fan, "").await, expected);
+    }
+    assert_eq!(
+        request(&app, "GET", &path, &invalid, "").await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 /// P2.3 (HANDOFF §20): What-If CRN success path with explicit Δ fields and determinism, own
@@ -1908,4 +2449,122 @@ async fn server_rejects_default_secret_on_non_loopback_and_blocks_demo_admin_esc
         .await
         .unwrap();
     assert_eq!(admin_resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// The Viewer's 1 Hz live polls go through the hot view: it must return the same
+/// boxscore and the same `/events` partition as the full snapshot, while cloning
+/// neither the event log nor the tail frames. Timings are printed, not asserted.
+#[cfg(feature = "test-clock")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_hot_view_matches_the_full_snapshot_without_cloning_it() {
+    use hoops_server::clock::manual::ManualClock;
+
+    let (cfg, _tmp) = test_config("hot_view");
+    let mut state = build_state(cfg).await.unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    state.set_live_clock_for_test(clock.clone());
+    let app = build_router(state.clone());
+    let token = state
+        .auth
+        .issue_token("coach-home".into(), hoops_server::Role::Home, None, 3600)
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/simulations")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"mode":"live","rule_id":"nba","seed":42,"pace_multiplier":5}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let sim_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["sim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let handle = state
+        .live_handles
+        .read()
+        .await
+        .get(&sim_id)
+        .unwrap()
+        .clone();
+
+    // A late-game state: at least 6,000 published ticks with their events retained.
+    let tick = tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let (_, tick) = handle.timer_state_for_test().await.unwrap();
+            if tick >= 6_000 {
+                return tick;
+            }
+            advance_live_actor(&clock, &handle).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let snapshot = handle.query_state().await.unwrap();
+    assert!(snapshot.events.len() > 200, "late-game event log");
+    let partition = |after: u64, limit: Option<usize>| {
+        let items = &snapshot.events;
+        let start = items.partition_point(|(ev, _)| ev.event_seq <= after);
+        let start = limit.map_or(start, |l| {
+            start.max(items.len().saturating_sub(l.min(1_000)))
+        });
+        items[start..].to_vec()
+    };
+    for (after, limit) in [
+        (0, None),
+        (0, Some(90)),
+        ((snapshot.events.len() / 2) as u64, Some(90)),
+        (u64::MAX, Some(90)),
+        (u64::MAX, None),
+        (3, Some(1)),
+        (5, Some(5_000)),
+    ] {
+        let view = handle.query_live_view(after, limit).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&view.boxscore).unwrap(),
+            serde_json::to_value(&snapshot.boxscore).unwrap(),
+            "boxscore after={after} limit={limit:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&view.events).unwrap(),
+            serde_json::to_value(partition(after, limit)).unwrap(),
+            "events after={after} limit={limit:?}"
+        );
+    }
+
+    // Same work per call (the boxscore), interleaved; only the clone scope differs.
+    const ITERS: u32 = 300;
+    let mut full = Duration::ZERO;
+    let mut hot = Duration::ZERO;
+    for i in 0..ITERS {
+        let t = std::time::Instant::now();
+        let s = handle.query_state().await.unwrap();
+        full += t.elapsed();
+        let t = std::time::Instant::now();
+        let v = handle.query_live_view(u64::MAX, Some(90)).await.unwrap();
+        hot += t.elapsed();
+        if i % 60 == 0 {
+            assert_eq!(
+                serde_json::to_value(&v.boxscore).unwrap(),
+                serde_json::to_value(&s.boxscore).unwrap()
+            );
+        }
+    }
+    eprintln!(
+        "tick {tick}: events {} tail_frames {} tail_debug {} | query_state {:?}/call | hot view {:?}/call",
+        snapshot.events.len(),
+        snapshot.tail_frames.len(),
+        snapshot.tail_debug_frames.len(),
+        full / ITERS,
+        hot / ITERS
+    );
 }

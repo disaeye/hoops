@@ -15,9 +15,9 @@ use hoops_core::{
     MatchInitSpecV2, SelfCoachFrameSidecar, StateHashMode, SELF_COACH_SIDECAR_BYTES,
 };
 use hoops_output::{
-    decode_raw_stream, decode_soa_zstd_archive_range, encode_soa_zstd_archive,
-    encode_soa_zstd_archive_with_coach_sidecars, parse_seek_index, Hps1Header, LiveBoxScoreState,
-    TacticalPbpNarrator, CHUNK_VERSION,
+    decode_raw_stream, decode_soa_zstd_archive_range, encode_soa_zstd_archive, ArchiveSidecars,
+    HReplayContainer, Hps1Header, LiveBoxScoreState, PbpZhContext, SoaArchiveDecoded,
+    StreamVisibility, TacticalPbpNarrator,
 };
 use serde::Deserialize;
 use tokio::sync::RwLock;
@@ -30,14 +30,15 @@ use crate::archive_store::{
 };
 use crate::auth::{Claims, ExternalCoachCommand, ExternalCommandRequest, JwtAuth, Role};
 use crate::batch_scheduler::{run_batch_simulation, BatchMode, BatchResultRecord};
+use crate::clock::{production_clock, ServiceClock};
 use crate::config::{
     ServerConfig, DEFAULT_DEV_JWT_SECRET, LIVE_POOL_ADMIT_LIMIT_BYTES, MAX_ACTIVE_LIVE_GAMES,
     MAX_RETAINED_BATCH_RESULTS, MAX_TRACKED_WAL_SIM_SLOTS, MAX_WS_CONNECTIONS,
 };
 use crate::error::ApiError;
 use crate::live_actor::{
-    decode_raw_bundle_for_browser, spawn_live_match, LiveMatchHandle, LiveMatchSpawnRequest,
-    SessionTransportEvent,
+    decode_raw_bundle_for_browser, spawn_live_match_with_clock, LiveMatchHandle,
+    LiveMatchSpawnRequest, SessionTransportEvent,
 };
 use crate::quota::{QuotaGuard, ServerQuotas};
 use crate::wal::{now_wall_ms, SharedDurableWalStore};
@@ -53,15 +54,72 @@ pub struct StoredBatchEntry {
 #[derive(Clone)]
 pub struct AppState {
     pub config: ServerConfig,
-    pub bundle: Arc<ConfigBundle>,
+    bundle: Arc<RwLock<Arc<ConfigSnapshot>>>,
+    dev_reload_path: Option<std::path::PathBuf>,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
+    live_clock: Arc<dyn ServiceClock>,
     pub auth: JwtAuth,
     pub quotas: Arc<ServerQuotas>,
-    pub _config_cache_guard: Option<Arc<QuotaGuard>>,
     pub wal: SharedDurableWalStore,
     pub archive_store: Arc<ArchiveStore>,
     pub live_handles: Arc<RwLock<BTreeMap<String, LiveMatchHandle>>>,
     pub batch_results: Arc<RwLock<BTreeMap<String, StoredBatchEntry>>>,
     pub batch_results_seq: Arc<AtomicU64>,
+}
+
+pub struct ConfigSnapshot {
+    pub bundle: ConfigBundle,
+    _quota: Option<QuotaGuard>,
+}
+
+impl AppState {
+    pub async fn config_snapshot(&self) -> Arc<ConfigSnapshot> {
+        Arc::clone(&*self.bundle.read().await)
+    }
+
+    /// In-process test injection only; the server binary has no virtual-clock flag.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub fn set_live_clock_for_test(&mut self, clock: Arc<dyn ServiceClock>) {
+        self.live_clock = clock;
+    }
+
+    /// Called by the local signal handler; no network endpoint can request a reload.
+    pub async fn reload_dev_config(&self) -> std::io::Result<()> {
+        let path = self.dev_reload_path.clone().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "development config reload is disabled",
+            )
+        })?;
+        // Serialize the complete load-and-swap operation: an older concurrent
+        // reload must not replace a later one after its validation completes.
+        let _reload = self.reload_lock.lock().await;
+        let pool = Arc::clone(&self.quotas.config_cache_pool);
+        let next = tokio::task::spawn_blocking(move || load_config_snapshot(&path, &pool, true))
+            .await
+            .map_err(std::io::Error::other)??;
+        *self.bundle.write().await = next;
+        Ok(())
+    }
+}
+
+fn load_config_snapshot(
+    path: &std::path::Path,
+    pool: &Arc<crate::quota::ByteQuotaPool>,
+    require_quota: bool,
+) -> std::io::Result<Arc<ConfigSnapshot>> {
+    // Resolve a versioned directory symlink once, so an atomic symlink switch
+    // during parsing cannot mix files from two releases.
+    let resolved = std::fs::canonicalize(path)?;
+    let bundle = ConfigBundle::load_from_dir(&resolved).map_err(std::io::Error::other)?;
+    let quota = pool.try_reserve(estimate_config_bundle_bytes(&bundle));
+    if require_quota && quota.is_none() {
+        return Err(std::io::Error::other("configuration cache quota exceeded"));
+    }
+    Ok(Arc::new(ConfigSnapshot {
+        bundle,
+        _quota: quota,
+    }))
 }
 
 /// Approximate in-memory footprint of the loaded configuration bundle, measured as
@@ -96,10 +154,8 @@ fn estimate_config_bundle_bytes(bundle: &ConfigBundle) -> usize {
 }
 
 /// Insert a finished result into the in-memory cache for `/boxscore`, `/events` and
-/// `/narrative`, evicting the oldest entries beyond `MAX_RETAINED_BATCH_RESULTS`. Once
-/// evicted, `/frames`, `/replay`, `/analytics` and `/whatif` still read from the archive
-/// store while those three hot-cache handlers stop serving the match (and its quota is
-/// released).
+/// `/narrative`, evicting the oldest entries beyond `MAX_RETAINED_BATCH_RESULTS`.
+/// Published matches can fall back to the archive; FastBatch has no archive.
 pub(crate) async fn retain_batch_result(
     state: &AppState,
     sim_id: String,
@@ -137,9 +193,8 @@ pub(crate) async fn retain_batch_result(
 /// live handle (releasing the Live pool quota and the admission slot).
 async fn reap_finished_live(state: &AppState, sim_id: String, record: Option<BatchResultRecord>) {
     if let Some(record) = record {
-        // Account the retained copy against the batch pool; if it cannot be afforded,
-        // `/frames`, `/replay`, `/analytics` and `/whatif` still read from the archive
-        // store while the hot-cache handlers stop serving it after the handle is removed.
+        // Published matches remain queryable through the archive if the batch
+        // pool cannot afford a hot copy of the finished result.
         let approx_bytes = record.events.iter().map(|(_, s)| s.len()).sum::<usize>()
             + record.events.len() * std::mem::size_of::<hoops_core::GameRecordEventV1>()
             + 16 * 1024;
@@ -158,24 +213,32 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
         )
         .into());
     }
+    if cfg.dev_reload && (!cfg!(unix) || !cfg.is_loopback_bind()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--dev-reload requires a Unix loopback bind",
+        )
+        .into());
+    }
     fs::create_dir_all(&cfg.data_dir)?;
-    let bundle = Arc::new(ConfigBundle::load_from_dir(&cfg.configs_dir)?);
     let auth = JwtAuth::new(&cfg.jwt_secret);
     let quotas = Arc::new(ServerQuotas::default());
-    let config_cache_bytes = estimate_config_bundle_bytes(&bundle);
-    let _config_cache_guard = quotas
-        .config_cache_pool
-        .try_reserve(config_cache_bytes)
-        .map(Arc::new);
+    let bundle = Arc::new(RwLock::new(load_config_snapshot(
+        &cfg.configs_dir,
+        &quotas.config_cache_pool,
+        cfg.dev_reload,
+    )?));
     let wal = SharedDurableWalStore::open(cfg.data_dir.join("wal"))?;
     let archive_store = Arc::new(ArchiveStore::new(cfg.data_dir.join("archives"))?);
 
     Ok(AppState {
+        dev_reload_path: cfg.dev_reload.then(|| cfg.configs_dir.clone()),
         config: cfg,
         bundle,
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+        live_clock: production_clock(),
         auth,
         quotas,
-        _config_cache_guard,
         wal,
         archive_store,
         live_handles: Arc::new(RwLock::new(BTreeMap::new())),
@@ -313,27 +376,28 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
 }
 
 async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let snapshot = state.config_snapshot().await;
+    let bundle = &snapshot.bundle;
     let rules = vec![
         serde_json::json!({
             "rule_id": "nba",
             "name": "NBA 2023-24",
-            "court_length_m": state.bundle.nba_ruleset.court.length_m,
-            "court_width_m": state.bundle.nba_ruleset.court.width_m,
-            "quarter_sec": state.bundle.nba_ruleset.clocks.quarter_sec,
-            "foul_out_limit": state.bundle.nba_ruleset.fouls.foul_out_limit,
+            "court_length_m": bundle.nba_ruleset.court.length_m,
+            "court_width_m": bundle.nba_ruleset.court.width_m,
+            "quarter_sec": bundle.nba_ruleset.clocks.quarter_sec,
+            "foul_out_limit": bundle.nba_ruleset.fouls.foul_out_limit,
         }),
         serde_json::json!({
             "rule_id": "fiba",
             "name": "FIBA 2024",
-            "court_length_m": state.bundle.fiba_ruleset.court.length_m,
-            "court_width_m": state.bundle.fiba_ruleset.court.width_m,
-            "quarter_sec": state.bundle.fiba_ruleset.clocks.quarter_sec,
-            "foul_out_limit": state.bundle.fiba_ruleset.fouls.foul_out_limit,
+            "court_length_m": bundle.fiba_ruleset.court.length_m,
+            "court_width_m": bundle.fiba_ruleset.court.width_m,
+            "quarter_sec": bundle.fiba_ruleset.clocks.quarter_sec,
+            "foul_out_limit": bundle.fiba_ruleset.fouls.foul_out_limit,
         }),
     ];
 
-    let teams: Vec<_> = state
-        .bundle
+    let teams: Vec<_> = bundle
         .teams
         .iter()
         .map(|t| {
@@ -361,8 +425,7 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
         })
         .collect();
 
-    let playbooks: Vec<_> = state
-        .bundle
+    let playbooks: Vec<_> = bundle
         .playbooks
         .iter()
         .map(|p| {
@@ -374,8 +437,7 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
         })
         .collect();
 
-    let defenses: Vec<_> = state
-        .bundle
+    let defenses: Vec<_> = bundle
         .defenses
         .iter()
         .map(|d| {
@@ -392,7 +454,7 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
         "teams": teams,
         "playbooks": playbooks,
         "defenses": defenses,
-        "badges": state.bundle.badges.iter().map(|b| &b.badge_id).collect::<Vec<_>>(),
+        "badges": bundle.badges.iter().map(|b| &b.badge_id).collect::<Vec<_>>(),
     }))
 }
 
@@ -462,6 +524,8 @@ async fn create_simulation_handler(
             StateHashMode::PerTickRolling
         };
         state
+            .config_snapshot()
+            .await
             .bundle
             .build_match_init_spec(
                 &req.rule_id,
@@ -594,16 +658,19 @@ async fn create_simulation_handler(
             };
             state.archive_store.insert_entry(entry);
 
-            let (handle, actor_task) = spawn_live_match(LiveMatchSpawnRequest {
-                sim_id: sim_id.clone(),
-                init_spec,
-                home_participant_id: home_pid,
-                away_participant_id: away_pid,
-                pace_multiplier: req.pace_multiplier,
-                quotas: state.quotas.clone(),
-                wal: state.wal.clone(),
-                archive_store: state.archive_store.clone(),
-            })
+            let (handle, actor_task) = spawn_live_match_with_clock(
+                LiveMatchSpawnRequest {
+                    sim_id: sim_id.clone(),
+                    init_spec,
+                    home_participant_id: home_pid,
+                    away_participant_id: away_pid,
+                    pace_multiplier: req.pace_multiplier,
+                    quotas: state.quotas.clone(),
+                    wal: state.wal.clone(),
+                    archive_store: state.archive_store.clone(),
+                },
+                Arc::clone(&state.live_clock),
+            )
             .await?;
 
             let resp_entry = state.archive_store.get_entry(&sim_id);
@@ -689,16 +756,6 @@ impl SidecarPolicy {
             SidecarPolicy::All => true,
         }
     }
-}
-
-/// Version of the first HSAD chunk, or `None` when the archive has no chunks.
-fn archive_first_chunk_version(bytes: &[u8]) -> Option<u16> {
-    let (_, seek, _) = parse_seek_index(bytes).ok()?;
-    let entry = seek.first()?;
-    let at = entry.file_offset as usize + 4;
-    bytes
-        .get(at..at + 2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
 }
 
 /// `SCD1` raw sidecar bundle: magic, `u32` record count, then 45-byte records in tick order.
@@ -795,8 +852,22 @@ async fn frames_handler(
 
     let want_raw = q.format.as_deref() == Some("raw");
 
+    if claims
+        .sim_id
+        .as_deref()
+        .is_some_and(|bound| bound != sim_id)
+    {
+        return Err(ApiError::forbidden(
+            "SimTokenMismatch",
+            "JWT sim_id does not match target match",
+        ));
+    }
+    if entry.kind == SimulationKind::Live && matches!(claims.role, Role::Home | Role::Away) {
+        check_participant_side(&claims, &entry)?;
+    }
+
     if want_debug {
-        let dbg_uri = entry.published_debug_uri.ok_or_else(|| {
+        let dbg_uri = entry.published_debug_uri.as_deref().ok_or_else(|| {
             ApiError::service_unavailable(
                 "ArchiveFinalizingInProgress",
                 "debug stream not ready",
@@ -805,60 +876,50 @@ async fn frames_handler(
         })?;
         let raw_bytes = state
             .archive_store
-            .read_artifact_async(&dbg_uri)
+            .read_artifact_async(dbg_uri)
             .await
             .map_err(|e| ApiError::internal(format!("read debug artifact: {e}")))?;
 
-        let (hdr_opt, frames, dbg_frames, events) = if &raw_bytes[..4] == b"HRW1" {
-            let batch_rec = state.batch_results.read().await;
-            let hdr = batch_rec
-                .get(&sim_id)
-                .and_then(|b| b.record.header_auth.clone());
-            let mut hr = hdr.unwrap_or_else(|| {
-                // fallback parse from live_handles if still registered
-                Hps1Header {
-                    format_version: 1,
-                    stream_visibility: hoops_output::StreamVisibility::AuthoritativeFull,
-                    roster_count: 30,
-                    frame_size_bytes: 124,
-                    debug_frame_size_bytes: 118,
-                    court_length_mm: 28650,
-                    court_width_mm: 15240,
-                    home_team_id: entry.home_team_id.clone(),
-                    away_team_id: entry.away_team_id.clone(),
-                    roster: Vec::new(),
-                    play_dict: Vec::new(),
-                    def_dict: Vec::new(),
-                }
-            });
-            if hr.roster.is_empty() {
-                if let Some(h) = state.live_handles.read().await.get(&sim_id) {
-                    hr = h.header_auth.clone();
-                }
-            }
-            let (f, d, e) = decode_raw_stream(
-                &raw_bytes,
-                hr.roster_count,
-                hr.play_dict.len() as u16,
-                hr.def_dict.len() as u16,
+        let (hdr, payload) = if raw_bytes.starts_with(b"HRW1") {
+            // Live archives have no inline HPS1 header. Use the persisted match
+            // spec, not mutable server configs or the evictable result cache.
+            let uri = entry
+                .published_replay_uri
+                .as_deref()
+                .ok_or_else(|| ApiError::internal("missing replay for raw debug archive"))?;
+            let replay = state
+                .archive_store
+                .read_artifact_async(uri)
+                .await
+                .map_err(|e| ApiError::internal(format!("read debug archive spec: {e}")))?;
+            let spec = HReplayContainer::from_bytes(&replay)
+                .map_err(|e| ApiError::internal(format!("decode debug archive spec: {e}")))?
+                .manifest
+                .init_spec;
+            (
+                Hps1Header::from_init_spec(&spec, StreamVisibility::AuthoritativeFull),
+                raw_bytes.as_slice(),
             )
-            .map_err(|e| ApiError::internal(format!("decode raw debug stream: {e}")))?;
-            (Some(hr), f, d, e)
         } else {
-            let hlen = u32::from_le_bytes(raw_bytes[0..4].try_into().unwrap()) as usize;
-            let hdr = Hps1Header::from_bytes(&raw_bytes[4..4 + hlen])
+            let (len, rest) = raw_bytes
+                .split_at_checked(4)
+                .ok_or_else(|| ApiError::internal("missing debug bundle header size"))?;
+            let hlen = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+            let (head, payload) = rest
+                .split_at_checked(hlen)
+                .ok_or_else(|| ApiError::internal("truncated debug bundle header"))?;
+            let hdr = Hps1Header::from_bytes(head)
                 .map_err(|e| ApiError::internal(format!("decode hps1: {e}")))?;
-            let (f, d, e) = decode_raw_stream(
-                &raw_bytes[4 + hlen..],
-                hdr.roster_count,
-                hdr.play_dict.len() as u16,
-                hdr.def_dict.len() as u16,
-            )
-            .map_err(|e| ApiError::internal(format!("decode raw stream: {e}")))?;
-            (Some(hdr), f, d, e)
+            (hdr, payload)
         };
+        let (frames, dbg_frames, events) = decode_raw_stream(
+            payload,
+            hdr.roster_count,
+            hdr.play_dict.len() as u16,
+            hdr.def_dict.len() as u16,
+        )
+        .map_err(|e| ApiError::internal(format!("decode raw debug stream: {e}")))?;
 
-        let hdr = hdr_opt.unwrap();
         let lo = q.from_tick.unwrap_or(0);
         let hi = q.to_tick.unwrap_or(u32::MAX);
         let mut f_sub = Vec::new();
@@ -902,6 +963,22 @@ async fn frames_handler(
             published_artifact_uri,
             ..
         } => {
+            if !want_coach && !want_raw && q.from_tick.is_none() && q.to_tick.is_none() {
+                let keep = match sidecar_policy {
+                    SidecarPolicy::None => ArchiveSidecars::None,
+                    SidecarPolicy::Own(0) => ArchiveSidecars::Home,
+                    SidecarPolicy::Own(_) => ArchiveSidecars::Away,
+                    SidecarPolicy::All => ArchiveSidecars::All,
+                };
+                let store = Arc::clone(&state.archive_store);
+                let uri = published_artifact_uri.clone();
+                let out =
+                    tokio::task::spawn_blocking(move || store.read_frame_projection(&uri, keep))
+                        .await
+                        .map_err(|e| ApiError::internal(format!("archive projection task: {e}")))?
+                        .map_err(|e| ApiError::internal(format!("project zstd archive: {e}")))?;
+                return Ok(binary_response(StatusCode::OK, out));
+            }
             let zstd_bytes = state
                 .archive_store
                 .read_artifact_async(published_artifact_uri)
@@ -923,32 +1000,6 @@ async fn frames_handler(
                     StatusCode::OK,
                     encode_sidecar_bundle(&kept),
                 ));
-            }
-            if !want_raw && q.from_tick.is_none() && q.to_tick.is_none() {
-                // A version-2 archive carries both sides' sidecars: spectators get none of
-                // them and a coach only its own side; admins download the artifact as is.
-                let carries_sidecars =
-                    archive_first_chunk_version(&zstd_bytes) == Some(CHUNK_VERSION);
-                if !carries_sidecars || sidecar_policy == SidecarPolicy::All {
-                    return Ok(binary_response(StatusCode::OK, zstd_bytes));
-                }
-                let dec = decode_soa_zstd_archive_range(&zstd_bytes, 0, u32::MAX)
-                    .map_err(|e| ApiError::internal(format!("decode zstd archive: {e}")))?;
-                let kept: Vec<(u8, SelfCoachFrameSidecar)> = dec
-                    .sidecars
-                    .iter()
-                    .filter(|(side, _)| sidecar_policy.keep(*side))
-                    .cloned()
-                    .collect();
-                let out = encode_soa_zstd_archive_with_coach_sidecars(
-                    &dec.header,
-                    &dec.frames,
-                    &dec.events,
-                    &kept,
-                    3,
-                )
-                .map_err(|e| ApiError::internal(format!("re-encode archive: {e}")))?;
-                return Ok(binary_response(StatusCode::OK, out));
             }
             let dec = decode_soa_zstd_archive_range(
                 &zstd_bytes,
@@ -1098,6 +1149,38 @@ async fn replay_handler(
     Ok(binary_response(StatusCode::OK, bytes))
 }
 
+fn published_frames_uri(entry: &SimulationDirectoryEntry) -> Option<&str> {
+    match &entry.archive_status {
+        ArchiveStatus::ArchiveComplete {
+            published_artifact_uri,
+            ..
+        } if entry.lifecycle == MatchLifecycleState::Finished => Some(published_artifact_uri),
+        _ => None,
+    }
+}
+
+async fn use_finished_frames<T: Send + 'static>(
+    state: &AppState,
+    uri: &str,
+    project: impl FnOnce(SoaArchiveDecoded) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let store = Arc::clone(&state.archive_store);
+    let uri = uri.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let bytes = store
+            .read_artifact(&uri)
+            .map_err(|e| ApiError::internal(format!("read published frames: {e}")))?;
+        let decoded = decode_soa_zstd_archive_range(&bytes, 0, u32::MAX)
+            .map_err(|e| ApiError::internal(format!("decode published frames: {e}")))?;
+        if decoded.header.stream_visibility != StreamVisibility::PublicOnly {
+            return Err(ApiError::internal("expected a public archive header"));
+        }
+        project(decoded)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("finished archive query task: {e}")))?
+}
+
 #[derive(Debug, Deserialize)]
 struct EventsQuery {
     #[serde(default)]
@@ -1130,9 +1213,10 @@ async fn events_handler(
 
     let mut query_err = None;
     let live_handle = { state.live_handles.read().await.get(&sim_id).cloned() };
+    // Live poll hot view: only the events after the watermark are cloned by the actor.
     let live_items = if let Some(handle) = live_handle {
-        match handle.query_state().await {
-            Ok(snap) => Some(snap.events),
+        match handle.query_live_view(q.after_event_seq, q.limit).await {
+            Ok(view) => Some(view.events),
             Err(err) => {
                 query_err = Some(err);
                 None
@@ -1143,8 +1227,24 @@ async fn events_handler(
     };
     let items: Vec<(GameRecordEventV1, String)> = if let Some(items) = live_items {
         items
-    } else if let Some(b) = state.batch_results.read().await.get(&sim_id) {
-        b.record.events.clone()
+    } else if let Some(events) = {
+        let results = state.batch_results.read().await;
+        results.get(&sim_id).map(|b| b.record.events.clone())
+    } {
+        events
+    } else if let Some(uri) = published_frames_uri(&entry) {
+        use_finished_frames(&state, uri, |decoded| {
+            let mut context = PbpZhContext::default();
+            Ok(decoded
+                .events
+                .into_iter()
+                .map(|ev| {
+                    let text = context.render(&decoded.header, &ev);
+                    (ev, text)
+                })
+                .collect())
+        })
+        .await?
     } else if let Some(err) = query_err {
         return Err(err);
     } else {
@@ -1236,14 +1336,21 @@ async fn narrative_handler(
     let (header, events): (Hps1Header, Vec<GameRecordEventV1>) = if let Some(pair) = live_narrative
     {
         pair
-    } else if let Some(b) = state.batch_results.read().await.get(&sim_id) {
-        let header = b.record.header_pub.clone().ok_or_else(|| {
-            ApiError::not_found("SimulationNotFound", format!("no header for {sim_id}"))
-        })?;
-        (
-            header,
-            b.record.events.iter().map(|(ev, _)| ev.clone()).collect(),
-        )
+    } else if let Some(pair) = {
+        let results = state.batch_results.read().await;
+        results.get(&sim_id).map(|b| {
+            let header = b.record.header_pub.clone().ok_or_else(|| {
+                ApiError::not_found("SimulationNotFound", format!("no header for {sim_id}"))
+            })?;
+            Ok::<_, ApiError>((
+                header,
+                b.record.events.iter().map(|(ev, _)| ev.clone()).collect(),
+            ))
+        })
+    } {
+        pair?
+    } else if let Some(uri) = published_frames_uri(&entry) {
+        use_finished_frames(&state, uri, |decoded| Ok((decoded.header, decoded.events))).await?
     } else if let Some(err) = query_err {
         return Err(err);
     } else {
@@ -1273,14 +1380,46 @@ async fn boxscore_handler(
     let _claims = state.auth.extract_from_headers_or_query(&headers, None)?;
     let mut query_err = None;
     let live_handle = { state.live_handles.read().await.get(&sim_id).cloned() };
+    // Live poll hot view: the boxscore alone, not the full actor snapshot.
     if let Some(handle) = live_handle {
-        match handle.query_state().await {
-            Ok(snap) => return Ok(Json(snap.boxscore)),
+        match handle.query_live_view(u64::MAX, None).await {
+            Ok(view) => return Ok(Json(view.boxscore)),
             Err(err) => query_err = Some(err),
         }
     }
     if let Some(b) = state.batch_results.read().await.get(&sim_id) {
         return Ok(Json(b.record.boxscore.clone()));
+    }
+    if let Some(entry) = state.archive_store.get_entry(&sim_id) {
+        if let Some(uri) = published_frames_uri(&entry) {
+            let replay_uri = entry
+                .published_replay_uri
+                .clone()
+                .ok_or_else(|| ApiError::internal("missing replay for finished boxscore"))?;
+            let store = Arc::clone(&state.archive_store);
+            return use_finished_frames(&state, uri, move |decoded| {
+                let bytes = store
+                    .read_artifact(&replay_uri)
+                    .map_err(|e| ApiError::internal(format!("read finished boxscore spec: {e}")))?;
+                let spec = HReplayContainer::from_bytes(&bytes)
+                    .map_err(|e| ApiError::internal(format!("decode finished boxscore spec: {e}")))?
+                    .manifest
+                    .init_spec;
+                let mut boxscore = LiveBoxScoreState::from_init_spec(&spec);
+                let mut events = decoded.events.iter().peekable();
+                for frame in &decoded.frames {
+                    boxscore.on_frame(frame);
+                    while events.peek().is_some_and(|event| event.tick <= frame.tick) {
+                        boxscore.apply_event(events.next().unwrap());
+                    }
+                }
+                for event in events {
+                    boxscore.apply_event(event);
+                }
+                Ok(Json(boxscore))
+            })
+            .await;
+        }
     }
     if let Some(err) = query_err {
         return Err(err);
@@ -1525,8 +1664,8 @@ fn check_participant_side(
     }
 }
 
-fn binary_response(status: StatusCode, bytes: Vec<u8>) -> Response {
-    let mut resp = Response::new(Body::from(bytes));
+fn binary_response(status: StatusCode, bytes: impl Into<Body>) -> Response {
+    let mut resp = Response::new(bytes.into());
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

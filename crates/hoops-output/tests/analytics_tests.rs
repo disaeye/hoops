@@ -279,6 +279,122 @@ fn a_screener_within_range_before_a_make_gets_a_screen_assist_but_a_far_one_does
 }
 
 #[test]
+fn screen_assist_windows_keep_inclusive_boundaries_and_do_not_cross_gaps() {
+    let screen = |tick, roster| frame(tick, &[(0, 0, 0, 0, 0), (1, roster, 1500, 0, 2)]);
+    let frames = vec![
+        screen(64, 1),  // out of range for the release at 100
+        screen(65, 2),  // inclusive lower bound, no frame on the release tick
+        screen(200, 3), // outside the release at 250; the window is empty
+        screen(300, 4), // duplicate ticks: last eligible frame wins
+        screen(300, 5),
+        screen(301, 6), // after the last release
+    ];
+    let mut events = Vec::new();
+    for (i, tick) in [1, 100, 250, 300].into_iter().enumerate() {
+        let id = i as u32 + 1;
+        events.push(shot_released(ShotReleaseSpec {
+            id,
+            tick,
+            seq: u64::from(id) * 2,
+            shooter: 0,
+            value: 2,
+            zone: 1,
+            defender_slot: 5,
+            dist_mm: 2000,
+            c_centi: 10,
+        }));
+        events.push(shot_resolved(
+            id,
+            tick,
+            u64::from(id) * 2 + 1,
+            true,
+            ROSTER_IDX_NONE,
+        ));
+    }
+    let cards = project_player_cards(&frames, &events);
+    assert_eq!(
+        cards
+            .screen_assists
+            .iter()
+            .map(|card| (card.roster_idx, card.screen_assists))
+            .collect::<Vec<_>>(),
+        [(2, 1), (5, 1)]
+    );
+}
+
+#[test]
+fn putbacks_keep_first_same_tick_release_order_and_rebound_boundary() {
+    let frames: Vec<_> = [100, 200, 300, 400]
+        .into_iter()
+        .map(|tick| frame(tick, &[(0, 0, 0, 0, 0), (1, 1, 1500, 0, 2)]))
+        .collect();
+    let release = |id, tick, seq| {
+        shot_released(ShotReleaseSpec {
+            id,
+            tick,
+            seq,
+            shooter: 0,
+            value: 2,
+            zone: 1,
+            defender_slot: 5,
+            dist_mm: 2000,
+            c_centi: 10,
+        })
+    };
+    let rebound = |tick, seq| {
+        ev(
+            tick,
+            seq,
+            GameRecordEventPayload::ReboundSecured {
+                rebounder_roster_idx: 0,
+                rebound_team: 0,
+                is_offensive: 1,
+                is_deadball_team_reb: 0,
+                scramble_origin: 0,
+                new_shot_clock_ds: 140,
+            },
+        )
+    };
+    let events = vec![
+        release(1, 100, 1),
+        rebound(100, 2),
+        release(2, 100, 3), // neither is a putback
+        shot_resolved(2, 101, 4, true, ROSTER_IDX_NONE),
+        rebound(200, 5),
+        release(3, 200, 6), // rebound before release: putback
+        shot_resolved(3, 201, 7, true, ROSTER_IDX_NONE),
+        rebound(290, 8),
+        release(4, 300, 9), // exactly 10 ticks: putback
+        shot_resolved(4, 301, 10, true, ROSTER_IDX_NONE),
+        rebound(389, 11),
+        release(5, 400, 12), // 11 ticks: not a putback
+        shot_resolved(5, 401, 13, true, ROSTER_IDX_NONE),
+    ];
+    let cards = project_player_cards(&frames, &events);
+    assert_eq!(
+        cards.screen_assists,
+        [ScreenAssistCard {
+            roster_idx: 1,
+            screen_assists: 2,
+            screen_assist_pts: 4
+        }]
+    );
+    // Shuffled input (not used by archive playback): the legacy scan stops at
+    // its first later event, so keep its behaviour instead of sorting the events.
+    let mut unordered = events;
+    unordered.swap(0, 3);
+    let cards = project_player_cards(&frames, &unordered);
+    assert_eq!(
+        cards.screen_assists,
+        [ScreenAssistCard {
+            roster_idx: 1,
+            screen_assists: 2,
+            screen_assist_pts: 4
+        }]
+    );
+}
+
+#[test]
 fn rim_protection_compares_each_defenders_contested_rim_rate_to_the_rest_of_the_team() {
     let frames = vec![frame(
         100,

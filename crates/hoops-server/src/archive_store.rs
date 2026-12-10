@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use bytes::Bytes;
+use hoops_output::{project_soa_archive, ArchiveSidecars};
 use serde::{Deserialize, Serialize};
 
 use crate::config::FINALIZE_FLUSH_TIMEOUT_MS;
@@ -113,11 +117,180 @@ pub enum CasOutcome {
 pub enum CasError {
     NotFound,
     StaleLeaseEpoch { expected: u64, got: u64 },
+    Persistence(String),
+    AlreadyTerminal,
+}
+
+const INDEX_FILE: &str = "published-v1.json";
+const MAX_INDEX_BYTES: u64 = 64 * 1024;
+#[cfg(unix)]
+const PROJECTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(unix)]
+const PROJECTION_CACHE_ENTRIES: usize = 32;
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct FileGeneration {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl FileGeneration {
+    fn get(file: &File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            len: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+#[cfg(unix)]
+struct FrameProjection {
+    uri: String,
+    generation: FileGeneration,
+    keep: ArchiveSidecars,
+    bytes: Bytes,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct FrameProjections {
+    fifo: VecDeque<FrameProjection>,
+    bytes: usize,
+}
+
+#[cfg(unix)]
+impl FrameProjections {
+    fn insert(&mut self, entry: FrameProjection) {
+        if entry.bytes.len() > PROJECTION_CACHE_BYTES {
+            return;
+        }
+        self.fifo.retain(|e| {
+            e.uri != entry.uri || (e.generation == entry.generation && e.keep != entry.keep)
+        });
+        self.bytes = self.fifo.iter().map(|e| e.bytes.len()).sum();
+        while self.fifo.len() >= PROJECTION_CACHE_ENTRIES
+            || self.bytes + entry.bytes.len() > PROJECTION_CACHE_BYTES
+        {
+            let Some(removed) = self.fifo.pop_front() else {
+                return;
+            };
+            self.bytes -= removed.bytes.len();
+        }
+        self.bytes += entry.bytes.len();
+        self.fifo.push_back(entry);
+    }
 }
 
 pub struct ArchiveStore {
     pub base_dir: PathBuf,
     entries: Mutex<BTreeMap<String, SimulationDirectoryEntry>>,
+    #[cfg(unix)]
+    frame_projections: Mutex<FrameProjections>,
+}
+
+fn validate_published_entry(
+    base: &Path,
+    sim_id: &str,
+    entry: &SimulationDirectoryEntry,
+) -> io::Result<()> {
+    use std::path::Component;
+
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid published archive index",
+        )
+    };
+    if sim_id.is_empty()
+        || !sim_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || entry.sim_id != sim_id
+        || entry.lifecycle != MatchLifecycleState::Finished
+        || entry.kind == SimulationKind::BatchFast
+        || !fs::symlink_metadata(base.join(sim_id)).is_ok_and(|m| m.is_dir())
+    {
+        return Err(invalid());
+    }
+    let ArchiveStatus::ArchiveComplete {
+        published_artifact_uri,
+        published_replay_uri,
+    } = &entry.archive_status
+    else {
+        return Err(invalid());
+    };
+    if entry.published_artifact_uri.as_ref() != Some(published_artifact_uri)
+        || entry.published_replay_uri.as_ref() != Some(published_replay_uri)
+    {
+        return Err(invalid());
+    }
+    for uri in [published_artifact_uri, published_replay_uri]
+        .into_iter()
+        .chain(&entry.published_debug_uri)
+    {
+        let mut components = Path::new(uri).components();
+        if components.next() != Some(Component::Normal(sim_id.as_ref()))
+            || !matches!(components.next(), Some(Component::Normal(_)))
+            || components.next().is_some()
+            || !fs::symlink_metadata(base.join(uri)).is_ok_and(|m| m.is_file())
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn load_published_entries(base: &Path) -> io::Result<BTreeMap<String, SimulationDirectoryEntry>> {
+    let mut result = BTreeMap::new();
+    for child in fs::read_dir(base)? {
+        let child = child?;
+        if !child.file_type()?.is_dir() {
+            continue;
+        }
+        let manifest = child.path().join(INDEX_FILE);
+        match fs::symlink_metadata(&manifest) {
+            Ok(m) if m.is_file() && m.len() <= MAX_INDEX_BYTES => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(_) => {
+                tracing::warn!(?manifest, "invalid archive index; ignored");
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        let name = child.file_name();
+        let Some(sim_id) = name.to_str() else {
+            continue;
+        };
+        let mut input = Vec::new();
+        File::open(&manifest)?
+            .take(MAX_INDEX_BYTES + 1)
+            .read_to_end(&mut input)?;
+        let parsed = if input.len() as u64 <= MAX_INDEX_BYTES {
+            serde_json::from_slice::<SimulationDirectoryEntry>(&input).ok()
+        } else {
+            None
+        };
+        match parsed {
+            Some(entry) if validate_published_entry(base, sim_id, &entry).is_ok() => {
+                result.insert(sim_id.to_owned(), entry);
+            }
+            _ => tracing::warn!(
+                ?manifest,
+                "invalid archive index or missing artifacts; ignored"
+            ),
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,9 +309,12 @@ impl ArchiveStore {
     pub fn new(base_dir: impl Into<PathBuf>) -> Result<Self, std::io::Error> {
         let dir = base_dir.into();
         fs::create_dir_all(&dir)?;
+        let entries = load_published_entries(&dir)?;
         Ok(Self {
             base_dir: dir,
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Mutex::new(entries),
+            #[cfg(unix)]
+            frame_projections: Mutex::default(),
         })
     }
 
@@ -154,6 +330,84 @@ impl ArchiveStore {
         self.lock_entries().insert(entry.sim_id.clone(), entry);
     }
 
+    /// Publish an already completed entry (e.g. a saved WhatIf) without inventing
+    /// ownership information from file names during recovery.
+    pub(crate) fn insert_published_entry(&self, entry: SimulationDirectoryEntry) -> io::Result<()> {
+        let mut map = self.lock_entries();
+        if map.contains_key(&entry.sim_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "archive id already published",
+            ));
+        }
+        self.persist_published_entry(&entry)?;
+        map.insert(entry.sim_id.clone(), entry);
+        Ok(())
+    }
+
+    fn persist_published_entry(&self, entry: &SimulationDirectoryEntry) -> io::Result<()> {
+        validate_published_entry(&self.base_dir, &entry.sim_id, entry)?;
+        let manifest = serde_json::to_vec(entry)?;
+        if manifest.len() as u64 > MAX_INDEX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive index is too large",
+            ));
+        }
+        let sim_dir = self.base_dir.join(&entry.sim_id);
+        // Persist the source artifact directory and its parent before committing
+        // the publication. The immutable artifact bytes have already been synced.
+        File::open(&sim_dir)?.sync_all()?;
+        File::open(&self.base_dir)?.sync_all()?;
+        self.write_atomic_artifact(&format!("{}/{INDEX_FILE}", entry.sim_id), &manifest)?;
+        File::open(sim_dir)?.sync_all()
+    }
+
+    /// Full archive projections only. The route authorizes the effective role
+    /// before calling this method. Each lookup opens the currently published file;
+    /// even a replacement at the same path gets a different generation key.
+    pub(crate) fn read_frame_projection(
+        &self,
+        uri: &str,
+        keep: ArchiveSidecars,
+    ) -> io::Result<Bytes> {
+        let mut source = File::open(self.base_dir.join(uri))?;
+        #[cfg(unix)]
+        let generation = FileGeneration::get(&source)?;
+        #[cfg(unix)]
+        if let Some(hit) = self
+            .frame_projections
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fifo
+            .iter()
+            .find(|e| e.uri == uri && e.keep == keep && e.generation == generation)
+        {
+            return Ok(hit.bytes.clone());
+        }
+
+        let mut input = Vec::new();
+        source.read_to_end(&mut input)?;
+        let mut projected = project_soa_archive(input, keep).map_err(io::Error::other)?;
+        projected.shrink_to_fit();
+        let bytes = Bytes::from(projected);
+        #[cfg(unix)]
+        if FileGeneration::get(&source)? == generation {
+            self.frame_projections
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(FrameProjection {
+                    uri: uri.to_owned(),
+                    generation,
+                    keep,
+                    bytes: bytes.clone(),
+                });
+        } else {
+            return Err(io::Error::other("archive changed while projecting"));
+        }
+        Ok(bytes)
+    }
+
     pub fn get_entry(&self, sim_id: &str) -> Option<SimulationDirectoryEntry> {
         self.lock_entries().get(sim_id).cloned()
     }
@@ -164,7 +418,9 @@ impl ArchiveStore {
 
     pub fn update_progress(&self, sim_id: &str, update: MatchProgressUpdate) {
         if let Some(ent) = self.lock_entries().get_mut(sim_id) {
-            if ent.lease_epoch == update.lease_epoch {
+            if ent.lease_epoch == update.lease_epoch
+                && !matches!(ent.archive_status, ArchiveStatus::ArchiveComplete { .. })
+            {
                 ent.score_home = update.score_home;
                 ent.score_away = update.score_away;
                 ent.quarter = update.quarter;
@@ -194,6 +450,9 @@ impl ArchiveStore {
     pub fn bump_lease_epoch(&self, sim_id: &str, new_owner_node: String) -> Result<u64, CasError> {
         let mut map = self.lock_entries();
         let ent = map.get_mut(sim_id).ok_or(CasError::NotFound)?;
+        if matches!(ent.archive_status, ArchiveStatus::ArchiveComplete { .. }) {
+            return Err(CasError::AlreadyTerminal);
+        }
         ent.lease_epoch += 1;
         ent.owner_node_id = new_owner_node;
         Ok(ent.lease_epoch)
@@ -213,12 +472,13 @@ impl ArchiveStore {
                 got: lease_epoch,
             });
         }
+        if matches!(ent.archive_status, ArchiveStatus::ArchiveComplete { .. }) {
+            return Err(CasError::AlreadyTerminal);
+        }
         ent.lifecycle = MatchLifecycleState::Aborted;
         ent.playback_paused = false;
         ent.abort_reason = Some(reason.clone());
-        if !matches!(ent.archive_status, ArchiveStatus::ArchiveComplete { .. }) {
-            ent.archive_status = ArchiveStatus::ArchiveFailed { reason };
-        }
+        ent.archive_status = ArchiveStatus::ArchiveFailed { reason };
         Ok(())
     }
 
@@ -228,6 +488,19 @@ impl ArchiveStore {
         lease_epoch: u64,
         new_status: ArchiveStatus,
     ) -> Result<CasOutcome, CasError> {
+        if let ArchiveStatus::ArchiveComplete {
+            published_artifact_uri,
+            published_replay_uri,
+        } = new_status
+        {
+            return self.cas_publish_complete(
+                sim_id,
+                lease_epoch,
+                published_artifact_uri,
+                published_replay_uri,
+                None,
+            );
+        }
         let mut map = self.lock_entries();
         let ent = map.get_mut(sim_id).ok_or(CasError::NotFound)?;
         if ent.lease_epoch != lease_epoch {
@@ -236,44 +509,19 @@ impl ArchiveStore {
                 got: lease_epoch,
             });
         }
-        match (&ent.archive_status, &new_status) {
-            (
-                ArchiveStatus::ArchiveComplete {
-                    published_artifact_uri: cur_art,
-                    published_replay_uri: cur_rep,
-                },
-                ArchiveStatus::ArchiveComplete {
-                    published_artifact_uri: new_art,
-                    published_replay_uri: new_rep,
-                },
-            ) if cur_art == new_art && cur_rep == new_rep => {
-                return Ok(CasOutcome::AlreadyPublishedSameUri);
-            }
-            (
-                ArchiveStatus::ArchiveComplete {
-                    published_artifact_uri,
-                    published_replay_uri,
-                },
-                ArchiveStatus::ArchiveFailed { .. },
-            ) => {
-                // Path C guard: NEVER downgrade ArchiveComplete to ArchiveFailed
-                return Ok(CasOutcome::AlreadyCompleted {
-                    published_artifact_uri: published_artifact_uri.clone(),
-                    published_replay_uri: published_replay_uri.clone(),
-                });
-            }
-            _ => {}
+        if let ArchiveStatus::ArchiveComplete {
+            published_artifact_uri,
+            published_replay_uri,
+        } = &ent.archive_status
+        {
+            // A published manifest cannot be downgraded by any later status.
+            return Ok(CasOutcome::AlreadyCompleted {
+                published_artifact_uri: published_artifact_uri.clone(),
+                published_replay_uri: published_replay_uri.clone(),
+            });
         }
 
-        if let ArchiveStatus::ArchiveComplete {
-            ref published_artifact_uri,
-            ref published_replay_uri,
-        } = new_status
-        {
-            ent.published_artifact_uri = Some(published_artifact_uri.clone());
-            ent.published_replay_uri = Some(published_replay_uri.clone());
-            ent.lifecycle = MatchLifecycleState::Finished;
-        } else if let ArchiveStatus::ArchiveFinishedPendingBackfill { ref replay_uri, .. }
+        if let ArchiveStatus::ArchiveFinishedPendingBackfill { ref replay_uri, .. }
         | ArchiveStatus::ArchiveFinalizingRetry { ref replay_uri, .. } = new_status
         {
             ent.published_replay_uri = Some(replay_uri.clone());
@@ -290,28 +538,53 @@ impl ArchiveStore {
         replay_uri: String,
         debug_uri: Option<String>,
     ) -> Result<CasOutcome, CasError> {
-        let out = self.cas_set_archive_status(
-            sim_id,
-            lease_epoch,
-            ArchiveStatus::ArchiveComplete {
-                published_artifact_uri: artifact_uri,
-                published_replay_uri: replay_uri,
-            },
-        )?;
-        if let Some(d) = debug_uri {
-            if let Some(ent) = self.lock_entries().get_mut(sim_id) {
-                ent.published_debug_uri = Some(d);
-            }
+        let mut map = self.lock_entries();
+        let ent = map.get_mut(sim_id).ok_or(CasError::NotFound)?;
+        if ent.lease_epoch != lease_epoch {
+            return Err(CasError::StaleLeaseEpoch {
+                expected: ent.lease_epoch,
+                got: lease_epoch,
+            });
         }
-        Ok(out)
+        if matches!(&ent.archive_status, ArchiveStatus::ArchiveComplete {
+            published_artifact_uri, published_replay_uri,
+        } if published_artifact_uri == &artifact_uri && published_replay_uri == &replay_uri)
+            && ent.published_debug_uri == debug_uri
+        {
+            return Ok(CasOutcome::AlreadyPublishedSameUri);
+        }
+        let mut candidate = ent.clone();
+        candidate.lifecycle = MatchLifecycleState::Finished;
+        candidate.playback_paused = false;
+        candidate.abort_reason = None;
+        candidate.archive_status = ArchiveStatus::ArchiveComplete {
+            published_artifact_uri: artifact_uri.clone(),
+            published_replay_uri: replay_uri.clone(),
+        };
+        candidate.published_artifact_uri = Some(artifact_uri);
+        candidate.published_replay_uri = Some(replay_uri);
+        candidate.published_debug_uri = debug_uri;
+        self.persist_published_entry(&candidate)
+            .map_err(|e| CasError::Persistence(e.to_string()))?;
+        *ent = candidate;
+        Ok(CasOutcome::Updated)
     }
 
-    /// Guarded cleanup: never delete an object referenced by published_artifact_uri or published_replay_uri or active retry/backfill.
+    /// Never delete a published or retry/backfill artifact, or its publication record.
     pub fn safe_delete_unpublished_candidate(&self, sim_id: &str, candidate_path: &str) -> bool {
+        use std::path::Component;
+        let mut components = Path::new(candidate_path).components();
+        if components.next() != Some(Component::Normal(sim_id.as_ref()))
+            || !matches!(components.next(), Some(Component::Normal(name)) if name != INDEX_FILE)
+            || components.next().is_some()
+        {
+            return false;
+        }
         let map = self.lock_entries();
         if let Some(ent) = map.get(sim_id) {
             if ent.published_artifact_uri.as_deref() == Some(candidate_path)
                 || ent.published_replay_uri.as_deref() == Some(candidate_path)
+                || ent.published_debug_uri.as_deref() == Some(candidate_path)
             {
                 return false;
             }
@@ -351,13 +624,8 @@ impl ArchiveStore {
                 _ => {}
             }
         }
-        drop(map);
-        let p = self.base_dir.join(candidate_path);
-        if p.exists() {
-            fs::remove_file(p).is_ok()
-        } else {
-            false
-        }
+        // Keep the publication lock across the existence check and removal.
+        fs::remove_file(self.base_dir.join(candidate_path)).is_ok()
     }
 
     pub fn write_atomic_artifact(
