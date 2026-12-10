@@ -492,6 +492,7 @@ name = "hoops-core"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "hoops-spec",
  "libm",
  "serde",
  "serde_json",
@@ -544,6 +545,15 @@ dependencies = [
  "uuid",
  "zstd",
  "zstd-sys",
+]
+
+[[package]]
+name = "hoops-spec"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1123,6 +1133,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

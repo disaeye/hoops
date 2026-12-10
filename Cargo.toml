@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/hoops-spec",
     "crates/hoops-core",
     "crates/hoops-config",
     "crates/hoops-output",

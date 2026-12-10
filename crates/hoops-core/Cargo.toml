@@ -6,11 +6,24 @@ edition.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+# Companion verifier build only (`--features wasm-verify`, separate target dir).
+# It adds `hoops_engine_from_checkpoint`; the production artifact never enables it,
+# so its frozen 15-export ABI is unchanged.
+wasm-verify = []
+
 [dependencies]
+hoops-spec = { path = "../hoops-spec" }
 serde = { workspace = true }
 libm = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+
+# Native builds may use the hardware SHA-256 backend (runtime-detected by the
+# sha2 crate). The digest is identical to the portable implementation, so the
+# HTR1 parity with wasm32 is unaffected; wasm32 keeps the software backend.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
 
 [lints.clippy]
 disallowed_methods = "deny"

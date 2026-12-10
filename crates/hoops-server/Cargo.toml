@@ -3,6 +3,12 @@ name = "hoops-server"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# In-process integration-test driver only; never selected by server CLI or HTTP.
+test-clock = []
+# Explicit diagnostic builds only; normal binaries contain no synchronous frame tracing.
+live-trace = []
+
 [dependencies]
 hoops-core = { path = "../hoops-core" }
 hoops-config = { path = "../hoops-config" }
