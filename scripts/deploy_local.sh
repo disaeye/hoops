@@ -7,6 +7,9 @@
 #   GET /api/v1/health → data/hoops-local-dev/health.json
 #
 # Usage: scripts/deploy_local.sh [--port 31110] [--skip-build]
+# The binary is taken from cargo's own target directory, so CARGO_TARGET_DIR
+# (for example a clean target that the official gates ran in) is honoured instead
+# of copying a stale target/release/hoops-server from a shared default target.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -30,6 +33,8 @@ fi
 if ((build)); then
   cargo build --release --locked -p hoops-server
 fi
+target_dir="$(cargo metadata --format-version 1 --no-deps --offline \
+  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).target_directory))')"
 
 root="$PWD"
 data_root="$root/data/hoops-local-dev"
@@ -37,7 +42,7 @@ server_data="$root/data/hoops-server"
 release="$data_root/releases/$short"
 rm -rf "$release"
 mkdir -p "$release"
-cp target/release/hoops-server "$release/hoops-server"
+cp "$target_dir/release/hoops-server" "$release/hoops-server"
 cp -R configs "$release/configs"
 cp -R viewer "$release/viewer"
 printf '%s\n' "$sha" > "$release/REVISION"
