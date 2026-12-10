@@ -177,6 +177,6 @@
 
 已发布回放的目录记录独立于 Live WAL 与内存统计缓存：`archives/<sim_id>/published-v1.json` 在产物写入后原子提交，重启时只恢复有合法目录记录且产物存在的场次。没有目录记录的旧产物不会靠文件名推断归属；存量迁移须保留原授权元数据。已发布场次可在内存统计淘汰后回读归档。Unix 上完整压缩帧下载按产物世代与有效侧车权限缓存，最多 32 项、16 MiB；授权先于缓存查询，冷读取仍完整验证。
 
-CI 的 `rust-cache` 按 gate 键只在 `main` 推送时保存，并开启 `cache-on-failure` 与 `cache-workspace-crates`：失败的 gate 也为下一次运行留下依赖与 workspace crate 产物，避免 `hoops-core` 在每个 job 从零重编。缓存只影响耗时，不改变 job 结论；[`scripts/ci_workflow.test.mjs`](../scripts/ci_workflow.test.mjs)（随 `npm test` 执行）与 [`scripts/ci_routed_workflow.test.mjs`](../scripts/ci_routed_workflow.test.mjs) 冻结触发器、四个 gate、PR 影响路由的保守映射（`route` 作业用 base 版本的 `scripts/ci_routes.mjs` 选门禁，非 PR 事件与未知路径全量）、`required` 对 `route`+`checks` 的无条件聚合和证据上传，任何裁剪都会让 `lint` 失败。
+CI 的 `rust-cache` 按 gate 键只在 `main` 推送时保存，并开启 `cache-on-failure`：失败的 gate 也为下一次运行留下 registry 依赖产物；`cache-workspace-crates` 经托管 runner 实测无编译复用（cargo 按 mtime 判定 path crate 失效）而不启用。缓存只影响耗时，不改变 job 结论；[`scripts/ci_workflow.test.mjs`](../scripts/ci_workflow.test.mjs)（随 `npm test` 执行）与 [`scripts/ci_routed_workflow.test.mjs`](../scripts/ci_routed_workflow.test.mjs) 冻结触发器、四个 gate、PR 影响路由的保守映射（`route` 作业用 base 版本的 `scripts/ci_routes.mjs` 选门禁，非 PR 事件与未知路径全量）、`required` 对 `route`+`checks` 的无条件聚合和证据上传，任何裁剪都会让 `lint` 失败。
 
 > **多节点扩展边界**：`hoops-server` 当前仅为单机单进程持久化实现；环形 WAL 分段淘汰、Raft 复制与跨节点同步均未在代码中落地，仅作后续演进候选。

@@ -146,9 +146,13 @@ GNU/Linux opt-in：`bash scripts/cargo_dev.sh build --locked -p hoops-server`。
 `required` 聚合各 2–3s；单次运行的关键路径为最长 job 163–203s，几乎全部是编译。观察到的事实：
 
 - `rust` job 在两次运行中都先于 Post 步骤失败，从未写过缓存（仓库 4 个缓存共 415 MiB，无 `rust` 键）；已有缓存只含依赖（83–148 MB），`hoops-core` 在 rust/wasm/browser 每个 job 都从零重编（每次运行 3 次原生 + 1 次 wasm32，合计约 94s 仅 core）。12-07 wasm/browser 精确键未命中且无前缀回退，全部冷编译。
-- 本地 HEAD 领先 `origin/main` 11 个提交，三次失败在本地树各有修复（`verify_docs` 的 `WIRE_V2`、`slice_golden` 夹具哈希、P2.2 跳转竞态），本地 `lint`/`rust`/`browser` 均已通过，但**尚未推送，远端 `main` 仍为红色**；推送属用户决策。
+- 三次失败在本地树各有修复（`verify_docs` 的 `WIRE_V2`、`slice_golden` 夹具哈希、P2.2 跳转竞态），本地 `lint`/`rust`/`browser` 均已通过；用户于 2026-12-10 批准推送，`6f76adb..afc59e9`（18 个提交，含 7 个批次提交）推送后 run `48462987203` 全绿，远端 `main` 由红转绿。
 
-本期只改 `ci.yml` 的 `rust-cache` 选项：`cache-on-failure: true`（失败也保存，打破 `rust` 从不写缓存的循环）与 `cache-workspace-crates: true`（缓存含 workspace crate）。门禁命令、矩阵、`required` 聚合和证据上传不变，`scripts/ci_workflow.test.mjs` 随 `npm test` 冻结这些结构。**收益尚未实测**：改动只会在下一次 `main` 推送后生效，按上表推算每个 job 可省去依赖恢复前的 20–50s 与 core 的 26–40s，但这属于基于日志的估计，须以推送后的真实运行替换。本机代理测量（4 核 Neoverse-N1，registry 依赖已命中，仅删除 6 个 workspace crate 的产物后重建；`/tmp/hoops-p1c-probe/cache-*.time`）：dev/check profile（lint 门禁的 clippy）11.87s wall / 11.22s user，release profile 的 `hoops-cli`（wasm 门禁）68.71s / 80.70s，`hoops-server`（browser 门禁）132.36s / 153.88s，热态均 0.09s——这是 `cache-workspace-crates: true` 在 PR 不改这些 crate 时每个 job 可省的本机上限；GitHub runner 数值须推送后实测，是否接受“收益待实测”属用户取舍。原始 JSON、日志与拆分脚本在 `/tmp/hoops-rust-baseline.wkMcli/ci/`。
+本期改 `ci.yml` 的 `rust-cache` 选项：`cache-on-failure: true`（失败也保存，打破 `rust` 从不写缓存的循环）保留；`cache-workspace-crates: true` 曾落树，**托管 runner 实测无编译复用后已回退**。门禁命令、矩阵、`required` 聚合和证据上传不变，`scripts/ci_workflow.test.mjs` 随 `npm test` 冻结这些结构（含“不启用 `cache-workspace-crates`”）。
+
+托管 runner 实测（run `48462987203`，提交 `afc59e9`，push 事件全量矩阵；attempt 1 = 推送运行，attempt 2 = `gh run rerun`；原始 JSON、日志与逐步表在 `/tmp/hoops-ci-cache-ab/`）。attempt 1：`Cargo.lock` 已变，lint/wasm 仅前缀命中旧键（`…-4648c0a3` / `…-b4a9a455`，无 workspace crate），browser/rust 未命中；四个门禁各保存一份含 workspace crate 的新缓存（119/97/161/172 MB）。attempt 2 四个门禁均**精确命中**新键，但 workspace crate 仍被全部重编/重检（lint `Checking hoops-*` 7 条、wasm `Compiling hoops-*` 8 条、browser 5 条、rust 7 条），被复用的只有 registry 依赖——rust-cache（固定 SHA `d1527c8f`）不对恢复产物做 mtime 修正，而 cargo 对 path crate 以源文件 mtime 判定失效，checkout 后源文件总比恢复的 dep-info 新。job 总时长 att1→att2：lint 46→40s、wasm 113→97s、browser 219→133s、rust 240→223s，run wall 275→216s。有实测收益的是 **`cache-on-failure`**：rust job 此前从未写缓存（基线两次 push 的 rust restore/save 步 0–1s/0s），attempt 2 首次恢复 172 MB 后编译单元 160→7 个（`Finished release` 2m12s→1m40s，关键路径 job −17s）；browser 在 attempt 1 冷依赖下编译 158 个单元 1m41s，attempt 2 仅 5 个 1m01s（−40s）。`cache-workspace-crates: true` 收益为零、成本是每门禁缓存 +5–17 MB，按“无同口径收益即保留原路径”回退。
+
+本机代理测量（4 核 Neoverse-N1，registry 依赖已命中，仅删除 6 个 workspace crate 的产物后重建；`/tmp/hoops-p1c-probe/cache-*.time`）：dev/check profile（lint 门禁的 clippy）11.87s wall / 11.22s user，release profile 的 `hoops-cli`（wasm 门禁）68.71s / 80.70s，`hoops-server`（browser 门禁）132.36s / 153.88s，热态均 0.09s——这是 workspace crate 若能复用时的本机上限，托管 runner 上因上述 mtime 机制未能兑现；要兑现需让构建以内容而非 mtime 判定 path crate 的新鲜度（如 sccache），另行评审。原始基线 JSON、日志与拆分脚本在 `/tmp/hoops-rust-baseline.wkMcli/ci/`。
 
 ### P1c 实测：模拟内核等价优化
 
@@ -356,9 +360,9 @@ CCD 的碰撞簇冲量会立即改变后续配对看到的速度，不能跨这�
 
 对本地最近 11 个提交的试路由：10 个触及 Rust/配置/脚本共享文件 → 四门禁全跑；`test: add cache-aware targeted Rust feedback`（仅脚本）→ `lint`。整个范围 `HEAD~11...HEAD` → 全量。
 
-PR 用固定 base SHA 与门禁实际测试的合并树比较，由 base 版本的脚本选门禁；base 尚无脚本时跑全量。`route` 直接生成完整 `matrix: ${{ fromJSON(needs.route.outputs.matrix) }}`（只含实际选中的 `include` 条目）；草案曾混用动态 gate 轴和四条静态 `include`，后者会把被筛除的门禁加回来，接入前已修正。`required` 同时要求 route 和 checks 成功；空集合、缺失结果、失败和取消不当作成功。门禁步骤、缓存与证据上传不变；`route` 与各门禁一样用 `.node-version` 固定 Node。17 项本地结构/路由/Shell 守卫用例通过，其中一条在临时 Git 仓库里真实执行工作流的 `route` 步骤脚本：merge queue 与无路由器的 base 全量、文档 PR → `lint`、Rust PR → 全量、无法验证的 base 失败闭合且不输出矩阵；另一条传递性守卫从 `check.sh` 各门禁出发追到所有被执行/导入的脚本并断言路由包含该门禁——接入后审计发现 `dev_local.sh`/`cargo_dev.sh` 被 browser 门禁执行却曾归为 lint-only、`wasm_step.mjs` 被 `verify_wasm.mjs` 导入却未列入，均已修正。尚未在托管 runner 上运行，真实调度、分支保护以及路由新增延迟仍待推送后的试跑确认。
+PR 用固定 base SHA 与门禁实际测试的合并树比较，由 base 版本的脚本选门禁；base 尚无脚本时跑全量。`route` 直接生成完整 `matrix: ${{ fromJSON(needs.route.outputs.matrix) }}`（只含实际选中的 `include` 条目）；草案曾混用动态 gate 轴和四条静态 `include`，后者会把被筛除的门禁加回来，接入前已修正。`required` 同时要求 route 和 checks 成功；空集合、缺失结果、失败和取消不当作成功。门禁步骤、缓存与证据上传不变；`route` 与各门禁一样用 `.node-version` 固定 Node。17 项本地结构/路由/Shell 守卫用例通过，其中一条在临时 Git 仓库里真实执行工作流的 `route` 步骤脚本：merge queue 与无路由器的 base 全量、文档 PR → `lint`、Rust PR → 全量、无法验证的 base 失败闭合且不输出矩阵；另一条传递性守卫从 `check.sh` 各门禁出发追到所有被执行/导入的脚本并断言路由包含该门禁——接入后审计发现 `dev_local.sh`/`cargo_dev.sh` 被 browser 门禁执行却曾归为 lint-only、`wasm_step.mjs` 被 `verify_wasm.mjs` 导入却未列入，均已修正。推送后在托管 runner 上运行：`route` 作业 11–12s（run `48462987203` attempt 1/2），push 事件输出全量四门禁矩阵，`required` 同时聚合 `route`+`checks` 并通过；PR 缩减路径尚无真实 PR 试跑。
 
-收益边界（来自两次 push 运行的步骤数据，4 核 runner）：lint 作业 41–56s、wasm 102–107s、browser 161–201s、rust 147–183s（均在失败前截止，通过时更长）。路由只缩短 PR 的关键路径：纯文档 PR 从 rust/browser 主导降到约 1 分钟，纯 Viewer 到 browser，纯 WASM 脚本到 wasm；最近 11 个提交中 10 个仍全量，push 与合并队列不变，因此这是**减少非 Rust 改动的等待**，不是构建提速。远端 `main` 目前为红且本地 11 个提交未推送，推送本身也属于用户决策。
+收益边界（来自两次 push 运行的步骤数据，4 核 runner）：lint 作业 41–56s、wasm 102–107s、browser 161–201s、rust 147–183s（均在失败前截止，通过时更长）。路由只缩短 PR 的关键路径：纯文档 PR 从 rust/browser 主导降到约 1 分钟，纯 Viewer 到 browser，纯 WASM 脚本到 wasm；最近 11 个提交中 10 个仍全量，push 与合并队列不变，因此这是**减少非 Rust 改动的等待**，不是构建提速。用户批准后 18 个提交已推送，远端 `main` 转绿（run `48462987203`）。
 
 ### P1 集成回归（当前工作树）
 
