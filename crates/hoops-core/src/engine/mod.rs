@@ -6494,6 +6494,7 @@ impl SimulationEngine {
             return;
         }
         let Some(owner_slot) = self.state.ball.owner_slot else {
+            self.clear_pending_shot();
             return;
         };
         let owner_team = usize::from(owner_slot) / 5;
@@ -6501,6 +6502,7 @@ impl SimulationEngine {
             self.state.team_states[owner_team].active_lineup_slots[usize::from(owner_slot) % 5];
         if owner_r != pending.shooter_roster_idx || usize::from(owner_r) >= self.state.players.len()
         {
+            self.clear_pending_shot();
             return;
         }
         let rank = usize::from(owner_r) % 15;
@@ -6521,13 +6523,8 @@ impl SimulationEngine {
             return;
         }
         self.state.shot_lifecycle.phase = ShotPhase::AirRise;
-        frames::register_gather(
-            &mut shooter.footwork,
-            shooter.x_m,
-            shooter.y_m,
-            sim_tick,
-            game_clock_ds,
-        );
+        // The gather was already registered when the shot was committed. Keep
+        // this pre-vertical transition free of a second gather side effect.
         shooter.footwork.gather_tick.get_or_insert(sim_tick);
         shooter
             .footwork
@@ -9128,7 +9125,9 @@ impl SimulationEngine {
             if r != ROSTER_IDX_NONE {
                 let pr = &self.state.players[r as usize];
                 let in_shot_motion = pr.shot_windup_ticks > 0 || self.player_has_pending_shot(r);
-                let z = if in_shot_motion || pr.action_state == PlayerActionState::PumpFake {
+                let z = if self.is_player_in_shot_ground_prep(r) {
+                    1.30
+                } else if in_shot_motion || pr.action_state == PlayerActionState::PumpFake {
                     let reach = self.teams[team_idx].players[usize::from(r) % 15]
                         .physical
                         .standing_reach_cm;
