@@ -4879,13 +4879,17 @@ impl SimulationEngine {
         shooter.shot_windup_ticks = ctx.windup_ticks;
         shooter.action_state = ctx.shot_action;
         if can_ground_prep {
-            // GroundPrep preserves Dribbling's immediate gather (above) and
-            // ordinary grounded LiveTripleThreat / Gathered footwork; vertical
-            // takeoff and AirborneWithBall transition on start_tick + 1 before
-            // vertical integration.
+            // A one-tick windup has no full preparation tick available: it
+            // takes off on the next tick. Longer windups reserve one complete
+            // grounded kinematic tick before takeoff.
+            let takeoff_at_tick = if ctx.windup_ticks >= 2 {
+                start_tick.saturating_add(2)
+            } else {
+                start_tick.saturating_add(1)
+            };
             self.state.shot_lifecycle = ShotLifecycleState {
                 phase: ShotPhase::GroundPrep,
-                takeoff_at_tick: Some(start_tick.saturating_add(1)),
+                takeoff_at_tick: Some(takeoff_at_tick),
                 release_at_tick: Some(release_at_tick),
             };
         } else {

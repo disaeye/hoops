@@ -565,9 +565,8 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
         )));
     }
 
-    // Windup = 2 from LiveTripleThreat (C&S uses duration.saturating_sub(1).clamp(2,3) == 2
-    // when duration == 2): ordinary grounded LiveTripleThreat preserved during GroundPrep,
-    // AirRise on tick 101, release on tick 102.
+    // Windup = 2 from LiveTripleThreat: T+1 is the real grounded preparation tick;
+    // takeoff occurs at T+2 and release remains authoritative at T+2.
     {
         let (_, mut engine, mut sink) =
             controlled_shot_fixture(42, 2, DribbleStatus::LiveTripleThreat, false);
@@ -580,7 +579,7 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
             engine.state.shot_lifecycle,
             ShotLifecycleState {
                 phase: ShotPhase::GroundPrep,
-                takeoff_at_tick: Some(101),
+                takeoff_at_tick: Some(102),
                 release_at_tick: Some(102),
             }
         );
@@ -600,23 +599,16 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
         );
         assert_eq!(engine.state.players[shooter].shot_windup_ticks, 2);
 
-        // Tick 101: GroundPrep -> AirRise before vertical integration, still pending.
+        // Tick 101: the full movement/CCD pass executes while still grounded.
         assert!(matches!(
             engine.step(&mut sink),
             StepStatus::TickCompleted { .. }
         ));
-        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::AirRise);
-        assert_eq!(engine.state.shot_lifecycle.release_at_tick, Some(102));
-        assert!(engine.state.players[shooter].z_m > 0.0);
-        assert_eq!(
-            engine.state.players[shooter].footwork.dribble_status,
-            DribbleStatus::AirborneWithBall
-        );
-        assert_eq!(engine.state.players[shooter].footwork.jump_tick, Some(101));
-        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 1);
-        assert!(engine.state.ball.pending_release.is_some());
+        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+        assert_eq!(engine.state.players[shooter].z_m, 0.0);
+        assert_eq!(engine.state.players[shooter].vz_m_s, 0.0);
 
-        // Tick 102: releases on exact authority tick 102.
+        // Tick 102: takeoff and release share the authority tick.
         assert!(matches!(
             engine.step(&mut sink),
             StepStatus::TickCompleted { .. }
@@ -635,8 +627,7 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
         )));
     }
 
-    // Windup = 3 from Gathered with established pivot: pivot stays unlifted during GroundPrep,
-    // lifts on takeoff tick 101 (AirRise), stays AirRise on tick 102, releases on tick 103.
+    // Windup = 3 from Gathered: T+1 is GroundPrep, T+2 takes off, T+3 releases.
     {
         let (_, mut engine, mut sink) =
             controlled_shot_fixture(42, 3, DribbleStatus::Gathered, false);
@@ -652,7 +643,7 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
             engine.state.shot_lifecycle,
             ShotLifecycleState {
                 phase: ShotPhase::GroundPrep,
-                takeoff_at_tick: Some(101),
+                takeoff_at_tick: Some(102),
                 release_at_tick: Some(103),
             }
         );
@@ -663,7 +654,15 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
         );
         assert_eq!(engine.state.players[shooter].shot_windup_ticks, 3);
 
-        // Tick 101 -> AirRise (remaining 2)
+        // Tick 101 -> GroundPrep movement pass.
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+        assert_eq!(engine.state.players[shooter].z_m, 0.0);
+
+        // Tick 102 -> AirRise (remaining 1)
         assert!(matches!(
             engine.step(&mut sink),
             StepStatus::TickCompleted { .. }
@@ -674,18 +673,9 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 .footwork
                 .pivot_lifted_for_shot_or_pass
         );
-        assert_eq!(engine.state.players[shooter].shot_windup_ticks, 2);
-        let z_101 = engine.state.players[shooter].z_m;
-        assert!(z_101 > 0.0);
-
-        // Tick 102 -> AirRise (remaining 1)
-        assert!(matches!(
-            engine.step(&mut sink),
-            StepStatus::TickCompleted { .. }
-        ));
-        assert_eq!(engine.state.shot_lifecycle.phase, ShotPhase::AirRise);
         assert_eq!(engine.state.players[shooter].shot_windup_ticks, 1);
-        assert!(engine.state.players[shooter].z_m > z_101);
+        let z_102 = engine.state.players[shooter].z_m;
+        assert!(z_102 > 0.0);
 
         // Tick 103 -> release!
         assert!(matches!(
@@ -981,7 +971,7 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
         StepStatus::TickCompleted { .. }
     ));
     assert_eq!(live.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
-    assert_eq!(live.state.shot_lifecycle.takeoff_at_tick, Some(101));
+    assert_eq!(live.state.shot_lifecycle.takeoff_at_tick, Some(102));
     assert_eq!(live.state.shot_lifecycle.release_at_tick, Some(103));
     assert_eq!(live.state.players[shooter].z_m, 0.0);
 
@@ -994,8 +984,22 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
     let mut from_gp =
         SimulationEngine::from_checkpoint_snapshot(&spec, gp_cp, &mut from_gp_sink).unwrap();
 
-    // Tick 101: both transition GroundPrep -> AirRise identically before vertical integration.
-    let live_ev_before_101 = live_sink.events.len();
+    // Tick 101: GroundPrep receives a real kinematic update; tick 102 transitions to AirRise.
+    assert!(matches!(
+        live.step(&mut live_sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert!(matches!(
+        from_gp.step(&mut from_gp_sink),
+        StepStatus::TickCompleted { .. }
+    ));
+    assert_eq!(live.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+    assert_eq!(live.state.shot_lifecycle.takeoff_at_tick, Some(102));
+    assert_eq!(from_gp.state.shot_lifecycle, live.state.shot_lifecycle);
+    assert_eq!(live.state.players[shooter].z_m, 0.0);
+
+    // Tick 102: both transition GroundPrep -> AirRise identically before vertical integration.
+    let live_ev_before_102 = live_sink.events.len();
     assert!(matches!(
         live.step(&mut live_sink),
         StepStatus::TickCompleted { .. }
@@ -1006,21 +1010,14 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
     ));
     assert_eq!(live.state.shot_lifecycle.phase, ShotPhase::AirRise);
     assert_eq!(from_gp.state.shot_lifecycle, live.state.shot_lifecycle);
-    assert_eq!(
-        from_gp.state.players[shooter].z_m,
-        live.state.players[shooter].z_m
-    );
-    assert_eq!(
-        from_gp.state.players[shooter].vz_m_s,
-        live.state.players[shooter].vz_m_s
-    );
+    assert!(live.state.players[shooter].z_m > 0.0);
     assert_eq!(
         compute_state_hash(&from_gp.state),
         compute_state_hash(&live.state)
     );
-    assert_eq!(from_gp_sink.events, live_sink.events[live_ev_before_101..]);
+    assert_eq!(from_gp_sink.events, live_sink.events[live_ev_before_102..]);
 
-    // Capture and restore a real V2 checkpoint during AirRise (after tick 101).
+    // Capture and restore a real V2 checkpoint during AirRise (after tick 102).
     let air_bytes = live.capture_checkpoint_snapshot().to_canonical_le_bytes();
     assert!(find_subslice(&air_bytes, SHOT_LIFECYCLE_TAG).is_some());
     let air_cp = EngineCheckpointSnapshotV2::decode_compat(&air_bytes).unwrap();
@@ -1029,8 +1026,8 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
     let mut from_air =
         SimulationEngine::from_checkpoint_snapshot(&spec, air_cp, &mut from_air_sink).unwrap();
 
-    // Ticks 102 and 103: live, GroundPrep-restored, and AirRise-restored must match bit-for-bit!
-    for expected_tick in [102u32, 103u32] {
+    // Ticks 103: live, GroundPrep-restored, and AirRise-restored must match bit-for-bit!
+    for expected_tick in [103u32] {
         let live_ev_before = live_sink.events.len();
         let gp_ev_before = from_gp_sink.events.len();
         let air_ev_before = from_air_sink.events.len();
