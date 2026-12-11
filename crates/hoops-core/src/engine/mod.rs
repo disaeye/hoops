@@ -2650,7 +2650,23 @@ impl SimulationEngine {
 
         // Stage 6c -> Stage 7 -> Stage 8
         self.execute_commit_point();
-        self.finish_tick_with_dynamics(sink)
+        let status = self.finish_tick_with_dynamics(sink);
+        if let Some(owner_slot) = self.state.ball.owner_slot {
+            let team = usize::from(owner_slot) / 5;
+            let pos = usize::from(owner_slot) % 5;
+            let roster = self.state.team_states[team].active_lineup_slots[pos];
+            if roster != ROSTER_IDX_NONE {
+                if let Some(actor) = self
+                    .intent
+                    .strict_policy
+                    .as_mut()
+                    .and_then(|state| state.actors[usize::from(roster)].as_mut())
+                {
+                    actor.movement = crate::intent::MoveCommitment::default();
+                }
+            }
+        }
+        status
     }
 
     fn choose_auto_timeout(&mut self, team_idx: usize, def_idx: usize) -> decision::TimeoutChoice {
@@ -6598,6 +6614,23 @@ impl SimulationEngine {
                 },
                 contact_pairs.as_slice(),
             )?;
+            // Ownership can change inside the owner/rules stage (catch, steal,
+            // or pass completion). Remove any route that became stale in this
+            // same tick, rather than waiting for the next movement window.
+            if usize::from(owner_slot) / 5 == off_idx {
+                let roster = self.state.team_states[off_idx].active_lineup_slots
+                    [usize::from(owner_slot) % 5];
+                if roster != ROSTER_IDX_NONE {
+                    if let Some(actor) = self
+                        .intent
+                        .strict_policy
+                        .as_mut()
+                        .and_then(|state| state.actors[usize::from(roster)].as_mut())
+                    {
+                        actor.movement = crate::intent::MoveCommitment::default();
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -7885,7 +7918,23 @@ impl SimulationEngine {
                     )
             })
             .count();
-        let strict_offball = self.strict_offball_slots(off_idx, handler_pos_opt);
+        let strict_offball = self.strict_offball_slots(
+            off_idx,
+            self.state
+                .ball
+                .owner_slot
+                .filter(|slot| usize::from(*slot) / 5 == off_idx)
+                .map(|slot| usize::from(slot) % 5)
+                .or(handler_pos_opt),
+        );
+        // Re-check committed control from the authoritative owner slot at the
+        // same boundary that builds off-ball plans; slot metadata can lag it.
+        let committed_owner_pos = self
+            .state
+            .ball
+            .owner_slot
+            .filter(|slot| usize::from(*slot) / 5 == off_idx)
+            .map(|slot| usize::from(slot) % 5);
         // The in-flight receiver's catch target is kernel-owned. They are still
         // asked, but the accepted route never replaces that execution target.
         let engine_owned_slots: [bool; 5] = core::array::from_fn(|slot| receiver_pos == Some(slot));
@@ -7957,6 +8006,17 @@ impl SimulationEngine {
                 &offball_screens_buf[..offball_screen_count],
                 &mut kinematic_plans.plans,
             );
+            if let Some(owner_pos) = committed_owner_pos {
+                kinematic_plans.plans[owner_pos] = None;
+                let owner_r = self.state.team_states[off_idx].active_lineup_slots[owner_pos];
+                if owner_r != ROSTER_IDX_NONE {
+                    self.intent
+                        .strict_policy
+                        .as_mut()
+                        .and_then(|state| state.actors[usize::from(owner_r)].as_mut())
+                        .map(|actor| actor.movement = crate::intent::MoveCommitment::default());
+                }
+            }
         }
         // 进攻目标分离在前后场均生效：普通队友 2.5 m，掩护 / 递手参与者 1.95 m
         #[cfg(test)]
