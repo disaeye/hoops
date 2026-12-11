@@ -8007,7 +8007,6 @@ impl SimulationEngine {
                 &mut kinematic_plans.plans,
             );
             if let Some(owner_pos) = committed_owner_pos {
-                kinematic_plans.plans[owner_pos] = None;
                 let owner_r = self.state.team_states[off_idx].active_lineup_slots[owner_pos];
                 if owner_r != ROSTER_IDX_NONE {
                     self.intent
