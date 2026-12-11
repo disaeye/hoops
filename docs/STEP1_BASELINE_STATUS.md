@@ -6,8 +6,9 @@
 - Working tree had local edits during the probe run; therefore this identifies the base revision, not a committed snapshot of the exact probe source.
 - Config bundle: `configs/`, match `boston_five_out` vs `mile_high_hub`, NBA rules.
 - Full-match seeds: `33, 34, 35`; each game was required to end normally.
-- Command: `cargo test --release -p hoops-config --test motion_baseline -- --ignored --nocapture`
-- Total: 92,280 ticks, 9,415 recorded events, 587 shot releases.
+- Command: `cargo test -p hoops-config --test motion_baseline -- --ignored --nocapture`
+- This Step 2 rerun uses the lifecycle fix from `takeoff_at_tick = start_tick + 2` for `windup_ticks >= 2`; `ground_prep_kinematic_ticks` counts live ticks observed while the active phase is GroundPrep.
+- Total: 95,293 ticks, 9,578 recorded events, 660 shot releases.
 
 ## Measured Results
 
@@ -20,8 +21,11 @@
 | Start horizontal speed, p50 / p90 | 1.865 / 4.299 m/s | Snapshot when pending release first observed |
 | Start-to-release horizontal displacement, p50 / p90 | 0.476 / 1.186 m | Release-event coordinates minus first pending-release snapshot coordinates |
 | Facing error to rim, p50 / p90 | 0.779 / 2.436 rad | Absolute wrapped error at first observed pending-release snapshot |
-| Handler Drive starts with an active SetScreen | 18 | Detected from action state at tick sampling |
-| Those Drive starts while `screen_ready_ticks < 2` | 10 (55.56%) | A live `SetScreen` actor was present; readiness was sampled before that tick's movement |
+| Handler Drive starts with an active SetScreen | 9 | Detected from action state at tick sampling |
+| Those Drive starts while `screen_ready_ticks < 2` | 7 (77.78%) | A live `SetScreen` actor was present; readiness was sampled before that tick's movement |
+| GroundPrep kinematic ticks | 934 | Read-only count across the three configured games while `GameState.shot_lifecycle.phase == GroundPrep` before the tick step |
+
+Step 2 rerun aggregate: start speed p50/p90 `1.745 / 4.298 m/s`, start-to-release displacement p50/p90 `0.324 / 0.750 m`, facing error p50/p90 `0.724 / 2.363 rad`. These are not a paired causal A/B: the changed lifecycle alters game trajectories and shot mix, so compare them descriptively only.
 
 | Action | C&S | Zone | n | Speed p50 / p90 | Displacement p50 / p90 | Facing error p50 / p90 |
 | --- | --- | --- | ---: | --- | --- | --- |

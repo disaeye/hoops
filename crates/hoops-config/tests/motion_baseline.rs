@@ -58,6 +58,7 @@ fn boston_motion_baseline() {
     let mut total = ShotStats::default();
     let mut total_ticks = 0u64;
     let mut total_events = 0u64;
+    let mut total_ground_prep_kinematic_ticks = 0u64;
     let mut drive_starts_with_screen = 0u64;
     let mut drives_not_ready = 0u64;
     let mut event_types = BTreeMap::<u8, u64>::new();
@@ -81,6 +82,7 @@ fn boston_motion_baseline() {
         let mut last_drive = [false; 10];
         let mut game_drives = 0u64;
         let mut game_unready = 0u64;
+        let mut game_ground_prep_kinematic_ticks = 0u64;
         let mut final_tick = 0u32;
         let initial_events = sink.events.len();
 
@@ -113,6 +115,10 @@ fn boston_motion_baseline() {
                     }
                 }
                 last_drive[slot] = driving;
+            }
+
+            if engine.state.shot_lifecycle.phase == ShotPhase::GroundPrep {
+                game_ground_prep_kinematic_ticks += 1;
             }
 
             if let Some(owner_slot) = engine.state.ball.owner_slot {
@@ -229,6 +235,7 @@ fn boston_motion_baseline() {
         drive_starts_with_screen += game_drives;
         drives_not_ready += game_unready;
         total_events += sink.events.len() as u64 - initial_events as u64;
+        total_ground_prep_kinematic_ticks += game_ground_prep_kinematic_ticks;
         rows.push((
             seed,
             final_tick,
@@ -271,6 +278,7 @@ fn boston_motion_baseline() {
         let facing90 = quantile(&mut group.facing_error, 0.9);
         eprintln!("shot_group action_state={action} catch_and_shoot={catch} release_zone={zone} n={} speed_p50_p90={speed50:.3}/{speed90:.3} displacement_p50_p90={distance50:.3}/{distance90:.3} facing_error_rad_p50_p90={facing50:.3}/{facing90:.3}", group.n);
     }
+    eprintln!("ground_prep_kinematic_ticks={total_ground_prep_kinematic_ticks}");
     eprintln!("drive_starts_with_active_set_screen={drive_starts_with_screen} ready_lt2={drives_not_ready} not_ready_rate_pct={:.2}",100.0*drives_not_ready as f64/drive_starts_with_screen.max(1) as f64);
     eprintln!("event_type_counts={event_types:?}");
 }
