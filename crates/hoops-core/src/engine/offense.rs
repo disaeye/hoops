@@ -4857,6 +4857,7 @@ impl SimulationEngine {
         let takeoff =
             super::shot_forms::shot_takeoff(&self.teams[ctx.off_idx].players[ctx.rank], ctx.form);
         let can_ground_prep = !is_aerial_tap
+            && matches!(ctx.form, ShotForm::Jumper | ShotForm::Floater)
             && shooter.z_m <= 0.0
             && shooter.vz_m_s <= 0.0
             && !shooter.footwork.pivot_lifted_for_shot_or_pass
@@ -4925,7 +4926,11 @@ impl SimulationEngine {
         self.state.ball.position_m = [
             ctx.ox + libm::cos(release_facing) * 0.28,
             ctx.oy + libm::sin(release_facing) * 0.28,
-            standing_reach_cm * 0.009 + self.state.players[usize::from(ctx.owner_r)].z_m,
+            if can_ground_prep {
+                1.30
+            } else {
+                standing_reach_cm * 0.009
+            } + self.state.players[usize::from(ctx.owner_r)].z_m,
         ];
         self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
         self.react_to_shot_motion(

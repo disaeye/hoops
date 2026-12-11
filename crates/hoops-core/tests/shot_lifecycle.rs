@@ -591,6 +591,13 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
         );
         assert_eq!(engine.state.players[shooter].z_m, 0.0);
         assert_eq!(engine.state.players[shooter].vz_m_s, 0.0);
+        assert!(
+            (engine.state.ball.position_m[2] - 1.30).abs() < 1.0e-9,
+            "ball_z={} phase={:?} pending={:?}",
+            engine.state.ball.position_m[2],
+            engine.state.shot_lifecycle.phase,
+            engine.state.ball.pending_release
+        );
         assert_eq!(engine.state.players[shooter].shot_windup_ticks, 2);
 
         // Tick 101: GroundPrep -> AirRise before vertical integration, still pending.
@@ -719,7 +726,36 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
 }
 
 #[test]
-fn ground_prep_blocks_general_translation_and_shooting_foul_conversion_and_keeps_footwork() {
+fn layup_and_dunk_skip_jump_shot_ground_prep() {
+    for (distance, dunk_rating) in [(1.8, 0_u8), (0.7, 80_u8)] {
+        let (_, mut engine, mut sink) =
+            controlled_shot_fixture(42, 3, DribbleStatus::LiveTripleThreat, false);
+        let shooter = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        let rim = engine.geom.rim_xy(1.0);
+        engine.teams[0].players[shooter % 15].attributes[AttrIdx::Dunk] = dunk_rating;
+        {
+            let p = &mut engine.state.players[shooter];
+            p.x_m = rim.0 - distance;
+            p.y_m = rim.1;
+            p.facing_rad = 0.0;
+        }
+
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(
+            engine.state.shot_lifecycle.phase,
+            ShotPhase::AirRise,
+            "near-rim finishes must not enter jump-shot GroundPrep"
+        );
+        assert!(engine.state.players[shooter].shot_windup_ticks > 0);
+        assert!(engine.state.players[shooter].shot_windup_ticks <= 3);
+    }
+}
+
+#[test]
+fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
     // 1. Multi-tick grounded GroundPrep (takeoff_at_tick > sim_tick): no general translation,
     //    no auto-dribble conversion, no landing-zone foul, and contact is NOT converted to a
     //    deferred FOUL_SHOOTING based on pending_release alone.
