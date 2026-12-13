@@ -2524,19 +2524,17 @@ impl SimulationEngine {
         self.pending_audit = audit;
         self.finish_policy_control_boundary(t);
         #[cfg(any(test, feature = "baseline-probe"))]
-        let snapshot_intent = self.intent.clone();
-        #[cfg(any(test, feature = "baseline-probe"))]
-        let snapshot_events = self.current_tick_events.as_slice().to_vec();
+        if baseline_probe::enabled() {
+            baseline_probe::record_tick_snapshot(
+                t,
+                &self.state,
+                &self.intent.clone(),
+                rng_before_reset,
+                self.current_tick_events.as_slice(),
+                (state_hash, event_hash, rolling_hash),
+            );
+        }
         self.current_tick_events.clear();
-        #[cfg(any(test, feature = "baseline-probe"))]
-        baseline_probe::record_tick_snapshot(
-            t,
-            &self.state,
-            &snapshot_intent,
-            rng_before_reset,
-            &snapshot_events,
-            (state_hash, event_hash, rolling_hash),
-        );
 
         // Step (4): return StepStatus
         if is_det_abort {

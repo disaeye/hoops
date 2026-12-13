@@ -927,11 +927,10 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
         );
         assert!(
             (engine.state.players[shooter].facing_rad
-                - engine
-                    .geom
-                    .rim_xy(1.0)
-                    .1
-                    .atan2(engine.geom.rim_xy(1.0).0 - engine.state.players[shooter].x_m))
+                - libm::atan2(
+                    engine.geom.rim_xy(1.0).1,
+                    engine.geom.rim_xy(1.0).0 - engine.state.players[shooter].x_m,
+                ))
             .abs()
                 <= core::f64::consts::PI,
             "facing remains a finite normalized angle after GroundPrep and contact"

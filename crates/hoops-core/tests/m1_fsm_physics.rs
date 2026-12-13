@@ -885,9 +885,10 @@ fn test_m1_swept_ccd_9_scenarios_and_fallback() {
         &mut audit,
         &mut [0.0; 10],
     );
-    for breach in audit_teammate_ccd_segments(1, &audit.ccd_sub_segments, 1.0e-3) {
-        panic!("opposing pair in diagnostic sweep should not be a teammate breach: {breach:?}");
-    }
+    assert!(
+        audit_teammate_ccd_segments(1, &audit.ccd_sub_segments, 1.0e-3).is_empty(),
+        "opposing pair in diagnostic sweep should not be a teammate breach"
+    );
     assert_eq!(pairs.len(), 5);
     assert!(pairs.as_slice().iter().all(|&(a, b)| a / 5 != b / 5));
     assert!(audit.warnings.is_empty());
@@ -2195,6 +2196,18 @@ fn fiba_closely_guarded_five_second_timer_requires_a_live_hold_and_active_guard(
             engine.state.players[handler].z_m = 0.5;
             engine.state.players[handler].vz_m_s = 2.4;
             engine.state.players[handler].action_state = PlayerActionState::ShootJumper;
+            engine.state.players[handler].shot_windup_ticks = 3;
+            engine.state.ball.pending_release = Some(PendingShotRelease {
+                shooter_roster_idx: handler as u8,
+                is_catch_and_shoot: false,
+                deferred_foul: None,
+            });
+            engine.state.shot_lifecycle = ShotLifecycleState {
+                phase: ShotPhase::AirRise,
+                takeoff_at_tick: None,
+                release_at_tick: Some(engine.state.sim_tick + 3),
+                takeoff_kinematics: None,
+            };
         }
         let defender = usize::from(engine.state.team_states[1].active_lineup_slots[0]);
         engine.state.players[defender].facing_rad = core::f64::consts::PI;

@@ -21,6 +21,8 @@ const PSM_BOUNDARY_FILES: &[&str] = &[
     "model.rs",
     "engine/frames.rs",
     "engine/checkpoint.rs",
+    "engine/mod.rs",
+    "hash.rs",
 ];
 
 fn src_dir() -> PathBuf {

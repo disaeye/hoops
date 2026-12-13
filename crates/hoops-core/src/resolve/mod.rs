@@ -108,8 +108,7 @@ pub fn imbalance_logit_penalty(
             / config.facing_penalty_span_rad)
             .clamp(0.0, 1.0);
         config.max_imbalance_logit_penalty
-            * (speed_excess * speed_excess + facing_excess * facing_excess)
-                .sqrt()
+            * libm::sqrt(speed_excess * speed_excess + facing_excess * facing_excess)
                 .clamp(0.0, 1.0)
     } else {
         0.0
