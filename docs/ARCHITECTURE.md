@@ -1,6 +1,6 @@
 # Hoops 系统架构与业务模型规范（OMG MDA 分层）
 
-> 本文档是 Hoops 项目的架构总纲，按 **OMG MDA（CIM 业务模型 → PIM 逻辑系统架构 → PSM 工程落地）** 组织。冻结二进制线协议、WASM ABI 与容器格式见 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)；真实篮球能力缺口与 M1–M4 演进路线见 [BASKETBALL_REALISM_PLAN.md](BASKETBALL_REALISM_PLAN.md)；未解决缺陷与延期项见 [CODE_ISSUES.md](CODE_ISSUES.md#比赛链索引)。
+> 本文档是 Hoops 项目的架构总纲，按 **OMG MDA（CIM 业务模型 → PIM 逻辑系统架构 → PSM 工程落地）** 组织。冻结二进制线协议、WASM ABI 与容器格式见 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md)；真实篮球能力缺口与 M1–M4 演进路线见 [BASKETBALL_REALISM_PLAN.md](BASKETBALL_REALISM_PLAN.md)；决策涌现的实现边界、代码依据、审计和阶段门禁见 [BASKETBALL_DECISION_EMERGENCE.md](BASKETBALL_DECISION_EMERGENCE.md)；未解决缺陷与延期项见 [CODE_ISSUES.md](CODE_ISSUES.md#比赛链索引)。
 
 ---
 
@@ -44,7 +44,7 @@
 
 ### 比赛逻辑合同
 
-所有引擎推进与策略扩展遵守以下四项契约（现状偏离项追踪于 [CODE_ISSUES.md](CODE_ISSUES.md#比赛链索引)，能力演进见 [BASKETBALL_REALISM_PLAN.md](BASKETBALL_REALISM_PLAN.md)）：
+所有引擎推进与策略扩展遵守以下四项契约（现状偏离项追踪于 [CODE_ISSUES.md](CODE_ISSUES.md#比赛链索引)，能力演进见 [BASKETBALL_REALISM_PLAN.md](BASKETBALL_REALISM_PLAN.md)，决策逻辑必须进一步遵守 [BASKETBALL_DECISION_EMERGENCE.md](BASKETBALL_DECISION_EMERGENCE.md) 的候选资格/可行性/偏好分离与无剧情硬编码合同）：
 
 1. **先提交事实，再征询决策**：各控制交接与重启入口先按联赛规则落定新控制方、比赛表/进攻表、前后场区与攻向等事实，再询问策略。发球资格、拨球、进攻篮板与同队续发不等同易手；策略切换在安全 `PreTick` 生效，`ReplayBoundary` 在整拍末观察，三者各自独立。
 2. **分清资格、可行性、偏好和节拍**：联赛规则决定动作能否请求，物理/执行层检查几何、球态与时限内能否完成，可替换策略决定战术取舍，窗口节拍决定何时重评。未到窗口、无可行解或策略拒绝是三种可区分的结果。
