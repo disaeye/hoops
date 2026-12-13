@@ -39,7 +39,7 @@ test('each routed matrix leg dispatches its selected check.sh gate', () => {
   assert.match(checksJob, /run: bash scripts\/check\.sh "\$HOOPS_CHECK"/);
 });
 
-test('shared scripts, the workflow and unknown paths retain all four gates; no test may self-exempt', () => {
+test('shared scripts, the workflow and unknown paths retain all six gates; no test may self-exempt', () => {
   for (const file of [
     'scripts/ci_routes.mjs', 'scripts/ci_routes.test.mjs', 'scripts/ci_workflow.test.mjs', 'scripts/ci_routed_workflow.test.mjs',
     'scripts/check.sh', 'scripts/target_guard.sh', 'scripts/verify_docs.mjs', '.github/workflows/ci.yml', 'scripts/hoops-new-thing.mjs',
@@ -64,7 +64,10 @@ const SCRIPT_SUBPATH = /scripts\/[A-Za-z0-9_./-]+\.(?:mjs|sh)/g;
 const RELATIVE_SCRIPT = /['"`]\.\.?\/[A-Za-z0-9_./-]*[A-Za-z0-9_-]+\.(?:mjs|sh)['"`]/g;
 const BARE_SCRIPT = /['"`]([A-Za-z0-9_-]+\.(?:mjs|sh))['"`]/g;
 const GATE_BRANCH = {
-  lint: /\n  lint\)\n([\s\S]*?)\n    ;;/,
+  'js-docs': /\n  js-docs\)\n([\s\S]*?)\n    ;;/,
+  'rust-lint': /\n  rust-lint\)\n([\s\S]*?)\n    ;;/,
+  'rust-fast': /\n  rust-fast\)\n([\s\S]*?)\n    ;;/,
+  'rust-full': /\n  rust-full\)\n([\s\S]*?)\n    ;;/,
   wasm: /\n  wasm\)\n([\s\S]*?)\n    ;;/,
   browser: /\n  browser\)\n([\s\S]*?)\n    ;;/,
 };
@@ -111,7 +114,7 @@ function scriptsReachedFrom(gate) {
   while (queue.length) {
     const file = queue.pop();
     // scripts/check.sh is the dispatcher every gate enters through (already routed to
-    // all four). Expanding it would pull the other gates' branches into this one.
+    // the appropriate set). Expanding it would pull other gates' branches into this one.
     if (file === path.join(ROOT, 'scripts/check.sh')) continue;
     for (const next of referencedScripts(file)) if (!reached.has(next)) { reached.add(next); queue.push(next); }
   }
@@ -119,7 +122,7 @@ function scriptsReachedFrom(gate) {
 }
 
 test('every script a gate executes or imports is routed to that gate (transitively from scripts/check.sh)', () => {
-  for (const gate of ['lint', 'wasm', 'browser']) {
+  for (const gate of ['js-docs', 'wasm', 'browser']) {
     const reached = scriptsReachedFrom(gate);
     assert.ok(reached.length > 2, `${gate} reaches its entry scripts`);
     for (const file of reached) {
@@ -129,9 +132,9 @@ test('every script a gate executes or imports is routed to that gate (transitive
   }
   // Regression for the reviewed miss: the browser gate runs dev_local.sh (and it
   // runs cargo_dev.sh), so neither may be filed as lint-only.
-  assert.deepEqual(routeGates(['scripts/dev_local.sh'], { event: 'pull_request' }), ['lint', 'browser']);
-  assert.deepEqual(routeGates(['scripts/cargo_dev.sh'], { event: 'pull_request' }), ['lint', 'browser']);
-  assert.deepEqual(routeGates(['scripts/wasm_step.mjs'], { event: 'pull_request' }), ['lint', 'wasm']);
+  assert.deepEqual(routeGates(['scripts/dev_local.sh'], { event: 'pull_request' }), ['js-docs', 'browser']);
+  assert.deepEqual(routeGates(['scripts/cargo_dev.sh'], { event: 'pull_request' }), ['js-docs', 'browser']);
+  assert.deepEqual(routeGates(['scripts/wasm_step.mjs'], { event: 'pull_request' }), ['js-docs', 'wasm']);
   assert.ok(scriptsReachedFrom('browser').some((f) => f.endsWith('/dev_local.sh')));
   assert.ok(scriptsReachedFrom('wasm').some((f) => f.endsWith('/wasm_step.mjs')));
 });
@@ -147,9 +150,9 @@ function requiredResult(routeResult, gateResults, scheduled = ALL_GATES) {
 }
 
 test('a red gate, a failed route or a cancelled route can never produce a green required check', () => {
-  assert.equal(requiredResult('success', { lint: 'success', rust: 'success', wasm: 'success', browser: 'success' }), 'success');
-  assert.equal(requiredResult('success', { lint: 'success', rust: 'failure' }), 'failure');
-  assert.equal(requiredResult('success', { lint: 'success', browser: 'cancelled' }), 'failure');
+  assert.equal(requiredResult('success', { 'js-docs': 'success', 'rust-lint': 'success', 'rust-fast': 'success', 'rust-full': 'success', wasm: 'success', browser: 'success' }), 'success');
+  assert.equal(requiredResult('success', { 'js-docs': 'success', 'rust-fast': 'failure' }), 'failure');
+  assert.equal(requiredResult('success', { 'js-docs': 'success', browser: 'cancelled' }), 'failure');
   assert.equal(requiredResult('failure', {}), 'failure', 'routing failure skips checks');
   assert.equal(requiredResult('cancelled', {}), 'failure');
   assert.equal(requiredResult('skipped', {}), 'failure');
@@ -157,15 +160,15 @@ test('a red gate, a failed route or a cancelled route can never produce a green 
 
 test('a reduced matrix is green only when every routed gate ran and passed', () => {
   const docsOnly = routeGates(['docs/TESTING.md'], { event: 'pull_request' });
-  assert.deepEqual(docsOnly, ['lint']);
-  assert.deepEqual(matrixFor(docsOnly), { include: [{ gate: 'lint', name: GATE_NAMES.lint }] });
+  assert.deepEqual(docsOnly, ['js-docs']);
+  assert.deepEqual(matrixFor(docsOnly), { include: [{ gate: 'js-docs', name: GATE_NAMES['js-docs'] }] });
   assert.deepEqual(matrixFor([]), { include: [] });
-  assert.equal(requiredResult('success', { lint: 'success' }, docsOnly), 'success');
-  assert.equal(requiredResult('success', { lint: 'failure' }, docsOnly), 'failure');
+  assert.equal(requiredResult('success', { 'js-docs': 'success' }, docsOnly), 'success');
+  assert.equal(requiredResult('success', { 'js-docs': 'failure' }, docsOnly), 'failure');
   assert.equal(requiredResult('success', {}, docsOnly), 'failure');
-  // A push or merge-group run never reduces, so its green required check means all four ran.
+  // A push or merge-group run never reduces, so its green required check means all six ran.
   const full = routeGates(['docs/TESTING.md'], { event: 'merge_group' });
-  assert.equal(full.length, 4);
+  assert.equal(full.length, 6);
 });
 
 test('the route step script runs every gate for the merge queue and a base without a router, and routes a real pull request', (t) => {
@@ -192,7 +195,7 @@ test('the route step script runs every gate for the merge queue and a base witho
   commit();
   assert.equal(routed('merge_group', 'missing-ref'), `matrix=${JSON.stringify(matrixFor(ALL_GATES))}`);
   assert.equal(routed('pull_request', 'HEAD'), `matrix=${JSON.stringify(matrixFor(ALL_GATES))}`);
-  // Once the base carries the router, a documentation-only pull request routes to lint ...
+  // Once the base carries the router, a documentation-only pull request routes to js-docs ...
   mkdirSync(path.join(dir, 'scripts'), { recursive: true });
   writeFileSync(path.join(dir, 'scripts/ci_routes.mjs'), readFileSync(path.join(import.meta.dirname, 'ci_routes.mjs')));
   git('add', '.');
@@ -201,13 +204,13 @@ test('the route step script runs every gate for the merge queue and a base witho
   writeFileSync(path.join(dir, 'docs/TESTING.md'), 'doc');
   git('add', '.');
   commit();
-  assert.equal(routed('pull_request', 'HEAD~1'), `matrix=${JSON.stringify(matrixFor(['lint']))}`);
-  // ... while a Rust change in the same shape of pull request still runs all four.
+  assert.equal(routed('pull_request', 'HEAD~1'), `matrix=${JSON.stringify(matrixFor(['js-docs']))}`);
+  // ... while a Rust change in the same shape of pull request still runs all six.
   mkdirSync(path.join(dir, 'crates/hoops-core/src'), { recursive: true });
   writeFileSync(path.join(dir, 'crates/hoops-core/src/lib.rs'), '// rust');
   git('add', '.');
   commit();
-  assert.equal(routed('pull_request', 'HEAD~1'), `matrix=${JSON.stringify(matrixFor(ALL_GATES))}`);
+  assert.equal(routed('pull_request', 'HEAD~1'), `matrix=${JSON.stringify(matrixFor(['rust-lint', 'rust-fast']))}`);
   // A base that cannot be verified fails closed instead of emitting any matrix.
   const missing = path.join(temp, 'missing.txt');
   const failed = run('pull_request', 'does-not-exist', missing);

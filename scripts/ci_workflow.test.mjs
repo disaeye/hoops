@@ -28,8 +28,21 @@ function requiredResult(route, checks) {
   return route === 'success' && checks === 'success' ? 0 : 1;
 }
 
-test('only successful routing and checks produce a successful required result', () => {
-  assert.equal(requiredResult('success', 'success'), 0);
-  for (const route of ['failure', 'cancelled', 'skipped']) assert.equal(requiredResult(route, 'success'), 1);
-  for (const checks of ['failure', 'cancelled', 'skipped']) assert.equal(requiredResult('success', checks), 1);
+test('the six-gate contract uses the exact Rust fast/full selectors', () => {
+  const check = readFileSync(path.join(import.meta.dirname, '../scripts/check.sh'), 'utf8');
+  assert.match(check, /cargo test --locked --release --workspace --all-targets --all-features -- --test-threads=1 --skip tier2::/);
+  assert.match(check, /cargo test --locked --release --workspace --doc --all-features/);
+  assert.match(check, /cargo test --locked --release --workspace --all-targets --all-features -- --test-threads=1 tier2::/);
+  assert.match(check, /cargo fmt --all -- --check/);
+  assert.match(check, /cargo clippy --locked --workspace --all-targets --all-features/);
+});
+
+test('Tier 3 telemetry stays isolated from the required CI workflow', () => {
+  const telemetry = readFileSync(path.join(import.meta.dirname, '../.github/workflows/telemetry.yml'), 'utf8');
+  assert.match(telemetry, /schedule:/);
+  assert.match(telemetry, /workflow_dispatch:/);
+  assert.match(telemetry, /node scripts\/telemetry_report\.mjs/);
+  assert.doesNotMatch(workflow, /telemetry/);
+  assert.doesNotMatch(telemetry, /required:\s*true|Quality gates required/);
+  assert.match(telemetry, /target\/telemetry\/telemetry-report\.json/);
 });

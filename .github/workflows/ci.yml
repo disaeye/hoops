@@ -1,9 +1,7 @@
-# Merge gate. `route` selects the gate matrix for pull requests (see
-# scripts/ci_routes.mjs); every other event, an unknown path or a base without a
-# router runs all four gates. `required` aggregates route + checks under
-# `always()`, so a failed or skipped route, or any red gate, is a red required
-# check. Structural guards: scripts/ci_workflow.test.mjs and
-# scripts/ci_routed_workflow.test.mjs (run by `npm test`).
+# Merge gate. `route` selects the six-gate matrix for pull requests (see
+# scripts/ci_routes.mjs); every other event, an unknown path or a base without
+# a router runs all six gates. `required` aggregates route + checks under
+# `always()`, so a failed or skipped route, or any red gate, is red.
 name: Quality gates
 
 on:
@@ -46,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           full_matrix() {
-            printf '%s\n' 'matrix={"include":[{"gate":"lint","name":"Format, Clippy and JS"},{"gate":"rust","name":"Rust workspace tests"},{"gate":"wasm","name":"NBA and FIBA native/WASM parity"},{"gate":"browser","name":"Chromium viewer regression"}]}'
+            printf '%s\n' 'matrix={"include":[{"gate":"js-docs","name":"JS, docs and static protocol checks"},{"gate":"rust-lint","name":"Rust format and Clippy"},{"gate":"rust-fast","name":"Rust fast tests"},{"gate":"rust-full","name":"Rust Tier 2 tests"},{"gate":"wasm","name":"Native/WASM parity"},{"gate":"browser","name":"Chromium viewer regression"}]}'
           }
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
             full_matrix >> "$GITHUB_OUTPUT"
@@ -85,7 +83,7 @@ jobs:
           # cache hit and only the cache grew. See docs/PERFORMANCE_PLAN.md (P1b CI).
           cache-on-failure: true
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: matrix.gate != 'rust'
+        if: matrix.gate != 'rust-lint' && matrix.gate != 'rust-fast' && matrix.gate != 'rust-full'
         with:
           node-version-file: .node-version
           package-manager-cache: false
