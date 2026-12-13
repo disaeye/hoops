@@ -6,16 +6,19 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 bash scripts/target_guard.sh report >&2 || true
 
 case "${1:-}" in
-  lint)
-    cargo fmt --all -- --check
-    # hoops-core/Cargo.toml enforces determinism lints; general Clippy findings stay visible.
-    cargo clippy --locked --workspace --all-targets --all-features
+  js-docs)
     npm test
     ;;
-  rust)
-    # Full-game tests are substantially slower in debug; doctests are not included in --all-targets.
-    cargo test --locked --release --workspace --all-targets --all-features -- --test-threads=1
+  rust-lint)
+    cargo fmt --all -- --check
+    cargo clippy --locked --workspace --all-targets --all-features
+    ;;
+  rust-fast)
+    cargo test --locked --release --workspace --all-targets --all-features -- --test-threads=1 --skip tier2::
     cargo test --locked --release --workspace --doc --all-features
+    ;;
+  rust-full)
+    cargo test --locked --release --workspace --all-targets --all-features -- --test-threads=1 tier2::
     ;;
   wasm)
     cargo build --locked --release -p hoops-cli
@@ -46,7 +49,7 @@ case "${1:-}" in
       --home boston_five_out --away mile_high_hub --games 50 --exp-id 11 --seed 42
     ;;
   *)
-    echo "Usage: bash scripts/check.sh {lint|rust|wasm|browser|perf|calibration}" >&2
+    echo "Usage: bash scripts/check.sh {js-docs|rust-lint|rust-fast|rust-full|wasm|browser}" >&2
     exit 2
     ;;
 esac

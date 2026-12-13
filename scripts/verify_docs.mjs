@@ -6,20 +6,16 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOCS_DIR = path.join(ROOT, 'docs');
+const readText = (relativePath) => fs.readFileSync(path.join(ROOT, relativePath), 'utf8');
 
-function readText(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+function stripFencedCode(markdown) {
+  return markdown.replace(/^```[\s\S]*?^```/gm, '');
 }
 
-function stripFencedCode(md) {
-  return md.replace(/^```[\s\S]*?^```/gm, '');
-}
-
-function extractRelativeLinks(md) {
-  const cleaned = stripFencedCode(md).replace(/`[^`]*`/g, '');
+function extractRelativeLinks(markdown) {
+  const cleaned = stripFencedCode(markdown).replace(/`[^`]*`/g, '');
   const links = [];
-  const re = /(?<!!)\[[^\]]*\]\(([^)]+)\)/g;
-  for (const match of cleaned.matchAll(re)) {
+  for (const match of cleaned.matchAll(/(?<!!)\[[^\]]*\]\(([^)]+)\)/g)) {
     const rawTarget = match[1].trim();
     if (!rawTarget || /^(https?:|mailto:|#)/i.test(rawTarget)) continue;
     const target = rawTarget.split('#')[0];
@@ -33,39 +29,34 @@ const docFiles = fs.readdirSync(DOCS_DIR).filter((file) => file.endsWith('.md'))
 assert.ok(docFiles.includes('README.md'), 'docs/README.md is missing');
 const readme = readText('docs/README.md');
 for (const file of docFiles) {
-  const content = readText(`docs/${file}`);
-  if (file !== 'README.md') {
-    assert.ok(readme.includes(file), `docs/README.md must index docs/${file}`);
-  }
-  for (const target of extractRelativeLinks(content)) {
+  const markdown = readText(`docs/${file}`);
+  if (file !== 'README.md') assert.ok(readme.includes(file), `docs/README.md must index docs/${file}`);
+  for (const target of extractRelativeLinks(markdown)) {
     const resolved = path.resolve(DOCS_DIR, target);
     assert.ok(fs.existsSync(resolved), `Broken link in docs/${file}: (${target}) -> ${path.relative(ROOT, resolved)}`);
   }
 }
 
 // The documented compiler channel must match the toolchain installed by CI.
-const toolchain = readText('rust-toolchain.toml');
-const channelMatch = toolchain.match(/channel\s*=\s*"([^"]+)"/);
+const channelMatch = readText('rust-toolchain.toml').match(/channel\s*=\s*"([^"]+)"/);
 assert.ok(channelMatch, 'Unable to parse channel from rust-toolchain.toml');
 assert.ok(
   readText('docs/ARCHITECTURE.md').includes(`channel = "${channelMatch[1]}"`),
   `docs/ARCHITECTURE.md must match rust-toolchain.toml channel = "${channelMatch[1]}"`,
 );
 
-// Frozen wire constants and production WASM exports are protocol contracts.
+// Frozen wire constants and production WASM exports are cross-platform contracts.
 const wireDoc = readText('docs/WIRE_PROTOCOL.md');
 const tunablesRs = readText('crates/hoops-spec/src/tunables.rs');
 const enumsRs = readText('crates/hoops-spec/src/enums.rs');
 const framesRs = readText('crates/hoops-core/src/wire_schema_v1/frames.rs');
 const sidecarRs = readText('crates/hoops-core/src/wire_schema_v1/sidecar.rs');
 const wasmAbiRs = readText('crates/hoops-core/src/wasm_abi.rs');
-
 function matchConst(source, pattern, label) {
   const match = source.match(pattern);
   assert.ok(match, `Could not find ${label} in source`);
   return match[1];
 }
-
 const wireV2 = matchConst(tunablesRs, /pub const WIRE_V2:\s*u16\s*=\s*(\d+);/, 'WIRE_V2');
 const fieldCount = matchConst(tunablesRs, /pub const FIELD_COUNT:\s*usize\s*=\s*(\d+);/, 'FIELD_COUNT');
 const scalarCount = matchConst(tunablesRs, /pub const SCALAR_COUNT:\s*usize\s*=\s*(\d+);/, 'SCALAR_COUNT');
@@ -80,24 +71,17 @@ const productionAbi = wasmAbiRs.replace(
   '',
 );
 const wasmExports = productionAbi.match(/pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([a-zA-Z0-9_]+)/g) || [];
-
 for (const [token, description] of [
-  [`WIRE_V2 = ${wireV2}`, 'WIRE_V2'],
-  [`FIELD_COUNT = ${fieldCount}`, 'EngineTunables::FIELD_COUNT'],
-  [`SCALAR_COUNT = ${scalarCount}`, 'EngineTunables::SCALAR_COUNT'],
-  [`${publicBytes} B`, 'PUBLIC_FRAME_BYTES'],
-  [`${debugBytes} B`, 'DEBUG_FRAME_BYTES'],
-  [`${sidecarBytes} B`, 'SELF_COACH_SIDECAR_BYTES'],
+  [`WIRE_V2 = ${wireV2}`, 'WIRE_V2'], [`FIELD_COUNT = ${fieldCount}`, 'EngineTunables::FIELD_COUNT'],
+  [`SCALAR_COUNT = ${scalarCount}`, 'EngineTunables::SCALAR_COUNT'], [`${publicBytes} B`, 'PUBLIC_FRAME_BYTES'],
+  [`${debugBytes} B`, 'DEBUG_FRAME_BYTES'], [`${sidecarBytes} B`, 'SELF_COACH_SIDECAR_BYTES'],
   [`RuleCode::COUNT = ${ruleCount}`, 'RuleCode::COUNT'],
   [`CommandRejectReason::COUNT = ${rejectCount}`, 'CommandRejectReason::COUNT'],
   [`CommandAbortReason::COUNT = ${abortCount}`, 'CommandAbortReason::COUNT'],
   [`共 **${wasmExports.length}** 个`, 'WASM ABI export count'],
-]) {
-  assert.ok(wireDoc.includes(token), `docs/WIRE_PROTOCOL.md missing or stale ${description} (expected "${token}")`);
-}
+]) assert.ok(wireDoc.includes(token), `docs/WIRE_PROTOCOL.md missing or stale ${description} (expected "${token}")`);
 for (const exportLine of wasmExports) {
   const name = exportLine.split(/\s+/).pop();
   assert.ok(wireDoc.includes(name), `docs/WIRE_PROTOCOL.md missing WASM export: ${name}`);
 }
-
 console.log(`verify_docs.mjs passed (${docFiles.length} docs checked, ${wasmExports.length} WASM exports verified).`);

@@ -31,9 +31,28 @@ fn frozen_output_golden_fixtures_decode_and_roundtrip() {
             serde_json::from_slice(&fs::read(fixtures.join(format!("{stem}.json"))).unwrap())
                 .unwrap();
         let decoded = decode_soa_zstd_archive(&bytes).unwrap();
+        if !has_sidecars {
+            assert_eq!(
+                serde_json::to_value(&decoded.header).unwrap(),
+                expected["header"]
+            );
+            assert_eq!(
+                serde_json::to_value(&decoded.frames).unwrap(),
+                expected["frames"]
+            );
+            assert_eq!(
+                serde_json::to_value(&decoded.events).unwrap(),
+                expected["events"]
+            );
+        }
         assert_eq!(decoded.frames.len(), 10);
+        assert!(decoded
+            .events
+            .windows(2)
+            .all(|pair| pair[1].event_seq == pair[0].event_seq + 1));
         assert!(!decoded.seek_index.is_empty());
         if has_sidecars {
+            assert_eq!(expected["chunk_version"].as_u64(), Some(2));
             assert_eq!(
                 expected["frame_count"].as_u64(),
                 Some(decoded.frames.len() as u64)
@@ -48,6 +67,10 @@ fn frozen_output_golden_fixtures_decode_and_roundtrip() {
             );
             assert!(!decoded.sidecars.is_empty());
             assert_eq!(decoded.sidecars[0].0, 0);
+            assert!(decoded
+                .sidecars
+                .windows(2)
+                .all(|pair| { pair[0].1.tick != pair[1].1.tick || pair[0].0 <= pair[1].0 }));
             let expected_sidecars: Vec<_> = expected["sidecars"]
                 .as_array()
                 .unwrap()
@@ -68,18 +91,6 @@ fn frozen_output_golden_fixtures_decode_and_roundtrip() {
             })).collect();
             assert_eq!(actual_sidecars, expected_sidecars);
         } else {
-            assert_eq!(
-                serde_json::to_value(&decoded.header).unwrap(),
-                expected["header"]
-            );
-            assert_eq!(
-                serde_json::to_value(&decoded.frames).unwrap(),
-                expected["frames"]
-            );
-            assert_eq!(
-                serde_json::to_value(&decoded.events).unwrap(),
-                expected["events"]
-            );
             assert!(decoded.sidecars.is_empty());
         }
 
