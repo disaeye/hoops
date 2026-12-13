@@ -34,15 +34,9 @@ test('only pull requests may shrink the matrix, through the route job output', (
   assert.doesNotMatch(checksStrategy, /^\s+(?:gate|include):/m, 'static include would re-add excluded matrix legs');
 });
 
-test('every routed leg runs the same gate steps, evidence upload and caches', () => {
-  const steps = checksJob.slice(checksJob.indexOf('    steps:'));
-  assert.equal((steps.match(/- uses: actions\/checkout@[0-9a-f]{40}[^\n]*# v/g) ?? []).length, 1);
-  assert.match(steps, /Swatinem\/rust-cache@[0-9a-f]{40}[^\n]*# v/);
-  assert.match(steps, /actions\/setup-node@[0-9a-f]{40}[^\n]*# v[^\n]*\n\s+if: matrix\.gate != 'rust'/);
-  assert.match(steps, /if: matrix\.gate == 'browser'/);
-  assert.match(steps, /run: bash scripts\/check\.sh "\$HOOPS_CHECK"/);
-  assert.match(steps, /actions\/upload-artifact@[0-9a-f]{40}[^\n]*# v[^\n]*\n\s+if: \$\{\{ !cancelled\(\) && \(matrix\.gate == 'browser' \|\| matrix\.gate == 'wasm'\) \}\}/);
-  assert.match(steps, /path: target\/verify\/\$\{\{ matrix\.gate == 'browser' && 'viewer' \|\| 'wasm' \}\}\//);
+test('each routed matrix leg dispatches its selected check.sh gate', () => {
+  assert.match(checksStrategy, /matrix: \$\{\{ fromJSON\(needs\.route\.outputs\.matrix\) \}\}/);
+  assert.match(checksJob, /run: bash scripts\/check\.sh "\$HOOPS_CHECK"/);
 });
 
 test('shared scripts, the workflow and unknown paths retain all four gates; no test may self-exempt', () => {

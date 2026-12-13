@@ -2,18 +2,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-guard=(bash scripts/target_guard.sh)
-# Refuse expensive work before compilation; a post-check catches outputs created by this run.
-"${guard[@]}" check
-finish_guard() {
-  local status=$?
-  trap - EXIT
-  local post_status=0
-  "${guard[@]}" check || post_status=$?
-  if (( status == 0 && post_status != 0 )); then status=$post_status; fi
-  exit "$status"
-}
-trap finish_guard EXIT
+# Disk usage is informational; it must never change a validation command's exit status.
+bash scripts/target_guard.sh report >&2 || true
 
 case "${1:-}" in
   lint)

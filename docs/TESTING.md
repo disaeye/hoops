@@ -6,7 +6,8 @@
 
 在仓库根目录运行。Rust 版本、组件及 WASM target 由 [`rust-toolchain.toml`](../rust-toolchain.toml) 指定；Node 版本见 [`.node-version`](../.node-version)。只跑 Rust 和无需浏览器的 JS 检查时，无需安装 npm 依赖。
 
-验证产物受 [`target_guard.sh`](../scripts/target_guard.sh) 约束：`bash scripts/target_guard.sh report` 只报告预算，`check` 在 `scripts/check.sh` 的验证前后执行，超出任一硬预算时拒绝开始/结束验证；软预算只告警。默认预算（GiB）为整个 target 12/16、`debug/incremental` 4/6、`verify` 1/2、`filmroom` 1/3、`measure` 0/1（软/硬）。`clean-expired` 默认只演练候选；必须显式 `--apply` 才会删除已过期的直接子目录，并尊重 `.keep`/`.active`。它不会自动清理增量缓存或整个 target；超限后的清理需先人工检查。当前若 target 已超硬限额，应优先使用精确 Rust 命令，不启动 `check.sh` 全量门禁，待人工清理后再跑。
+验证产物受 [`target_guard.sh`](../scripts/target_guard.sh) 管理：`bash scripts/target_guard.sh report` 报告磁盘预算；`check` 可单独用于人工容量检查，但 `scripts/check.sh` 只输出报告，不会因磁盘用量改变验证退出码。默认预算（GiB）为整个 target 12/16、`debug/incremental` 4/6、`verify` 1/2、`filmroom` 1/3、`measure` 0/1（软/硬）。`clean-expired` 默认只演练候选；必须显式 `--apply` 才会删除已过期的直接子目录，并尊重 `.keep`/`.active`。它不会自动清理增量缓存或整个 target；清理前请人工检查。
+
 
 ```bash
 bash scripts/check.sh lint      # rustfmt、Clippy、Node 单测、文档一致性与球场/协议校验
@@ -48,7 +49,8 @@ GNU/Linux 原生开发构建另有 opt-in 入口 `bash scripts/cargo_dev.sh buil
 | `rust` | 覆盖配置、物理/规则、NBA/FIBA 整场 Layer 1、协议、存档、反事实及 HTTP/WS。分配次数、算术上限和子步时长仍是硬断言。release 避免 debug 下整场模拟过慢。 |
 | `wasm` | 每次从当前树构建两端，并行验证 NBA/FIBA，不复用历史参照。两组都完成才汇报结果，任一失败则门禁失败；各自的日志、spec 和 HTR1 保存在 `target/verify/wasm/`（失败时保留已生成的证据）。校验 spec 摘要、HTR1 长度与序列、冻结 ABI、命令欠容重试与幂等、64 页上限和初始化后零增长。三类哈希逐拍一致，最后一拍必须完赛；仅前缀一致不算整场通过。 |
 | `browser` | 先在临时工作区验证 Unix 开发入口的静态资源、配置重载/回滚和数据隔离（非 Linux 跳过信号测试），再各起一个绑定随机 loopback 端口的 server 运行两套 Chromium 回归；均使用临时数据目录、健康检查和超时，退出时清理。覆盖移动/桌面、直播、执教、档案、Sidecar、观战限制和书签刷新恢复。日志及截图写入 `target/verify/viewer/`，WASM 证据写入 `target/verify/wasm/`；CI 保存 7 天。 |
-| 产物预算 | `scripts/check.sh` 每次入口前后调用 `target_guard.sh check`；硬超限即停止，软超限告警。报告与过期清理见上述命令。 |
+| 产物预算 | `scripts/check.sh` 入口仅报告 target 用量，不阻断测试；硬预算检查与过期清理通过 `scripts/target_guard.sh` 按需执行。 |
+
 
 ### 测试调度与虚拟时钟
 
