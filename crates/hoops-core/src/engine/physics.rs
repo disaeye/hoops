@@ -515,7 +515,7 @@ impl SimulationEngine {
                 self.moving_screen_attempt[actor.slot] = libm::hypot(actor.vx, actor.vy) > 0.75;
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for actor in actors.iter() {
             super::baseline_probe::record_pipeline(
                 self.state.sim_tick,
@@ -528,7 +528,7 @@ impl SimulationEngine {
             );
         }
         self.apply_physical_body_contact_mechanics(&actor_by_slot, actors);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for actor in actors.iter() {
             super::baseline_probe::record_pipeline(
                 self.state.sim_tick,
@@ -558,7 +558,7 @@ impl SimulationEngine {
                 }
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for actor in actors.iter() {
             super::baseline_probe::record_pipeline(
                 self.state.sim_tick,

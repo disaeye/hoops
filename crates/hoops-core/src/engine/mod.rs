@@ -28,8 +28,8 @@ use crate::{commands::*, config_ir::*, enums::*, events::*, state::*, tunables::
 use thiserror::Error;
 #[cfg(test)]
 mod attack_direction_probe;
-#[cfg(test)]
-mod baseline_probe;
+#[cfg(any(test, feature = "baseline-probe"))]
+pub mod baseline_probe;
 mod checkpoint;
 #[cfg(test)]
 mod clutch_probe;
@@ -8018,7 +8018,7 @@ impl SimulationEngine {
             }
         }
         // 进攻目标分离在前后场均生效：普通队友 2.5 m，掩护 / 递手参与者 1.95 m
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for p_pos in 0..5 {
             if let Some((x, y, _, _, _)) = kinematic_plans.plans[p_pos] {
                 baseline_probe::record_pipeline(
@@ -8046,7 +8046,7 @@ impl SimulationEngine {
             },
             &mut kinematic_plans.plans,
         );
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for p_pos in 0..5 {
             if let Some((x, y, _, _, _)) = kinematic_plans.plans[p_pos] {
                 baseline_probe::record_pipeline(
@@ -8094,7 +8094,7 @@ impl SimulationEngine {
         });
 
         // 进攻球员速度级分离在 CCD 之前施加，保证队友之间保持 2.0 m 的预测间距
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         let before_sep: [(f64, f64); 5] = core::array::from_fn(|p| {
             let i = batch.off_actor_idx[p];
             if i == usize::MAX {
@@ -8114,15 +8114,15 @@ impl SimulationEngine {
             &mut batch.actors[..batch.actor_count],
             &batch.off_actor_idx,
         );
-        #[cfg(test)]
-        for p_pos in 0..5 {
+        #[cfg(any(test, feature = "baseline-probe"))]
+        for (p_pos, &(prev_vx, prev_vy)) in before_sep.iter().enumerate() {
             let i = batch.off_actor_idx[p_pos];
             if i != usize::MAX {
                 let a = batch.actors[i];
                 baseline_probe::record_pipeline(
                     self.state.sim_tick,
                     (off_idx * 5 + p_pos) as u8,
-                    2,
+                    baseline_probe::stage::POST_STEERING,
                     a.x,
                     a.y,
                     a.vx,
@@ -8131,11 +8131,11 @@ impl SimulationEngine {
                 baseline_probe::record_pipeline(
                     self.state.sim_tick,
                     (off_idx * 5 + p_pos) as u8,
-                    3,
+                    baseline_probe::stage::VEL_SEP_DELTA,
                     a.x,
                     a.y,
-                    a.vx - before_sep[p_pos].0,
-                    a.vy - before_sep[p_pos].1,
+                    a.vx - prev_vx,
+                    a.vy - prev_vy,
                 );
             }
         }
@@ -8152,7 +8152,7 @@ impl SimulationEngine {
             &def_xy,
         );
         self.sync_ball_with_owner();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for p_pos in 0..5 {
             let roster = self.state.team_states[off_idx].active_lineup_slots[p_pos];
             if roster != ROSTER_IDX_NONE {
@@ -8895,6 +8895,19 @@ impl SimulationEngine {
                             eff_speed_scale = eff_speed_scale.max(0.68);
                         }
                     }
+                }
+                #[cfg(any(test, feature = "baseline-probe"))]
+                if is_off {
+                    let cur = self.state.players[r as usize];
+                    baseline_probe::record_pipeline(
+                        self.state.sim_tick,
+                        slot_idx as u8,
+                        baseline_probe::stage::POST_LOCAL_AVOIDANCE,
+                        eff_tx,
+                        eff_ty,
+                        cur.vx_m_s,
+                        cur.vy_m_s,
+                    );
                 }
                 let reentry = if !is_handler && !(is_off && receiver_pos == Some(p_pos)) {
                     physics::NavigationVelocity::reentry_target(
