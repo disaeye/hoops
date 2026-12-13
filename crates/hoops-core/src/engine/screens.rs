@@ -2,6 +2,7 @@
 //! the screen; a defender contact and a beneficiary's route are separate facts.
 use super::{OffBallScreen, SimulationEngine};
 use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
+use crate::state::ScreenReadinessPair;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenObservation {
@@ -42,6 +43,7 @@ impl SimulationEngine {
 
     pub(super) fn revoke_onball_screen(&mut self, off: usize, former_handler: usize) {
         self.state.screen_ready_ticks[off] = 0;
+        self.state.screen_readiness_pair[off] = ScreenReadinessPair::default();
         self.state.play_screen_contact_ds[off] = 0;
         self.screen_used_this_tick = false;
         for obs in &mut self.screen_observations {
@@ -85,6 +87,8 @@ impl SimulationEngine {
         pre_positions: &[(f64, f64); 5],
         pre_defense: &[(f64, f64); 5],
     ) {
+        #[cfg(any(test, feature = "baseline-probe"))]
+        let ready_ticks_before = self.state.screen_ready_ticks[off];
         self.screen_observations = [None; 5];
         let def = 1 - off;
         let offense = self.state.team_states[off].active_lineup_slots;
@@ -158,17 +162,78 @@ impl SimulationEngine {
                 ball_use = used;
             }
         }
-        self.state.screen_ready_ticks[off] = if ball_ready {
-            self.state.screen_ready_ticks[off].saturating_add(1)
+        let current_pair = ball_screen.map(|(screener, handler)| ScreenReadinessPair {
+            screener_slot: Some(screener as u8),
+            handler_slot: Some(handler as u8),
+            possession_id: self.state.possession_id,
+        });
+        if ball_ready {
+            if let Some(pair) = current_pair {
+                if self.state.screen_readiness_pair[off].slots() == pair.slots()
+                    && self.state.screen_readiness_pair[off].possession_id == pair.possession_id
+                {
+                    self.state.screen_ready_ticks[off] =
+                        self.state.screen_ready_ticks[off].saturating_add(1);
+                } else {
+                    self.state.screen_readiness_pair[off] = pair;
+                    self.state.screen_ready_ticks[off] = 1;
+                }
+            }
         } else {
-            0
-        };
+            self.state.screen_ready_ticks[off] = 0;
+            self.state.screen_readiness_pair[off] = ScreenReadinessPair::default();
+        }
         self.state.play_screen_contact_ds[off] = if ball_contact {
             self.state.play_screen_contact_ds[off].saturating_add(1)
         } else {
             0
         };
         self.screen_used_this_tick = ball_use;
+        #[cfg(any(test, feature = "baseline-probe"))]
+        if super::baseline_probe::enabled() {
+            let sample = if let Some((screener_slot, handler_slot)) = ball_screen {
+                let observation = self.screen_observations[screener_slot];
+                let screener_roster = offense[screener_slot];
+                super::baseline_probe::ScreenSample {
+                    tick: self.state.sim_tick,
+                    possession_id: self.state.possession_id,
+                    side: off as u8,
+                    handler_slot: (off * 5 + handler_slot) as u8,
+                    handler_roster: offense[handler_slot],
+                    screener_slot: Some((off * 5 + screener_slot) as u8),
+                    screener_roster: Some(screener_roster),
+                    observed: screener_roster != ROSTER_IDX_NONE,
+                    ready: observation.is_some_and(|value| value.ready),
+                    contact: observation.is_some_and(|value| value.contact),
+                    used: observation.is_some_and(|value| value.used),
+                    ready_ticks_before,
+                    ready_ticks_after: self.state.screen_ready_ticks[off],
+                }
+            } else {
+                let owner = self
+                    .state
+                    .ball
+                    .owner_slot
+                    .filter(|slot| usize::from(*slot) / 5 == off);
+                super::baseline_probe::ScreenSample {
+                    tick: self.state.sim_tick,
+                    possession_id: self.state.possession_id,
+                    side: off as u8,
+                    handler_slot: owner.unwrap_or(u8::MAX),
+                    handler_roster: owner
+                        .map_or(ROSTER_IDX_NONE, |slot| offense[usize::from(slot) % 5]),
+                    screener_slot: None,
+                    screener_roster: None,
+                    observed: false,
+                    ready: false,
+                    contact: false,
+                    used: false,
+                    ready_ticks_before,
+                    ready_ticks_after: self.state.screen_ready_ticks[off],
+                }
+            };
+            super::baseline_probe::record_screen(sample);
+        }
     }
 }
 
@@ -277,6 +342,11 @@ mod tests {
             phase.actions[4].0 = 0;
             e.state.players[line[2] as usize].action_state = PlayerActionState::SetScreen;
             e.state.screen_ready_ticks[0] = 4;
+            e.state.screen_readiness_pair[0] = ScreenReadinessPair {
+                screener_slot: Some(2),
+                handler_slot: Some(0),
+                possession_id: e.state.possession_id,
+            };
             e.state.play_screen_contact_ds[0] = 1;
             assert!(e.screen_has_live_handler(0, 0));
             if transfer {

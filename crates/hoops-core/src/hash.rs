@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 
-use crate::canonical_le_bytes::CanonicalLeBytes;
+use crate::canonical_le_bytes::{CanonicalLeBytes, DecodeError};
+use crate::state::GameState;
 
 pub const DOMAIN_STATE_V1: &[u8] = b"HOOPS_STATE_V1\0";
 pub const DOMAIN_EVENT_V1: &[u8] = b"HOOPS_EVENT_V1\0";
@@ -30,6 +31,13 @@ pub fn compute_state_hash_with_buf<S: CanonicalLeBytes>(
     hasher.update(DOMAIN_STATE_V1);
     hasher.update(&*scratch);
     hasher.finalize().into()
+}
+
+pub fn try_compute_state_hash(state: &GameState) -> Result<[u8; 32], DecodeError> {
+    use crate::wire_schema_v1::{canonical_presence_from_state, validate_game_state_invariants};
+    let presence = canonical_presence_from_state(state);
+    validate_game_state_invariants(state, presence)?;
+    Ok(compute_state_hash(state))
 }
 
 pub fn compute_event_hash(event_count: u16, events_wire_bytes: &[u8]) -> [u8; 32] {

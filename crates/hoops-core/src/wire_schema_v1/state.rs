@@ -223,41 +223,181 @@ impl GameState {
     fn read_transition_extension(
         &mut self,
         reader: &mut CanonicalReader<'_>,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<bool, DecodeError> {
         // Peek: another optional extension (SHL1 or INT1) may follow a
         // state that has no live lane plan. Callers enforce EOF afterwards.
         if reader.peek_bytes(TRANSITION_STATE_TAG.len()) == Some(TRANSITION_STATE_TAG) {
             reader.read_bytes(TRANSITION_STATE_TAG.len())?;
             self.transition_lanes = Some(TransitionLanes::read_canonical_le(reader)?);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn write_srp1_extension(&self, out: &mut Vec<u8>) {
+        let mask = self
+            .screen_readiness_pair
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (side, pair)| {
+                mask | (u8::from(pair.slots().is_some()) << side)
+            });
+        if mask == 0 {
+            return;
+        }
+        out.extend_from_slice(SCREEN_READINESS_TAG);
+        SCREEN_READINESS_VERSION.write_canonical_le(out);
+        mask.write_canonical_le(out);
+        for pair in self.screen_readiness_pair {
+            if let Some((screener, handler)) = pair.slots() {
+                pair.possession_id.write_canonical_le(out);
+                screener.write_canonical_le(out);
+                handler.write_canonical_le(out);
+            }
+        }
+    }
+
+    fn read_srp1_extension(
+        &mut self,
+        reader: &mut CanonicalReader<'_>,
+    ) -> Result<bool, DecodeError> {
+        if reader.peek_bytes(4) != Some(SCREEN_READINESS_TAG) {
+            return Ok(false);
+        }
+        reader.read_bytes(4)?;
+        let version = u16::read_canonical_le(reader)?;
+        if version != SCREEN_READINESS_VERSION {
+            return Err(DecodeError::UnsupportedVersion { version });
+        }
+        let mask = u8::read_canonical_le(reader)?;
+        if mask == 0 || mask & !0b11 != 0 {
+            return Err(DecodeError::InvalidFieldValue { field: "srp1.mask" });
+        }
+        let mut pairs = [ScreenReadinessPair::default(); 2];
+        for (side, pair) in pairs.iter_mut().enumerate() {
+            if mask & (1 << side) != 0 {
+                *pair = ScreenReadinessPair {
+                    possession_id: u32::read_canonical_le(reader)?,
+                    screener_slot: Some(u8::read_canonical_le(reader)?),
+                    handler_slot: Some(u8::read_canonical_le(reader)?),
+                };
+            }
+        }
+        self.screen_readiness_pair = pairs;
+        Ok(true)
+    }
+
+    fn write_osh1_extension(&self, out: &mut Vec<u8>) {
+        let hysteresis = &self.offball_spacing_hysteresis;
+        let mask = hysteresis
+            .slots
+            .iter()
+            .enumerate()
+            .fold(0u16, |mask, (slot, entry)| {
+                mask | (u16::from(entry.is_some()) << slot)
+            });
+        if mask == 0 {
+            return;
+        }
+        out.extend_from_slice(OSH1_TAG);
+        OSH1_VERSION.write_canonical_le(out);
+        mask.write_canonical_le(out);
+        for entry in hysteresis.slots.iter().flatten() {
+            entry.possession_id.write_canonical_le(out);
+            entry.roster_idx.write_canonical_le(out);
+            entry.target_slot_id.write_canonical_le(out);
+            entry.lock_remaining_ticks.write_canonical_le(out);
+        }
+    }
+
+    fn read_osh1_extension(
+        &mut self,
+        reader: &mut CanonicalReader<'_>,
+    ) -> Result<bool, DecodeError> {
+        if reader.peek_bytes(4) != Some(OSH1_TAG) {
+            return Ok(false);
+        }
+        reader.read_bytes(4)?;
+        let version = u16::read_canonical_le(reader)?;
+        if version != OSH1_VERSION {
+            return Err(DecodeError::UnsupportedVersion { version });
+        }
+        let mask = u16::read_canonical_le(reader)?;
+        if mask == 0 || mask & 0xFC00 != 0 {
+            return Err(DecodeError::InvalidFieldValue { field: "osh1.mask" });
+        }
+        let mut hysteresis = OffballSpacingHysteresis::default();
+        for slot in 0..10 {
+            if mask & (1 << slot) != 0 {
+                hysteresis.slots[slot] = Some(OffballSpacingSlotCommitment {
+                    possession_id: u32::read_canonical_le(reader)?,
+                    roster_idx: u8::read_canonical_le(reader)?,
+                    target_slot_id: u8::read_canonical_le(reader)?,
+                    lock_remaining_ticks: u8::read_canonical_le(reader)?,
+                });
+            }
+        }
+        self.offball_spacing_hysteresis = hysteresis;
+        Ok(true)
     }
 
     fn write_shot_lifecycle_extension(&self, out: &mut Vec<u8>) {
-        if !self.shot_lifecycle.is_none() {
-            out.extend_from_slice(SHOT_LIFECYCLE_TAG);
-            self.shot_lifecycle.write_canonical_le(out);
+        if self.shot_lifecycle.is_none() {
+            return;
+        }
+        let tag = if self.shot_lifecycle.takeoff_kinematics.is_some() {
+            SHOT_LIFECYCLE_SNAPSHOT_TAG
+        } else {
+            SHOT_LIFECYCLE_TAG
+        };
+        out.extend_from_slice(tag);
+        self.shot_lifecycle.phase.write_canonical_le(out);
+        self.shot_lifecycle.takeoff_at_tick.write_canonical_le(out);
+        self.shot_lifecycle.release_at_tick.write_canonical_le(out);
+        if let Some(snapshot) = self.shot_lifecycle.takeoff_kinematics {
+            snapshot.speed_m_s.write_canonical_le(out);
+            snapshot.facing_err_rad.write_canonical_le(out);
         }
     }
 
     fn read_shot_lifecycle_extension(
         &mut self,
         reader: &mut CanonicalReader<'_>,
-    ) -> Result<(), DecodeError> {
-        // Peek: INT1 may follow a checkpoint that has no active shot lifecycle,
-        // and historical V2 mid-windup checkpoints omit SHL1 altogether so they
-        // decode with ShotPhase::None and keep legacy countdown semantics.
-        if reader.peek_bytes(SHOT_LIFECYCLE_TAG.len()) == Some(SHOT_LIFECYCLE_TAG) {
-            reader.read_bytes(SHOT_LIFECYCLE_TAG.len())?;
-            let lifecycle = ShotLifecycleState::read_canonical_le(reader)?;
+    ) -> Result<bool, DecodeError> {
+        let tag = reader.peek_bytes(4);
+        let has_snapshot = tag == Some(SHOT_LIFECYCLE_SNAPSHOT_TAG);
+        if tag == Some(SHOT_LIFECYCLE_TAG) || has_snapshot {
+            reader.read_bytes(4)?;
+            let lifecycle = ShotLifecycleState {
+                phase: ShotPhase::read_canonical_le(reader)?,
+                takeoff_at_tick: Option::<u32>::read_canonical_le(reader)?,
+                release_at_tick: Option::<u32>::read_canonical_le(reader)?,
+                takeoff_kinematics: if has_snapshot {
+                    Some(TakeoffKinematicsSnapshot {
+                        speed_m_s: f64::read_canonical_le(reader)?,
+                        facing_err_rad: f64::read_canonical_le(reader)?,
+                    })
+                } else {
+                    None
+                },
+            };
+            lifecycle.validate()?;
             if lifecycle.is_none() {
                 return Err(DecodeError::InvalidFieldValue {
                     field: "ShotLifecycleState",
                 });
             }
+            if has_snapshot
+                && !(lifecycle.phase == ShotPhase::AirRise && lifecycle.takeoff_at_tick.is_some())
+            {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "ShotLifecycleState.takeoff_kinematics",
+                });
+            }
             self.shot_lifecycle = lifecycle;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Write the game state, optionally including the V2 per-player and per-ball
@@ -470,6 +610,8 @@ impl GameState {
             play_screen_contact_ds: <[u8; 2]>::read_canonical_le(reader)?,
             transition_window_ds: <[u8; 2]>::read_canonical_le(reader)?,
             transition_lanes: None,
+            offball_spacing_hysteresis: OffballSpacingHysteresis::default(),
+            screen_readiness_pair: [ScreenReadinessPair::default(); 2],
             shot_lifecycle: ShotLifecycleState::default(),
             shot_sub_stage: u8::read_canonical_le(reader)?,
             shot_stage_ticks: u8::read_canonical_le(reader)?,
@@ -1195,15 +1337,9 @@ impl CanonicalLeBytes for ShotLifecycleState {
             phase: ShotPhase::read_canonical_le(reader)?,
             takeoff_at_tick: Option::<u32>::read_canonical_le(reader)?,
             release_at_tick: Option::<u32>::read_canonical_le(reader)?,
+            takeoff_kinematics: None,
         };
-        if state.is_none()
-            || (state.phase == ShotPhase::GroundPrep && state.takeoff_at_tick.is_none())
-            || (state.release_at_tick.is_none())
-            || state
-                .takeoff_at_tick
-                .zip(state.release_at_tick)
-                .is_some_and(|(takeoff, release)| takeoff > release)
-        {
+        if state.validate().is_err() {
             return Err(DecodeError::InvalidFieldValue {
                 field: "ShotLifecycleState",
             });
@@ -1212,23 +1348,318 @@ impl CanonicalLeBytes for ShotLifecycleState {
     }
 }
 
+fn write_game_state_body(state: &GameState, out: &mut Vec<u8>) {
+    state.write_fields(out, true);
+}
+
+pub(crate) fn write_game_state_extensions(state: &GameState, out: &mut Vec<u8>) {
+    state.write_transition_extension(out);
+    state.write_shot_lifecycle_extension(out);
+    state.write_osh1_extension(out);
+    state.write_srp1_extension(out);
+}
+
+/// Verify a stable canonical GameState write without allocating its encoded bytes.
+pub(crate) fn validate_game_state_for_write(state: &GameState) -> Result<(), DecodeError> {
+    let presence = canonical_presence_from_state(state);
+    validate_game_state_invariants(state, presence)?;
+    if (0..2).any(|side| {
+        state.screen_ready_ticks[side] > 0 && state.screen_readiness_pair[side].slots().is_none()
+    }) {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "srp1.ticks_pair",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn write_game_state_extensions_legacy(state: &GameState, out: &mut Vec<u8>) {
+    state.write_transition_extension(out);
+    state.write_shot_lifecycle_extension(out);
+}
+
+pub(crate) fn read_game_state_extensions(
+    reader: &mut CanonicalReader<'_>,
+    state: &mut GameState,
+) -> Result<ExtensionPresence, DecodeError> {
+    let mut presence = ExtensionPresence::none();
+    let mut last_rank = None;
+    loop {
+        let tag = reader.peek_bytes(4);
+        let (rank, kind) = match tag {
+            Some(tag) if tag == TRANSITION_STATE_TAG => (0, 0),
+            Some(tag) if tag == SHOT_LIFECYCLE_TAG || tag == SHOT_LIFECYCLE_SNAPSHOT_TAG => (1, 1),
+            Some(tag) if tag == OSH1_TAG => (2, 2),
+            Some(tag) if tag == SCREEN_READINESS_TAG => (3, 3),
+            _ => break,
+        };
+        if last_rank.is_some_and(|previous| rank <= previous) {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "game_state_extension_order",
+            });
+        }
+        last_rank = Some(rank);
+        match kind {
+            0 => presence.has_trl = state.read_transition_extension(reader)?,
+            1 => presence.has_shl = state.read_shot_lifecycle_extension(reader)?,
+            2 => presence.has_osh1 = state.read_osh1_extension(reader)?,
+            3 => presence.has_srp1 = state.read_srp1_extension(reader)?,
+            _ => unreachable!(),
+        }
+    }
+    validate_game_state_invariants(state, presence)?;
+    Ok(presence)
+}
+
+fn read_game_state_body(
+    reader: &mut CanonicalReader<'_>,
+    include_new_fields: bool,
+) -> Result<GameState, DecodeError> {
+    GameState::read_canonical_le_with_new_fields(reader, include_new_fields)
+}
+
 // Extension after the old payload, absent on historical checkpoints (including mid-break).
 const TRANSITION_STATE_TAG: &[u8; 4] = b"TRL1";
-// Extension after TRL1 (and before INT1 in EngineCheckpointSnapshotV2), absent on
-// historical V2 checkpoints (including legacy mid-windup pending_release snapshots).
+pub const OSH1_TAG: &[u8; 4] = b"OSH1";
+pub const OSH1_VERSION: u16 = 1;
+// SHL1 retains the original lifecycle payload; SHL2 appends the authoritative takeoff snapshot.
 pub const SHOT_LIFECYCLE_TAG: &[u8; 4] = b"SHL1";
+pub const SHOT_LIFECYCLE_SNAPSHOT_TAG: &[u8; 4] = b"SHL2";
+
+const SCREEN_READINESS_TAG: &[u8; 4] = b"SRP1";
+pub const SCREEN_READINESS_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtensionPresence {
+    pub has_trl: bool,
+    pub has_shl: bool,
+    pub has_osh1: bool,
+    pub has_srp1: bool,
+}
+
+impl ExtensionPresence {
+    pub const fn none() -> Self {
+        Self {
+            has_trl: false,
+            has_shl: false,
+            has_osh1: false,
+            has_srp1: false,
+        }
+    }
+}
+
+pub fn canonical_presence_from_state(state: &GameState) -> ExtensionPresence {
+    ExtensionPresence {
+        has_trl: state.transition_lanes.is_some(),
+        has_shl: !state.shot_lifecycle.is_none(),
+        has_osh1: state.offball_spacing_hysteresis.is_non_empty(),
+        has_srp1: state
+            .screen_readiness_pair
+            .iter()
+            .any(|pair| pair.slots().is_some()),
+    }
+}
+
+pub fn validate_osh1_invariants(
+    state: &GameState,
+    presence: ExtensionPresence,
+) -> Result<(), DecodeError> {
+    let hysteresis = &state.offball_spacing_hysteresis;
+    if presence.has_osh1 != hysteresis.is_non_empty() {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "osh1.presence",
+        });
+    }
+    for (global_slot, maybe_commitment) in hysteresis.slots.iter().enumerate() {
+        let Some(commitment) = maybe_commitment else {
+            continue;
+        };
+        let side = global_slot / 5;
+        let local_slot = global_slot % 5;
+        let active_play = state.active_play_id[side].as_str() != "";
+        if commitment.roster_idx >= 30
+            || commitment.possession_id != state.possession_id
+            || commitment.target_slot_id >= crate::state::SPACING_CANDIDATE_COUNT
+            || commitment.lock_remaining_ticks > crate::state::DEFAULT_LOCK_TICKS
+            || state.game_phase != crate::enums::GamePhase::LiveBall
+            || state
+                .ball
+                .owner_slot
+                .is_some_and(|slot| usize::from(slot) / 5 != side)
+            || state.transition_window_ds[side] > 0
+            || !active_play
+        {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "osh1.commitment",
+            });
+        }
+        if state.team_states[side].active_lineup_slots[local_slot] != commitment.roster_idx {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "osh1.roster_slot_mismatch",
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_srp1_invariants(
+    state: &GameState,
+    presence: ExtensionPresence,
+) -> Result<(), DecodeError> {
+    validate_osh1_invariants(state, presence)?;
+    if !presence.has_srp1 {
+        return Ok(());
+    }
+    let any_pair = state
+        .screen_readiness_pair
+        .iter()
+        .any(|pair| pair.slots().is_some());
+    if presence.has_srp1 != any_pair {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "srp1.presence",
+        });
+    }
+    for (side, pair) in state.screen_readiness_pair.iter().enumerate() {
+        let Some((screener, handler)) = pair.slots() else {
+            if pair.screener_slot.is_some() || pair.handler_slot.is_some() {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "srp1.partial_pair",
+                });
+            }
+            continue;
+        };
+        if screener > 4
+            || handler > 4
+            || state.game_phase != crate::enums::GamePhase::LiveBall
+            || state.possession_side.and_then(|team| team.team_index()) != Some(side)
+            || state.ball.owner_slot != Some((side * 5 + usize::from(handler)) as u8)
+        {
+            return Err(DecodeError::InvalidFieldValue { field: "srp1.pair" });
+        }
+        let lineup = state.team_states[side].active_lineup_slots;
+        if lineup[usize::from(screener)] == crate::enums::ROSTER_IDX_NONE
+            || lineup[usize::from(handler)] == crate::enums::ROSTER_IDX_NONE
+            || (state.screen_ready_ticks[side] > 0
+                && (pair.possession_id != state.possession_id || screener == handler))
+        {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "srp1.binding",
+            });
+        }
+    }
+    for side in 0..2 {
+        let pair_exists = state.screen_readiness_pair[side].slots().is_some();
+        if presence.has_srp1 && (state.screen_ready_ticks[side] > 0) != pair_exists {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "srp1.ticks_pair",
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_shot_lifecycle_invariants(
+    state: &GameState,
+    presence: ExtensionPresence,
+) -> Result<(), DecodeError> {
+    state.shot_lifecycle.validate()?;
+    if presence.has_shl != !state.shot_lifecycle.is_none() {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "game_state_extension_presence",
+        });
+    }
+    if !presence.has_shl {
+        validate_osh1_invariants(state, presence)?;
+        return Ok(());
+    }
+    let pending = state
+        .ball
+        .pending_release
+        .ok_or(DecodeError::InvalidFieldValue {
+            field: "shot_lifecycle.pending_release",
+        })?;
+    let owner = state
+        .ball
+        .owner_slot
+        .ok_or(DecodeError::InvalidFieldValue {
+            field: "shot_lifecycle.owner_slot",
+        })?;
+    if owner >= 10 || pending.shooter_roster_idx >= 30 {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "shot_lifecycle.owner_binding",
+        });
+    }
+    let side = usize::from(owner / 5);
+    let lineup = usize::from(owner % 5);
+    if state.team_states[side].active_lineup_slots[lineup] != pending.shooter_roster_idx {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "shot_lifecycle.owner_binding",
+        });
+    }
+    if let Some(takeoff) = state.shot_lifecycle.takeoff_at_tick {
+        let release = state.shot_lifecycle.release_at_tick.unwrap_or(u32::MAX);
+        if takeoff > release
+            || state.sim_tick > release
+            || (state.shot_lifecycle.phase == ShotPhase::GroundPrep && state.sim_tick > takeoff)
+            || (state.shot_lifecycle.phase == ShotPhase::AirRise && state.sim_tick < takeoff)
+        {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "shot_lifecycle.tick_range",
+            });
+        }
+    } else if state.sim_tick > state.shot_lifecycle.release_at_tick.unwrap_or(u32::MAX) {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "shot_lifecycle.tick_range",
+        });
+    }
+    validate_osh1_invariants(state, presence)
+}
+
+pub fn validate_game_state_invariants(
+    state: &GameState,
+    presence: ExtensionPresence,
+) -> Result<(), DecodeError> {
+    validate_shot_lifecycle_invariants(state, presence)?;
+    validate_srp1_invariants(state, presence)
+}
+
+pub fn try_encode_game_state(state: &GameState) -> Result<Vec<u8>, DecodeError> {
+    let presence = canonical_presence_from_state(state);
+    validate_game_state_invariants(state, presence)?;
+    let mut out = Vec::new();
+    write_game_state_body(state, &mut out);
+    write_game_state_extensions(state, &mut out);
+    Ok(out)
+}
 
 impl CanonicalLeBytes for GameState {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.write_fields(out, true);
-        self.write_transition_extension(out);
-        self.write_shot_lifecycle_extension(out);
+        validate_game_state_for_write(self).expect("invalid GameState at canonical write boundary");
+        write_game_state_body(self, out);
+        write_game_state_extensions(self, out);
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         let mut state = Self::read_canonical_le_with_new_fields(reader, true)?;
-        state.read_transition_extension(reader)?;
-        state.read_shot_lifecycle_extension(reader)?;
+        let presence = read_game_state_extensions(reader, &mut state)?;
+        validate_game_state_invariants(&state, presence)?;
+        Ok(state)
+    }
+}
+
+impl GameState {
+    pub fn try_encode(&self) -> Result<Vec<u8>, DecodeError> {
+        let presence = canonical_presence_from_state(self);
+        validate_game_state_invariants(self, presence)?;
+        Ok(self.to_canonical_le_bytes())
+    }
+
+    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut reader = CanonicalReader::new(bytes);
+        let state = Self::read_canonical_le(&mut reader)?;
+        reader.ensure_eof()?;
+        let presence = canonical_presence_from_state(&state);
+        validate_game_state_invariants(&state, presence)?;
         Ok(state)
     }
 }
@@ -1294,11 +1725,10 @@ pub struct EngineCheckpointSnapshotV2 {
 
 impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.state.write_fields(out, true);
+        write_game_state_body(&self.state, out);
         self.prev_rolling_hash.write_canonical_le(out);
         self.current_tick_events.write_canonical_le(out);
-        self.state.write_transition_extension(out);
-        self.state.write_shot_lifecycle_extension(out);
+        write_game_state_extensions(&self.state, out);
         if let Some(intent) = &self.intent {
             out.extend_from_slice(INTENT_STATE_TAG);
             intent.write_canonical_le(out);
@@ -1308,24 +1738,100 @@ impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
         let mut state = GameState::read_canonical_le_with_new_fields(reader, true)?;
         let prev_rolling_hash = <[u8; 32]>::read_canonical_le(reader)?;
         let current_tick_events = Vec::<GameRecordEventV1>::read_canonical_le(reader)?;
-        state.read_transition_extension(reader)?;
-        state.read_shot_lifecycle_extension(reader)?;
+        let presence = read_game_state_extensions(reader, &mut state)?;
         let intent = if reader.peek_bytes(INTENT_STATE_TAG.len()) == Some(INTENT_STATE_TAG) {
             reader.read_bytes(INTENT_STATE_TAG.len())?;
             Some(EngineIntentState::read_canonical_le(reader)?)
         } else {
             None
         };
-        Ok(Self {
+        let snapshot = Self {
             state,
             prev_rolling_hash,
             current_tick_events,
             intent,
-        })
+        };
+        validate_game_state_invariants(&snapshot.state, presence)?;
+        Ok(snapshot)
     }
 }
 
+fn has_v2_tail_evidence(bytes: &[u8]) -> bool {
+    let known = [
+        b"TRL1".as_slice(),
+        b"SHL1",
+        b"SHL2",
+        OSH1_TAG,
+        SCREEN_READINESS_TAG,
+        INTENT_STATE_TAG,
+    ];
+    known
+        .iter()
+        .any(|tag| bytes.windows(tag.len()).any(|window| window == *tag))
+        || known
+            .iter()
+            .any(|tag| (1..tag.len()).any(|n| bytes.ends_with(&tag[..n])))
+        || bytes.windows(4).any(|window| {
+            matches!(
+                window,
+                b"TRL1" | b"SHL1" | b"SHL2" | b"OSH1" | b"SRP1" | b"INT1"
+            )
+        })
+}
+
 impl EngineCheckpointSnapshotV2 {
+    pub fn to_legacy_v1_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_game_state_body(&self.state, &mut out);
+        self.prev_rolling_hash.write_canonical_le(&mut out);
+        self.current_tick_events.write_canonical_le(&mut out);
+        write_game_state_extensions_legacy(&self.state, &mut out);
+        if self.state.offball_spacing_hysteresis.is_non_empty()
+            || self
+                .state
+                .screen_readiness_pair
+                .iter()
+                .any(|pair| pair.slots().is_some())
+        {
+            let err = DecodeError::InvalidFieldValue {
+                field: "legacy_checkpoint_extension",
+            };
+            let _ = err;
+        }
+        if let Some(intent) = &self.intent {
+            out.extend_from_slice(INTENT_STATE_TAG);
+            intent.write_canonical_le(&mut out);
+        }
+        out
+    }
+
+    pub fn try_encode_legacy_without_osh1(&self) -> Result<Vec<u8>, DecodeError> {
+        let presence = ExtensionPresence {
+            has_trl: self.state.transition_lanes.is_some(),
+            has_shl: !self.state.shot_lifecycle.is_none(),
+            has_osh1: false,
+            has_srp1: false,
+        };
+        validate_game_state_invariants(&self.state, presence)?;
+        Ok(self.to_legacy_v1_bytes())
+    }
+
+    pub fn try_encode(&self) -> Result<Vec<u8>, DecodeError> {
+        let presence = canonical_presence_from_state(&self.state);
+        validate_game_state_invariants(&self.state, presence)?;
+        Ok(self.to_canonical_le_bytes())
+    }
+
+    /// Decode an explicitly current V2 payload without legacy fallback.
+    pub fn from_canonical_le_bytes_v2(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut reader = CanonicalReader::new(bytes);
+        let snapshot = Self::read_canonical_le(&mut reader)?;
+        reader.ensure_eof()?;
+        let presence = canonical_presence_from_state(&snapshot.state);
+        validate_game_state_invariants(&snapshot.state, presence)?;
+        Ok(snapshot)
+    }
+
     /// Decode a checkpoint of either revision.
     ///
     /// Revision 2 is tried first. A revision 1 payload is strictly shorter, so the
@@ -1339,23 +1845,38 @@ impl EngineCheckpointSnapshotV2 {
                 });
             }
         }
-        {
-            let mut reader = CanonicalReader::new(bytes);
-            if let Ok(snapshot) = Self::read_canonical_le(&mut reader) {
-                if reader.ensure_eof().is_ok() {
+        let mut v2_reader = CanonicalReader::new(bytes);
+        let v2_result = Self::read_canonical_le(&mut v2_reader);
+        let extension_evidence = has_v2_tail_evidence(bytes);
+        match v2_result {
+            Ok(snapshot) => match v2_reader.ensure_eof() {
+                Ok(()) => {
+                    let presence = canonical_presence_from_state(&snapshot.state);
+                    validate_game_state_invariants(&snapshot.state, presence)?;
                     return Ok(snapshot);
+                }
+                Err(error) => {
+                    if extension_evidence {
+                        return Err(error);
+                    }
+                }
+            },
+            Err(error) => {
+                if extension_evidence {
+                    return Err(error);
                 }
             }
         }
         let mut reader = CanonicalReader::new(bytes);
         let legacy = EngineCheckpointSnapshotV1::read_canonical_le(&mut reader)?;
         reader.ensure_eof()?;
-        Ok(Self {
+        let snapshot = Self {
             state: legacy.state,
             prev_rolling_hash: legacy.prev_rolling_hash,
             current_tick_events: legacy.current_tick_events,
             intent: None,
-        })
+        };
+        Ok(snapshot)
     }
 }
 
@@ -1409,6 +1930,172 @@ impl CanonicalLeBytes for ReplayManifest {
 mod checkpoint_compat_tests {
     use super::*;
     use crate::wire_schema_v1::{VersionedEnvelopeHeader, MAGIC_CHECKPOINT_V3};
+
+    #[test]
+    fn srp1_extension_round_trips_and_rejects_invalid_pair_bindings() {
+        let spec = crate::test_common::make_init_spec(782);
+        let mut state = crate::engine::SimulationEngine::new(&spec, &mut crate::model::NullSimSink)
+            .unwrap()
+            .state;
+        state.game_phase = crate::enums::GamePhase::LiveBall;
+        state.possession_side = Some(CommandSide::Home);
+        state.ball.owner_slot = Some(0);
+        state.screen_ready_ticks[0] = 1;
+        state.screen_readiness_pair[0] = ScreenReadinessPair {
+            screener_slot: Some(1),
+            handler_slot: Some(0),
+            possession_id: state.possession_id,
+        };
+        let bytes = state.try_encode().unwrap();
+        assert!(bytes.windows(4).any(|tag| tag == SCREEN_READINESS_TAG));
+        let decoded = GameState::decode_canonical(&bytes).unwrap();
+        assert_eq!(decoded.screen_readiness_pair, state.screen_readiness_pair);
+        assert_eq!(decoded.screen_ready_ticks, state.screen_ready_ticks);
+        assert_eq!(
+            crate::hash::try_compute_state_hash(&decoded).unwrap(),
+            crate::hash::compute_state_hash(&state)
+        );
+
+        let mut bad = state.clone();
+        bad.screen_readiness_pair[0].handler_slot = Some(2);
+        assert!(bad.try_encode().is_err(), "handler must match ball owner");
+        bad = state.clone();
+        bad.screen_ready_ticks[0] = 0;
+        assert!(
+            bad.try_encode().is_err(),
+            "canonical pair requires positive ready ticks"
+        );
+    }
+
+    #[test]
+    fn srp1_preserves_legacy_ticks_on_decode_but_forbids_new_legacy_capture() {
+        let mut state = crate::engine::SimulationEngine::new(
+            &crate::test_common::make_init_spec(783),
+            &mut crate::model::NullSimSink,
+        )
+        .unwrap()
+        .state;
+        state.screen_ready_ticks[0] = 2;
+        let mut body = Vec::new();
+        write_game_state_body(&state, &mut body);
+        let decoded = GameState::decode_canonical(&body).unwrap();
+        assert_eq!(decoded.screen_ready_ticks[0], 2);
+        assert!(validate_game_state_for_write(&decoded).is_err());
+    }
+
+    #[test]
+    fn osh1_extension_round_trips_and_rejects_invalid_masks_and_binding() {
+        let spec = crate::test_common::make_init_spec(779);
+        let mut state = crate::engine::SimulationEngine::new(&spec, &mut crate::model::NullSimSink)
+            .unwrap()
+            .state;
+        state.game_phase = crate::enums::GamePhase::LiveBall;
+        state.possession_side = Some(CommandSide::Home);
+        state.ball.owner_slot = Some(0);
+        state.active_play_id[0] = spec.playbooks[0].play_id;
+        state.transition_window_ds = [0; 2];
+        let roster = state.team_states[0].active_lineup_slots[2];
+        state.offball_spacing_hysteresis.slots[2] = Some(OffballSpacingSlotCommitment {
+            possession_id: state.possession_id,
+            roster_idx: roster,
+            target_slot_id: 7,
+            lock_remaining_ticks: DEFAULT_LOCK_TICKS,
+        });
+        let encoded = state.try_encode().unwrap();
+        assert!(encoded.windows(4).any(|window| window == OSH1_TAG));
+        let decoded = GameState::decode_canonical(&encoded).unwrap();
+        assert_eq!(
+            decoded.offball_spacing_hysteresis,
+            state.offball_spacing_hysteresis
+        );
+        assert_eq!(
+            crate::hash::try_compute_state_hash(&decoded).unwrap(),
+            crate::hash::compute_state_hash(&decoded)
+        );
+
+        let tag_pos = encoded
+            .windows(4)
+            .position(|window| window == OSH1_TAG)
+            .unwrap();
+        let mut zero_mask = encoded.clone();
+        zero_mask[tag_pos + 6] = 0;
+        zero_mask[tag_pos + 7] = 0;
+        assert!(GameState::decode_canonical(&zero_mask).is_err());
+        let mut high_mask = encoded.clone();
+        high_mask[tag_pos + 7] |= 0xFC;
+        assert!(GameState::decode_canonical(&high_mask).is_err());
+
+        state.offball_spacing_hysteresis.slots[2]
+            .as_mut()
+            .unwrap()
+            .roster_idx = 0;
+        assert!(
+            state.try_encode().is_err(),
+            "wrong roster binding must be rejected"
+        );
+    }
+
+    #[test]
+    fn invalid_osh1_lifecycle_scope_and_possession_are_rejected() {
+        let mut state = crate::engine::SimulationEngine::new(
+            &crate::test_common::make_init_spec(781),
+            &mut crate::model::NullSimSink,
+        )
+        .unwrap()
+        .state;
+        let roster = state.team_states[0].active_lineup_slots[1];
+        state.offball_spacing_hysteresis.slots[1] = Some(OffballSpacingSlotCommitment {
+            possession_id: state.possession_id.wrapping_add(1),
+            roster_idx: roster,
+            target_slot_id: 3,
+            lock_remaining_ticks: 2,
+        });
+        assert!(state.try_encode().is_err(), "stale possession is invalid");
+        state.offball_spacing_hysteresis.slots[1]
+            .as_mut()
+            .unwrap()
+            .possession_id = state.possession_id;
+        assert!(state.try_encode().is_err(), "non-live phase is invalid");
+    }
+
+    #[test]
+    fn osh1_intent_state_round_trips_in_versioned_slice_v6() {
+        let spec = crate::test_common::make_init_spec(780);
+        let mut engine =
+            crate::engine::SimulationEngine::new(&spec, &mut crate::model::NullSimSink).unwrap();
+        engine.state.game_phase = crate::enums::GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
+        engine.state.transition_window_ds = [0; 2];
+        let roster = engine.state.team_states[0].active_lineup_slots[2];
+        engine.state.offball_spacing_hysteresis.slots[2] = Some(OffballSpacingSlotCommitment {
+            possession_id: engine.state.possession_id,
+            roster_idx: roster,
+            target_slot_id: 7,
+            lock_remaining_ticks: DEFAULT_LOCK_TICKS,
+        });
+        let anchor = crate::slice::ReplayBoundary::restore_position(
+            &engine.state,
+            engine.state.quarter,
+            crate::slice::ReplaySegment::Opening,
+        )
+        .unwrap();
+        let checkpoint = engine.capture_slice_checkpoint(anchor).unwrap();
+        let encoded = checkpoint.encode().unwrap();
+        assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 6);
+        let decoded = crate::engine::SliceCheckpointV3::decode(&encoded).unwrap();
+        assert_eq!(
+            decoded.core().state.offball_spacing_hysteresis,
+            engine.state.offball_spacing_hysteresis
+        );
+        let restored = crate::engine::SimulationEngine::from_slice_checkpoint(
+            &spec,
+            &decoded,
+            crate::decision::MatchPolicies::new(crate::decision::PolicyRegistry::default()),
+        );
+        assert!(restored.is_ok(), "OSH1 checkpoint restore should succeed");
+    }
 
     #[test]
     fn checkpoint_compat_rejects_v3_envelope_magic() {

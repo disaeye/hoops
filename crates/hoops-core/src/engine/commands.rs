@@ -1146,6 +1146,9 @@ impl SimulationEngine {
                 force_immediate,
             } => {
                 if force_immediate {
+                    self.state.offball_spacing_hysteresis.clear_side(team_idx);
+                    self.state.screen_ready_ticks[team_idx] = 0;
+                    self.state.screen_readiness_pair[team_idx] = ScreenReadinessPair::default();
                     self.state.active_play_id[team_idx] = play_id;
                     self.state.play_phase_idx[team_idx] = 0;
                     self.state.play_phase_elapsed_ds[team_idx] = 0;

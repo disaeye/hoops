@@ -12,6 +12,8 @@ use crate::rng::RngBudgetExceeded;
 use crate::rotation::canonical_actor_id;
 use crate::{config_ir::*, enums::*, state::*, tunables::*};
 
+#[cfg(any(test, feature = "baseline-probe"))]
+use super::baseline_probe;
 use super::SimulationEngine;
 
 /// 滞空动作：仅由物理着地结束
@@ -25,7 +27,7 @@ const AIRBORNE_ACTIONS: [PlayerActionState; 5] = [
 
 /// 把角度归一到 (-π, π]
 #[inline]
-pub(super) fn wrap_angle(rad: f64) -> f64 {
+pub(crate) fn wrap_angle(rad: f64) -> f64 {
     let two_pi = 2.0 * core::f64::consts::PI;
     let mut r = rad % two_pi;
     if r <= -core::f64::consts::PI {
@@ -434,6 +436,35 @@ impl SimulationEngine {
         dist
     }
 
+    /// Apply one grounded shot-preparation step: decelerate horizontal velocity
+    /// and rotate toward the supplied rim bearing. This is a pure kinematics
+    /// helper; collision and CCD remain downstream engine responsibilities.
+    pub(super) fn step_ground_prep_kinematics(
+        vx_m_s: f64,
+        vy_m_s: f64,
+        facing_rad: f64,
+        bearing_rad: f64,
+        brake_accel_m_s2: f64,
+        turn_rate_rad_s: f64,
+    ) -> (f64, f64, f64) {
+        let speed = libm::hypot(vx_m_s, vy_m_s);
+        let new_speed = (speed - brake_accel_m_s2 * 0.1).max(0.0);
+        let (vx_m_s, vy_m_s) = if speed <= 1.0e-9 {
+            (0.0, 0.0)
+        } else {
+            let scale = new_speed / speed;
+            (vx_m_s * scale, vy_m_s * scale)
+        };
+        let diff = wrap_angle(bearing_rad - facing_rad);
+        let max_step = turn_rate_rad_s * 0.1;
+        let facing_rad = if diff.abs() <= max_step {
+            wrap_angle(bearing_rad)
+        } else {
+            wrap_angle(facing_rad + diff.signum() * max_step)
+        };
+        (vx_m_s, vy_m_s, facing_rad)
+    }
+
     /// 制动：速度按给定减速度在 0.1 s 内向零衰减（合球惯性、扑防收尾）
     #[inline]
     pub(super) fn brake_player(p: &mut PlayerRuntimeState, decel_m_s2: f64) {
@@ -515,9 +546,9 @@ impl SimulationEngine {
                 self.moving_screen_attempt[actor.slot] = libm::hypot(actor.vx, actor.vy) > 0.75;
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for actor in actors.iter() {
-            super::baseline_probe::record_pipeline(
+            baseline_probe::record_pipeline(
                 self.state.sim_tick,
                 actor.slot as u8,
                 4,
@@ -525,12 +556,13 @@ impl SimulationEngine {
                 actor.y,
                 actor.vx,
                 actor.vy,
+                0,
             );
         }
         self.apply_physical_body_contact_mechanics(&actor_by_slot, actors);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for actor in actors.iter() {
-            super::baseline_probe::record_pipeline(
+            baseline_probe::record_pipeline(
                 self.state.sim_tick,
                 actor.slot as u8,
                 5,
@@ -538,6 +570,7 @@ impl SimulationEngine {
                 actor.y,
                 actor.vx,
                 actor.vy,
+                0,
             );
         }
         // Audit trajectories are opt-in diagnostics; normal engine ticks must not push
@@ -558,9 +591,9 @@ impl SimulationEngine {
                 }
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "baseline-probe"))]
         for actor in actors.iter() {
-            super::baseline_probe::record_pipeline(
+            baseline_probe::record_pipeline(
                 self.state.sim_tick,
                 actor.slot as u8,
                 6,
@@ -568,6 +601,7 @@ impl SimulationEngine {
                 actor.y,
                 actor.vx,
                 actor.vy,
+                0,
             );
         }
         for a in actors.iter() {
@@ -1016,6 +1050,8 @@ impl SimulationEngine {
             None,
             &[false; 5],
             &[false; 5],
+            0,
+            false,
             &off_caps,
             &off_navigation,
             &mut actors[..actor_count],
@@ -1400,6 +1436,39 @@ fn rec_for_post(adv: f64) -> u8 {
 mod footwork_landing_tests {
     use super::*;
     use crate::tactics::CandidateAction;
+
+    #[test]
+    fn ground_prep_kinematics_applies_exact_brake_and_bounded_rim_turn() {
+        let (vx, vy, facing) = SimulationEngine::step_ground_prep_kinematics(
+            3.0,
+            4.0,
+            0.0,
+            core::f64::consts::FRAC_PI_2,
+            4.0,
+            6.0,
+        );
+        assert!((libm::hypot(vx, vy) - 4.6).abs() < 1.0e-12);
+        assert!(vx > 0.0 && vy > 0.0, "braking preserves velocity direction");
+        assert!(
+            (facing - 0.6).abs() < 1.0e-12,
+            "turn is capped to 6 rad/s × 0.1 s"
+        );
+
+        let stopped =
+            SimulationEngine::step_ground_prep_kinematics(0.03, 0.04, 1.0, -1.0, 20.0, 25.0);
+        assert_eq!((stopped.0, stopped.1), (0.0, 0.0));
+        assert!((wrap_angle(stopped.2 - (-1.0)) - 0.0).abs() < 1.0e-12);
+
+        let wrapped = SimulationEngine::step_ground_prep_kinematics(
+            0.0,
+            0.0,
+            core::f64::consts::PI - 0.05,
+            -core::f64::consts::PI + 0.05,
+            1.0,
+            2.0,
+        );
+        assert!((wrap_angle(wrapped.2 - (-core::f64::consts::PI + 0.05))).abs() < 1.0e-12);
+    }
 
     #[test]
     fn grounded_runner_reenters_nearby_without_relocating_an_airborne_player() {

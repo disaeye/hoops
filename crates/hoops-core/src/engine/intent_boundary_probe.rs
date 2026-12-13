@@ -68,7 +68,7 @@ fn both_checkpoint_paths_carry_the_live_intent_and_the_next_step_is_identical() 
         bytes
             .windows(4)
             .any(|w| w == crate::wire_schema_v1::INTENT_STATE_TAG),
-        "the production capture appends the INT1 tail"
+        "empty OSH1 state preserves the frozen INT1 tail"
     );
     let decoded = EngineCheckpointSnapshotV2::decode_compat(&bytes).expect("round trip");
     assert_eq!(decoded.intent.as_ref(), Some(&engine.intent));
@@ -81,7 +81,7 @@ fn both_checkpoint_paths_carry_the_live_intent_and_the_next_step_is_identical() 
     );
     restored_wal.policies = hold_registry(Arc::new(AtomicUsize::new(0)), None);
 
-    // Path B: SliceCheckpointV3 v5 (slices).
+    // Path B: SliceCheckpointV3 v5 (empty OSH1 remains byte-compatible).
     let checkpoint = engine
         .capture_slice_checkpoint(play_anchor(&engine))
         .expect("capture");

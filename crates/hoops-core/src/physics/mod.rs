@@ -435,6 +435,163 @@ mod fixed_contact_pair_tests {
     use super::*;
 
     #[test]
+    fn teammate_segment_audit_finds_analytic_minimum_and_ignores_opponents() {
+        let segment = CcdSubSegment {
+            tau_start: 0.0,
+            tau_end: 0.1,
+            start_positions: [
+                (-1.0, 0.0),
+                (1.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 4.0),
+                (1.0, 4.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+            ],
+            positions: [
+                (1.0, 0.0),
+                (-1.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 4.0),
+                (1.0, 4.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+            ],
+            velocities: [(0.0, 0.0); 10],
+            radii: [0.28; 10],
+            active_mask: 0b11 | (1 << 5) | (1 << 6),
+        };
+        let breaches = audit_teammate_ccd_segments(77, &[segment], 1.0e-3);
+        assert_eq!(breaches.len(), 1, "only same-team slots 0/1 are audited");
+        let breach = breaches[0];
+        assert_eq!(
+            (
+                breach.tick,
+                breach.segment_index,
+                breach.slot_a,
+                breach.slot_b
+            ),
+            (77, 0, 0, 1)
+        );
+        assert!((breach.tau - 0.05).abs() < 1.0e-12);
+        assert!(breach.min_distance_m < 1.0e-12);
+        assert_eq!(breach.radius_sum_m, 0.56);
+    }
+
+    #[test]
+    fn ccd_capture_uses_actual_entry_and_exit_positions() {
+        let radius = 0.28;
+        let mut actors = [
+            actor(0, -0.5, 0.0, 4.0, 0.0, radius),
+            actor(1, 0.5, 0.0, -4.0, 0.0, radius),
+        ];
+        let mut audit = AuditGroundTruthRecord::default();
+        run_swept_ccd_step(
+            &mut actors,
+            0.1,
+            12,
+            CcdDebugHooks {
+                capture_sub_segments: true,
+                ..CcdDebugHooks::default()
+            },
+            &mut audit,
+            &mut [0.0; 10],
+        );
+        assert!(!audit.ccd_sub_segments.is_empty());
+        let first = &audit.ccd_sub_segments[0];
+        assert_eq!(first.tau_start, 0.0);
+        assert!(first.tau_end > 0.0 && first.tau_end < 0.1);
+        assert_eq!(first.start_positions[0], (-0.5, 0.0));
+        assert_eq!(first.start_positions[1], (0.5, 0.0));
+        let last = audit
+            .ccd_sub_segments
+            .last()
+            .expect("captured final CCD segment exists");
+        assert!(last.tau_end > 0.0 && last.tau_end <= 0.1);
+        assert_eq!(last.positions[0], (actors[0].x, actors[0].y));
+        let continuous_segments: Vec<_> = audit
+            .ccd_sub_segments
+            .iter()
+            .filter(|segment| segment.tau_end - segment.tau_start > 1.0e-12)
+            .cloned()
+            .collect();
+        let breaches = audit_teammate_ccd_segments(12, &continuous_segments, 1.0e-3);
+        assert!(breaches.is_empty(), "{breaches:?}");
+        assert!(audit
+            .ccd_sub_segments
+            .iter()
+            .all(|s| { s.tau_start >= 0.0 && s.tau_end <= 0.1 && s.tau_end >= s.tau_start }));
+    }
+
+    #[test]
+    fn teammate_screen_brush_path_is_audited_continuously() {
+        let radius = 0.28;
+        let mut actors = [
+            actor(0, 0.0, 0.0, 0.0, 0.0, radius),    // planted screener body
+            actor(1, 0.72, -0.5, 0.0, 10.0, radius), // cutter brushes past screen edge
+            actor(5, 0.85, 0.0, 0.0, 0.0, radius),   // opposing defender at screen
+        ];
+        let mut audit = AuditGroundTruthRecord::default();
+        run_swept_ccd_step(
+            &mut actors,
+            0.1,
+            14,
+            CcdDebugHooks {
+                capture_sub_segments: true,
+                ..CcdDebugHooks::default()
+            },
+            &mut audit,
+            &mut [0.0; 10],
+        );
+        assert!(audit.ccd_sub_segments.iter().any(|segment| {
+            let (sx, sy) = segment.start_positions[1];
+            let (ex, ey) = segment.positions[1];
+            libm::hypot(ex - sx, ey - sy) > 0.0
+        }));
+        let breaches = audit_teammate_ccd_segments(14, &audit.ccd_sub_segments, 1.0e-3);
+        assert!(
+            breaches.is_empty(),
+            "screen-brush teammate audit breaches: {breaches:?}"
+        );
+    }
+
+    #[test]
+    fn static_injected_overlap_audit_begins_after_depenetration() {
+        let radius = 0.28;
+        let mut actors = [
+            actor(0, 0.0, 0.0, 0.0, 0.0, radius),
+            actor(1, 0.0, 0.0, 0.0, 0.0, radius),
+        ];
+        let mut audit = AuditGroundTruthRecord::default();
+        run_swept_ccd_step(
+            &mut actors,
+            0.1,
+            13,
+            CcdDebugHooks {
+                capture_sub_segments: true,
+                ..CcdDebugHooks::default()
+            },
+            &mut audit,
+            &mut [0.0; 10],
+        );
+        assert!(!audit.ccd_sub_segments.is_empty());
+        let initial_overlap = libm::hypot(
+            audit.ccd_sub_segments[0].start_positions[0].0
+                - audit.ccd_sub_segments[0].start_positions[1].0,
+            audit.ccd_sub_segments[0].start_positions[0].1
+                - audit.ccd_sub_segments[0].start_positions[1].1,
+        );
+        assert!(initial_overlap >= 2.0 * radius - 1.0e-3);
+        assert!(audit_teammate_ccd_segments(13, &audit.ccd_sub_segments, 1.0e-3).is_empty());
+    }
+
+    #[test]
     fn contact_pairs_are_unique_and_fit_the_five_by_five_bound() {
         assert_eq!(MAX_PLAYER_CIRCLE_PAIRS, 45);
         assert_eq!(MAX_CCD_TOI_PASSES, 32);
@@ -873,6 +1030,7 @@ fn record_sub_segment(
     actors: &[CcdActor],
     tau_start: f64,
     tau_end: f64,
+    start_positions: [(f64, f64); 10],
 ) {
     let mut positions = [(0.0, 0.0); 10];
     let mut velocities = [(0.0, 0.0); 10];
@@ -889,11 +1047,22 @@ fn record_sub_segment(
     audit.ccd_sub_segments.push(CcdSubSegment {
         tau_start,
         tau_end,
+        start_positions,
         positions,
         velocities,
         radii,
         active_mask: mask,
     });
+}
+
+fn current_ccd_positions(actors: &[CcdActor]) -> [(f64, f64); 10] {
+    let mut positions = [(0.0, 0.0); 10];
+    for actor in actors {
+        if actor.slot < 10 {
+            positions[actor.slot] = (actor.x, actor.y);
+        }
+    }
+    positions
 }
 
 /// Full §7.2 Swept CCD pipeline (Step 0 SOR+4x128 Dykstra+4x3 fallback, Step 1..32 TOI, Step 33 stop-at-surface).
@@ -913,7 +1082,8 @@ pub fn run_swept_ccd_step(
     if actors.is_empty() {
         return contact_pairs;
     }
-    // Enforce canonical actor id ascending order in-place (unstable sort uses no scratch allocation).
+    // Capture the real post-depenetration CCD entry state. Static injected overlap is
+    // handled by Step 0 and must not be evaluated as an ordinary continuous segment.
     actors.sort_unstable_by_key(|a| a.canonical_actor_id);
 
     // Step 0
@@ -922,6 +1092,11 @@ pub fn run_swept_ccd_step(
 
     let mut t_rem = dt_s;
     let mut tau_prev = 0.0;
+    let mut segment_start_positions = if hooks.capture_sub_segments {
+        current_ccd_positions(actors)
+    } else {
+        [(0.0, 0.0); 10]
+    };
     let n = actors.len();
 
     // Step 1..32 simultaneous cluster TOI
@@ -956,13 +1131,14 @@ pub fn run_swept_ccd_step(
                 a.y = cy;
             }
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, dt_s);
+                record_sub_segment(audit, actors, tau_prev, dt_s, segment_start_positions);
             }
             t_rem = 0.0;
             break;
         }
 
         if tau_min > 0.0 {
+            let segment_start = segment_start_positions;
             for a in actors.iter_mut() {
                 a.x += a.vx * tau_min;
                 a.y += a.vy * tau_min;
@@ -972,10 +1148,13 @@ pub fn run_swept_ccd_step(
             }
             let tau_next = tau_prev + tau_min;
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, tau_next);
+                record_sub_segment(audit, actors, tau_prev, tau_next, segment_start);
             }
             tau_prev = tau_next;
             t_rem -= tau_min;
+            if hooks.capture_sub_segments {
+                segment_start_positions = current_ccd_positions(actors);
+            }
         }
 
         // Simultaneous contact cluster within 1e-7s
@@ -1014,6 +1193,11 @@ pub fn run_swept_ccd_step(
         // Joint position projection + velocity clamping
         project_joint_depenetration(actors, tick, hooks, audit);
         clamp_near_contact_and_wall_velocities(actors, closing_speed);
+        // Projection/contact corrections are instantaneous solver stages, not
+        // continuous travel. Start the next recorded interval at the corrected state.
+        if hooks.capture_sub_segments {
+            segment_start_positions = current_ccd_positions(actors);
+        }
     }
 
     // Step 33: stop-at-surface convergence loop (no fixed step blind advance)
@@ -1088,6 +1272,7 @@ pub fn run_swept_ccd_step(
                 0.0
             };
             if tau_step > 0.0 {
+                let segment_start = segment_start_positions;
                 for a in actors.iter_mut() {
                     a.x += a.vx * tau_step;
                     a.y += a.vy * tau_step;
@@ -1097,13 +1282,18 @@ pub fn run_swept_ccd_step(
                 }
                 let next_t = tau_prev + tau_step;
                 if hooks.capture_sub_segments {
-                    record_sub_segment(audit, actors, tau_prev, next_t);
+                    record_sub_segment(audit, actors, tau_prev, next_t, segment_start);
                 }
                 tau_prev = next_t;
                 t_rem -= tau_step;
+                if hooks.capture_sub_segments {
+                    segment_start_positions = current_ccd_positions(actors);
+                }
             }
         }
         if t_rem > 1.0e-12 {
+            let segment_start = segment_start_positions;
+            let tau_end = dt_s - t_rem;
             // Only the components still pressing against each other stop at their
             // surface. Players that are not touching anything keep integrating
             // their own velocity over the remaining time (ISS-021), so a local
@@ -1128,17 +1318,88 @@ pub fn run_swept_ccd_step(
                 a.x = cx;
                 a.y = cy;
             }
-            // The advanced players may now touch a locked component; resolve that
-            // without moving the locked ones, then drop the consumed time.
+            if hooks.capture_sub_segments {
+                record_sub_segment(audit, actors, tau_prev, tau_end, segment_start);
+            }
+            // Projection after the continuous interval is instantaneous, so
+            // represent only its corrected boundary, not a spurious swept path.
             project_joint_depenetration(actors, tick, hooks, audit);
             clamp_near_contact_and_wall_velocities(actors, closing_speed);
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, dt_s);
+                let corrected = current_ccd_positions(actors);
+                record_sub_segment(audit, actors, tau_end, tau_end, corrected);
             }
         }
     }
 
     contact_pairs
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TeammateCcdBreach {
+    pub tick: u32,
+    pub segment_index: usize,
+    pub slot_a: u8,
+    pub slot_b: u8,
+    pub tau: f64,
+    pub min_distance_m: f64,
+    pub radius_sum_m: f64,
+}
+
+/// Audit captured, solver-piecewise CCD intervals. Static overlaps are not
+/// represented here: capture begins after Step 0 depenetration. Each interval
+/// is linear between its actual stored endpoints, split at TOI/wall events.
+pub fn audit_teammate_ccd_segments(
+    tick: u32,
+    segments: &[CcdSubSegment],
+    tolerance_m: f64,
+) -> Vec<TeammateCcdBreach> {
+    let mut breaches = Vec::new();
+    if !tolerance_m.is_finite() || tolerance_m < 0.0 {
+        return breaches;
+    }
+    for (segment_index, segment) in segments.iter().enumerate() {
+        if segment.tau_end - segment.tau_start <= 1.0e-12 {
+            continue;
+        }
+        for slot_a in 0..10u8 {
+            if segment.active_mask & (1u16 << slot_a) == 0 {
+                continue;
+            }
+            for slot_b in (slot_a + 1)..10u8 {
+                if slot_a / 5 != slot_b / 5 || segment.active_mask & (1u16 << slot_b) == 0 {
+                    continue;
+                }
+                let (ax0, ay0) = segment.start_positions[usize::from(slot_a)];
+                let (bx0, by0) = segment.start_positions[usize::from(slot_b)];
+                let (ax1, ay1) = segment.positions[usize::from(slot_a)];
+                let (bx1, by1) = segment.positions[usize::from(slot_b)];
+                let (rx, ry) = (ax0 - bx0, ay0 - by0);
+                let (dx, dy) = ((ax1 - bx1) - rx, (ay1 - by1) - ry);
+                let denom = dx * dx + dy * dy;
+                let t = if denom > 1.0e-24 {
+                    (-(rx * dx + ry * dy) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let min_distance = libm::hypot(rx + t * dx, ry + t * dy);
+                let radius_sum =
+                    segment.radii[usize::from(slot_a)] + segment.radii[usize::from(slot_b)];
+                if min_distance < radius_sum - tolerance_m {
+                    breaches.push(TeammateCcdBreach {
+                        tick,
+                        segment_index,
+                        slot_a,
+                        slot_b,
+                        tau: segment.tau_start + t * (segment.tau_end - segment.tau_start),
+                        min_distance_m: min_distance,
+                        radius_sum_m: radius_sum,
+                    });
+                }
+            }
+        }
+    }
+    breaches
 }
 
 /// 3D projectile trajectory test for `has_chance_to_score` (§7.3).

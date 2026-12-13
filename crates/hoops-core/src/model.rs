@@ -13,6 +13,7 @@ pub const SUB_DS_UNITS: u32 = 10_000;
 pub struct CcdSubSegment {
     pub tau_start: f64,
     pub tau_end: f64,
+    pub start_positions: [(f64, f64); 10],
     pub positions: [(f64, f64); 10],
     pub velocities: [(f64, f64); 10],
     pub radii: [f64; 10],

@@ -8,6 +8,7 @@ use crate::rotation::{
     update_clutch_coaching_flags, ClutchCoachingContext, SubstitutionPlanContext,
 };
 use crate::rules::{inbound_window_permissions, is_team_in_bonus, validate_substitution};
+use crate::state::ScreenReadinessPair;
 use crate::{enums::*, events::*};
 
 use super::SimulationEngine;
@@ -35,6 +36,8 @@ impl SimulationEngine {
                 PlayerInjuryState::Healthy
             );
 
+        self.state.screen_readiness_pair[team_idx] = ScreenReadinessPair::default();
+        self.state.offball_spacing_hysteresis.clear_side(team_idx);
         self.state.players[out_r as usize].on_court_slot = None;
         self.state.players[out_r as usize].stint_lock_remaining_live_ticks = 0;
 
@@ -57,6 +60,9 @@ impl SimulationEngine {
 
         let team = &mut self.state.team_states[team_idx];
         team.active_lineup_slots[lineup_idx] = in_r;
+        self.state
+            .offball_spacing_hysteresis
+            .clear_slot(team_idx * 5 + lineup_idx);
         team.on_court_chemistry = (team.on_court_chemistry - 0.10).max(0.55);
         self.state.slot_contact_timer_ds[usize::from(slot_pos)] = 0;
         // 被锁定对位的任一球员下场即解除对应球队的手动对位锁

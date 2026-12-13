@@ -157,7 +157,6 @@ impl Default for SelfCoachFrameSidecar {
 
 /// Which side's policy owns the current self-coach decision: `(sequence, tick, slot)`.
 pub type DecisionOwner = Option<(u32, u8, u8)>;
-
 /// Every engine-side commitment a restored engine needs in order to keep
 /// deciding and executing exactly as the original did.
 #[derive(Debug, Clone, Default, PartialEq)]

@@ -269,6 +269,7 @@ pub fn make_init_spec_with_ruleset(
         state_hash_mode: StateHashMode::PerTickRolling,
         playbook_graphs: Vec::new(),
         defense_strategy: None,
+        shot_kinematics: None,
     }
 }
 

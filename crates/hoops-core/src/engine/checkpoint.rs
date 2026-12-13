@@ -12,16 +12,16 @@ use crate::wire_schema_v1::intent_state::{
     write_hold_commitments, write_strict_policy,
 };
 use crate::{
-    compute_state_hash, sha256_bytes, BoundedTickEventBuf, CanonicalLeBytes, CanonicalReader,
+    canonical_presence_from_state, compute_state_hash, sha256_bytes,
+    validate_game_state_invariants, BoundedTickEventBuf, CanonicalLeBytes, CanonicalReader,
     CommandSide, DebugOverlayFrameV1, DecodeError, EngineCheckpointSnapshotV2, EngineInitError,
     GameEndReason, MatchInitSpecV2, NullSimSink, PendingPolicySwitchSnapshot,
     PolicyControlSnapshot, PublicFrameV1, SelfCoachFrameSidecar, StateHashMode,
 };
 
 const MAGIC: &[u8; 4] = b"HSC3";
-/// v5: the intent block rides in the body with the single intent codec (`DEC-075`).
-const VERSION: u16 = 5;
-/// v4 added the persistent Hold commitment and FollowPlay carry as scattered fields.
+const VERSION: u16 = 6;
+const V5: u16 = 5;
 const V4: u16 = 4;
 const LEGACY_VERSION: u16 = 3;
 const MAX_BYTES: usize = 1 << 20;
@@ -89,6 +89,12 @@ impl SimulationEngine {
         if self.pending_audit != Default::default() {
             return Err(SliceCheckpointError::Invalid("pending audit"));
         }
+        let core = self
+            .try_capture_checkpoint_snapshot()
+            .map_err(SliceCheckpointError::Decode)?;
+        let presence = canonical_presence_from_state(&core.state);
+        validate_game_state_invariants(&core.state, presence)
+            .map_err(SliceCheckpointError::Decode)?;
         let c = SliceCheckpointV3 {
             anchor,
             spec_hash: self.init_spec_sha256,
@@ -96,7 +102,7 @@ impl SimulationEngine {
             // snapshot must not repeat it.
             core: EngineCheckpointSnapshotV2 {
                 intent: None,
-                ..self.capture_checkpoint_snapshot()
+                ..core
             },
             last_hashes: self.last_hashes,
             public_frame: self.last_public_frame,
@@ -129,6 +135,9 @@ impl SimulationEngine {
         policies: MatchPolicies,
     ) -> Result<Self, SliceCheckpointError> {
         checkpoint.validate()?;
+        let presence = canonical_presence_from_state(&checkpoint.core.state);
+        validate_game_state_invariants(&checkpoint.core.state, presence)
+            .map_err(SliceCheckpointError::Decode)?;
         if sha256_bytes(&spec.to_canonical_le_bytes()) != checkpoint.spec_hash {
             return Err(SliceCheckpointError::ConfigMismatch);
         }
@@ -197,11 +206,16 @@ impl SliceCheckpointV3 {
     }
     /// Hash of the captured core, which may differ from the last emitted frame's state hash.
     pub fn core_state_hash(&self) -> Hash {
+        let presence = canonical_presence_from_state(&self.core.state);
+        validate_game_state_invariants(&self.core.state, presence)
+            .expect("validated SliceCheckpointV3 state");
         compute_state_hash(&self.core.state)
     }
     /// Versioned digest of the whole boundary (including continuity and policy parameters).
     pub fn boundary_hash(&self) -> Hash {
-        sha256_bytes(&self.payload())
+        self.try_payload()
+            .map(|payload| sha256_bytes(&payload))
+            .unwrap_or([0; 32])
     }
 
     fn validate(&self) -> Result<(), SliceCheckpointError> {
@@ -304,20 +318,28 @@ impl SliceCheckpointV3 {
         Ok(())
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, SliceCheckpointError> {
+    pub fn try_payload(&self) -> Result<Vec<u8>, SliceCheckpointError> {
+        let presence = canonical_presence_from_state(&self.core.state);
+        validate_game_state_invariants(&self.core.state, presence)
+            .map_err(SliceCheckpointError::Decode)?;
         self.validate()?;
-        let mut bytes = self.payload();
+        let version = if self.core.state.offball_spacing_hysteresis.is_non_empty() {
+            VERSION
+        } else {
+            V5
+        };
+        self.payload_version(version)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, SliceCheckpointError> {
+        let mut bytes = self.try_payload()?;
         let checksum = sha256_bytes(&bytes);
         bytes.extend_from_slice(&checksum);
         check_size(bytes.len())?;
         Ok(bytes)
     }
 
-    fn payload(&self) -> Vec<u8> {
-        self.payload_version(VERSION)
-    }
-
-    fn payload_version(&self, version: u16) -> Vec<u8> {
+    fn payload_version(&self, version: u16) -> Result<Vec<u8>, SliceCheckpointError> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         version.write_canonical_le(&mut out);
@@ -335,9 +357,13 @@ impl SliceCheckpointV3 {
                 reason.write_canonical_le(&mut out);
             }
         }
-        self.core
-            .to_canonical_le_bytes()
-            .write_canonical_le(&mut out);
+        let core_bytes = if version >= VERSION {
+            self.core.try_encode()?
+        } else {
+            self.core.try_encode_legacy_without_osh1()?
+        };
+        (core_bytes.len() as u32).write_canonical_le(&mut out);
+        out.extend_from_slice(&core_bytes);
         self.last_hashes.write_canonical_le(&mut out);
         self.public_frame.write_le(&mut out);
         self.debug_frame.write_le(&mut out);
@@ -345,7 +371,7 @@ impl SliceCheckpointV3 {
         self.frame_epv_centi.write_canonical_le(&mut out);
         self.frame_debug_flags.write_canonical_le(&mut out);
         self.frame_def_rule_idx.write_canonical_le(&mut out);
-        if version >= VERSION {
+        if version >= V5 {
             self.persistent_hold_semantics.write_canonical_le(&mut out);
             self.intent.write_canonical_le(&mut out);
         } else {
@@ -388,18 +414,18 @@ impl SliceCheckpointV3 {
                 RefereeOverride::MovingScreen => 3,
             })
             .write_canonical_le(&mut out);
-        if version < VERSION {
+        if version < V5 {
             if let Some(state) = &self.intent.strict_policy {
                 write_strict_policy(state, &mut out);
             }
         }
-        out
+        Ok(out)
     }
 
     #[cfg(test)]
     pub(super) fn encode_legacy_v3(&self) -> Result<Vec<u8>, SliceCheckpointError> {
         self.validate()?;
-        let mut bytes = self.payload_version(LEGACY_VERSION);
+        let mut bytes = self.payload_version(LEGACY_VERSION)?;
         let checksum = sha256_bytes(&bytes);
         bytes.extend_from_slice(&checksum);
         check_size(bytes.len())?;
@@ -408,18 +434,18 @@ impl SliceCheckpointV3 {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, SliceCheckpointError> {
         check_size(bytes.len())?;
-        let (payload, checksum) = bytes
+        let (payload_bytes, checksum) = bytes
             .split_at_checked(bytes.len().saturating_sub(32))
             .ok_or(DecodeError::InvalidMagic)?;
-        let mut r = CanonicalReader::new(payload);
+        let mut r = CanonicalReader::new(payload_bytes);
         if r.read_bytes(4)? != MAGIC {
             return Err(DecodeError::InvalidMagic.into());
         }
         let version = u16::read_canonical_le(&mut r)?;
-        if version != VERSION && version != V4 && version != LEGACY_VERSION {
+        if version != VERSION && version != V5 && version != V4 && version != LEGACY_VERSION {
             return Err(DecodeError::UnsupportedVersion { version }.into());
         }
-        if sha256_bytes(payload).as_slice() != checksum {
+        if sha256_bytes(payload_bytes).as_slice() != checksum {
             return Err(DecodeError::ChecksumMismatch.into());
         }
         let spec_hash = Hash::read_canonical_le(&mut r)?;
@@ -446,7 +472,7 @@ impl SliceCheckpointV3 {
         let frame_epv_centi = <[i16; 10]>::read_canonical_le(&mut r)?;
         let frame_debug_flags = <[u8; 10]>::read_canonical_le(&mut r)?;
         let frame_def_rule_idx = u16::read_canonical_le(&mut r)?;
-        let (persistent_hold_semantics, intent) = if version >= VERSION {
+        let (persistent_hold_semantics, intent) = if version >= V5 {
             let persistent_hold_semantics = bool::read_canonical_le(&mut r)?;
             let intent = EngineIntentState::read_canonical_le(&mut r)?;
             (persistent_hold_semantics, intent)
@@ -525,7 +551,7 @@ impl SliceCheckpointV3 {
             _ => return Err(SliceCheckpointError::Invalid("referee tag")),
         };
         let mut intent = intent;
-        if version < VERSION {
+        if version < V5 {
             intent.strict_policy = read_strict_policy(&mut r)?;
         }
         r.ensure_eof()?;
@@ -547,7 +573,8 @@ impl SliceCheckpointV3 {
             referee,
         };
         checkpoint.validate()?;
-        if version == VERSION && checkpoint.payload() != payload {
+        let payload = checkpoint.payload_version(version)?;
+        if (version == VERSION || version == V5) && payload.as_slice() != payload_bytes {
             return Err(SliceCheckpointError::Invalid("noncanonical encoding"));
         }
         Ok(checkpoint)

@@ -2,7 +2,7 @@ use crate::model::SUB_DS_UNITS;
 use crate::physics::CourtGeometry;
 use crate::resolve::{
     compute_pass_intercept_prob, compute_shot_probabilities, shot_form_at, weak_hand_finish,
-    ShotEvalInputs, ShotOutcomeProbs,
+    ShotEvalInputs, ShotForm, ShotOutcomeProbs,
 };
 use crate::{commands::*, config_ir::*, enums::*, state::*, tunables::*};
 
@@ -1401,6 +1401,142 @@ pub fn evaluate_wp_hold(ctx: &EndgameWpContext<'_>) -> Option<f64> {
     Some((p_surv * wp_surv + p_foul * wp_foul + p_steal * wp_steal).clamp(0.0, 1.0))
 }
 
+pub fn evaluate_epv_hold_with_screen_wait(
+    v_hold_base: f64,
+    v_borrow_ready_after: f64,
+    p_steal_per_ds: f64,
+    sc_ds: Option<u16>,
+    t_need: u16,
+    w_ready: f64,
+    evaluator: &EpvEvaluator<'_>,
+) -> f64 {
+    if !v_hold_base.is_finite()
+        || !v_borrow_ready_after.is_finite()
+        || !p_steal_per_ds.is_finite()
+        || p_steal_per_ds < 0.0
+        || !w_ready.is_finite()
+        || !(0.0..=1.0).contains(&w_ready)
+        || t_need == 0
+        || sc_ds.is_some_and(|sc| sc <= 50 || sc < t_need)
+    {
+        return v_hold_base;
+    }
+    let sc_after = sc_ds.map(|sc| sc - t_need);
+    let v_hold_after = evaluator.epv_hold_wait_after(p_steal_per_ds, 0.0, sc_after);
+    let survival = libm::exp(-p_steal_per_ds * f64::from(t_need));
+    let wait_value = survival * (w_ready * v_borrow_ready_after + (1.0 - w_ready) * v_hold_after)
+        - (1.0 - survival) * evaluator.tunables.decision.epv_opp_transition;
+    if wait_value.is_finite() {
+        v_hold_base.max(wait_value)
+    } else {
+        v_hold_base
+    }
+}
+
+/// Value a readiness wait on the same terminal clock as native WP(Hold).
+/// The wait window pays competing risks once; conditional post-wait survival is
+/// evaluated without reapplying risk to the same elapsed interval.
+pub fn evaluate_wp_hold_with_screen_wait(
+    ctx: &EndgameWpContext<'_>,
+    v_borrow_ready_wp: f64,
+    t_need: u16,
+    w_ready: f64,
+) -> Option<f64> {
+    let base_wp = evaluate_wp_hold(ctx)?;
+    if !w_ready.is_finite()
+        || !(0.0..=1.0).contains(&w_ready)
+        || t_need == 0
+        || !v_borrow_ready_wp.is_finite()
+    {
+        return Some(base_wp);
+    }
+    let wait_units = u32::from(t_need).saturating_mul(SUB_DS_UNITS);
+    if ctx.gc_rem_10us < wait_units {
+        return Some(base_wp);
+    }
+    let min_sc_units =
+        u32::from(ctx.tunables.decision.hold_min_shot_clock_ds).saturating_mul(SUB_DS_UNITS);
+    let sc_after = match ctx.sc_rem_10us {
+        None => None,
+        Some(sc) => match sc.checked_sub(wait_units) {
+            Some(remaining) if remaining > min_sc_units => Some(remaining),
+            _ => return Some(base_wp),
+        },
+    };
+    let mut after = *ctx;
+    after.gc_rem_10us -= wait_units;
+    after.sc_rem_10us = sc_after;
+    after.lambda_steal_per_ds = 0.0;
+    after.lambda_foul_per_ds = 0.0;
+    let Some(conditional_hold) = evaluate_wp_hold(&after) else {
+        return Some(base_wp);
+    };
+    let foul_lambda = match ctx.intentional_foul_policy {
+        IntentionalFoulPolicy::Disabled => 0.0,
+        IntentionalFoulPolicy::Auto | IntentionalFoulPolicy::ForceEnabled => ctx.lambda_foul_per_ds,
+    };
+    let (survive, steal, foul) =
+        competing_risks(ctx.lambda_steal_per_ds, foul_lambda, f64::from(t_need));
+    let event_clock = ceil_10us_to_ds(ctx.gc_rem_10us - wait_units / 2);
+    let wp_steal = evaluate_v_wp(
+        ctx.delta_s,
+        event_clock,
+        WpOwner::OppTeam,
+        event_clock <= 240.0,
+        false,
+        ctx.ruleset,
+        ctx.tunables,
+    );
+    let wp_foul = expected_wp_after_foul(ctx, event_clock);
+    let wait_wp = (survive * (w_ready * v_borrow_ready_wp + (1.0 - w_ready) * conditional_hold)
+        + steal * wp_steal
+        + foul * wp_foul)
+        .clamp(0.0, 1.0);
+    Some(if wait_wp.is_finite() {
+        base_wp.max(wait_wp)
+    } else {
+        base_wp
+    })
+}
+
+/// A deliberately approximate terminal state used only to score a drive candidate.
+/// It is not the route executed by `execute_handler_drive`, nor a promise that a
+/// shot occurs at this location.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DriveFinishProjection {
+    pub x_m: f64,
+    pub y_m: f64,
+    pub form: ShotForm,
+}
+
+/// Build the same nominal corridor endpoint used by bounded EPV. ShotForm is a
+/// distance/attribute heuristic only: without a route, release-height, or facing
+/// projection this cannot assert that a dunk/layup is physically reachable.
+pub fn project_drive_finish(
+    geom: &CourtGeometry,
+    attack_dir: f64,
+    shooter: &CompiledPlayerSnapshot,
+    y_m: f64,
+    corridor: u8,
+) -> DriveFinishProjection {
+    let (rim_x, rim_y) = geom.rim_xy(attack_dir);
+    let (finish_x, finish_y) = match corridor {
+        0 => (rim_x - attack_dir * 1.4, rim_y + 1.1),
+        1 => (rim_x - attack_dir * 1.4, rim_y - 1.1),
+        2 => (rim_x - attack_dir * 4.2, y_m * 0.5),
+        _ => (
+            rim_x - attack_dir * (geom.three_arc_radius_m + 0.35),
+            y_m.signum() * 3.8,
+        ),
+    };
+    let form = shot_form_at(shooter, geom.dist_to_rim(finish_x, finish_y, attack_dir));
+    DriveFinishProjection {
+        x_m: finish_x,
+        y_m: finish_y,
+        form,
+    }
+}
+
 /// Bounded 2-Ply EPV evaluator (`d ∈ {0, 1, 2}`, never double-decrements `d` inside `EPV_drive`, §6.1.2).
 pub struct EpvEvaluator<'a> {
     pub geom: &'a CourtGeometry,
@@ -1411,6 +1547,27 @@ pub struct EpvEvaluator<'a> {
 }
 
 /// Per-candidate shot evaluation context for [`EpvEvaluator::epv_shoot_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotEvaluationTime {
+    DecisionEntry,
+    ProjectedTerminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpvShotOrigin {
+    CurrentHandler {
+        is_catch_and_shoot: bool,
+        form: ShotForm,
+    },
+    DriveFinish {
+        form: ShotForm,
+    },
+    ProjectedReceiver {
+        is_catch_and_shoot: bool,
+        form: ShotForm,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EpvShotContext {
     pub x_m: f64,
@@ -1422,6 +1579,25 @@ pub struct EpvShotContext {
     pub rhythm: f64,
     pub p_orb: f64,
     pub p_orb_ft: f64,
+    pub clutch: bool,
+    pub assist_quality: f64,
+    pub evaluation_time: ShotEvaluationTime,
+    pub origin: EpvShotOrigin,
+}
+
+impl EpvShotContext {
+    pub fn has_consistent_time_origin(&self) -> bool {
+        matches!(
+            (self.evaluation_time, self.origin),
+            (
+                ShotEvaluationTime::DecisionEntry,
+                EpvShotOrigin::CurrentHandler { .. }
+            ) | (
+                ShotEvaluationTime::ProjectedTerminal,
+                EpvShotOrigin::DriveFinish { .. } | EpvShotOrigin::ProjectedReceiver { .. }
+            )
+        )
+    }
 }
 
 impl<'a> EpvEvaluator<'a> {
@@ -1430,6 +1606,21 @@ impl<'a> EpvEvaluator<'a> {
     }
 
     pub fn epv_shoot_at(&self, shooter: &CompiledPlayerSnapshot, ctx: EpvShotContext) -> f64 {
+        debug_assert!(ctx.has_consistent_time_origin());
+        let form = match ctx.origin {
+            EpvShotOrigin::CurrentHandler { form, .. }
+            | EpvShotOrigin::DriveFinish { form }
+            | EpvShotOrigin::ProjectedReceiver { form, .. } => form,
+        };
+        self.epv_shoot_with_form(shooter, ctx, form)
+    }
+
+    fn epv_shoot_with_form(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        ctx: EpvShotContext,
+        form: ShotForm,
+    ) -> f64 {
         let EpvShotContext {
             x_m,
             y_m,
@@ -1440,27 +1631,40 @@ impl<'a> EpvEvaluator<'a> {
             rhythm,
             p_orb,
             p_orb_ft,
+            clutch,
+            assist_quality,
+            evaluation_time: _,
+            origin,
         } = ctx;
         let zone = self.geom.shot_zone(x_m, y_m, self.attack_dir);
         let is_three = self.geom.is_three_pointer(x_m, y_m, self.attack_dir);
         let dist = self.geom.dist_to_rim(x_m, y_m, self.attack_dir);
+        let is_catch_and_shoot = match origin {
+            EpvShotOrigin::CurrentHandler {
+                is_catch_and_shoot, ..
+            } => is_catch_and_shoot,
+            EpvShotOrigin::DriveFinish { .. } => false,
+            EpvShotOrigin::ProjectedReceiver {
+                is_catch_and_shoot, ..
+            } => is_catch_and_shoot,
+        };
         let probs = compute_shot_probabilities(
             shooter,
             self.tunables,
             self.badges,
             ShotEvalInputs {
-                form: shot_form_at(shooter, dist),
+                form,
                 weak_hand_finish: weak_hand_finish(
                     shooter.physical.dominant_hand,
                     y_m,
                     self.attack_dir,
                 ),
-                clutch: false,
-                assist_quality: 0.0,
+                clutch,
+                assist_quality,
                 zone,
                 is_three,
                 dist_to_rim_m: dist,
-                is_catch_and_shoot: true,
+                is_catch_and_shoot,
                 c_geom,
                 backboard_angle_factor: self.geom.backboard_angle_factor(
                     x_m,
@@ -1505,16 +1709,8 @@ impl<'a> EpvEvaluator<'a> {
         cached_best_pass: Option<f64>,
     ) -> f64 {
         let &(_, h_snap, hx, hy) = &off_team[handler_idx];
-        let (rim_x, rim_y) = self.geom.rim_xy(self.attack_dir);
-        let (end_x, end_y) = match corridor {
-            0 => (rim_x - self.attack_dir * 1.4, rim_y + 1.1),
-            1 => (rim_x - self.attack_dir * 1.4, rim_y - 1.1),
-            2 => (rim_x - self.attack_dir * 4.2, hy * 0.5),
-            _ => (
-                rim_x - self.attack_dir * (self.geom.three_arc_radius_m + 0.35),
-                hy.signum() * 3.8,
-            ),
-        };
+        let projection = project_drive_finish(self.geom, self.attack_dir, h_snap, hy, corridor);
+        let (end_x, end_y) = (projection.x_m, projection.y_m);
         let dist_to_end = libm::hypot(end_x - hx, end_y - hy);
         let excess_dist = (dist_to_end - 3.2).max(0.0);
         let mut dist_factor = 1.0 / (1.0 + 0.085 * excess_dist);
@@ -1531,6 +1727,7 @@ impl<'a> EpvEvaluator<'a> {
         let p_survive = (1.0 - p_steal_drive) * (1.0 - p_charge_cond);
 
         let c_end = def_c_geom_fn(end_x, end_y);
+        let finish_form = projection.form;
         let shoot_val = self.epv_shoot_at(
             h_snap,
             EpvShotContext {
@@ -1543,6 +1740,10 @@ impl<'a> EpvEvaluator<'a> {
                 rhythm: 0.0,
                 p_orb: 0.25,
                 p_orb_ft: 0.14,
+                clutch: false,
+                assist_quality: 0.0,
+                evaluation_time: ShotEvaluationTime::ProjectedTerminal,
+                origin: EpvShotOrigin::DriveFinish { form: finish_form },
             },
         ) * dist_factor;
 
@@ -1623,6 +1824,15 @@ impl<'a> EpvEvaluator<'a> {
                 rhythm: 0.0,
                 p_orb: 0.24,
                 p_orb_ft: 0.14,
+                clutch: false,
+                assist_quality: 0.0,
+                evaluation_time: ShotEvaluationTime::ProjectedTerminal,
+                origin: EpvShotOrigin::ProjectedReceiver {
+                    // The current EPV pass projection has receiver geometry but no
+                    // post-flight preparation state; do not award C&S by assumption.
+                    is_catch_and_shoot: false,
+                    form: shot_form_at(t_snap, self.geom.dist_to_rim(tx, ty, self.attack_dir)),
+                },
             },
         );
         let mut best_drive_t = f64::NEG_INFINITY;
@@ -1657,6 +1867,17 @@ impl<'a> EpvEvaluator<'a> {
                             rhythm: 0.0,
                             p_orb: 0.24,
                             p_orb_ft: 0.14,
+                            clutch: false,
+                            assist_quality: 0.0,
+                            evaluation_time: ShotEvaluationTime::ProjectedTerminal,
+                            origin: EpvShotOrigin::ProjectedReceiver {
+                                // No post-flight preparation projection exists here.
+                                is_catch_and_shoot: false,
+                                form: shot_form_at(
+                                    k_snap,
+                                    self.geom.dist_to_rim(kx, ky, self.attack_dir),
+                                ),
+                            },
                         },
                     );
                     let drive_k = self.epv_drive(k, 0, 0, off_team, def_c_geom_fn);
@@ -1676,15 +1897,42 @@ impl<'a> EpvEvaluator<'a> {
             .max(0.0)
     }
 
-    pub fn epv_hold(&self, p_steal_per_ds: f64) -> f64 {
-        let horizon_ds = self.tunables.decision.epv_hold_horizon_ds as f64;
-        let p_steal = 1.0 - libm::exp(-p_steal_per_ds * horizon_ds);
+    pub fn epv_hold_continuation(&self) -> f64 {
         let [c0, c1, c2] = self.tunables.decision.epv_hold_clock_params;
         let gamma_clk = match self.shot_clock_ds {
             None => 1.0,
             Some(sc) => (((sc as f64) - c0) / c1.max(1.0)).clamp(c2, 1.0),
         };
+        gamma_clk * self.tunables.decision.epv_halfcourt_base
+    }
+
+    pub fn epv_hold_wait_after(
+        &self,
+        p_steal_per_ds: f64,
+        wait_ds: f64,
+        next_shot_clock_ds: Option<u16>,
+    ) -> f64 {
+        if !wait_ds.is_finite()
+            || wait_ds < 0.0
+            || !p_steal_per_ds.is_finite()
+            || p_steal_per_ds < 0.0
+        {
+            return f64::NAN;
+        }
+        let p_steal = 1.0 - libm::exp(-p_steal_per_ds * wait_ds);
+        let [c0, c1, c2] = self.tunables.decision.epv_hold_clock_params;
+        let gamma_clk = match next_shot_clock_ds {
+            None => 1.0,
+            Some(sc) => (((f64::from(sc)) - c0) / c1.max(1.0)).clamp(c2, 1.0),
+        };
         (1.0 - p_steal) * gamma_clk * self.tunables.decision.epv_halfcourt_base
+            - p_steal * self.tunables.decision.epv_opp_transition
+    }
+
+    pub fn epv_hold(&self, p_steal_per_ds: f64) -> f64 {
+        let horizon_ds = self.tunables.decision.epv_hold_horizon_ds as f64;
+        let p_steal = 1.0 - libm::exp(-p_steal_per_ds * horizon_ds);
+        (1.0 - p_steal) * self.epv_hold_continuation()
             - p_steal * self.tunables.decision.epv_opp_transition
     }
 }
@@ -1881,6 +2129,90 @@ pub fn evaluate_spacing_potential_field(
     geom: &CourtGeometry,
     tunables: &EngineTunables,
 ) -> (f64, f64) {
+    evaluate_spacing_potential_field_with_hysteresis(
+        my_pos_idx,
+        actor_snap,
+        base_anchor,
+        off_xy,
+        off_active,
+        def_xy,
+        def_active,
+        handler_xy,
+        handler_is_driving,
+        attack_dir,
+        geom,
+        tunables,
+        None,
+        0,
+        0,
+    )
+    .0
+}
+
+pub fn select_spacing_candidate_with_hysteresis(
+    roster_idx: u8,
+    possession_id: u32,
+    previous: Option<crate::state::OffballSpacingSlotCommitment>,
+    candidate_scores: &[f64; 13],
+) -> (u8, u8) {
+    let best = candidate_scores
+        .iter()
+        .enumerate()
+        .filter(|(_, score)| score.is_finite())
+        .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)));
+    let Some((best_idx, &best_score)) = best else {
+        return (0, 0);
+    };
+    if best_score == f64::NEG_INFINITY {
+        return (0, 0);
+    }
+    let current = previous.filter(|commitment| {
+        commitment.possession_id == possession_id
+            && commitment.roster_idx == roster_idx
+            && usize::from(commitment.target_slot_id) < candidate_scores.len()
+            && candidate_scores[usize::from(commitment.target_slot_id)].is_finite()
+    });
+    match current {
+        None => (best_idx as u8, DEFAULT_LOCK_TICKS),
+        Some(current) => {
+            let current_score = candidate_scores[usize::from(current.target_slot_id)];
+            let required_gain = if current.lock_remaining_ticks > 0 {
+                EMERGENCY_SWITCH_MARGIN
+            } else {
+                HYSTERESIS_MARGIN
+            };
+            if best_idx as u8 != current.target_slot_id
+                && best_score >= current_score + required_gain
+            {
+                (best_idx as u8, DEFAULT_LOCK_TICKS)
+            } else {
+                (
+                    current.target_slot_id,
+                    current.lock_remaining_ticks.saturating_sub(1),
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_spacing_potential_field_with_hysteresis(
+    my_pos_idx: usize,
+    actor_snap: &CompiledPlayerSnapshot,
+    base_anchor: (f64, f64),
+    off_xy: &[(f64, f64); 5],
+    off_active: &[bool; 5],
+    def_xy: &[(f64, f64); 5],
+    def_active: &[bool; 5],
+    handler_xy: (f64, f64),
+    handler_is_driving: bool,
+    attack_dir: f64,
+    geom: &CourtGeometry,
+    tunables: &EngineTunables,
+    previous: Option<crate::state::OffballSpacingSlotCommitment>,
+    possession_id: u32,
+    roster_idx: u8,
+) -> ((f64, f64), u8, u8) {
     let [w_rep, d_safe, w_epv, w_def, w_lane] = tunables.decision.spacing_field_params;
     let bounds = geom.inbounds_nav_bounds(0.85);
     let rim_xy = geom.rim_xy(attack_dir);
@@ -1892,13 +2224,8 @@ pub fn evaluate_spacing_potential_field(
     const COS6: [f64; 6] = [1.0, 0.5, -0.5, -1.0, -0.5, 0.5];
     const SIN6: [f64; 6] = [0.0, 0.8660254, 0.8660254, 0.0, -0.8660254, -0.8660254];
 
-    let mut best_xy = bounds.clamp(base_anchor.0, base_anchor.1);
-    best_xy.0 = if attack_dir > 0.0 {
-        best_xy.0.max(1.35)
-    } else {
-        best_xy.0.min(-1.35)
-    };
-    let mut best_val = f64::NEG_INFINITY;
+    let mut candidates_xy = [(0.0, 0.0); 13];
+    let mut candidate_scores = [f64::NEG_INFINITY; 13];
 
     for idx in 0..13 {
         let (dx, dy) = if idx == 0 {
@@ -1977,12 +2304,24 @@ pub fn evaluate_spacing_potential_field(
             - 0.09 * anchor_dist
             + if idx == 0 { 0.04 } else { 0.0 };
 
-        if val > best_val {
-            best_val = val;
-            best_xy = (cx, cy);
-        }
+        candidates_xy[idx] = (cx, cy);
+        candidate_scores[idx] = if val.is_finite() && cx.is_finite() && cy.is_finite() {
+            val
+        } else {
+            f64::NEG_INFINITY
+        };
     }
-    best_xy
+    let (selected_slot, next_lock) = select_spacing_candidate_with_hysteresis(
+        roster_idx,
+        possession_id,
+        previous,
+        &candidate_scores,
+    );
+    (
+        candidates_xy[usize::from(selected_slot)],
+        selected_slot,
+        next_lock,
+    )
 }
 
 /// Drive-and-Reaction off-ball 5-player floor balancing (§6.2).
@@ -2111,6 +2450,53 @@ mod wp_pass_tests {
     use super::*;
 
     #[test]
+    fn spacing_candidate_hysteresis_uses_lock_emergency_and_normal_margins() {
+        let scores = [
+            0.0, 0.1, 0.2, 1.0, 0.0, 1.89, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let previous = crate::state::OffballSpacingSlotCommitment {
+            possession_id: 10,
+            roster_idx: 3,
+            target_slot_id: 3,
+            lock_remaining_ticks: 2,
+        };
+        assert_eq!(
+            select_spacing_candidate_with_hysteresis(3, 10, Some(previous), &scores),
+            (3, 1),
+            "locked slot holds below emergency gain"
+        );
+        let mut emergency = scores;
+        emergency[5] = 1.9;
+        assert_eq!(
+            select_spacing_candidate_with_hysteresis(3, 10, Some(previous), &emergency),
+            (5, DEFAULT_LOCK_TICKS),
+            "exact emergency threshold may break lock"
+        );
+        let unlocked = crate::state::OffballSpacingSlotCommitment {
+            lock_remaining_ticks: 0,
+            ..previous
+        };
+        let mut below = scores;
+        below[5] = 1.24;
+        assert_eq!(
+            select_spacing_candidate_with_hysteresis(3, 10, Some(unlocked), &below),
+            (3, 0),
+            "unlocked slot holds below regular gain"
+        );
+        below[5] = 1.25;
+        assert_eq!(
+            select_spacing_candidate_with_hysteresis(3, 10, Some(unlocked), &below),
+            (5, DEFAULT_LOCK_TICKS),
+            "exact regular threshold switches"
+        );
+        assert_eq!(
+            select_spacing_candidate_with_hysteresis(3, 11, Some(previous), &scores),
+            (5, DEFAULT_LOCK_TICKS),
+            "possession mismatch invalidates prior commitment"
+        );
+    }
+
+    #[test]
     fn pass_value_responds_to_score_margin_clock_pressure_and_actual_receiver_look() {
         let rules = RuleSet::nba_default();
         let tunables = EngineTunables::default();
@@ -2173,6 +2559,54 @@ mod wp_pass_tests {
         assert!(
             baseline > bad_look,
             "an inferior receiver shot look lowers the pass value: good={baseline} bad={bad_look}"
+        );
+    }
+
+    #[test]
+    fn screen_wait_spends_clock_once_and_prices_competing_risks_once() {
+        let rules = RuleSet::nba_default();
+        let tunables = EngineTunables::default();
+        let make = |game_ds: u32, shot_ds: u32, steal: f64, foul: f64| EndgameWpContext {
+            delta_s: -1.0,
+            gc_rem_10us: game_ds * SUB_DS_UNITS,
+            sc_rem_10us: Some(shot_ds * SUB_DS_UNITS),
+            is_deadball_restart: false,
+            opp_in_bonus_on_next_foul: false,
+            intentional_foul_policy: IntentionalFoulPolicy::ForceEnabled,
+            lambda_steal_per_ds: steal,
+            lambda_foul_per_ds: foul,
+            p_ft: 0.75,
+            p_orb: 0.24,
+            p_orb_ft: 0.14,
+            ruleset: &rules,
+            tunables: &tunables,
+        };
+        let ctx = make(300, 300, 0.0, 0.0);
+        let base = evaluate_wp_hold(&ctx).unwrap();
+        let no_risk = evaluate_wp_hold_with_screen_wait(&ctx, 0.8, 2, 1.0).unwrap();
+        assert!(
+            no_risk >= base,
+            "wait cannot score below native hold when it guarantees the ready look"
+        );
+
+        let risky = make(300, 300, 0.08, 0.04);
+        let risky_wait = evaluate_wp_hold_with_screen_wait(&risky, 0.8, 2, 1.0).unwrap();
+        assert!(
+            risky_wait < no_risk,
+            "steal/foul exposure applies during the wait"
+        );
+
+        let short_game = make(1, 300, 0.0, 0.0);
+        assert_eq!(
+            evaluate_wp_hold_with_screen_wait(&short_game, 0.8, 2, 1.0),
+            evaluate_wp_hold(&short_game),
+            "insufficient game clock falls back without inventing a continuation"
+        );
+        let short_shot = make(300, 2, 0.0, 0.0);
+        assert_eq!(
+            evaluate_wp_hold_with_screen_wait(&short_shot, 0.8, 2, 1.0),
+            evaluate_wp_hold(&short_shot),
+            "wait may not cross the configured shot-clock floor"
         );
     }
 

@@ -91,6 +91,85 @@ pub struct ShotEvalInputs {
     pub release_foul: bool,
 }
 
+pub fn imbalance_logit_penalty(
+    snapshot: crate::state::TakeoffKinematicsSnapshot,
+    config: &crate::config_ir::ShotKinematicsConfigV1,
+    form: ShotForm,
+) -> f64 {
+    if !matches!(form, ShotForm::Jumper | ShotForm::Floater) {
+        return 0.0;
+    }
+    if let Ok(()) = config.validate() {
+        let config = config;
+        let speed_excess = ((snapshot.speed_m_s - config.speed_free_threshold_m_s)
+            / config.speed_penalty_span_m_s)
+            .clamp(0.0, 1.0);
+        let facing_excess = ((snapshot.facing_err_rad.abs() - config.facing_free_threshold_rad)
+            / config.facing_penalty_span_rad)
+            .clamp(0.0, 1.0);
+        config.max_imbalance_logit_penalty
+            * (speed_excess * speed_excess + facing_excess * facing_excess)
+                .sqrt()
+                .clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod imbalance_tests {
+    use super::*;
+
+    #[test]
+    fn imbalance_penalty_has_free_regions_ramps_and_form_exemptions() {
+        let config = crate::config_ir::ShotKinematicsConfigV1 {
+            ground_prep_brake_accel_m_s2: 4.0,
+            ground_prep_turn_rate_rad_s: 6.0,
+            speed_free_threshold_m_s: 1.0,
+            speed_penalty_span_m_s: 3.0,
+            facing_free_threshold_rad: 0.2,
+            facing_penalty_span_rad: 1.0,
+            max_imbalance_logit_penalty: 1.5,
+        };
+        let snapshot = |speed_m_s, facing_err_rad| crate::state::TakeoffKinematicsSnapshot {
+            speed_m_s,
+            facing_err_rad,
+        };
+        assert_eq!(
+            imbalance_logit_penalty(snapshot(0.8, 0.1), &config, ShotForm::Jumper),
+            0.0
+        );
+        let speed_only = imbalance_logit_penalty(snapshot(2.5, 0.1), &config, ShotForm::Jumper);
+        let facing_only = imbalance_logit_penalty(snapshot(0.8, 0.6), &config, ShotForm::Jumper);
+        assert!((speed_only - 0.75).abs() < 1.0e-12);
+        assert!((facing_only - 0.6).abs() < 1.0e-12);
+        assert_eq!(
+            imbalance_logit_penalty(
+                snapshot(9.0, core::f64::consts::PI),
+                &config,
+                ShotForm::Floater
+            ),
+            1.5
+        );
+        assert_eq!(
+            imbalance_logit_penalty(
+                snapshot(9.0, core::f64::consts::PI),
+                &config,
+                ShotForm::Layup
+            ),
+            0.0
+        );
+        assert_eq!(
+            imbalance_logit_penalty(
+                snapshot(9.0, core::f64::consts::PI),
+                &config,
+                ShotForm::Dunk
+            ),
+            0.0
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ShotOutcomeProbs {
     pub p_blk_tov: f64,
@@ -110,6 +189,29 @@ pub fn compute_shot_probabilities(
     inp: ShotEvalInputs,
     def_interior_attr: f64,
     def_block_attr: f64,
+) -> ShotOutcomeProbs {
+    compute_shot_probabilities_with_logit_penalty(
+        shooter,
+        tunables,
+        all_badges,
+        inp,
+        def_interior_attr,
+        def_block_attr,
+        0.0,
+    )
+}
+
+/// Evaluate the authoritative shot probabilities with an optional externally
+/// derived physical imbalance penalty. The penalty is applied after player
+/// skill/badge effects, so it cannot be erased or amplified by unrelated hooks.
+pub fn compute_shot_probabilities_with_logit_penalty(
+    shooter: &CompiledPlayerSnapshot,
+    tunables: &EngineTunables,
+    all_badges: &[BadgeDef],
+    inp: ShotEvalInputs,
+    def_interior_attr: f64,
+    def_block_attr: f64,
+    imbalance_logit_penalty: f64,
 ) -> ShotOutcomeProbs {
     let attrs = &shooter.attributes;
     let a_zone = f64::from(
@@ -174,6 +276,7 @@ pub fn compute_shot_probabilities(
         }
     }
 
+    eta_clean -= imbalance_logit_penalty.max(0.0);
     let p_make_clean = sigmoid(eta_clean).clamp(0.03, 0.94);
 
     // Immediate block/strip turnover probability

@@ -878,10 +878,16 @@ fn test_m1_swept_ccd_9_scenarios_and_fallback() {
         &mut actors,
         0.1,
         1,
-        CcdDebugHooks::default(),
+        CcdDebugHooks {
+            capture_sub_segments: true,
+            ..CcdDebugHooks::default()
+        },
         &mut audit,
         &mut [0.0; 10],
     );
+    for breach in audit_teammate_ccd_segments(1, &audit.ccd_sub_segments, 1.0e-3) {
+        panic!("opposing pair in diagnostic sweep should not be a teammate breach: {breach:?}");
+    }
     assert_eq!(pairs.len(), 5);
     assert!(pairs.as_slice().iter().all(|&(a, b)| a / 5 != b / 5));
     assert!(audit.warnings.is_empty());
@@ -916,11 +922,19 @@ fn test_m1_swept_ccd_9_scenarios_and_fallback() {
         &mut wall_chain,
         0.1,
         2,
-        CcdDebugHooks::default(),
+        CcdDebugHooks {
+            capture_sub_segments: true,
+            ..CcdDebugHooks::default()
+        },
         &mut wall_audit,
         &mut [0.0; 10],
     );
     assert!(wall_audit.warnings.is_empty());
+    let wall_breaches = audit_teammate_ccd_segments(2, &wall_audit.ccd_sub_segments, 1.0e-3);
+    assert!(
+        wall_breaches.is_empty(),
+        "wall chain CCD violations: {wall_breaches:?}"
+    );
     for i in 0..wall_chain.len() {
         assert_eq!(bounds.violation(wall_chain[i].x, wall_chain[i].y), 0.0);
         for j in (i + 1)..wall_chain.len() {
@@ -984,11 +998,19 @@ fn test_m1_swept_ccd_9_scenarios_and_fallback() {
         &mut corner_actors,
         0.1,
         3,
-        CcdDebugHooks::default(),
+        CcdDebugHooks {
+            capture_sub_segments: true,
+            ..CcdDebugHooks::default()
+        },
         &mut audit2,
         &mut [0.0; 10],
     );
     assert!(audit2.warnings.is_empty());
+    let corner_breaches = audit_teammate_ccd_segments(3, &audit2.ccd_sub_segments, 1.0e-3);
+    assert!(
+        corner_breaches.is_empty(),
+        "post-depenetration corner CCD violations: {corner_breaches:?}"
+    );
     for i in 0..corner_actors.len() {
         assert!(bounds.violation(corner_actors[i].x, corner_actors[i].y) < 1.0e-5);
         for j in (i + 1)..corner_actors.len() {
@@ -1045,8 +1067,77 @@ fn test_m1_swept_ccd_9_scenarios_and_fallback() {
         !audit3.ccd_sub_segments.is_empty(),
         "explicit CCD diagnostics must retain the requested trajectory segments"
     );
+    let stuck_breaches = audit_teammate_ccd_segments(3, &audit3.ccd_sub_segments, 1.0e-3);
+    assert!(
+        stuck_breaches.is_empty(),
+        "post-fallback teammate CCD violations: {stuck_breaches:?}"
+    );
     let d_stuck = libm::hypot(stuck[1].x - stuck[0].x, stuck[1].y - stuck[0].y);
     assert!(d_stuck + 1.0e-4 >= stuck[0].radius + stuck[1].radius);
+}
+
+#[test]
+fn ccd_hard_gate_on_real_full_match_seeds_33_to_35() {
+    for seed in [33u64, 34, 35] {
+        let spec = common::make_init_spec_with_ruleset(seed, RuleSet::nba_default(), "h", "a", 12);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let mut sink = VecSimSink::default();
+        let mut commands = Vec::new();
+        let mut ticks = 0u32;
+        let mut captured_ticks = 0u32;
+        loop {
+            engine.debug_ccd_hooks.capture_sub_segments = true;
+            let status =
+                hoops_core::engine::step_with_batch_ai(&mut engine, &mut sink, &mut commands);
+            ticks += 1;
+            captured_ticks += 1;
+            let tick_breaches: Vec<_> = sink.audits.last().map_or_else(Vec::new, |audit| {
+                audit_teammate_ccd_segments(audit.tick, &audit.ccd_sub_segments, 1.0e-3)
+            });
+            if !tick_breaches.is_empty() {
+                eprintln!(
+                    "E1 breach seed={seed} tick={} breaches={tick_breaches:?}",
+                    sink.audits.last().map_or(0, |a| a.tick)
+                );
+                break;
+            }
+            engine.debug_ccd_hooks.capture_sub_segments = false;
+            if matches!(
+                status,
+                StepStatus::Finished { .. } | StepStatus::Aborted { .. }
+            ) {
+                break;
+            }
+            assert!(
+                ticks <= 80_000,
+                "seed={seed}: full-game CCD run exceeded 80,000 tick audit cap; phase remains inconclusive"
+            );
+        }
+        assert!(captured_ticks > 0, "seed={seed}: no CCD capture ticks");
+        assert!(
+            sink.events
+                .iter()
+                .any(|e| matches!(e.payload, GameRecordEventPayload::GameEnded { .. })),
+            "seed={seed}: missing GameEnded event"
+        );
+        let segment_count: usize = sink
+            .audits
+            .iter()
+            .map(|audit| audit.ccd_sub_segments.len())
+            .sum();
+        let breaches: Vec<_> = sink
+            .audits
+            .iter()
+            .flat_map(|audit| {
+                audit_teammate_ccd_segments(audit.tick, &audit.ccd_sub_segments, 1.0e-3)
+            })
+            .collect();
+        assert!(
+            breaches.is_empty(),
+            "E1 teammate CCD HARD GATE seed={seed}: {breaches:?}"
+        );
+        eprintln!("E1 CCD audit seed={seed} ticks={ticks} captured_ticks={captured_ticks} segments={segment_count} breaches=0");
+    }
 }
 
 #[test]
