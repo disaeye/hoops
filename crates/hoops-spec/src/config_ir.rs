@@ -1142,11 +1142,114 @@ pub struct ConfigHashes {
     pub rosters_sha256: [u8; 32],
 }
 
-/// Match initialization spec, revision 2 (current).
-///
-/// Revision 2 embeds revision 2 [`EngineTunables`], which carries the physics
-/// parameter arrays. Reading accepts revision 1 or 2 in
-/// `wire_schema_v1::config_ir`; writing always emits revision 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShotKinematicsConfigError {
+    NonFiniteField(&'static str),
+    OutOfRange {
+        field: &'static str,
+        min: &'static str,
+        max: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShotKinematicsConfigV1 {
+    pub ground_prep_brake_accel_m_s2: f64,
+    pub ground_prep_turn_rate_rad_s: f64,
+    pub speed_free_threshold_m_s: f64,
+    pub speed_penalty_span_m_s: f64,
+    pub facing_free_threshold_rad: f64,
+    pub facing_penalty_span_rad: f64,
+    pub max_imbalance_logit_penalty: f64,
+}
+
+impl ShotKinematicsConfigV1 {
+    pub fn validate(&self) -> Result<(), ShotKinematicsConfigError> {
+        let fields = [
+            (
+                "ground_prep_brake_accel_m_s2",
+                self.ground_prep_brake_accel_m_s2,
+                0.5,
+                20.0,
+                "0.5",
+                "20.0",
+            ),
+            (
+                "ground_prep_turn_rate_rad_s",
+                self.ground_prep_turn_rate_rad_s,
+                0.5,
+                25.0,
+                "0.5",
+                "25.0",
+            ),
+            (
+                "speed_free_threshold_m_s",
+                self.speed_free_threshold_m_s,
+                0.0,
+                5.0,
+                "0.0",
+                "5.0",
+            ),
+            (
+                "speed_penalty_span_m_s",
+                self.speed_penalty_span_m_s,
+                0.1,
+                10.0,
+                "0.1",
+                "10.0",
+            ),
+            (
+                "facing_free_threshold_rad",
+                self.facing_free_threshold_rad,
+                0.0,
+                core::f64::consts::FRAC_PI_2,
+                "0.0",
+                "PI/2",
+            ),
+            (
+                "facing_penalty_span_rad",
+                self.facing_penalty_span_rad,
+                0.05,
+                core::f64::consts::PI,
+                "0.05",
+                "PI",
+            ),
+            (
+                "max_imbalance_logit_penalty",
+                self.max_imbalance_logit_penalty,
+                0.0,
+                3.0,
+                "0.0",
+                "3.0",
+            ),
+        ];
+        for (field, value, min, max, min_s, max_s) in fields {
+            if !value.is_finite() {
+                return Err(ShotKinematicsConfigError::NonFiniteField(field));
+            }
+            if !(min..=max).contains(&value) {
+                return Err(ShotKinematicsConfigError::OutOfRange {
+                    field,
+                    min: min_s,
+                    max: max_s,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<ShotKinematicsConfigError> for crate::canonical_le_bytes::DecodeError {
+    fn from(error: ShotKinematicsConfigError) -> Self {
+        match error {
+            ShotKinematicsConfigError::NonFiniteField(_) => Self::NonFiniteValue,
+            ShotKinematicsConfigError::OutOfRange { field, .. } => {
+                Self::InvalidFieldValue { field }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MatchInitSpecV2 {
     pub schema_version: u16,
@@ -1172,6 +1275,7 @@ pub struct MatchInitSpecV2 {
     pub playbook_graphs: Vec<CompiledPlaybookGraphV2>,
     /// Optional V2-only DEF2 suffix carrying the defense strategy extension.
     /// Absent preserves the historical V2 bytes.
-    #[serde(default)]
     pub defense_strategy: Option<CompiledDefenseStrategyV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot_kinematics: Option<ShotKinematicsConfigV1>,
 }
