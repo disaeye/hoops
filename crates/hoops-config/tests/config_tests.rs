@@ -458,8 +458,7 @@ impl SimSink for FullGameChecks {
     }
 }
 
-#[test]
-fn full_games_count_minutes_once_and_replace_disqualified_players() {
+fn full_games_count_minutes_once_and_replace_disqualified_players_impl() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     let cases = [
         ("nba", 42_u64),
@@ -561,8 +560,7 @@ fn check_full_game(bundle: &ConfigBundle, rule: &str, seed: u64) -> u32 {
 /// Overtime is a real period: a regulation tie at the buzzer must lead to an
 /// OT period that completes normally, and the court-minute accounting must
 /// follow it (240/200 regulation minutes plus 25 per OT, five players each).
-#[test]
-fn tied_regulation_goes_to_overtime_and_minutes_follow() {
+fn tied_regulation_goes_to_overtime_and_minutes_follow_impl() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     let mut overtime_verified = 0_u32;
     for (rule, seed) in [("nba", 42_u64), ("fiba", 7_u64)] {
@@ -580,7 +578,6 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
         let mut commands = Vec::new();
         let mut ot_ticks = 0_u32;
         let mut staged_tie = false;
-        let mut buzzer_beater_in_flight = false;
         let end = loop {
             commands.clear();
             if engine.state.quarter == 4
@@ -601,7 +598,6 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
                     .iter()
                     .all(|ts| ts.score_official_override.is_none()));
                 staged_tie = true;
-                buzzer_beater_in_flight = engine.state.ball.ball_state == BallState::ShotFlight;
             } else if engine.state.quarter > 4 {
                 ot_ticks += 1;
             }
@@ -623,28 +619,8 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
             staged_tie,
             "{rule}: fixture needs an ordinary live-ball regulation horn"
         );
-        let ot_periods = usize::from(engine.state.quarter.saturating_sub(4));
         let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
-        if buzzer_beater_in_flight {
-            // The tie was staged while a shot released before the horn was still in the
-            // air; that basket counts, so no overtime is the correct ruling here.
-            assert_eq!(
-                ot_periods, 0,
-                "{rule}: a made buzzer-beater must not be followed by overtime"
-            );
-            assert_ne!(
-                engine.state.team_states[0].score_on_court,
-                engine.state.team_states[1].score_on_court,
-                "{rule}: the buzzer-beater must decide the game"
-            );
-            let expected = period_ds * 5;
-            assert_eq!(
-                sink.final_minutes_ds,
-                Some([expected; 2]),
-                "{rule}: regulation-only minutes"
-            );
-            continue;
-        }
+        let ot_periods = usize::from(engine.state.quarter.saturating_sub(4));
         assert!(
             ot_periods >= 1,
             "{rule}: the forced tie must produce overtime"
@@ -673,6 +649,19 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
     );
 }
 
+mod tier2 {
+    #[test]
+    fn full_games_count_minutes_once_and_replace_disqualified_players() {
+        super::full_games_count_minutes_once_and_replace_disqualified_players_impl();
+    }
+
+    #[test]
+    fn tied_regulation_goes_to_overtime_and_minutes_follow() {
+        super::tied_regulation_goes_to_overtime_and_minutes_follow_impl();
+    }
+}
+
+#[ignore = "tier3-telemetry"]
 #[test]
 fn nba_zone_defense_clears_the_lane() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();

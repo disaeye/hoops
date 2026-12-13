@@ -2516,8 +2516,7 @@ fn closing_lineup_stagger_groups_and_guard_tier_coverage_shape_the_rotation() {
     );
 }
 
-#[test]
-fn test_m3_m4_10_replay_equivalence_native_vs_wasm_host_and_rotation_locks() {
+fn tier2_replay_equivalence_native_vs_wasm_host_and_rotation_locks_impl() {
     // P0 Stint lock protects recently subbed-in player from voluntary P2-P5 benching
     let spec_nba = make_init_spec_with_ruleset(101, RuleSet::nba_default(), "h", "a", 12);
     let mut sink = NullSimSink;
@@ -2682,6 +2681,13 @@ fn assert_replay_equivalence(seed: u64) {
         let wh = host_engine_last_hashes(h).unwrap();
         assert_eq!(&wh[64..96], &final_hash);
         host_engine_destroy(h);
+    }
+}
+
+mod tier2 {
+    #[test]
+    fn test_m3_m4_10_replay_equivalence_native_vs_wasm_host_and_rotation_locks() {
+        super::tier2_replay_equivalence_native_vs_wasm_host_and_rotation_locks_impl();
     }
 }
 

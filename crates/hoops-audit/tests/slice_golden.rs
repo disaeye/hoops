@@ -54,8 +54,7 @@ fn frozen_slice_archives_decode_and_validate_metadata() {
     }
 }
 
-#[test]
-fn current_engine_slices_replay_and_chain_identically() {
+fn tier2_current_engine_slices_replay_and_chain_identically_impl() {
     let bundle =
         ConfigBundle::load_from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs"))
             .unwrap();
@@ -224,6 +223,13 @@ fn current_engine_slices_replay_and_chain_identically() {
         assert_eq!(decoded.slices.len(), continuous_outputs.len());
         let standalone = decoded.standalone(1).unwrap();
         assert_eq!(standalone.kind, SliceFileKind::Standalone);
+    }
+}
+
+mod tier2 {
+    #[test]
+    fn current_engine_slices_replay_and_chain_identically() {
+        super::tier2_current_engine_slices_replay_and_chain_identically_impl();
     }
 }
 

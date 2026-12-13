@@ -401,8 +401,7 @@ async fn test_rest_catalog_fast_batch_409_full_trace_and_invalid_pace() {
     );
 }
 
-#[tokio::test]
-async fn test_live_ws_binary_frames_coach_cmd_pvp_delete_403_and_forfeit() {
+async fn tier2_full_game_live_ws_binary_frames_coach_cmd_pvp_delete_403_and_forfeit_impl() {
     let (cfg, _tmp) = test_config("live_ws");
     let state = build_state(cfg).await.unwrap();
     let app = build_router(state.clone());
@@ -848,8 +847,7 @@ async fn manual_clock_preserves_deadlines_pause_and_wal_recovery() {
     assert!(recovered.state.sim_tick >= last_tick);
 }
 
-#[tokio::test]
-async fn test_live_sealed_chunks_stream_into_final_archives() {
+async fn tier2_full_game_live_sealed_chunks_stream_into_final_archives_impl() {
     let (cfg, tmp) = test_config("live_chunks");
     let state = build_state(cfg).await.unwrap();
     #[cfg(feature = "test-clock")]
@@ -1308,7 +1306,7 @@ fn vm_hwm_kib() -> u64 {
 /// `100` 场并发 Live 内存基准，按需运行：
 /// `cargo test --release -p hoops-server --test server_integration bench_live -- --ignored --nocapture`
 #[tokio::test]
-#[ignore = "100 场并发 Live 内存基准，约数分钟"]
+#[ignore = "tier3-telemetry"]
 async fn bench_live_100_concurrent_memory_footprint() {
     let games: usize = std::env::var("HOOPS_LIVE_MEMORY_GAMES")
         .ok()
@@ -2069,8 +2067,7 @@ async fn published_frame_projections_survive_eviction_and_restart_without_crossi
 /// P2.3 (HANDOFF §20): What-If CRN success path with explicit Δ fields and determinism, own
 /// command replacement, the 403/409/400 negatives, live analytics visibility, the 176 MiB batch
 /// high-water backpressure and the 8-permit batch semaphore.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure() {
+async fn tier2_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure_impl() {
     const HWM: usize = 176 * 1024 * 1024;
     let (cfg, _tmp) = test_config("whatif_p23");
     let state = build_state(cfg).await.unwrap();
@@ -2405,9 +2402,26 @@ async fn test_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure(
     assert_eq!(st, 201, "admitted once a permit is free");
 }
 
+mod tier2 {
+    #[tokio::test]
+    async fn full_game_live_ws_binary_frames_coach_cmd_pvp_delete_403_and_forfeit() {
+        super::tier2_full_game_live_ws_binary_frames_coach_cmd_pvp_delete_403_and_forfeit_impl()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn full_game_live_sealed_chunks_stream_into_final_archives() {
+        super::tier2_full_game_live_sealed_chunks_stream_into_final_archives_impl().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn whatif_crn_deltas_negatives_analytics_visibility_and_backpressure() {
+        super::tier2_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure_impl().await;
+    }
+}
+
 #[tokio::test]
 async fn server_rejects_default_secret_on_non_loopback_and_blocks_demo_admin_escalation() {
-    // 1. Non-loopback bind with default dev JWT secret must refuse startup.
     let (mut bad_cfg, _tmp1) = test_config("sec_non_loopback_default_secret");
     bad_cfg.bind = "0.0.0.0:31110".to_owned();
     bad_cfg.jwt_secret = hoops_server::config::DEFAULT_DEV_JWT_SECRET.to_owned();
