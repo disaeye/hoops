@@ -16,7 +16,7 @@
 | GPU / 扩容 | **GPU 未完成 / 等待可访问设备**。本轮只补强 CPU 同输出扩容：4-game `audit` 三组交错，1→4 线程 wall `16.00→4.41s`（3.63×）、user CPU 基本不变、VmHWM `37.9–40.1→92.3–93.6 MiB`；6 个 JSON SHA 完全一致 | **无 GPU 实现**；CPU 扩容单列且不能核销 GPU contract | 本轮设备探测 `/tmp/hoops-gpu-p2/availability.py`：Vulkan `-9`、OpenCL 0 platform、无 CUDA loader、render node permission denied。缺设备 FP64、数值/跨端等价、传输/同步/分支成本与同任务 GPU throughput。4-game A/B 数据 `/tmp/hoops-gpu-p2/cpu-4game-rerun-with-rss/results.json`；旧 2-game/50-game calibration 样本不是 GPU 证据。用户已接受本 Goal 不交付 GPU、等待可用设备；届时按 §P2 GPU 条件验收。 |
 | Viewer Worker / OffscreenCanvas | 隔离 prototype 主线程 TaskDuration 下降 44–61%，总 CPU/RSS 上升且掉帧未改善 | **否**，生产继续 DOM Canvas | 六轮全场景量测、屏幕渲染/交互与 fallback 限制见 §P2 Viewer。 |
 
-P2 父任务已按“逐项评估、形成准入决定”收口，不代表所有候选都合入生产。用户已确认四项取舍：(1) 本 Goal 不交付 GPU、等待可用设备；(2) 保留现行 WAL 协议、不做迁移（未做物理断电）；(3) 批准并已接入 CI 影响路由；(4) 认可 HPSX v2、SIMD 微内核、Viewer Worker 与 `hoops-intent` 最小拆分因收益/空间/总成本未达准入而保留原路径。`hoops-intent` 的完整 EngineIntentState+INT1 拆分未做，不按完成计。以上为硬停止后的用户认可取舍；CI 路由的真实托管运行已在 push 事件上通过（run `48462987203`：`route` 8–12s 输出全量矩阵，`required` 聚合；其后两次 push 亦全绿）；仓库无分支保护，`required` 未在服务端强制（与之前一致）。
+P2 父任务已按“逐项评估、形成准入决定”收口，不代表所有候选都合入生产。用户已确认四项取舍：(1) 本 Goal 不交付 GPU、等待可用设备；(2) 保留现行 WAL 协议、不做迁移（未做物理断电）；(3) 批准并已接入 CI 影响路由；(4) 认可 HPSX v2、SIMD 微内核、Viewer Worker 与 `hoops-intent` 最小拆分因收益/空间/总成本未达准入而保留原路径。`hoops-intent` 的完整 EngineIntentState+INT1 拆分未做，不按完成计。以上为硬停止后的用户认可取舍；CI 路由的真实托管运行已在 push 事件上通过（run `48462987203`：`route` 8–12s 输出全量矩阵，`required` 聚合；其后两次 push 亦全绿）；GitHub `main` 分支保护已配置并经 API 确认要求 `Quality gates required`（strict、管理员强制）；但 repository rulesets 为空，Merge Queue 仍未启用，详见 [PR4_EXPERIMENT.md](PR4_EXPERIMENT.md)。
 
 ## 最终本地验证（本工作树）
 

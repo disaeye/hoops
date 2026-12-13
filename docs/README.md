@@ -15,14 +15,14 @@
 | [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md) | **PSM 冻结线协议与格式** | `WIRE_V2`、14 个 WASM ABI 导出、固定帧/遥测/Sidecar 字节布局、28 项事件标签、`.hps1`/`.hck1`/`.hrpl`/`.hpsx`/`.hslice`/`HSC3`/`INT1`/WAL 格式 | 线协议、检查点与归档编码变更 |
 | [POSSESSION_RULES_AUDIT.md](POSSESSION_RULES_AUDIT.md) | **CIM 规则与三口径规范** | NBA 2023–24 / FIBA 2024 / PBPStats 1.3.11 规范出处、规则控制/重演切片/统计投影三口径分离与判例表 | 规则口径、切片边界与统计投影 |
 | [CODE_ISSUES.md](CODE_ISSUES.md) | **统一 Open 问题与债务账本** | 当前全部 Open 的代码缺陷（`ISS-*`）、延期边界与在途门禁失败（`DEC-*`）及 M1–M4 索引（已关闭项直接移除） | 引擎/服务端/工具链缺陷迭代 |
-| [TESTING.md](TESTING.md) | **验证门禁与校准流程** | `scripts/check.sh` 四门禁、`target_guard.sh` 产物预算、四层比赛过程验收、性能基准与 NBA 50 场标定区间 | 测试门禁、预算与 CI 变更 |
+| [TESTING.md](TESTING.md) | **六 Gate 与 telemetry** | Gate tier 边界、tier2:: 选择、独立 Tier 3 遥测与 Merge Queue 保证 | 测试门禁、预算与 CI 变更 |
 | [PERFORMANCE_PLAN.md](PERFORMANCE_PLAN.md) | **性能排期与 A/B 口径** | 八域分期、可复现基线、改动验收与退出条件 | 性能基准、调优排期与独立迁移评审 |
 | [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) | **八域 Goal 收尾状态** | P2 子项准入/未准入决定、最终本地验证与批准项边界 | 更新目标状态、性能验收和路线取舍时同步 |
 | [SLICE_GOLDEN.md](SLICE_GOLDEN.md) | **切片样本与覆盖矩阵** | NBA/FIBA 短切片夹具哈希、复现命令、体积参考及未覆盖矩阵 | 切片夹具与重演工具链变更 |
 | [VIEWER.md](VIEWER.md) | **PSM-6 前端观赛与执教说明** | `hoops-server` 启动、直播/批量回放、权威状态展示边界、临场执教面板与己方 Sidecar 6 战术图层 | 前端 UI 与交互变更 |
 | [EXECUTION_PROTOCOL.md](EXECUTION_PROTOCOL.md) | **任务执行工作协议** | 任务前置动作、编译与单测过滤顺序、两次红灯上限与降级挂账约束 | 比赛逻辑任务迭代流程 |
 
-## 2. 防漂移约束（Anti-Drift Rules）
+| [PR4_EXPERIMENT.md](PR4_EXPERIMENT.md) | **PR-4 实测准入结论** | 串并行实验日志位置、门禁失败与 profile 拒绝结论 |
 
 1. **只保留最新有效事实**
    - 严禁在文档中保留已完成修复的历史流水账或已退役文档链接；问题解决后直接从 [CODE_ISSUES.md](CODE_ISSUES.md) 移除。
