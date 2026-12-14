@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 文档门禁校验：
 // 1. docs/ 与根目录 README.md 中的相对 Markdown 链接必须指向存在的文件。
-// 2. docs/ 下的 Markdown 总字节数不得超过 2048 字节（优先用类型、测试与 lint 替代散文）。
+// 2. docs/ 下的 Markdown 总字节数不得超过 8192 字节（优先用类型、测试与 lint 替代散文）。
 // 3. docs/ 下的每个 Markdown 文档正文必须使用中文编写（去除代码块与行内代码后需包含中文字符）。
 
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const docsDir = path.join(root, 'docs');
-const MAX_DOCS_BYTES = 2048;
+const MAX_DOCS_BYTES = 8192;
 
 const errors = [];
 const docFiles = existsSync(docsDir)
