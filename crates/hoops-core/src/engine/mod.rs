@@ -8138,12 +8138,23 @@ impl SimulationEngine {
                     if !nx.is_finite() || !ny.is_finite() || nx.abs() > 20.0 || ny.abs() > 15.0 {
                         continue;
                     }
+                    let crowded_with_teammate = (0..5).any(|other| {
+                        other != p_pos
+                            && off_active[other]
+                            && libm::hypot(
+                                off_xy[p_pos].0 - off_xy[other].0,
+                                off_xy[p_pos].1 - off_xy[other].1,
+                            ) < 2.2
+                    });
+                    if crowded_with_teammate {
+                        continue;
+                    }
                     let bit = 1u8 << p_pos;
                     if let Some(prev) = prev_osh {
-                        let max_hold = if handler_is_driving { 5 } else { 15 };
+                        let max_hold = if handler_is_driving { 4 } else { 8 };
                         if (prev.active_mask & bit) != 0 && prev.hold_ticks[p_pos] < max_hold {
                             let [lx, ly] = prev.target_xy_m[p_pos];
-                            if libm::hypot(nx - lx, ny - ly) < 0.75 {
+                            if libm::hypot(nx - lx, ny - ly) < 0.55 {
                                 kinematic_plans.plans[p_pos] =
                                     Some((lx, ly, spd, urgency, reason));
                                 next_osh.active_mask |= bit;
@@ -8211,18 +8222,28 @@ impl SimulationEngine {
         });
         let mut exempt_pairs = offense::ActiveTeammatePairs::EMPTY;
         if self.shot_kinematics.is_some() {
+            let can_exempt = |a: usize, b: usize| -> bool {
+                if a >= 5 || b >= 5 || a == b || !off_active[a] || !off_active[b] {
+                    return false;
+                }
+                let d = libm::hypot(off_xy[a].0 - off_xy[b].0, off_xy[a].1 - off_xy[b].1);
+                // Preserve tight screen/DHO rubs (1.85..=2.20 m) while still letting
+                // soft separation prevent crowding (< 1.85 m).
+                (1.85..=2.20).contains(&d)
+            };
             if let Some((scr, usr)) = active_ball_screen {
-                exempt_pairs.insert(scr, usr);
-            }
-            if let Some((scr, tgt)) = screens.nearby_screen {
-                exempt_pairs.insert(scr, tgt);
+                if can_exempt(scr, usr) {
+                    exempt_pairs.insert(scr, usr);
+                }
             }
             for obs in &offball_screens_buf[..offball_screen_count] {
-                exempt_pairs.insert(obs.screener_pos, obs.cutter_pos);
+                if can_exempt(obs.screener_pos, obs.cutter_pos) {
+                    exempt_pairs.insert(obs.screener_pos, obs.cutter_pos);
+                }
             }
             if let Some(hp) = handler_pos_opt {
                 for (p_pos, &is_dho) in is_screen_or_dho.iter().enumerate() {
-                    if is_dho && p_pos != hp {
+                    if is_dho && p_pos != hp && can_exempt(hp, p_pos) {
                         exempt_pairs.insert(hp, p_pos);
                     }
                 }

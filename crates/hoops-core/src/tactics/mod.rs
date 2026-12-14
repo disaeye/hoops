@@ -2403,7 +2403,7 @@ pub fn assess_advantage_transfer_pass(
     target_is_three: bool,
     help_collapsed: bool,
 ) -> f64 {
-    if !help_collapsed || target_c_geom >= 0.28 {
+    if !help_collapsed || target_c_geom >= 0.22 {
         return 0.0;
     }
     let dx = target_pos_xy.0 - handler_pos_xy.0;
@@ -2420,6 +2420,6 @@ pub fn assess_advantage_transfer_pass(
     } else {
         (1.0 - (sight_err - half_cone) / 0.85).clamp(0.15, 1.0)
     };
-    let base = if target_is_three { 0.24 } else { 0.16 };
+    let base = if target_is_three { 0.12 } else { 0.08 };
     base * (0.55 + 0.45 * vision_norm) * visibility
 }

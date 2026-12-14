@@ -1207,15 +1207,15 @@ pub struct ShotKinematicsConfigV1 {
 impl Default for ShotKinematicsConfigV1 {
     fn default() -> Self {
         Self {
-            prep_brake_decel_m_s2: 9.5,
-            prep_yaw_rate_rad_s: 7.0,
-            balanced_speed_threshold_m_s: 1.2,
-            speed_imbalance_logit_slope: 0.35,
-            aligned_yaw_threshold_rad: 0.25,
-            yaw_imbalance_logit_slope: 0.45,
-            max_imbalance_logit_pen: 1.5,
-            catch_and_shoot_imbalance_scale: 0.75,
-            floater_imbalance_scale: 0.55,
+            prep_brake_decel_m_s2: 10.5,
+            prep_yaw_rate_rad_s: 8.5,
+            balanced_speed_threshold_m_s: 1.75,
+            speed_imbalance_logit_slope: 0.16,
+            aligned_yaw_threshold_rad: 0.34,
+            yaw_imbalance_logit_slope: 0.22,
+            max_imbalance_logit_pen: 0.62,
+            catch_and_shoot_imbalance_scale: 0.33,
+            floater_imbalance_scale: 0.22,
         }
     }
 }

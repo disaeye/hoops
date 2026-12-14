@@ -152,3 +152,38 @@ fn test_audit_linter_full_game_nba_and_fiba() {
         );
     }
 }
+
+
+#[test]
+#[ignore = "Batch 3 multi-matchup 8-game full 48-min NBA realism A/B benchmark (run with --release -- --ignored --nocapture)"]
+fn batch3_six_game_full_realism_ab() {
+    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    for (matchup, home, away, games) in [
+        ("boston_five_out_vs_mile_high_hub", "boston_five_out", "mile_high_hub", 6usize),
+        ("mile_high_hub_vs_twin_towers_grit", "mile_high_hub", "twin_towers_grit", 4usize),
+    ] {
+        let spec_a = bundle
+            .build_match_init_spec("nba", home, away, 2026, StateHashMode::Disabled)
+            .unwrap();
+        let mut spec_b = spec_a.clone();
+        spec_b.shot_kinematics = Some(ShotKinematicsConfigV1::default());
+        println!("\n>>> MATCHUP: {matchup} ({games} full 48-min games each) <<<");
+        for (label, spec) in [
+            ("A_baseline_None", &spec_a),
+            ("B_batch3_SKC1_calibrated", &spec_b),
+        ] {
+            let cal = run_calibration_check(spec, 300, games, MAX_SIM_TICKS as usize);
+            let r = &cal.realism;
+            println!("=== {label} (completed={}/{}) ===", r.completed_games, r.games);
+            println!(
+                "PPG={:.2}  Pace={:.2}  ORtg={:.2}  eFG%={:.4}  3PAr={:.4}  FTr={:.4}  FT%={:.4}",
+                r.avg_total_ppg, r.pace_per_48, r.ortg, r.efg_pct, r.avg_tpa_share, r.avg_fta_per_fga, r.ft_pct
+            );
+            println!(
+                "ORB%={:.4}  TOV%={:.4}  PF={:.2}  AST%={:.4}  Crowding={:.4}  MedMinOffPair={:.3}m",
+                r.avg_orb_rate, r.avg_tov_rate, r.avg_pf_per_team, r.ast_pct, r.crowding_ratio, r.median_min_off_pair_m
+            );
+            println!("Failed checks ({}): {:?}", cal.failed_checks.len(), cal.failed_checks);
+        }
+    }
+}

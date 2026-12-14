@@ -2593,7 +2593,7 @@ fn phase_k_finite_sight_advantage_transfer_gates_by_facing_vision_and_help_colla
         assess_advantage_transfer_pass(handler, 0.0, 95, front_corner, 0.10, true, true);
     let low_vis_front =
         assess_advantage_transfer_pass(handler, 0.0, 45, front_corner, 0.10, true, true);
-    assert!(elite_front > low_vis_front && low_vis_front > 0.10);
+    assert!(elite_front > low_vis_front && low_vis_front > 0.05);
 
     // Behind-the-back target is sharply attenuated vs front-cone target
     let low_vis_behind =

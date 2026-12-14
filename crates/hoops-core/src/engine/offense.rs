@@ -4569,8 +4569,8 @@ impl SimulationEngine {
                             .screen_read_persistence
                             .filter(|s| usize::from(s.side == CommandSide::Away) == ctx.off_idx)
                             .map_or(0, |s| s.hold_ticks);
-                        if held < 6 {
-                            0.14 * (1.0 - f64::from(held) / 6.0)
+                        if held < 3 {
+                            0.07 * (1.0 - f64::from(held) / 3.0)
                         } else {
                             0.0
                         }
@@ -4608,21 +4608,30 @@ impl SimulationEngine {
                             val -= 0.10 * ((iq - 0.75) / 0.25) * ctx.c_geom;
                         }
                         if ctx.is_three
-                            && ctx.c_geom < 0.22
-                            && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 85
+                            && ctx.c_geom < 0.20
+                            && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 88
                         {
-                            val += 0.08;
+                            val += 0.04;
                         }
                     }
                 }
                 CandidateAction::Drive { .. } => {
-                    val += tendency_cap * (tendencies.drive_vs_pullup - 0.5)
+                    val += tendency_cap * (tendencies.drive_vs_pullup - 0.5);
+                    if self.shot_kinematics.is_some()
+                        && !ctx.in_backcourt_phase
+                        && ctx.c_geom < 0.48
+                    {
+                        let bh = f64::from(ctx.shooter_snap.attributes[AttrIdx::BallHandle]);
+                        let spd = f64::from(ctx.shooter_snap.attributes[AttrIdx::TopSpeed]);
+                        let create = (((bh + spd) * 0.5 - 76.0) / 20.0).clamp(0.0, 1.0);
+                        val += 0.14 * create;
+                    }
                 }
                 CandidateAction::Pass { .. } => {
                     val += tendency_cap * (tendencies.pass_vs_shoot - 0.5);
                     if self.shot_kinematics.is_some() && !ctx.in_backcourt_phase {
                         let pv = f64::from(ctx.shooter_snap.attributes[AttrIdx::PassVision]);
-                        val += 0.08 * ((pv - 70.0) / 29.0).clamp(-0.6, 1.0);
+                        val += 0.04 * ((pv - 78.0) / 21.0).clamp(-0.8, 1.0);
                     }
                 }
                 _ => {}
