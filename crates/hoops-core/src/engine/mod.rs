@@ -1259,6 +1259,7 @@ pub struct SimulationEngine {
     /// CCD/screen observations. It is empty at every checkpoint boundary.
     pending_play_phase: [Option<(u8, bool, u8)>; 2],
     decision_router: crate::unified_decision::DecisionRouter,
+    pub referee_profile: crate::unified_decision::RefereeProfile,
     decision_tape: Vec<crate::unified_decision::DecisionRecord>,
     state_hash_scratch: Vec<u8>,
     event_wire_scratch: Vec<u8>,
@@ -1414,9 +1415,12 @@ impl SimulationEngine {
             .enumerate()
         {
             let offset = team_idx * 15;
-            for (rank, _) in team.players.iter().enumerate().take(15) {
+            for (rank, p_spec) in team.players.iter().enumerate().take(15) {
                 let r = offset + rank;
                 players[r].is_present = true;
+                players[r].decision_clock = crate::unified_decision::PlayerDecisionClock::new(
+                    crate::unified_decision::CognitiveBounds::from_attributes(&p_spec.attributes.0),
+                );
                 if rank < 5 {
                     let slot = (team_idx * 5 + rank) as u8;
                     players[r].on_court_slot = Some(slot);
@@ -1647,6 +1651,7 @@ impl SimulationEngine {
             persistent_hold_semantics: true,
             pending_play_phase: [None; 2],
             decision_router: crate::unified_decision::DecisionRouter::default(),
+            referee_profile: crate::unified_decision::RefereeProfile::default(),
             decision_tape: Vec::new(),
             state_hash_scratch: Vec::with_capacity(16_384),
             event_wire_scratch: Vec::with_capacity(4_096),
@@ -2779,7 +2784,7 @@ impl SimulationEngine {
             observation,
             legal_actions,
         };
-        let provider = self.decision_router.provider_for(side, kind);
+        let provider = self.decision_router.provider_for_actor(side, actor_roster_idx, kind);
         let provider_id = provider.id().to_string();
         match provider.decide(&input, rng_sample) {
             Ok(out) => {
@@ -2800,6 +2805,7 @@ impl SimulationEngine {
                             confidence: out.confidence,
                             probabilities: out.probabilities,
                             rationale: out.rationale,
+                            cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
                             source: out.source,
                         });
                     }
@@ -2820,7 +2826,8 @@ impl SimulationEngine {
                             confidence: None,
                             probabilities: None,
                             rationale: Some(format!("illegal action '{}' rejected", out.action_id)),
-                            source: crate::unified_decision::DecisionSource::ModelFallback {
+                            cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
+                        source: crate::unified_decision::DecisionSource::ModelFallback {
                                 profile_id: provider_id,
                                 reason: format!("illegal action_id '{}'", out.action_id),
                             },
@@ -2845,6 +2852,7 @@ impl SimulationEngine {
                         confidence: None,
                         probabilities: None,
                         rationale: Some(format!("provider error: {err}")),
+                        cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
                         source: crate::unified_decision::DecisionSource::ModelFallback {
                             profile_id: provider_id,
                             reason: err.to_string(),

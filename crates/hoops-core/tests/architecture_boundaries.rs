@@ -451,7 +451,9 @@ fn guard7_decision_kind_exhaustive_roundtrip_and_router_isolation() {
         let custom = Arc::new(CodeDecisionProvider::new(format!("custom_{name}"), 0.0, true));
         router.set_scoped_provider(TeamSide::Home, kind, custom);
         assert!(router.has_custom_provider(TeamSide::Home, kind));
-        assert!(!router.has_custom_provider(TeamSide::Away, kind));
+        if kind != DecisionKind::RefereeCall {
+            assert!(!router.has_custom_provider(TeamSide::Away, kind));
+        }
         assert_eq!(
             router.provider_for(TeamSide::Home, kind).id(),
             format!("custom_{name}")

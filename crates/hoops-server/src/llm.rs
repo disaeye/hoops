@@ -301,10 +301,12 @@ pub const fn domain_guidance(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::PlayCall => "Select the offensive play call best suited to score, clock, and matchups.",
         DecisionKind::DefenseScheme => "Select the defensive coverage scheme best suited to opponent spacing and threats.",
+        DecisionKind::Substitution => "Select the optimal active lineup substitution considering stamina, fouls, and matchups.",
         DecisionKind::GameManagement => "Select the coaching game-management action (timeout, challenge, or foul strategy).",
         DecisionKind::OnBallDecision => "Select the ball-handler action balancing shot quality, passing lanes, and shot clock.",
-        DecisionKind::OffBallDecision => "Select the off-ball movement, cut, screen, or spacing action.",
-        DecisionKind::DefensiveReaction => "Select the defensive contest, switch, help, or rebound crash reaction.",
+        DecisionKind::OffBallDecision => "Select the off-ball intent (spacing, cutting, screening, rolling/popping, or glass/transition).",
+        DecisionKind::DefensiveDecision => "Select the defensive intent (pressure, screen coverage, help/rotation, closeout, contest, or box out).",
+        DecisionKind::RefereeCall => "Adjudicate the subjective gray-zone contact or coach challenge based on rules and officiating strictness.",
     }
 }
 

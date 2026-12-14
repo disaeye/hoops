@@ -23,7 +23,8 @@
 所有篮球决策统一收口到 `crates/hoops-core/src/unified_decision.rs` 的 `DecisionProvider` trait 与 `DecisionRouter`：
 
 - **内置启发式**（`CodeDecisionProvider`）、**外部 AI/LLM 模型**（`hoops-server` 中的 `ModelDecisionProvider`）与**确定性回放磁带**（`ReplayTapeDecisionProvider`）实现完全相同的 `DecisionInput` → `DecisionOutput` 契约，可按球队（主/客）和决策域细粒度路由。
-- 当前覆盖 6 个决策域：`PlayCall`、`DefenseScheme`、`GameManagement`、`OnBallDecision`、`OffBallDecision`、`DefensiveReaction`。
+- 当前覆盖 8 个全主体决策域：球员层（`OnBallDecision`、`OffBallDecision`、`DefensiveDecision`）、教练层（`PlayCall`、`DefenseScheme`、`Substitution`、`GameManagement`）与裁判层（`RefereeCall`）。
+- **异步认知节拍原则**：L3 意图决策与 L1 10Hz 物理执行分离。每名球员拥有赛前固化的个体认知边界 `[t_min, t_max]`（纯生理/认知极限，与状态和角色无关），实际重评间隔由实时状态与当前角色投入度作为偏移量叠加在基准值上并在自身包络内截断；严禁按持球/无球/防守硬编码全局固定周期。
 - **合法性与隔离边界**：引擎先生成并过滤 `legal_actions` 供决策方选择；发往外部模型前必须经由 `sanitized_for_model()` 剥离内部 `heuristic_score`，防止模型依赖或泄露内置启发式打分；模型返回非法动作或超时出错时，引擎无痛回退至内置启发式，保证 5v5 比赛状态与确定性不被破坏。
 
 ### 多协议模型网关（`crates/hoops-server/src/llm.rs`）

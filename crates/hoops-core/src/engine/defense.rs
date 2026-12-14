@@ -132,7 +132,7 @@ impl SimulationEngine {
         let side = Self::policy_side(def_idx);
         if self.decision_router.has_custom_provider(
             side,
-            crate::unified_decision::DecisionKind::DefensiveReaction,
+            crate::unified_decision::DecisionKind::DefensiveDecision,
         ) {
             let mut ctx = std::collections::BTreeMap::new();
             ctx.insert("shot_cue".to_string(), format!("{cue:?}"));
@@ -153,7 +153,7 @@ impl SimulationEngine {
             let mut rng = || 0.5;
             if let Some(chosen_id) = self.invoke_unified_decision(
                 def_idx,
-                crate::unified_decision::DecisionKind::DefensiveReaction,
+                crate::unified_decision::DecisionKind::DefensiveDecision,
                 Some(roster),
                 "Decide whether to jump to contest the shot or stay grounded.",
                 legal,

@@ -146,6 +146,7 @@ impl PlayerRuntimeState {
             shot_windup_ticks: 0,
             pump_fake_ticks: 0,
             hip_ride_ticks: 0,
+            decision_clock: crate::unified_decision::PlayerDecisionClock::default(),
         };
         if include_new_fields {
             s.contact_recovery_ticks = u8::read_canonical_le(reader)?;
