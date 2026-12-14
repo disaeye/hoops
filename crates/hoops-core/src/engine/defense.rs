@@ -130,8 +130,9 @@ impl SimulationEngine {
     ) -> bool {
         use decision::Reaction::{Jump, StayDown};
         let side = Self::policy_side(def_idx);
-        if self.decision_router.has_custom_provider(
+        if self.decision_router.has_custom_provider_for_actor(
             side,
+            Some(roster),
             crate::unified_decision::DecisionKind::DefensiveDecision,
         ) {
             let mut ctx = std::collections::BTreeMap::new();

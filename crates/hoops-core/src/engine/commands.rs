@@ -843,9 +843,34 @@ impl SimulationEngine {
             None => return,
         };
         ruling.window_state = ChallengeWindowState::UnderReview;
-        let overturned = ruling.perceived_call.rule_code != ruling.ground_truth.rule_code
+        let ground_truth_differs = ruling.perceived_call.rule_code != ruling.ground_truth.rule_code
             || ruling.perceived_call.offending_side != ruling.ground_truth.offending_side
             || ruling.perceived_call.offender_roster_idx != ruling.ground_truth.offender_roster_idx;
+        let review_team_idx = requester.team_index().unwrap_or(0);
+        let (intensity, view_conf) = if ground_truth_differs {
+            (0.05, 0.98_f32)
+        } else {
+            (0.95, 0.50_f32)
+        };
+        let gz_ev = super::referee_decision::GrayZoneContactEvent::new(
+            self.state.sim_tick,
+            &self.referee_profile,
+            super::referee_decision::GrayZoneKind::ChallengeReview,
+            ruling.perceived_call.offender_roster_idx,
+            ruling
+                .perceived_call
+                .victim_roster_idx
+                .unwrap_or(crate::enums::ROSTER_IDX_NONE),
+            intensity,
+            view_conf,
+            review_team_idx,
+        );
+        let review_verdict = self.adjudicate_gray_zone(&gz_ev);
+        let overturned = if self.decision_router.has_custom_referee_provider() {
+            review_verdict == super::referee_decision::RefereeVerdict::OverturnCall
+        } else {
+            ground_truth_differs
+        };
 
         let is_second = self.ruleset.challenges.mode == 1
             && requester

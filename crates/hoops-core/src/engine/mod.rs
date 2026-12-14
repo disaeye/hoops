@@ -6301,9 +6301,31 @@ impl SimulationEngine {
                         d_cid,
                         RngPurpose::ContactAndFoulRoll,
                     )?;
-                    if u < (self.tunables.referee.charge_block_contact_scale * 0.157)
-                        .clamp(0.0, 1.0)
-                    {
+                    let p_charge = (self.tunables.referee.charge_block_contact_scale * 0.157)
+                        .clamp(0.0, 1.0);
+                    let in_charge_gray_zone = self.decision_router.has_custom_referee_provider()
+                        || (p_charge > 0.03 && u >= p_charge * 0.55 && u <= p_charge * 1.45);
+                    let call_charge = if in_charge_gray_zone {
+                        let contact_xy = [(op.x_m + dp.x_m) * 0.5, (op.y_m + dp.y_m) * 0.5];
+                        let view_conf =
+                            self.compute_referee_view_confidence(contact_xy[0], contact_xy[1]);
+                        let intensity = (p_charge / 0.22).clamp(0.20, 0.95);
+                        let gz_ev = referee_decision::GrayZoneContactEvent::new(
+                            self.state.sim_tick,
+                            &self.referee_profile,
+                            referee_decision::GrayZoneKind::BlockOrCharge,
+                            or_idx,
+                            dr_idx,
+                            intensity,
+                            view_conf,
+                            off_idx,
+                        );
+                        self.adjudicate_gray_zone(&gz_ev)
+                            == referee_decision::RefereeVerdict::ChargeFoul
+                    } else {
+                        u < p_charge
+                    };
+                    if call_charge {
                         self.record_defense_possession_outcome(def_idx, off_idx, 0);
                         self.push_event(GameRecordEventPayload::TurnoverCommitted {
                             offender_roster_idx: or_idx,
@@ -6363,7 +6385,29 @@ impl SimulationEngine {
                         d_cid,
                         RngPurpose::ContactAndFoulRoll,
                     )?;
-                    if u < p_block {
+                    let in_block_gray_zone = self.decision_router.has_custom_referee_provider()
+                        || (p_block > 0.04 && u >= p_block * 0.60 && u <= p_block * 1.40);
+                    let call_block = if in_block_gray_zone {
+                        let contact_xy = [(op.x_m + dp.x_m) * 0.5, (op.y_m + dp.y_m) * 0.5];
+                        let view_conf =
+                            self.compute_referee_view_confidence(contact_xy[0], contact_xy[1]);
+                        let intensity = (p_block / 0.25).clamp(0.20, 0.95);
+                        let gz_ev = referee_decision::GrayZoneContactEvent::new(
+                            self.state.sim_tick,
+                            &self.referee_profile,
+                            referee_decision::GrayZoneKind::BlockOrCharge,
+                            or_idx,
+                            dr_idx,
+                            intensity,
+                            view_conf,
+                            def_idx,
+                        );
+                        self.adjudicate_gray_zone(&gz_ev)
+                            == referee_decision::RefereeVerdict::BlockFoul
+                    } else {
+                        u < p_block
+                    };
+                    if call_block {
                         let restart_sc = compute_shot_clock_reset(
                             if self.state.ball_in_frontcourt {
                                 ShotClockScenario::OffenseFrontcourtNonShotDefFoul
@@ -6648,7 +6692,7 @@ impl SimulationEngine {
         if candidates.len() > 1
             && self
                 .decision_router
-                .has_custom_provider(observation.side, crate::unified_decision::DecisionKind::OffBallDecision)
+                .has_custom_provider(observation.side, crate::unified_decision::DecisionKind::PlayCall)
         {
             let legal: Vec<crate::unified_decision::LegalAction> = candidates
                 .iter()
@@ -6667,9 +6711,9 @@ impl SimulationEngine {
             let mut rng = || 0.5;
             if let Some(chosen_id) = self.invoke_unified_decision(
                 off_idx,
-                crate::unified_decision::DecisionKind::OffBallDecision,
+                crate::unified_decision::DecisionKind::PlayCall,
                 None,
-                "Choose the next off-ball playbook branch node.",
+                "Choose the next playbook branch node.",
                 legal,
                 std::collections::BTreeMap::new(),
                 &mut rng,
@@ -9254,6 +9298,23 @@ impl SimulationEngine {
                     && self.uses_strict_offball(off_idx, r);
                 let mut eff_tx = tx;
                 let mut eff_ty = ty;
+                // Consume L3 DefensiveDecision intent target into L1 defender kinematics
+                // (preserving safety overrides for 3-second lane exit and screen navigation).
+                if !is_off
+                    && in_frontcourt
+                    && r != crate::ROSTER_IDX_NONE
+                    && !immediate_lane_exit[slot_idx]
+                    && desired_action != Some(PlayerActionState::NavScreen)
+                {
+                    if let Some([dx_i, dy_i]) = self.defense_intent_target_xy(def_idx, r) {
+                        let w_l3 = if is_on_ball_def_slot { 0.40 } else { 0.55 };
+                        let w_l1 = 1.0 - w_l3;
+                        eff_tx = (eff_tx * w_l1 + dx_i * w_l3).clamp(-13.8, 13.8);
+                        eff_ty = (eff_ty * w_l1 + dy_i * w_l3).clamp(-7.2, 7.2);
+                    }
+                }
+                let base_tx = eff_tx;
+                let base_ty = eff_ty;
                 {
                     let p = &mut self.state.players[r as usize];
                     if !is_off
@@ -9269,12 +9330,12 @@ impl SimulationEngine {
                             || desired_action == Some(PlayerActionState::NavScreen)
                             || !p.help_target_valid
                         {
-                            p.help_committed_xy = [tx, ty];
+                            p.help_committed_xy = [base_tx, base_ty];
                             p.help_target_valid = true;
                             p.help_reaction_timer_ds = 0;
                         } else if libm::hypot(
-                            tx - p.help_committed_xy[0],
-                            ty - p.help_committed_xy[1],
+                            base_tx - p.help_committed_xy[0],
+                            base_ty - p.help_committed_xy[1],
                         ) > 0.75
                         {
                             if p.help_reaction_timer_ds == 0 {
@@ -9295,14 +9356,14 @@ impl SimulationEngine {
                                 eff_ty = p.help_committed_xy[1];
                             } else {
                                 p.help_reaction_timer_ds = 0;
-                                p.help_committed_xy = [tx, ty];
+                                p.help_committed_xy = [base_tx, base_ty];
                             }
                         } else {
-                            p.help_committed_xy = [tx, ty];
+                            p.help_committed_xy = [base_tx, base_ty];
                             p.help_reaction_timer_ds = 0;
                         }
                     } else if !is_off {
-                        p.help_committed_xy = [tx, ty];
+                        p.help_committed_xy = [base_tx, base_ty];
                         p.help_target_valid = true;
                         p.help_reaction_timer_ds = 0;
                     }
@@ -9911,11 +9972,100 @@ pub fn step_with_batch_ai(
     {
         if window_state == ChallengeWindowState::Open {
             if let Some(window) = engine.active_challenge_window_snapshot() {
-                // The sole implemented coaching choice is to leave the window to
-                // the system driver; no PlayerCoachCommand is synthesized here.
+                let mut challenge_submitted = false;
                 for team in 0..2 {
                     let decision::ChallengeChoice::NoRequest =
                         engine.batch_challenge_choice(team, window);
+                    if challenge_submitted {
+                        continue;
+                    }
+                    let side_bit = 1u8 << team;
+                    let eligible = (window.eligible_sides_mask & side_bit) != 0;
+                    let has_ch = engine.state.team_states[team].challenges_remaining > 0;
+                    let has_to = !engine.ruleset.challenges.requires_and_charges_timeout
+                        || engine.state.team_states[team].timeouts_remaining > 0;
+                    if engine.ruleset.challenges.mode > 0 && eligible && has_ch && has_to {
+                        let policy_side = SimulationEngine::policy_side(team);
+                        let should_eval = engine.decision_router.has_custom_provider(
+                            policy_side,
+                            crate::unified_decision::DecisionKind::GameManagement,
+                        ) || (engine.state.quarter >= 4
+                            && engine.state.game_clock_ds <= 1800
+                            && (engine.state.team_states[0].score_on_court as i32
+                                - engine.state.team_states[1].score_on_court as i32)
+                                .abs()
+                                <= 8);
+                        if should_eval {
+                            let mut ctx = std::collections::BTreeMap::new();
+                            ctx.insert("situation".to_string(), "coach_challenge_window".to_string());
+                            ctx.insert("ruling_id".to_string(), window.ruling_id.to_string());
+                            ctx.insert("initial_rule_code".to_string(), window.initial_rule_code.to_string());
+                            ctx.insert(
+                                "challenges_remaining".to_string(),
+                                engine.state.team_states[team].challenges_remaining.to_string(),
+                            );
+                            ctx.insert(
+                                "timeouts_remaining".to_string(),
+                                engine.state.team_states[team].timeouts_remaining.to_string(),
+                            );
+                            let late_clutch = engine.state.quarter >= 4
+                                && engine.state.game_clock_ds <= 1200;
+                            let legal = vec![
+                                crate::unified_decision::LegalAction {
+                                    id: "no_challenge".to_string(),
+                                    label: "No Challenge".to_string(),
+                                    description: "Let the on-court ruling stand and preserve challenge/timeout".to_string(),
+                                    code_score: Some(if late_clutch { 0.45 } else { 0.80 }),
+                                },
+                                crate::unified_decision::LegalAction {
+                                    id: "challenge_call".to_string(),
+                                    label: "Challenge Call".to_string(),
+                                    description: "Use a coach's challenge to trigger replay review of this ruling".to_string(),
+                                    code_score: Some(if late_clutch { 0.75 } else { 0.30 }),
+                                },
+                            ];
+                            let mut rng = || 0.5;
+                            if engine
+                                .invoke_unified_decision(
+                                    team,
+                                    crate::unified_decision::DecisionKind::GameManagement,
+                                    None,
+                                    "Decide whether to use a coach's challenge on the current whistle ruling.",
+                                    legal,
+                                    ctx,
+                                    &mut rng,
+                                )
+                                .as_deref()
+                                == Some("challenge_call")
+                            {
+                                let cmd_side = if team == 0 {
+                                    CommandSide::Home
+                                } else {
+                                    CommandSide::Away
+                                };
+                                let ch_cmd = IngressCommand {
+                                    client_request_id: engine.state.next_ingress_seq,
+                                    apply_at_tick: None,
+                                    phase: CommandPhase::PostWhistle,
+                                    side: cmd_side,
+                                    payload: CommandPayload::Player(
+                                        PlayerCoachCommand::ChallengeCall {
+                                            target: ChallengeTarget::Ruling(window.ruling_id),
+                                            expected_window_epoch: Some(window.window_epoch),
+                                        },
+                                    ),
+                                };
+                                if let Ok(anchored) = engine.enqueue_command(ch_cmd, sink) {
+                                    recorded_commands.push(anchored);
+                                    challenge_submitted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if challenge_submitted {
+                    status = engine.step(sink);
+                    continue;
                 }
             }
         }

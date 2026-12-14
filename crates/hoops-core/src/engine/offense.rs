@@ -3541,8 +3541,9 @@ impl SimulationEngine {
         }
 
         let unified_side = Self::policy_side(off_idx);
-        let unified_chosen: Option<CandidateAction> = if self.decision_router.has_custom_provider(
+        let unified_chosen: Option<CandidateAction> = if self.decision_router.has_custom_provider_for_actor(
             unified_side,
+            Some(owner_r),
             crate::unified_decision::DecisionKind::OnBallDecision,
         ) {
             let mut uctx = std::collections::BTreeMap::new();
