@@ -2876,10 +2876,39 @@ impl SimulationEngine {
         let cid = canonical_actor_id(self.canonical_team_ids[off_idx], rank);
 
         {
+            let clutch_active = self.state.quarter >= 4
+                && self.state.game_clock_ds <= 1200
+                && self.state.team_states[0]
+                    .score_on_court
+                    .abs_diff(self.state.team_states[1].score_on_court)
+                    <= 5;
+            let onball_attrs = self.teams[off_idx]
+                .players
+                .get(rank)
+                .map(|p| p.attributes.0);
+            let jitter_u = (((self.state.sim_tick.wrapping_mul(31) ^ u32::from(owner_r)) % 100)
+                as f64)
+                / 100.0;
             let owner_p = &mut self.state.players[owner_r as usize];
             owner_p.feet_set_ticks = owner_p.feet_set_ticks.saturating_add(1);
             if owner_p.action_timer_ds > 0 {
                 owner_p.action_timer_ds -= 1;
+            }
+            if let Some(attrs) = onball_attrs {
+                let cadence = owner_p.decision_clock.compute_cadence(
+                    &attrs,
+                    crate::unified_decision::DecisionRoleContext::OnBall,
+                    owner_p.cumulative_stamina,
+                    owner_p.burst_energy,
+                    owner_p.contact_recovery_ticks,
+                    clutch_active,
+                    jitter_u,
+                );
+                owner_p.decision_clock.last_cadence_ticks = cadence;
+                if self.state.sim_tick >= owner_p.decision_clock.next_eval_tick {
+                    owner_p.decision_clock.next_eval_tick =
+                        self.state.sim_tick.saturating_add(u32::from(cadence));
+                }
             }
         }
 
@@ -3834,6 +3863,42 @@ impl SimulationEngine {
                 .map(|dp| self.state.team_states[def_idx].active_lineup_slots[dp])
                 .filter(|&roster| roster != ROSTER_IDX_NONE)
                 .unwrap_or(self.state.team_states[def_idx].active_lineup_slots[0]);
+            let def_policy_side = Self::policy_side(def_idx);
+            if self.decision_router.has_custom_provider(
+                def_policy_side,
+                crate::unified_decision::DecisionKind::GameManagement,
+            ) {
+                let mut gm_ctx = std::collections::BTreeMap::new();
+                gm_ctx.insert("situation".to_string(), "intentional_foul_window".to_string());
+                let legal = vec![
+                    crate::unified_decision::LegalAction {
+                        id: "commit_intentional_foul".to_string(),
+                        label: "Commit Intentional Foul".to_string(),
+                        description: "Foul the ball handler immediately to stop the clock.".to_string(),
+                        code_score: Some(1.0),
+                    },
+                    crate::unified_decision::LegalAction {
+                        id: "play_straight_defense".to_string(),
+                        label: "Play Straight Defense".to_string(),
+                        description: "Defend without fouling and force a tough shot or turnover.".to_string(),
+                        code_score: Some(0.2),
+                    },
+                ];
+                let mut rng = || 0.5;
+                if let Some(chosen) = self.invoke_unified_decision(
+                    def_idx,
+                    crate::unified_decision::DecisionKind::GameManagement,
+                    None,
+                    "Decide whether to commit an intentional foul or play straight defense.",
+                    legal,
+                    gm_ctx,
+                    &mut rng,
+                ) {
+                    if chosen == "play_straight_defense" {
+                        return false;
+                    }
+                }
+            }
             let def_side = off_side.opponent();
             let mut victim_r = owner_r;
             let mut offender_r = def_r;
@@ -5972,12 +6037,43 @@ impl SimulationEngine {
                 return Ok(());
             }
 
+            // Wake off-ball attackers & defenders on shot release (respecting individual t_min_ticks)
+            self.wake_offball_actors_on_event(off_idx, true);
+            self.wake_defense_actors_on_event(def_idx, true);
+
+            let ref_release_foul = if windup_deferred_foul.is_none()
+                && nearest_def_r != ROSTER_IDX_NONE
+                && (shot_inp.release_foul
+                    || (self.decision_router.has_custom_referee_provider() && min_def_d < 1.85))
+            {
+                let view_conf = self.compute_referee_view_confidence(ox, oy);
+                let intensity = if shot_inp.release_foul {
+                    0.75
+                } else {
+                    (1.0 - (min_def_d / 1.85)).clamp(0.15, 0.70)
+                };
+                let gz_ev = super::referee_decision::GrayZoneContactEvent::new(
+                    self.state.sim_tick,
+                    &self.referee_profile,
+                    super::referee_decision::GrayZoneKind::ShootingContact,
+                    owner_r,
+                    nearest_def_r,
+                    intensity,
+                    view_conf,
+                    def_idx,
+                );
+                self.adjudicate_gray_zone(&gz_ev)
+                    == super::referee_decision::RefereeVerdict::ShootingFoul
+            } else {
+                shot_inp.release_foul
+            };
+
             let deferred_foul_call = if let Some(mut windup_foul) = windup_deferred_foul {
                 // 前摇期已判投篮犯规：分值在离手时确定，罚球数在飞行结算时确定。
                 windup_foul.call.points_if_made = shot_val;
                 windup_foul.call.ft_count = shot_val;
                 Some(windup_foul)
-            } else if shot_inp.release_foul {
+            } else if ref_release_foul {
                 Some(DeferredShotFoul {
                     call: RuleCallSnapshot {
                         rule_code: RuleCode::FOUL_SHOOTING,

@@ -628,6 +628,10 @@ impl SimulationEngine {
             p.help_target_valid = false;
             p.help_reaction_timer_ds = 0;
         }
+        self.wake_offball_actors_on_event(0, true);
+        self.wake_offball_actors_on_event(1, true);
+        self.wake_defense_actors_on_event(0, true);
+        self.wake_defense_actors_on_event(1, true);
     }
 
     pub(super) fn trigger_turnover_stoppage(

@@ -6071,7 +6071,29 @@ impl SimulationEngine {
                             d_cid,
                             RngPurpose::ContactAndFoulRoll,
                         )?;
-                        if u < p_shoot_foul {
+                        let in_gray_zone = self.decision_router.has_custom_referee_provider()
+                            || (p_shoot_foul > 0.04
+                                && u >= p_shoot_foul * 0.65
+                                && u <= p_shoot_foul * 1.35);
+                        let call_shoot_foul = if in_gray_zone {
+                            let view_conf = self.compute_referee_view_confidence(op.x_m, op.y_m);
+                            let intensity = (p_shoot_foul / 0.35).clamp(0.15, 0.95);
+                            let gz_ev = self::referee_decision::GrayZoneContactEvent::new(
+                                self.state.sim_tick,
+                                &self.referee_profile,
+                                self::referee_decision::GrayZoneKind::ShootingContact,
+                                or_idx,
+                                dr_idx,
+                                intensity,
+                                view_conf,
+                                def_idx,
+                            );
+                            self.adjudicate_gray_zone(&gz_ev)
+                                == self::referee_decision::RefereeVerdict::ShootingFoul
+                        } else {
+                            u < p_shoot_foul
+                        };
+                        if call_shoot_foul {
                             self.record_deferred_shooting_foul(
                                 off_idx,
                                 or_idx,
@@ -6106,7 +6128,30 @@ impl SimulationEngine {
                     RngPurpose::ContactAndFoulRoll,
                 )?;
                 let forced = self.debug_referee_override == Some(RefereeOverride::MovingScreen);
-                if u < p_ill || forced {
+                let screen_gray_zone = !forced
+                    && (self.decision_router.has_custom_referee_provider()
+                        || (u >= p_ill * 0.65 && u <= p_ill * 1.35));
+                let call_illegal_screen = if forced {
+                    true
+                } else if screen_gray_zone {
+                    let view_conf = self.compute_referee_view_confidence(op.x_m, op.y_m);
+                    let intensity = ((o_spd - 0.5) / 1.5).clamp(0.2, 0.95);
+                    let gz_ev = self::referee_decision::GrayZoneContactEvent::new(
+                        self.state.sim_tick,
+                        &self.referee_profile,
+                        self::referee_decision::GrayZoneKind::MovingScreen,
+                        or_idx,
+                        dr_idx,
+                        intensity,
+                        view_conf,
+                        off_idx,
+                    );
+                    self.adjudicate_gray_zone(&gz_ev)
+                        == self::referee_decision::RefereeVerdict::IllegalScreen
+                } else {
+                    u < p_ill
+                };
+                if call_illegal_screen {
                     if forced {
                         self.debug_referee_override = None;
                     }
@@ -7444,6 +7489,10 @@ impl SimulationEngine {
         self.state.ball.last_touched_by_slot = Some(pass.target_slot.raw());
         self.state.ball.last_passer_roster_idx = Some(pass_r);
         self.state.ball.last_pass_completed_tick = self.state.sim_tick;
+                    self.wake_offball_actors_on_event(0, true);
+                    self.wake_offball_actors_on_event(1, true);
+                    self.wake_defense_actors_on_event(0, true);
+                    self.wake_defense_actors_on_event(1, true);
         if recv_r != ROSTER_IDX_NONE {
             let (rx, ry, rz, r_oob) = {
                 let rp = &mut self.state.players[recv_r as usize];
@@ -8347,6 +8396,27 @@ impl SimulationEngine {
                     0.0,
                     0.0,
                 );
+            }
+        }
+        // L1 movement consumes committed L3 off-ball intent targets for free off-ball attackers
+        for p_pos in 0..5 {
+            if handler_pos_opt == Some(p_pos)
+                || engine_owned_slots[p_pos]
+                || is_screen_or_dho[p_pos]
+                || kinematic_plans.must_exit_paint[p_pos]
+            {
+                continue;
+            }
+            let rr = self.state.team_states[off_idx].active_lineup_slots[p_pos];
+            if rr == ROSTER_IDX_NONE {
+                continue;
+            }
+            if let (Some([ix, iy]), Some((ref mut tx, ref mut ty, _, _, _))) = (
+                self.offball_intent_target_xy(off_idx, rr),
+                kinematic_plans.plans[p_pos].as_mut(),
+            ) {
+                *tx = (*tx * 0.35 + ix * 0.65).clamp(-13.8, 13.8);
+                *ty = (*ty * 0.35 + iy * 0.65).clamp(-7.2, 7.2);
             }
         }
         self.separate_offensive_targets(
