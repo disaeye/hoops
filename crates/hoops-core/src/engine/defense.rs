@@ -262,7 +262,6 @@ impl SimulationEngine {
         let policy = self
             .policies
             .at::<decision::AssignMatchups>(observation.team.side);
-        let compatibility = policy.is_legacy();
         let previous = self.state.defense_plans[def_idx].matchups();
         let proposed = decision::decide_without_rng(
             policy,
@@ -271,9 +270,6 @@ impl SimulationEngine {
             &(),
             |_| Some(self.legacy_team_matchups(def_idx, lock)),
             |matchups| {
-                if compatibility {
-                    return true;
-                }
                 let mut seen = [false; 5];
                 for &slot in matchups {
                     let Some(assigned) = seen.get_mut(usize::from(slot)) else {
@@ -481,75 +477,70 @@ impl SimulationEngine {
                 .policies
                 .at::<decision::AdaptCoverage>(observation.team.side);
             let mut next = current;
-            if policy.is_legacy() {
-                // Compatibility updates the entire counter/cooldown state as one pure projection.
-                next = decision::legacy_projection(&(&observation, gp), |&(obs, gp)| {
-                    let mut state = obs.current;
-                    update_adaptive_coverage(
-                        &mut state,
-                        gp,
-                        obs.points_allowed,
-                        obs.opposing_three_point_threat,
-                    );
-                    state
-                });
+            next.n_possessions = next.n_possessions.saturating_add(1);
+            next.observed_points = next
+                .observed_points
+                .saturating_add(u32::from(points_allowed));
+            if current.cooldown_remaining > 0 {
+                next.cooldown_remaining -= 1;
             } else {
-                next.n_possessions = next.n_possessions.saturating_add(1);
-                next.observed_points = next
-                    .observed_points
-                    .saturating_add(u32::from(points_allowed));
-                if current.cooldown_remaining > 0 {
-                    next.cooldown_remaining -= 1;
-                } else {
-                    let mut candidates = Vec::new();
-                    candidates.push(current.active_coverage);
-                    for trigger in &gp.adaptation_triggers {
-                        let alternate = if !current.escalated
-                            && current.active_coverage == trigger.watch_coverage
-                        {
-                            Some(trigger.escalate_to_coverage)
-                        } else if current.escalated
-                            && current.active_coverage == trigger.escalate_to_coverage
-                        {
-                            Some(trigger.watch_coverage)
-                        } else {
-                            None
-                        };
-                        if let Some(value) = alternate.filter(|value| !candidates.contains(value)) {
-                            candidates.push(value);
-                        }
-                    }
-                    let proposed = decision::decide_without_rng(
-                        policy,
-                        &observation,
-                        &candidates,
-                        &(),
-                        |_| None,
-                        |value| candidates.contains(value),
-                    );
-                    if let Some(choice) = self
-                        .accept_policy::<decision::AdaptCoverage>(def_idx, proposed)
-                        .filter(|&value| value != current.active_coverage)
+                let mut candidates = Vec::new();
+                candidates.push(current.active_coverage);
+                for trigger in &gp.adaptation_triggers {
+                    let alternate = if !current.escalated
+                        && current.active_coverage == trigger.watch_coverage
                     {
-                        let gp = &self.defenses.0[self
-                            .defenses
-                            .index_of(&gameplan_id)
-                            .expect("gameplan was found")];
-                        if let Some(trigger) = gp.adaptation_triggers.iter().find(|trigger| {
-                            if current.escalated {
-                                current.active_coverage == trigger.escalate_to_coverage
-                                    && choice == trigger.watch_coverage
-                            } else {
-                                current.active_coverage == trigger.watch_coverage
-                                    && choice == trigger.escalate_to_coverage
-                            }
-                        }) {
-                            next.active_coverage = choice;
-                            next.escalated = !current.escalated;
-                            next.n_possessions = 0;
-                            next.observed_points = 0;
-                            next.cooldown_remaining = trigger.cooldown_possessions;
+                        Some(trigger.escalate_to_coverage)
+                    } else if current.escalated
+                        && current.active_coverage == trigger.escalate_to_coverage
+                    {
+                        Some(trigger.watch_coverage)
+                    } else {
+                        None
+                    };
+                    if let Some(value) = alternate.filter(|value| !candidates.contains(value)) {
+                        candidates.push(value);
+                    }
+                }
+                let proposed = decision::decide_without_rng(
+                    policy,
+                    &observation,
+                    &candidates,
+                    &(&observation, gp),
+                    |&(obs, gp)| {
+                        let mut probe = obs.current;
+                        update_adaptive_coverage(
+                            &mut probe,
+                            gp,
+                            obs.points_allowed,
+                            obs.opposing_three_point_threat,
+                        );
+                        Some(probe.active_coverage)
+                    },
+                    |value| candidates.contains(value),
+                );
+                if let Some(choice) = self
+                    .accept_policy::<decision::AdaptCoverage>(def_idx, proposed)
+                    .filter(|&value| value != current.active_coverage)
+                {
+                    let gp = &self.defenses.0[self
+                        .defenses
+                        .index_of(&gameplan_id)
+                        .expect("gameplan was found")];
+                    if let Some(trigger) = gp.adaptation_triggers.iter().find(|trigger| {
+                        if current.escalated {
+                            current.active_coverage == trigger.escalate_to_coverage
+                                && choice == trigger.watch_coverage
+                        } else {
+                            current.active_coverage == trigger.watch_coverage
+                                && choice == trigger.escalate_to_coverage
                         }
+                    }) {
+                        next.active_coverage = choice;
+                        next.escalated = !current.escalated;
+                        next.n_possessions = 0;
+                        next.observed_points = 0;
+                        next.cooldown_remaining = trigger.cooldown_possessions;
                     }
                 }
             }

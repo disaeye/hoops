@@ -122,11 +122,8 @@ impl SimulationEngine {
         let policy = self
             .policies
             .at::<decision::ReplaceDisqualified>(Self::policy_side(team_idx));
-        let compatibility = policy.is_legacy();
         let mut legal = [None; 15];
-        let candidate_count = if compatibility {
-            0
-        } else {
+        let candidate_count = {
             let unlocked = self.ruleset.roster.fiba_sub_clock_run_reentry_rule
                 && candidates().any(|r| {
                     self.state.players[r].fiba_sub_reentry_lock
@@ -172,7 +169,7 @@ impl SimulationEngine {
                     priority_tier: 0,
                 })
             },
-            |choice| compatibility || choices.contains(choice),
+            |choice| choices.contains(choice),
         );
         // Mandatory removal cannot be cancelled by a policy. If it abstains or
         // returns an illegal choice, the engine takes the first eligible option.
@@ -315,18 +312,12 @@ impl SimulationEngine {
                         }
                     }
                 }
-                let compatibility = self
-                    .policies
-                    .at::<decision::PlanRotation>(Self::policy_side(team_idx))
-                    .is_legacy();
-                if !compatibility {
-                    for out in self.state.team_states[team_idx].active_lineup_slots {
-                        if out != ROSTER_IDX_NONE
-                            && is_mandatory_out(&self.state.players[usize::from(out)])
-                            && !self.state.players[usize::from(out)].fouled_out_staying_on_court
-                        {
-                            self.replace_disqualified_player(side, out);
-                        }
+                for out in self.state.team_states[team_idx].active_lineup_slots {
+                    if out != ROSTER_IDX_NONE
+                        && is_mandatory_out(&self.state.players[usize::from(out)])
+                        && !self.state.players[usize::from(out)].fouled_out_staying_on_court
+                    {
+                        self.replace_disqualified_player(side, out);
                     }
                 }
                 let observation = self.rotation_observation(team_idx, upcoming_offense);
@@ -371,7 +362,7 @@ impl SimulationEngine {
                         }
                         Some(output)
                     },
-                    |output| compatibility || self.valid_voluntary_plan(side, output),
+                    |output| self.valid_voluntary_plan(side, output),
                 );
                 if let Some(planned) =
                     self.accept_policy::<decision::PlanRotation>(team_idx, proposed)

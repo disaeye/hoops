@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use hoops_core::decision::{
     DecisionPoint, DecisionPointId, MatchPolicies, OnBallAction, PersonalScope, PolicyRegistry,
-    StrictOffBall, StrictShotMotion, TeamSide, LEGACY_POLICY_ID,
+    StrictOffBall, StrictShotMotion, TeamSide, BUILTIN_POLICY_ID,
 };
 use hoops_core::perception::request::ContestIntent;
 use hoops_core::{tactics::CandidateAction, CompiledTeamSnapshot, MatchInitSpecV2};
@@ -182,7 +182,7 @@ impl PolicyProfile {
             }
         }
         let mut policies = MatchPolicies::new(registry);
-        let global = self.global_default.as_deref().unwrap_or(LEGACY_POLICY_ID);
+        let global = self.global_default.as_deref().unwrap_or(BUILTIN_POLICY_ID);
         compile_team(
             &mut policies,
             TeamSide::Home,

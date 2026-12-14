@@ -1368,15 +1368,11 @@ impl SimulationEngine {
                 score: [0; 2],
                 lineup: core::array::from_fn(|i| (i < team.players.len()).then_some(i as u8)),
             };
-            let candidates = if policy.is_legacy() {
-                Vec::new()
-            } else {
-                init_spec
-                    .playbooks
-                    .iter()
-                    .map(|play| play.play_id)
-                    .collect()
-            };
+            let candidates: Vec<_> = init_spec
+                .playbooks
+                .iter()
+                .map(|play| play.play_id)
+                .collect();
             let result = decision::decide_without_rng(
                 policy,
                 &observation,
@@ -1683,17 +1679,14 @@ impl SimulationEngine {
         let team = self.team_policy_observation(team_idx);
         let observation = decision::SetPieceSelectionObservation { team, reason };
         let policy = self.policies.at::<P>(team.side);
-        let compatibility = policy.is_legacy();
         let mut legal = [ROSTER_IDX_NONE; 5];
         let mut len = 0;
-        if !compatibility {
-            for r in self.state.team_states[team_idx].active_lineup_slots {
-                if r != ROSTER_IDX_NONE
-                    && !crate::rotation::is_mandatory_out(&self.state.players[usize::from(r)])
-                {
-                    legal[len] = r;
-                    len += 1;
-                }
+        for r in self.state.team_states[team_idx].active_lineup_slots {
+            if r != ROSTER_IDX_NONE
+                && !crate::rotation::is_mandatory_out(&self.state.players[usize::from(r)])
+            {
+                legal[len] = r;
+                len += 1;
             }
         }
         let legal = &legal[..len];
@@ -1703,7 +1696,7 @@ impl SimulationEngine {
             legal,
             &fallback,
             |value| Some(*value),
-            |value| compatibility || legal.contains(value),
+            |value| legal.contains(value) || *value == fallback,
         );
         self.accept_policy::<P>(team_idx, proposal)
             .or_else(|| {
@@ -3011,7 +3004,7 @@ impl SimulationEngine {
         const IDENTITY: [u8; 5] = [0, 1, 2, 3, 4];
         let team = self.team_policy_observation(team_idx);
         let policy = self.policies.at::<decision::SetPieceAlignment>(team.side);
-        if policy.is_legacy() {
+        if !policy.is_registered() {
             return IDENTITY;
         }
         let observation = decision::AlignmentObservation {
@@ -3078,7 +3071,7 @@ impl SimulationEngine {
         }
         let team = self.team_policy_observation(team_idx);
         let policy = self.policies.at::<decision::InboundRoles>(team.side);
-        if policy.is_legacy() {
+        if !policy.is_registered() {
             self.intent.inbound_roles = Some((inb.side, lineup, default));
             return slots(default);
         }
@@ -6575,7 +6568,6 @@ impl SimulationEngine {
         let node_id = self.state.play_phase_idx[off_idx];
         let elapsed = self.state.play_phase_elapsed_ds[off_idx];
         let observation = self.team_policy_observation(off_idx);
-        let policy = self.policies.at::<decision::AdvancePlay>(observation.side);
         let graph = self.active_play_graph(off_idx)?;
         let node = graph.nodes.iter().find(|node| node.node_id == node_id)?;
         let mut next = None;
@@ -6585,7 +6577,7 @@ impl SimulationEngine {
                 if next.is_none_or(|(priority, _)| edge.priority < priority) {
                     next = Some((edge.priority, edge.to_node));
                 }
-                if !policy.is_legacy() && !candidates.contains(&edge.to_node) {
+                if !candidates.contains(&edge.to_node) {
                     candidates.push(edge.to_node);
                 }
             }
@@ -6593,18 +6585,52 @@ impl SimulationEngine {
         let fallback = (elapsed >= node.max_duration_ds)
             .then_some(node.fallback_node)
             .flatten();
-        if !policy.is_legacy() && next.is_none() {
+        if next.is_none() {
             candidates.extend(fallback);
         }
-        let legacy_target = next.map(|(_, target)| target).or(fallback);
-        let compatibility = policy.is_legacy();
+        let default_target = next.map(|(_, target)| target).or(fallback);
+        if candidates.len() > 1
+            && self
+                .decision_router
+                .has_custom_provider(observation.side, crate::unified_decision::DecisionKind::OffBallDecision)
+        {
+            let legal: Vec<crate::unified_decision::LegalAction> = candidates
+                .iter()
+                .enumerate()
+                .map(|(i, target)| {
+                    let tid = format!("node_{}", target);
+                    let score = if Some(*target) == default_target { 1.0 } else { 0.5 - (i as f64) * 0.01 };
+                    crate::unified_decision::LegalAction {
+                        id: tid.clone(),
+                        label: tid,
+                        description: format!("Advance playbook graph to node {}", target),
+                        code_score: Some(score),
+                    }
+                })
+                .collect();
+            let mut rng = || 0.5;
+            if let Some(chosen_id) = self.invoke_unified_decision(
+                off_idx,
+                crate::unified_decision::DecisionKind::OffBallDecision,
+                None,
+                "Choose the next off-ball playbook branch node.",
+                legal,
+                std::collections::BTreeMap::new(),
+                &mut rng,
+            ) {
+                if let Some(&target) = candidates.iter().find(|t| format!("node_{}", t) == chosen_id) {
+                    return Some((target, false));
+                }
+            }
+        }
+        let policy = self.policies.at::<decision::AdvancePlay>(observation.side);
         let proposed = decision::decide_without_rng(
             policy,
             &observation,
             &candidates,
-            &legacy_target,
+            &default_target,
             |target| *target,
-            |target| compatibility || candidates.contains(target),
+            |target| candidates.contains(target),
         );
         self.accept_policy::<decision::AdvancePlay>(off_idx, proposed)
             .map(|target| (target, false))
@@ -7593,7 +7619,6 @@ impl SimulationEngine {
             let active = &active_off_snaps[..active_off_snap_count];
             let observation = self.team_policy_observation(off_idx);
             let policy = self.policies.at::<decision::AssignRoles>(observation.side);
-            let compatibility = policy.is_legacy();
             let memo = &mut self.role_binding_memo;
             let proposed = decision::decide_without_rng(
                 policy,
@@ -7602,12 +7627,11 @@ impl SimulationEngine {
                 &(playbook, active),
                 |&(play, players)| Some(memo.get_or_compute(play, players)),
                 |roles| {
-                    compatibility
-                        || decision::valid_role_assignment(
-                            roles,
-                            &observation.lineup,
-                            &playbook.role_priority,
-                        )
+                    decision::valid_role_assignment(
+                        roles,
+                        &observation.lineup,
+                        &playbook.role_priority,
+                    )
                 },
             );
             if let Some(roles) = self.accept_policy::<decision::AssignRoles>(off_idx, proposed) {
@@ -8651,17 +8675,13 @@ impl SimulationEngine {
                 }),
             };
             let policy = self.policies.at::<decision::AssignScreens>(team.side);
-            let compatibility = policy.is_legacy();
             let proposed = decision::decide_without_rng(
                 policy,
                 &observation,
                 &[],
                 &legacy,
-                |legacy| Some(*legacy),
+                |default_plan| Some(*default_plan),
                 |plan| {
-                    if compatibility {
-                        return true;
-                    }
                     let mut used = [false; 5];
                     if let Some(pair) = plan.on_ball {
                         if pair.0 == pair.1 || !eligible_on_ball.contains(&Some(pair)) {
@@ -8826,7 +8846,7 @@ impl SimulationEngine {
                             (player.x_m, player.y_m, None, 0.0, None, None)
                         } else {
                             let observation = self.player_policy_observation(off_idx, r);
-                            let bounds = self.geom.inbounds_nav_bounds(0.85);
+                            let bounds = self.geom.inbounds_nav_bounds(0.05);
                             let to_choice = |target: offense::OffenseKinematicTarget| {
                                 decision::MovementChoice {
                                     target_m: [target.x_m, target.y_m],
@@ -8873,7 +8893,6 @@ impl SimulationEngine {
                                     observation,
                                     self.player_policy_slot(observation.roster),
                                 );
-                                let legacy = policy.is_legacy();
                                 let result = decision::decide_without_rng(
                                     policy,
                                     &observation,
@@ -8882,9 +8901,13 @@ impl SimulationEngine {
                                     |_| {
                                         let target = legacy_target();
                                         handoff_error = target.handoff_error;
-                                        Some(to_choice(target))
+                                        let mut choice = to_choice(target);
+                                        let (cx, cy) = bounds.clamp(choice.target_m[0], choice.target_m[1]);
+                                        choice.target_m = [cx, cy];
+                                        choice.tempo = choice.tempo.clamp(0.0, 1.05);
+                                        Some(choice)
                                     },
-                                    |choice| legacy || validate(true, choice),
+                                    |choice| validate(true, choice),
                                 );
                                 Self::accept_policy_at::<decision::OnBallMovement>(
                                     &mut self.first_policy_rejection,
@@ -8897,7 +8920,6 @@ impl SimulationEngine {
                                     observation,
                                     self.player_policy_slot(observation.roster),
                                 );
-                                let legacy = policy.is_legacy();
                                 let result = decision::decide_without_rng(
                                     policy,
                                     &observation,
@@ -8906,9 +8928,13 @@ impl SimulationEngine {
                                     |_| {
                                         let target = legacy_target();
                                         handoff_error = target.handoff_error;
-                                        Some(to_choice(target))
+                                        let mut choice = to_choice(target);
+                                        let (cx, cy) = bounds.clamp(choice.target_m[0], choice.target_m[1]);
+                                        choice.target_m = [cx, cy];
+                                        choice.tempo = choice.tempo.clamp(0.0, 1.05);
+                                        Some(choice)
                                     },
-                                    |choice| legacy || validate(false, choice),
+                                    |choice| validate(false, choice),
                                 );
                                 Self::accept_policy_at::<decision::OffBallTarget>(
                                     &mut self.first_policy_rejection,
@@ -9012,7 +9038,6 @@ impl SimulationEngine {
                         observation,
                         self.player_policy_slot(observation.roster),
                     );
-                    let compatibility = policy.is_legacy();
                     let bounds = self.geom.inbounds_nav_bounds(0.55);
                     let proposal = decision::decide_without_rng(
                         policy,
@@ -9022,31 +9047,31 @@ impl SimulationEngine {
                         |_| {
                             let ((x, y, action, tempo), sprint) = legacy_target();
                             legacy_sprint.set(sprint);
+                            let (cx, cy) = bounds.clamp(x, y);
                             Some(decision::MovementChoice {
-                                target_m: [x, y],
+                                target_m: [cx, cy],
                                 action,
-                                tempo,
+                                tempo: tempo.clamp(0.0, 1.05),
                                 cut: None,
                             })
                         },
                         |movement| {
                             let [x, y] = movement.target_m;
-                            compatibility
-                                || (x.is_finite()
-                                    && y.is_finite()
-                                    && bounds.clamp(x, y) == (x, y)
-                                    && (0.0..=1.05).contains(&movement.tempo)
-                                    && movement.cut.is_none()
-                                    && movement.action.is_none_or(|action| {
-                                        matches!(
-                                            action,
-                                            PlayerActionState::Idle
-                                                | PlayerActionState::Jog
-                                                | PlayerActionState::Sprint
-                                                | PlayerActionState::DefSlide
-                                                | PlayerActionState::Closeout
-                                        )
-                                    }))
+                            x.is_finite()
+                                && y.is_finite()
+                                && bounds.clamp(x, y) == (x, y)
+                                && (0.0..=1.05).contains(&movement.tempo)
+                                && movement.cut.is_none()
+                                && movement.action.is_none_or(|action| {
+                                    matches!(
+                                        action,
+                                        PlayerActionState::Idle
+                                            | PlayerActionState::Jog
+                                            | PlayerActionState::Sprint
+                                            | PlayerActionState::DefSlide
+                                            | PlayerActionState::Closeout
+                                    )
+                                })
                         },
                     );
                     let movement = Self::accept_policy_at::<decision::DefenseTarget>(

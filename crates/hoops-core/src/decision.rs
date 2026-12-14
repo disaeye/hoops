@@ -17,7 +17,7 @@ use crate::{
     tactics::CandidateAction,
 };
 
-pub const LEGACY_POLICY_ID: &str = "heuristic_v1";
+pub const BUILTIN_POLICY_ID: &str = "heuristic_v1";
 
 /// A configuration slot may contain multiple independently typed call points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -712,15 +712,6 @@ pub(crate) fn sample_legacy_on_ball(
     )
 }
 
-/// A read-only compatibility view over the specific legacy inputs projected by
-/// the engine. Regular registered policies cannot name it in their callback.
-pub(crate) struct LegacyCompatView<'a, T> {
-    input: &'a T,
-}
-
-pub(crate) fn legacy_projection<T, O>(input: &T, choose: impl FnOnce(&T) -> O) -> O {
-    choose(LegacyCompatView { input }.input())
-}
 
 pub type PolicyOutcome<T> = Result<Option<T>, DecisionRandomError>;
 type Callback<P> = dyn for<'a, 'r> Fn(
@@ -783,7 +774,7 @@ impl PolicyRegistry {
             + 'static,
     {
         check_id(id)?;
-        if id == LEGACY_POLICY_ID {
+        if id == BUILTIN_POLICY_ID {
             return Err(PolicyReferenceError::ReservedId);
         }
         let points = self.by_name.entry(id.into()).or_default();
@@ -803,7 +794,7 @@ impl PolicyRegistry {
         notify: impl Fn(PolicyLifecycleNotice) + Send + Sync + 'static,
     ) -> Result<(), PolicyReferenceError> {
         self.validate_reference(id)?;
-        if id == LEGACY_POLICY_ID {
+        if id == BUILTIN_POLICY_ID {
             return Err(PolicyReferenceError::ReservedId);
         }
         if self.lifecycle.contains_key(id) {
@@ -815,7 +806,7 @@ impl PolicyRegistry {
 
     pub fn validate_reference(&self, id: &str) -> Result<(), PolicyReferenceError> {
         check_id(id)?;
-        if id == LEGACY_POLICY_ID || self.by_name.contains_key(id) {
+        if id == BUILTIN_POLICY_ID || self.by_name.contains_key(id) {
             Ok(())
         } else {
             Err(PolicyReferenceError::Unknown)
@@ -824,7 +815,7 @@ impl PolicyRegistry {
 
     fn validate_point(&self, id: &str, point: DecisionPointId) -> Result<(), PolicyReferenceError> {
         self.validate_reference(id)?;
-        if id == LEGACY_POLICY_ID {
+        if id == BUILTIN_POLICY_ID {
             return Ok(());
         }
         let points = &self.by_name[id];
@@ -841,8 +832,8 @@ impl PolicyRegistry {
         id: &str,
     ) -> Result<ResolvedPolicy<'_, P>, PolicyReferenceError> {
         check_id(id)?;
-        let kind = if id == LEGACY_POLICY_ID {
-            Binding::Legacy(PhantomData)
+        let kind = if id == BUILTIN_POLICY_ID {
+            Binding::Builtin(PhantomData)
         } else {
             let points = self.by_name.get(id).ok_or(PolicyReferenceError::Unknown)?;
             let policy = points
@@ -1055,7 +1046,7 @@ impl MatchPolicies {
         id: &str,
     ) -> Result<(), PolicyReferenceError> {
         self.registry.validate_point(id, point)?;
-        if id == LEGACY_POLICY_ID {
+        if id == BUILTIN_POLICY_ID {
             self.points.remove(&(side, point));
         } else {
             self.points.insert((side, point), id.into());
@@ -1108,7 +1099,7 @@ impl MatchPolicies {
         }
         self.points
             .get(&(side, point))
-            .map_or(LEGACY_POLICY_ID, String::as_str)
+            .map_or(BUILTIN_POLICY_ID, String::as_str)
     }
 
     pub(crate) fn at<P: DecisionPoint>(&self, side: TeamSide) -> ResolvedPolicy<'_, P> {
@@ -1200,7 +1191,7 @@ fn check_id(id: &str) -> Result<(), PolicyReferenceError> {
 }
 
 enum Binding<'a, P: DecisionPoint> {
-    Legacy(PhantomData<P>),
+    Builtin(PhantomData<P>),
     Registered(&'a Callback<P>),
 }
 pub struct ResolvedPolicy<'a, P: DecisionPoint> {
@@ -1226,8 +1217,8 @@ pub(crate) fn decide_without_rng<P: DecisionPoint, T>(
     policy: ResolvedPolicy<'_, P>,
     observation: &P::Observation,
     candidates: &[P::Output],
-    legacy_input: &T,
-    legacy: impl FnOnce(&T) -> Option<P::Output>,
+    builtin_input: &T,
+    builtin: impl FnOnce(&T) -> Option<P::Output>,
     validate: impl FnOnce(&P::Output) -> bool,
 ) -> Result<Option<P::Output>, DecisionError> {
     policy.decide(
@@ -1236,34 +1227,29 @@ pub(crate) fn decide_without_rng<P: DecisionPoint, T>(
             candidates,
         },
         &mut DecisionRng::unavailable(),
-        legacy_input,
-        |view, _| Ok(legacy(view.input())),
+        builtin_input,
+        |input, _| Ok(builtin(input)),
         validate,
     )
 }
 
 impl<P: DecisionPoint> ResolvedPolicy<'_, P> {
-    pub fn is_legacy(&self) -> bool {
-        matches!(self.kind, Binding::Legacy(_))
+    pub fn is_registered(&self) -> bool {
+        matches!(self.kind, Binding::Registered(_))
     }
 
-    /// The engine owns both the legacy projection and final validation. An
-    /// invalid proposal never falls back to another policy or commits state.
+    /// The engine owns both the builtin default provider and final legality validation.
+    /// An invalid proposal never commits illegal state.
     pub(crate) fn decide<T>(
         &self,
         request: DecisionRequest<'_, P>,
         rng: &mut DecisionRng<'_>,
-        legacy_input: &T,
-        legacy: impl FnOnce(LegacyCompatView<'_, T>, &mut DecisionRng<'_>) -> PolicyOutcome<P::Output>,
+        builtin_input: &T,
+        builtin: impl FnOnce(&T, &mut DecisionRng<'_>) -> PolicyOutcome<P::Output>,
         validate: impl FnOnce(&P::Output) -> bool,
     ) -> Result<Option<P::Output>, DecisionError> {
         let selected = match self.kind {
-            Binding::Legacy(_) => legacy(
-                LegacyCompatView {
-                    input: legacy_input,
-                },
-                rng,
-            ),
+            Binding::Builtin(_) => builtin(builtin_input, rng),
             Binding::Registered(policy) => policy(request, rng),
         }
         .map_err(DecisionError::Random)?;
@@ -1271,12 +1257,6 @@ impl<P: DecisionPoint> ResolvedPolicy<'_, P> {
             return Err(DecisionError::RejectedByEngine);
         }
         Ok(selected)
-    }
-}
-
-impl<T> LegacyCompatView<'_, T> {
-    pub(crate) fn input(&self) -> &T {
-        self.input
     }
 }
 
@@ -1441,7 +1421,7 @@ mod tests {
             Err(PolicyReferenceError::InvalidId)
         ));
         assert!(matches!(
-            registry.register::<OnBallAction, _>(LEGACY_POLICY_ID, |_, _| Ok(None)),
+            registry.register::<OnBallAction, _>(BUILTIN_POLICY_ID, |_, _| Ok(None)),
             Err(PolicyReferenceError::ReservedId)
         ));
         registry
@@ -1457,14 +1437,14 @@ mod tests {
             registry.resolve::<PassStyle>("scripted"),
             Err(PolicyReferenceError::IncompatiblePoint)
         ));
-        assert!(!registry
+        assert!(registry
             .resolve::<OnBallAction>("scripted")
             .unwrap()
-            .is_legacy());
-        assert!(registry
-            .resolve::<PassStyle>(LEGACY_POLICY_ID)
+            .is_registered());
+        assert!(!registry
+            .resolve::<PassStyle>(BUILTIN_POLICY_ID)
             .unwrap()
-            .is_legacy());
+            .is_registered());
     }
 
     #[test]
@@ -1496,14 +1476,14 @@ mod tests {
         );
         assert_eq!(
             registry
-                .resolve::<OnBallAction>(LEGACY_POLICY_ID)
+                .resolve::<OnBallAction>(BUILTIN_POLICY_ID)
                 .unwrap()
                 .decide(
                     request(),
                     &mut rng,
                     &17,
                     |legacy, _| {
-                        assert_eq!(*legacy.input(), 17);
+                        assert_eq!(*legacy, 17);
                         Ok(Some(CandidateAction::Hold))
                     },
                     validate,

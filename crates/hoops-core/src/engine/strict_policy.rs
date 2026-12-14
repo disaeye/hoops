@@ -54,14 +54,14 @@ impl SimulationEngine {
                 .and_then(|state| state.actors[usize::from(roster)].as_ref())
                 .and_then(|actor| actor.movement.active())
                 .is_some_and(|active| self.state.sim_tick < active.until_tick)
-                || !self
+                || self
                     .policies
                     .at_actor::<decision::StrictOffBall>(
                         Self::policy_side(team),
                         roster,
                         self.player_policy_slot(roster),
                     )
-                    .is_legacy())
+                    .is_registered())
     }
 
     /// Slots whose strict off-ball policy is asked. The committed holder is the
@@ -81,7 +81,7 @@ impl SimulationEngine {
             roster,
             self.player_policy_slot(roster),
         );
-        if policy.is_legacy() {
+        if !policy.is_registered() {
             return None;
         }
         let actor = self

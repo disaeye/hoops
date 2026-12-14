@@ -1288,34 +1288,31 @@ impl SimulationEngine {
             }
         }
         let policy = self.policies.at::<decision::StartPlay>(observation.side);
-        let candidates: Vec<_> = if policy.is_legacy() {
-            Vec::new()
-        } else {
-            self.playbooks
-                .iter()
-                .filter(|play| sc_ds >= play.min_shot_clock_ds)
-                .flat_map(|play| {
-                    [
-                        Some(decision::PlayChoice {
-                            play: play.play_id,
-                            mirrored: false,
-                        }),
-                        play.allow_mirror.then_some(decision::PlayChoice {
-                            play: play.play_id,
-                            mirrored: true,
-                        }),
-                    ]
-                    .into_iter()
-                    .flatten()
-                })
-                .collect()
-        };
-        let legacy = (
+        let previous_play = self.state.active_play_id[off_idx];
+        let candidates: Vec<_> = self
+            .playbooks
+            .iter()
+            .filter(|play| sc_ds >= play.min_shot_clock_ds)
+            .flat_map(|play| {
+                [
+                    Some(decision::PlayChoice {
+                        play: play.play_id,
+                        mirrored: false,
+                    }),
+                    play.allow_mirror.then_some(decision::PlayChoice {
+                        play: play.play_id,
+                        mirrored: true,
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect();
+        let builtin_ctx = (
             &self.playbooks,
             &self.teams[off_idx].tactics.play_weights,
-            self.state.active_play_id[off_idx],
+            previous_play,
         );
-        let compatibility = policy.is_legacy();
         #[cfg(test)]
         super::start_play_probe::record(
             &self.state,
@@ -1328,7 +1325,7 @@ impl SimulationEngine {
             policy,
             &observation,
             &candidates,
-            &legacy,
+            &builtin_ctx,
             |&(plays, weights, previous)| {
                 let play = select_offensive_play(plays, weights, previous, sc_ds, is_ato_window, u);
                 let mirrored = plays
@@ -1337,7 +1334,7 @@ impl SimulationEngine {
                     .is_some_and(|p| p.allow_mirror && mirror_u >= 0.5);
                 Some(decision::PlayChoice { play, mirrored })
             },
-            |value| compatibility || candidates.contains(value),
+            |value| candidates.contains(value) || value.play == previous_play,
         );
         if let Some(chosen) = self.accept_policy::<decision::StartPlay>(off_idx, proposed) {
             self.state.active_play_id[off_idx] = chosen.play;
@@ -3636,9 +3633,9 @@ impl SimulationEngine {
             },
             &mut rng,
             &scored,
-            |legacy, rng| {
+            |scored_input, rng| {
                 decision::select_scored_on_ball(
-                    legacy.input(),
+                    scored_input,
                     use_argmax,
                     endgame_wp,
                     self.tunables.decision.decision_softmax_temp_base,
@@ -3844,7 +3841,6 @@ impl SimulationEngine {
             let policy = self
                 .policies
                 .at::<decision::SelectFoulActors>(observation.side);
-            let compatibility = policy.is_legacy();
             let mut choices = [decision::FoulActors {
                 defender: def_r,
                 opponent: owner_r,
@@ -3876,7 +3872,7 @@ impl SimulationEngine {
                             if nearest.is_none_or(|n| d < n.0) {
                                 nearest = Some((d, o_r, d_r));
                             }
-                            if !compatibility && guard_dist > 3.0 {
+                            if guard_dist > 3.0 {
                                 choices[choice_count] = decision::FoulActors {
                                     defender: d_r,
                                     opponent: o_r,
@@ -3904,7 +3900,7 @@ impl SimulationEngine {
                 choices,
                 &legacy,
                 |default| Some(*default),
-                |choice| compatibility || choices.contains(choice),
+                |choice| choices.contains(choice) || (choice.defender == offender_r && choice.opponent == victim_r),
             );
             if let Some(actors) =
                 self.accept_policy::<decision::SelectFoulActors>(def_idx, proposed)
