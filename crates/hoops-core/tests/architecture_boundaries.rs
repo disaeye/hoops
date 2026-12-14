@@ -309,3 +309,161 @@ fn guard2_shot_lifecycle_and_pending_release_writes_stay_in_allowlist() {
 {violations}"
     );
 }
+
+#[test]
+fn guard3_hoops_core_is_deterministic_with_no_wall_clock_or_io() {
+    let mut files = Vec::new();
+    collect_rust_files(&src_dir(), &mut files);
+    let mut violations = String::new();
+    let forbidden = [
+        "std::time::SystemTime",
+        "std::time::Instant",
+        "rand::thread_rng",
+        "std::fs::",
+        "std::net::",
+    ];
+    for path in files {
+        let r = rel(&path);
+        if r.ends_with("_probe.rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        let prod_content = content.split("#[cfg(test)]").next().unwrap_or(&content);
+        for (i, line) in prod_content.lines().enumerate() {
+            if !code_line(line) {
+                continue;
+            }
+            for pat in forbidden {
+                if line.contains(pat) {
+                    violations.push_str(&format!("{}:{}: forbidden `{}`\n", r, i + 1, pat));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Guard 3 violated: non-deterministic or I/O API in hoops-core:\n{violations}"
+    );
+}
+
+#[test]
+fn guard4_frozen_wire_layout_and_counts() {
+    assert_eq!(hoops_core::EngineTunables::WIRE_V2, 2);
+    assert_eq!(hoops_core::EngineTunables::FIELD_COUNT, 117);
+    assert_eq!(hoops_core::EngineTunables::SCALAR_COUNT, 173);
+    assert_eq!(hoops_core::PUBLIC_FRAME_BYTES, 124);
+    assert_eq!(hoops_core::DEBUG_FRAME_BYTES, 118);
+    assert_eq!(hoops_core::SELF_COACH_SIDECAR_BYTES, 45);
+    assert_eq!(hoops_core::RuleCode::COUNT, 38);
+    assert_eq!(hoops_core::CommandRejectReason::COUNT, 28);
+    assert_eq!(hoops_core::CommandAbortReason::COUNT, 11);
+}
+
+#[test]
+fn guard5_no_legacy_decision_compat_symbols() {
+    let mut files = Vec::new();
+    collect_rust_files(&src_dir(), &mut files);
+    let mut violations = String::new();
+    let forbidden = [
+        "LegacyCompatView",
+        "Binding::Legacy",
+        ".is_legacy(",
+        "fn is_legacy(",
+        "legacy_projection",
+        "LEGACY_POLICY_ID",
+    ];
+    for path in files {
+        let r = rel(&path);
+        let content = fs::read_to_string(&path).unwrap();
+        for (i, line) in content.lines().enumerate() {
+            if !code_line(line) {
+                continue;
+            }
+            for pat in forbidden {
+                if line.contains(pat) {
+                    violations.push_str(&format!("{}:{}: forbidden `{}`\n", r, i + 1, pat));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Guard 5 violated: legacy decision compatibility symbol reintroduced:\n{violations}"
+    );
+}
+
+#[test]
+fn guard6_model_observation_strips_internal_heuristic_scores() {
+    let input = hoops_core::DecisionInput {
+        kind: hoops_core::DecisionKind::PlayCall,
+        instruction: "Pick play".to_string(),
+        observation: hoops_core::CourtObservation {
+            tick: 1,
+            quarter: 1,
+            game_clock_ds: 7200,
+            shot_clock_ds: Some(240),
+            home_score: 0,
+            away_score: 0,
+            side: hoops_core::decision::TeamSide::Home,
+            actor_roster_idx: None,
+            attack_direction: 1.0,
+            ball_xyz_m: [0.0, 0.0, 1.0],
+            active_play_id: None,
+            players: Vec::new(),
+            context: std::collections::BTreeMap::new(),
+        },
+        legal_actions: vec![hoops_core::LegalAction {
+            id: "a".to_string(),
+            label: "A".to_string(),
+            description: "Option A".to_string(),
+            code_score: Some(0.95),
+        }],
+    };
+    let sanitized = input.sanitized_for_model();
+    assert!(
+        sanitized.legal_actions.iter().all(|a| a.code_score.is_none()),
+        "Guard 6 violated: sanitized_for_model() leaked internal code_score"
+    );
+}
+
+#[test]
+fn guard7_decision_kind_exhaustive_roundtrip_and_router_isolation() {
+    use hoops_core::decision::TeamSide;
+    use hoops_core::{CodeDecisionProvider, DecisionKind, DecisionRouter};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    let mut names = BTreeSet::new();
+    for kind in DecisionKind::ALL {
+        let name = kind.as_str();
+        assert!(!name.is_empty(), "DecisionKind::as_str must be non-empty");
+        assert!(
+            names.insert(name),
+            "duplicate DecisionKind::as_str value: {name}"
+        );
+        assert_eq!(
+            DecisionKind::from_name(name),
+            Some(kind),
+            "DecisionKind::from_name failed to round-trip {name}"
+        );
+
+        let mut router = DecisionRouter::default();
+        let custom = Arc::new(CodeDecisionProvider::new(format!("custom_{name}"), 0.0, true));
+        router.set_scoped_provider(TeamSide::Home, kind, custom);
+        assert!(router.has_custom_provider(TeamSide::Home, kind));
+        assert!(!router.has_custom_provider(TeamSide::Away, kind));
+        assert_eq!(
+            router.provider_for(TeamSide::Home, kind).id(),
+            format!("custom_{name}")
+        );
+        for other in DecisionKind::ALL {
+            if other != kind {
+                assert!(
+                    !router.has_custom_provider(TeamSide::Home, other),
+                    "scoped provider for {name} leaked into {}",
+                    other.as_str()
+                );
+            }
+        }
+    }
+}
