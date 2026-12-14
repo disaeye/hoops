@@ -8140,7 +8140,8 @@ impl SimulationEngine {
                     }
                     let bit = 1u8 << p_pos;
                     if let Some(prev) = prev_osh {
-                        if (prev.active_mask & bit) != 0 && prev.hold_ticks[p_pos] < 15 {
+                        let max_hold = if handler_is_driving { 5 } else { 15 };
+                        if (prev.active_mask & bit) != 0 && prev.hold_ticks[p_pos] < max_hold {
                             let [lx, ly] = prev.target_xy_m[p_pos];
                             if libm::hypot(nx - lx, ny - ly) < 0.75 {
                                 kinematic_plans.plans[p_pos] =

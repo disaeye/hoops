@@ -214,6 +214,7 @@ struct HandlerEpvScoreContext<'a> {
     switch_iso_drive_bonus: f64,
     switch_iso_shot_bonus: f64,
     closeout_blowby: f64,
+    second_def_d: f64,
     shooter_snap: &'a CompiledPlayerSnapshot,
     def_snap: &'a CompiledPlayerSnapshot,
     epv_eval: &'a EpvEvaluator<'a>,
@@ -3442,6 +3443,7 @@ impl SimulationEngine {
                 switch_iso_drive_bonus,
                 switch_iso_shot_bonus,
                 closeout_blowby,
+                second_def_d,
                 shooter_snap,
                 def_snap,
                 epv_eval: &epv_eval,
@@ -4372,15 +4374,65 @@ impl SimulationEngine {
                                 v += 0.36;
                             }
                             // Drive-and-kick / Post kick-out to open 3PT shooter
+                            let target_is_three = self
+                                .geom
+                                .is_three_pointer(target_x, target_y, ctx.attack_dir);
                             if (is_active_drive || is_post_handler || paint_urgent)
                                 && target_c < 0.25
-                                && self
-                                    .geom
-                                    .is_three_pointer(target_x, target_y, ctx.attack_dir)
+                                && target_is_three
                             {
                                 v += 0.35;
                             } else if paint_urgent {
                                 v += 0.20;
+                            }
+                            if self.shot_kinematics.is_some() {
+                                // Phase J: Feed post/roll size-strength mismatch near the paint
+                                if target_r != ROSTER_IDX_NONE
+                                    && target_dist_rim <= 4.8
+                                    && target_c < 0.45
+                                {
+                                    let target_snap = ctx.off_team_eval[t_idx].1;
+                                    let mut best_td = f64::INFINITY;
+                                    let mut best_dr = ROSTER_IDX_NONE;
+                                    for &dr in &self.state.team_states[ctx.def_idx].active_lineup_slots
+                                    {
+                                        if dr == ROSTER_IDX_NONE {
+                                            continue;
+                                        }
+                                        let dp = &self.state.players[dr as usize];
+                                        let d = libm::hypot(target_x - dp.x_m, target_y - dp.y_m);
+                                        if d < best_td {
+                                            best_td = d;
+                                            best_dr = dr;
+                                        }
+                                    }
+                                    if best_dr != ROSTER_IDX_NONE {
+                                        let td_snap = &self.teams[ctx.def_idx].players
+                                            [usize::from(best_dr) % 15];
+                                        let mm = crate::tactics::assess_mismatch_advantage(
+                                            target_snap,
+                                            td_snap,
+                                            target_dist_rim,
+                                        );
+                                        if mm.post_seal_edge > 0.08 {
+                                            v += mm.post_seal_edge;
+                                        }
+                                    }
+                                }
+                                // Phase K: Finite-sight advantage-transfer ("one-more") pass on help collapse
+                                let help_collapsed = ctx.second_def_d < 2.7
+                                    || self.state.xout_timer_ds[ctx.def_idx] > 0
+                                    || (is_active_drive && ctx.dist_rim < 4.5);
+                                let handler_facing = self.state.players[usize::from(ctx.owner_r)].facing_rad;
+                                v += crate::tactics::assess_advantage_transfer_pass(
+                                    (ctx.ox, ctx.oy),
+                                    handler_facing,
+                                    ctx.shooter_snap.attributes[AttrIdx::PassVision],
+                                    (target_x, target_y),
+                                    target_c,
+                                    target_is_three,
+                                    help_collapsed,
+                                );
                             }
                         }
                         v
@@ -4455,7 +4507,28 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
-                    dv + ctx.switch_iso_drive_bonus + paint_drive_boost + closeout_drive_boost
+                    let mismatch_screen_boost = if self.shot_kinematics.is_some()
+                        && !ctx.in_backcourt_phase
+                        && corridor <= 2
+                    {
+                        let mm = crate::tactics::assess_mismatch_advantage(
+                            ctx.shooter_snap,
+                            ctx.def_snap,
+                            ctx.dist_rim,
+                        );
+                        let corner_turn = if (has_screen_advantage || screen_ready) && ctx.c_geom < 0.35 {
+                            0.10
+                        } else {
+                            0.0
+                        };
+                        mm.perimeter_drive_edge + corner_turn
+                    } else {
+                        0.0
+                    };
+                    dv + ctx.switch_iso_drive_bonus
+                        + paint_drive_boost
+                        + closeout_drive_boost
+                        + mismatch_screen_boost
                 }
                 CandidateAction::Pivot { .. } => {
                     ctx.epv_eval.epv_hold(0.004)
@@ -4528,12 +4601,29 @@ impl SimulationEngine {
                         * ((zone_weight - 0.2) * 2.0 + 0.5 - tendencies.pass_vs_shoot + 0.5
                             - tendencies.drive_vs_pullup)
                             .clamp(-1.0, 1.0);
+                    if self.shot_kinematics.is_some() {
+                        // Phase L: High ShotSelectionIq avoids heavily contested looks;
+                        // elite ThreePoint specialists press open 3PT windows.
+                        if iq > 0.75 {
+                            val -= 0.10 * ((iq - 0.75) / 0.25) * ctx.c_geom;
+                        }
+                        if ctx.is_three
+                            && ctx.c_geom < 0.22
+                            && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 85
+                        {
+                            val += 0.08;
+                        }
+                    }
                 }
                 CandidateAction::Drive { .. } => {
                     val += tendency_cap * (tendencies.drive_vs_pullup - 0.5)
                 }
                 CandidateAction::Pass { .. } => {
-                    val += tendency_cap * (tendencies.pass_vs_shoot - 0.5)
+                    val += tendency_cap * (tendencies.pass_vs_shoot - 0.5);
+                    if self.shot_kinematics.is_some() && !ctx.in_backcourt_phase {
+                        let pv = f64::from(ctx.shooter_snap.attributes[AttrIdx::PassVision]);
+                        val += 0.08 * ((pv - 70.0) / 29.0).clamp(-0.6, 1.0);
+                    }
                 }
                 _ => {}
             }

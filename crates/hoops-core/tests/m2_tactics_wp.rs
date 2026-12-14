@@ -2536,3 +2536,70 @@ fn phase_i_dynamic_contest_kinematics_distinguishes_five_defender_states() {
     assert!(retreating.contest_scale < stationary.contest_scale);
     assert!(retreating.contest_scale > back_turned.contest_scale);
 }
+
+
+#[test]
+fn phase_j_mismatch_assessment_distinguishes_perimeter_speed_and_post_size_edges() {
+    use hoops_core::tactics::assess_mismatch_advantage;
+
+    let spec = common::make_init_spec(42);
+    let mut fast_guard = spec.home_team.players[0].clone();
+    fast_guard.physical.height_cm = 188.0;
+    fast_guard.attributes[AttrIdx::TopSpeed] = 94;
+    fast_guard.attributes[AttrIdx::BallHandle] = 92;
+    fast_guard.attributes[AttrIdx::PerimeterDefense] = 92;
+    fast_guard.attributes[AttrIdx::Strength] = 62;
+    fast_guard.attributes[AttrIdx::InteriorDefense] = 58;
+
+    let mut slow_big = spec.away_team.players[4].clone();
+    slow_big.physical.height_cm = 213.0;
+    slow_big.attributes[AttrIdx::TopSpeed] = 66;
+    slow_big.attributes[AttrIdx::PerimeterDefense] = 60;
+    slow_big.attributes[AttrIdx::Strength] = 92;
+    slow_big.attributes[AttrIdx::InteriorDefense] = 88;
+
+    // Small-vs-big on perimeter -> strong perimeter drive edge, zero post edge
+    let perim_mm = assess_mismatch_advantage(&fast_guard, &slow_big, 6.5);
+    assert!(perim_mm.perimeter_drive_edge > 0.18);
+    assert_eq!(perim_mm.post_seal_edge, 0.0);
+
+    // Big-vs-small near paint -> strong post seal edge, zero perimeter edge
+    let post_mm = assess_mismatch_advantage(&slow_big, &fast_guard, 2.4);
+    assert!(post_mm.post_seal_edge > 0.20);
+    assert_eq!(post_mm.perimeter_drive_edge, 0.0);
+
+    // Even matchup -> zero mismatch edge
+    let even_mm = assess_mismatch_advantage(&fast_guard, &fast_guard, 6.5);
+    assert_eq!(even_mm.perimeter_drive_edge, 0.0);
+    assert_eq!(even_mm.post_seal_edge, 0.0);
+}
+
+#[test]
+fn phase_k_finite_sight_advantage_transfer_gates_by_facing_vision_and_help_collapse() {
+    use hoops_core::tactics::assess_advantage_transfer_pass;
+
+    let handler = (5.0, 0.0);
+    let front_corner = (10.0, 5.0); // ~+0.785 rad, directly inside facing=0 cone
+    let behind_weak = (0.0, -5.0); // ~-2.356 rad, behind facing=0 cone
+
+    // No help collapse -> zero transfer bonus
+    assert_eq!(
+        assess_advantage_transfer_pass(handler, 0.0, 95, front_corner, 0.10, true, false),
+        0.0
+    );
+
+    // Open front-cone 3PT target with help collapse -> high bonus, higher for elite PassVision
+    let elite_front =
+        assess_advantage_transfer_pass(handler, 0.0, 95, front_corner, 0.10, true, true);
+    let low_vis_front =
+        assess_advantage_transfer_pass(handler, 0.0, 45, front_corner, 0.10, true, true);
+    assert!(elite_front > low_vis_front && low_vis_front > 0.10);
+
+    // Behind-the-back target is sharply attenuated vs front-cone target
+    let low_vis_behind =
+        assess_advantage_transfer_pass(handler, 0.0, 45, behind_weak, 0.10, true, true);
+    assert!(
+        low_vis_behind < low_vis_front * 0.45,
+        "low-vision behind-back pass ({low_vis_behind}) must be sharply attenuated vs front ({low_vis_front})"
+    );
+}

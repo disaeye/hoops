@@ -2345,3 +2345,81 @@ mod help_triangle_tests {
         assert_eq!(full_help, hi);
     }
 }
+
+/// Phase J: Quantified speed/perimeter and size/post mismatch advantage between an
+/// offensive player and their primary defender.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MismatchAdvantage {
+    /// Speed & ball-handle blow-by edge on the perimeter (`0.0..=0.28`).
+    pub perimeter_drive_edge: f64,
+    /// Height & strength seal edge near the paint (`0.0..=0.28`).
+    pub post_seal_edge: f64,
+}
+
+/// Evaluates offensive-vs-defensive attribute/physical mismatch edge deterministically.
+#[inline]
+pub fn assess_mismatch_advantage(
+    off_snap: &CompiledPlayerSnapshot,
+    def_snap: &CompiledPlayerSnapshot,
+    dist_rim_m: f64,
+) -> MismatchAdvantage {
+    let perimeter_drive_edge = if dist_rim_m > 3.2 {
+        let speed_gap = f64::from(off_snap.attributes[AttrIdx::TopSpeed])
+            - f64::from(def_snap.attributes[AttrIdx::TopSpeed]);
+        let perim_gap = f64::from(off_snap.attributes[AttrIdx::BallHandle])
+            - f64::from(def_snap.attributes[AttrIdx::PerimeterDefense]);
+        (((speed_gap - 8.0).max(0.0) / 30.0) * 0.16
+            + ((perim_gap - 10.0).max(0.0) / 35.0) * 0.14)
+            .clamp(0.0, 0.28)
+    } else {
+        0.0
+    };
+    let post_seal_edge = if dist_rim_m <= 4.8 {
+        let height_gap_cm =
+            f64::from(off_snap.physical.height_cm) - f64::from(def_snap.physical.height_cm);
+        let strength_gap = f64::from(off_snap.attributes[AttrIdx::Strength])
+            - f64::from(def_snap.attributes[AttrIdx::InteriorDefense]);
+        (((height_gap_cm - 7.0).max(0.0) / 20.0) * 0.16
+            + ((strength_gap - 8.0).max(0.0) / 30.0) * 0.14)
+            .clamp(0.0, 0.28)
+    } else {
+        0.0
+    };
+    MismatchAdvantage {
+        perimeter_drive_edge,
+        post_seal_edge,
+    }
+}
+
+/// Phase K: Evaluates finite-sight advantage-transfer ("one-more" / drive-and-kick)
+/// pass value when help defense collapses, gated by the handler's facing cone and `PassVision`.
+#[inline]
+pub fn assess_advantage_transfer_pass(
+    handler_pos_xy: (f64, f64),
+    handler_facing_rad: f64,
+    handler_pass_vision: u8,
+    target_pos_xy: (f64, f64),
+    target_c_geom: f64,
+    target_is_three: bool,
+    help_collapsed: bool,
+) -> f64 {
+    if !help_collapsed || target_c_geom >= 0.28 {
+        return 0.0;
+    }
+    let dx = target_pos_xy.0 - handler_pos_xy.0;
+    let dy = target_pos_xy.1 - handler_pos_xy.1;
+    if libm::hypot(dx, dy) < 1.0e-6 {
+        return 0.0;
+    }
+    let angle_to_target = libm::atan2(dy, dx);
+    let sight_err = crate::physics::wrap_angle_pi(angle_to_target - handler_facing_rad).abs();
+    let vision_norm = (f64::from(handler_pass_vision) / 99.0).clamp(0.0, 1.0);
+    let half_cone = 1.45 + 0.75 * vision_norm;
+    let visibility = if sight_err <= half_cone {
+        1.0
+    } else {
+        (1.0 - (sight_err - half_cone) / 0.85).clamp(0.15, 1.0)
+    };
+    let base = if target_is_three { 0.24 } else { 0.16 };
+    base * (0.55 + 0.45 * vision_norm) * visibility
+}

@@ -742,6 +742,8 @@ impl SimulationEngine {
         self.state.game_clock_running = false;
         self.state.shot_clock_running = false;
         self.state.game_phase = GamePhase::WhistlePendingCommit;
+        self.state.offball_spacing_hysteresis = None;
+        self.state.screen_read_persistence = None;
         self.clear_pending_shot();
         self.state.ball.pass_ctx = None;
         self.state.ball.shot_ctx = None;

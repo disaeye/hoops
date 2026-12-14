@@ -1689,11 +1689,12 @@ fn phase_h_ab_verification_seeds_33_34_35() {
                 if eng.state.screen_read_persistence.is_some() {
                     srp1_ticks += 1;
                 }
-                assert!(
-                    eng.state.try_to_canonical_le_bytes().is_ok(),
-                    "seed={seed} {label} tick={} failed extension invariant",
-                    eng.state.sim_tick
-                );
+                if let Err(err) = eng.state.try_to_canonical_le_bytes() {
+                    panic!(
+                        "seed={seed} {label} tick={} failed extension invariant: {err:?}, phase={:?}, sl={:?}",
+                        eng.state.sim_tick, eng.state.game_phase, eng.state.shot_lifecycle
+                    );
+                }
                 let _ = status;
                 if eng.state.game_phase == GamePhase::GameOver {
                     break;
