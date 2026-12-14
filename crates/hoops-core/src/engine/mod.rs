@@ -8971,13 +8971,28 @@ impl SimulationEngine {
                 if hold_plant || is_grounded_shot_prep {
                     self.transient_target_xy[slot_idx] = (p.x_m, p.y_m);
                 }
-                if !airborne
+                let use_skc_ground_prep =
+                    is_grounded_shot_prep && self.shot_kinematics.is_some();
+                if let Some(skc) = self.shot_kinematics.as_ref().filter(|_| use_skc_ground_prep) {
+                    let pos_xy = (p.x_m, p.y_m);
+                    crate::physics::step_ground_prep_kinematics(
+                        &mut p.vx_m_s,
+                        &mut p.vy_m_s,
+                        &mut p.facing_rad,
+                        pos_xy,
+                        rim_xy,
+                        skc,
+                        0.1,
+                    );
+                } else if !airborne
                     && (is_gathered_handler || hold_plant || faking || is_grounded_shot_prep)
                 {
                     Self::brake_player(p, self.tunables.physics.shot_windup_params[4]);
                 }
                 let is_drive = is_handler && p_action == PlayerActionState::Drive && p_timer > 0;
-                let cap_spd = if is_gathered_handler || is_grounded_shot_prep {
+                let cap_spd = if use_skc_ground_prep {
+                    libm::hypot(p.vx_m_s, p.vy_m_s)
+                } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_drive {
                     max_spd * 0.99
@@ -9081,7 +9096,7 @@ impl SimulationEngine {
                 } else {
                     p.facing_rad
                 };
-                if !airborne {
+                if !airborne && !use_skc_ground_prep {
                     let turn_rate =
                         Self::turn_rate_for(&self.tunables.physics, snap, p.contact_recovery_ticks);
                     Self::turn_facing_toward(p, facing_target, turn_rate);

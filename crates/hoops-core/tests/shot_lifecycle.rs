@@ -1295,3 +1295,102 @@ fn shl2_payload_bytes_matching_tag_magic_do_not_trigger_false_duplicate_rejectio
         tag_as_u32
     );
 }
+
+#[test]
+fn wrap_angle_pi_and_ground_prep_kinematics_match_predictor() {
+    use hoops_core::physics::{
+        predict_ground_prep_takeoff, step_ground_prep_kinematics, wrap_angle_pi,
+    };
+    use hoops_core::ShotKinematicsConfigV1;
+
+    // 1. wrap_angle_pi boundary invariants
+    let pi = core::f64::consts::PI;
+    assert_eq!(wrap_angle_pi(-0.0).to_bits(), 0.0f64.to_bits());
+    assert_eq!(wrap_angle_pi(-pi), pi);
+    assert_eq!(wrap_angle_pi(pi), pi);
+    assert!((wrap_angle_pi(3.0 * pi) - pi).abs() < 1e-12);
+    assert!((wrap_angle_pi(-3.0 * pi) - pi).abs() < 1e-12);
+    assert!((wrap_angle_pi(0.5) - 0.5).abs() < 1e-12);
+
+    // 2. step_ground_prep_kinematics brakes speed and turns toward rim
+    let cfg = ShotKinematicsConfigV1::default();
+    let rim = (12.6, 0.0);
+    let mut vx = 0.0;
+    let mut vy = 4.0;
+    let mut facing = pi / 2.0; // facing +Y, rim is along +X (0 rad)
+    step_ground_prep_kinematics(&mut vx, &mut vy, &mut facing, (6.0, 0.0), rim, &cfg, 0.1);
+    assert!((vy - (4.0 - cfg.prep_brake_decel_m_s2 * 0.1)).abs() < 1e-12);
+    assert!((facing - (pi / 2.0 - cfg.prep_yaw_rate_rad_s * 0.1)).abs() < 1e-12);
+
+    // 3. predict_ground_prep_takeoff converges speed & facing error monotonically
+    let snap0 = predict_ground_prep_takeoff(6.0, 0.0, 0.0, 4.0, pi / 2.0, rim, 0, &cfg, 10);
+    let snap2 = predict_ground_prep_takeoff(6.0, 0.0, 0.0, 4.0, pi / 2.0, rim, 2, &cfg, 12);
+    assert!(snap2.horiz_speed_m_s < snap0.horiz_speed_m_s);
+    assert!(snap2.facing_err_rad < snap0.facing_err_rad);
+    assert_eq!(snap2.takeoff_tick, 12);
+}
+
+#[test]
+fn ground_prep_kinematics_zero_drift_when_none_and_brakes_when_enabled() {
+    use hoops_core::ShotKinematicsConfigV1;
+
+    // Build a genuine GroundPrep fixture via controlled_shot_fixture (windup=3 -> GroundPrep on tick 100,
+    // GroundPrep kinematics on tick 101, AirRise on tick 102).
+    let (spec_none, mut eng_none_a, mut sink_none_a) =
+        controlled_shot_fixture(3031, 3, DribbleStatus::Dribbling, false);
+    let (_, mut eng_none_b, mut sink_none_b) =
+        controlled_shot_fixture(3031, 3, DribbleStatus::Dribbling, false);
+    let (_, mut eng_some, mut sink_some) =
+        controlled_shot_fixture(3031, 3, DribbleStatus::Dribbling, false);
+    eng_some.shot_kinematics = Some(ShotKinematicsConfigV1 {
+        prep_brake_decel_m_s2: 18.0,
+        prep_yaw_rate_rad_s: 12.0,
+        ..ShotKinematicsConfigV1::default()
+    });
+    let _ = spec_none;
+    let shooter = usize::from(eng_none_a.state.team_states[0].active_lineup_slots[0]);
+
+    // Tick 100: enters GroundPrep
+    let _ = eng_none_a.step(&mut sink_none_a);
+    let _ = eng_none_b.step(&mut sink_none_b);
+    let _ = eng_some.step(&mut sink_some);
+    assert_eq!(eng_none_a.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+    assert_eq!(eng_some.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+
+    // Inject identical lateral velocity & sideways facing right before GroundPrep tick 101
+    for eng in [&mut eng_none_a, &mut eng_none_b, &mut eng_some] {
+        let p = &mut eng.state.players[shooter];
+        p.vx_m_s = 0.0;
+        p.vy_m_s = 4.5;
+        p.facing_rad = core::f64::consts::FRAC_PI_2;
+    }
+
+    // Tick 101: executes GroundPrep kinematics
+    let _ = eng_none_a.step(&mut sink_none_a);
+    let _ = eng_none_b.step(&mut sink_none_b);
+    let _ = eng_some.step(&mut sink_some);
+
+    assert_eq!(
+        compute_state_hash(&eng_none_a.state),
+        compute_state_hash(&eng_none_b.state),
+        "shot_kinematics == None must remain deterministic with zero drift"
+    );
+    let spd_none = libm::hypot(
+        eng_none_a.state.players[shooter].vx_m_s,
+        eng_none_a.state.players[shooter].vy_m_s,
+    );
+    let spd_some = libm::hypot(
+        eng_some.state.players[shooter].vx_m_s,
+        eng_some.state.players[shooter].vy_m_s,
+    );
+    assert!(
+        (spd_some - 2.7).abs() < 1e-6,
+        "18.0 m/s^2 over 0.1s from 4.5 m/s must yield exact 2.7 m/s (unclamped by separation), got {spd_some:.6}"
+    );
+    assert!(
+        (eng_some.state.players[shooter].facing_rad - (core::f64::consts::FRAC_PI_2 - 1.2)).abs() < 1e-6,
+        "12.0 rad/s yaw rate over 0.1s must rotate facing by 1.2 rad toward rim, got {}",
+        eng_some.state.players[shooter].facing_rad
+    );
+    let _ = spd_none;
+}

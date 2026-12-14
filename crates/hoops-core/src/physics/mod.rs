@@ -1436,3 +1436,102 @@ mod frontcourt_control_tests {
         ));
     }
 }
+
+/// Canonical angle normalization: caller must ensure `angle.is_finite()`.
+/// Output is strictly in `(-PI, PI]`, normalizing `-0.0 -> 0.0` and `-PI -> +PI`.
+#[inline]
+pub fn wrap_angle_pi(angle: f64) -> f64 {
+    let mut a = libm::remainder(angle, 2.0 * core::f64::consts::PI);
+    if a <= -core::f64::consts::PI {
+        a += 2.0 * core::f64::consts::PI;
+    }
+    if a > core::f64::consts::PI {
+        a -= 2.0 * core::f64::consts::PI;
+    }
+    if a == -0.0 {
+        a = 0.0;
+    }
+    if a == -core::f64::consts::PI {
+        a = core::f64::consts::PI;
+    }
+    a
+}
+
+/// Advance one deterministic `dt_s` step of `GroundPrep` horizontal braking and rim-facing yaw alignment.
+#[inline]
+pub fn step_ground_prep_kinematics(
+    vx_m_s: &mut f64,
+    vy_m_s: &mut f64,
+    facing_rad: &mut f64,
+    pos_xy: (f64, f64),
+    rim_xy: (f64, f64),
+    cfg: &crate::ShotKinematicsConfigV1,
+    dt_s: f64,
+) {
+    let speed = libm::hypot(*vx_m_s, *vy_m_s);
+    let dv = cfg.prep_brake_decel_m_s2 * dt_s;
+    if speed <= dv || speed <= 1.0e-12 {
+        *vx_m_s = 0.0;
+        *vy_m_s = 0.0;
+    } else {
+        let scale = (speed - dv) / speed;
+        *vx_m_s *= scale;
+        *vy_m_s *= scale;
+    }
+
+    let rim_dx = rim_xy.0 - pos_xy.0;
+    let rim_dy = rim_xy.1 - pos_xy.1;
+    if libm::hypot(rim_dx, rim_dy) > 1.0e-9 {
+        let target = libm::atan2(rim_dy, rim_dx);
+        let delta = wrap_angle_pi(target - *facing_rad);
+        let max_step = cfg.prep_yaw_rate_rad_s * dt_s;
+        let step = delta.clamp(-max_step, max_step);
+        *facing_rad = wrap_angle_pi(*facing_rad + step);
+    }
+}
+
+/// Deterministic open-court lookahead predictor for `TakeoffKinematicsSnapshot` after `prep_ticks`
+/// of `GroundPrep` braking and yaw alignment.
+#[allow(clippy::too_many_arguments)]
+pub fn predict_ground_prep_takeoff(
+    mut x_m: f64,
+    mut y_m: f64,
+    mut vx_m_s: f64,
+    mut vy_m_s: f64,
+    mut facing_rad: f64,
+    rim_xy: (f64, f64),
+    prep_ticks: u8,
+    cfg: &crate::ShotKinematicsConfigV1,
+    takeoff_tick: u32,
+) -> crate::TakeoffKinematicsSnapshot {
+    const DT_S: f64 = 0.1;
+    for _ in 0..prep_ticks {
+        step_ground_prep_kinematics(
+            &mut vx_m_s,
+            &mut vy_m_s,
+            &mut facing_rad,
+            (x_m, y_m),
+            rim_xy,
+            cfg,
+            DT_S,
+        );
+        x_m += vx_m_s * DT_S;
+        y_m += vy_m_s * DT_S;
+    }
+    let horiz_speed_m_s = libm::hypot(vx_m_s, vy_m_s);
+    let rim_dx = rim_xy.0 - x_m;
+    let rim_dy = rim_xy.1 - y_m;
+    let facing_err_rad = if libm::hypot(rim_dx, rim_dy) > 1.0e-9 {
+        let rim_angle = libm::atan2(rim_dy, rim_dx);
+        wrap_angle_pi(rim_angle - facing_rad)
+            .abs()
+            .min(core::f64::consts::PI)
+    } else {
+        0.0
+    };
+    crate::TakeoffKinematicsSnapshot {
+        horiz_speed_m_s,
+        facing_err_rad,
+        takeoff_tick,
+    }
+}
