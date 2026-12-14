@@ -204,6 +204,9 @@ struct HandlerEpvScoreContext<'a> {
     pass_age: u32,
     last_passer_opt: Option<u8>,
     is_catch_and_shoot: bool,
+    form: ShotForm,
+    assist_quality: f64,
+    clutch: bool,
     handler_feet_ticks: u16,
     observed_coverage: Option<PnrCoverageKind>,
     follow_play_target: Option<FollowPlayTarget>,
@@ -3308,6 +3311,7 @@ impl SimulationEngine {
             badges: &self.badges,
             shot_clock_ds: self.state.shot_clock_ds,
             attack_dir,
+            shot_kinematics: self.shot_kinematics.as_ref(),
         };
 
         let (switch_iso_drive_bonus, switch_iso_shot_bonus) = if switch_iso_active {
@@ -3369,6 +3373,9 @@ impl SimulationEngine {
                 pass_age,
                 last_passer_opt,
                 is_catch_and_shoot,
+                form,
+                assist_quality,
+                clutch: endgame_wp,
                 handler_feet_ticks,
                 observed_coverage,
                 follow_play_target,
@@ -4028,9 +4035,8 @@ impl SimulationEngine {
         for &act in legal {
             let mut val = match act {
                 CandidateAction::Shoot => {
-                    let base = ctx.epv_eval.epv_shoot_at(
-                        ctx.shooter_snap,
-                        EpvShotContext {
+                    let base = if self.shot_kinematics.is_some() {
+                        let shoot_ctx = EpvShotContext {
                             x_m: ctx.ox,
                             y_m: ctx.oy,
                             c_geom: ctx.c_geom,
@@ -4039,11 +4045,42 @@ impl SimulationEngine {
                             ),
                             def_block: f64::from(ctx.def_snap.attributes[AttrIdx::Block]),
                             fatigue_pen: ctx.fat_pen,
-                            rhythm: self.state.players[ctx.owner_r as usize].rhythm_score,
+                            rhythm: self.state.players[ctx.owner_r as usize].rhythm_score
+                                + self.state.team_states[ctx.off_idx].team_momentum * 0.25,
                             p_orb: 0.24,
                             p_orb_ft: 0.14,
-                        },
-                    );
+                        };
+                        let shoot_inputs = ctx.epv_eval.build_current_handler_shot_inputs(
+                            ctx.shooter_snap,
+                            shoot_ctx,
+                            ctx.is_catch_and_shoot,
+                            Some(ctx.form),
+                            ctx.assist_quality,
+                            ctx.clutch,
+                        );
+                        ctx.epv_eval.epv_shoot_with_inputs(
+                            ctx.shooter_snap,
+                            shoot_inputs,
+                            shoot_ctx,
+                        )
+                    } else {
+                        ctx.epv_eval.epv_shoot_at(
+                            ctx.shooter_snap,
+                            EpvShotContext {
+                                x_m: ctx.ox,
+                                y_m: ctx.oy,
+                                c_geom: ctx.c_geom,
+                                def_interior: f64::from(
+                                    ctx.def_snap.attributes[AttrIdx::InteriorDefense],
+                                ),
+                                def_block: f64::from(ctx.def_snap.attributes[AttrIdx::Block]),
+                                fatigue_pen: ctx.fat_pen,
+                                rhythm: self.state.players[ctx.owner_r as usize].rhythm_score,
+                                p_orb: 0.24,
+                                p_orb_ft: 0.14,
+                            },
+                        )
+                    };
                     let urgent = self.state.shot_clock_ds.map_or(0.0, |sc| {
                         if sc <= 50 {
                             1.20 * (1.0 - (sc as f64) / 50.0) + 0.22

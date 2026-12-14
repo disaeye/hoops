@@ -265,6 +265,7 @@ fn test_m2_footwork_action_mask_and_2ply_epv() {
         badges: &badges,
         shot_clock_ds: Some(180),
         attack_dir: 1.0,
+        shot_kinematics: None,
     };
     let d0_drive = eval.epv_drive(0, 0, 0, &team, &|_x, _y| 0.4);
     let d2_pass = eval.epv_pass(0, 1, 2, &team, &|_x, y| if y > 5.0 { 0.05 } else { 0.7 });
@@ -2437,4 +2438,52 @@ fn pump_fake_legality_and_value_are_separated() {
         );
         previous = gain;
     }
+}
+
+#[test]
+fn epv_shot_input_builders_distinguish_handler_drive_finish_and_projected_catch() {
+    use hoops_core::tactics::EpvShotContext;
+    let rules = RuleSet::nba_default();
+    let geom = CourtGeometry::from_rules(&rules.court);
+    let tunables = EngineTunables::default();
+    let badges = make_badges();
+    let shooter = make_player("shooter", 0, false, 88, 90);
+    let eval = EpvEvaluator {
+        geom: &geom,
+        tunables: &tunables,
+        badges: &badges,
+        shot_clock_ds: Some(140),
+        attack_dir: 1.0,
+        shot_kinematics: None,
+    };
+    let ctx = EpvShotContext {
+        x_m: 6.5,
+        y_m: 3.0,
+        c_geom: 0.25,
+        def_interior: 72.0,
+        def_block: 68.0,
+        fatigue_pen: 0.05,
+        rhythm: 0.0,
+        p_orb: 0.24,
+        p_orb_ft: 0.14,
+    };
+
+    let handler_off_dribble =
+        eval.build_current_handler_shot_inputs(&shooter, ctx, false, None, 0.0, false);
+    let handler_catch =
+        eval.build_current_handler_shot_inputs(&shooter, ctx, true, None, 0.25, false);
+    let drive_finish = eval.build_drive_finish_shot_inputs(&shooter, ctx);
+    let projected_catch = eval.build_projected_catch_shot_inputs(&shooter, ctx);
+
+    assert!(!handler_off_dribble.is_catch_and_shoot);
+    assert!(handler_catch.is_catch_and_shoot);
+    assert!(!drive_finish.is_catch_and_shoot);
+    assert!(projected_catch.is_catch_and_shoot);
+
+    let epv_off_dribble = eval.epv_shoot_with_inputs(&shooter, handler_off_dribble, ctx);
+    let epv_catch = eval.epv_shoot_with_inputs(&shooter, handler_catch, ctx);
+    assert!(
+        epv_catch > epv_off_dribble,
+        "catch-and-shoot with assist quality ({epv_catch}) should exceed off-the-dribble pullup ({epv_off_dribble})"
+    );
 }

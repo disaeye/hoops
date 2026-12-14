@@ -1408,6 +1408,7 @@ pub struct EpvEvaluator<'a> {
     pub badges: &'a [BadgeDef],
     pub shot_clock_ds: Option<u16>,
     pub attack_dir: f64,
+    pub shot_kinematics: Option<&'a crate::ShotKinematicsConfigV1>,
 }
 
 /// Per-candidate shot evaluation context for [`EpvEvaluator::epv_shoot_at`].
@@ -1429,70 +1430,104 @@ impl<'a> EpvEvaluator<'a> {
         (n_ft as f64) * p_ft + (1.0 - p_ft) * p_orb_ft * self.tunables.decision.epv_putback
     }
 
-    pub fn epv_shoot_at(&self, shooter: &CompiledPlayerSnapshot, ctx: EpvShotContext) -> f64 {
-        let EpvShotContext {
-            x_m,
-            y_m,
-            c_geom,
-            def_interior,
-            def_block,
-            fatigue_pen,
-            rhythm,
-            p_orb,
-            p_orb_ft,
-        } = ctx;
-        let zone = self.geom.shot_zone(x_m, y_m, self.attack_dir);
-        let is_three = self.geom.is_three_pointer(x_m, y_m, self.attack_dir);
-        let dist = self.geom.dist_to_rim(x_m, y_m, self.attack_dir);
+    /// Build [`ShotEvalInputs`] for the current ball handler's immediate shot decision.
+    /// Aligns decision-side `is_catch_and_shoot`, `form`, `assist_quality`, and `clutch`
+    /// with resolution-side `release_field_goal` semantics.
+    pub fn build_current_handler_shot_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        ctx: EpvShotContext,
+        is_catch_and_shoot: bool,
+        form_override: Option<crate::resolve::ShotForm>,
+        assist_quality: f64,
+        clutch: bool,
+    ) -> ShotEvalInputs {
+        let zone = self.geom.shot_zone(ctx.x_m, ctx.y_m, self.attack_dir);
+        let is_three = self.geom.is_three_pointer(ctx.x_m, ctx.y_m, self.attack_dir);
+        let dist = self.geom.dist_to_rim(ctx.x_m, ctx.y_m, self.attack_dir);
+        let form = form_override.unwrap_or_else(|| shot_form_at(shooter, dist));
+        ShotEvalInputs {
+            form,
+            weak_hand_finish: weak_hand_finish(
+                shooter.physical.dominant_hand,
+                ctx.y_m,
+                self.attack_dir,
+            ),
+            clutch,
+            assist_quality,
+            zone,
+            is_three,
+            dist_to_rim_m: dist,
+            is_catch_and_shoot,
+            c_geom: ctx.c_geom,
+            backboard_angle_factor: if form == crate::resolve::ShotForm::Dunk {
+                0.0
+            } else {
+                self.geom
+                    .backboard_angle_factor(ctx.x_m, ctx.y_m, self.attack_dir, is_three)
+            },
+            fatigue_penalty: ctx.fatigue_pen,
+            rhythm_score: ctx.rhythm,
+            release_foul: false,
+        }
+    }
+
+    /// Build [`ShotEvalInputs`] for a projected off-the-dribble drive finish (`is_catch_and_shoot: false`).
+    pub fn build_drive_finish_shot_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        ctx: EpvShotContext,
+    ) -> ShotEvalInputs {
+        self.build_current_handler_shot_inputs(shooter, ctx, false, None, 0.0, false)
+    }
+
+    /// Build [`ShotEvalInputs`] for a projected catch-and-shoot attempt after a pass (`is_catch_and_shoot: true`).
+    pub fn build_projected_catch_shot_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        ctx: EpvShotContext,
+    ) -> ShotEvalInputs {
+        self.build_current_handler_shot_inputs(shooter, ctx, true, None, 0.0, false)
+    }
+
+    pub fn epv_shoot_with_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        inputs: ShotEvalInputs,
+        ctx: EpvShotContext,
+    ) -> f64 {
+        let is_three = inputs.is_three;
         let probs = compute_shot_probabilities(
             shooter,
             self.tunables,
             self.badges,
-            ShotEvalInputs {
-                form: shot_form_at(shooter, dist),
-                weak_hand_finish: weak_hand_finish(
-                    shooter.physical.dominant_hand,
-                    y_m,
-                    self.attack_dir,
-                ),
-                clutch: false,
-                assist_quality: 0.0,
-                zone,
-                is_three,
-                dist_to_rim_m: dist,
-                is_catch_and_shoot: true,
-                c_geom,
-                backboard_angle_factor: self.geom.backboard_angle_factor(
-                    x_m,
-                    y_m,
-                    self.attack_dir,
-                    is_three,
-                ),
-                fatigue_penalty: fatigue_pen,
-                rhythm_score: rhythm,
-                release_foul: false,
-            },
-            def_interior,
-            def_block,
+            inputs,
+            ctx.def_interior,
+            ctx.def_block,
         );
         let v_pts = if is_three { 3.0 } else { 2.0 };
         let p_ft = (0.50 + 0.42 * (shooter.attributes[AttrIdx::FreeThrow] as f64 / 99.0))
             .clamp(0.45, 0.95);
-        let e_ft_1 = self.epv_ft(p_ft, p_orb_ft, 1);
-        let e_ft_v = self.epv_ft(p_ft, p_orb_ft, if is_three { 3 } else { 2 });
+        let e_ft_1 = self.epv_ft(p_ft, ctx.p_orb_ft, 1);
+        let e_ft_v = self.epv_ft(p_ft, ctx.p_orb_ft, if is_three { 3 } else { 2 });
 
         let base_epv = probs.p_clean_make * v_pts
             + probs.p_and1 * (v_pts + e_ft_1)
             + probs.p_foul_miss * e_ft_v
-            + probs.p_clean_miss * p_orb * self.tunables.decision.epv_putback
+            + probs.p_clean_miss * ctx.p_orb * self.tunables.decision.epv_putback
             - probs.p_blk_tov * self.tunables.decision.epv_opp_transition;
 
         // Suppress unrealistic backcourt heaves unless end-of-clock desperation (<= 2.5s)
-        if (x_m * self.attack_dir) < -0.5 && self.shot_clock_ds.is_none_or(|sc| sc > 25) {
+        if (ctx.x_m * self.attack_dir) < -0.5 && self.shot_clock_ds.is_none_or(|sc| sc > 25) {
             base_epv * 0.12
         } else {
             base_epv
         }
+    }
+
+    pub fn epv_shoot_at(&self, shooter: &CompiledPlayerSnapshot, ctx: EpvShotContext) -> f64 {
+        let inputs = self.build_projected_catch_shot_inputs(shooter, ctx);
+        self.epv_shoot_with_inputs(shooter, inputs, ctx)
     }
 
     pub fn epv_drive_with_cached_best_pass(
@@ -1531,20 +1566,23 @@ impl<'a> EpvEvaluator<'a> {
         let p_survive = (1.0 - p_steal_drive) * (1.0 - p_charge_cond);
 
         let c_end = def_c_geom_fn(end_x, end_y);
-        let shoot_val = self.epv_shoot_at(
-            h_snap,
-            EpvShotContext {
-                x_m: end_x,
-                y_m: end_y,
-                c_geom: c_end,
-                def_interior: 72.0,
-                def_block: 68.0,
-                fatigue_pen: 0.0,
-                rhythm: 0.0,
-                p_orb: 0.25,
-                p_orb_ft: 0.14,
-            },
-        ) * dist_factor;
+        let drive_shot_ctx = EpvShotContext {
+            x_m: end_x,
+            y_m: end_y,
+            c_geom: c_end,
+            def_interior: 72.0,
+            def_block: 68.0,
+            fatigue_pen: 0.0,
+            rhythm: 0.0,
+            p_orb: 0.25,
+            p_orb_ft: 0.14,
+        };
+        let drive_inputs = if self.shot_kinematics.is_some() {
+            self.build_drive_finish_shot_inputs(h_snap, drive_shot_ctx)
+        } else {
+            self.build_projected_catch_shot_inputs(h_snap, drive_shot_ctx)
+        };
+        let shoot_val = self.epv_shoot_with_inputs(h_snap, drive_inputs, drive_shot_ctx) * dist_factor;
 
         if d == 0 {
             return p_survive * shoot_val
@@ -1611,20 +1649,19 @@ impl<'a> EpvEvaluator<'a> {
             compute_pass_intercept_prob(p_snap, t_snap, def_dist_est, reach_eff, self.tunables);
         let d_rem = d - 1;
         let c_t = def_c_geom_fn(tx, ty);
-        let shoot_t = self.epv_shoot_at(
-            t_snap,
-            EpvShotContext {
-                x_m: tx,
-                y_m: ty,
-                c_geom: c_t,
-                def_interior: 70.0,
-                def_block: 65.0,
-                fatigue_pen: 0.0,
-                rhythm: 0.0,
-                p_orb: 0.24,
-                p_orb_ft: 0.14,
-            },
-        );
+        let catch_ctx = EpvShotContext {
+            x_m: tx,
+            y_m: ty,
+            c_geom: c_t,
+            def_interior: 70.0,
+            def_block: 65.0,
+            fatigue_pen: 0.0,
+            rhythm: 0.0,
+            p_orb: 0.24,
+            p_orb_ft: 0.14,
+        };
+        let catch_inputs = self.build_projected_catch_shot_inputs(t_snap, catch_ctx);
+        let shoot_t = self.epv_shoot_with_inputs(t_snap, catch_inputs, catch_ctx);
         let mut best_drive_t = f64::NEG_INFINITY;
         for corr in 0..4 {
             let dv = self.epv_drive(target_idx, corr, d_rem, off_team, def_c_geom_fn);
@@ -1645,20 +1682,19 @@ impl<'a> EpvEvaluator<'a> {
                     }
                     let &(_, k_snap, kx, ky) = &off_team[k];
                     let c_k = (def_c_geom_fn(kx, ky) * 0.8).clamp(0.0, 1.0);
-                    let shoot_k = self.epv_shoot_at(
-                        k_snap,
-                        EpvShotContext {
-                            x_m: kx,
-                            y_m: ky,
-                            c_geom: c_k,
-                            def_interior: 68.0,
-                            def_block: 62.0,
-                            fatigue_pen: 0.0,
-                            rhythm: 0.0,
-                            p_orb: 0.24,
-                            p_orb_ft: 0.14,
-                        },
-                    );
+                    let extra_ctx = EpvShotContext {
+                        x_m: kx,
+                        y_m: ky,
+                        c_geom: c_k,
+                        def_interior: 68.0,
+                        def_block: 62.0,
+                        fatigue_pen: 0.0,
+                        rhythm: 0.0,
+                        p_orb: 0.24,
+                        p_orb_ft: 0.14,
+                    };
+                    let extra_inputs = self.build_projected_catch_shot_inputs(k_snap, extra_ctx);
+                    let shoot_k = self.epv_shoot_with_inputs(k_snap, extra_inputs, extra_ctx);
                     let drive_k = self.epv_drive(k, 0, 0, off_team, def_c_geom_fn);
                     let extra = self.tunables.decision.epv_gamma_extra
                         * ((1.0 - p_int * 0.5) * (1.0 - p_bob * 0.5) * shoot_k.max(drive_k)
