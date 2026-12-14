@@ -920,6 +920,17 @@ impl ModelDecisionProvider {
     }
 }
 
+fn block_on_runtime<F: std::future::Future>(
+    handle: &tokio::runtime::Handle,
+    fut: F,
+) -> F::Output {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        handle.block_on(fut)
+    }
+}
+
 impl DecisionProvider for ModelDecisionProvider {
     fn id(&self) -> &str {
         &self.config.id
@@ -934,13 +945,44 @@ impl DecisionProvider for ModelDecisionProvider {
         let config = self.config.clone();
         let input_owned = input.clone();
         let handle = self.runtime.clone();
-        let result = tokio::task::block_in_place(move || {
-            handle.block_on(call_decision_model(&client, &config, &input_owned))
-        });
+        let result = block_on_runtime(
+            &handle,
+            call_decision_model(&client, &config, &input_owned),
+        );
         match result {
             Ok((out, _status)) => Ok(out),
             Err((_status, _latency, err)) => Err(DecisionProviderError::Transport(err)),
         }
+    }
+
+    fn decide_batch(
+        &self,
+        inputs: &[DecisionInput],
+        rng_sample: &mut dyn FnMut() -> f64,
+    ) -> Vec<Result<DecisionOutput, DecisionProviderError>> {
+        if inputs.is_empty() {
+            return Vec::new();
+        }
+        if inputs.len() == 1 {
+            return vec![self.decide(&inputs[0], rng_sample)];
+        }
+        let client = self.client.clone();
+        let config = self.config.clone();
+        let inputs_owned: Vec<DecisionInput> = inputs.to_vec();
+        let handle = self.runtime.clone();
+        block_on_runtime(&handle, async move {
+            let futs = inputs_owned.iter().map(|inp| {
+                let client = client.clone();
+                let config = config.clone();
+                async move {
+                    match call_decision_model(&client, &config, inp).await {
+                        Ok((out, _status)) => Ok(out),
+                        Err((_status, _latency, err)) => Err(DecisionProviderError::Transport(err)),
+                    }
+                }
+            });
+            futures_util::future::join_all(futs).await
+        })
     }
 }
 
@@ -1073,5 +1115,117 @@ mod tests {
                 kind
             );
         }
+    }
+
+    #[test]
+    fn decide_batch_dispatches_concurrently_and_preserves_order() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+        let addr = rt.block_on(async move {
+            let app = Router::new().route(
+                "/v1/systemone",
+                post(move |Json(body): Json<Value>| {
+                    let in_flight = Arc::clone(&in_flight_srv);
+                    let max_in_flight = Arc::clone(&max_in_flight_srv);
+                    async move {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::SeqCst);
+
+                        let actor = body
+                            .get("state")
+                            .and_then(|s| s.get("actor_roster_idx"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+
+                        // Reverse delay order so later inputs finish sooner than earlier ones.
+                        let (delay_ms, choice) = match actor {
+                            0 => (120, "shoot"),
+                            1 => (60, "drive_0"),
+                            _ => (10, "pass_slot_2"),
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                        Json(json!({
+                            "model": "mock-batch",
+                            "answers": {
+                                "action": {
+                                    "type": "choice",
+                                    "choice": choice,
+                                    "confidence": 0.9
+                                }
+                            },
+                            "usage": { "input_tokens": 50, "output_tokens": 0 }
+                        }))
+                    }
+                }),
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock server");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        });
+
+        let cfg = ModelProfileConfig {
+            id: "mock_batch".to_string(),
+            name: "Mock Batch".to_string(),
+            protocol: ModelProtocol::Systemone,
+            base_url: format!("http://{addr}"),
+            api_key: String::new(),
+            model_id: "mock-batch".to_string(),
+            timeout_ms: 5000,
+            temperature: 0.1,
+            max_tokens: 64,
+            extra_headers: BTreeMap::new(),
+        };
+        let provider = ModelDecisionProvider::new(cfg, reqwest::Client::new(), rt.handle().clone());
+        let mut rng = || 0.5_f64;
+
+        // 1. Empty batch
+        let empty_out = provider.decide_batch(&[], &mut rng);
+        assert!(empty_out.is_empty());
+
+        // 2. Single-element batch
+        let mut input0 = sample_test_decision_input();
+        input0.observation.actor_roster_idx = Some(0);
+        let single_out = provider.decide_batch(&[input0.clone()], &mut rng);
+        assert_eq!(single_out.len(), 1);
+        assert_eq!(single_out[0].as_ref().unwrap().action_id, "shoot");
+
+        // 3. Multi-element batch: verify exact input ordering & concurrent execution
+        let mut input1 = sample_test_decision_input();
+        input1.observation.actor_roster_idx = Some(1);
+        let mut input2 = sample_test_decision_input();
+        input2.observation.actor_roster_idx = Some(2);
+
+        max_in_flight.store(0, Ordering::SeqCst);
+        let batch_out = provider.decide_batch(&[input0, input1, input2], &mut rng);
+        assert_eq!(batch_out.len(), 3);
+        let actions: Vec<String> = batch_out
+            .into_iter()
+            .map(|r| r.expect("batch decision ok").action_id)
+            .collect();
+        assert_eq!(actions, vec!["shoot", "drive_0", "pass_slot_2"]);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent dispatch across multiple inputs"
+        );
     }
 }

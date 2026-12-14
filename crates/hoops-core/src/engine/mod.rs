@@ -35,6 +35,7 @@ mod checkpoint;
 mod clutch_probe;
 mod commands;
 pub mod defense;
+pub(super) mod defense_intent;
 #[cfg(test)]
 mod follow_play_probe;
 mod frames;
@@ -48,6 +49,7 @@ mod intent_boundary_probe;
 mod jump_ball;
 #[cfg(test)]
 mod offball_control_probe;
+pub(super) mod offball_intent;
 #[cfg(test)]
 mod offball_private_cue_probe;
 #[cfg(test)]
@@ -60,6 +62,7 @@ pub mod offense;
 mod physics;
 mod play_handoff;
 mod policy_control;
+pub(super) mod referee_decision;
 #[cfg(test)]
 mod restore_probe;
 mod rotation;
@@ -7966,6 +7969,10 @@ impl SimulationEngine {
         } else {
             self.state.closely_guarded_timer_ds = 0;
         }
+
+        // Stage 3.5: Asynchronous L3 off-ball (4 attackers) & defense (5 defenders) intent decisions
+        self.step_offball_decisions(off_idx);
+        self.step_defense_decisions(def_idx);
 
         // Stage 4: Ball-handler EPV / Endgame WP decision!
         self.evaluate_ball_handler_decision(

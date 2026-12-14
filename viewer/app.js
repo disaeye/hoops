@@ -38,7 +38,7 @@ const state = {
   scoreEvents: new Map(),
   // Own-side coach sidecars by tick (live 0x03 composites and post-game SCD1 bundles).
   sidecarByTick: new Map(), coachPanelKey: null, narrative: [], narrativeFilter: 'all', bookmarks: [],
-  models: [],
+  models: [], decisions: [], decisionRoleFilter: 'all',
 };
 
 function labelOf(dict, key) {
@@ -924,14 +924,18 @@ $('launch-form').onsubmit = async (event) => {
   if ($('launch-fields').disabled) return;
   const mode = $('cfg-mode').value;
   const selectedKinds = Array.from(document.querySelectorAll('.cfg-dec-kind:checked')).map((el) => el.value);
+  const teamKinds = selectedKinds.filter((k) => k !== 'referee_call');
+  const refereeEnabled = selectedKinds.includes('referee_call');
   const homeModelId = $('cfg-home-decision').value;
   const awayModelId = $('cfg-away-decision').value;
+  const refereeModelId = $('cfg-referee-decision').value;
   const body = {
     mode, rule_id: $('cfg-rule').value, home_team_id: $('cfg-home').value,
     away_team_id: $('cfg-away').value, seed: $('cfg-seed').valueAsNumber,
     ...(mode === 'live' ? { pace_multiplier: Number($('cfg-pace').value) } : { max_ticks: $('cfg-max-ticks').valueAsNumber }),
-    ...(homeModelId ? { home_decision: { model_profile_id: homeModelId, kinds: selectedKinds } } : {}),
-    ...(awayModelId ? { away_decision: { model_profile_id: awayModelId, kinds: selectedKinds } } : {}),
+    ...(homeModelId ? { home_decision: { model_profile_id: homeModelId, kinds: teamKinds } } : {}),
+    ...(awayModelId ? { away_decision: { model_profile_id: awayModelId, kinds: teamKinds } } : {}),
+    ...(refereeModelId && refereeEnabled ? { referee_decision: { model_profile_id: refereeModelId } } : {}),
   };
   state.launching = true;
   setNotice(mode === 'live' ? '正在启动直播。' : '正在运行批量模拟。');
@@ -1212,11 +1216,40 @@ const PROTOCOL_HINTS = {
 const DECISION_KIND_ZH = {
   play_call: '进攻战术',
   defense_scheme: '防守策略',
-  game_management: '暂停/换人',
+  substitution: '人员轮换',
+  game_management: '暂停/挑战',
   on_ball_decision: '持球决策',
-  off_ball_decision: '无球跑位',
-  defensive_reaction: '防守应对',
+  off_ball_decision: '无球意图',
+  defensive_decision: '防守意图',
+  defensive_reaction: '防守意图',
+  referee_call: '裁判灰区吹罚',
 };
+
+function decisionRole(kind) {
+  if (kind === 'referee_call') return 'referee';
+  if (kind === 'on_ball_decision' || kind === 'off_ball_decision' || kind === 'defensive_decision' || kind === 'defensive_reaction') {
+    return 'player';
+  }
+  return 'coach';
+}
+
+function jumpToDecisionTick(tick) {
+  if (!Number.isFinite(tick)) return;
+  state.liveFollow = false;
+  state.paused = true;
+  state.resumeAfterSeek = false;
+  if (state.archived) {
+    clearTimeout(state.seekTimer);
+    state.seekTimer = null;
+    const clamped = Math.max(0, Math.min(state.archiveEnd, tick));
+    $('tick-slider').value = String(clamped);
+    $('slider-label').textContent = `${clamped} / ${state.archiveEnd} 帧`;
+    void seekArchive(clamped, true, $('chk-debug').checked);
+  } else if (state.frames.length) {
+    drawAt(frameIndex(tick));
+  }
+  updateControls();
+}
 
 function updateProtocolPlaceholders() {
   const proto = $('mdl-protocol').value;
@@ -1291,7 +1324,7 @@ function renderModelTestResult(res) {
 }
 
 function populateDecisionEngineSelects() {
-  for (const selId of ['cfg-home-decision', 'cfg-away-decision']) {
+  for (const selId of ['cfg-home-decision', 'cfg-away-decision', 'cfg-referee-decision']) {
     const sel = $(selId);
     const prev = sel.value;
     const opts = [new Option('内置代码引擎', '')];
@@ -1360,55 +1393,72 @@ async function refreshModels() {
   renderModelsList();
 }
 
-async function refreshDecisions() {
-  if (!state.sim) {
-    $('decisions-summary').textContent = '请先选择或启动一场对局。';
-    $('decisions-list').replaceChildren(element('div', '暂无决策记录。', 'empty-hint'));
-    return;
-  }
-  const data = await apiJson(`${simPath()}/decisions`);
-  const list = data.decisions ?? [];
+function renderDecisionsList() {
+  const list = state.decisions ?? [];
+  const roleFilter = state.decisionRoleFilter ?? 'all';
+  const filtered = roleFilter === 'all' ? list : list.filter((r) => decisionRole(r.kind) === roleFilter);
   let modelCount = 0;
   let fallbackCount = 0;
-  for (const r of list) {
+  for (const r of filtered) {
     const src = r.source?.kind ?? '';
     if (src === 'model') modelCount += 1;
     else if (src === 'model_fallback') fallbackCount += 1;
   }
-  $('decisions-summary').textContent = `共 ${list.length} 条决策（模型直出 ${modelCount} · 回退代码 ${fallbackCount} · 代码引擎 ${list.length - modelCount - fallbackCount}）`;
-  if (!list.length) {
-    $('decisions-list').replaceChildren(element('div', '本场对局暂无已记录的统一决策轨迹。', 'empty-hint'));
+  const roleNote = roleFilter === 'all' ? '' : ` · 当前筛选 ${filtered.length}/${list.length} 条`;
+  $('decisions-summary').textContent = `共 ${filtered.length} 条决策（模型直出 ${modelCount} · 回退代码 ${fallbackCount} · 代码引擎 ${filtered.length - modelCount - fallbackCount}${roleNote}）`;
+  if (!filtered.length) {
+    $('decisions-list').replaceChildren(
+      element('div', list.length ? '当前角色筛选条件下暂无决策记录。' : '本场对局暂无已记录的统一决策轨迹。', 'empty-hint'),
+    );
     return;
   }
-  const recent = list.slice(-120).reverse();
+  const recent = filtered.slice(-120).reverse();
   const table = document.createElement('table');
   table.className = 'decisions-table';
   const thead = element('thead', [
-    element('tr', ['帧号', '球队', '决策域', '来源', '选定动作', '耗时/置信度', '说明'].map((h) => element('th', h))),
+    element('tr', ['帧号', '球队', '决策域', '节拍', '来源', '选定动作', '耗时/置信度', '说明'].map((h) => element('th', h))),
   ]);
   const tbody = element('tbody', recent.map((rec) => {
     const src = rec.source?.kind ?? 'code';
     const srcClass = src === 'model' ? 'model' : src === 'model_fallback' ? 'fallback' : 'code';
     const srcLabel = src === 'model' ? '模型' : src === 'model_fallback' ? '回退' : '代码';
-    const teamLabel = rec.side === 'home' ? '主队' : '客队';
+    const teamLabel = rec.kind === 'referee_call' ? '裁判' : (rec.side === 'home' ? '主队' : '客队');
     const kindLabel = DECISION_KIND_ZH[rec.kind] ?? rec.kind;
+    const cadenceLabel = rec.cadence_ticks != null ? `${rec.cadence_ticks} 拍` : '—';
     const latency = rec.source?.latency_ms ?? 0;
     const meta = `${latency}ms${rec.confidence != null ? ` / ${(rec.confidence * 100).toFixed(0)}%` : ''}`;
     const detail = rec.rationale
       ?? (rec.source?.reason ? `回退原因：${rec.source.reason}` : null)
       ?? (rec.source?.model_id ? `${rec.source.protocol ?? ''}:${rec.source.model_id}` : (rec.source?.engine ?? ''));
-    return element('tr', [
-      element('td', String(rec.tick ?? 0)),
+    const tick = Number(rec.tick ?? 0);
+    const row = element('tr', [
+      element('td', String(tick)),
       element('td', teamLabel),
       element('td', kindLabel),
+      element('td', cadenceLabel),
       element('td', [element('span', srcLabel, `src-badge ${srcClass}`)]),
       element('td', rec.action_id ?? '—'),
       element('td', meta),
       element('td', detail),
-    ]);
+    ], 'decision-row');
+    row.title = `点击跳转到第 ${tick} 帧`;
+    row.onclick = () => jumpToDecisionTick(tick);
+    return row;
   }));
   table.append(thead, tbody);
   $('decisions-list').replaceChildren(table);
+}
+
+async function refreshDecisions() {
+  if (!state.sim) {
+    state.decisions = [];
+    $('decisions-summary').textContent = '请先选择或启动一场对局。';
+    $('decisions-list').replaceChildren(element('div', '暂无决策记录。', 'empty-hint'));
+    return;
+  }
+  const data = await apiJson(`${simPath()}/decisions`);
+  state.decisions = data.decisions ?? [];
+  renderDecisionsList();
 }
 
 $('mdl-protocol').onchange = updateProtocolPlaceholders;
@@ -1418,6 +1468,14 @@ $('btn-reset-model').onclick = () => {
 };
 $('btn-refresh-models').onclick = () => void refreshModels().catch((e) => setNotice(`刷新模型列表失败：${e.message}`, true));
 $('btn-refresh-decisions').onclick = () => void refreshDecisions().catch((e) => setNotice(`刷新决策日志失败：${e.message}`, true));
+$('decisions-role-filter').onchange = (event) => {
+  state.decisionRoleFilter = event.target.value;
+  renderDecisionsList();
+};
+$('cfg-referee-decision').onchange = (event) => {
+  const refChk = document.querySelector('.cfg-dec-kind[value="referee_call"]');
+  if (refChk && event.target.value) refChk.checked = true;
+};
 
 $('model-form').onsubmit = async (event) => {
   event.preventDefault();

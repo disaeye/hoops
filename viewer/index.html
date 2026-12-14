@@ -143,7 +143,17 @@
         <div id="tab-decisions" class="tab-pane">
           <div class="panel-heading">
             <div id="decisions-summary" class="panel-note">暂无决策记录。启动直播并运行后将实时展示代码/模型决策轨迹。</div>
-            <button id="btn-refresh-decisions" class="btn-secondary" type="button">刷新决策</button>
+            <div class="decisions-toolbar">
+              <label class="inline-select">角色筛选
+                <select id="decisions-role-filter" aria-label="按决策角色筛选">
+                  <option value="all">全部</option>
+                  <option value="coach">教练</option>
+                  <option value="player">球员</option>
+                  <option value="referee">裁判</option>
+                </select>
+              </label>
+              <button id="btn-refresh-decisions" class="btn-secondary" type="button">刷新决策</button>
+            </div>
           </div>
           <div id="decisions-list" class="decisions-list">
             <div class="empty-hint">暂无决策记录。</div>
@@ -206,17 +216,46 @@
                 </select>
               </label>
             </div>
-            <details class="decision-kinds-box">
-              <summary>模型接管决策域（选择外部模型时生效）</summary>
-              <div class="decision-kinds-grid">
-                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="play_call" checked /> 进攻战术</label>
-                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defense_scheme" checked /> 防守策略</label>
-                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="game_management" checked /> 暂停/换人</label>
-                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="on_ball_decision" /> 持球决策</label>
-                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="off_ball_decision" /> 无球跑位</label>
-                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defensive_reaction" /> 防守应对</label>
+            <div class="decision-kinds-box" role="group" aria-label="模型接管决策域">
+              <div class="decision-kinds-title">模型接管决策域（选择外部模型时生效）</div>
+              <div class="decision-tier">
+                <div class="decision-tier-head">
+                  <span class="tier-name">教练层</span>
+                  <span class="freq-tag freq-low">低频</span>
+                </div>
+                <div class="decision-kinds-grid">
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="play_call" checked /> 进攻战术</label>
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defense_scheme" checked /> 防守策略</label>
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="substitution" checked /> 人员轮换</label>
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="game_management" checked /> 暂停/挑战</label>
+                </div>
               </div>
-            </details>
+              <div class="decision-tier">
+                <div class="decision-tier-head">
+                  <span class="tier-name">球员层</span>
+                  <span class="freq-tag freq-high">高频</span>
+                </div>
+                <div class="decision-kinds-grid">
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="on_ball_decision" /> 持球决策</label>
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="off_ball_decision" /> 无球意图</label>
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defensive_decision" /> 防守意图</label>
+                </div>
+              </div>
+              <div class="decision-tier">
+                <div class="decision-tier-head">
+                  <span class="tier-name">裁判层</span>
+                  <span class="freq-tag freq-event">事件驱动</span>
+                </div>
+                <div class="decision-kinds-grid">
+                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="referee_call" /> 裁判灰区吹罚</label>
+                </div>
+                <label class="referee-model-field">裁判决策引擎
+                  <select id="cfg-referee-decision">
+                    <option value="">内置代码引擎</option>
+                  </select>
+                </label>
+              </div>
+            </div>
             <button id="btn-launch" type="submit" class="btn-primary">开始模拟</button>
           </fieldset>
         </form>

@@ -1,5 +1,8 @@
 // 轮换模块：换人执行、犯满或驱逐后的强制补位与 Stage 2 教练轮换。
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
 use crate::decision::{
     self, ReplacementObservation, RotationObservation, RotationPlan, RotationPlayer, Substitution,
 };
@@ -8,9 +11,17 @@ use crate::rotation::{
     update_clutch_coaching_flags, ClutchCoachingContext, SubstitutionPlanContext,
 };
 use crate::rules::{inbound_window_permissions, is_team_in_bonus, validate_substitution};
+use crate::unified_decision::{DecisionKind, LegalAction};
 use crate::{enums::*, events::*};
 
 use super::SimulationEngine;
+
+const MAX_BENCH_OPTIONS_PER_ON_COURT_PLAYER: usize = 3;
+
+struct SubstitutionCandidate {
+    action: LegalAction,
+    plan: RotationPlan,
+}
 
 impl SimulationEngine {
     pub fn apply_substitution(&mut self, side: CommandSide, out_r: u8, in_r: u8, tier: u8) {
@@ -242,6 +253,242 @@ impl SimulationEngine {
         true
     }
 
+    fn build_default_rotation_plan(
+        &self,
+        team_idx: usize,
+        side: CommandSide,
+        upcoming_offense: Option<CommandSide>,
+    ) -> RotationPlan {
+        let opp_score = self.state.team_states[1 - team_idx].score_on_court;
+        let planned = plan_ai_substitutions(&SubstitutionPlanContext {
+            team_side: side,
+            team_offset: team_idx * 15,
+            team_snap: &self.teams[team_idx],
+            team_state: &self.state.team_states[team_idx],
+            opp_score,
+            players: &self.state.players,
+            quarter: self.state.quarter,
+            game_clock_ds: self.state.game_clock_ds,
+            ruleset: &self.ruleset,
+            tunables: &self.tunables,
+            canonical_team_id: self.canonical_team_ids[team_idx],
+            defense_strategy: self.team_defense_strategy(team_idx),
+            opponent: Some((
+                &self.teams[1 - team_idx],
+                self.state.team_states[1 - team_idx].active_lineup_slots,
+            )),
+            upcoming_offense,
+        });
+        let mut output = [None; crate::rotation::MAX_PLANNED_SUBSTITUTIONS];
+        for (dest, &(out, incoming, priority_tier)) in output.iter_mut().zip(planned.iter()) {
+            *dest = Some(Substitution {
+                out,
+                incoming,
+                priority_tier,
+            });
+        }
+        output
+    }
+
+    /// `PlayerRuntimeState::cumulative_stamina` is stored on a `0.0..=100.0` scale.
+    fn normalized_stamina_pct(cumulative_stamina: f64) -> u8 {
+        cumulative_stamina.clamp(0.0, 100.0).round() as u8
+    }
+
+    fn format_rotation_player(&self, team_idx: usize, roster_idx: u8) -> String {
+        let offset = team_idx * 15;
+        let rank = usize::from(roster_idx).saturating_sub(offset);
+        let name = self.teams[team_idx]
+            .players
+            .get(rank)
+            .map(|p| p.display_name.as_str())
+            .unwrap_or("Player");
+        let p = &self.state.players[usize::from(roster_idx)];
+        let stamina_pct = Self::normalized_stamina_pct(p.cumulative_stamina);
+        format!(
+            "{name}(r{roster_idx}, stamina={stamina_pct}%, fouls={})",
+            p.personal_fouls
+        )
+    }
+
+    fn build_substitution_candidates(
+        &self,
+        team_idx: usize,
+        side: CommandSide,
+        upcoming_offense: Option<CommandSide>,
+    ) -> (Vec<SubstitutionCandidate>, BTreeMap<String, String>) {
+        let default_plan = self.build_default_rotation_plan(team_idx, side, upcoming_offense);
+        let default_subs: Vec<Substitution> = default_plan.into_iter().flatten().collect();
+        let default_valid = !default_subs.is_empty() && self.valid_voluntary_plan(side, &default_plan);
+
+        let mut candidates = Vec::new();
+        let empty_plan = [None; crate::rotation::MAX_PLANNED_SUBSTITUTIONS];
+        candidates.push(SubstitutionCandidate {
+            action: LegalAction {
+                id: "keep_current".to_string(),
+                label: "Keep Current Lineup".to_string(),
+                description: "Make no substitutions and stay with the current 5 players on court."
+                    .to_string(),
+                code_score: Some(if default_valid { 0.4 } else { 1.0 }),
+            },
+            plan: empty_plan,
+        });
+
+        let mut seen_single_pair: Option<(u8, u8)> = None;
+        if default_valid {
+            if default_subs.len() == 1 {
+                let sub = default_subs[0];
+                seen_single_pair = Some((sub.out, sub.incoming));
+                candidates.push(SubstitutionCandidate {
+                    action: LegalAction {
+                        id: format!("sub_out_{}_in_{}", sub.out, sub.incoming),
+                        label: format!("Sub r{} out for r{}", sub.out, sub.incoming),
+                        description: format!(
+                            "Recommended single swap: {} out -> {} in.",
+                            self.format_rotation_player(team_idx, sub.out),
+                            self.format_rotation_player(team_idx, sub.incoming),
+                        ),
+                        code_score: Some(1.0),
+                    },
+                    plan: default_plan,
+                });
+            } else {
+                let id_suffix = default_subs
+                    .iter()
+                    .map(|s| format!("{}_in_{}", s.out, s.incoming))
+                    .collect::<Vec<_>>()
+                    .join("__");
+                let summary = default_subs
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} out -> {} in",
+                            self.format_rotation_player(team_idx, s.out),
+                            self.format_rotation_player(team_idx, s.incoming),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                candidates.push(SubstitutionCandidate {
+                    action: LegalAction {
+                        id: format!("sub_multi_{id_suffix}"),
+                        label: format!("Recommended {}-Player Package", default_subs.len()),
+                        description: format!("Recommended multi-player substitution: {summary}."),
+                        code_score: Some(1.0),
+                    },
+                    plan: default_plan,
+                });
+            }
+        }
+
+        let offset = team_idx * 15;
+        let roster_len = self.teams[team_idx].players.len().min(15);
+        let eligible_on_court: Vec<u8> = self.state.team_states[team_idx]
+            .active_lineup_slots
+            .into_iter()
+            .filter(|&r| {
+                r != ROSTER_IDX_NONE
+                    && self.state.players[usize::from(r)].stint_lock_remaining_live_ticks == 0
+                    && !is_mandatory_out(&self.state.players[usize::from(r)])
+            })
+            .collect();
+
+        let mut eligible_bench: Vec<u8> = (offset..offset + roster_len)
+            .filter_map(|r| {
+                let p = &self.state.players[r];
+                (p.is_present && p.on_court_slot.is_none() && !is_mandatory_out(p))
+                    .then_some(r as u8)
+            })
+            .collect();
+        eligible_bench.sort_by_key(|&r| {
+            (
+                Reverse(Self::normalized_stamina_pct(
+                    self.state.players[usize::from(r)].cumulative_stamina,
+                )),
+                r,
+            )
+        });
+
+        for &out in &eligible_on_court {
+            let mut added_for_out = 0usize;
+            for &incoming in &eligible_bench {
+                if added_for_out >= MAX_BENCH_OPTIONS_PER_ON_COURT_PLAYER {
+                    break;
+                }
+                if seen_single_pair == Some((out, incoming)) {
+                    continue;
+                }
+                let mut plan = [None; crate::rotation::MAX_PLANNED_SUBSTITUTIONS];
+                plan[0] = Some(Substitution {
+                    out,
+                    incoming,
+                    priority_tier: 3,
+                });
+                if !self.valid_voluntary_plan(side, &plan) {
+                    continue;
+                }
+                let out_stam = Self::normalized_stamina_pct(
+                    self.state.players[usize::from(out)].cumulative_stamina,
+                );
+                let in_stam = Self::normalized_stamina_pct(
+                    self.state.players[usize::from(incoming)].cumulative_stamina,
+                );
+                let stam_delta = (f64::from(in_stam) - f64::from(out_stam)) / 100.0;
+                let score = (0.35 + stam_delta.clamp(-0.30, 0.50)).clamp(0.05, 0.90);
+                candidates.push(SubstitutionCandidate {
+                    action: LegalAction {
+                        id: format!("sub_out_{out}_in_{incoming}"),
+                        label: format!("Sub r{out} out for r{incoming}"),
+                        description: format!(
+                            "Single swap: {} out -> {} in.",
+                            self.format_rotation_player(team_idx, out),
+                            self.format_rotation_player(team_idx, incoming),
+                        ),
+                        code_score: Some(score),
+                    },
+                    plan,
+                });
+                added_for_out += 1;
+            }
+        }
+
+        let mut ctx = BTreeMap::new();
+        let on_court_summary = self.state.team_states[team_idx]
+            .active_lineup_slots
+            .into_iter()
+            .filter(|&r| r != ROSTER_IDX_NONE)
+            .map(|r| self.format_rotation_player(team_idx, r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let bench_summary = eligible_bench
+            .iter()
+            .map(|&r| self.format_rotation_player(team_idx, r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let own_score = self.state.team_states[team_idx].score_on_court;
+        let opp_score = self.state.team_states[1 - team_idx].score_on_court;
+        ctx.insert("on_court".to_string(), on_court_summary);
+        ctx.insert("bench".to_string(), bench_summary);
+        ctx.insert(
+            "upcoming_offense".to_string(),
+            match upcoming_offense {
+                Some(CommandSide::Home) => "home".to_string(),
+                Some(CommandSide::Away) => "away".to_string(),
+                _ => "unknown".to_string(),
+            },
+        );
+        ctx.insert(
+            "game_phase".to_string(),
+            format!("{:?}", self.state.game_phase),
+        );
+        ctx.insert(
+            "score_diff".to_string(),
+            (i32::from(own_score) - i32::from(opp_score)).to_string(),
+        );
+
+        (candidates, ctx)
+    }
+
     pub(super) fn execute_stage2_coach_and_rotation(&mut self) {
         if matches!(
             self.state.game_phase,
@@ -320,48 +567,54 @@ impl SimulationEngine {
                         self.replace_disqualified_player(side, out);
                     }
                 }
+                let policy_side = Self::policy_side(team_idx);
+                if self
+                    .decision_router
+                    .has_custom_provider(policy_side, DecisionKind::Substitution)
+                {
+                    let (candidates, ctx) =
+                        self.build_substitution_candidates(team_idx, side, upcoming_offense);
+                    if candidates.len() > 1 {
+                        let legal_actions: Vec<LegalAction> =
+                            candidates.iter().map(|c| c.action.clone()).collect();
+                        let mut rng = || 0.5;
+                        if let Some(chosen_id) = self.invoke_unified_decision(
+                            team_idx,
+                            DecisionKind::Substitution,
+                            None,
+                            "Select a substitution plan or keep the current lineup.",
+                            legal_actions,
+                            ctx,
+                            &mut rng,
+                        ) {
+                            if let Some(chosen) =
+                                candidates.iter().find(|c| c.action.id == chosen_id)
+                            {
+                                if self.valid_voluntary_plan(side, &chosen.plan) {
+                                    for sub in chosen.plan.into_iter().flatten() {
+                                        self.apply_substitution(
+                                            side,
+                                            sub.out,
+                                            sub.incoming,
+                                            sub.priority_tier,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 let observation = self.rotation_observation(team_idx, upcoming_offense);
                 let policy = self
                     .policies
                     .at::<decision::PlanRotation>(observation.team.side);
-                let opp_score = self.state.team_states[1 - team_idx].score_on_court;
                 let proposed = decision::decide_without_rng(
                     policy,
                     &observation,
                     &[],
                     &(),
-                    |_| {
-                        let planned = plan_ai_substitutions(&SubstitutionPlanContext {
-                            team_side: side,
-                            team_offset: team_idx * 15,
-                            team_snap: &self.teams[team_idx],
-                            team_state: &self.state.team_states[team_idx],
-                            opp_score,
-                            players: &self.state.players,
-                            quarter: self.state.quarter,
-                            game_clock_ds: self.state.game_clock_ds,
-                            ruleset: &self.ruleset,
-                            tunables: &self.tunables,
-                            canonical_team_id: self.canonical_team_ids[team_idx],
-                            defense_strategy: self.team_defense_strategy(team_idx),
-                            opponent: Some((
-                                &self.teams[1 - team_idx],
-                                self.state.team_states[1 - team_idx].active_lineup_slots,
-                            )),
-                            upcoming_offense,
-                        });
-                        let mut output = [None; crate::rotation::MAX_PLANNED_SUBSTITUTIONS];
-                        for (dest, &(out, incoming, priority_tier)) in
-                            output.iter_mut().zip(planned.iter())
-                        {
-                            *dest = Some(Substitution {
-                                out,
-                                incoming,
-                                priority_tier,
-                            });
-                        }
-                        Some(output)
-                    },
+                    |_| Some(self.build_default_rotation_plan(team_idx, side, upcoming_offense)),
                     |output| self.valid_voluntary_plan(side, output),
                 );
                 if let Some(planned) =
@@ -428,5 +681,253 @@ impl SimulationEngine {
             };
             self.state.team_states[team_idx].intentional_foul_mode = enabled;
         }
+    }
+}
+
+#[cfg(test)]
+mod unified_substitution_tests {
+    use std::collections::BTreeSet;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    use crate::decision::TeamSide;
+    use crate::enums::{GamePhase, ROSTER_IDX_NONE};
+    use crate::model::NullSimSink;
+    use crate::test_common as common;
+    use crate::unified_decision::{
+        DecisionInput, DecisionKind, DecisionOutput, DecisionProvider, DecisionProviderError,
+        DecisionRouter, DecisionSource,
+    };
+    use hoops_spec::RuleSet;
+
+    use super::SimulationEngine;
+
+    fn make_timeout_engine() -> SimulationEngine {
+        let spec = common::make_init_spec_with_ruleset(42, RuleSet::nba_default(), "home", "away", 12);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        engine.state.q1_game_clock_ever_started = true;
+        engine.state.quarter = 2;
+        engine.state.game_clock_ds = 3000;
+        engine.state.game_phase = GamePhase::Timeout;
+        for p in &mut engine.state.players {
+            p.stint_lock_remaining_live_ticks = 0;
+        }
+        engine
+    }
+
+    fn assert_5v5_invariants(engine: &SimulationEngine) {
+        for team_idx in 0..2 {
+            let offset = team_idx * 15;
+            let slots = engine.state.team_states[team_idx].active_lineup_slots;
+            let mut seen = BTreeSet::new();
+            for (slot_idx, &r) in slots.iter().enumerate() {
+                assert_ne!(r, ROSTER_IDX_NONE, "team {team_idx} slot {slot_idx} empty");
+                let ru = usize::from(r);
+                assert!(
+                    (offset..offset + 15).contains(&ru),
+                    "roster {r} out of range for team {team_idx}"
+                );
+                assert!(seen.insert(r), "duplicate roster {r} on team {team_idx}");
+                assert_eq!(
+                    engine.state.players[ru].on_court_slot,
+                    Some((team_idx * 5 + slot_idx) as u8),
+                    "slot mismatch for roster {r}"
+                );
+            }
+            let on_court_count = (offset..offset + 15)
+                .filter(|&r| engine.state.players[r].on_court_slot.is_some())
+                .count();
+            assert_eq!(on_court_count, 5, "team {team_idx} must have 5 on court");
+        }
+    }
+
+    struct PickFirstSingleSwapProvider {
+        calls: AtomicUsize,
+        chosen_id: Mutex<Option<String>>,
+    }
+
+    impl DecisionProvider for PickFirstSingleSwapProvider {
+        fn id(&self) -> &str {
+            "test_sub_swap"
+        }
+
+        fn decide(
+            &self,
+            input: &DecisionInput,
+            _rng_sample: &mut dyn FnMut() -> f64,
+        ) -> Result<DecisionOutput, DecisionProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(input.kind, DecisionKind::Substitution);
+            assert_eq!(input.observation.actor_roster_idx, None);
+            assert!(
+                input.legal_actions.iter().any(|a| a.id == "keep_current"),
+                "keep_current must always be offered"
+            );
+            // Verify stamina percentages are normalized on 0..=100% (never >100%).
+            let on_court_ctx = input
+                .observation
+                .context
+                .get("on_court")
+                .expect("on_court context present");
+            assert!(on_court_ctx.contains("stamina=85%"), "got: {on_court_ctx}");
+            assert!(!on_court_ctx.contains("8500%"), "unnormalized stamina: {on_court_ctx}");
+
+            let swap = input
+                .legal_actions
+                .iter()
+                .find(|a| a.id.starts_with("sub_out_"))
+                .expect("expected at least one legal single-player swap candidate");
+            *self.chosen_id.lock().unwrap() = Some(swap.id.clone());
+            Ok(DecisionOutput {
+                action_id: swap.id.clone(),
+                confidence: Some(0.95),
+                probabilities: None,
+                rationale: Some("test swap".to_string()),
+                source: DecisionSource::Code {
+                    provider_id: self.id().to_string(),
+                },
+            })
+        }
+    }
+
+    struct IllegalActionProvider {
+        calls: AtomicUsize,
+    }
+
+    impl DecisionProvider for IllegalActionProvider {
+        fn id(&self) -> &str {
+            "test_sub_illegal"
+        }
+
+        fn decide(
+            &self,
+            input: &DecisionInput,
+            _rng_sample: &mut dyn FnMut() -> f64,
+        ) -> Result<DecisionOutput, DecisionProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(input.kind, DecisionKind::Substitution);
+            Ok(DecisionOutput {
+                action_id: "sub_out_99_in_99".to_string(),
+                confidence: Some(1.0),
+                probabilities: None,
+                rationale: None,
+                source: DecisionSource::Code {
+                    provider_id: self.id().to_string(),
+                },
+            })
+        }
+    }
+
+    struct TransportErrorProvider {
+        calls: AtomicUsize,
+    }
+
+    impl DecisionProvider for TransportErrorProvider {
+        fn id(&self) -> &str {
+            "test_sub_transport_err"
+        }
+
+        fn decide(
+            &self,
+            input: &DecisionInput,
+            _rng_sample: &mut dyn FnMut() -> f64,
+        ) -> Result<DecisionOutput, DecisionProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(input.kind, DecisionKind::Substitution);
+            Err(DecisionProviderError::Transport(
+                "simulated provider timeout".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn unified_substitution_provider_executes_legal_swap() {
+        let mut engine = make_timeout_engine();
+        engine.state.players[0].cumulative_stamina = 85.0;
+        engine.state.players[0].burst_energy = 85.0;
+
+        let provider = Arc::new(PickFirstSingleSwapProvider {
+            calls: AtomicUsize::new(0),
+            chosen_id: Mutex::new(None),
+        });
+        let mut router = DecisionRouter::default();
+        router.set_scoped_provider(TeamSide::Home, DecisionKind::Substitution, provider.clone());
+        engine.set_decision_router(router);
+
+        engine.execute_stage2_coach_and_rotation();
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        let chosen_id = provider
+            .chosen_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("provider should have chosen a swap");
+        let rest = chosen_id.strip_prefix("sub_out_").unwrap();
+        let (out_str, in_str) = rest.split_once("_in_").unwrap();
+        let out_r: u8 = out_str.parse().unwrap();
+        let in_r: u8 = in_str.parse().unwrap();
+
+        assert_eq!(engine.state.players[usize::from(out_r)].on_court_slot, None);
+        assert!(engine.state.players[usize::from(in_r)]
+            .on_court_slot
+            .is_some());
+        assert!(engine.state.team_states[0]
+            .active_lineup_slots
+            .contains(&in_r));
+        assert!(!engine.state.team_states[0]
+            .active_lineup_slots
+            .contains(&out_r));
+        assert_5v5_invariants(&engine);
+    }
+
+    #[test]
+    fn unified_substitution_illegal_action_falls_back_preserving_5v5() {
+        let mut engine = make_timeout_engine();
+        // Exhaust starter 0 so the built-in heuristic fallback substitutes them out.
+        engine.state.players[0].cumulative_stamina = 20.0;
+        engine.state.players[0].burst_energy = 20.0;
+
+        let provider = Arc::new(IllegalActionProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let mut router = DecisionRouter::default();
+        router.set_scoped_provider(TeamSide::Home, DecisionKind::Substitution, provider.clone());
+        engine.set_decision_router(router);
+
+        engine.execute_stage2_coach_and_rotation();
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.state.players[0].on_court_slot, None,
+            "built-in heuristic fallback should sub out exhausted starter 0"
+        );
+        assert_5v5_invariants(&engine);
+    }
+
+    #[test]
+    fn unified_substitution_transport_error_falls_back_preserving_5v5() {
+        let mut engine = make_timeout_engine();
+        // Exhaust starter 0 so the built-in heuristic fallback substitutes them out.
+        engine.state.players[0].cumulative_stamina = 20.0;
+        engine.state.players[0].burst_energy = 20.0;
+
+        let provider = Arc::new(TransportErrorProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let mut router = DecisionRouter::default();
+        router.set_scoped_provider(TeamSide::Home, DecisionKind::Substitution, provider.clone());
+        engine.set_decision_router(router);
+
+        engine.execute_stage2_coach_and_rotation();
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.state.players[0].on_court_slot, None,
+            "built-in heuristic fallback should sub out exhausted starter 0 on transport error"
+        );
+        assert_5v5_invariants(&engine);
     }
 }

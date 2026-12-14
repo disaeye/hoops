@@ -509,6 +509,14 @@ pub struct CreateSimulationRequest {
     pub home_decision: Option<TeamDecisionBinding>,
     #[serde(default)]
     pub away_decision: Option<TeamDecisionBinding>,
+    #[serde(default)]
+    pub referee_decision: Option<ModelDecisionBinding>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ModelDecisionBinding {
+    #[serde(default)]
+    pub model_profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -517,6 +525,8 @@ pub struct TeamDecisionBinding {
     pub model_profile_id: Option<String>,
     #[serde(default)]
     pub kinds: Vec<String>,
+    #[serde(default)]
+    pub player_roster_indices: Option<Vec<u8>>,
 }
 
 fn default_mode() -> String {
@@ -702,6 +712,7 @@ async fn create_simulation_handler(
                 &state,
                 req.home_decision.as_ref(),
                 req.away_decision.as_ref(),
+                req.referee_decision.as_ref(),
             )?;
             let (handle, actor_task) = spawn_live_match_with_clock(
                 LiveMatchSpawnRequest {
@@ -1729,21 +1740,17 @@ fn build_decision_router(
     state: &AppState,
     home: Option<&TeamDecisionBinding>,
     away: Option<&TeamDecisionBinding>,
+    referee: Option<&ModelDecisionBinding>,
 ) -> Result<hoops_core::DecisionRouter, ApiError> {
     let mut router = hoops_core::DecisionRouter::default();
     let rt_handle = tokio::runtime::Handle::current();
-    for (side, binding_opt) in [
-        (hoops_core::decision::TeamSide::Home, home),
-        (hoops_core::decision::TeamSide::Away, away),
-    ] {
-        let Some(binding) = binding_opt else { continue };
-        let Some(profile_id) = binding
-            .model_profile_id
-            .as_deref()
+
+    let resolve_provider = |profile_id_opt: Option<&str>| -> Result<Option<Arc<dyn hoops_core::DecisionProvider>>, ApiError> {
+        let Some(profile_id) = profile_id_opt
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "code")
         else {
-            continue;
+            return Ok(None);
         };
         let cfg = state.model_store.get(profile_id).ok_or_else(|| {
             ApiError::bad_request(
@@ -1751,10 +1758,40 @@ fn build_decision_router(
                 format!("decision model profile '{profile_id}' not found"),
             )
         })?;
-        let provider: Arc<dyn hoops_core::DecisionProvider> =
-            crate::llm::ModelDecisionProvider::new(cfg, state.http_client.clone(), rt_handle.clone());
+        Ok(Some(crate::llm::ModelDecisionProvider::new(
+            cfg,
+            state.http_client.clone(),
+            rt_handle.clone(),
+        )))
+    };
+
+    for (side, binding_opt) in [
+        (hoops_core::decision::TeamSide::Home, home),
+        (hoops_core::decision::TeamSide::Away, away),
+    ] {
+        let Some(binding) = binding_opt else { continue };
+        let Some(provider) = resolve_provider(binding.model_profile_id.as_deref())? else {
+            continue;
+        };
+        let roster_indices = binding
+            .player_roster_indices
+            .as_deref()
+            .filter(|v| !v.is_empty());
+
         if binding.kinds.is_empty() {
-            router.set_side_provider(side, provider);
+            if let Some(indices) = roster_indices {
+                for &roster_idx in indices {
+                    for kind in [
+                        hoops_core::DecisionKind::OnBallDecision,
+                        hoops_core::DecisionKind::OffBallDecision,
+                        hoops_core::DecisionKind::DefensiveDecision,
+                    ] {
+                        router.set_player_provider(side, roster_idx, kind, Arc::clone(&provider));
+                    }
+                }
+            } else {
+                router.set_side_provider(side, provider);
+            }
         } else {
             for k_name in &binding.kinds {
                 let kind = hoops_core::DecisionKind::from_name(k_name).ok_or_else(|| {
@@ -1763,10 +1800,23 @@ fn build_decision_router(
                         format!("unknown decision kind '{k_name}'"),
                     )
                 })?;
-                router.set_scoped_provider(side, kind, Arc::clone(&provider));
+                if let Some(indices) = roster_indices {
+                    for &roster_idx in indices {
+                        router.set_player_provider(side, roster_idx, kind, Arc::clone(&provider));
+                    }
+                } else {
+                    router.set_scoped_provider(side, kind, Arc::clone(&provider));
+                }
             }
         }
     }
+
+    if let Some(ref_binding) = referee {
+        if let Some(provider) = resolve_provider(ref_binding.model_profile_id.as_deref())? {
+            router.set_referee_provider(provider);
+        }
+    }
+
     Ok(router)
 }
 

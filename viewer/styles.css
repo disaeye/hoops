@@ -604,21 +604,69 @@ table.box-table th:first-child, table.box-table td:first-child {
 /* Unified Decision Model Config & Decision Tape */
 .decision-kinds-box {
   margin: 0.5rem 0 0.75rem;
-  padding: 0.45rem 0.65rem;
+  padding: 0.6rem 0.7rem;
   border: 1px solid var(--border, #243044);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  background: rgba(255, 255, 255, 0.025);
   font-size: 0.82rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
 }
-.decision-kinds-box summary {
-  cursor: pointer;
+.decision-kinds-title {
   color: var(--muted, #94a3b8);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.decision-tier {
+  padding-top: 0.45rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+.decision-tier:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+.decision-tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+.tier-name {
+  font-weight: 700;
+  color: var(--text, #e2e8f0);
+  font-size: 0.8rem;
+}
+.freq-tag {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.08rem 0.42rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.freq-tag.freq-low {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+.freq-tag.freq-high {
+  background: rgba(249, 115, 22, 0.18);
+  color: #fdba74;
+  border: 1px solid rgba(249, 115, 22, 0.4);
+}
+.freq-tag.freq-event {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.35);
 }
 .decision-kinds-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.35rem 0.6rem;
-  margin-top: 0.5rem;
+}
+.referee-model-field {
+  margin-top: 0.45rem;
 }
 .models-list {
   display: flex;
@@ -699,11 +747,24 @@ table.box-table th:first-child, table.box-table td:first-child {
   text-align: left;
   vertical-align: top;
 }
+.decisions-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
 .decisions-table th {
   color: var(--muted, #94a3b8);
   position: sticky;
   top: 0;
   background: var(--card-bg, #111827);
+}
+.decisions-table tr.decision-row {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.decisions-table tr.decision-row:hover {
+  background: rgba(59, 130, 246, 0.14);
 }
 .src-badge {
   display: inline-block;
