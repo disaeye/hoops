@@ -1007,6 +1007,47 @@ impl ShotLifecycleState {
     }
 }
 
+
+/// Phase F (`OSH1`): Authoritative per-possession off-ball spacing target hysteresis.
+/// Stabilizes off-ball spacing target jitter during `LiveBall` when `shot_kinematics` is enabled.
+/// Cleared deterministically outside `LiveBall` or on possession change by `run_stage8`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct OffballSpacingHysteresis {
+    pub possession_id: u32,
+    /// 5-bit mask (bits 0..5) indicating which active offensive lineup slots have a latched target.
+    pub active_mask: u8,
+    /// Latched `(x_m, y_m)` targets for offensive slots `0..5` (zeroed for inactive bits).
+    pub target_xy_m: [[f64; 2]; 5],
+    /// Consecutive ticks each slot has held its latched target (`0` for inactive bits).
+    pub hold_ticks: [u8; 5],
+}
+
+impl Default for OffballSpacingHysteresis {
+    fn default() -> Self {
+        Self {
+            possession_id: 0,
+            active_mask: 0,
+            target_xy_m: [[0.0; 2]; 5],
+            hold_ticks: [0; 5],
+        }
+    }
+}
+
+impl OffballSpacingHysteresis {
+    pub fn is_empty(&self) -> bool {
+        self.active_mask == 0
+    }
+}
+
+/// Phase G (`SRP1`): Authoritative screen-read wait persistence.
+/// Tracks consecutive ticks the offensive side has held to wait for a developing screen.
+/// Must only be `Some` during `GamePhase::LiveBall` when `possession_side == Some(side)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenReadPersistence {
+    pub side: CommandSide,
+    pub hold_ticks: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GameState {
     // 1. Clocks & Global Counters
@@ -1087,6 +1128,10 @@ pub struct GameState {
     pub transition_lanes: Option<TransitionLanes>,
     #[serde(default, skip_serializing_if = "ShotLifecycleState::is_none")]
     pub shot_lifecycle: ShotLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offball_spacing_hysteresis: Option<OffballSpacingHysteresis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_read_persistence: Option<ScreenReadPersistence>,
     pub shot_sub_stage: u8,
     pub shot_stage_ticks: u8,
     pub shot_gc_expired_pending: bool,

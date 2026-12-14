@@ -159,3 +159,15 @@
 - Emitted only when `ShotLifecycleState.takeoff_snapshot.is_some()` (otherwise `SHL1` is emitted for zero drift).
 - Payload: `phase: u8`, `takeoff_at_tick: Option<u32>`, `release_at_tick: Option<u32>`, `takeoff_snapshot: Option<TakeoffKinematicsSnapshot { horiz_speed_m_s: f64, facing_err_rad: f64, takeoff_tick: u32 }>`.
 - Enforced by `validate_shot_lifecycle_invariants` at both `try_to_canonical_le_bytes()` and decode boundaries.
+
+### `OSH1` Off-Ball Spacing Hysteresis Extension (Phase F)
+
+- Optional tail extension on `GameState` and `EngineCheckpointSnapshotV2` (after `SHL1`/`SHL2`, before `SRP1`/`INT1`), emitted only when `offball_spacing_hysteresis.is_some()` (zero drift when `shot_kinematics == None`).
+- Payload: `possession_id: u32`, `active_mask: u8` (non-zero 5-bit mask `0x01..=0x1F`), `target_xy_m: [[f64; 2]; 5]` (zeroed for inactive bits), `hold_ticks: [u8; 5]` (zeroed for inactive bits).
+- Enforced by `validate_osh1_invariants`: valid only during `GamePhase::LiveBall` with matching `possession_id`, finite in-bounds targets for active bits, and zeroed inactive slots.
+
+### `SRP1` Screen-Read Persistence Extension (Phase G)
+
+- Optional tail extension on `GameState` and `EngineCheckpointSnapshotV2` (after `OSH1`, before `INT1`), emitted only when `screen_read_persistence.is_some()` (zero drift when `shot_kinematics == None`).
+- Payload: `side: CommandSide`, `hold_ticks: u8` (`1..=20`).
+- Enforced by `validate_srp1_side_canonical`: valid only during `GamePhase::LiveBall` when `possession_side == Some(side)`; rejects `possession_side == None` (`"srp1.possession_none"`), non-`LiveBall` (`"srp1.game_phase"`), side mismatch (`"srp1.side_mismatch"`), and invalid `hold_ticks` (`"srp1.hold_ticks"`).

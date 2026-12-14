@@ -1533,6 +1533,8 @@ impl SimulationEngine {
             transition_window_ds: [0, 0],
             transition_lanes: None,
             shot_lifecycle: ShotLifecycleState::default(),
+            offball_spacing_hysteresis: None,
+            screen_read_persistence: None,
             shot_sub_stage: 0,
             shot_stage_ticks: 0,
             shot_gc_expired_pending: false,
@@ -2335,6 +2337,24 @@ impl SimulationEngine {
         }
         self.state.rng_sample_counters = RngSampleCounters::default();
         self.state.emitted_tick_event_cursor = 0;
+
+        // Exit barrier for LiveBall-only extension states (OSH1, SRP1) BEFORE hashing.
+        if self.state.game_phase != GamePhase::LiveBall {
+            self.state.offball_spacing_hysteresis = None;
+            self.state.screen_read_persistence = None;
+        } else {
+            if let Some(osh) = self.state.offball_spacing_hysteresis {
+                if osh.active_mask == 0 || osh.possession_id != self.state.possession_id {
+                    self.state.offball_spacing_hysteresis = None;
+                }
+            }
+            match (self.state.possession_side, self.state.screen_read_persistence) {
+                (Some(pos_side), Some(srp)) if pos_side == srp.side && srp.hold_ticks > 0 => {}
+                _ => {
+                    self.state.screen_read_persistence = None;
+                }
+            }
+        }
 
         // Step (2): compute 4-domain SHA-256 hash chain
         let (state_hash, event_hash, rolling_hash) =
@@ -8090,6 +8110,59 @@ impl SimulationEngine {
                 );
             }
         }
+        if self.shot_kinematics.is_some() {
+            let prev_osh = self
+                .state
+                .offball_spacing_hysteresis
+                .filter(|o| o.possession_id == self.state.possession_id);
+            let mut next_osh = crate::state::OffballSpacingHysteresis {
+                possession_id: self.state.possession_id,
+                active_mask: 0,
+                target_xy_m: [[0.0; 2]; 5],
+                hold_ticks: [0; 5],
+            };
+            for p_pos in 0..5 {
+                let slot_u8 = (off_idx * 5 + p_pos) as u8;
+                let exempt = owner_slot_opt == Some(slot_u8)
+                    || receiver_pos == Some(p_pos)
+                    || is_screen_or_dho[p_pos]
+                    || kinematic_plans.cut_triggers[p_pos].is_some()
+                    || kinematic_plans.immediate_lane_exit[p_pos]
+                    || kinematic_plans.must_exit_paint[p_pos];
+                if exempt {
+                    continue;
+                }
+                if let Some((nx, ny, spd, urgency, reason)) = kinematic_plans.plans[p_pos] {
+                    if !nx.is_finite() || !ny.is_finite() || nx.abs() > 20.0 || ny.abs() > 15.0 {
+                        continue;
+                    }
+                    let bit = 1u8 << p_pos;
+                    if let Some(prev) = prev_osh {
+                        if (prev.active_mask & bit) != 0 && prev.hold_ticks[p_pos] < 15 {
+                            let [lx, ly] = prev.target_xy_m[p_pos];
+                            if libm::hypot(nx - lx, ny - ly) < 0.75 {
+                                kinematic_plans.plans[p_pos] =
+                                    Some((lx, ly, spd, urgency, reason));
+                                next_osh.active_mask |= bit;
+                                next_osh.target_xy_m[p_pos] = [lx, ly];
+                                next_osh.hold_ticks[p_pos] =
+                                    prev.hold_ticks[p_pos].saturating_add(1);
+                                continue;
+                            }
+                        }
+                    }
+                    next_osh.active_mask |= bit;
+                    next_osh.target_xy_m[p_pos] = [nx, ny];
+                    next_osh.hold_ticks[p_pos] = 1;
+                }
+            }
+            self.state.offball_spacing_hysteresis = if next_osh.active_mask == 0 {
+                None
+            } else {
+                Some(next_osh)
+            };
+        }
+
         for (p_pos, &trigger) in kinematic_plans.cut_triggers.iter().enumerate() {
             if let Some((ck, ct, cs)) = trigger {
                 let r = self.state.team_states[off_idx].active_lineup_slots[p_pos];

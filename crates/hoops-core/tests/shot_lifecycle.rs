@@ -1452,3 +1452,209 @@ fn phase_d_captures_takeoff_snapshot_and_applies_imbalance_penalty_with_floater_
     let _ = eng.step(&mut sink);
     assert_eq!(eng.state.shot_lifecycle, ShotLifecycleState::default());
 }
+
+
+#[test]
+fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
+    use hoops_core::state::{OffballSpacingHysteresis, ScreenReadPersistence};
+    use hoops_core::wire_schema_v1::{
+        EngineCheckpointSnapshotV2, OFFBALL_SPACING_HYSTERESIS_TAG, SCREEN_READ_PERSISTENCE_TAG,
+    };
+    use hoops_spec::DecodeError;
+
+    let (_, mut engine, _) = controlled_shot_fixture(77, 3, DribbleStatus::LiveTripleThreat, false);
+    engine.state.game_phase = GamePhase::LiveBall;
+    engine.state.possession_side = Some(CommandSide::Home);
+    engine.state.possession_id = 42;
+
+    // Valid OSH1 + SRP1 round-trip on both GameState and EngineCheckpointSnapshotV2.
+    let valid_osh = OffballSpacingHysteresis {
+        possession_id: 42,
+        active_mask: 0b00101,
+        target_xy_m: [
+            [4.5, -3.2],
+            [0.0, 0.0],
+            [6.1, 2.4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ],
+        hold_ticks: [3, 0, 1, 0, 0],
+    };
+    let valid_srp = ScreenReadPersistence {
+        side: CommandSide::Home,
+        hold_ticks: 4,
+    };
+    engine.state.offball_spacing_hysteresis = Some(valid_osh);
+    engine.state.screen_read_persistence = Some(valid_srp);
+
+    let gs_bytes = engine
+        .state
+        .try_to_canonical_le_bytes()
+        .expect("valid OSH1 + SRP1 GameState must serialize");
+    let gs_rt = hoops_core::state::GameState::from_canonical_le_bytes(&gs_bytes)
+        .expect("valid OSH1 + SRP1 GameState must round-trip");
+    assert_eq!(gs_rt.offball_spacing_hysteresis, Some(valid_osh));
+    assert_eq!(gs_rt.screen_read_persistence, Some(valid_srp));
+
+    let snap = EngineCheckpointSnapshotV2 {
+        state: engine.state.clone(),
+        prev_rolling_hash: [0xAB; 32],
+        current_tick_events: Vec::new(),
+        intent: None,
+    };
+    let snap_bytes = snap
+        .try_to_canonical_le_bytes()
+        .expect("valid OSH1 + SRP1 snapshot must serialize");
+    let snap_rt = EngineCheckpointSnapshotV2::decode_compat(&snap_bytes)
+        .expect("valid OSH1 + SRP1 snapshot must decode via decode_compat");
+    assert_eq!(snap_rt.state.offball_spacing_hysteresis, Some(valid_osh));
+    assert_eq!(snap_rt.state.screen_read_persistence, Some(valid_srp));
+
+    // Verify partial tag prefixes b"OS" and b"SR" short-circuit V1 fallback (Case B).
+    let mut clean_snap = snap.clone();
+    clean_snap.state.offball_spacing_hysteresis = None;
+    clean_snap.state.screen_read_persistence = None;
+    let base_bytes = clean_snap.try_to_canonical_le_bytes().unwrap();
+    for tag in [OFFBALL_SPACING_HYSTERESIS_TAG, SCREEN_READ_PERSISTENCE_TAG] {
+        let mut truncated = base_bytes.clone();
+        truncated.extend_from_slice(&tag[..2]);
+        let err = EngineCheckpointSnapshotV2::decode_compat(&truncated).unwrap_err();
+        assert!(
+            matches!(err, DecodeError::TrailingBytes { .. }),
+            "partial prefix {:?} must fail with TrailingBytes, got {:?}",
+            &tag[..2],
+            err
+        );
+    }
+
+    // SRP1 v28 closure item #1: possession_side == None -> "srp1.possession_none"
+    {
+        let mut bad = engine.state.clone();
+        bad.offball_spacing_hysteresis = None;
+        bad.possession_side = None;
+        bad.screen_read_persistence = Some(valid_srp);
+        assert_eq!(
+            bad.try_to_canonical_le_bytes().unwrap_err(),
+            DecodeError::InvalidFieldValue {
+                field: "srp1.possession_none"
+            }
+        );
+    }
+
+    // SRP1 side mismatch -> "srp1.side_mismatch"
+    {
+        let mut bad = engine.state.clone();
+        bad.offball_spacing_hysteresis = None;
+        bad.possession_side = Some(CommandSide::Away);
+        bad.screen_read_persistence = Some(valid_srp);
+        assert_eq!(
+            bad.try_to_canonical_le_bytes().unwrap_err(),
+            DecodeError::InvalidFieldValue {
+                field: "srp1.side_mismatch"
+            }
+        );
+    }
+
+    // SRP1 outside LiveBall -> "srp1.game_phase"
+    {
+        let mut bad = engine.state.clone();
+        bad.offball_spacing_hysteresis = None;
+        bad.game_phase = GamePhase::GameOver;
+        bad.screen_read_persistence = Some(valid_srp);
+        assert_eq!(
+            bad.try_to_canonical_le_bytes().unwrap_err(),
+            DecodeError::InvalidFieldValue {
+                field: "srp1.game_phase"
+            }
+        );
+    }
+
+    // SRP1 invalid hold_ticks (0 or > 20) -> "srp1.hold_ticks"
+    for bad_ticks in [0u8, 21u8] {
+        let mut bad = engine.state.clone();
+        bad.offball_spacing_hysteresis = None;
+        bad.screen_read_persistence = Some(ScreenReadPersistence {
+            side: CommandSide::Home,
+            hold_ticks: bad_ticks,
+        });
+        assert_eq!(
+            bad.try_to_canonical_le_bytes().unwrap_err(),
+            DecodeError::InvalidFieldValue {
+                field: "srp1.hold_ticks"
+            }
+        );
+    }
+
+    // OSH1 invalid active_mask (0 or upper bits set) & inactive slot nonzero
+    for bad_mask in [0u8, 0x21u8] {
+        let mut bad = engine.state.clone();
+        bad.screen_read_persistence = None;
+        let mut osh = valid_osh;
+        osh.active_mask = bad_mask;
+        bad.offball_spacing_hysteresis = Some(osh);
+        assert_eq!(
+            bad.try_to_canonical_le_bytes().unwrap_err(),
+            DecodeError::InvalidFieldValue {
+                field: "osh1.active_mask"
+            }
+        );
+    }
+    {
+        let mut bad = engine.state.clone();
+        bad.screen_read_persistence = None;
+        let mut osh = valid_osh;
+        osh.hold_ticks[1] = 2; // bit 1 is inactive
+        bad.offball_spacing_hysteresis = Some(osh);
+        assert_eq!(
+            bad.try_to_canonical_le_bytes().unwrap_err(),
+            DecodeError::InvalidFieldValue {
+                field: "osh1.inactive_slot_nonzero"
+            }
+        );
+    }
+}
+
+#[test]
+fn phase_fg_live_simulation_barrier_and_zero_drift() {
+    use hoops_spec::ShotKinematicsConfigV1;
+
+    // 1. Default (shot_kinematics == None): OSH1 and SRP1 stay None across 400 ticks.
+    let spec_none = make_init_spec_with_ruleset(33, RuleSet::nba_default(), "h", "a", 12);
+    let mut sink_none = VecSimSink::default();
+    let mut eng_none = SimulationEngine::new(&spec_none, &mut sink_none).unwrap();
+    for _ in 0..400 {
+        eng_none.step(&mut sink_none);
+        assert!(eng_none.state.offball_spacing_hysteresis.is_none());
+        assert!(eng_none.state.screen_read_persistence.is_none());
+    }
+
+    // 2. Enabled (shot_kinematics == Some(default)): OSH1 fires, every tick satisfies
+    //    try_to_canonical_le_bytes() & decode round-trip, and exit barrier clears outside LiveBall.
+    let mut spec_skc = make_init_spec_with_ruleset(33, RuleSet::nba_default(), "h", "a", 12);
+    spec_skc.shot_kinematics = Some(ShotKinematicsConfigV1::default());
+    let mut sink_skc = VecSimSink::default();
+    let mut eng_skc = SimulationEngine::new(&spec_skc, &mut sink_skc).unwrap();
+    let mut saw_osh1 = false;
+    let mut saw_deadball_clear = false;
+    for _ in 0..400 {
+        eng_skc.step(&mut sink_skc);
+        if eng_skc.state.offball_spacing_hysteresis.is_some() {
+            saw_osh1 = true;
+        }
+        if eng_skc.state.game_phase != GamePhase::LiveBall {
+            assert!(eng_skc.state.offball_spacing_hysteresis.is_none());
+            assert!(eng_skc.state.screen_read_persistence.is_none());
+            saw_deadball_clear = true;
+        }
+        let bytes = eng_skc
+            .state
+            .try_to_canonical_le_bytes()
+            .expect("every live tick must satisfy all extension invariants");
+        let rt = hoops_core::state::GameState::from_canonical_le_bytes(&bytes)
+            .expect("every live tick must round-trip cleanly");
+        assert_eq!(rt.offball_spacing_hysteresis, eng_skc.state.offball_spacing_hysteresis);
+        assert_eq!(rt.screen_read_persistence, eng_skc.state.screen_read_persistence);
+    }
+    assert!(saw_osh1, "expected OSH1 to activate during 400-tick live sim");
+    assert!(saw_deadball_clear, "expected at least one non-LiveBall tick verifying exit barrier");
+}

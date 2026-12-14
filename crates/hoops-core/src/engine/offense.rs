@@ -3562,8 +3562,30 @@ impl SimulationEngine {
                 self.teams[off_idx].players[rank].attributes[AttrIdx::TopSpeed],
             ),
         };
+        if self.shot_kinematics.is_some() && !matches!(chosen, CandidateAction::Hold) {
+            self.state.screen_read_persistence = None;
+        }
         match chosen {
             CandidateAction::Hold => {
+                if self.shot_kinematics.is_some() {
+                    if self.state.game_phase == GamePhase::LiveBall
+                        && self.state.possession_side == Some(off_side)
+                        && self.state.screen_ready_ticks[off_idx] > 0
+                    {
+                        let prev_ticks = self
+                            .state
+                            .screen_read_persistence
+                            .filter(|s| s.side == off_side)
+                            .map_or(0, |s| s.hold_ticks);
+                        self.state.screen_read_persistence =
+                            Some(crate::state::ScreenReadPersistence {
+                                side: off_side,
+                                hold_ticks: prev_ticks.saturating_add(1).min(20),
+                            });
+                    } else {
+                        self.state.screen_read_persistence = None;
+                    }
+                }
                 self.record_hold_commitment(off_idx, owner_slot, owner_r);
                 #[cfg(test)]
                 super::clutch_probe::accepted_without_action();
@@ -4438,7 +4460,27 @@ impl SimulationEngine {
                     base_follow - paint_passive_penalty - handoff_wait - late
                 }
                 CandidateAction::Hold => {
-                    ctx.epv_eval.epv_hold(0.004).max(set_play_rhythm - 0.22) - paint_passive_penalty
+                    let screen_wait_bonus = if self.shot_kinematics.is_some()
+                        && !ctx.in_backcourt_phase
+                        && ctx.sc_ds > 50
+                        && (self.state.screen_ready_ticks[ctx.off_idx] > 0 || has_screen_advantage)
+                    {
+                        let held = self
+                            .state
+                            .screen_read_persistence
+                            .filter(|s| usize::from(s.side == CommandSide::Away) == ctx.off_idx)
+                            .map_or(0, |s| s.hold_ticks);
+                        if held < 6 {
+                            0.14 * (1.0 - f64::from(held) / 6.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    ctx.epv_eval.epv_hold(0.004).max(set_play_rhythm - 0.22)
+                        - paint_passive_penalty
+                        + screen_wait_bonus
                 }
                 CandidateAction::PumpFake => {
                     ctx.epv_eval.epv_hold(0.004) + 0.18 * ctx.c_geom - paint_passive_penalty
