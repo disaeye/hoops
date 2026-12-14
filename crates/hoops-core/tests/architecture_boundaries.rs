@@ -425,3 +425,45 @@ fn guard6_model_observation_strips_internal_heuristic_scores() {
         "Guard 6 violated: sanitized_for_model() leaked internal code_score"
     );
 }
+
+#[test]
+fn guard7_decision_kind_exhaustive_roundtrip_and_router_isolation() {
+    use hoops_core::decision::TeamSide;
+    use hoops_core::{CodeDecisionProvider, DecisionKind, DecisionRouter};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    let mut names = BTreeSet::new();
+    for kind in DecisionKind::ALL {
+        let name = kind.as_str();
+        assert!(!name.is_empty(), "DecisionKind::as_str must be non-empty");
+        assert!(
+            names.insert(name),
+            "duplicate DecisionKind::as_str value: {name}"
+        );
+        assert_eq!(
+            DecisionKind::from_name(name),
+            Some(kind),
+            "DecisionKind::from_name failed to round-trip {name}"
+        );
+
+        let mut router = DecisionRouter::default();
+        let custom = Arc::new(CodeDecisionProvider::new(format!("custom_{name}"), 0.0, true));
+        router.set_scoped_provider(TeamSide::Home, kind, custom);
+        assert!(router.has_custom_provider(TeamSide::Home, kind));
+        assert!(!router.has_custom_provider(TeamSide::Away, kind));
+        assert_eq!(
+            router.provider_for(TeamSide::Home, kind).id(),
+            format!("custom_{name}")
+        );
+        for other in DecisionKind::ALL {
+            if other != kind {
+                assert!(
+                    !router.has_custom_provider(TeamSide::Home, other),
+                    "scoped provider for {name} leaked into {}",
+                    other.as_str()
+                );
+            }
+        }
+    }
+}

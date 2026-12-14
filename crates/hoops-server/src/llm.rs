@@ -294,6 +294,20 @@ pub fn resolve_endpoint_url(config: &ModelProfileConfig) -> String {
     }
 }
 
+/// Exhaustive per-domain tactical guidance included in model prompts.
+/// Having no wildcard arm ensures adding a new `DecisionKind` fails to compile
+/// in `hoops-server` until its model prompt guidance is explicitly wired.
+pub const fn domain_guidance(kind: DecisionKind) -> &'static str {
+    match kind {
+        DecisionKind::PlayCall => "Select the offensive play call best suited to score, clock, and matchups.",
+        DecisionKind::DefenseScheme => "Select the defensive coverage scheme best suited to opponent spacing and threats.",
+        DecisionKind::GameManagement => "Select the coaching game-management action (timeout, challenge, or foul strategy).",
+        DecisionKind::OnBallDecision => "Select the ball-handler action balancing shot quality, passing lanes, and shot clock.",
+        DecisionKind::OffBallDecision => "Select the off-ball movement, cut, screen, or spacing action.",
+        DecisionKind::DefensiveReaction => "Select the defensive contest, switch, help, or rebound crash reaction.",
+    }
+}
+
 /// Build the protocol-specific JSON request payload from a sanitized `DecisionInput`.
 pub fn build_protocol_payload(config: &ModelProfileConfig, input: &DecisionInput) -> Value {
     let clean = input.sanitized_for_model();
@@ -342,7 +356,7 @@ pub fn build_protocol_payload(config: &ModelProfileConfig, input: &DecisionInput
         ModelProtocol::Openai | ModelProtocol::OpenaiCompatible => {
             let allowed_ids: Vec<&str> =
                 clean.legal_actions.iter().map(|a| a.id.as_str()).collect();
-            let system_prompt = "You are a basketball tactical decision engine. Respond ONLY with a valid JSON object: {\"action_id\": \"<one of legal_actions.id>\", \"rationale\": \"<short reason>\"}.";
+            let system_prompt = format!("You are a basketball tactical decision engine. {} Respond ONLY with a valid JSON object: {{\"action_id\": \"<one of legal_actions.id>\", \"rationale\": \"<short reason>\"}}.", domain_guidance(clean.kind));
             let user_prompt = serde_json::to_string(&clean).unwrap_or_default();
             json!({
                 "model": config.model_id,
@@ -1023,5 +1037,39 @@ mod tests {
         assert_eq!(mask_api_key("sk-proj-1234567890abcd"), "sk-p****abcd");
         assert_eq!(mask_api_key("short"), "****");
         assert_eq!(mask_api_key(""), "");
+    }
+
+    #[test]
+    fn all_decision_kinds_build_sanitized_payload_with_guidance() {
+        let cfg = ModelProfileConfig {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            protocol: ModelProtocol::Openai,
+            base_url: "https://api.openai.com/v1".to_string(),
+            model_id: "gpt-4o-mini".to_string(),
+            api_key: String::new(),
+            timeout_ms: 1000,
+            temperature: 0.2,
+            max_tokens: 128,
+            extra_headers: BTreeMap::new(),
+        };
+        for kind in DecisionKind::ALL {
+            let guidance = domain_guidance(kind);
+            assert!(!guidance.is_empty(), "empty guidance for {:?}", kind);
+            let mut input = sample_test_decision_input();
+            input.kind = kind;
+            let payload = build_protocol_payload(&cfg, &input);
+            let serialized = serde_json::to_string(&payload).unwrap();
+            assert!(
+                serialized.contains(guidance),
+                "payload missing domain guidance for {:?}",
+                kind
+            );
+            assert!(
+                !serialized.contains("heuristic_score"),
+                "payload leaked heuristic_score for {:?}",
+                kind
+            );
+        }
     }
 }
