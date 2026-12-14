@@ -1658,3 +1658,83 @@ fn phase_fg_live_simulation_barrier_and_zero_drift() {
     assert!(saw_osh1, "expected OSH1 to activate during 400-tick live sim");
     assert!(saw_deadball_clear, "expected at least one non-LiveBall tick verifying exit barrier");
 }
+
+
+#[test]
+#[ignore = "Phase H deterministic A/B diagnostic across seeds [33, 34, 35]"]
+fn phase_h_ab_verification_seeds_33_34_35() {
+    use hoops_spec::ShotKinematicsConfigV1;
+
+    for seed in [33u64, 34, 35] {
+        let mut results = Vec::new();
+        for (label, skc) in [
+            ("A_default_None", None),
+            ("B_skc1_default", Some(ShotKinematicsConfigV1::default())),
+        ] {
+            let mut spec = make_init_spec_with_ruleset(seed, RuleSet::nba_default(), "h", "a", 12);
+            spec.shot_kinematics = skc;
+            let mut sink = VecSimSink::default();
+            let mut eng = SimulationEngine::new(&spec, &mut sink).unwrap();
+            let mut shl2_ticks = 0u32;
+            let mut osh1_ticks = 0u32;
+            let mut srp1_ticks = 0u32;
+            for _ in 0..2400 {
+                let status = eng.step(&mut sink);
+                if eng.state.shot_lifecycle.takeoff_snapshot.is_some() {
+                    shl2_ticks += 1;
+                }
+                if eng.state.offball_spacing_hysteresis.is_some() {
+                    osh1_ticks += 1;
+                }
+                if eng.state.screen_read_persistence.is_some() {
+                    srp1_ticks += 1;
+                }
+                assert!(
+                    eng.state.try_to_canonical_le_bytes().is_ok(),
+                    "seed={seed} {label} tick={} failed extension invariant",
+                    eng.state.sim_tick
+                );
+                let _ = status;
+                if eng.state.game_phase == GamePhase::GameOver {
+                    break;
+                }
+            }
+            let mut fga = 0u32;
+            let mut fgm = 0u32;
+            let mut tpa = 0u32;
+            let mut tpm = 0u32;
+            for ev in &sink.events {
+                match ev.payload {
+                    GameRecordEventPayload::ShotReleased { shot_value, .. } => {
+                        if shot_value == 3 {
+                            tpa += 1;
+                        }
+                    }
+                    GameRecordEventPayload::ShotResolved { points_awarded, .. } => {
+                        fga += 1;
+                        if points_awarded > 0 {
+                            fgm += 1;
+                        }
+                        if points_awarded == 3 {
+                            tpm += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let home_pts = eng.state.team_states[0].score_on_court;
+            let away_pts = eng.state.team_states[1].score_on_court;
+            println!(
+                "seed={seed} {label}: score={home_pts}-{away_pts} FGM/FGA={fgm}/{fga} 3PM/3PA={tpm}/{tpa} shl2_ticks={shl2_ticks} osh1_ticks={osh1_ticks} srp1_ticks={srp1_ticks}"
+            );
+            if skc.is_none() {
+                assert_eq!(shl2_ticks, 0);
+                assert_eq!(osh1_ticks, 0);
+                assert_eq!(srp1_ticks, 0);
+            }
+            results.push((fga, fgm, tpa, tpm, shl2_ticks, osh1_ticks, srp1_ticks));
+        }
+        assert!(results[1].4 > 0, "seed={seed} expected SHL2 takeoff snapshots");
+        assert!(results[1].5 > 0, "seed={seed} expected OSH1 ticks");
+    }
+}
