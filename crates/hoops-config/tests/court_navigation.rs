@@ -129,7 +129,6 @@ fn measure(rule: &str, seed: u64, limit: u32) -> NavigationStats {
     stats
 }
 
-#[ignore = "tier3-telemetry"]
 #[test]
 fn fixed_seed_games_limit_unforced_excursions_without_blocking_inbounders() {
     for (rule, seed) in [("nba", 42), ("fiba", 7), ("nba", 33), ("nba", 77)] {

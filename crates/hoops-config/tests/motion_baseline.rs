@@ -1,13 +1,9 @@
 //! Read-only full-match baseline over the shipped Boston configuration.
 //! Run: cargo test --release -p hoops-config --test motion_baseline -- --ignored --nocapture
 use std::collections::BTreeMap;
-#[cfg(feature = "baseline-probe")]
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use hoops_config::ConfigBundle;
-#[cfg(feature = "baseline-probe")]
-use hoops_core::engine::baseline_probe::{ProbeGuard, ProbeTrace};
 use hoops_core::rules::attack_direction;
 use hoops_core::*;
 
@@ -60,8 +56,6 @@ fn boston_motion_baseline() {
         .unwrap();
     let bundle = ConfigBundle::load_from_dir(&root).unwrap();
     let mut total = ShotStats::default();
-    #[cfg(feature = "baseline-probe")]
-    let mut probe_totals = ProbeTrace::default();
     let mut total_ticks = 0u64;
     let mut total_events = 0u64;
     let mut total_ground_prep_kinematic_ticks = 0u64;
@@ -82,8 +76,6 @@ fn boston_motion_baseline() {
             .unwrap();
         let mut sink = VecSimSink::default();
         let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        #[cfg(feature = "baseline-probe")]
-        let probe = ProbeGuard::begin();
         let mut commands = Vec::new();
         let mut pending: [Option<ShotStart>; 30] = [None; 30];
         let mut shots = ShotStats::default();
@@ -253,25 +245,6 @@ fn boston_motion_baseline() {
             game_drives,
             game_unready,
         ));
-        #[cfg(feature = "baseline-probe")]
-        {
-            let trace = probe.finish();
-            assert!(
-                !trace.movement.is_empty(),
-                "seed {seed} movement trace empty"
-            );
-            assert!(
-                !trace.decisions.is_empty(),
-                "seed {seed} decision trace empty"
-            );
-            assert!(!trace.screens.is_empty(), "seed {seed} screen trace empty");
-            assert!(!trace.ticks.is_empty(), "seed {seed} tick trace empty");
-            probe_totals.movement.extend(trace.movement);
-            probe_totals.decisions.extend(trace.decisions);
-            probe_totals.shots.extend(trace.shots);
-            probe_totals.screens.extend(trace.screens);
-            probe_totals.ticks.extend(trace.ticks);
-        }
         assert_eq!(
             engine.state.end_reason,
             Some(GameEndReason::Normal),
@@ -308,13 +281,4 @@ fn boston_motion_baseline() {
     eprintln!("ground_prep_kinematic_ticks={total_ground_prep_kinematic_ticks}");
     eprintln!("drive_starts_with_active_set_screen={drive_starts_with_screen} ready_lt2={drives_not_ready} not_ready_rate_pct={:.2}",100.0*drives_not_ready as f64/drive_starts_with_screen.max(1) as f64);
     eprintln!("event_type_counts={event_types:?}");
-    #[cfg(feature = "baseline-probe")]
-    eprintln!(
-        "probe_samples movement={} decisions={} shots={} screens={} ticks={}",
-        probe_totals.movement.len(),
-        probe_totals.decisions.len(),
-        probe_totals.shots.len(),
-        probe_totals.screens.len(),
-        probe_totals.ticks.len(),
-    );
 }

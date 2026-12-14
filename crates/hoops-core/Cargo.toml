@@ -7,8 +7,6 @@ edition.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [features]
-# Default-off, read-only runtime diagnostics. Enable only for controlled audits.
-baseline-probe = []
 # Companion verifier build only (`--features wasm-verify`, separate target dir).
 # It adds `hoops_engine_from_checkpoint`; the production artifact never enables it,
 # so its frozen 15-export ABI is unchanged.

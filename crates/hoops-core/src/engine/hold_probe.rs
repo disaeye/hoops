@@ -342,7 +342,7 @@ fn v4_checkpoint_restores_the_accepted_hold_and_v3_remains_readable() {
     );
 
     // V3 archives remain readable and pin the legacy one-tick Hold semantics.
-    // A current (v5, empty-OSH1) re-encoding of a V3 restore preserves that lineage.
+    // A current (v5) re-encoding of a V3 restore must preserve that semantic lineage.
     let v3 = restored_checkpoint.encode_legacy_v3().unwrap();
     let legacy = SliceCheckpointV3::decode(&v3).unwrap();
     assert!(!legacy.persistent_hold_semantics_for_test());

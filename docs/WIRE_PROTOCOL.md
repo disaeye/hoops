@@ -9,8 +9,7 @@
 - 字节序：所有多字节整数与定长结构统一采用 **Little-Endian**（通过 [`CanonicalLeBytes`](../crates/hoops-spec/src/canonical_le_bytes.rs) 编解码）。
 - 非有限浮点防御：`round_away_from_zero` 遇到 `NaN` / `Inf` 返回 `DecodeError::NonFiniteValue`。
 - 核心领域常量（定义于 [`tunables.rs`](../crates/hoops-spec/src/tunables.rs) 与 [`enums.rs`](../crates/hoops-spec/src/enums.rs)，规范编解码位于 [`wire_schema_v1/tunables.rs`](../crates/hoops-spec/src/wire_schema_v1/tunables.rs) 与 [`wire_schema_v1/enums.rs`](../crates/hoops-spec/src/wire_schema_v1/enums.rs)）：
--   - `WIRE_V2 = 2`：当前初始化规格为 [`MatchInitSpecV2`](../crates/hoops-spec/src/config_ir.rs)（编码位于 [`wire_schema_v1/config_ir.rs`](../crates/hoops-spec/src/wire_schema_v1/config_ir.rs)），`read_canonical_le_compat` / `decode_compat` 先预读前导 `VersionedEnvelopeHeader` 或首 2 字节 `u16` 版本号再显式分派 `1`（历史 `MatchInitSpecV1` 升级）与 `2`（`MatchInitSpecV2`），不做推测性试探回退解码。
-  - 可选投篮动力学配置：`<config_dir>/shot_kinematics.json` 可注入 `ShotKinematicsConfigV1`；合法配置编码为紧接 PGB2/DEF2 等既有 Spec V2 扩展之后的 `SKC1` 尾缀（4 字节标签 + `u16` 版本 + 7 个按声明顺序写入的 LE `f64`，共 62 字节）。配置缺失时不写尾缀，既有 `ConfigHashes` 不变；V2 解码的残片、非法值、未知版本和未知尾缀均拒绝。该配置为实验性内核输入，不属于 `EngineTunables` 或六槽配置哈希。
+  - `WIRE_V2 = 2`：当前初始化规格为 [`MatchInitSpecV2`](../crates/hoops-spec/src/config_ir.rs)（编码位于 [`wire_schema_v1/config_ir.rs`](../crates/hoops-spec/src/wire_schema_v1/config_ir.rs)），`read_canonical_le_compat` / `decode_compat` 先预读前导 `VersionedEnvelopeHeader` 或首 2 字节 `u16` 版本号再显式分派 `1`（历史 `MatchInitSpecV1` 升级）与 `2`（`MatchInitSpecV2`），不做推测性试探回退解码。
   - **V3+ 显式版本信封约定**：[`wire_schema_v1/mod.rs`](../crates/hoops-core/src/wire_schema_v1/mod.rs) 定义 6 字节定长头 `VersionedEnvelopeHeader`（`ENVELOPE_HEADER_BYTES = 6`：`magic: [u8; 4]` + `version: u16` 小端），预留 `MAGIC_CHECKPOINT_V3 = b"HCP3"` 与 `MAGIC_SPEC_V3 = b"MSP3"` 供未来 V3+ 检查点与规格载荷显式路由；当前 V1/V2 兼容解码器识别到 V3 信封魔数时直接返回 `DecodeError::UnsupportedVersion`。
   - `EngineTunables`：`FIELD_COUNT = 117`，`SCALAR_COUNT = 173`。
   - `RuleCode::COUNT = 38`

@@ -551,65 +551,6 @@ fn legacy_v1_artifacts_still_decode() {
     assert!(event_reader.remaining() == 0, "trailing legacy event bytes");
 }
 
-#[test]
-fn skc1_spec_v2_dispatch_rejects_malformed_or_unknown_suffixes_without_legacy_fallback() {
-    let base = make_init_spec(42).to_canonical_le_bytes();
-    for suffix in [b"S".as_slice(), b"SK".as_slice(), b"SKC".as_slice()] {
-        let mut bytes = base.clone();
-        bytes.extend_from_slice(suffix);
-        assert!(MatchInitSpecV2::from_canonical_le_bytes(&bytes).is_err());
-        assert!(MatchInitSpecV2::decode_compat(&bytes).is_err());
-    }
-    let mut wrong_version = make_init_spec(42).to_canonical_le_bytes();
-    wrong_version.extend_from_slice(b"SKC1");
-    wrong_version.extend_from_slice(&2u16.to_le_bytes());
-    assert_eq!(
-        MatchInitSpecV2::decode_compat(&wrong_version),
-        Err(DecodeError::UnsupportedVersion { version: 2 })
-    );
-
-    let mut truncated_payload = make_init_spec(42).to_canonical_le_bytes();
-    truncated_payload.extend_from_slice(b"SKC1");
-    truncated_payload.extend_from_slice(&1u16.to_le_bytes());
-    truncated_payload.extend_from_slice(&[0u8; 55]);
-    assert!(matches!(
-        MatchInitSpecV2::decode_compat(&truncated_payload),
-        Err(DecodeError::UnexpectedEof { .. })
-    ));
-
-    let mut unknown = base;
-    unknown.extend_from_slice(b"UNKN");
-    assert!(MatchInitSpecV2::from_canonical_le_bytes(&unknown).is_err());
-    assert!(MatchInitSpecV2::decode_compat(&unknown).is_err());
-
-    let legacy = include_bytes!("fixtures/legacy_v1/match_init_spec_v1.bin");
-    assert!(MatchInitSpecV2::decode_compat(legacy).is_ok());
-}
-
-#[test]
-fn skc1_spec_tail_round_trips_after_all_existing_extensions() {
-    let mut spec = golden_v2_spec();
-    spec.shot_kinematics = Some(ShotKinematicsConfigV1 {
-        ground_prep_brake_accel_m_s2: 4.0,
-        ground_prep_turn_rate_rad_s: 6.0,
-        speed_free_threshold_m_s: 1.0,
-        speed_penalty_span_m_s: 3.0,
-        facing_free_threshold_rad: 0.2,
-        facing_penalty_span_rad: 1.0,
-        max_imbalance_logit_penalty: 1.5,
-    });
-    let encoded = spec.to_canonical_le_bytes();
-    assert_eq!(&encoded[encoded.len() - 62..encoded.len() - 58], b"SKC1");
-    assert_eq!(
-        &encoded[encoded.len() - 58..encoded.len() - 56],
-        &1u16.to_le_bytes()
-    );
-    assert_eq!(
-        MatchInitSpecV2::from_canonical_le_bytes(&encoded).unwrap(),
-        spec
-    );
-}
-
 /// Current-revision artifacts must round-trip byte-for-byte.
 #[test]
 fn current_v2_artifacts_round_trip() {
@@ -916,7 +857,6 @@ fn current_v2_golden_vectors_decode_byte_exact() {
         vec![[2, 9]]
     );
     assert_eq!(spec.to_canonical_le_bytes().as_slice(), spec_bytes);
-    assert!(spec.shot_kinematics.is_none());
 
     let cp_bytes = include_bytes!("fixtures/current_v2/engine_checkpoint_v2.bin");
     let checkpoint = EngineCheckpointSnapshotV2::from_canonical_le_bytes(cp_bytes)

@@ -10,84 +10,6 @@ fn configs_dir() -> PathBuf {
         .unwrap()
 }
 
-fn copy_config_tree(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let source = entry.path();
-        let target = to.join(entry.file_name());
-        if source.is_dir() {
-            copy_config_tree(&source, &target);
-        } else {
-            std::fs::copy(source, target).unwrap();
-        }
-    }
-}
-
-#[test]
-fn shot_kinematics_json_loads_validates_and_injects_without_component_hash_changes() {
-    let base = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
-    assert!(base.shot_kinematics.is_none());
-    let root = std::env::temp_dir().join(format!("hoops-skc1-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    copy_config_tree(&configs_dir(), &root);
-    std::fs::write(
-        root.join("shot_kinematics.json"),
-        r#"{
-        "ground_prep_brake_accel_m_s2": 4.0,
-        "ground_prep_turn_rate_rad_s": 6.0,
-        "speed_free_threshold_m_s": 1.0,
-        "speed_penalty_span_m_s": 3.0,
-        "facing_free_threshold_rad": 0.2,
-        "facing_penalty_span_rad": 1.0,
-        "max_imbalance_logit_penalty": 1.5
-    }"#,
-    )
-    .unwrap();
-    let configured = ConfigBundle::load_from_dir(&root).unwrap();
-    let spec = configured
-        .build_match_init_spec(
-            "nba",
-            "boston_five_out",
-            "mile_high_hub",
-            42,
-            StateHashMode::PerTickRolling,
-        )
-        .unwrap();
-    assert!(spec.shot_kinematics.is_some());
-    assert_eq!(
-        spec.config_hashes,
-        base.build_match_init_spec(
-            "nba",
-            "boston_five_out",
-            "mile_high_hub",
-            42,
-            StateHashMode::PerTickRolling,
-        )
-        .unwrap()
-        .config_hashes
-    );
-    let mut sink = NullSimSink;
-    let engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-    assert_eq!(engine.shot_kinematics(), spec.shot_kinematics.as_ref());
-
-    std::fs::write(
-        root.join("shot_kinematics.json"),
-        r#"{
-        "ground_prep_brake_accel_m_s2": 0.1,
-        "ground_prep_turn_rate_rad_s": 6.0,
-        "speed_free_threshold_m_s": 1.0,
-        "speed_penalty_span_m_s": 3.0,
-        "facing_free_threshold_rad": 0.2,
-        "facing_penalty_span_rad": 1.0,
-        "max_imbalance_logit_penalty": 1.5
-    }"#,
-    )
-    .unwrap();
-    assert!(ConfigBundle::load_from_dir(&root).is_err());
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 #[test]
 fn test_load_all_workspace_configs_and_deterministic_hashes() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
@@ -458,7 +380,8 @@ impl SimSink for FullGameChecks {
     }
 }
 
-fn full_games_count_minutes_once_and_replace_disqualified_players_impl() {
+#[test]
+fn full_games_count_minutes_once_and_replace_disqualified_players() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     let cases = [
         ("nba", 42_u64),
@@ -560,7 +483,8 @@ fn check_full_game(bundle: &ConfigBundle, rule: &str, seed: u64) -> u32 {
 /// Overtime is a real period: a regulation tie at the buzzer must lead to an
 /// OT period that completes normally, and the court-minute accounting must
 /// follow it (240/200 regulation minutes plus 25 per OT, five players each).
-fn tied_regulation_goes_to_overtime_and_minutes_follow_impl() {
+#[test]
+fn tied_regulation_goes_to_overtime_and_minutes_follow() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     let mut overtime_verified = 0_u32;
     for (rule, seed) in [("nba", 42_u64), ("fiba", 7_u64)] {
@@ -578,6 +502,7 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow_impl() {
         let mut commands = Vec::new();
         let mut ot_ticks = 0_u32;
         let mut staged_tie = false;
+        let mut buzzer_beater_in_flight = false;
         let end = loop {
             commands.clear();
             if engine.state.quarter == 4
@@ -598,6 +523,7 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow_impl() {
                     .iter()
                     .all(|ts| ts.score_official_override.is_none()));
                 staged_tie = true;
+                buzzer_beater_in_flight = engine.state.ball.ball_state == BallState::ShotFlight;
             } else if engine.state.quarter > 4 {
                 ot_ticks += 1;
             }
@@ -619,8 +545,28 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow_impl() {
             staged_tie,
             "{rule}: fixture needs an ordinary live-ball regulation horn"
         );
-        let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
         let ot_periods = usize::from(engine.state.quarter.saturating_sub(4));
+        let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
+        if buzzer_beater_in_flight {
+            // The tie was staged while a shot released before the horn was still in the
+            // air; that basket counts, so no overtime is the correct ruling here.
+            assert_eq!(
+                ot_periods, 0,
+                "{rule}: a made buzzer-beater must not be followed by overtime"
+            );
+            assert_ne!(
+                engine.state.team_states[0].score_on_court,
+                engine.state.team_states[1].score_on_court,
+                "{rule}: the buzzer-beater must decide the game"
+            );
+            let expected = period_ds * 5;
+            assert_eq!(
+                sink.final_minutes_ds,
+                Some([expected; 2]),
+                "{rule}: regulation-only minutes"
+            );
+            continue;
+        }
         assert!(
             ot_periods >= 1,
             "{rule}: the forced tie must produce overtime"
@@ -649,19 +595,6 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow_impl() {
     );
 }
 
-mod tier2 {
-    #[test]
-    fn full_games_count_minutes_once_and_replace_disqualified_players() {
-        super::full_games_count_minutes_once_and_replace_disqualified_players_impl();
-    }
-
-    #[test]
-    fn tied_regulation_goes_to_overtime_and_minutes_follow() {
-        super::tied_regulation_goes_to_overtime_and_minutes_follow_impl();
-    }
-}
-
-#[ignore = "tier3-telemetry"]
 #[test]
 fn nba_zone_defense_clears_the_lane() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();

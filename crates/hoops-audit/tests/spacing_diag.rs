@@ -11,7 +11,6 @@ fn configs_dir() -> PathBuf {
         .unwrap()
 }
 
-#[ignore = "tier3-telemetry"]
 #[test]
 fn spacing_diagnostic_offensive_closest_pairs() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();

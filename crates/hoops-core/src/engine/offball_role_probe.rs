@@ -399,38 +399,9 @@ fn a_new_phase_supersedes_the_instruction_and_the_route() {
         .unwrap()
         .assignment
         .unwrap();
-    assert!(matches!(
-        active_route(&engine, space_roster),
-        Some(OffBallRoute::Space { .. })
-    ));
-    let space_slot = engine.state.players[usize::from(space_roster)]
-        .on_court_slot
-        .unwrap() as usize;
-    let global_slot = usize::from(space_slot);
-    engine.state.offball_spacing_hysteresis.slots[global_slot] =
-        Some(crate::state::OffballSpacingSlotCommitment {
-            possession_id: engine.state.possession_id,
-            roster_idx: space_roster,
-            target_slot_id: 4,
-            lock_remaining_ticks: crate::state::DEFAULT_LOCK_TICKS,
-        });
-    // A stable-space hysteresis record must not freeze an explicitly issued
-    // strict route. The engine clears it when the active play task supersedes it.
-    engine.step(&mut sink);
-    assert!(matches!(
-        active_route(&engine, space_roster),
-        Some(OffBallRoute::Space { .. })
-    ));
-    assert!(engine.state.offball_spacing_hysteresis.slots[global_slot].is_none());
+    assert!(matches!(before.role, AssignedRole::Space { .. }));
 
     // The play advances to a phase where the same role must cut.
-    engine.state.offball_spacing_hysteresis.slots[global_slot] =
-        Some(crate::state::OffballSpacingSlotCommitment {
-            possession_id: engine.state.possession_id,
-            roster_idx: space_roster,
-            target_slot_id: 4,
-            lock_remaining_ticks: crate::state::DEFAULT_LOCK_TICKS,
-        });
     engine.state.play_phase_idx[0] = 1;
     for _ in 0..2 {
         engine.step(&mut sink);
