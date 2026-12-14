@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Enforce minimal, drift-free documentation:
-// 1. Every relative markdown link in docs/ and root README.md must resolve to an existing file.
-// 2. Total markdown prose under docs/ must stay within the empirical byte budget (2,048 bytes),
-//    preventing unstructured specs that duplicate executable code/types/tests from creeping back.
+// 文档门禁校验：
+// 1. docs/ 与根目录 README.md 中的相对 Markdown 链接必须指向存在的文件。
+// 2. docs/ 下的 Markdown 总字节数不得超过 2048 字节（优先用类型、测试与 lint 替代散文）。
+// 3. docs/ 下的每个 Markdown 文档正文必须使用中文编写（去除代码块与行内代码后需包含中文字符）。
 
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import path from 'node:path';
@@ -23,11 +23,18 @@ const docFiles = existsSync(docsDir)
 let totalBytes = 0;
 for (const file of docFiles) {
   totalBytes += statSync(file).size;
+  const raw = readFileSync(file, 'utf8');
+  const prose = raw
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`[^`]*`/g, '');
+  if (!/[\u4e00-\u9fff]/.test(prose)) {
+    errors.push(`${path.relative(root, file)}: 文档正文必须使用中文编写。`);
+  }
 }
+
 if (totalBytes > MAX_DOCS_BYTES) {
   errors.push(
-    `docs/ prose budget exceeded: ${totalBytes} bytes > ${MAX_DOCS_BYTES} bytes. ` +
-      'Convert enforceable rules into Rust types, tests, or lints instead of adding prose.'
+    `docs/ 字节数超限：${totalBytes} > ${MAX_DOCS_BYTES} 字节。请优先将规则收敛到代码类型、测试或 lint 中。`
   );
 }
 
@@ -46,17 +53,17 @@ for (const file of filesToCheckLinks) {
     if (/^(https?:|mailto:|data:)/i.test(target)) continue;
     const resolved = path.resolve(dir, target);
     if (!existsSync(resolved)) {
-      errors.push(`${path.relative(root, file)}: broken link -> ${target}`);
+      errors.push(`${path.relative(root, file)}: 无效链接 -> ${target}`);
     }
   }
 }
 
 if (errors.length > 0) {
-  console.error('verify_docs.mjs failed:');
+  console.error('verify_docs.mjs 校验失败：');
   for (const err of errors) console.error('  -', err);
   process.exit(1);
 }
 
 console.log(
-  `verify_docs.mjs passed (${docFiles.length} doc file(s), ${totalBytes}/${MAX_DOCS_BYTES} bytes, all links valid).`
+  `verify_docs.mjs 校验通过（${docFiles.length} 个中文文档，${totalBytes}/${MAX_DOCS_BYTES} 字节，链接有效）。`
 );
