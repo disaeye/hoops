@@ -6545,7 +6545,30 @@ impl SimulationEngine {
         {
             return;
         }
+        let captured_snapshot = if self.shot_kinematics.is_some() {
+            let attack_dir = crate::rules::attack_direction(self.state.quarter, owner_team);
+            let rim_xy = self.geom.rim_xy(attack_dir);
+            let horiz_speed_m_s = libm::hypot(shooter.vx_m_s, shooter.vy_m_s);
+            let rim_dx = rim_xy.0 - shooter.x_m;
+            let rim_dy = rim_xy.1 - shooter.y_m;
+            let facing_err_rad = if libm::hypot(rim_dx, rim_dy) > 1.0e-9 {
+                let rim_angle = libm::atan2(rim_dy, rim_dx);
+                crate::physics::wrap_angle_pi(rim_angle - shooter.facing_rad)
+                    .abs()
+                    .min(core::f64::consts::PI)
+            } else {
+                0.0
+            };
+            Some(crate::TakeoffKinematicsSnapshot {
+                horiz_speed_m_s,
+                facing_err_rad,
+                takeoff_tick: sim_tick,
+            })
+        } else {
+            None
+        };
         self.state.shot_lifecycle.phase = ShotPhase::AirRise;
+        self.state.shot_lifecycle.takeoff_snapshot = captured_snapshot;
         // The gather was already registered when the shot was committed. Keep
         // this pre-vertical transition free of a second gather side effect.
         shooter.footwork.gather_tick.get_or_insert(sim_tick);

@@ -1433,6 +1433,7 @@ impl<'a> EpvEvaluator<'a> {
     /// Build [`ShotEvalInputs`] for the current ball handler's immediate shot decision.
     /// Aligns decision-side `is_catch_and_shoot`, `form`, `assist_quality`, and `clutch`
     /// with resolution-side `release_field_goal` semantics.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_current_handler_shot_inputs(
         &self,
         shooter: &CompiledPlayerSnapshot,
@@ -1441,6 +1442,7 @@ impl<'a> EpvEvaluator<'a> {
         form_override: Option<crate::resolve::ShotForm>,
         assist_quality: f64,
         clutch: bool,
+        imbalance_logit_pen: f64,
     ) -> ShotEvalInputs {
         let zone = self.geom.shot_zone(ctx.x_m, ctx.y_m, self.attack_dir);
         let is_three = self.geom.is_three_pointer(ctx.x_m, ctx.y_m, self.attack_dir);
@@ -1469,6 +1471,7 @@ impl<'a> EpvEvaluator<'a> {
             fatigue_penalty: ctx.fatigue_pen,
             rhythm_score: ctx.rhythm,
             release_foul: false,
+            imbalance_logit_pen,
         }
     }
 
@@ -1478,7 +1481,7 @@ impl<'a> EpvEvaluator<'a> {
         shooter: &CompiledPlayerSnapshot,
         ctx: EpvShotContext,
     ) -> ShotEvalInputs {
-        self.build_current_handler_shot_inputs(shooter, ctx, false, None, 0.0, false)
+        self.build_current_handler_shot_inputs(shooter, ctx, false, None, 0.0, false, 0.0)
     }
 
     /// Build [`ShotEvalInputs`] for a projected catch-and-shoot attempt after a pass (`is_catch_and_shoot: true`).
@@ -1487,7 +1490,7 @@ impl<'a> EpvEvaluator<'a> {
         shooter: &CompiledPlayerSnapshot,
         ctx: EpvShotContext,
     ) -> ShotEvalInputs {
-        self.build_current_handler_shot_inputs(shooter, ctx, true, None, 0.0, false)
+        self.build_current_handler_shot_inputs(shooter, ctx, true, None, 0.0, false, 0.0)
     }
 
     pub fn epv_shoot_with_inputs(

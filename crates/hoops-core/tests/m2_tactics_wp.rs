@@ -345,6 +345,7 @@ fn physics_attributes_badges_fatigue_and_rebound_tunables_change_outputs() {
         fatigue_penalty: 0.0,
         rhythm_score: 0.0,
         release_foul: false,
+        imbalance_logit_pen: 0.0,
     };
     let clean = compute_shot_probabilities(&player, &tunables, &badges, input, 50.0, 0.0);
     let fatigued = compute_shot_probabilities(
@@ -2469,9 +2470,9 @@ fn epv_shot_input_builders_distinguish_handler_drive_finish_and_projected_catch(
     };
 
     let handler_off_dribble =
-        eval.build_current_handler_shot_inputs(&shooter, ctx, false, None, 0.0, false);
+        eval.build_current_handler_shot_inputs(&shooter, ctx, false, None, 0.0, false, 0.0);
     let handler_catch =
-        eval.build_current_handler_shot_inputs(&shooter, ctx, true, None, 0.25, false);
+        eval.build_current_handler_shot_inputs(&shooter, ctx, true, None, 0.25, false, 0.0);
     let drive_finish = eval.build_drive_finish_shot_inputs(&shooter, ctx);
     let projected_catch = eval.build_projected_catch_shot_inputs(&shooter, ctx);
 

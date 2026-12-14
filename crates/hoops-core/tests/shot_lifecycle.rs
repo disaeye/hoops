@@ -1394,3 +1394,61 @@ fn ground_prep_kinematics_zero_drift_when_none_and_brakes_when_enabled() {
     );
     let _ = spd_none;
 }
+
+#[test]
+fn phase_d_captures_takeoff_snapshot_and_applies_imbalance_penalty_with_floater_separation() {
+    use hoops_core::resolve::{compute_imbalance_logit_pen, ShotForm};
+    use hoops_core::{ShotKinematicsConfigV1, TakeoffKinematicsSnapshot};
+
+    // 1. Unit check: imbalance penalty distinguishes Jumper, C&S, Floater, Layup/Dunk (E-7)
+    let cfg = ShotKinematicsConfigV1::default();
+    let snap = TakeoffKinematicsSnapshot {
+        horiz_speed_m_s: 3.2,
+        facing_err_rad: 0.85,
+        takeoff_tick: 102,
+    };
+    let pen_pullup = compute_imbalance_logit_pen(snap, ShotForm::Jumper, false, &cfg);
+    let pen_cs = compute_imbalance_logit_pen(snap, ShotForm::Jumper, true, &cfg);
+    let pen_floater = compute_imbalance_logit_pen(snap, ShotForm::Floater, false, &cfg);
+    let pen_layup = compute_imbalance_logit_pen(snap, ShotForm::Layup, false, &cfg);
+    assert!(pen_pullup > pen_cs && pen_cs > pen_floater && pen_floater > 0.0);
+    assert_eq!(pen_layup, 0.0);
+
+    // 2. End-to-end takeoff capture at advance_shot_phase_before_vertical (SHL2 emitted)
+    let (_, mut eng, mut sink) = controlled_shot_fixture(4041, 3, DribbleStatus::Dribbling, false);
+    eng.shot_kinematics = Some(cfg);
+    let shooter = usize::from(eng.state.team_states[0].active_lineup_slots[0]);
+
+    // Tick 100 -> GroundPrep (takeoff_at_tick=102, release_at_tick=103)
+    let _ = eng.step(&mut sink);
+    assert_eq!(eng.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+    assert!(eng.state.shot_lifecycle.takeoff_snapshot.is_none());
+
+    // Inject lateral motion before Tick 101 (GroundPrep kinematics)
+    eng.state.players[shooter].vx_m_s = 0.0;
+    eng.state.players[shooter].vy_m_s = 4.0;
+    let _ = eng.step(&mut sink);
+    assert_eq!(eng.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
+    assert!(eng.state.shot_lifecycle.takeoff_snapshot.is_none());
+
+    // Tick 102 -> AirRise: unique capture of TakeoffKinematicsSnapshot & SHL2 round-trip
+    let _ = eng.step(&mut sink);
+    assert_eq!(eng.state.shot_lifecycle.phase, ShotPhase::AirRise);
+    let captured = eng
+        .state
+        .shot_lifecycle
+        .takeoff_snapshot
+        .expect("AirRise with shot_kinematics enabled must capture TakeoffKinematicsSnapshot");
+    assert_eq!(captured.takeoff_tick, 102);
+    assert!(captured.horiz_speed_m_s > 0.0);
+    let cp_bytes = eng
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("SHL2 checkpoint encodes");
+    let decoded = EngineCheckpointSnapshotV2::decode_compat(&cp_bytes).expect("SHL2 decodes");
+    assert_eq!(decoded.state.shot_lifecycle.takeoff_snapshot, Some(captured));
+
+    // Tick 103 -> release clears shot_lifecycle cleanly
+    let _ = eng.step(&mut sink);
+    assert_eq!(eng.state.shot_lifecycle, ShotLifecycleState::default());
+}

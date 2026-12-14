@@ -612,6 +612,7 @@ impl SimulationEngine {
                                 fatigue_penalty: player_fatigue(receiver, &self.tunables),
                                 rhythm_score: receiver.rhythm_score,
                                 release_foul: false,
+                                imbalance_logit_pen: 0.0,
                             },
                             nearest_defender * 12.0,
                             nearest_defender * 10.0,
@@ -2924,6 +2925,7 @@ impl SimulationEngine {
                 return Ok(());
             }
             if windup_finished {
+                let takeoff_snapshot = self.state.shot_lifecycle.takeoff_snapshot;
                 self.clear_pending_shot();
                 return self.release_field_goal(
                     off_idx,
@@ -2934,6 +2936,7 @@ impl SimulationEngine {
                     min_def_d,
                     pending.is_catch_and_shoot,
                     pending.deferred_foul,
+                    takeoff_snapshot,
                 );
             }
             return Ok(());
@@ -3295,6 +3298,7 @@ impl SimulationEngine {
             fatigue_penalty: fat_pen,
             rhythm_score: rhythm,
             release_foul: false,
+            imbalance_logit_pen: 0.0,
         };
         let shot_probs = compute_shot_probabilities(
             shooter_snap,
@@ -4050,6 +4054,37 @@ impl SimulationEngine {
                             p_orb: 0.24,
                             p_orb_ft: 0.14,
                         };
+                        let imbalance_pen = if let Some(skc) = self.shot_kinematics.as_ref() {
+                            let shooter_state = &self.state.players[usize::from(ctx.owner_r)];
+                            let rim_xy = self.geom.rim_xy(ctx.attack_dir);
+                            let prep_ticks = if shooter_state.z_m <= 0.0
+                                && shooter_state.vz_m_s <= 0.0
+                                && matches!(ctx.form, ShotForm::Jumper | ShotForm::Floater)
+                            {
+                                2u8
+                            } else {
+                                0u8
+                            };
+                            let pred = crate::physics::predict_ground_prep_takeoff(
+                                ctx.ox,
+                                ctx.oy,
+                                shooter_state.vx_m_s,
+                                shooter_state.vy_m_s,
+                                shooter_state.facing_rad,
+                                rim_xy,
+                                prep_ticks,
+                                skc,
+                                self.state.sim_tick.saturating_add(u32::from(prep_ticks)),
+                            );
+                            crate::resolve::compute_imbalance_logit_pen(
+                                pred,
+                                ctx.form,
+                                ctx.is_catch_and_shoot,
+                                skc,
+                            )
+                        } else {
+                            0.0
+                        };
                         let shoot_inputs = ctx.epv_eval.build_current_handler_shot_inputs(
                             ctx.shooter_snap,
                             shoot_ctx,
@@ -4057,6 +4092,7 @@ impl SimulationEngine {
                             Some(ctx.form),
                             ctx.assist_quality,
                             ctx.clutch,
+                            imbalance_pen,
                         );
                         ctx.epv_eval.epv_shoot_with_inputs(
                             ctx.shooter_snap,
@@ -4878,6 +4914,29 @@ impl SimulationEngine {
         }
         if ctx.windup_ticks == 0 {
             self.clear_pending_shot();
+            let immediate_snapshot = if self.shot_kinematics.is_some() {
+                let owner = &self.state.players[usize::from(ctx.owner_r)];
+                let attack_dir = crate::rules::attack_direction(self.state.quarter, ctx.off_idx);
+                let rim_xy = self.geom.rim_xy(attack_dir);
+                let rim_dx = rim_xy.0 - owner.x_m;
+                let rim_dy = rim_xy.1 - owner.y_m;
+                let facing_err_rad = if libm::hypot(rim_dx, rim_dy) > 1.0e-9 {
+                    crate::physics::wrap_angle_pi(
+                        libm::atan2(rim_dy, rim_dx) - owner.facing_rad,
+                    )
+                    .abs()
+                    .min(core::f64::consts::PI)
+                } else {
+                    0.0
+                };
+                Some(crate::TakeoffKinematicsSnapshot {
+                    horiz_speed_m_s: libm::hypot(owner.vx_m_s, owner.vy_m_s),
+                    facing_err_rad,
+                    takeoff_tick: self.state.sim_tick,
+                })
+            } else {
+                None
+            };
             return self.release_field_goal(
                 ctx.off_idx,
                 ctx.owner_slot.raw(),
@@ -4887,6 +4946,7 @@ impl SimulationEngine {
                 ctx.min_def_d,
                 ctx.is_catch_and_shoot,
                 None,
+                immediate_snapshot,
             );
         }
         let start_tick = self.state.sim_tick;
@@ -5252,6 +5312,7 @@ impl SimulationEngine {
         min_def_d: f64,
         is_catch_and_shoot: bool,
         windup_deferred_foul: Option<DeferredShotFoul>,
+        takeoff_snapshot: Option<crate::TakeoffKinematicsSnapshot>,
     ) -> Result<(), RngBudgetExceeded> {
         {
             let shooter = &mut self.state.players[usize::from(owner_r)];
@@ -5356,6 +5417,15 @@ impl SimulationEngine {
             rhythm_score: owner.rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25,
             // 前摇期间已判定投篮犯规时，本次出手按犯规结算（Art. 15.1.5 / OBRI 15-7）。
             release_foul: windup_deferred_foul.is_some(),
+            imbalance_logit_pen: match (takeoff_snapshot, self.shot_kinematics.as_ref()) {
+                (Some(snap), Some(skc)) => crate::resolve::compute_imbalance_logit_pen(
+                    snap,
+                    form,
+                    is_catch_and_shoot,
+                    skc,
+                ),
+                _ => 0.0,
+            },
         };
         let release_block = min_def_d <= 0.85 && c_geom >= 0.35;
         let shot_probs = compute_shot_probabilities(

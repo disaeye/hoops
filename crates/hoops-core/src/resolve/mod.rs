@@ -89,6 +89,33 @@ pub struct ShotEvalInputs {
     pub fatigue_penalty: f64,
     pub rhythm_score: f64,
     pub release_foul: bool,
+    pub imbalance_logit_pen: f64,
+}
+
+/// Compute the deterministic takeoff-imbalance logit penalty from a captured or predicted
+/// [`TakeoffKinematicsSnapshot`]. Returns `0.0` for rim finishes (`Dunk`/`Layup`) and applies
+/// separate scaling for `Floater` (E-7) and catch-and-shoot attempts.
+#[inline]
+pub fn compute_imbalance_logit_pen(
+    snapshot: crate::TakeoffKinematicsSnapshot,
+    form: ShotForm,
+    is_catch_and_shoot: bool,
+    cfg: &crate::ShotKinematicsConfigV1,
+) -> f64 {
+    let scale = match form {
+        ShotForm::Dunk | ShotForm::Layup => 0.0,
+        ShotForm::Floater => cfg.floater_imbalance_scale,
+        ShotForm::Jumper if is_catch_and_shoot => cfg.catch_and_shoot_imbalance_scale,
+        ShotForm::Jumper => 1.0,
+    };
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let excess_speed = (snapshot.horiz_speed_m_s - cfg.balanced_speed_threshold_m_s).max(0.0);
+    let excess_yaw = (snapshot.facing_err_rad - cfg.aligned_yaw_threshold_rad).max(0.0);
+    let raw = excess_speed * cfg.speed_imbalance_logit_slope
+        + excess_yaw * cfg.yaw_imbalance_logit_slope;
+    (raw * scale).clamp(0.0, cfg.max_imbalance_logit_pen)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,7 +189,7 @@ pub fn compute_shot_probabilities(
                 tunables.resolution.rhythm_logit_cap,
             );
 
-    eta_clean += inp.assist_quality;
+    eta_clean += inp.assist_quality - inp.imbalance_logit_pen;
     for (hook, active) in [
         (0, inp.is_catch_and_shoot),
         (1, inp.zone == 3),
