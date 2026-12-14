@@ -1142,6 +1142,182 @@ pub struct ConfigHashes {
     pub rosters_sha256: [u8; 32],
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShotKinematicsConfigError {
+    NonFiniteField(&'static str),
+    OutOfRange {
+        field: &'static str,
+        min: &'static str,
+        max: &'static str,
+    },
+}
+
+impl core::fmt::Display for ShotKinematicsConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NonFiniteField(field) => write!(f, "non-finite shot_kinematics field: {field}"),
+            Self::OutOfRange { field, min, max } => {
+                write!(f, "shot_kinematics field {field} out of range [{min}, {max}]")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShotKinematicsConfigError {}
+
+impl From<ShotKinematicsConfigError> for DecodeError {
+    fn from(err: ShotKinematicsConfigError) -> Self {
+        match err {
+            ShotKinematicsConfigError::NonFiniteField(_) => DecodeError::NonFiniteValue,
+            ShotKinematicsConfigError::OutOfRange { field, .. } => {
+                DecodeError::InvalidFieldValue { field }
+            }
+        }
+    }
+}
+
+/// Optional V2-only `SKC1` shot-kinematics configuration.
+///
+/// Governs ground-prep braking/turning and takeoff-imbalance logit penalties
+/// without altering frozen `EngineTunables` (117 fields) or `ConfigHashes` (6 slots).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ShotKinematicsConfigV1 {
+    /// Base ground-prep horizontal braking deceleration (m/s^2).
+    pub prep_brake_decel_m_s2: f64,
+    /// Maximum yaw angular rate during ground-prep (rad/s).
+    pub prep_yaw_rate_rad_s: f64,
+    /// Residual horizontal speed threshold below which no speed penalty applies (m/s).
+    pub balanced_speed_threshold_m_s: f64,
+    /// Logit penalty slope per (m/s) of excess residual speed at takeoff.
+    pub speed_imbalance_logit_slope: f64,
+    /// Facing-error threshold below which no alignment penalty applies (rad).
+    pub aligned_yaw_threshold_rad: f64,
+    /// Logit penalty slope per radian of excess facing error at takeoff.
+    pub yaw_imbalance_logit_slope: f64,
+    /// Maximum total imbalance logit penalty magnitude (non-negative).
+    pub max_imbalance_logit_pen: f64,
+    /// Scale factor applied to imbalance penalty on catch-and-shoot attempts.
+    pub catch_and_shoot_imbalance_scale: f64,
+    /// Scale factor applied to imbalance penalty on floater/runner attempts.
+    pub floater_imbalance_scale: f64,
+}
+
+impl Default for ShotKinematicsConfigV1 {
+    fn default() -> Self {
+        Self {
+            prep_brake_decel_m_s2: 9.5,
+            prep_yaw_rate_rad_s: 7.0,
+            balanced_speed_threshold_m_s: 1.2,
+            speed_imbalance_logit_slope: 0.35,
+            aligned_yaw_threshold_rad: 0.25,
+            yaw_imbalance_logit_slope: 0.45,
+            max_imbalance_logit_pen: 1.5,
+            catch_and_shoot_imbalance_scale: 0.75,
+            floater_imbalance_scale: 0.55,
+        }
+    }
+}
+
+impl ShotKinematicsConfigV1 {
+    pub fn validate(&self) -> Result<(), ShotKinematicsConfigError> {
+        fn check(
+            val: f64,
+            field: &'static str,
+            min: f64,
+            max: f64,
+            min_s: &'static str,
+            max_s: &'static str,
+        ) -> Result<(), ShotKinematicsConfigError> {
+            if !val.is_finite() {
+                return Err(ShotKinematicsConfigError::NonFiniteField(field));
+            }
+            if val < min || val > max {
+                return Err(ShotKinematicsConfigError::OutOfRange {
+                    field,
+                    min: min_s,
+                    max: max_s,
+                });
+            }
+            Ok(())
+        }
+        check(
+            self.prep_brake_decel_m_s2,
+            "ShotKinematicsConfigV1.prep_brake_decel_m_s2",
+            0.5,
+            40.0,
+            "0.5",
+            "40.0",
+        )?;
+        check(
+            self.prep_yaw_rate_rad_s,
+            "ShotKinematicsConfigV1.prep_yaw_rate_rad_s",
+            0.5,
+            30.0,
+            "0.5",
+            "30.0",
+        )?;
+        check(
+            self.balanced_speed_threshold_m_s,
+            "ShotKinematicsConfigV1.balanced_speed_threshold_m_s",
+            0.0,
+            10.0,
+            "0.0",
+            "10.0",
+        )?;
+        check(
+            self.speed_imbalance_logit_slope,
+            "ShotKinematicsConfigV1.speed_imbalance_logit_slope",
+            0.0,
+            5.0,
+            "0.0",
+            "5.0",
+        )?;
+        check(
+            self.aligned_yaw_threshold_rad,
+            "ShotKinematicsConfigV1.aligned_yaw_threshold_rad",
+            0.0,
+            core::f64::consts::PI,
+            "0.0",
+            "PI",
+        )?;
+        check(
+            self.yaw_imbalance_logit_slope,
+            "ShotKinematicsConfigV1.yaw_imbalance_logit_slope",
+            0.0,
+            5.0,
+            "0.0",
+            "5.0",
+        )?;
+        check(
+            self.max_imbalance_logit_pen,
+            "ShotKinematicsConfigV1.max_imbalance_logit_pen",
+            0.0,
+            6.0,
+            "0.0",
+            "6.0",
+        )?;
+        check(
+            self.catch_and_shoot_imbalance_scale,
+            "ShotKinematicsConfigV1.catch_and_shoot_imbalance_scale",
+            0.0,
+            2.0,
+            "0.0",
+            "2.0",
+        )?;
+        check(
+            self.floater_imbalance_scale,
+            "ShotKinematicsConfigV1.floater_imbalance_scale",
+            0.0,
+            2.0,
+            "0.0",
+            "2.0",
+        )?;
+        Ok(())
+    }
+}
+
 /// Match initialization spec, revision 2 (current).
 ///
 /// Revision 2 embeds revision 2 [`EngineTunables`], which carries the physics
@@ -1174,4 +1350,8 @@ pub struct MatchInitSpecV2 {
     /// Absent preserves the historical V2 bytes.
     #[serde(default)]
     pub defense_strategy: Option<CompiledDefenseStrategyV2>,
+    /// Optional V2-only SKC1 suffix carrying shot-kinematics configuration.
+    /// Absent preserves the historical V2 bytes and config hashes.
+    #[serde(default)]
+    pub shot_kinematics: Option<ShotKinematicsConfigV1>,
 }

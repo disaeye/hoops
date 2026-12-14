@@ -1148,6 +1148,80 @@ fn read_defense_strategy_extension(
     Ok(Some(strategy))
 }
 
+
+pub const SHOT_KINEMATICS_EXTENSION_MAGIC: u32 = u32::from_le_bytes(*b"SKC1");
+pub const SHOT_KINEMATICS_EXTENSION_VERSION: u16 = 1;
+
+impl CanonicalLeBytes for ShotKinematicsConfigV1 {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.prep_brake_decel_m_s2.write_canonical_le(out);
+        self.prep_yaw_rate_rad_s.write_canonical_le(out);
+        self.balanced_speed_threshold_m_s.write_canonical_le(out);
+        self.speed_imbalance_logit_slope.write_canonical_le(out);
+        self.aligned_yaw_threshold_rad.write_canonical_le(out);
+        self.yaw_imbalance_logit_slope.write_canonical_le(out);
+        self.max_imbalance_logit_pen.write_canonical_le(out);
+        self.catch_and_shoot_imbalance_scale.write_canonical_le(out);
+        self.floater_imbalance_scale.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            prep_brake_decel_m_s2: f64::read_canonical_le(reader)?,
+            prep_yaw_rate_rad_s: f64::read_canonical_le(reader)?,
+            balanced_speed_threshold_m_s: f64::read_canonical_le(reader)?,
+            speed_imbalance_logit_slope: f64::read_canonical_le(reader)?,
+            aligned_yaw_threshold_rad: f64::read_canonical_le(reader)?,
+            yaw_imbalance_logit_slope: f64::read_canonical_le(reader)?,
+            max_imbalance_logit_pen: f64::read_canonical_le(reader)?,
+            catch_and_shoot_imbalance_scale: f64::read_canonical_le(reader)?,
+            floater_imbalance_scale: f64::read_canonical_le(reader)?,
+        })
+    }
+}
+
+/// Canonical wire bytes for the optional `SKC1` suffix; empty when absent so
+/// historical V2 init specs and config hashes keep zero drift.
+pub fn shot_kinematics_extension_bytes(cfg: Option<&ShotKinematicsConfigV1>) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_shot_kinematics_extension(&mut out, cfg);
+    out
+}
+
+fn write_shot_kinematics_extension(out: &mut Vec<u8>, cfg: Option<&ShotKinematicsConfigV1>) {
+    let Some(cfg) = cfg else {
+        return;
+    };
+    SHOT_KINEMATICS_EXTENSION_MAGIC.write_canonical_le(out);
+    SHOT_KINEMATICS_EXTENSION_VERSION.write_canonical_le(out);
+    cfg.write_canonical_le(out);
+}
+
+fn read_shot_kinematics_extension(
+    reader: &mut CanonicalReader<'_>,
+) -> Result<Option<ShotKinematicsConfigV1>, DecodeError> {
+    // E-1: MatchInitSpecV2 can be embedded inside ReplayManifest before
+    // applied_commands and verification. Return Ok(None) when fewer than 4
+    // bytes remain or the next 4 bytes are not SKC1; outer ensure_eof()
+    // still rejects trailing garbage on standalone MatchInitSpecV2 streams.
+    if reader.remaining() < 4 {
+        return Ok(None);
+    }
+    let start = reader.position();
+    let magic = u32::read_canonical_le(reader)?;
+    if magic != SHOT_KINEMATICS_EXTENSION_MAGIC {
+        reader.seek(start);
+        return Ok(None);
+    }
+    let version = u16::read_canonical_le(reader)?;
+    if version != SHOT_KINEMATICS_EXTENSION_VERSION {
+        return Err(DecodeError::UnsupportedVersion { version });
+    }
+    let cfg = ShotKinematicsConfigV1::read_canonical_le(reader)?;
+    cfg.validate()?;
+    Ok(Some(cfg))
+}
+
 impl CanonicalLeBytes for MatchInitSpecV2 {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
         self.schema_version.write_canonical_le(out);
@@ -1170,6 +1244,7 @@ impl CanonicalLeBytes for MatchInitSpecV2 {
         self.state_hash_mode.write_canonical_le(out);
         write_playbook_graphs_extension(out, &self.playbook_graphs);
         write_defense_strategy_extension(out, self.defense_strategy.as_ref());
+        write_shot_kinematics_extension(out, self.shot_kinematics.as_ref());
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
@@ -1200,6 +1275,7 @@ impl CanonicalLeBytes for MatchInitSpecV2 {
             state_hash_mode: StateHashMode::read_canonical_le(reader)?,
             playbook_graphs: read_playbook_graphs_extension(reader)?,
             defense_strategy: read_defense_strategy_extension(reader)?,
+            shot_kinematics: read_shot_kinematics_extension(reader)?,
         })
     }
 }
@@ -1268,6 +1344,7 @@ impl MatchInitSpecV2 {
             state_hash_mode: legacy.state_hash_mode,
             playbook_graphs: Vec::new(),
             defense_strategy: None,
+            shot_kinematics: None,
         }
     }
 }
@@ -1433,5 +1510,55 @@ mod defense_strategy_extension_tests {
             MatchInitSpecV2::decode_compat(&truncated_v2),
             Err(DecodeError::UnexpectedEof { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod shot_kinematics_extension_tests {
+    use super::*;
+
+    #[test]
+    fn absent_shot_kinematics_emits_zero_bytes() {
+        assert!(shot_kinematics_extension_bytes(None).is_empty());
+        let mut reader = CanonicalReader::new(&[]);
+        assert_eq!(read_shot_kinematics_extension(&mut reader), Ok(None));
+    }
+
+    #[test]
+    fn skc1_round_trip_and_validation() {
+        let cfg = ShotKinematicsConfigV1::default();
+        let bytes = shot_kinematics_extension_bytes(Some(&cfg));
+        assert_eq!(&bytes[..4], b"SKC1");
+        let mut reader = CanonicalReader::new(&bytes);
+        assert_eq!(read_shot_kinematics_extension(&mut reader), Ok(Some(cfg)));
+        reader.ensure_eof().unwrap();
+
+        // Unsupported version rejected
+        let mut bad_ver = Vec::new();
+        SHOT_KINEMATICS_EXTENSION_MAGIC.write_canonical_le(&mut bad_ver);
+        2u16.write_canonical_le(&mut bad_ver);
+        let mut reader = CanonicalReader::new(&bad_ver);
+        assert_eq!(
+            read_shot_kinematics_extension(&mut reader),
+            Err(DecodeError::UnsupportedVersion { version: 2 })
+        );
+
+        // Out-of-range field rejected
+        let mut bad_cfg = ShotKinematicsConfigV1::default();
+        bad_cfg.prep_brake_decel_m_s2 = 0.0;
+        let bad_bytes = shot_kinematics_extension_bytes(Some(&bad_cfg));
+        let mut reader = CanonicalReader::new(&bad_bytes);
+        assert_eq!(
+            read_shot_kinematics_extension(&mut reader),
+            Err(DecodeError::InvalidFieldValue {
+                field: "ShotKinematicsConfigV1.prep_brake_decel_m_s2",
+            })
+        );
+
+        // E-1: non-SKC1 bytes (e.g. ReplayManifest applied_commands len) leave cursor untouched
+        let following = [0u8, 0, 0, 0, 0];
+        let mut reader = CanonicalReader::new(&following);
+        assert_eq!(read_shot_kinematics_extension(&mut reader), Ok(None));
+        assert_eq!(reader.position(), 0);
     }
 }

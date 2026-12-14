@@ -1008,6 +1008,8 @@ pub enum EngineInitError {
     InvalidPhysicsTunables,
     #[error("invalid compiled playbook graph extension")]
     InvalidPlaybookGraphs,
+    #[error("invalid shot kinematics config: {0}")]
+    InvalidShotKinematics(#[from] ShotKinematicsConfigError),
     #[error("invalid checkpoint state")]
     InvalidCheckpoint,
 }
@@ -1217,6 +1219,7 @@ pub struct SimulationEngine {
     pub playbook_graphs: Vec<CompiledPlaybookGraphV2>,
     pub defenses: DefensePlaybooks,
     pub defense_strategy: Option<CompiledDefenseStrategyV2>,
+    pub shot_kinematics: Option<ShotKinematicsConfigV1>,
     pub badges: Vec<BadgeDef>,
     pub teams: [CompiledTeamSnapshot; 2],
     // Derived & transient per-tick buffers:
@@ -1304,6 +1307,9 @@ impl SimulationEngine {
         }
         if !init_spec.tunables.physics_parameters_are_safe() {
             return Err(EngineInitError::InvalidPhysicsTunables);
+        }
+        if let Some(sk) = init_spec.shot_kinematics {
+            sk.validate()?;
         }
         let mut graph_ids = Vec::with_capacity(init_spec.playbook_graphs.len());
         for graph in &init_spec.playbook_graphs {
@@ -1608,6 +1614,7 @@ impl SimulationEngine {
             playbook_graphs: init_spec.playbook_graphs.clone(),
             defenses: DefensePlaybooks::new(init_spec.defenses.clone()),
             defense_strategy: init_spec.defense_strategy.clone(),
+            shot_kinematics: init_spec.shot_kinematics,
             badges: init_spec.badges.clone(),
             teams: [init_spec.home_team.clone(), init_spec.away_team.clone()],
             geom,

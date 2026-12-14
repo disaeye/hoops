@@ -141,6 +141,7 @@
 
 ## 6. 引擎检查点与服务端传输（WS / WAL）
 
+- **赛前规格 `SKC1` 可选扩展**（[`wire_schema_v1/config_ir.rs`](../crates/hoops-spec/src/wire_schema_v1/config_ir.rs)）：`MatchInitSpecV2` 在可选 `PGB2`、`DEF2` 尾缀之后支持可选 `SKC1`（`version = 1`，9 个规范 `f64` 投篮动力学参数）尾缀；缺省 `shot_kinematics == None` 时零字节写出、`ConfigHashes` 与既有 V2 字节流零漂移；嵌于 `ReplayManifest` 时按非 `SKC1` 回退游标，交由外层 `ensure_eof()` 拒绝独立流尾随垃圾。
 - **引擎检查点兼容**（[`wire_schema_v1/state.rs`](../crates/hoops-core/src/wire_schema_v1/state.rs)）：写入一律使用 `EngineCheckpointSnapshotV2`，通过 `EngineCheckpointSnapshotV2::decode_compat` 先尝试 `V2`、失败回退读取 `EngineCheckpointSnapshotV1`。正在快攻且已锁定跑道时，V2 在事件数组后携带 `TRL1` 扩展（`u32` 回合 ID、`u8` 球队侧、5 个阵容位置、5 个跑道编号、`bool` 篮下通道侧；共 20 B 含 tag）并计入状态哈希；同时支持附加可选 `INT1` 尾部携带 `EngineIntentState`，使 WAL/What-If 恢复保留全部决策与执行承诺（缺尾的历史快照恢复为 `EngineIntentState::initial()`）。意图状态暂不进入逐拍 `StateHash`。
 - **WebSocket 二进制帧标签**（[`crates/hoops-server/src/ws.rs`](../crates/hoops-server/src/ws.rs)）：
   - `0x01`（`WS_TAG_HPS1`）：`Hps1Header` 流头包。

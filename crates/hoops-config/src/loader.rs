@@ -327,6 +327,7 @@ pub struct ConfigBundle {
     pub team_defense_strategies: BTreeMap<String, CompiledTeamDefenseStrategyV2>,
     pub defenses: Vec<CompiledDefenseGameplan>,
     pub teams: Vec<CompiledTeamSnapshot>,
+    pub shot_kinematics: Option<ShotKinematicsConfigV1>,
 }
 
 fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
@@ -443,6 +444,24 @@ impl ConfigBundle {
         }
         teams.sort_by(|a, b| a.team_id.cmp(&b.team_id));
 
+        let sk_path = root.join("shot_kinematics.json");
+        let shot_kinematics = if sk_path.exists() {
+            let text = fs::read_to_string(&sk_path).map_err(|e| ConfigError::Io {
+                path: sk_path.display().to_string(),
+                source: e,
+            })?;
+            let cfg: ShotKinematicsConfigV1 =
+                serde_json::from_str(&text).map_err(|e| ConfigError::Json {
+                    path: sk_path.display().to_string(),
+                    source: e,
+                })?;
+            cfg.validate()
+                .map_err(|e| ConfigError::Validation(e.to_string()))?;
+            Some(cfg)
+        } else {
+            None
+        };
+
         Ok(Self {
             nba_ruleset,
             fiba_ruleset,
@@ -453,6 +472,7 @@ impl ConfigBundle {
             team_defense_strategies,
             defenses,
             teams,
+            shot_kinematics,
         })
     }
 
@@ -524,6 +544,7 @@ impl ConfigBundle {
             home_team: &home_team,
             away_team: &away_team,
             defense_strategy: defense_strategy.as_ref(),
+            shot_kinematics: self.shot_kinematics.as_ref(),
         });
 
         let spec = MatchInitSpecV2 {
@@ -547,6 +568,7 @@ impl ConfigBundle {
             state_hash_mode,
             playbook_graphs: self.playbook_graphs.clone(),
             defense_strategy,
+            shot_kinematics: self.shot_kinematics,
         };
 
         let size = spec.to_canonical_le_bytes().len();

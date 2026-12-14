@@ -913,3 +913,46 @@ fn current_v2_golden_vectors_decode_byte_exact() {
     }
     assert_eq!(reencoded.as_slice(), event_bytes);
 }
+
+#[test]
+fn skc1_extension_round_trips_and_protects_replay_manifest() {
+    let base = make_init_spec(99);
+    assert!(base.shot_kinematics.is_none());
+    let base_bytes = base.to_canonical_le_bytes();
+
+    // E-1: ReplayManifest with shot_kinematics == None followed by applied_commands decodes cleanly.
+    let mut manifest_bytes = base_bytes.clone();
+    Vec::<AnchoredCommand>::new().write_canonical_le(&mut manifest_bytes);
+    Option::<ReplayVerificationV1>::None.write_canonical_le(&mut manifest_bytes);
+    let manifest = ReplayManifest::from_canonical_le_bytes(&manifest_bytes)
+        .expect("ReplayManifest with absent SKC1 must decode");
+    assert!(manifest.init_spec.shot_kinematics.is_none());
+
+    // Trailing garbage on standalone MatchInitSpecV2 is still rejected by ensure_eof().
+    let mut trailing = base_bytes.clone();
+    trailing.extend_from_slice(b"JUNK");
+    assert!(matches!(
+        MatchInitSpecV2::decode_compat(&trailing),
+        Err(DecodeError::TrailingBytes { count: 4 })
+    ));
+
+    // Present SKC1 round-trips and reaches SimulationEngine.
+    let mut with_skc = base.clone();
+    with_skc.shot_kinematics = Some(ShotKinematicsConfigV1::default());
+    let skc_bytes = with_skc.to_canonical_le_bytes();
+    assert!(skc_bytes.len() > base_bytes.len());
+    let decoded = MatchInitSpecV2::decode_compat(&skc_bytes).expect("SKC1 decode");
+    assert_eq!(decoded.shot_kinematics, Some(ShotKinematicsConfigV1::default()));
+    let eng = SimulationEngine::new(&decoded, &mut NullSimSink).expect("engine init with SKC1");
+    assert_eq!(eng.shot_kinematics, Some(ShotKinematicsConfigV1::default()));
+
+    // Invalid SKC1 rejected at SimulationEngine::new
+    let mut bad_skc = base;
+    let mut cfg = ShotKinematicsConfigV1::default();
+    cfg.prep_brake_decel_m_s2 = -1.0;
+    bad_skc.shot_kinematics = Some(cfg);
+    assert!(matches!(
+        SimulationEngine::new(&bad_skc, &mut NullSimSink),
+        Err(EngineInitError::InvalidShotKinematics(_))
+    ));
+}
