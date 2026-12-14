@@ -1245,6 +1245,48 @@ impl SimulationEngine {
             .unwrap_or_else(|| self.state.game_clock_ds.min(240));
         let is_ato_window = ato_window_is_open(sc_ds, is_ato_inbound);
 
+        let side = Self::policy_side(off_idx);
+        if self
+            .decision_router
+            .has_custom_provider(side, crate::unified_decision::DecisionKind::PlayCall)
+        {
+            let mut ctx = std::collections::BTreeMap::new();
+            ctx.insert("is_ato_window".to_string(), is_ato_window.to_string());
+            ctx.insert("shot_clock_ds".to_string(), sc_ds.to_string());
+            let legal: Vec<crate::unified_decision::LegalAction> = self
+                .playbooks
+                .iter()
+                .filter(|play| sc_ds >= play.min_shot_clock_ds)
+                .map(|play| crate::unified_decision::LegalAction {
+                    id: play.play_id.as_str().to_string(),
+                    label: play.play_id.as_str().to_string(),
+                    description: format!(
+                        "Run offensive play '{}' (min_shot_clock={}ds, mirrorable={})",
+                        play.play_id.as_str(), play.min_shot_clock_ds, play.allow_mirror
+                    ),
+                    code_score: None,
+                })
+                .collect();
+            let mut u_rng = || u;
+            if let Some(chosen_id) = self.invoke_unified_decision(
+                off_idx,
+                crate::unified_decision::DecisionKind::PlayCall,
+                None,
+                "Select the offensive play for this possession.",
+                legal,
+                ctx,
+                &mut u_rng,
+            ) {
+                if let Some(play) = self.playbooks.iter().find(|p| p.play_id.as_str() == chosen_id) {
+                    let play_id = play.play_id;
+                    let mirrored = play.allow_mirror && mirror_u >= 0.5;
+                    self.state.active_play_id[off_idx] = play_id;
+                    self.state.play_mirrored[off_idx] = mirrored;
+                    self.set_graph_initial_node(off_idx, play_id);
+                    return;
+                }
+            }
+        }
         let policy = self.policies.at::<decision::StartPlay>(observation.side);
         let candidates: Vec<_> = if policy.is_legacy() {
             Vec::new()
@@ -3472,6 +3514,103 @@ impl SimulationEngine {
                 (100.0 * epv).round().clamp(-32767.0, 32767.0) as i16;
         }
 
+        let unified_side = Self::policy_side(off_idx);
+        let unified_chosen: Option<CandidateAction> = if self.decision_router.has_custom_provider(
+            unified_side,
+            crate::unified_decision::DecisionKind::OnBallDecision,
+        ) {
+            let mut uctx = std::collections::BTreeMap::new();
+            uctx.insert("endgame_wp".to_string(), endgame_wp.to_string());
+            uctx.insert(
+                "dribble_status".to_string(),
+                format!(
+                    "{:?}",
+                    self.state.players[usize::from(owner_r)]
+                        .footwork
+                        .dribble_status
+                ),
+            );
+            let legal: Vec<crate::unified_decision::LegalAction> = scored
+                .iter()
+                .map(|&(action, val)| {
+                    let (id, label, desc) = match action {
+                        CandidateAction::Shoot => (
+                            "shoot".to_string(),
+                            "Shoot".to_string(),
+                            "Attempt a field goal from current position".to_string(),
+                        ),
+                        CandidateAction::Drive { corridor } => (
+                            format!("drive_{corridor}"),
+                            format!("Drive Corridor {corridor}"),
+                            format!("Attack the basket along driving lane {corridor}"),
+                        ),
+                        CandidateAction::Pass { target_slot, .. } => (
+                            format!("pass_slot_{target_slot}"),
+                            format!("Pass to Slot {target_slot}"),
+                            format!("Pass the ball to teammate in lineup slot {target_slot}"),
+                        ),
+                        CandidateAction::Pivot { dir_idx } => (
+                            format!("pivot_{dir_idx}"),
+                            format!("Pivot {dir_idx}"),
+                            format!("Pivot to create separation in direction {dir_idx}"),
+                        ),
+                        CandidateAction::PumpFake => (
+                            "pump_fake".to_string(),
+                            "Pump Fake".to_string(),
+                            "Shot fake to get the defender airborne".to_string(),
+                        ),
+                        CandidateAction::Hold => (
+                            "hold".to_string(),
+                            "Hold / Wait".to_string(),
+                            "Hold the ball and read the defense or wait for a screen".to_string(),
+                        ),
+                        CandidateAction::FollowPlay => (
+                            "follow_play".to_string(),
+                            "Follow Play".to_string(),
+                            "Continue executing the active offensive play".to_string(),
+                        ),
+                    };
+                    crate::unified_decision::LegalAction {
+                        id,
+                        label,
+                        description: desc,
+                        code_score: Some(val),
+                    }
+                })
+                .collect();
+            let mut fixed_rng = || 0.5;
+            self.invoke_unified_decision(
+                off_idx,
+                crate::unified_decision::DecisionKind::OnBallDecision,
+                Some(owner_r),
+                "Choose the optimal on-ball basketball action from the legal candidates.",
+                legal,
+                uctx,
+                &mut fixed_rng,
+            )
+            .and_then(|chosen_id| {
+                scored.iter().map(|&(a, _)| a).find(|a| match a {
+                    CandidateAction::Shoot => chosen_id == "shoot",
+                    CandidateAction::Drive { corridor } => {
+                        chosen_id == format!("drive_{corridor}")
+                    }
+                    CandidateAction::Pass { target_slot, .. } => {
+                        chosen_id == format!("pass_slot_{target_slot}")
+                    }
+                    CandidateAction::Pivot { dir_idx } => {
+                        chosen_id == format!("pivot_{dir_idx}")
+                    }
+                    CandidateAction::PumpFake => chosen_id == "pump_fake",
+                    CandidateAction::Hold => chosen_id == "hold",
+                    CandidateAction::FollowPlay => chosen_id == "follow_play",
+                })
+            })
+        } else {
+            None
+        };
+        let chosen = if let Some(u_chosen) = unified_chosen {
+            u_chosen
+        } else {
         let observation = self.on_ball_observation(off_idx, owner_r, attack_dir, def_idx);
         let policy = self.policies.at_player::<decision::OnBallAction>(
             observation.player,
@@ -3521,6 +3660,8 @@ impl SimulationEngine {
                 self.clear_follow_play_carry(off_idx);
             }
             return Ok(());
+        };
+        chosen
         };
 
         if chosen != CandidateAction::FollowPlay {

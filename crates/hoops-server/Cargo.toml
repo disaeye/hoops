@@ -29,6 +29,7 @@ jsonwebtoken = { workspace = true }
 uuid = { workspace = true }
 bytes = { workspace = true }
 hex = { workspace = true }
+reqwest = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }

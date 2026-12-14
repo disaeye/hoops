@@ -1258,6 +1258,8 @@ pub struct SimulationEngine {
     /// A phase chosen before movement is committed after this tick's old-phase
     /// CCD/screen observations. It is empty at every checkpoint boundary.
     pending_play_phase: [Option<(u8, bool, u8)>; 2],
+    decision_router: crate::unified_decision::DecisionRouter,
+    decision_tape: Vec<crate::unified_decision::DecisionRecord>,
     state_hash_scratch: Vec<u8>,
     event_wire_scratch: Vec<u8>,
 }
@@ -1648,6 +1650,8 @@ impl SimulationEngine {
             defense_responsibility_probe: [None; 2],
             persistent_hold_semantics: true,
             pending_play_phase: [None; 2],
+            decision_router: crate::unified_decision::DecisionRouter::default(),
+            decision_tape: Vec::new(),
             state_hash_scratch: Vec::with_capacity(16_384),
             event_wire_scratch: Vec::with_capacity(4_096),
         };
@@ -2696,6 +2700,169 @@ impl SimulationEngine {
         status
     }
 
+    pub fn set_decision_router(&mut self, router: crate::unified_decision::DecisionRouter) {
+        self.decision_router = router;
+    }
+
+    pub fn decision_router(&self) -> &crate::unified_decision::DecisionRouter {
+        &self.decision_router
+    }
+
+    pub fn decision_tape(&self) -> &[crate::unified_decision::DecisionRecord] {
+        &self.decision_tape
+    }
+
+    pub(super) fn build_court_observation(
+        &self,
+        team_idx: usize,
+        actor_roster_idx: Option<u8>,
+        context: std::collections::BTreeMap<String, String>,
+    ) -> crate::unified_decision::CourtObservation {
+        let side = Self::policy_side(team_idx);
+        let attack_direction = crate::rules::attack_direction(self.state.quarter, team_idx);
+        let mut players = Vec::with_capacity(10);
+        for t in 0..2 {
+            for slot in 0..5 {
+                let r = self.state.team_states[t].active_lineup_slots[slot];
+                if r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let p = &self.state.players[usize::from(r)];
+                let global_slot = (t * 5 + slot) as u8;
+                players.push(crate::unified_decision::ObservedPlayer {
+                    roster_idx: r,
+                    slot: slot as u8,
+                    is_offense: t == team_idx,
+                    has_ball: self.state.ball.owner_slot == Some(global_slot),
+                    x_m: (p.x_m * 100.0).round() / 100.0,
+                    y_m: (p.y_m * 100.0).round() / 100.0,
+                    vx_m_s: (p.vx_m_s * 100.0).round() / 100.0,
+                    vy_m_s: (p.vy_m_s * 100.0).round() / 100.0,
+                    stamina: ((1.0 - player_fatigue(p, &self.tunables)).clamp(0.0, 1.0) * 1000.0).round() / 1000.0,
+                    personal_fouls: p.personal_fouls,
+                    action_state: format!("{:?}", p.action_state),
+                });
+            }
+        }
+        crate::unified_decision::CourtObservation {
+            tick: self.state.sim_tick,
+            quarter: self.state.quarter,
+            game_clock_ds: self.state.game_clock_ds,
+            shot_clock_ds: self.state.shot_clock_ds,
+            home_score: self.state.team_states[0].score_on_court,
+            away_score: self.state.team_states[1].score_on_court,
+            side,
+            actor_roster_idx,
+            attack_direction,
+            ball_xyz_m: [
+                (self.state.ball.position_m[0] * 100.0).round() / 100.0,
+                (self.state.ball.position_m[1] * 100.0).round() / 100.0,
+                (self.state.ball.position_m[2] * 100.0).round() / 100.0,
+            ],
+            active_play_id: Some(self.state.active_play_id[team_idx].as_str().to_string()),
+            players,
+            context,
+        }
+    }
+
+    pub(super) fn invoke_unified_decision(
+        &mut self,
+        team_idx: usize,
+        kind: crate::unified_decision::DecisionKind,
+        actor_roster_idx: Option<u8>,
+        instruction: &str,
+        legal_actions: Vec<crate::unified_decision::LegalAction>,
+        context: std::collections::BTreeMap<String, String>,
+        rng_sample: &mut dyn FnMut() -> f64,
+    ) -> Option<String> {
+        if legal_actions.is_empty() {
+            return None;
+        }
+        let side = Self::policy_side(team_idx);
+        let observation = self.build_court_observation(team_idx, actor_roster_idx, context);
+        let input = crate::unified_decision::DecisionInput {
+            kind,
+            instruction: instruction.to_string(),
+            observation,
+            legal_actions,
+        };
+        let provider = self.decision_router.provider_for(side, kind);
+        let provider_id = provider.id().to_string();
+        match provider.decide(&input, rng_sample) {
+            Ok(out) => {
+                let matched = input.legal_actions.iter().find(|a| a.id == out.action_id);
+                if let Some(action) = matched {
+                    if self.decision_router.record_tape()
+                        && self.decision_tape.len() < self.decision_router.max_tape_records()
+                    {
+                        self.decision_tape.push(crate::unified_decision::DecisionRecord {
+                            tick: self.state.sim_tick,
+                            quarter: self.state.quarter,
+                            game_clock_ds: self.state.game_clock_ds,
+                            side,
+                            kind,
+                            actor_roster_idx,
+                            action_id: action.id.clone(),
+                            action_label: action.label.clone(),
+                            confidence: out.confidence,
+                            probabilities: out.probabilities,
+                            rationale: out.rationale,
+                            source: out.source,
+                        });
+                    }
+                    Some(action.id.clone())
+                } else {
+                    if self.decision_router.record_tape()
+                        && self.decision_tape.len() < self.decision_router.max_tape_records()
+                    {
+                        self.decision_tape.push(crate::unified_decision::DecisionRecord {
+                            tick: self.state.sim_tick,
+                            quarter: self.state.quarter,
+                            game_clock_ds: self.state.game_clock_ds,
+                            side,
+                            kind,
+                            actor_roster_idx,
+                            action_id: input.legal_actions[0].id.clone(),
+                            action_label: input.legal_actions[0].label.clone(),
+                            confidence: None,
+                            probabilities: None,
+                            rationale: Some(format!("illegal action '{}' rejected", out.action_id)),
+                            source: crate::unified_decision::DecisionSource::ModelFallback {
+                                profile_id: provider_id,
+                                reason: format!("illegal action_id '{}'", out.action_id),
+                            },
+                        });
+                    }
+                    None
+                }
+            }
+            Err(err) => {
+                if self.decision_router.record_tape()
+                    && self.decision_tape.len() < self.decision_router.max_tape_records()
+                {
+                    self.decision_tape.push(crate::unified_decision::DecisionRecord {
+                        tick: self.state.sim_tick,
+                        quarter: self.state.quarter,
+                        game_clock_ds: self.state.game_clock_ds,
+                        side,
+                        kind,
+                        actor_roster_idx,
+                        action_id: input.legal_actions[0].id.clone(),
+                        action_label: input.legal_actions[0].label.clone(),
+                        confidence: None,
+                        probabilities: None,
+                        rationale: Some(format!("provider error: {err}")),
+                        source: crate::unified_decision::DecisionSource::ModelFallback {
+                            profile_id: provider_id,
+                            reason: err.to_string(),
+                        },
+                    });
+                }
+                None
+            }
+        }
+    }
+
     fn choose_auto_timeout(&mut self, team_idx: usize, def_idx: usize) -> decision::TimeoutChoice {
         use decision::TimeoutChoice::{Call, Continue};
         let team = self.team_policy_observation(team_idx);
@@ -2704,6 +2871,51 @@ impl SimulationEngine {
             remaining_timeouts: self.state.team_states[team_idx].timeouts_remaining,
             opponent_scoring_run: u16::from(self.state.scoring_run_pts[def_idx]),
         };
+        let side = Self::policy_side(team_idx);
+        if self
+            .decision_router
+            .has_custom_provider(side, crate::unified_decision::DecisionKind::GameManagement)
+        {
+            let mut ctx = std::collections::BTreeMap::new();
+            ctx.insert(
+                "remaining_timeouts".to_string(),
+                observation.remaining_timeouts.to_string(),
+            );
+            ctx.insert(
+                "opponent_scoring_run".to_string(),
+                observation.opponent_scoring_run.to_string(),
+            );
+            let legal = vec![
+                crate::unified_decision::LegalAction {
+                    id: "continue".to_string(),
+                    label: "Continue Play".to_string(),
+                    description: "Keep playing without calling a timeout".to_string(),
+                    code_score: Some(0.5),
+                },
+                crate::unified_decision::LegalAction {
+                    id: "call_timeout".to_string(),
+                    label: "Call Timeout".to_string(),
+                    description: "Stop the opponent run or draw up a play with a timeout".to_string(),
+                    code_score: Some(if observation.opponent_scoring_run >= 8 { 1.0 } else { 0.2 }),
+                },
+            ];
+            let mut zero_rng = || 0.5;
+            if let Some(chosen_id) = self.invoke_unified_decision(
+                team_idx,
+                crate::unified_decision::DecisionKind::GameManagement,
+                None,
+                "Decide whether to call a timeout or continue play.",
+                legal,
+                ctx,
+                &mut zero_rng,
+            ) {
+                return if chosen_id == "call_timeout" {
+                    Call
+                } else {
+                    Continue
+                };
+            }
+        }
         let candidates = [Continue, Call];
         let proposed = decision::decide_without_rng(
             self.policies.at::<decision::CallTimeout>(team.side),

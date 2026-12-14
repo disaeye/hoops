@@ -57,6 +57,8 @@
       <button class="mnav-btn" data-panel="coach" aria-pressed="false" aria-controls="coach-panel">临场执教</button>
       <button class="mnav-btn" data-panel="pbp" aria-pressed="false" aria-controls="tab-pbp">文字战报</button>
       <button class="mnav-btn" data-panel="box" aria-pressed="false" aria-controls="tab-box">技术统计</button>
+      <button class="mnav-btn" data-panel="models" aria-pressed="false" aria-controls="models-panel">模型配置</button>
+      <button class="mnav-btn" data-panel="decisions" aria-pressed="false" aria-controls="tab-decisions">决策日志</button>
       <button class="mnav-btn" data-panel="diag" aria-pressed="false" aria-controls="tab-diag">系统状态</button>
     </nav>
     <p id="action-status" class="action-status" role="status" hidden></p>
@@ -108,6 +110,7 @@
         <div class="tab-bar">
           <button class="tab active" data-tab="tab-pbp" aria-pressed="true" aria-controls="tab-pbp">实时文字战报</button>
           <button class="tab" data-tab="tab-box" aria-pressed="false" aria-controls="tab-box">技术统计表</button>
+          <button class="tab" data-tab="tab-decisions" aria-pressed="false" aria-controls="tab-decisions">决策日志</button>
           <button class="tab" data-tab="tab-diag" aria-pressed="false" aria-controls="tab-diag">节点状态与诊断</button>
         </div>
         <div id="tab-pbp" class="tab-pane active">
@@ -135,6 +138,15 @@
         <div id="tab-box" class="tab-pane">
           <div id="box-container" class="box-container">
             <div class="empty-hint">比赛开始后将实时汇总双方球员数据。</div>
+          </div>
+        </div>
+        <div id="tab-decisions" class="tab-pane">
+          <div class="panel-heading">
+            <div id="decisions-summary" class="panel-note">暂无决策记录。启动直播并运行后将实时展示代码/模型决策轨迹。</div>
+            <button id="btn-refresh-decisions" class="btn-secondary" type="button">刷新决策</button>
+          </div>
+          <div id="decisions-list" class="decisions-list">
+            <div class="empty-hint">暂无决策记录。</div>
           </div>
         </div>
         <div id="tab-diag" class="tab-pane">
@@ -183,10 +195,83 @@
               <label id="cfg-max-ticks-field" hidden>批量模拟最大帧数
                 <input id="cfg-max-ticks" type="number" value="1200" min="50" max="200000" required disabled />
               </label>
+              <label>主队决策引擎
+                <select id="cfg-home-decision">
+                  <option value="">内置代码引擎</option>
+                </select>
+              </label>
+              <label>客队决策引擎
+                <select id="cfg-away-decision">
+                  <option value="">内置代码引擎</option>
+                </select>
+              </label>
             </div>
+            <details class="decision-kinds-box">
+              <summary>模型接管决策域（选择外部模型时生效）</summary>
+              <div class="decision-kinds-grid">
+                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="play_call" checked /> 进攻战术</label>
+                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defense_scheme" checked /> 防守策略</label>
+                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="game_management" checked /> 暂停/换人</label>
+                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="on_ball_decision" /> 持球决策</label>
+                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="off_ball_decision" /> 无球跑位</label>
+                <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defensive_reaction" /> 防守应对</label>
+              </div>
+            </details>
             <button id="btn-launch" type="submit" class="btn-primary">开始模拟</button>
           </fieldset>
         </form>
+      </div>
+
+      <div class="card models-panel" id="models-panel" data-mobile-card="models">
+        <div class="panel-heading">
+          <h2>决策模型配置</h2>
+          <button id="btn-refresh-models" class="btn-secondary" type="button">刷新</button>
+        </div>
+        <div id="models-list" class="models-list">
+          <div class="empty-hint">暂未配置外部模型，当前所有决策由内置代码引擎执行。</div>
+        </div>
+        <form id="model-form" class="model-form">
+          <input id="mdl-id" type="hidden" value="" />
+          <div class="form-grid">
+            <label>配置名称
+              <input id="mdl-name" type="text" placeholder="例如：TypeSafe Jev / GPT-4o" required />
+            </label>
+            <label>调用协议
+              <select id="mdl-protocol">
+                <option value="systemone">SystemOne (/v1/systemone)</option>
+                <option value="openai">OpenAI Chat Completions</option>
+                <option value="openai_decisions">OpenAI Decisions (/v1/decisions)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="anthropic">Anthropic Messages</option>
+                <option value="openai_compatible">OpenAI Compatible</option>
+              </select>
+            </label>
+            <label class="span-2">Base URL
+              <input id="mdl-base-url" type="url" placeholder="https://api.typesafe.ai" required />
+            </label>
+            <label class="span-2">API Key
+              <input id="mdl-api-key" type="password" autocomplete="off" placeholder="留空表示不修改已保存 Key（本地模型可留空）" />
+            </label>
+            <label>Model ID
+              <input id="mdl-model-id" type="text" placeholder="jev-latest" required />
+            </label>
+            <label>超时 (ms)
+              <input id="mdl-timeout" type="number" value="10000" min="500" max="120000" required />
+            </label>
+            <label>Temperature
+              <input id="mdl-temp" type="number" value="0.1" min="0" max="2" step="0.05" required />
+            </label>
+            <label>Max Tokens
+              <input id="mdl-max-tokens" type="number" value="256" min="16" max="4096" required />
+            </label>
+          </div>
+          <div class="btn-row model-form-btns">
+            <button id="btn-save-model" type="submit" class="btn-primary">保存配置</button>
+            <button id="btn-test-model" type="button" class="btn-accent">测试模型</button>
+            <button id="btn-reset-model" type="button" class="btn-secondary">清空表单</button>
+          </div>
+        </form>
+        <div id="model-test-result" class="model-test-result hidden"></div>
       </div>
 
       <div class="card coach-panel" id="coach-panel" data-mobile-card="coach">
