@@ -201,7 +201,7 @@ impl SliceCheckpointV3 {
     }
     /// Versioned digest of the whole boundary (including continuity and policy parameters).
     pub fn boundary_hash(&self) -> Hash {
-        sha256_bytes(&self.payload())
+        sha256_bytes(&self.payload_unchecked())
     }
 
     fn validate(&self) -> Result<(), SliceCheckpointError> {
@@ -306,18 +306,24 @@ impl SliceCheckpointV3 {
 
     pub fn encode(&self) -> Result<Vec<u8>, SliceCheckpointError> {
         self.validate()?;
-        let mut bytes = self.payload();
+        let mut bytes = self.try_payload()?;
         let checksum = sha256_bytes(&bytes);
         bytes.extend_from_slice(&checksum);
         check_size(bytes.len())?;
         Ok(bytes)
     }
 
-    fn payload(&self) -> Vec<u8> {
-        self.payload_version(VERSION)
+    fn try_payload(&self) -> Result<Vec<u8>, DecodeError> {
+        let core_bytes = self.core.try_to_canonical_le_bytes()?;
+        Ok(self.payload_version_with_core_bytes(VERSION, &core_bytes))
     }
 
-    fn payload_version(&self, version: u16) -> Vec<u8> {
+    fn payload_unchecked(&self) -> Vec<u8> {
+        let core_bytes = self.core.to_canonical_le_bytes_unchecked();
+        self.payload_version_with_core_bytes(VERSION, &core_bytes)
+    }
+
+    fn payload_version_with_core_bytes(&self, version: u16, core_bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         version.write_canonical_le(&mut out);
@@ -335,9 +341,7 @@ impl SliceCheckpointV3 {
                 reason.write_canonical_le(&mut out);
             }
         }
-        self.core
-            .to_canonical_le_bytes()
-            .write_canonical_le(&mut out);
+        core_bytes.to_vec().write_canonical_le(&mut out);
         self.last_hashes.write_canonical_le(&mut out);
         self.public_frame.write_le(&mut out);
         self.debug_frame.write_le(&mut out);
@@ -399,7 +403,8 @@ impl SliceCheckpointV3 {
     #[cfg(test)]
     pub(super) fn encode_legacy_v3(&self) -> Result<Vec<u8>, SliceCheckpointError> {
         self.validate()?;
-        let mut bytes = self.payload_version(LEGACY_VERSION);
+        let core_bytes = self.core.try_to_canonical_le_bytes()?;
+        let mut bytes = self.payload_version_with_core_bytes(LEGACY_VERSION, &core_bytes);
         let checksum = sha256_bytes(&bytes);
         bytes.extend_from_slice(&checksum);
         check_size(bytes.len())?;
@@ -547,7 +552,7 @@ impl SliceCheckpointV3 {
             referee,
         };
         checkpoint.validate()?;
-        if version == VERSION && checkpoint.payload() != payload {
+        if version == VERSION && checkpoint.try_payload()? != payload {
             return Err(SliceCheckpointError::Invalid("noncanonical encoding"));
         }
         Ok(checkpoint)

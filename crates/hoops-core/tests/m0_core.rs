@@ -676,7 +676,7 @@ fn unknown_spec_revision_is_rejected_not_guessed() {
     // the shorter V1 layout does not fit either.
     let mut sink = VecSimSink::default();
     let engine = SimulationEngine::new(&make_init_spec(42), &mut sink).unwrap();
-    let checkpoint = engine.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    let checkpoint = engine.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
     assert!(
         EngineCheckpointSnapshotV2::decode_compat(&checkpoint[..checkpoint.len() - 1]).is_err(),
         "a truncated checkpoint must not decode"
@@ -803,7 +803,7 @@ fn write_current_v2_golden_vectors() {
     }
     std::fs::write(
         format!("{dir}/engine_checkpoint_v2.bin"),
-        engine.capture_checkpoint_snapshot().to_canonical_le_bytes(),
+        engine.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode"),
     )
     .unwrap();
     let frame = sink.public_frames[100];
@@ -861,7 +861,7 @@ fn current_v2_golden_vectors_decode_byte_exact() {
     let cp_bytes = include_bytes!("fixtures/current_v2/engine_checkpoint_v2.bin");
     let checkpoint = EngineCheckpointSnapshotV2::from_canonical_le_bytes(cp_bytes)
         .expect("frozen v2 checkpoint");
-    assert_eq!(checkpoint.to_canonical_le_bytes().as_slice(), cp_bytes);
+    assert_eq!(checkpoint.try_to_canonical_le_bytes().expect("encode").as_slice(), cp_bytes);
 
     let public_bytes = include_bytes!("fixtures/current_v2/public_frame_v2.bin");
     assert_eq!(public_bytes.len(), PUBLIC_FRAME_BYTES);

@@ -271,7 +271,10 @@ mod tests {
             trace_len: trace.len(),
             tick_hashes: sink.hashes,
             events: sink.events,
-            final_state_bytes: engine.state.to_canonical_le_bytes(),
+            final_state_bytes: engine
+                .state
+                .try_to_canonical_le_bytes()
+                .expect("encode final state"),
             final_state_hash: compute_state_hash(&engine.state),
             final_intent_bytes,
             rng_counters_per_tick,
@@ -346,7 +349,11 @@ mod tests {
     fn canonical_state_hash_is_the_observer_authority() {
         let spec = common::make_init_spec(7);
         let engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
-        assert!(!engine.state.to_canonical_le_bytes().is_empty());
+        assert!(!engine
+            .state
+            .try_to_canonical_le_bytes()
+            .expect("encode state")
+            .is_empty());
         assert_eq!(
             compute_state_hash(&engine.state),
             observe(&engine).state_hash

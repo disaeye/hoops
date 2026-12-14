@@ -969,14 +969,29 @@ impl ShotPhase {
     }
 }
 
+/// Authoritative kinematic snapshot captured at the unique `GroundPrep -> AirRise`
+/// takeoff boundary and carried by the optional `SHL2` canonical extension.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct TakeoffKinematicsSnapshot {
+    /// Residual horizontal speed at takeoff (m/s, finite, >= 0.0).
+    pub horiz_speed_m_s: f64,
+    /// Absolute facing error relative to rim at takeoff (rad, finite, in [0.0, PI]).
+    pub facing_err_rad: f64,
+    /// Simulation tick when takeoff occurred.
+    pub takeoff_tick: u32,
+}
+
 /// Authoritative pre-release shot lifecycle state attached to `GameState` via
-/// the optional `SHL1` canonical extension (preserving frozen V2 per-player,
+/// the optional `SHL1`/`SHL2` canonical extension (preserving frozen V2 per-player,
 /// `PendingShotRelease`, and `BallRuntimeState` byte layouts).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct ShotLifecycleState {
     pub phase: ShotPhase,
     pub takeoff_at_tick: Option<u32>,
     pub release_at_tick: Option<u32>,
+    /// Populated at `GroundPrep -> AirRise` takeoff when `shot_kinematics` is enabled.
+    #[serde(default)]
+    pub takeoff_snapshot: Option<TakeoffKinematicsSnapshot>,
 }
 
 impl ShotLifecycleState {
@@ -984,6 +999,7 @@ impl ShotLifecycleState {
         matches!(self.phase, ShotPhase::None)
             && self.takeoff_at_tick.is_none()
             && self.release_at_tick.is_none()
+            && self.takeoff_snapshot.is_none()
     }
 
     pub const fn is_active(&self) -> bool {

@@ -4891,6 +4891,7 @@ impl SimulationEngine {
                 phase: ShotPhase::GroundPrep,
                 takeoff_at_tick: Some(takeoff_at_tick),
                 release_at_tick: Some(release_at_tick),
+                takeoff_snapshot: None,
             };
         } else {
             shooter.footwork.gather_tick.get_or_insert(start_tick);
@@ -4913,6 +4914,7 @@ impl SimulationEngine {
                 phase: ShotPhase::AirRise,
                 takeoff_at_tick: None,
                 release_at_tick: Some(release_at_tick),
+                takeoff_snapshot: None,
             };
         }
         self.state.ball.pending_release = Some(PendingShotRelease {

@@ -163,7 +163,7 @@ fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
     );
 
     // 2. Inactive ShotLifecycleState emits NO SHL1 tag and preserves canonical bytes.
-    let base_state_bytes = engine.state.to_canonical_le_bytes();
+    let base_state_bytes = engine.state.try_to_canonical_le_bytes().expect("encode");
     assert!(find_subslice(&base_state_bytes, SHOT_LIFECYCLE_TAG).is_none());
     let base_hash = compute_state_hash(&engine.state);
 
@@ -174,8 +174,9 @@ fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
         phase: ShotPhase::GroundPrep,
         takeoff_at_tick: Some(101),
         release_at_tick: Some(103),
+        takeoff_snapshot: None,
     };
-    let gp_bytes = state_gp.to_canonical_le_bytes();
+    let gp_bytes = state_gp.try_to_canonical_le_bytes().expect("encode");
     assert!(find_subslice(&gp_bytes, SHOT_LIFECYCLE_TAG).is_some());
     assert_eq!(
         GameState::from_canonical_le_bytes(&gp_bytes).unwrap(),
@@ -218,7 +219,7 @@ fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
         rim_y_positive: true,
     };
     state_both.transition_lanes = Some(trl);
-    let both_bytes = state_both.to_canonical_le_bytes();
+    let both_bytes = state_both.try_to_canonical_le_bytes().expect("encode");
     let trl_pos = find_subslice(&both_bytes, b"TRL1").expect("TRL1 tag");
     let shl_pos = find_subslice(&both_bytes, SHOT_LIFECYCLE_TAG).expect("SHL1 tag");
     assert!(shl_pos > trl_pos, "SHL1 must follow TRL1 in GameState");
@@ -246,13 +247,14 @@ fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
                 phase: ShotPhase::GroundPrep,
                 takeoff_at_tick: Some(55),
                 release_at_tick: Some(57),
-            }
+                takeoff_snapshot: None,
+    }
         } else {
             ShotLifecycleState::default()
         };
         cp.intent = has_int.then(EngineIntentState::initial);
 
-        let bytes = cp.to_canonical_le_bytes();
+        let bytes = cp.try_to_canonical_le_bytes().expect("encode");
         let trl_idx = find_subslice(&bytes, b"TRL1");
         let shl_idx = find_subslice(&bytes, SHOT_LIFECYCLE_TAG);
         let int_idx = find_subslice(&bytes, INTENT_STATE_TAG);
@@ -271,7 +273,7 @@ fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
 
         let decoded = EngineCheckpointSnapshotV2::decode_compat(&bytes).expect("decode v2");
         assert_eq!(decoded, cp);
-        assert_eq!(decoded.to_canonical_le_bytes(), bytes);
+        assert_eq!(decoded.try_to_canonical_le_bytes().expect("encode"), bytes);
     }
 
     // 5. Rejections: invalid ShotPhase enum byte, non-canonical all-none SHL1,
@@ -302,9 +304,10 @@ fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
         phase: ShotPhase::AirRise,
         takeoff_at_tick: None,
         release_at_tick: Some(77),
+        takeoff_snapshot: None,
     };
     cp_with_shl.intent = None;
-    let cp_shl_bytes = cp_with_shl.to_canonical_le_bytes();
+    let cp_shl_bytes = cp_with_shl.try_to_canonical_le_bytes().expect("encode");
     assert!(
         EngineCheckpointSnapshotV2::decode_compat(&cp_shl_bytes[..cp_shl_bytes.len() - 1]).is_err()
     );
@@ -351,7 +354,7 @@ fn legacy_v2_mid_windup_checkpoint_preserves_countdown_and_foul_semantics() {
     });
     engine.state.shot_lifecycle = ShotLifecycleState::default();
 
-    let bytes = engine.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    let bytes = engine.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
     assert!(
         find_subslice(&bytes, SHOT_LIFECYCLE_TAG).is_none(),
         "historical mid-windup V2 checkpoint has no SHL1 tail"
@@ -453,7 +456,7 @@ fn legacy_v2_mid_windup_checkpoint_preserves_countdown_and_foul_semantics() {
 
         let cp_bytes = foul_eng
             .capture_checkpoint_snapshot()
-            .to_canonical_le_bytes();
+            .try_to_canonical_le_bytes().expect("encode");
         assert!(find_subslice(&cp_bytes, SHOT_LIFECYCLE_TAG).is_none());
         let decoded_cp = EngineCheckpointSnapshotV2::decode_compat(&cp_bytes).unwrap();
         let mut foul_sink = VecSimSink::default();
@@ -525,7 +528,8 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 phase: ShotPhase::GroundPrep,
                 takeoff_at_tick: Some(101),
                 release_at_tick: Some(101),
-            }
+                takeoff_snapshot: None,
+    }
         );
         let p = &engine.state.players[shooter];
         assert_eq!(p.shot_windup_ticks, 1);
@@ -581,7 +585,8 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 phase: ShotPhase::GroundPrep,
                 takeoff_at_tick: Some(102),
                 release_at_tick: Some(102),
-            }
+                takeoff_snapshot: None,
+    }
         );
         assert_eq!(
             engine.state.players[shooter].footwork.dribble_status,
@@ -645,7 +650,8 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 phase: ShotPhase::GroundPrep,
                 takeoff_at_tick: Some(102),
                 release_at_tick: Some(103),
-            }
+                takeoff_snapshot: None,
+    }
         );
         assert!(
             !engine.state.players[shooter]
@@ -710,7 +716,8 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 phase: ShotPhase::AirRise,
                 takeoff_at_tick: None,
                 release_at_tick: Some(102),
-            }
+                takeoff_snapshot: None,
+    }
         );
     }
 }
@@ -792,7 +799,8 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             phase: ShotPhase::GroundPrep,
             takeoff_at_tick: Some(102),
             release_at_tick: Some(103),
-        };
+            takeoff_snapshot: None,
+    };
 
         let status = engine.step(&mut sink);
         assert!(matches!(
@@ -853,7 +861,8 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             phase: ShotPhase::GroundPrep,
             takeoff_at_tick: Some(102),
             release_at_tick: Some(103),
-        };
+            takeoff_snapshot: None,
+    };
 
         assert!(matches!(
             engine.step(&mut sink),
@@ -895,7 +904,8 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             phase: ShotPhase::GroundPrep,
             takeoff_at_tick: Some(102),
             release_at_tick: Some(103),
-        };
+            takeoff_snapshot: None,
+    };
 
         let status = engine.step(&mut sink);
         assert!(matches!(status, StepStatus::AwaitingPostWhistle { .. }));
@@ -936,7 +946,8 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             phase: ShotPhase::AirRise,
             takeoff_at_tick: Some(99),
             release_at_tick: Some(102),
-        };
+            takeoff_snapshot: None,
+    };
 
         let status = engine.step(&mut sink);
         assert!(matches!(status, StepStatus::AwaitingPostWhistle { .. }));
@@ -976,7 +987,7 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
     assert_eq!(live.state.players[shooter].z_m, 0.0);
 
     // Capture and restore a real V2 checkpoint during GroundPrep.
-    let gp_bytes = live.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    let gp_bytes = live.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
     assert!(find_subslice(&gp_bytes, SHOT_LIFECYCLE_TAG).is_some());
     let gp_cp = EngineCheckpointSnapshotV2::decode_compat(&gp_bytes).unwrap();
     assert_eq!(gp_cp.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
@@ -1018,7 +1029,7 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
     assert_eq!(from_gp_sink.events, live_sink.events[live_ev_before_102..]);
 
     // Capture and restore a real V2 checkpoint during AirRise (after tick 102).
-    let air_bytes = live.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    let air_bytes = live.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
     assert!(find_subslice(&air_bytes, SHOT_LIFECYCLE_TAG).is_some());
     let air_cp = EngineCheckpointSnapshotV2::decode_compat(&air_bytes).unwrap();
     assert_eq!(air_cp.state.shot_lifecycle.phase, ShotPhase::AirRise);
@@ -1073,4 +1084,214 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
         GameRecordEventPayload::ShotReleased { shooter_roster_idx, .. }
             if shooter_roster_idx == shooter as u8 && e.tick == 103
     )));
+}
+
+#[test]
+fn shl2_round_trips_and_rejects_invalid_invariants() {
+    use hoops_core::wire_schema_v1::state::SHOT_LIFECYCLE_V2_TAG;
+    use hoops_core::{DecodeError, TakeoffKinematicsSnapshot};
+
+    let spec = make_init_spec(2026);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+
+    let shooter = engine.state.team_states[0].active_lineup_slots[0];
+    engine.state.sim_tick = 50;
+    engine.state.ball.pending_release = Some(PendingShotRelease {
+        shooter_roster_idx: shooter,
+        is_catch_and_shoot: false,
+        deferred_foul: None,
+    });
+
+    // Valid AirRise with TakeoffKinematicsSnapshot emits SHL2 (and not SHL1) and round-trips bit-exact.
+    let snap = TakeoffKinematicsSnapshot {
+        horiz_speed_m_s: 2.75,
+        facing_err_rad: 0.42,
+        takeoff_tick: 49,
+    };
+    engine.state.shot_lifecycle = ShotLifecycleState {
+        phase: ShotPhase::AirRise,
+        takeoff_at_tick: Some(49),
+        release_at_tick: Some(52),
+        takeoff_snapshot: Some(snap),
+    };
+    let state_bytes = engine
+        .state
+        .try_to_canonical_le_bytes()
+        .expect("valid SHL2 state encodes");
+    assert!(find_subslice(&state_bytes, SHOT_LIFECYCLE_V2_TAG).is_some());
+    assert!(find_subslice(&state_bytes, SHOT_LIFECYCLE_TAG).is_none());
+    let decoded_state = GameState::from_canonical_le_bytes(&state_bytes).expect("decode SHL2 state");
+    assert_eq!(decoded_state.shot_lifecycle, engine.state.shot_lifecycle);
+
+    let cp = engine.capture_checkpoint_snapshot();
+    let cp_bytes = cp
+        .try_to_canonical_le_bytes()
+        .expect("valid SHL2 checkpoint encodes");
+    let decoded_cp = EngineCheckpointSnapshotV2::decode_compat(&cp_bytes).expect("decode SHL2 cp");
+    assert_eq!(decoded_cp.state.shot_lifecycle, engine.state.shot_lifecycle);
+    assert_eq!(
+        decoded_cp.try_to_canonical_le_bytes().expect("re-encode"),
+        cp_bytes
+    );
+
+    // Invalid invariant 1: GroundPrep with Some(takeoff_snapshot) rejected at serialize boundary.
+    let mut bad_gp = engine.state.clone();
+    bad_gp.shot_lifecycle = ShotLifecycleState {
+        phase: ShotPhase::GroundPrep,
+        takeoff_at_tick: Some(51),
+        release_at_tick: Some(53),
+        takeoff_snapshot: Some(snap),
+    };
+    assert!(matches!(
+        bad_gp.try_to_canonical_le_bytes(),
+        Err(DecodeError::InvalidFieldValue { .. })
+    ));
+
+    // Invalid invariant 2: Non-finite takeoff_snapshot field rejected.
+    let mut bad_nan = engine.state.clone();
+    bad_nan.shot_lifecycle.takeoff_snapshot = Some(TakeoffKinematicsSnapshot {
+        horiz_speed_m_s: f64::NAN,
+        facing_err_rad: 0.0,
+        takeoff_tick: 49,
+    });
+    assert!(matches!(
+        bad_nan.try_to_canonical_le_bytes(),
+        Err(DecodeError::NonFiniteValue)
+    ));
+
+    // Invalid invariant 3: Negative facing_err_rad rejected, and ShotPhase::None with snapshot rejected.
+    let mut bad_neg_err = engine.state.clone();
+    bad_neg_err.shot_lifecycle.takeoff_snapshot = Some(TakeoffKinematicsSnapshot {
+        horiz_speed_m_s: 1.0,
+        facing_err_rad: -0.42,
+        takeoff_tick: 49,
+    });
+    assert!(matches!(
+        bad_neg_err.try_to_canonical_le_bytes(),
+        Err(DecodeError::InvalidFieldValue { .. })
+    ));
+    let mut bad_none_with_snap = engine.state.clone();
+    bad_none_with_snap.shot_lifecycle = ShotLifecycleState {
+        phase: ShotPhase::None,
+        takeoff_at_tick: None,
+        release_at_tick: None,
+        takeoff_snapshot: Some(snap),
+    };
+    assert!(matches!(
+        bad_none_with_snap.try_to_canonical_le_bytes(),
+        Err(DecodeError::InvalidFieldValue { .. })
+    ));
+
+    // Invalid invariant 4: takeoff_tick > sim_tick rejected.
+    let mut bad_future = engine.state.clone();
+    bad_future.shot_lifecycle.takeoff_snapshot = Some(TakeoffKinematicsSnapshot {
+        horiz_speed_m_s: 1.0,
+        facing_err_rad: 0.1,
+        takeoff_tick: 51,
+    });
+    assert!(matches!(
+        bad_future.try_to_canonical_le_bytes(),
+        Err(DecodeError::InvalidFieldValue { .. })
+    ));
+}
+
+#[test]
+fn decode_compat_case_a_preserves_original_v2_error_and_case_b_short_circuits() {
+    use hoops_core::{DecodeError, TakeoffKinematicsSnapshot};
+
+    let spec = make_init_spec(2027);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+
+    // Case A: Base V2 checkpoint (no TRL1/SHL1/SHL2/INT1 tags) + unknown 4-byte tail "XXXX".
+    // decode_compat may try strict V1 fallback, and when V1 fails it MUST return the
+    // original V2 TrailingBytes error (not an overwritten V1 error).
+    let mut base_cp = engine.capture_checkpoint_snapshot();
+    base_cp.intent = None;
+    base_cp.state.transition_lanes = None;
+    base_cp.state.shot_lifecycle = ShotLifecycleState::default();
+    let mut case_a_bytes = base_cp
+        .try_to_canonical_le_bytes()
+        .expect("encode clean base cp");
+    case_a_bytes.extend_from_slice(b"XXXX");
+    let err_a = EngineCheckpointSnapshotV2::decode_compat(&case_a_bytes).unwrap_err();
+    assert_eq!(
+        err_a,
+        DecodeError::TrailingBytes { count: 4 },
+        "Case A must preserve original V2 TrailingBytes error"
+    );
+
+    // Case B1: Partial known tag prefix "SH" (2 bytes) forbids V1 fallback and returns TrailingBytes(2).
+    let mut case_b1_bytes = base_cp
+        .try_to_canonical_le_bytes()
+        .expect("encode clean base cp");
+    case_b1_bytes.extend_from_slice(b"SH");
+    let err_b1 = EngineCheckpointSnapshotV2::decode_compat(&case_b1_bytes).unwrap_err();
+    assert_eq!(err_b1, DecodeError::TrailingBytes { count: 2 });
+
+    // Case B2: After matching SHL2 tag, unknown trailing bytes "ZZZZ" short-circuit without V1 fallback.
+    let shooter = engine.state.team_states[0].active_lineup_slots[0];
+    engine.state.sim_tick = 10;
+    engine.state.ball.pending_release = Some(PendingShotRelease {
+        shooter_roster_idx: shooter,
+        is_catch_and_shoot: false,
+        deferred_foul: None,
+    });
+    engine.state.shot_lifecycle = ShotLifecycleState {
+        phase: ShotPhase::AirRise,
+        takeoff_at_tick: Some(9),
+        release_at_tick: Some(12),
+        takeoff_snapshot: Some(TakeoffKinematicsSnapshot {
+            horiz_speed_m_s: 1.5,
+            facing_err_rad: 0.25,
+            takeoff_tick: 9,
+        }),
+    };
+    let mut case_b2_bytes = engine
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode shl2 cp");
+    case_b2_bytes.extend_from_slice(b"ZZZZ");
+    let err_b2 = EngineCheckpointSnapshotV2::decode_compat(&case_b2_bytes).unwrap_err();
+    assert_eq!(err_b2, DecodeError::TrailingBytes { count: 4 });
+}
+
+#[test]
+fn shl2_payload_bytes_matching_tag_magic_do_not_trigger_false_duplicate_rejection() {
+    use hoops_core::TakeoffKinematicsSnapshot;
+
+    let spec = make_init_spec(2028);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+    let shooter = engine.state.team_states[0].active_lineup_slots[0];
+    // Craft a finite takeoff_tick whose little-endian 4 bytes literally spell b"SHL1" (0x314C4853)
+    // and ensure structured offset-based parsing accepts it without false positive.
+    let tag_as_u32 = u32::from_le_bytes(*b"SHL1");
+    engine.state.sim_tick = tag_as_u32;
+    engine.state.ball.pending_release = Some(PendingShotRelease {
+        shooter_roster_idx: shooter,
+        is_catch_and_shoot: false,
+        deferred_foul: None,
+    });
+    engine.state.shot_lifecycle = ShotLifecycleState {
+        phase: ShotPhase::AirRise,
+        takeoff_at_tick: Some(tag_as_u32),
+        release_at_tick: Some(tag_as_u32 + 2),
+        takeoff_snapshot: Some(TakeoffKinematicsSnapshot {
+            horiz_speed_m_s: 2.0,
+            facing_err_rad: 0.0,
+            takeoff_tick: tag_as_u32,
+        }),
+    };
+    let bytes = engine
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode cp with SHL1-like payload");
+    let decoded = EngineCheckpointSnapshotV2::decode_compat(&bytes)
+        .expect("structured parser must not falsely reject payload bytes matching SHL1");
+    assert_eq!(
+        decoded.state.shot_lifecycle.takeoff_snapshot.unwrap().takeoff_tick,
+        tag_as_u32
+    );
 }

@@ -212,52 +212,174 @@ impl BallRuntimeState {
     }
 }
 
-impl GameState {
-    fn write_transition_extension(&self, out: &mut Vec<u8>) {
-        if let Some(plan) = &self.transition_lanes {
-            out.extend_from_slice(TRANSITION_STATE_TAG);
-            plan.write_canonical_le(out);
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotLifecycleWirePresence {
+    Auto,
+    WireAbsent,
+    WireShl1,
+    WireShl2,
+}
 
-    fn read_transition_extension(
-        &mut self,
-        reader: &mut CanonicalReader<'_>,
-    ) -> Result<(), DecodeError> {
-        // Peek: another optional extension (SHL1 or INT1) may follow a
-        // state that has no live lane plan. Callers enforce EOF afterwards.
-        if reader.peek_bytes(TRANSITION_STATE_TAG.len()) == Some(TRANSITION_STATE_TAG) {
-            reader.read_bytes(TRANSITION_STATE_TAG.len())?;
-            self.transition_lanes = Some(TransitionLanes::read_canonical_le(reader)?);
-        }
-        Ok(())
+pub fn validate_shot_lifecycle_invariants(
+    state: &GameState,
+    presence: ShotLifecycleWirePresence,
+) -> Result<(), DecodeError> {
+    let shl = &state.shot_lifecycle;
+    if matches!(
+        presence,
+        ShotLifecycleWirePresence::WireShl1 | ShotLifecycleWirePresence::WireShl2
+    ) && shl.is_none()
+    {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "ShotLifecycleState",
+        });
     }
-
-    fn write_shot_lifecycle_extension(&self, out: &mut Vec<u8>) {
-        if !self.shot_lifecycle.is_none() {
-            out.extend_from_slice(SHOT_LIFECYCLE_TAG);
-            self.shot_lifecycle.write_canonical_le(out);
-        }
+    if presence == ShotLifecycleWirePresence::WireShl1 && shl.takeoff_snapshot.is_some() {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "ShotLifecycleState.takeoff_snapshot",
+        });
     }
-
-    fn read_shot_lifecycle_extension(
-        &mut self,
-        reader: &mut CanonicalReader<'_>,
-    ) -> Result<(), DecodeError> {
-        // Peek: INT1 may follow a checkpoint that has no active shot lifecycle,
-        // and historical V2 mid-windup checkpoints omit SHL1 altogether so they
-        // decode with ShotPhase::None and keep legacy countdown semantics.
-        if reader.peek_bytes(SHOT_LIFECYCLE_TAG.len()) == Some(SHOT_LIFECYCLE_TAG) {
-            reader.read_bytes(SHOT_LIFECYCLE_TAG.len())?;
-            let lifecycle = ShotLifecycleState::read_canonical_le(reader)?;
-            if lifecycle.is_none() {
+    if presence == ShotLifecycleWirePresence::WireShl2 && shl.takeoff_snapshot.is_none() {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "ShotLifecycleState.takeoff_snapshot",
+        });
+    }
+    match shl.phase {
+        ShotPhase::None => {
+            if shl.takeoff_at_tick.is_some()
+                || shl.release_at_tick.is_some()
+                || shl.takeoff_snapshot.is_some()
+            {
                 return Err(DecodeError::InvalidFieldValue {
                     field: "ShotLifecycleState",
                 });
             }
-            self.shot_lifecycle = lifecycle;
         }
-        Ok(())
+        ShotPhase::GroundPrep => {
+            let (Some(takeoff), Some(release)) = (shl.takeoff_at_tick, shl.release_at_tick) else {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "ShotLifecycleState",
+                });
+            };
+            if takeoff > release || shl.takeoff_snapshot.is_some() {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "ShotLifecycleState",
+                });
+            }
+        }
+        ShotPhase::AirRise => {
+            let Some(release) = shl.release_at_tick else {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "ShotLifecycleState",
+                });
+            };
+            if shl.takeoff_at_tick.is_some_and(|takeoff| takeoff > release) {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "ShotLifecycleState",
+                });
+            }
+            if let Some(snap) = shl.takeoff_snapshot {
+                if !snap.horiz_speed_m_s.is_finite() || !snap.facing_err_rad.is_finite() {
+                    return Err(DecodeError::NonFiniteValue);
+                }
+                if snap.horiz_speed_m_s < 0.0
+                    || !(0.0..=core::f64::consts::PI).contains(&snap.facing_err_rad)
+                {
+                    return Err(DecodeError::InvalidFieldValue {
+                        field: "TakeoffKinematicsSnapshot",
+                    });
+                }
+                if snap.takeoff_tick > release || snap.takeoff_tick > state.sim_tick {
+                    return Err(DecodeError::InvalidFieldValue {
+                        field: "TakeoffKinematicsSnapshot.takeoff_tick",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Orthogonal writer for fixed V2 `GameState` body (never writes any extension tags).
+pub(crate) fn write_game_state_body(state: &GameState, out: &mut Vec<u8>) {
+    state.write_fields(out, true);
+}
+
+/// Orthogonal writer for `GameState` optional tail extensions (`TRL1`, `SHL1`/`SHL2`).
+/// Callers on public serialization paths MUST run `validate_shot_lifecycle_invariants` first.
+pub(crate) fn write_game_state_extensions(state: &GameState, out: &mut Vec<u8>) {
+    if let Some(plan) = &state.transition_lanes {
+        out.extend_from_slice(TRANSITION_STATE_TAG);
+        plan.write_canonical_le(out);
+    }
+    if !state.shot_lifecycle.is_none() {
+        if state.shot_lifecycle.takeoff_snapshot.is_some() {
+            out.extend_from_slice(SHOT_LIFECYCLE_V2_TAG);
+            state.shot_lifecycle.write_v2_canonical_le(out);
+        } else {
+            out.extend_from_slice(SHOT_LIFECYCLE_TAG);
+            state.shot_lifecycle.write_canonical_le(out);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct V2TailEvidence {
+    matched_any_v2_tag: bool,
+    matched_partial_known_tag_prefix: bool,
+    reached_eof: bool,
+}
+
+impl V2TailEvidence {
+    const fn forbids_v1_fallback(&self) -> bool {
+        self.matched_any_v2_tag || self.matched_partial_known_tag_prefix || self.reached_eof
+    }
+
+    fn record_partial_known_tag_prefix(&mut self, reader: &CanonicalReader<'_>) {
+        let rem = reader.remaining();
+        if rem > 0 && rem < 4 {
+            if let Some(bytes) = reader.peek_bytes(rem) {
+                const KNOWN: [&[u8; 4]; 4] = [
+                    TRANSITION_STATE_TAG,
+                    SHOT_LIFECYCLE_TAG,
+                    SHOT_LIFECYCLE_V2_TAG,
+                    INTENT_STATE_TAG,
+                ];
+                if KNOWN.iter().any(|tag| &tag[..rem] == bytes) {
+                    self.matched_partial_known_tag_prefix = true;
+                }
+            }
+        }
+    }
+}
+
+impl GameState {
+    fn read_state_extensions_staged(
+        &mut self,
+        reader: &mut CanonicalReader<'_>,
+        ev: &mut V2TailEvidence,
+    ) -> Result<ShotLifecycleWirePresence, DecodeError> {
+        if reader.peek_bytes(TRANSITION_STATE_TAG.len()) == Some(TRANSITION_STATE_TAG) {
+            ev.matched_any_v2_tag = true;
+            reader.read_bytes(TRANSITION_STATE_TAG.len())?;
+            self.transition_lanes = Some(TransitionLanes::read_canonical_le(reader)?);
+        }
+        let shl_presence =
+            if reader.peek_bytes(SHOT_LIFECYCLE_TAG.len()) == Some(SHOT_LIFECYCLE_TAG) {
+                ev.matched_any_v2_tag = true;
+                reader.read_bytes(SHOT_LIFECYCLE_TAG.len())?;
+                self.shot_lifecycle = ShotLifecycleState::read_canonical_le(reader)?;
+                ShotLifecycleWirePresence::WireShl1
+            } else if reader.peek_bytes(SHOT_LIFECYCLE_V2_TAG.len()) == Some(SHOT_LIFECYCLE_V2_TAG)
+            {
+                ev.matched_any_v2_tag = true;
+                reader.read_bytes(SHOT_LIFECYCLE_V2_TAG.len())?;
+                self.shot_lifecycle = ShotLifecycleState::read_v2_canonical_le(reader)?;
+                ShotLifecycleWirePresence::WireShl2
+            } else {
+                ShotLifecycleWirePresence::WireAbsent
+            };
+        Ok(shl_presence)
     }
 
     /// Write the game state, optionally including the V2 per-player and per-ball
@@ -1183,6 +1305,46 @@ impl CanonicalLeBytes for ShotPhase {
     }
 }
 
+impl CanonicalLeBytes for TakeoffKinematicsSnapshot {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.horiz_speed_m_s.write_canonical_le(out);
+        self.facing_err_rad.write_canonical_le(out);
+        self.takeoff_tick.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            horiz_speed_m_s: f64::read_canonical_le(reader)?,
+            facing_err_rad: f64::read_canonical_le(reader)?,
+            takeoff_tick: u32::read_canonical_le(reader)?,
+        })
+    }
+}
+
+impl ShotLifecycleState {
+    fn write_v2_canonical_le(&self, out: &mut Vec<u8>) {
+        self.phase.write_canonical_le(out);
+        self.takeoff_at_tick.write_canonical_le(out);
+        self.release_at_tick.write_canonical_le(out);
+        if let Some(snap) = &self.takeoff_snapshot {
+            snap.write_canonical_le(out);
+        }
+    }
+
+    fn read_v2_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let phase = ShotPhase::read_canonical_le(reader)?;
+        let takeoff_at_tick = Option::<u32>::read_canonical_le(reader)?;
+        let release_at_tick = Option::<u32>::read_canonical_le(reader)?;
+        let takeoff_snapshot = Some(TakeoffKinematicsSnapshot::read_canonical_le(reader)?);
+        Ok(Self {
+            phase,
+            takeoff_at_tick,
+            release_at_tick,
+            takeoff_snapshot,
+        })
+    }
+}
+
 impl CanonicalLeBytes for ShotLifecycleState {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
         self.phase.write_canonical_le(out);
@@ -1195,6 +1357,7 @@ impl CanonicalLeBytes for ShotLifecycleState {
             phase: ShotPhase::read_canonical_le(reader)?,
             takeoff_at_tick: Option::<u32>::read_canonical_le(reader)?,
             release_at_tick: Option::<u32>::read_canonical_le(reader)?,
+            takeoff_snapshot: None,
         };
         if state.is_none()
             || (state.phase == ShotPhase::GroundPrep && state.takeoff_at_tick.is_none())
@@ -1217,18 +1380,50 @@ const TRANSITION_STATE_TAG: &[u8; 4] = b"TRL1";
 // Extension after TRL1 (and before INT1 in EngineCheckpointSnapshotV2), absent on
 // historical V2 checkpoints (including legacy mid-windup pending_release snapshots).
 pub const SHOT_LIFECYCLE_TAG: &[u8; 4] = b"SHL1";
+// V2 shot lifecycle extension carrying `TakeoffKinematicsSnapshot` (mutually exclusive with SHL1).
+pub const SHOT_LIFECYCLE_V2_TAG: &[u8; 4] = b"SHL2";
 
-impl CanonicalLeBytes for GameState {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.write_fields(out, true);
-        self.write_transition_extension(out);
-        self.write_shot_lifecycle_extension(out);
+// Guard 1 (Plan A): GameState does NOT implement public CanonicalLeBytes so callers
+// cannot silently serialize an unvalidated state; all external serialization flows
+// through `try_write_canonical_le` / `try_to_canonical_le_bytes`.
+impl GameState {
+    pub fn try_write_canonical_le(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        validate_shot_lifecycle_invariants(self, ShotLifecycleWirePresence::Auto)?;
+        write_game_state_body(self, out);
+        write_game_state_extensions(self, out);
+        Ok(())
     }
 
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+    pub fn try_to_canonical_le_bytes(&self) -> Result<Vec<u8>, DecodeError> {
+        let mut out = Vec::with_capacity(8192);
+        self.try_write_canonical_le(&mut out)?;
+        Ok(out)
+    }
+
+    /// Internal fast-path used only by `hash::compute_state_hash_with_buf` on live engine states.
+    pub(crate) fn write_canonical_le_for_hash(&self, out: &mut Vec<u8>) {
+        debug_assert!(
+            validate_shot_lifecycle_invariants(self, ShotLifecycleWirePresence::Auto).is_ok(),
+            "invalid ShotLifecycleState reached state hash"
+        );
+        write_game_state_body(self, out);
+        write_game_state_extensions(self, out);
+    }
+
+    pub fn read_canonical_le_validated(
+        reader: &mut CanonicalReader<'_>,
+    ) -> Result<Self, DecodeError> {
         let mut state = Self::read_canonical_le_with_new_fields(reader, true)?;
-        state.read_transition_extension(reader)?;
-        state.read_shot_lifecycle_extension(reader)?;
+        let mut ev = V2TailEvidence::default();
+        let shl_presence = state.read_state_extensions_staged(reader, &mut ev)?;
+        validate_shot_lifecycle_invariants(&state, shl_presence)?;
+        Ok(state)
+    }
+
+    pub fn from_canonical_le_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut reader = CanonicalReader::new(bytes);
+        let state = Self::read_canonical_le_validated(&mut reader)?;
+        reader.ensure_eof()?;
         Ok(state)
     }
 }
@@ -1292,30 +1487,82 @@ pub struct EngineCheckpointSnapshotV2 {
     pub intent: Option<EngineIntentState>,
 }
 
-impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.state.write_fields(out, true);
+// Guard 1 (Plan A): EngineCheckpointSnapshotV2 does NOT implement public CanonicalLeBytes.
+// Orthogonal layout: body + prev_rolling_hash + current_tick_events + extensions + optional INT1.
+impl EngineCheckpointSnapshotV2 {
+    pub fn try_write_canonical_le(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        validate_shot_lifecycle_invariants(&self.state, ShotLifecycleWirePresence::Auto)?;
+        write_game_state_body(&self.state, out);
         self.prev_rolling_hash.write_canonical_le(out);
         self.current_tick_events.write_canonical_le(out);
-        self.state.write_transition_extension(out);
-        self.state.write_shot_lifecycle_extension(out);
+        write_game_state_extensions(&self.state, out);
         if let Some(intent) = &self.intent {
             out.extend_from_slice(INTENT_STATE_TAG);
             intent.write_canonical_le(out);
         }
+        Ok(())
     }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        let mut state = GameState::read_canonical_le_with_new_fields(reader, true)?;
-        let prev_rolling_hash = <[u8; 32]>::read_canonical_le(reader)?;
-        let current_tick_events = Vec::<GameRecordEventV1>::read_canonical_le(reader)?;
-        state.read_transition_extension(reader)?;
-        state.read_shot_lifecycle_extension(reader)?;
+
+    pub fn try_to_canonical_le_bytes(&self) -> Result<Vec<u8>, DecodeError> {
+        let mut out = Vec::with_capacity(8192);
+        self.try_write_canonical_le(&mut out)?;
+        Ok(out)
+    }
+
+    /// Internal unchecked writer used only by `SliceCheckpointV3::payload_unchecked`
+    /// for non-canonical comparison and `boundary_hash`.
+    pub(crate) fn to_canonical_le_bytes_unchecked(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8192);
+        write_game_state_body(&self.state, &mut out);
+        self.prev_rolling_hash.write_canonical_le(&mut out);
+        self.current_tick_events.write_canonical_le(&mut out);
+        write_game_state_extensions(&self.state, &mut out);
+        if let Some(intent) = &self.intent {
+            out.extend_from_slice(INTENT_STATE_TAG);
+            intent.write_canonical_le(&mut out);
+        }
+        out
+    }
+
+    fn decode_v2_staged(bytes: &[u8]) -> Result<Self, (DecodeError, V2TailEvidence)> {
+        let mut ev = V2TailEvidence::default();
+        let mut reader = CanonicalReader::new(bytes);
+        let mut state = match GameState::read_canonical_le_with_new_fields(&mut reader, true) {
+            Ok(s) => s,
+            Err(e) => return Err((e, ev)),
+        };
+        let prev_rolling_hash = match <[u8; 32]>::read_canonical_le(&mut reader) {
+            Ok(h) => h,
+            Err(e) => return Err((e, ev)),
+        };
+        let current_tick_events = match Vec::<GameRecordEventV1>::read_canonical_le(&mut reader) {
+            Ok(evts) => evts,
+            Err(e) => return Err((e, ev)),
+        };
+        let shl_presence = match state.read_state_extensions_staged(&mut reader, &mut ev) {
+            Ok(p) => p,
+            Err(e) => return Err((e, ev)),
+        };
         let intent = if reader.peek_bytes(INTENT_STATE_TAG.len()) == Some(INTENT_STATE_TAG) {
-            reader.read_bytes(INTENT_STATE_TAG.len())?;
-            Some(EngineIntentState::read_canonical_le(reader)?)
+            ev.matched_any_v2_tag = true;
+            if let Err(e) = reader.read_bytes(INTENT_STATE_TAG.len()) {
+                return Err((e, ev));
+            }
+            match EngineIntentState::read_canonical_le(&mut reader) {
+                Ok(i) => Some(i),
+                Err(e) => return Err((e, ev)),
+            }
         } else {
             None
         };
+        ev.record_partial_known_tag_prefix(&reader);
+        if let Err(e) = reader.ensure_eof() {
+            return Err((e, ev));
+        }
+        ev.reached_eof = true;
+        if let Err(e) = validate_shot_lifecycle_invariants(&state, shl_presence) {
+            return Err((e, ev));
+        }
         Ok(Self {
             state,
             prev_rolling_hash,
@@ -1323,14 +1570,18 @@ impl CanonicalLeBytes for EngineCheckpointSnapshotV2 {
             intent,
         })
     }
-}
 
-impl EngineCheckpointSnapshotV2 {
+    /// Strict revision 2 decode (never falls back to V1).
+    pub fn from_canonical_le_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode_v2_staged(bytes).map_err(|(e, _)| e)
+    }
+
     /// Decode a checkpoint of either revision.
     ///
-    /// Revision 2 is tried first. A revision 1 payload is strictly shorter, so the
-    /// revision 2 read runs out of input and the revision 1 layout is used
-    /// instead. The result is always revision 2 in memory.
+    /// Preserves the explicit `MAGIC_CHECKPOINT_V3` pre-check. Case B (any V2 tag
+    /// evidence, partial known-tag prefix, or post-EOF validation failure) short-circuits
+    /// and never calls V1. Case A (no V2 tag evidence and not EOF) tries strict V1 and,
+    /// if V1 also fails, returns the original V2 error rather than masking it with V1's.
     pub fn decode_compat(bytes: &[u8]) -> Result<Self, DecodeError> {
         if let Some(hdr) = super::VersionedEnvelopeHeader::peek(bytes) {
             if hdr.magic == super::MAGIC_CHECKPOINT_V3 {
@@ -1339,23 +1590,26 @@ impl EngineCheckpointSnapshotV2 {
                 });
             }
         }
-        {
-            let mut reader = CanonicalReader::new(bytes);
-            if let Ok(snapshot) = Self::read_canonical_le(&mut reader) {
-                if reader.ensure_eof().is_ok() {
-                    return Ok(snapshot);
+        match Self::decode_v2_staged(bytes) {
+            Ok(snapshot) => Ok(snapshot),
+            Err((v2_err, ev)) if ev.forbids_v1_fallback() => Err(v2_err),
+            Err((v2_err, _)) => {
+                let mut reader = CanonicalReader::new(bytes);
+                match EngineCheckpointSnapshotV1::read_canonical_le(&mut reader)
+                    .and_then(|legacy| {
+                        reader.ensure_eof()?;
+                        Ok(legacy)
+                    }) {
+                    Ok(legacy) => Ok(Self {
+                        state: legacy.state,
+                        prev_rolling_hash: legacy.prev_rolling_hash,
+                        current_tick_events: legacy.current_tick_events,
+                        intent: None,
+                    }),
+                    Err(_) => Err(v2_err),
                 }
             }
         }
-        let mut reader = CanonicalReader::new(bytes);
-        let legacy = EngineCheckpointSnapshotV1::read_canonical_le(&mut reader)?;
-        reader.ensure_eof()?;
-        Ok(Self {
-            state: legacy.state,
-            prev_rolling_hash: legacy.prev_rolling_hash,
-            current_tick_events: legacy.current_tick_events,
-            intent: None,
-        })
     }
 }
 
@@ -1471,9 +1725,8 @@ mod checkpoint_compat_tests {
         gs.slot_bindings[0] = bindings;
         gs.xout_rotator_slot = [CourtSlot::from_team_pos(0, 3), None];
         let mut gs_bytes = Vec::new();
-        gs.write_canonical_le(&mut gs_bytes);
-        let mut reader = CanonicalReader::new(&gs_bytes);
-        let decoded = GameState::read_canonical_le(&mut reader).unwrap();
+        gs.try_write_canonical_le(&mut gs_bytes).unwrap();
+        let decoded = GameState::from_canonical_le_bytes(&gs_bytes).unwrap();
         assert_eq!(decoded.slot_bindings[0], bindings);
         assert_eq!(
             decoded.xout_rotator_slot,

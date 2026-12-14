@@ -334,7 +334,8 @@ pub fn host_engine_capture_checkpoint(handle: u32) -> Option<Vec<u8>> {
     let bytes = h
         .engine
         .capture_checkpoint_snapshot()
-        .to_canonical_le_bytes();
+        .try_to_canonical_le_bytes()
+        .ok()?;
     h.wasm_sink.last_checkpoint_bytes = bytes.clone();
     Some(bytes)
 }
@@ -584,10 +585,16 @@ pub unsafe extern "C" fn hoops_engine_capture_checkpoint_ptr(
     let mut guard = lock_handles();
     match guard.1.get_mut(&handle) {
         Some(h) => {
-            let bytes = h
+            let Ok(bytes) = h
                 .engine
                 .capture_checkpoint_snapshot()
-                .to_canonical_le_bytes();
+                .try_to_canonical_le_bytes()
+            else {
+                if !out_len.is_null() {
+                    *out_len = 0;
+                }
+                return core::ptr::null();
+            };
             h.wasm_sink.last_checkpoint_bytes = bytes;
             if !out_len.is_null() {
                 *out_len = h.wasm_sink.last_checkpoint_bytes.len() as u32;

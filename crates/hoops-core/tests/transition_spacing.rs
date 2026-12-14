@@ -204,10 +204,10 @@ fn break_lane_assignment_survives_crossing_runners_and_checkpoint() {
         eng.state.players[second].x_m = x;
         eng.state.players[second].y_m = y;
         let mut rest_sink = VecSimSink::default();
-        let bytes = eng.capture_checkpoint_snapshot().to_canonical_le_bytes();
+        let bytes = eng.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
         let check = EngineCheckpointSnapshotV2::decode_compat(&bytes).unwrap();
         assert_eq!(check.state.transition_lanes, Some(before));
-        assert_eq!(check.to_canonical_le_bytes(), bytes);
+        assert_eq!(check.try_to_canonical_le_bytes().expect("encode"), bytes);
         assert!(EngineCheckpointSnapshotV2::decode_compat(&bytes[..bytes.len() - 1]).is_err());
         let mut restored =
             SimulationEngine::from_checkpoint_snapshot(&spec, check, &mut rest_sink).unwrap();

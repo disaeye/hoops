@@ -313,7 +313,10 @@ fn main() {
             let checkpoint =
                 |eng: &SimulationEngine, tick: u32, anchors: &mut Vec<serde_json::Value>| {
                     let Some(dir) = &out_checkpoints else { return };
-                    let bytes = eng.capture_checkpoint_snapshot().to_canonical_le_bytes();
+                    let bytes = eng
+                        .capture_checkpoint_snapshot()
+                        .try_to_canonical_le_bytes()
+                        .expect("encode checkpoint");
                     let file = format!("{tick:06}.ckpt");
                     fs::write(dir.join(&file), &bytes).expect("write checkpoint");
                     anchors.push(serde_json::json!({
