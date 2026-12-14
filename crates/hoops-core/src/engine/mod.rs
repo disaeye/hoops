@@ -5237,6 +5237,11 @@ impl SimulationEngine {
                 } else {
                     w
                 };
+                let w = if is_off && self.shot_kinematics.is_some() {
+                    w * if boxout_disadv { 0.40 } else { 0.54 }
+                } else {
+                    w
+                };
                 assert!(
                     cands_len < MAX_CCD_ACTORS,
                     "rebound candidate capacity exceeded"
@@ -6871,13 +6876,19 @@ impl SimulationEngine {
                         &self.tunables,
                     );
                     let scale = 1.0 / (pass.total_flight_ticks.max(1) as f64);
+                    let (clean_mult, clean_cap, defl_mult, defl_cap) =
+                        if self.shot_kinematics.is_some() {
+                            (4.00, 0.44, 3.60, 0.42)
+                        } else {
+                            (0.85, 0.14, 1.10, 0.18)
+                        };
                     let pt_clean = if can_reach {
-                        (p_clean * scale * 0.85).min(0.14)
+                        (p_clean * scale * clean_mult).min(clean_cap)
                     } else {
                         0.0
                     };
                     let pt_defl = if can_reach {
-                        (p_defl * scale * 1.10).min(0.18)
+                        (p_defl * scale * defl_mult).min(defl_cap)
                     } else {
                         0.0
                     };
@@ -7131,12 +7142,17 @@ impl SimulationEngine {
                     libm::hypot(defender.x_m - receiver_xy.0, defender.y_m - receiver_xy.1)
                 })
                 .fold(f64::INFINITY, f64::min);
-            let loss_prob = crate::physics::pass::catch_loss_probability(
+            let base_loss_prob = crate::physics::pass::catch_loss_probability(
                 hands,
                 pass_speed,
                 nearest_defender_distance,
                 pass.will_bobble,
             );
+            let loss_prob = if self.shot_kinematics.is_some() && nearest_defender_distance < 1.8 {
+                (base_loss_prob * 1.85).clamp(0.0, 0.28)
+            } else {
+                base_loss_prob
+            };
             if u_bob < loss_prob {
                 #[cfg(test)]
                 clutch_probe::loose_pass("failed_catch_roll");
@@ -8144,7 +8160,7 @@ impl SimulationEngine {
                             && libm::hypot(
                                 off_xy[p_pos].0 - off_xy[other].0,
                                 off_xy[p_pos].1 - off_xy[other].1,
-                            ) < 2.2
+                            ) < 2.40
                     });
                     if crowded_with_teammate {
                         continue;
@@ -8229,7 +8245,7 @@ impl SimulationEngine {
                 let d = libm::hypot(off_xy[a].0 - off_xy[b].0, off_xy[a].1 - off_xy[b].1);
                 // Preserve tight screen/DHO rubs (1.85..=2.20 m) while still letting
                 // soft separation prevent crowding (< 1.85 m).
-                (1.85..=2.20).contains(&d)
+                (1.95..=2.20).contains(&d)
             };
             if let Some((scr, usr)) = active_ball_screen {
                 if can_exempt(scr, usr) {

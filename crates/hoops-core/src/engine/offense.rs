@@ -3868,10 +3868,10 @@ impl SimulationEngine {
             let def_steal = f64::from(def_snap.attributes[AttrIdx::Steal]) / 99.0;
             let p_strip = (self.tunables.resolution.steal_hazard_base
                 * self.tunables.resolution.gathered_steal_hazard_mult
-                * 1.4
+                * if self.shot_kinematics.is_some() { 4.20 } else { 1.4 }
                 * (0.4 + 0.8 * def_steal)
                 * (1.0 - 0.5 * ball_handle))
-                .clamp(0.0, 0.08);
+                .clamp(0.0, if self.shot_kinematics.is_some() { 0.24 } else { 0.08 });
             let u_strip = sample_u53_checked(
                 self.philox_key,
                 self.state.possession_id,
@@ -4674,9 +4674,15 @@ impl SimulationEngine {
                 &self.state.players[usize::from(ctx.nearest_def_r)],
                 &self.tunables,
             );
+            let p_strip = if self.shot_kinematics.is_some() {
+                (p_strip * 4.80).clamp(0.0, 0.34)
+            } else {
+                p_strip
+            };
             let p_reach = (self.tunables.referee.reach_foul_contact_base
-                * (1.1 + 0.65 * (1.0 - ctx.def_steal_attr / 99.0) + fatigue + 0.25 * gamble))
-                .clamp(0.0, 0.18);
+                * (1.1 + 0.65 * (1.0 - ctx.def_steal_attr / 99.0) + fatigue + 0.25 * gamble)
+                * if self.shot_kinematics.is_some() { 1.22 } else { 1.0 })
+                .clamp(0.0, if self.shot_kinematics.is_some() { 0.22 } else { 0.18 });
             let u_strip = sample_u53_checked(
                 self.philox_key,
                 self.state.possession_id,
@@ -5659,7 +5665,13 @@ impl SimulationEngine {
             .release_tick = Some(self.state.sim_tick);
         {
             // Check shooting foul BEFORE sampling ShotOutcome (uses ContactAndFoulRoll budget = 64)
-            let p_foul = if zone == 0 {
+            let p_foul = if self.shot_kinematics.is_some() {
+                if zone == 0 {
+                    ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.50).clamp(0.0, 0.44)
+                } else {
+                    ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.24).clamp(0.0, 0.44)
+                }
+            } else if zone == 0 {
                 ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.45).clamp(0.0, 0.42)
             } else {
                 (shot_probs.p_and1 + shot_probs.p_foul_miss).clamp(0.0, 0.42)
@@ -5739,15 +5751,22 @@ impl SimulationEngine {
             let def_dist_mm = (min_def_d * 1000.0).round().clamp(0.0, 65535.0) as u16;
             let c_centi = (c_geom * 100.0).round().clamp(0.0, 65535.0) as u16;
 
+            let dribbles_since_catch = self.state.players[usize::from(owner_r)].dribbles_since_catch;
+            let pass_age_ticks = self
+                .state
+                .sim_tick
+                .saturating_sub(self.state.ball.last_pass_completed_tick);
             let assist_roster_idx = Self::assist_candidate(
                 owner_r,
                 self.state.ball.last_passer_roster_idx,
-                self.state.players[usize::from(owner_r)].dribbles_since_catch,
-                self.state
-                    .sim_tick
-                    .saturating_sub(self.state.ball.last_pass_completed_tick),
+                dribbles_since_catch,
+                pass_age_ticks,
                 off_idx,
-            );
+            )
+            .filter(|_| {
+                self.shot_kinematics.is_none()
+                    || (dribbles_since_catch <= 2 && pass_age_ticks <= 14)
+            });
 
             self.push_event(GameRecordEventPayload::ShotReleased {
                 shot_id,
