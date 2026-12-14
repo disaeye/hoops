@@ -1484,7 +1484,7 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         side: CommandSide::Home,
         hold_ticks: 4,
     };
-    engine.state.offball_spacing_hysteresis = Some(valid_osh);
+    engine.state.offball_spacing_hysteresis = Some(Box::new(valid_osh));
     engine.state.screen_read_persistence = Some(valid_srp);
 
     let gs_bytes = engine
@@ -1493,7 +1493,7 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         .expect("valid OSH1 + SRP1 GameState must serialize");
     let gs_rt = hoops_core::state::GameState::from_canonical_le_bytes(&gs_bytes)
         .expect("valid OSH1 + SRP1 GameState must round-trip");
-    assert_eq!(gs_rt.offball_spacing_hysteresis, Some(valid_osh));
+    assert_eq!(gs_rt.offball_spacing_hysteresis.as_deref(), Some(&valid_osh));
     assert_eq!(gs_rt.screen_read_persistence, Some(valid_srp));
 
     let snap = EngineCheckpointSnapshotV2 {
@@ -1507,7 +1507,7 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         .expect("valid OSH1 + SRP1 snapshot must serialize");
     let snap_rt = EngineCheckpointSnapshotV2::decode_compat(&snap_bytes)
         .expect("valid OSH1 + SRP1 snapshot must decode via decode_compat");
-    assert_eq!(snap_rt.state.offball_spacing_hysteresis, Some(valid_osh));
+    assert_eq!(snap_rt.state.offball_spacing_hysteresis.as_deref(), Some(&valid_osh));
     assert_eq!(snap_rt.state.screen_read_persistence, Some(valid_srp));
 
     // Verify partial tag prefixes b"OS" and b"SR" short-circuit V1 fallback (Case B).
@@ -1591,7 +1591,7 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         bad.screen_read_persistence = None;
         let mut osh = valid_osh;
         osh.active_mask = bad_mask;
-        bad.offball_spacing_hysteresis = Some(osh);
+        bad.offball_spacing_hysteresis = Some(Box::new(osh));
         assert_eq!(
             bad.try_to_canonical_le_bytes().unwrap_err(),
             DecodeError::InvalidFieldValue {
@@ -1604,7 +1604,7 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         bad.screen_read_persistence = None;
         let mut osh = valid_osh;
         osh.hold_ticks[1] = 2; // bit 1 is inactive
-        bad.offball_spacing_hysteresis = Some(osh);
+        bad.offball_spacing_hysteresis = Some(Box::new(osh));
         assert_eq!(
             bad.try_to_canonical_le_bytes().unwrap_err(),
             DecodeError::InvalidFieldValue {

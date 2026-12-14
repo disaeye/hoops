@@ -395,7 +395,7 @@ impl GameState {
             ev.matched_any_v2_tag = true;
             reader.read_bytes(OFFBALL_SPACING_HYSTERESIS_TAG.len())?;
             self.offball_spacing_hysteresis =
-                Some(OffballSpacingHysteresis::read_canonical_le(reader)?);
+                Some(Box::new(OffballSpacingHysteresis::read_canonical_le(reader)?));
         }
         if reader.peek_bytes(SCREEN_READ_PERSISTENCE_TAG.len())
             == Some(SCREEN_READ_PERSISTENCE_TAG)

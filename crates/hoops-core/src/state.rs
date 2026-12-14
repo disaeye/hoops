@@ -1129,7 +1129,7 @@ pub struct GameState {
     #[serde(default, skip_serializing_if = "ShotLifecycleState::is_none")]
     pub shot_lifecycle: ShotLifecycleState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offball_spacing_hysteresis: Option<OffballSpacingHysteresis>,
+    pub offball_spacing_hysteresis: Option<Box<OffballSpacingHysteresis>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_read_persistence: Option<ScreenReadPersistence>,
     pub shot_sub_stage: u8,

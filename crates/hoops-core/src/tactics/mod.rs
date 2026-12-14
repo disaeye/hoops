@@ -1462,7 +1462,9 @@ impl<'a> EpvEvaluator<'a> {
             dist_to_rim_m: dist,
             is_catch_and_shoot,
             c_geom: ctx.c_geom,
-            backboard_angle_factor: if form == crate::resolve::ShotForm::Dunk {
+            backboard_angle_factor: if self.shot_kinematics.is_some()
+                && form == crate::resolve::ShotForm::Dunk
+            {
                 0.0
             } else {
                 self.geom

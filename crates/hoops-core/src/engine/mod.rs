@@ -2343,7 +2343,7 @@ impl SimulationEngine {
             self.state.offball_spacing_hysteresis = None;
             self.state.screen_read_persistence = None;
         } else {
-            if let Some(osh) = self.state.offball_spacing_hysteresis {
+            if let Some(osh) = self.state.offball_spacing_hysteresis.as_deref() {
                 if osh.active_mask == 0 || osh.possession_id != self.state.possession_id {
                     self.state.offball_spacing_hysteresis = None;
                 }
@@ -8114,6 +8114,8 @@ impl SimulationEngine {
             let prev_osh = self
                 .state
                 .offball_spacing_hysteresis
+                .as_deref()
+                .copied()
                 .filter(|o| o.possession_id == self.state.possession_id);
             let mut next_osh = crate::state::OffballSpacingHysteresis {
                 possession_id: self.state.possession_id,
@@ -8159,7 +8161,7 @@ impl SimulationEngine {
             self.state.offball_spacing_hysteresis = if next_osh.active_mask == 0 {
                 None
             } else {
-                Some(next_osh)
+                Some(Box::new(next_osh))
             };
         }
 
