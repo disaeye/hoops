@@ -129,6 +129,40 @@ impl SimulationEngine {
         cue: decision::ShotCue,
     ) -> bool {
         use decision::Reaction::{Jump, StayDown};
+        let side = Self::policy_side(def_idx);
+        if self.decision_router.has_custom_provider(
+            side,
+            crate::unified_decision::DecisionKind::DefensiveReaction,
+        ) {
+            let mut ctx = std::collections::BTreeMap::new();
+            ctx.insert("shot_cue".to_string(), format!("{cue:?}"));
+            let legal = vec![
+                crate::unified_decision::LegalAction {
+                    id: "jump_contest".to_string(),
+                    label: "Jump Contest".to_string(),
+                    description: "Jump to challenge the shot attempt".to_string(),
+                    code_score: Some(1.0),
+                },
+                crate::unified_decision::LegalAction {
+                    id: "stay_down".to_string(),
+                    label: "Stay Down".to_string(),
+                    description: "Stay grounded to avoid pump-fake fouls and box out".to_string(),
+                    code_score: Some(0.3),
+                },
+            ];
+            let mut rng = || 0.5;
+            if let Some(chosen_id) = self.invoke_unified_decision(
+                def_idx,
+                crate::unified_decision::DecisionKind::DefensiveReaction,
+                Some(roster),
+                "Decide whether to jump to contest the shot or stay grounded.",
+                legal,
+                ctx,
+                &mut rng,
+            ) {
+                return chosen_id == "jump_contest";
+            }
+        }
         let player = self.player_policy_observation(def_idx, roster);
         let proposed = decision::decide_without_rng(
             self.policies
@@ -228,7 +262,6 @@ impl SimulationEngine {
         let policy = self
             .policies
             .at::<decision::AssignMatchups>(observation.team.side);
-        let compatibility = policy.is_legacy();
         let previous = self.state.defense_plans[def_idx].matchups();
         let proposed = decision::decide_without_rng(
             policy,
@@ -237,9 +270,6 @@ impl SimulationEngine {
             &(),
             |_| Some(self.legacy_team_matchups(def_idx, lock)),
             |matchups| {
-                if compatibility {
-                    return true;
-                }
                 let mut seen = [false; 5];
                 for &slot in matchups {
                     let Some(assigned) = seen.get_mut(usize::from(slot)) else {
@@ -387,6 +417,50 @@ impl SimulationEngine {
                 .is_some_and(|pl| pl.attributes[AttrIdx::ThreePoint] >= 78)
         });
         let gameplan_id = self.state.defense_plans[def_idx].gameplan_id();
+        let side = Self::policy_side(def_idx);
+        if self.decision_router.has_custom_provider(
+            side,
+            crate::unified_decision::DecisionKind::DefenseScheme,
+        ) {
+            let current = self.state.defense_plans[def_idx].adaptive_coverage();
+            let mut dctx = std::collections::BTreeMap::new();
+            dctx.insert("current_coverage".to_string(), format!("{:?}", current.active_coverage));
+            dctx.insert("points_allowed".to_string(), points_allowed.to_string());
+            dctx.insert("opposing_three_point_threat".to_string(), off_has_three_threat.to_string());
+            let cov_options = [
+                (PnrCoverageKind::Drop, "drop", "Drop", "Drop big toward the paint to protect the rim"),
+                (PnrCoverageKind::Switch, "switch", "Switch", "Switch all ball screens to neutralize pull-ups"),
+                (PnrCoverageKind::Blitz, "blitz", "Blitz", "Trap the ball handler aggressively off the screen"),
+                (PnrCoverageKind::HighShowAndRecover, "hedge", "Hedge", "Hard show and recover on the ball handler"),
+                (PnrCoverageKind::Ice, "ice", "Ice", "Force the ball handler away from the screen toward the sideline"),
+            ];
+            let legal: Vec<crate::unified_decision::LegalAction> = cov_options
+                .iter()
+                .map(|&(cov, id, label, desc)| crate::unified_decision::LegalAction {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    description: desc.to_string(),
+                    code_score: Some(if cov == current.active_coverage { 0.8 } else { 0.5 }),
+                })
+                .collect();
+            let mut rng = || 0.5;
+            if let Some(chosen_id) = self.invoke_unified_decision(
+                def_idx,
+                crate::unified_decision::DecisionKind::DefenseScheme,
+                None,
+                "Select the defensive pick-and-roll coverage scheme.",
+                legal,
+                dctx,
+                &mut rng,
+            ) {
+                if let Some(&(cov, _, _, _)) = cov_options.iter().find(|&&(_, id, _, _)| id == chosen_id) {
+                    let mut next_cov = current;
+                    next_cov.active_coverage = cov;
+                    self.state.defense_plans[def_idx].set_adaptive_coverage(next_cov);
+                    return;
+                }
+            }
+        }
         if let Some(gp) = self
             .defenses
             .index_of(&gameplan_id)
@@ -403,75 +477,70 @@ impl SimulationEngine {
                 .policies
                 .at::<decision::AdaptCoverage>(observation.team.side);
             let mut next = current;
-            if policy.is_legacy() {
-                // Compatibility updates the entire counter/cooldown state as one pure projection.
-                next = decision::legacy_projection(&(&observation, gp), |&(obs, gp)| {
-                    let mut state = obs.current;
-                    update_adaptive_coverage(
-                        &mut state,
-                        gp,
-                        obs.points_allowed,
-                        obs.opposing_three_point_threat,
-                    );
-                    state
-                });
+            next.n_possessions = next.n_possessions.saturating_add(1);
+            next.observed_points = next
+                .observed_points
+                .saturating_add(u32::from(points_allowed));
+            if current.cooldown_remaining > 0 {
+                next.cooldown_remaining -= 1;
             } else {
-                next.n_possessions = next.n_possessions.saturating_add(1);
-                next.observed_points = next
-                    .observed_points
-                    .saturating_add(u32::from(points_allowed));
-                if current.cooldown_remaining > 0 {
-                    next.cooldown_remaining -= 1;
-                } else {
-                    let mut candidates = Vec::new();
-                    candidates.push(current.active_coverage);
-                    for trigger in &gp.adaptation_triggers {
-                        let alternate = if !current.escalated
-                            && current.active_coverage == trigger.watch_coverage
-                        {
-                            Some(trigger.escalate_to_coverage)
-                        } else if current.escalated
-                            && current.active_coverage == trigger.escalate_to_coverage
-                        {
-                            Some(trigger.watch_coverage)
-                        } else {
-                            None
-                        };
-                        if let Some(value) = alternate.filter(|value| !candidates.contains(value)) {
-                            candidates.push(value);
-                        }
-                    }
-                    let proposed = decision::decide_without_rng(
-                        policy,
-                        &observation,
-                        &candidates,
-                        &(),
-                        |_| None,
-                        |value| candidates.contains(value),
-                    );
-                    if let Some(choice) = self
-                        .accept_policy::<decision::AdaptCoverage>(def_idx, proposed)
-                        .filter(|&value| value != current.active_coverage)
+                let mut candidates = Vec::new();
+                candidates.push(current.active_coverage);
+                for trigger in &gp.adaptation_triggers {
+                    let alternate = if !current.escalated
+                        && current.active_coverage == trigger.watch_coverage
                     {
-                        let gp = &self.defenses.0[self
-                            .defenses
-                            .index_of(&gameplan_id)
-                            .expect("gameplan was found")];
-                        if let Some(trigger) = gp.adaptation_triggers.iter().find(|trigger| {
-                            if current.escalated {
-                                current.active_coverage == trigger.escalate_to_coverage
-                                    && choice == trigger.watch_coverage
-                            } else {
-                                current.active_coverage == trigger.watch_coverage
-                                    && choice == trigger.escalate_to_coverage
-                            }
-                        }) {
-                            next.active_coverage = choice;
-                            next.escalated = !current.escalated;
-                            next.n_possessions = 0;
-                            next.observed_points = 0;
-                            next.cooldown_remaining = trigger.cooldown_possessions;
+                        Some(trigger.escalate_to_coverage)
+                    } else if current.escalated
+                        && current.active_coverage == trigger.escalate_to_coverage
+                    {
+                        Some(trigger.watch_coverage)
+                    } else {
+                        None
+                    };
+                    if let Some(value) = alternate.filter(|value| !candidates.contains(value)) {
+                        candidates.push(value);
+                    }
+                }
+                let proposed = decision::decide_without_rng(
+                    policy,
+                    &observation,
+                    &candidates,
+                    &(&observation, gp),
+                    |&(obs, gp)| {
+                        let mut probe = obs.current;
+                        update_adaptive_coverage(
+                            &mut probe,
+                            gp,
+                            obs.points_allowed,
+                            obs.opposing_three_point_threat,
+                        );
+                        Some(probe.active_coverage)
+                    },
+                    |value| candidates.contains(value),
+                );
+                if let Some(choice) = self
+                    .accept_policy::<decision::AdaptCoverage>(def_idx, proposed)
+                    .filter(|&value| value != current.active_coverage)
+                {
+                    let gp = &self.defenses.0[self
+                        .defenses
+                        .index_of(&gameplan_id)
+                        .expect("gameplan was found")];
+                    if let Some(trigger) = gp.adaptation_triggers.iter().find(|trigger| {
+                        if current.escalated {
+                            current.active_coverage == trigger.escalate_to_coverage
+                                && choice == trigger.watch_coverage
+                        } else {
+                            current.active_coverage == trigger.watch_coverage
+                                && choice == trigger.escalate_to_coverage
                         }
+                    }) {
+                        next.active_coverage = choice;
+                        next.escalated = !current.escalated;
+                        next.n_possessions = 0;
+                        next.observed_points = 0;
+                        next.cooldown_remaining = trigger.cooldown_possessions;
                     }
                 }
             }

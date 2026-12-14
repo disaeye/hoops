@@ -12,8 +12,6 @@ use crate::compiler::{
 use crate::error::ConfigError;
 use crate::hasher::{compute_config_hashes, ConfigHashInputs};
 
-const SHOT_KINEMATICS_FILE: &str = "shot_kinematics.json";
-
 #[derive(Debug, Deserialize)]
 pub struct BadgesFile {
     pub badges: Vec<BadgeDef>,
@@ -321,7 +319,6 @@ pub struct ConfigBundle {
     pub nba_ruleset: RuleSet,
     pub fiba_ruleset: RuleSet,
     pub tunables: EngineTunables,
-    pub shot_kinematics: Option<ShotKinematicsConfigV1>,
     pub badges: Vec<BadgeDef>,
     pub playbooks: Vec<CompiledPlaybook>,
     pub playbook_graphs: Vec<CompiledPlaybookGraphV2>,
@@ -330,6 +327,7 @@ pub struct ConfigBundle {
     pub team_defense_strategies: BTreeMap<String, CompiledTeamDefenseStrategyV2>,
     pub defenses: Vec<CompiledDefenseGameplan>,
     pub teams: Vec<CompiledTeamSnapshot>,
+    pub shot_kinematics: Option<ShotKinematicsConfigV1>,
 }
 
 fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
@@ -375,26 +373,6 @@ impl ConfigBundle {
         // Revision 1 tunables carry no physics parameter arrays; upgrade so the
         // canonical payload and the engine always use the current revision.
         tunables.upgrade_wire_version();
-        let shot_kinematics_path = root.join(SHOT_KINEMATICS_FILE);
-        let shot_kinematics = if shot_kinematics_path.exists() {
-            let text =
-                fs::read_to_string(&shot_kinematics_path).map_err(|source| ConfigError::Io {
-                    path: shot_kinematics_path.display().to_string(),
-                    source,
-                })?;
-            let config: ShotKinematicsConfigV1 = serde_json::from_str(&text).map_err(|error| {
-                ConfigError::Validation(format!(
-                    "invalid {}: {error}",
-                    shot_kinematics_path.display()
-                ))
-            })?;
-            config.validate().map_err(|error| {
-                ConfigError::Validation(format!("invalid shot_kinematics: {error:?}"))
-            })?;
-            Some(config)
-        } else {
-            None
-        };
 
         let badges_file: BadgesFile = read_toml(&root.join("badges/default.toml"))?;
         let badge_map = validate_badges(&badges_file.badges)?;
@@ -466,17 +444,35 @@ impl ConfigBundle {
         }
         teams.sort_by(|a, b| a.team_id.cmp(&b.team_id));
 
+        let sk_path = root.join("shot_kinematics.json");
+        let shot_kinematics = if sk_path.exists() {
+            let text = fs::read_to_string(&sk_path).map_err(|e| ConfigError::Io {
+                path: sk_path.display().to_string(),
+                source: e,
+            })?;
+            let cfg: ShotKinematicsConfigV1 =
+                serde_json::from_str(&text).map_err(|e| ConfigError::Json {
+                    path: sk_path.display().to_string(),
+                    source: e,
+                })?;
+            cfg.validate()
+                .map_err(|e| ConfigError::Validation(e.to_string()))?;
+            Some(cfg)
+        } else {
+            None
+        };
+
         Ok(Self {
             nba_ruleset,
             fiba_ruleset,
             tunables,
-            shot_kinematics,
             badges: badges_file.badges,
             playbooks,
             playbook_graphs,
             team_defense_strategies,
             defenses,
             teams,
+            shot_kinematics,
         })
     }
 
@@ -518,13 +514,6 @@ impl ConfigBundle {
                 id: away_team_id.to_owned(),
             })?;
 
-        let shot_kinematics = self.shot_kinematics.clone();
-        if let Some(config) = &shot_kinematics {
-            config.validate().map_err(|error| {
-                ConfigError::Validation(format!("invalid shot_kinematics: {error:?}"))
-            })?;
-        }
-
         let max_p = ruleset.roster.max_team_players as usize;
         if home_team.players.len() > max_p {
             home_team.players.truncate(max_p);
@@ -555,6 +544,7 @@ impl ConfigBundle {
             home_team: &home_team,
             away_team: &away_team,
             defense_strategy: defense_strategy.as_ref(),
+            shot_kinematics: self.shot_kinematics.as_ref(),
         });
 
         let spec = MatchInitSpecV2 {
@@ -578,7 +568,7 @@ impl ConfigBundle {
             state_hash_mode,
             playbook_graphs: self.playbook_graphs.clone(),
             defense_strategy,
-            shot_kinematics,
+            shot_kinematics: self.shot_kinematics,
         };
 
         let size = spec.to_canonical_le_bytes().len();

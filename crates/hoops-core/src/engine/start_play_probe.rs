@@ -433,8 +433,8 @@ fn run(handoff: Handoff, seed: u64, limit: usize) {
         );
         assert_eq!(plain_sink.hashes, observed_sink.hashes);
         assert_eq!(
-            plain.state.to_canonical_le_bytes(),
-            observed.state.to_canonical_le_bytes()
+            plain.state.try_to_canonical_le_bytes().expect("encode"),
+            observed.state.try_to_canonical_le_bytes().expect("encode")
         );
         println!("{handoff:?} seed={seed} prior side={prior_side:?} owner={prior_owner:?} shot={prior_shot_clock:?}\n  dispatch {sample:?}\n  committed {side:?} owner={owner} phase={:?} frontcourt={} gc={} shot={:?}",
             observed.state.game_phase, observed.state.ball_in_frontcourt, observed.state.game_clock_ds, observed.state.shot_clock_ds);

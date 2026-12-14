@@ -32,6 +32,7 @@ pub mod slice;
 pub mod state;
 pub mod tactics;
 pub mod tunables;
+pub mod unified_decision;
 pub mod wasm_abi;
 pub mod wire_schema_v1;
 
@@ -40,5 +41,6 @@ pub use engine::*;
 pub use hash::*;
 pub use model::*;
 pub use rng::*;
+pub use unified_decision::*;
 pub use wasm_abi::*;
 pub use wire_schema_v1::*;

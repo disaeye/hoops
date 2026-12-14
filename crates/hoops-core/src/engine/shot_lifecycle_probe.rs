@@ -49,7 +49,7 @@ fn clear_pending_shot_clears_only_shot_owned_state_and_preserves_footwork_and_ve
         phase: ShotPhase::GroundPrep,
         takeoff_at_tick: Some(42),
         release_at_tick: Some(44),
-        takeoff_kinematics: None,
+        takeoff_snapshot: None,
     };
 
     engine.clear_pending_shot();
@@ -93,7 +93,7 @@ fn clear_pending_shot_clears_only_shot_owned_state_and_preserves_footwork_and_ve
         phase: ShotPhase::AirRise,
         takeoff_at_tick: Some(51),
         release_at_tick: Some(53),
-        takeoff_kinematics: None,
+        takeoff_snapshot: None,
     };
 
     engine.clear_pending_shot();
@@ -110,7 +110,7 @@ fn clear_pending_shot_clears_only_shot_owned_state_and_preserves_footwork_and_ve
         phase: ShotPhase::GroundPrep,
         takeoff_at_tick: Some(60),
         release_at_tick: Some(62),
-        takeoff_kinematics: None,
+        takeoff_snapshot: None,
     };
     engine.clear_pending_shot();
     assert_eq!(engine.state.shot_lifecycle, ShotLifecycleState::default());

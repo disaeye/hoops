@@ -16,17 +16,17 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-pub fn compute_state_hash<S: CanonicalLeBytes>(state: &S) -> [u8; 32] {
+pub fn compute_state_hash(state: &crate::state::GameState) -> [u8; 32] {
     let mut scratch = Vec::with_capacity(8192);
     compute_state_hash_with_buf(state, &mut scratch)
 }
 
-pub fn compute_state_hash_with_buf<S: CanonicalLeBytes>(
-    state: &S,
+pub fn compute_state_hash_with_buf(
+    state: &crate::state::GameState,
     scratch: &mut Vec<u8>,
 ) -> [u8; 32] {
     scratch.clear();
-    state.write_canonical_le(scratch);
+    state.write_canonical_le_for_hash(scratch);
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN_STATE_V1);
     hasher.update(&*scratch);

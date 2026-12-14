@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use hoops_config::{ConfigBundle, PolicyProfile};
-use hoops_core::decision::{DecisionPointId, PolicyRegistry, TeamSide, LEGACY_POLICY_ID};
+use hoops_core::decision::{DecisionPointId, PolicyRegistry, TeamSide, BUILTIN_POLICY_ID};
 use hoops_core::{MatchInitSpecV2, StateHashMode};
 
 fn spec() -> MatchInitSpecV2 {
@@ -75,11 +75,11 @@ OnBallAction = "slot_choice"
     );
     assert_eq!(
         policies.binding_id(TeamSide::Home, point, Some((0, Some(0)))),
-        LEGACY_POLICY_ID
+        BUILTIN_POLICY_ID
     );
     assert_eq!(
         policies.binding_id(TeamSide::Home, point, Some((0, Some(2)))),
-        LEGACY_POLICY_ID
+        BUILTIN_POLICY_ID
     );
     let inherited = profile.replace("OnBallAction = \"point_choice\"\n", "");
     let policies = PolicyProfile::from_toml(&inherited)

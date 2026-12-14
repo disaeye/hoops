@@ -947,67 +947,8 @@ pub struct TransitionLanes {
     pub rim_y_positive: bool,
 }
 
-pub const SPACING_CANDIDATE_COUNT: u8 = 13;
-pub const HYSTERESIS_MARGIN: f64 = 0.25;
-pub const EMERGENCY_SWITCH_MARGIN: f64 = 0.90;
-pub const DEFAULT_LOCK_TICKS: u8 = 4;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OffballSpacingSlotCommitment {
-    pub possession_id: u32,
-    pub roster_idx: u8,
-    pub target_slot_id: u8,
-    pub lock_remaining_ticks: u8,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OffballSpacingHysteresis {
-    pub slots: [Option<OffballSpacingSlotCommitment>; 10],
-}
-
-impl OffballSpacingHysteresis {
-    pub fn is_empty(&self) -> bool {
-        !self.is_non_empty()
-    }
-
-    pub fn is_non_empty(&self) -> bool {
-        self.slots.iter().any(Option::is_some)
-    }
-
-    pub fn clear_all(&mut self) {
-        self.slots = [None; 10];
-    }
-
-    pub fn clear_side(&mut self, side: usize) {
-        if side < 2 {
-            self.slots[side * 5..side * 5 + 5].fill(None);
-        }
-    }
-
-    pub fn clear_slot(&mut self, global_slot: usize) {
-        if global_slot < self.slots.len() {
-            self.slots[global_slot] = None;
-        }
-    }
-}
-
 /// Independent phase of an active pre-release shot lifecycle, orthogonal to
 /// `FootworkRecord` and true vertical kinematics (`z_m`, `vz_m_s`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct TakeoffKinematicsSnapshot {
-    pub speed_m_s: f64,
-    pub facing_err_rad: f64,
-}
-
-impl TakeoffKinematicsSnapshot {
-    pub fn validate(&self) -> Result<(), crate::canonical_le_bytes::DecodeError> {
-        if !self.speed_m_s.is_finite() || !self.facing_err_rad.is_finite() {
-            return Err(crate::canonical_le_bytes::DecodeError::NonFiniteValue);
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ShotPhase {
@@ -1028,16 +969,29 @@ impl ShotPhase {
     }
 }
 
+/// Authoritative kinematic snapshot captured at the unique `GroundPrep -> AirRise`
+/// takeoff boundary and carried by the optional `SHL2` canonical extension.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct TakeoffKinematicsSnapshot {
+    /// Residual horizontal speed at takeoff (m/s, finite, >= 0.0).
+    pub horiz_speed_m_s: f64,
+    /// Absolute facing error relative to rim at takeoff (rad, finite, in [0.0, PI]).
+    pub facing_err_rad: f64,
+    /// Simulation tick when takeoff occurred.
+    pub takeoff_tick: u32,
+}
+
 /// Authoritative pre-release shot lifecycle state attached to `GameState` via
-/// the optional `SHL1` canonical extension (preserving frozen V2 per-player,
+/// the optional `SHL1`/`SHL2` canonical extension (preserving frozen V2 per-player,
 /// `PendingShotRelease`, and `BallRuntimeState` byte layouts).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct ShotLifecycleState {
     pub phase: ShotPhase,
     pub takeoff_at_tick: Option<u32>,
     pub release_at_tick: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub takeoff_kinematics: Option<TakeoffKinematicsSnapshot>,
+    /// Populated at `GroundPrep -> AirRise` takeoff when `shot_kinematics` is enabled.
+    #[serde(default)]
+    pub takeoff_snapshot: Option<TakeoffKinematicsSnapshot>,
 }
 
 impl ShotLifecycleState {
@@ -1045,62 +999,53 @@ impl ShotLifecycleState {
         matches!(self.phase, ShotPhase::None)
             && self.takeoff_at_tick.is_none()
             && self.release_at_tick.is_none()
-            && self.takeoff_kinematics.is_none()
+            && self.takeoff_snapshot.is_none()
     }
 
     pub const fn is_active(&self) -> bool {
         !matches!(self.phase, ShotPhase::None)
     }
-
-    pub fn validate(&self) -> Result<(), crate::canonical_le_bytes::DecodeError> {
-        if (self.phase == ShotPhase::None
-            && (self.takeoff_at_tick.is_some()
-                || self.release_at_tick.is_some()
-                || self.takeoff_kinematics.is_some()))
-            || (self.phase != ShotPhase::None && self.release_at_tick.is_none())
-            || self
-                .takeoff_at_tick
-                .zip(self.release_at_tick)
-                .is_some_and(|(takeoff, release)| takeoff > release)
-            || self.takeoff_kinematics.is_some_and(|snapshot| {
-                snapshot.validate().is_err()
-                    || snapshot.speed_m_s < 0.0
-                    || !(-core::f64::consts::PI..=core::f64::consts::PI)
-                        .contains(&snapshot.facing_err_rad)
-                    || !(self.phase == ShotPhase::AirRise && self.takeoff_at_tick.is_some())
-            })
-        {
-            return Err(crate::canonical_le_bytes::DecodeError::InvalidFieldValue {
-                field: "ShotLifecycleState",
-            });
-        }
-        Ok(())
-    }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScreenReadinessPair {
-    /// Local lineup slots (0..4) at the moment this pair was established.
-    pub screener_slot: Option<u8>,
-    pub handler_slot: Option<u8>,
+
+/// Phase F (`OSH1`): Authoritative per-possession off-ball spacing target hysteresis.
+/// Stabilizes off-ball spacing target jitter during `LiveBall` when `shot_kinematics` is enabled.
+/// Cleared deterministically outside `LiveBall` or on possession change by `run_stage8`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct OffballSpacingHysteresis {
     pub possession_id: u32,
+    /// 5-bit mask (bits 0..5) indicating which active offensive lineup slots have a latched target.
+    pub active_mask: u8,
+    /// Latched `(x_m, y_m)` targets for offensive slots `0..5` (zeroed for inactive bits).
+    pub target_xy_m: [[f64; 2]; 5],
+    /// Consecutive ticks each slot has held its latched target (`0` for inactive bits).
+    pub hold_ticks: [u8; 5],
 }
 
-impl ScreenReadinessPair {
-    pub const fn is_none(&self) -> bool {
-        self.screener_slot.is_none() && self.handler_slot.is_none()
-    }
-
-    pub const fn slots(&self) -> Option<(u8, u8)> {
-        match (self.screener_slot, self.handler_slot) {
-            (Some(screener), Some(handler)) => Some((screener, handler)),
-            _ => None,
+impl Default for OffballSpacingHysteresis {
+    fn default() -> Self {
+        Self {
+            possession_id: 0,
+            active_mask: 0,
+            target_xy_m: [[0.0; 2]; 5],
+            hold_ticks: [0; 5],
         }
     }
 }
 
-pub fn screen_readiness_pair_is_empty(pairs: &[ScreenReadinessPair; 2]) -> bool {
-    pairs.iter().all(ScreenReadinessPair::is_none)
+impl OffballSpacingHysteresis {
+    pub fn is_empty(&self) -> bool {
+        self.active_mask == 0
+    }
+}
+
+/// Phase G (`SRP1`): Authoritative screen-read wait persistence.
+/// Tracks consecutive ticks the offensive side has held to wait for a developing screen.
+/// Must only be `Some` during `GamePhase::LiveBall` when `possession_side == Some(side)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenReadPersistence {
+    pub side: CommandSide,
+    pub hold_ticks: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1181,12 +1126,12 @@ pub struct GameState {
     pub transition_window_ds: [u8; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_lanes: Option<TransitionLanes>,
-    #[serde(default, skip_serializing_if = "OffballSpacingHysteresis::is_empty")]
-    pub offball_spacing_hysteresis: OffballSpacingHysteresis,
-    #[serde(default, skip_serializing_if = "screen_readiness_pair_is_empty")]
-    pub screen_readiness_pair: [ScreenReadinessPair; 2],
     #[serde(default, skip_serializing_if = "ShotLifecycleState::is_none")]
     pub shot_lifecycle: ShotLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offball_spacing_hysteresis: Option<Box<OffballSpacingHysteresis>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_read_persistence: Option<ScreenReadPersistence>,
     pub shot_sub_stage: u8,
     pub shot_stage_ticks: u8,
     pub shot_gc_expired_pending: bool,

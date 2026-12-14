@@ -1219,6 +1219,7 @@ async fn reap_window_dead_live_handle_falls_back_to_promoted_batch_results() {
             header_auth,
             ctrl_tx,
             sealing_rx,
+            decision_tape: Arc::new(std::sync::RwLock::new(Vec::new())),
         },
     );
     let ev = GameRecordEventV1 {

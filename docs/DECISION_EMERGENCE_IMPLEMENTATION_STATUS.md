@@ -1,0 +1,57 @@
+# Decision emergence implementation status
+
+Status: **PARTIAL / in progress**. This page records verified implementation and gaps against `BASKETBALL_DECISION_EMERGENCE.md`; it deliberately does not treat compilation or aggregate match stats as evidence of calibrated basketball realism.
+
+## Current verified worktree
+
+- Base commit: `1d96ecd` (`feature_decision_emergence`).
+- Working tree includes local changes in `crates/hoops-core/src/engine/offense.rs`, `crates/hoops-core/src/engine/baseline_probe.rs`, `crates/hoops-core/src/engine/mod.rs`, `crates/hoops-config/tests/motion_baseline.rs`, and `crates/hoops-core/src/tactics/mod.rs`.
+- Latest checks after the shot-context provenance test: `cargo fmt --all -- --check`; `cargo test -p hoops-core --lib` and `cargo test -p hoops-core --lib --features baseline-probe` (190 passed, 1 ignored each); `cargo test -p hoops-core --test m0_core` (17 passed, 1 ignored); `cargo test -p hoops-spec --lib shot_kinematics_extension_tests` (3 passed); `cargo test -p hoops-config --test motion_baseline --features baseline-probe --no-run`; `git diff --check`; `node scripts/verify_docs.mjs` (17 docs, 14 WASM exports).
+- Configured full-match ON/OFF comparison for seed 33 passes final state/intent, every-tick hashes, public/debug frames, event stream, audits, sidecars, anchored commands and terminal fields. It also checks that the ON run generated nonempty diagnostic traces. The test does not compare per-tick full `GameState`/`EngineIntentState` or pre-reset RNG counters, so this is not full-dimension zero-perturbation closure.
+- Shot-motion path coverage still partial: helper tests verify braking and bounded facing-turn arithmetic; integrated no-kinematics bit-equality and post-helper contact/CCD snapshots remain outstanding. No prediction-vs-release outcome claim is made.
+- These tests establish core-unit and probe-build correctness only. They do not close full-match paired observer equivalence, codec/replay matrices, multi-team calibration or causal action efficacy.
+
+## Work delivered in this worktree
+
+### Decision candidate ledger — partial Step 0.1
+
+For accepted `OnBallAction` decisions, the runtime-guarded probe now records all scored legal candidates, their tags/targets and scores, proposal (when the policy proposes one), accepted action, owner/possession/tick, selected policy mode, screen readiness and RNG counters. This is read-only, behind the existing `baseline-probe`/test compilation and `ProbeGuard`; it does not change authority, selection, RNG or wire data. A test asserts candidate-rich on-ball samples exist.
+
+Still incomplete: policy errors/abstentions are not yet captured in a complete candidate-rich record; decision values do not yet have a named per-component ledger, unit/horizon metadata, candidate removal reasons or projection uncertainty. Movement target provenance is still partial. Local avoidance pair traces include the pairwise push and final adjusted target after accumulation, boundary clamping and paint-exit checks. A focused guarded unit test verifies this update path. A fresh 3-seed release collection with the final-target capture enabled recorded 82,543 triggers: 3,567 tagged collaborative-edge pairs and 78,976 other pairs. Mean distance from pre-avoidance target to adjusted target was 0.118 m for tagged collaborative pairs and 1.187 m otherwise. This is a descriptive, unpaired association; it does not show whether the adjustment moves against the intended collaboration (nor why collaborator displacement is smaller). No behavior change is justified by it. The configured full-match comparator now passes for seed 33, comparing final authoritative state/intent, every-tick state/event/rolling hashes, public/debug frames, events, audits, coach sidecars, anchored commands and terminal result. The observer-on run also requires nonempty decision, movement, local-avoidance and shot traces. It does not yet compare pre-reset RNG counters or per-tick full `GameState`/`EngineIntentState` snapshots; use the existing per-tick probe hook for that missing gate. This is stronger than the previous 2,000-tick test, but remains a limited one-seed equivalence result, not a multi-config full-dimension PASS. See `PHASE1_PROBE_CONTRACT.md`.
+
+### EPV screen-wait clock rebasing — focused G correction
+
+A screen-waited Drive candidate now re-evaluates the bounded EPV drive projection at the post-wait shot clock, including the corresponding best-pass projection. It carries the original candidate context across only the raw projection delta, then applies the existing hold-continuation floor and the wait-window steal model. This prevents using the entry-clock Drive value after spending clock while avoiding replacement of contextual candidate terms with a context-free value. A pure helper and test verify delta rebasing and invalid projection fallback.
+
+This is a focused semantic fix, not a calibration claim. No paired slice report or phase-G causal metrics have been produced yet.
+
+## Requirement status ledger
+
+| Design section / gate | Status | Evidence / outstanding work |
+|---|---|---|
+| Step 0.1 read-only probe | PARTIAL | Configured full-match ON/OFF comparator passes seed 33 for final state/intent, every-tick hashes, all collected output channels and terminal fields; it also confirms the ON trace is nonempty. Pre-reset RNG counter and per-tick full state/intent equality are still absent, and full-dimension equivalence has only one configured seed. Three-seed ON-only collection recorded 82,543 avoidance triggers; 3,567 tagged collaborative and 78,976 other pairs, with mean target displacement 0.118 m / 1.187 m. This is not a matched behavioral counterfactual. Movement source and exact rim-facing diagnostics remain incomplete. | |
+| A1 SKC1 nested ReplayManifest extension | PARTIAL VERIFIED | Reader now treats a short/non-SKC1 optional tail as absent so outer ReplayManifest fields remain readable; once a complete SKC1 tag is present, truncated version/payload errors still surface. Added short-tag/payload tests and nested manifest tests with and without SKC1. Full golden/archive fixture matrix remains outstanding. |
+| A2 strict/compat state and checkpoint/slice contract | PARTIAL / G0 OPEN | This continuation fixes legacy checkpoint encoding with SRP1 presence to declare/validate SRP1 instead of silently writing an inconsistent no-SRP1 envelope. Core unit and m0 compatibility tests pass. Full golden bytes, V1/V2 fallback, broad replay/hash continuation and external strict decode/write surfaces have not been revalidated as one matrix. |
+| B shot C&S / ShotForm semantic plumbing | PARTIAL | EPV shot context carries an explicit shot-clock snapshot and risk-horizon field; origin/time contracts are asserted at evaluation, while actual release recomputes actual form/state. Current callsites still need the full per-path semantic matrix; risk-horizon metadata is not yet consumed as a calibrated outcome-risk model. Form differential tests, legal-mask/RNG invariance and paired candidate behavior remain outstanding. |
+| C GroundPrep kinematics | PARTIAL | Existing focused tests cover brake/turn helper and feature-off code path. Required same-fixture `shot_kinematics=None` bit-equality and helper→contact→CCD traces are not established by this audit. |
+| D takeoff snapshot / imbalance | PARTIAL | Snapshot and imbalance paths exist; no current grouped error report or full legal cohort evidence was run. |
+| E1 CCD teammate safety | DOCUMENTED LIMITED PASS | `BASKETBALL_DECISION_EMERGENCE.md` records seed 33/34/35 full-game zero breaches and scoped fixtures; this turn did not rerun the hard gate. Any E2 change must rerun it. |
+| E2a target edge relaxation | IMPLEMENTED, audit evidence not rerun | Experimental flag/path and test seams exist; causal behavior validation still required. |
+| E2b velocity edge relaxation | IMPLEMENTED, audit evidence not rerun | Explicit collaborative edge handling and unit tests exist; full phase gate still required. |
+| E2c local avoidance | INTENTIONALLY NOT CHANGED | Design's structural concern remains unaudited by causal trigger/pre-post traces. No relaxation/disable should be implemented until its stated probe/fixture condition is met. |
+| F OSH1 spacing stability | IMPLEMENTED / PARTIAL | `offball_spacing_hysteresis` and tests exist; current audit did not perform the single-factor behavioral/counterfactual report. |
+| G SRP1 screen readiness / wait value | PARTIAL | SRP1 pair bindings and EPV/WP wait logic exist; this work rebases EPV Drive after clock spend and verifies helper. Causal phase metrics, pair-aware conversion outcomes and controlled slice A/B remain outstanding. |
+| Decision ledger and bonus ablation | PARTIAL | On-ball scores now observable, but values are not yet decomposed by source; numerous hardcoded contextual terms remain unregistered and unablated. |
+| Limited perception / defense response | PARTIAL | Strict/private-cue tests and observation infrastructure exist, but default `heuristic_v1` still has legacy compatibility view; complete 47-point information boundary and realistic defense counterfactuals remain open. |
+| Reachability/action projection and calibration | NOT STARTED as a validated feature | Current drive finish is explicitly approximate; no validated route/reachability projection or held-out error calibration has been produced. Design requires valid checkpoint anchors first. |
+| G3 multi-team held-out calibration | NOT RUN | No pre-registered multi-team sample plan, held-out results or intervals were produced in this worktree. |
+
+## Diagnostic full-game run (not a causal comparison)
+
+Command: `cargo test --release -p hoops-config --test motion_baseline --features baseline-probe boston_motion_baseline -- --ignored --nocapture`
+
+Tree state: base `1d96ecd` with local worktree changes. Configuration `boston_five_out` vs `mile_high_hub`, NBA, seeds 33/34/35. All ended normally; 92,704 ticks, 8,831 events, 587/587 shot releases. Probe samples: 5,293,886 movement, 82,543 local-avoidance (3,567 tagged collaborative), 549,698 decisions, 1,775 shots, 74,438 screens, 92,704 tick snapshots. The mean pre-target→adjusted-target displacement was 0.118 m for collaborative-tagged pairs (n=3,567) and 1.187 m for other pairs (n=78,976). This diagnostic is association only: it does not isolate the effect of a particular peer, determine the desired route direction, or compare a counterfactual. The printout's embedded revision identifier is stale harness text, not the active tree hash. These are ON-only descriptive counts; no paired baseline was run, hence no causal effect or calibration claim.
+
+## Stop / continue decision
+
+**Do not claim “all design requirements complete.”** The design itself orders implementation behind G0/G1 gates and requires archive compatibility, limited-information boundaries, CCD auditing, checkpoint-based counterfactuals and held-out calibration. The configured full-match comparator now closes a narrower seed-33 output/hash/final-state equivalence check, but per-tick full state/intent/RNG and broader sample-frame requirements remain open. Continue by closing those Step 0.1 dimensions, then complete the documented A1/A2 golden and replay matrices. Preserve E2c as no-change until a same-checkpoint screen/DHO fixture demonstrates the specific target-direction effect. Do not start general reachability/action-projection tuning until the documented 5–8 valid SliceCheckpointV3 anchors and scenario metrics are available.

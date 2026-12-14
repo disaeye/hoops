@@ -229,6 +229,7 @@ pub struct LiveMatchHandle {
     pub header_auth: Hps1Header,
     pub ctrl_tx: mpsc::Sender<ActorControlMsg>,
     pub sealing_rx: watch::Receiver<SealingFlushProgress>,
+    pub decision_tape: Arc<std::sync::RwLock<Vec<hoops_core::DecisionRecord>>>,
 }
 
 impl LiveMatchHandle {
@@ -325,6 +326,7 @@ pub struct LiveMatchSpawnRequest {
     pub quotas: Arc<ServerQuotas>,
     pub wal: SharedDurableWalStore,
     pub archive_store: Arc<ArchiveStore>,
+    pub decision_router: hoops_core::DecisionRouter,
 }
 
 pub async fn spawn_live_match(
@@ -358,6 +360,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         quotas,
         wal,
         archive_store,
+        decision_router,
     } = req;
     if !matches!(pace_multiplier, 1 | 2 | 4 | 5) {
         return Err(ApiError::bad_request(
@@ -394,8 +397,9 @@ pub(crate) async fn spawn_live_match_with_clock(
     let guards = vec![g_player, g_sys, g_ev, g_tail];
 
     let mut init_sink = VecSimSink::default();
-    let engine = SimulationEngine::new(&init_spec, &mut init_sink)
+    let mut engine = SimulationEngine::new(&init_spec, &mut init_sink)
         .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?;
+    engine.set_decision_router(decision_router);
 
     let header_pub = Hps1Header::from_init_spec(&init_spec, StreamVisibility::PublicOnly);
     let header_auth = Hps1Header::from_init_spec(&init_spec, StreamVisibility::AuthoritativeFull);
@@ -423,6 +427,9 @@ pub(crate) async fn spawn_live_match_with_clock(
         film_room_policy: 1,
     };
 
+    let shared_decision_tape: Arc<std::sync::RwLock<Vec<hoops_core::DecisionRecord>>> =
+        Arc::new(std::sync::RwLock::new(engine.decision_tape().to_vec()));
+    let actor_decision_tape = Arc::clone(&shared_decision_tape);
     let init_frame = *init_sink
         .public_frames
         .first()
@@ -480,7 +487,8 @@ pub(crate) async fn spawn_live_match_with_clock(
         header_auth: header_auth.clone(),
         ctrl_tx,
         sealing_rx,
-    };
+            decision_tape: shared_decision_tape,
+};
 
     let actor = LiveActor {
         sim_id,
@@ -522,6 +530,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         last_published_event_seq: cp0.durable_published_event_seq,
         finished: false,
         finished_record: None,
+        decision_tape: actor_decision_tape,
         #[cfg(feature = "live-trace")]
         trace: LiveTrace::from_env(),
     };
@@ -577,6 +586,7 @@ struct LiveActor {
     finished: bool,
     /// Terminal record handed back from `run` on natural finish (never on abort).
     finished_record: Option<BatchResultRecord>,
+    decision_tape: Arc<std::sync::RwLock<Vec<hoops_core::DecisionRecord>>>,
     #[cfg(feature = "live-trace")]
     trace: LiveTrace,
 }
@@ -1284,6 +1294,13 @@ impl LiveActor {
         for _ in 0..target_steps {
             let st = self.engine.step(&mut sink);
             steps_taken += 1;
+            if let Ok(mut guard) = self.decision_tape.write() {
+                let engine_tape = self.engine.decision_tape();
+                let prev_len = guard.len();
+                if engine_tape.len() > prev_len {
+                    guard.extend_from_slice(&engine_tape[prev_len..]);
+                }
+            }
 
             match st {
                 StepStatus::AwaitingPostWhistle {

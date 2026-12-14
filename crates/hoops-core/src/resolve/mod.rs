@@ -89,6 +89,105 @@ pub struct ShotEvalInputs {
     pub fatigue_penalty: f64,
     pub rhythm_score: f64,
     pub release_foul: bool,
+    pub imbalance_logit_pen: f64,
+}
+
+/// Compute the deterministic takeoff-imbalance logit penalty from a captured or predicted
+/// [`TakeoffKinematicsSnapshot`]. Returns `0.0` for rim finishes (`Dunk`/`Layup`) and applies
+/// separate scaling for `Floater` (E-7) and catch-and-shoot attempts.
+#[inline]
+pub fn compute_imbalance_logit_pen(
+    snapshot: crate::TakeoffKinematicsSnapshot,
+    form: ShotForm,
+    is_catch_and_shoot: bool,
+    cfg: &crate::ShotKinematicsConfigV1,
+) -> f64 {
+    let scale = match form {
+        ShotForm::Dunk | ShotForm::Layup => 0.0,
+        ShotForm::Floater => cfg.floater_imbalance_scale,
+        ShotForm::Jumper if is_catch_and_shoot => cfg.catch_and_shoot_imbalance_scale,
+        ShotForm::Jumper => 1.0,
+    };
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let excess_speed = (snapshot.horiz_speed_m_s - cfg.balanced_speed_threshold_m_s).max(0.0);
+    let excess_yaw = (snapshot.facing_err_rad - cfg.aligned_yaw_threshold_rad).max(0.0);
+    let raw = excess_speed * cfg.speed_imbalance_logit_slope
+        + excess_yaw * cfg.yaw_imbalance_logit_slope;
+    (raw * scale).clamp(0.0, cfg.max_imbalance_logit_pen)
+}
+
+/// Phase I: Defender kinematic state evaluated relative to the shooter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicContestAssessment {
+    /// Multiplier applied to base geometric contest (`0.40..=1.15`).
+    pub contest_scale: f64,
+    /// Hard closeout / airborne fly-by vulnerability (`0.0..=1.0`), used by
+    /// decision-side `Drive` and `PumpFake` to reward attacking closeout momentum.
+    pub closeout_blowby: f64,
+}
+
+/// Evaluates defender kinematics (facing orientation, closing/retreating velocity
+/// along the defender->shooter vector, and airborne/descending state) to distinguish
+/// stationary contests, back-turned defenders, hard closeouts, retreating defenders,
+/// and defenders who already bit on a fake.
+#[inline]
+pub fn assess_defender_contest_kinematics(
+    def_pos_xy: (f64, f64),
+    def_vel_xy: (f64, f64),
+    def_facing_rad: f64,
+    def_z_m: f64,
+    def_vz_m_s: f64,
+    shooter_pos_xy: (f64, f64),
+) -> DynamicContestAssessment {
+    let dsx = shooter_pos_xy.0 - def_pos_xy.0;
+    let dsy = shooter_pos_xy.1 - def_pos_xy.1;
+    let dist = libm::hypot(dsx, dsy);
+    if dist < 1.0e-6 {
+        return DynamicContestAssessment {
+            contest_scale: 1.0,
+            closeout_blowby: 0.0,
+        };
+    }
+    let ux = dsx / dist;
+    let uy = dsy / dist;
+    let angle_to_shooter = libm::atan2(dsy, dsx);
+    let facing_err = crate::physics::wrap_angle_pi(angle_to_shooter - def_facing_rad).abs();
+    let facing_scale = if facing_err > 1.2 {
+        let t = ((facing_err - 1.2) / (core::f64::consts::PI - 1.2)).clamp(0.0, 1.0);
+        1.0 - 0.35 * t
+    } else {
+        1.0
+    };
+
+    let v_toward = def_vel_xy.0 * ux + def_vel_xy.1 * uy;
+    let vel_scale = if v_toward < -1.2 {
+        (1.0 + 0.12 * (v_toward + 1.2)).clamp(0.75, 1.0)
+    } else if v_toward > 3.0 {
+        (1.0 + 0.04 * (v_toward - 3.0)).clamp(1.0, 1.12)
+    } else {
+        1.0
+    };
+
+    let (air_scale, air_blowby) = if def_z_m > 0.25 && def_vz_m_s < -0.2 {
+        (0.58, 0.55)
+    } else if def_z_m > 0.35 && dist > 1.6 {
+        (0.72, 0.45)
+    } else {
+        (1.0, 0.0)
+    };
+
+    let sprint_blowby = if dist <= 2.8 && v_toward > 2.8 {
+        ((v_toward - 2.8) / 3.0).clamp(0.0, 0.75)
+    } else {
+        0.0
+    };
+
+    DynamicContestAssessment {
+        contest_scale: (facing_scale * vel_scale * air_scale).clamp(0.40, 1.15),
+        closeout_blowby: sprint_blowby.max(air_blowby).clamp(0.0, 1.0),
+    }
 }
 
 pub fn imbalance_logit_penalty(
@@ -263,7 +362,7 @@ pub fn compute_shot_probabilities_with_logit_penalty(
                 tunables.resolution.rhythm_logit_cap,
             );
 
-    eta_clean += inp.assist_quality;
+    eta_clean += inp.assist_quality - inp.imbalance_logit_pen;
     for (hook, active) in [
         (0, inp.is_catch_and_shoot),
         (1, inp.zone == 3),

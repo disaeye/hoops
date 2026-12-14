@@ -435,163 +435,6 @@ mod fixed_contact_pair_tests {
     use super::*;
 
     #[test]
-    fn teammate_segment_audit_finds_analytic_minimum_and_ignores_opponents() {
-        let segment = CcdSubSegment {
-            tau_start: 0.0,
-            tau_end: 0.1,
-            start_positions: [
-                (-1.0, 0.0),
-                (1.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 4.0),
-                (1.0, 4.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-            ],
-            positions: [
-                (1.0, 0.0),
-                (-1.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 4.0),
-                (1.0, 4.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-                (0.0, 0.0),
-            ],
-            velocities: [(0.0, 0.0); 10],
-            radii: [0.28; 10],
-            active_mask: 0b11 | (1 << 5) | (1 << 6),
-        };
-        let breaches = audit_teammate_ccd_segments(77, &[segment], 1.0e-3);
-        assert_eq!(breaches.len(), 1, "only same-team slots 0/1 are audited");
-        let breach = breaches[0];
-        assert_eq!(
-            (
-                breach.tick,
-                breach.segment_index,
-                breach.slot_a,
-                breach.slot_b
-            ),
-            (77, 0, 0, 1)
-        );
-        assert!((breach.tau - 0.05).abs() < 1.0e-12);
-        assert!(breach.min_distance_m < 1.0e-12);
-        assert_eq!(breach.radius_sum_m, 0.56);
-    }
-
-    #[test]
-    fn ccd_capture_uses_actual_entry_and_exit_positions() {
-        let radius = 0.28;
-        let mut actors = [
-            actor(0, -0.5, 0.0, 4.0, 0.0, radius),
-            actor(1, 0.5, 0.0, -4.0, 0.0, radius),
-        ];
-        let mut audit = AuditGroundTruthRecord::default();
-        run_swept_ccd_step(
-            &mut actors,
-            0.1,
-            12,
-            CcdDebugHooks {
-                capture_sub_segments: true,
-                ..CcdDebugHooks::default()
-            },
-            &mut audit,
-            &mut [0.0; 10],
-        );
-        assert!(!audit.ccd_sub_segments.is_empty());
-        let first = &audit.ccd_sub_segments[0];
-        assert_eq!(first.tau_start, 0.0);
-        assert!(first.tau_end > 0.0 && first.tau_end < 0.1);
-        assert_eq!(first.start_positions[0], (-0.5, 0.0));
-        assert_eq!(first.start_positions[1], (0.5, 0.0));
-        let last = audit
-            .ccd_sub_segments
-            .last()
-            .expect("captured final CCD segment exists");
-        assert!(last.tau_end > 0.0 && last.tau_end <= 0.1);
-        assert_eq!(last.positions[0], (actors[0].x, actors[0].y));
-        let continuous_segments: Vec<_> = audit
-            .ccd_sub_segments
-            .iter()
-            .filter(|segment| segment.tau_end - segment.tau_start > 1.0e-12)
-            .cloned()
-            .collect();
-        let breaches = audit_teammate_ccd_segments(12, &continuous_segments, 1.0e-3);
-        assert!(breaches.is_empty(), "{breaches:?}");
-        assert!(audit
-            .ccd_sub_segments
-            .iter()
-            .all(|s| { s.tau_start >= 0.0 && s.tau_end <= 0.1 && s.tau_end >= s.tau_start }));
-    }
-
-    #[test]
-    fn teammate_screen_brush_path_is_audited_continuously() {
-        let radius = 0.28;
-        let mut actors = [
-            actor(0, 0.0, 0.0, 0.0, 0.0, radius),    // planted screener body
-            actor(1, 0.72, -0.5, 0.0, 10.0, radius), // cutter brushes past screen edge
-            actor(5, 0.85, 0.0, 0.0, 0.0, radius),   // opposing defender at screen
-        ];
-        let mut audit = AuditGroundTruthRecord::default();
-        run_swept_ccd_step(
-            &mut actors,
-            0.1,
-            14,
-            CcdDebugHooks {
-                capture_sub_segments: true,
-                ..CcdDebugHooks::default()
-            },
-            &mut audit,
-            &mut [0.0; 10],
-        );
-        assert!(audit.ccd_sub_segments.iter().any(|segment| {
-            let (sx, sy) = segment.start_positions[1];
-            let (ex, ey) = segment.positions[1];
-            libm::hypot(ex - sx, ey - sy) > 0.0
-        }));
-        let breaches = audit_teammate_ccd_segments(14, &audit.ccd_sub_segments, 1.0e-3);
-        assert!(
-            breaches.is_empty(),
-            "screen-brush teammate audit breaches: {breaches:?}"
-        );
-    }
-
-    #[test]
-    fn static_injected_overlap_audit_begins_after_depenetration() {
-        let radius = 0.28;
-        let mut actors = [
-            actor(0, 0.0, 0.0, 0.0, 0.0, radius),
-            actor(1, 0.0, 0.0, 0.0, 0.0, radius),
-        ];
-        let mut audit = AuditGroundTruthRecord::default();
-        run_swept_ccd_step(
-            &mut actors,
-            0.1,
-            13,
-            CcdDebugHooks {
-                capture_sub_segments: true,
-                ..CcdDebugHooks::default()
-            },
-            &mut audit,
-            &mut [0.0; 10],
-        );
-        assert!(!audit.ccd_sub_segments.is_empty());
-        let initial_overlap = libm::hypot(
-            audit.ccd_sub_segments[0].start_positions[0].0
-                - audit.ccd_sub_segments[0].start_positions[1].0,
-            audit.ccd_sub_segments[0].start_positions[0].1
-                - audit.ccd_sub_segments[0].start_positions[1].1,
-        );
-        assert!(initial_overlap >= 2.0 * radius - 1.0e-3);
-        assert!(audit_teammate_ccd_segments(13, &audit.ccd_sub_segments, 1.0e-3).is_empty());
-    }
-
-    #[test]
     fn contact_pairs_are_unique_and_fit_the_five_by_five_bound() {
         assert_eq!(MAX_PLAYER_CIRCLE_PAIRS, 45);
         assert_eq!(MAX_CCD_TOI_PASSES, 32);
@@ -1025,12 +868,22 @@ fn pair_toi(a: &CcdActor, b: &CcdActor) -> f64 {
     }
 }
 
+fn capture_actor_positions(actors: &[CcdActor]) -> [(f64, f64); 10] {
+    let mut out = [(0.0, 0.0); 10];
+    for a in actors {
+        if a.slot < 10 {
+            out[a.slot] = (a.x, a.y);
+        }
+    }
+    out
+}
+
 fn record_sub_segment(
     audit: &mut AuditGroundTruthRecord,
+    start_positions: [(f64, f64); 10],
     actors: &[CcdActor],
     tau_start: f64,
     tau_end: f64,
-    start_positions: [(f64, f64); 10],
 ) {
     let mut positions = [(0.0, 0.0); 10];
     let mut velocities = [(0.0, 0.0); 10];
@@ -1055,16 +908,6 @@ fn record_sub_segment(
     });
 }
 
-fn current_ccd_positions(actors: &[CcdActor]) -> [(f64, f64); 10] {
-    let mut positions = [(0.0, 0.0); 10];
-    for actor in actors {
-        if actor.slot < 10 {
-            positions[actor.slot] = (actor.x, actor.y);
-        }
-    }
-    positions
-}
-
 /// Full §7.2 Swept CCD pipeline (Step 0 SOR+4x128 Dykstra+4x3 fallback, Step 1..32 TOI, Step 33 stop-at-surface).
 pub fn run_swept_ccd_step(
     actors: &mut [CcdActor],
@@ -1082,8 +925,7 @@ pub fn run_swept_ccd_step(
     if actors.is_empty() {
         return contact_pairs;
     }
-    // Capture the real post-depenetration CCD entry state. Static injected overlap is
-    // handled by Step 0 and must not be evaluated as an ordinary continuous segment.
+    // Enforce canonical actor id ascending order in-place (unstable sort uses no scratch allocation).
     actors.sort_unstable_by_key(|a| a.canonical_actor_id);
 
     // Step 0
@@ -1092,11 +934,6 @@ pub fn run_swept_ccd_step(
 
     let mut t_rem = dt_s;
     let mut tau_prev = 0.0;
-    let mut segment_start_positions = if hooks.capture_sub_segments {
-        current_ccd_positions(actors)
-    } else {
-        [(0.0, 0.0); 10]
-    };
     let n = actors.len();
 
     // Step 1..32 simultaneous cluster TOI
@@ -1123,6 +960,11 @@ pub fn run_swept_ccd_step(
             }
         }
         if tau_min > t_rem {
+            let start_pos = if hooks.capture_sub_segments {
+                capture_actor_positions(actors)
+            } else {
+                [(0.0, 0.0); 10]
+            };
             for a in actors.iter_mut() {
                 a.x += a.vx * t_rem;
                 a.y += a.vy * t_rem;
@@ -1131,14 +973,18 @@ pub fn run_swept_ccd_step(
                 a.y = cy;
             }
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, dt_s, segment_start_positions);
+                record_sub_segment(audit, start_pos, actors, tau_prev, dt_s);
             }
             t_rem = 0.0;
             break;
         }
 
         if tau_min > 0.0 {
-            let segment_start = segment_start_positions;
+            let start_pos = if hooks.capture_sub_segments {
+                capture_actor_positions(actors)
+            } else {
+                [(0.0, 0.0); 10]
+            };
             for a in actors.iter_mut() {
                 a.x += a.vx * tau_min;
                 a.y += a.vy * tau_min;
@@ -1148,13 +994,10 @@ pub fn run_swept_ccd_step(
             }
             let tau_next = tau_prev + tau_min;
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, tau_next, segment_start);
+                record_sub_segment(audit, start_pos, actors, tau_prev, tau_next);
             }
             tau_prev = tau_next;
             t_rem -= tau_min;
-            if hooks.capture_sub_segments {
-                segment_start_positions = current_ccd_positions(actors);
-            }
         }
 
         // Simultaneous contact cluster within 1e-7s
@@ -1193,11 +1036,6 @@ pub fn run_swept_ccd_step(
         // Joint position projection + velocity clamping
         project_joint_depenetration(actors, tick, hooks, audit);
         clamp_near_contact_and_wall_velocities(actors, closing_speed);
-        // Projection/contact corrections are instantaneous solver stages, not
-        // continuous travel. Start the next recorded interval at the corrected state.
-        if hooks.capture_sub_segments {
-            segment_start_positions = current_ccd_positions(actors);
-        }
     }
 
     // Step 33: stop-at-surface convergence loop (no fixed step blind advance)
@@ -1272,7 +1110,11 @@ pub fn run_swept_ccd_step(
                 0.0
             };
             if tau_step > 0.0 {
-                let segment_start = segment_start_positions;
+                let start_pos = if hooks.capture_sub_segments {
+                    capture_actor_positions(actors)
+                } else {
+                    [(0.0, 0.0); 10]
+                };
                 for a in actors.iter_mut() {
                     a.x += a.vx * tau_step;
                     a.y += a.vy * tau_step;
@@ -1282,18 +1124,13 @@ pub fn run_swept_ccd_step(
                 }
                 let next_t = tau_prev + tau_step;
                 if hooks.capture_sub_segments {
-                    record_sub_segment(audit, actors, tau_prev, next_t, segment_start);
+                    record_sub_segment(audit, start_pos, actors, tau_prev, next_t);
                 }
                 tau_prev = next_t;
                 t_rem -= tau_step;
-                if hooks.capture_sub_segments {
-                    segment_start_positions = current_ccd_positions(actors);
-                }
             }
         }
         if t_rem > 1.0e-12 {
-            let segment_start = segment_start_positions;
-            let tau_end = dt_s - t_rem;
             // Only the components still pressing against each other stop at their
             // surface. Players that are not touching anything keep integrating
             // their own velocity over the remaining time (ISS-021), so a local
@@ -1308,6 +1145,11 @@ pub fn run_swept_ccd_step(
                     }
                 }
             }
+            let start_pos = if hooks.capture_sub_segments {
+                capture_actor_positions(actors)
+            } else {
+                [(0.0, 0.0); 10]
+            };
             for (i, a) in actors.iter_mut().enumerate().take(n) {
                 if locked[i] {
                     continue;
@@ -1318,88 +1160,17 @@ pub fn run_swept_ccd_step(
                 a.x = cx;
                 a.y = cy;
             }
-            if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, tau_end, segment_start);
-            }
-            // Projection after the continuous interval is instantaneous, so
-            // represent only its corrected boundary, not a spurious swept path.
+            // The advanced players may now touch a locked component; resolve that
+            // without moving the locked ones, then drop the consumed time.
             project_joint_depenetration(actors, tick, hooks, audit);
             clamp_near_contact_and_wall_velocities(actors, closing_speed);
             if hooks.capture_sub_segments {
-                let corrected = current_ccd_positions(actors);
-                record_sub_segment(audit, actors, tau_end, tau_end, corrected);
+                record_sub_segment(audit, start_pos, actors, tau_prev, dt_s);
             }
         }
     }
 
     contact_pairs
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TeammateCcdBreach {
-    pub tick: u32,
-    pub segment_index: usize,
-    pub slot_a: u8,
-    pub slot_b: u8,
-    pub tau: f64,
-    pub min_distance_m: f64,
-    pub radius_sum_m: f64,
-}
-
-/// Audit captured, solver-piecewise CCD intervals. Static overlaps are not
-/// represented here: capture begins after Step 0 depenetration. Each interval
-/// is linear between its actual stored endpoints, split at TOI/wall events.
-pub fn audit_teammate_ccd_segments(
-    tick: u32,
-    segments: &[CcdSubSegment],
-    tolerance_m: f64,
-) -> Vec<TeammateCcdBreach> {
-    let mut breaches = Vec::new();
-    if !tolerance_m.is_finite() || tolerance_m < 0.0 {
-        return breaches;
-    }
-    for (segment_index, segment) in segments.iter().enumerate() {
-        if segment.tau_end - segment.tau_start <= 1.0e-12 {
-            continue;
-        }
-        for slot_a in 0..10u8 {
-            if segment.active_mask & (1u16 << slot_a) == 0 {
-                continue;
-            }
-            for slot_b in (slot_a + 1)..10u8 {
-                if slot_a / 5 != slot_b / 5 || segment.active_mask & (1u16 << slot_b) == 0 {
-                    continue;
-                }
-                let (ax0, ay0) = segment.start_positions[usize::from(slot_a)];
-                let (bx0, by0) = segment.start_positions[usize::from(slot_b)];
-                let (ax1, ay1) = segment.positions[usize::from(slot_a)];
-                let (bx1, by1) = segment.positions[usize::from(slot_b)];
-                let (rx, ry) = (ax0 - bx0, ay0 - by0);
-                let (dx, dy) = ((ax1 - bx1) - rx, (ay1 - by1) - ry);
-                let denom = dx * dx + dy * dy;
-                let t = if denom > 1.0e-24 {
-                    (-(rx * dx + ry * dy) / denom).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let min_distance = libm::hypot(rx + t * dx, ry + t * dy);
-                let radius_sum =
-                    segment.radii[usize::from(slot_a)] + segment.radii[usize::from(slot_b)];
-                if min_distance < radius_sum - tolerance_m {
-                    breaches.push(TeammateCcdBreach {
-                        tick,
-                        segment_index,
-                        slot_a,
-                        slot_b,
-                        tau: segment.tau_start + t * (segment.tau_end - segment.tau_start),
-                        min_distance_m: min_distance,
-                        radius_sum_m: radius_sum,
-                    });
-                }
-            }
-        }
-    }
-    breaches
 }
 
 /// 3D projectile trajectory test for `has_chance_to_score` (§7.3).
@@ -1695,5 +1466,104 @@ mod frontcourt_control_tests {
             -(BALL_RADIUS_M + 0.01),
             -1.0,
         ));
+    }
+}
+
+/// Canonical angle normalization: caller must ensure `angle.is_finite()`.
+/// Output is strictly in `(-PI, PI]`, normalizing `-0.0 -> 0.0` and `-PI -> +PI`.
+#[inline]
+pub fn wrap_angle_pi(angle: f64) -> f64 {
+    let mut a = libm::remainder(angle, 2.0 * core::f64::consts::PI);
+    if a <= -core::f64::consts::PI {
+        a += 2.0 * core::f64::consts::PI;
+    }
+    if a > core::f64::consts::PI {
+        a -= 2.0 * core::f64::consts::PI;
+    }
+    if a == -0.0 {
+        a = 0.0;
+    }
+    if a == -core::f64::consts::PI {
+        a = core::f64::consts::PI;
+    }
+    a
+}
+
+/// Advance one deterministic `dt_s` step of `GroundPrep` horizontal braking and rim-facing yaw alignment.
+#[inline]
+pub fn step_ground_prep_kinematics(
+    vx_m_s: &mut f64,
+    vy_m_s: &mut f64,
+    facing_rad: &mut f64,
+    pos_xy: (f64, f64),
+    rim_xy: (f64, f64),
+    cfg: &crate::ShotKinematicsConfigV1,
+    dt_s: f64,
+) {
+    let speed = libm::hypot(*vx_m_s, *vy_m_s);
+    let dv = cfg.prep_brake_decel_m_s2 * dt_s;
+    if speed <= dv || speed <= 1.0e-12 {
+        *vx_m_s = 0.0;
+        *vy_m_s = 0.0;
+    } else {
+        let scale = (speed - dv) / speed;
+        *vx_m_s *= scale;
+        *vy_m_s *= scale;
+    }
+
+    let rim_dx = rim_xy.0 - pos_xy.0;
+    let rim_dy = rim_xy.1 - pos_xy.1;
+    if libm::hypot(rim_dx, rim_dy) > 1.0e-9 {
+        let target = libm::atan2(rim_dy, rim_dx);
+        let delta = wrap_angle_pi(target - *facing_rad);
+        let max_step = cfg.prep_yaw_rate_rad_s * dt_s;
+        let step = delta.clamp(-max_step, max_step);
+        *facing_rad = wrap_angle_pi(*facing_rad + step);
+    }
+}
+
+/// Deterministic open-court lookahead predictor for `TakeoffKinematicsSnapshot` after `prep_ticks`
+/// of `GroundPrep` braking and yaw alignment.
+#[allow(clippy::too_many_arguments)]
+pub fn predict_ground_prep_takeoff(
+    mut x_m: f64,
+    mut y_m: f64,
+    mut vx_m_s: f64,
+    mut vy_m_s: f64,
+    mut facing_rad: f64,
+    rim_xy: (f64, f64),
+    prep_ticks: u8,
+    cfg: &crate::ShotKinematicsConfigV1,
+    takeoff_tick: u32,
+) -> crate::TakeoffKinematicsSnapshot {
+    const DT_S: f64 = 0.1;
+    for _ in 0..prep_ticks {
+        step_ground_prep_kinematics(
+            &mut vx_m_s,
+            &mut vy_m_s,
+            &mut facing_rad,
+            (x_m, y_m),
+            rim_xy,
+            cfg,
+            DT_S,
+        );
+        x_m += vx_m_s * DT_S;
+        y_m += vy_m_s * DT_S;
+    }
+    let horiz_speed_m_s = libm::hypot(vx_m_s, vy_m_s);
+    let rim_dx = rim_xy.0 - x_m;
+    let rim_dy = rim_xy.1 - y_m;
+    let facing_err_rad = if libm::hypot(rim_dx, rim_dy) > 1.0e-9 {
+        let rim_angle = libm::atan2(rim_dy, rim_dx);
+        wrap_angle_pi(rim_angle - facing_rad)
+            .abs()
+            .min(core::f64::consts::PI)
+    } else {
+        0.0
+    };
+    crate::TakeoffKinematicsSnapshot {
+        horiz_speed_m_s,
+        facing_err_rad,
+        takeoff_tick,
     }
 }

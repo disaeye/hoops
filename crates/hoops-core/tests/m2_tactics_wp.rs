@@ -265,6 +265,7 @@ fn test_m2_footwork_action_mask_and_2ply_epv() {
         badges: &badges,
         shot_clock_ds: Some(180),
         attack_dir: 1.0,
+        shot_kinematics: None,
     };
     let projected_drive = project_drive_finish(&geom, 1.0, &p0, 0.0, 0);
     let rim = geom.rim_xy(1.0);
@@ -475,6 +476,7 @@ fn physics_attributes_badges_fatigue_and_rebound_tunables_change_outputs() {
         fatigue_penalty: 0.0,
         rhythm_score: 0.0,
         release_foul: false,
+        imbalance_logit_pen: 0.0,
     };
     let clean = compute_shot_probabilities(&player, &tunables, &badges, input, 50.0, 0.0);
     let fatigued = compute_shot_probabilities(
@@ -2568,4 +2570,167 @@ fn pump_fake_legality_and_value_are_separated() {
         );
         previous = gain;
     }
+}
+
+#[test]
+fn epv_shot_input_builders_distinguish_handler_drive_finish_and_projected_catch() {
+    use hoops_core::tactics::EpvShotContext;
+    let rules = RuleSet::nba_default();
+    let geom = CourtGeometry::from_rules(&rules.court);
+    let tunables = EngineTunables::default();
+    let badges = make_badges();
+    let shooter = make_player("shooter", 0, false, 88, 90);
+    let eval = EpvEvaluator {
+        geom: &geom,
+        tunables: &tunables,
+        badges: &badges,
+        shot_clock_ds: Some(140),
+        attack_dir: 1.0,
+        shot_kinematics: None,
+    };
+    let ctx = EpvShotContext {
+        x_m: 6.5,
+        y_m: 3.0,
+        c_geom: 0.25,
+        def_interior: 72.0,
+        def_block: 68.0,
+        fatigue_pen: 0.05,
+        rhythm: 0.0,
+        p_orb: 0.24,
+        p_orb_ft: 0.14,
+    };
+
+    let handler_off_dribble =
+        eval.build_current_handler_shot_inputs(&shooter, ctx, false, None, 0.0, false, 0.0);
+    let handler_catch =
+        eval.build_current_handler_shot_inputs(&shooter, ctx, true, None, 0.25, false, 0.0);
+    let drive_finish = eval.build_drive_finish_shot_inputs(&shooter, ctx);
+    let projected_catch = eval.build_projected_catch_shot_inputs(&shooter, ctx);
+
+    assert!(!handler_off_dribble.is_catch_and_shoot);
+    assert!(handler_catch.is_catch_and_shoot);
+    assert!(!drive_finish.is_catch_and_shoot);
+    assert!(projected_catch.is_catch_and_shoot);
+
+    let epv_off_dribble = eval.epv_shoot_with_inputs(&shooter, handler_off_dribble, ctx);
+    let epv_catch = eval.epv_shoot_with_inputs(&shooter, handler_catch, ctx);
+    assert!(
+        epv_catch > epv_off_dribble,
+        "catch-and-shoot with assist quality ({epv_catch}) should exceed off-the-dribble pullup ({epv_off_dribble})"
+    );
+}
+
+
+#[test]
+fn phase_i_dynamic_contest_kinematics_distinguishes_five_defender_states() {
+    use hoops_core::resolve::assess_defender_contest_kinematics;
+
+    let shooter = (8.0, 0.0);
+    let defender = (6.5, 0.0); // 1.5 m away, shooter is at angle 0.0 from defender
+
+    // 1. Squared-up stationary defender
+    let stationary = assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.0, 0.0, shooter);
+    assert!((stationary.contest_scale - 1.0).abs() < 1e-9);
+    assert_eq!(stationary.closeout_blowby, 0.0);
+
+    // 2. Back-turned defender moving toward rim (away from shooter)
+    let back_turned = assess_defender_contest_kinematics(
+        defender,
+        (-3.0, 0.0),
+        core::f64::consts::PI,
+        0.0,
+        0.0,
+        shooter,
+    );
+    assert!(
+        back_turned.contest_scale < 0.65,
+        "back-turned retreating defender must have sharply reduced contest, got {}",
+        back_turned.contest_scale
+    );
+
+    // 3. Full-speed hard closeout: higher contest on immediate jumper, but exposes blow-by vulnerability
+    let hard_closeout = assess_defender_contest_kinematics(defender, (5.0, 0.0), 0.0, 0.0, 0.0, shooter);
+    assert!(hard_closeout.contest_scale > stationary.contest_scale);
+    assert!(
+        hard_closeout.closeout_blowby > 0.5,
+        "hard closeout must expose blow-by vulnerability, got {}",
+        hard_closeout.closeout_blowby
+    );
+
+    // 4. Already jumped / descending after biting on a fake
+    let bit_fake = assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.45, -1.2, shooter);
+    assert!(bit_fake.contest_scale < 0.65);
+    assert!(bit_fake.closeout_blowby >= 0.50);
+
+    // 5. Retreating defender facing shooter
+    let retreating = assess_defender_contest_kinematics(defender, (-2.8, 0.0), 0.0, 0.0, 0.0, shooter);
+    assert!(retreating.contest_scale < stationary.contest_scale);
+    assert!(retreating.contest_scale > back_turned.contest_scale);
+}
+
+
+#[test]
+fn phase_j_mismatch_assessment_distinguishes_perimeter_speed_and_post_size_edges() {
+    use hoops_core::tactics::assess_mismatch_advantage;
+
+    let spec = common::make_init_spec(42);
+    let mut fast_guard = spec.home_team.players[0].clone();
+    fast_guard.physical.height_cm = 188.0;
+    fast_guard.attributes[AttrIdx::TopSpeed] = 94;
+    fast_guard.attributes[AttrIdx::BallHandle] = 92;
+    fast_guard.attributes[AttrIdx::PerimeterDefense] = 92;
+    fast_guard.attributes[AttrIdx::Strength] = 62;
+    fast_guard.attributes[AttrIdx::InteriorDefense] = 58;
+
+    let mut slow_big = spec.away_team.players[4].clone();
+    slow_big.physical.height_cm = 213.0;
+    slow_big.attributes[AttrIdx::TopSpeed] = 66;
+    slow_big.attributes[AttrIdx::PerimeterDefense] = 60;
+    slow_big.attributes[AttrIdx::Strength] = 92;
+    slow_big.attributes[AttrIdx::InteriorDefense] = 88;
+
+    // Small-vs-big on perimeter -> strong perimeter drive edge, zero post edge
+    let perim_mm = assess_mismatch_advantage(&fast_guard, &slow_big, 6.5);
+    assert!(perim_mm.perimeter_drive_edge > 0.18);
+    assert_eq!(perim_mm.post_seal_edge, 0.0);
+
+    // Big-vs-small near paint -> strong post seal edge, zero perimeter edge
+    let post_mm = assess_mismatch_advantage(&slow_big, &fast_guard, 2.4);
+    assert!(post_mm.post_seal_edge > 0.20);
+    assert_eq!(post_mm.perimeter_drive_edge, 0.0);
+
+    // Even matchup -> zero mismatch edge
+    let even_mm = assess_mismatch_advantage(&fast_guard, &fast_guard, 6.5);
+    assert_eq!(even_mm.perimeter_drive_edge, 0.0);
+    assert_eq!(even_mm.post_seal_edge, 0.0);
+}
+
+#[test]
+fn phase_k_finite_sight_advantage_transfer_gates_by_facing_vision_and_help_collapse() {
+    use hoops_core::tactics::assess_advantage_transfer_pass;
+
+    let handler = (5.0, 0.0);
+    let front_corner = (10.0, 5.0); // ~+0.785 rad, directly inside facing=0 cone
+    let behind_weak = (0.0, -5.0); // ~-2.356 rad, behind facing=0 cone
+
+    // No help collapse -> zero transfer bonus
+    assert_eq!(
+        assess_advantage_transfer_pass(handler, 0.0, 95, front_corner, 0.10, true, false),
+        0.0
+    );
+
+    // Open front-cone 3PT target with help collapse -> high bonus, higher for elite PassVision
+    let elite_front =
+        assess_advantage_transfer_pass(handler, 0.0, 95, front_corner, 0.10, true, true);
+    let low_vis_front =
+        assess_advantage_transfer_pass(handler, 0.0, 45, front_corner, 0.10, true, true);
+    assert!(elite_front > low_vis_front && low_vis_front > 0.05);
+
+    // Behind-the-back target is sharply attenuated vs front-cone target
+    let low_vis_behind =
+        assess_advantage_transfer_pass(handler, 0.0, 45, behind_weak, 0.10, true, true);
+    assert!(
+        low_vis_behind < low_vis_front * 0.45,
+        "low-vision behind-back pass ({low_vis_behind}) must be sharply attenuated vs front ({low_vis_front})"
+    );
 }

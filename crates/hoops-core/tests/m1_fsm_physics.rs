@@ -284,7 +284,7 @@ fn test_m1_mandatory_timeout_comments_iil_and_between_ft_rules() {
     )));
 
     // Checkpoint snapshot canonical roundtrip restores exact state & prev_rolling_hash
-    let cp = eng.capture_checkpoint_snapshot().to_canonical_le_bytes();
+    let cp = eng.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
     let cp_dec = EngineCheckpointSnapshotV2::decode_compat(&cp).unwrap();
     let eng_restored = SimulationEngine::from_checkpoint_snapshot(
         &make_init_spec_with_ruleset(3, nba, "h", "a", 12),
@@ -4109,4 +4109,61 @@ fn ball_handler_in_paint_early_in_shot_clock_clears_before_three_seconds() {
             "handler should shoot, pass, or exit the paint before VIO_OFF_3S"
         );
     }
+}
+
+#[test]
+fn ccd_sub_segment_captures_start_positions_and_analytic_min_distance() {
+    use hoops_core::model::{AuditGroundTruthRecord, CcdSubSegment};
+    use hoops_core::physics::{run_swept_ccd_step, CcdActor, CcdDebugHooks, PlayableBounds};
+
+    // Two teammates crossing paths orthogonally so closest approach occurs strictly mid-step (tau* = 0.5)
+    let bounds = PlayableBounds {
+        min_x: -14.0,
+        max_x: 14.0,
+        min_y: -7.5,
+        max_y: 7.5,
+    };
+    let mut actors = [
+        CcdActor {
+            slot: 0,
+            canonical_actor_id: 0,
+            x: -1.0,
+            y: 0.0,
+            vx: 20.0,
+            vy: 0.0,
+            radius: 0.30,
+            inv_mass: 1.0 / 90.0,
+            bounds,
+        },
+        CcdActor {
+            slot: 1,
+            canonical_actor_id: 1,
+            x: 0.0,
+            y: -1.0,
+            vx: 0.0,
+            vy: 20.0,
+            radius: 0.30,
+            inv_mass: 1.0 / 90.0,
+            bounds,
+        },
+    ];
+    let mut audit = AuditGroundTruthRecord::default();
+    let mut closing = [0.0; 10];
+    let hooks = CcdDebugHooks {
+        force_dykstra_early_exit: false,
+        capture_sub_segments: true,
+    };
+    let _ = run_swept_ccd_step(&mut actors, 0.1, 1, hooks, &mut audit, &mut closing);
+    assert!(!audit.ccd_sub_segments.is_empty());
+    let seg: &CcdSubSegment = &audit.ccd_sub_segments[0];
+    assert_eq!(seg.start_positions[0], (-1.0, 0.0));
+    assert_eq!(seg.start_positions[1], (0.0, -1.0));
+    let d_min = seg
+        .analytic_pair_min_distance(0, 1)
+        .expect("both slots active");
+    let d_start = libm::hypot(1.0, -1.0);
+    assert!(
+        d_min < d_start,
+        "analytic mid-segment minimum distance ({d_min:.4}) must be strictly smaller than start distance ({d_start:.4})"
+    );
 }

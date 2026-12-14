@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use hoops_config::ConfigBundle;
 use hoops_core::{
@@ -65,6 +65,8 @@ pub struct AppState {
     pub live_handles: Arc<RwLock<BTreeMap<String, LiveMatchHandle>>>,
     pub batch_results: Arc<RwLock<BTreeMap<String, StoredBatchEntry>>>,
     pub batch_results_seq: Arc<AtomicU64>,
+    pub model_store: Arc<crate::llm::ModelStore>,
+    pub http_client: reqwest::Client,
 }
 
 pub struct ConfigSnapshot {
@@ -230,6 +232,7 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
     )?));
     let wal = SharedDurableWalStore::open(cfg.data_dir.join("wal"))?;
     let archive_store = Arc::new(ArchiveStore::new(cfg.data_dir.join("archives"))?);
+    let model_store = Arc::new(crate::llm::ModelStore::open(&cfg.data_dir));
 
     Ok(AppState {
         dev_reload_path: cfg.dev_reload.then(|| cfg.configs_dir.clone()),
@@ -244,6 +247,8 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
         live_handles: Arc::new(RwLock::new(BTreeMap::new())),
         batch_results: Arc::new(RwLock::new(BTreeMap::new())),
         batch_results_seq: Arc::new(AtomicU64::new(1)),
+        model_store,
+        http_client: reqwest::Client::new(),
     })
 }
 
@@ -292,6 +297,26 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/simulations/{sim_id}/analytics",
             get(crate::whatif::analytics_handler),
+        )
+        .route(
+            "/api/v1/models",
+            get(list_models_handler).post(upsert_model_handler),
+        )
+        .route(
+            "/api/v1/models/test",
+            post(test_model_draft_handler),
+        )
+        .route(
+            "/api/v1/models/{model_id}",
+            put(update_model_handler).delete(delete_model_handler),
+        )
+        .route(
+            "/api/v1/models/{model_id}/test",
+            post(test_model_saved_handler),
+        )
+        .route(
+            "/api/v1/simulations/{sim_id}/decisions",
+            get(decisions_handler),
         )
         .route("/api/v1/ws/simulations/{sim_id}", get(ws_handler))
         .with_state(state);
@@ -480,6 +505,18 @@ pub struct CreateSimulationRequest {
     pub max_ticks: Option<u32>,
     #[serde(default)]
     pub custom_init_spec_json: Option<MatchInitSpecV2>,
+    #[serde(default)]
+    pub home_decision: Option<TeamDecisionBinding>,
+    #[serde(default)]
+    pub away_decision: Option<TeamDecisionBinding>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TeamDecisionBinding {
+    #[serde(default)]
+    pub model_profile_id: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
 }
 
 fn default_mode() -> String {
@@ -536,6 +573,9 @@ async fn create_simulation_handler(
             )
             .map_err(|e| ApiError::bad_request("InvalidMatchConfig", e.to_string()))?
     };
+    if init_spec.shot_kinematics.is_none() {
+        init_spec.shot_kinematics = Some(hoops_core::ShotKinematicsConfigV1::default());
+    }
 
     match req.mode.as_str() {
         "fast_batch" | "full_trace" => {
@@ -658,6 +698,11 @@ async fn create_simulation_handler(
             };
             state.archive_store.insert_entry(entry);
 
+            let decision_router = build_decision_router(
+                &state,
+                req.home_decision.as_ref(),
+                req.away_decision.as_ref(),
+            )?;
             let (handle, actor_task) = spawn_live_match_with_clock(
                 LiveMatchSpawnRequest {
                     sim_id: sim_id.clone(),
@@ -668,6 +713,7 @@ async fn create_simulation_handler(
                     quotas: state.quotas.clone(),
                     wal: state.wal.clone(),
                     archive_store: state.archive_store.clone(),
+                    decision_router,
                 },
                 Arc::clone(&state.live_clock),
             )
@@ -1676,4 +1722,148 @@ fn binary_response(status: StatusCode, bytes: impl Into<Body>) -> Response {
 
 pub fn _unused_helpers_routes(sc: u16, spec: &MatchInitSpecV2) -> bool {
     decode_shot_clock_opt(sc).is_ok() && !spec.to_canonical_le_bytes().is_empty()
+}
+
+
+fn build_decision_router(
+    state: &AppState,
+    home: Option<&TeamDecisionBinding>,
+    away: Option<&TeamDecisionBinding>,
+) -> Result<hoops_core::DecisionRouter, ApiError> {
+    let mut router = hoops_core::DecisionRouter::default();
+    let rt_handle = tokio::runtime::Handle::current();
+    for (side, binding_opt) in [
+        (hoops_core::decision::TeamSide::Home, home),
+        (hoops_core::decision::TeamSide::Away, away),
+    ] {
+        let Some(binding) = binding_opt else { continue };
+        let Some(profile_id) = binding
+            .model_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "code")
+        else {
+            continue;
+        };
+        let cfg = state.model_store.get(profile_id).ok_or_else(|| {
+            ApiError::bad_request(
+                "UnknownModelProfile",
+                format!("decision model profile '{profile_id}' not found"),
+            )
+        })?;
+        let provider: Arc<dyn hoops_core::DecisionProvider> =
+            crate::llm::ModelDecisionProvider::new(cfg, state.http_client.clone(), rt_handle.clone());
+        if binding.kinds.is_empty() {
+            router.set_side_provider(side, provider);
+        } else {
+            for k_name in &binding.kinds {
+                let kind = hoops_core::DecisionKind::from_name(k_name).ok_or_else(|| {
+                    ApiError::bad_request(
+                        "InvalidDecisionKind",
+                        format!("unknown decision kind '{k_name}'"),
+                    )
+                })?;
+                router.set_scoped_provider(side, kind, Arc::clone(&provider));
+            }
+        }
+    }
+    Ok(router)
+}
+
+async fn list_models_handler(
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "models": state.model_store.list_public(),
+        "protocols": [
+            { "id": "systemone", "label": "System One (/v1/systemone)", "default_base_url": "https://api.typesafe.ai" },
+            { "id": "openai", "label": "OpenAI (/v1/chat/completions)", "default_base_url": "https://api.openai.com" },
+            { "id": "openai_decisions", "label": "OpenAI Decisions (/v1/decisions)", "default_base_url": "https://api.openai.com" },
+            { "id": "gemini", "label": "Google Gemini (generateContent)", "default_base_url": "https://generativelanguage.googleapis.com" },
+            { "id": "anthropic", "label": "Anthropic (/v1/messages)", "default_base_url": "https://api.anthropic.com" },
+            { "id": "openai_compatible", "label": "OpenAI Compatible Gateway", "default_base_url": "http://localhost:8000" }
+        ],
+        "decision_kinds": hoops_core::DecisionKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>()
+    }))
+}
+
+async fn upsert_model_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<crate::llm::ModelProfileConfig>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let saved = state
+        .model_store
+        .upsert(payload)
+        .map_err(|e| ApiError::bad_request("InvalidModelConfig", e))?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "model": saved }))))
+}
+
+async fn update_model_handler(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    Json(mut payload): Json<crate::llm::ModelProfileConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    payload.id = model_id;
+    let saved = state
+        .model_store
+        .upsert(payload)
+        .map_err(|e| ApiError::bad_request("InvalidModelConfig", e))?;
+    Ok(Json(serde_json::json!({ "model": saved })))
+}
+
+async fn delete_model_handler(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state
+        .model_store
+        .delete(&model_id)
+        .map_err(|e| ApiError::internal(format!("failed to delete model: {e}")))?;
+    if !deleted {
+        return Err(ApiError::not_found("ModelNotFound", "model profile not found"));
+    }
+    Ok(Json(serde_json::json!({ "deleted": true, "id": model_id })))
+}
+
+async fn test_model_draft_handler(
+    State(state): State<AppState>,
+    Json(mut payload): Json<crate::llm::ModelProfileConfig>,
+) -> Json<crate::llm::ModelTestResult> {
+    if payload.api_key.trim().is_empty() && !payload.id.trim().is_empty() {
+        if let Some(existing) = state.model_store.get(&payload.id) {
+            payload.api_key = existing.api_key;
+        }
+    }
+    Json(crate::llm::test_model_profile(&state.http_client, &payload).await)
+}
+
+async fn test_model_saved_handler(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+) -> Result<Json<crate::llm::ModelTestResult>, ApiError> {
+    let cfg = state
+        .model_store
+        .get(&model_id)
+        .ok_or_else(|| ApiError::not_found("ModelNotFound", "model profile not found"))?;
+    Ok(Json(crate::llm::test_model_profile(&state.http_client, &cfg).await))
+}
+
+async fn decisions_handler(
+    State(state): State<AppState>,
+    Path(sim_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let handles = state.live_handles.read().await;
+    if let Some(handle) = handles.get(&sim_id) {
+        let records = handle.decision_tape.read().unwrap().clone();
+        return Ok(Json(serde_json::json!({
+            "sim_id": sim_id,
+            "count": records.len(),
+            "decisions": records,
+        })));
+    }
+    Ok(Json(serde_json::json!({
+        "sim_id": sim_id,
+        "count": 0,
+        "decisions": [],
+    })))
 }

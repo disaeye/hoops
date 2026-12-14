@@ -114,14 +114,16 @@ pub struct SealedCmdSegMetaV1 {
 }
 
 mod canonical_checkpoint_serde {
-    use hoops_core::{CanonicalLeBytes, EngineCheckpointSnapshotV2};
-    use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+    use hoops_core::EngineCheckpointSnapshotV2;
+    use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(
         cp: &EngineCheckpointSnapshotV2,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        cp.to_canonical_le_bytes().serialize(serializer)
+        cp.try_to_canonical_le_bytes()
+            .map_err(|e| S::Error::custom(format!("{e:?}")))?
+            .serialize(serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
@@ -2126,8 +2128,8 @@ mod tests {
         assert_eq!(
             restored_second
                 .capture_checkpoint_snapshot()
-                .to_canonical_le_bytes(),
-            second.capture_checkpoint_snapshot().to_canonical_le_bytes(),
+                .try_to_canonical_le_bytes().expect("encode checkpoint"),
+            second.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode checkpoint"),
             "checkpoint-only recovery must restore the canonical engine snapshot"
         );
         let cp_path = reopened

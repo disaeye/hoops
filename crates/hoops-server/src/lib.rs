@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod live_actor;
+pub mod llm;
 pub mod quota;
 pub mod routes;
 pub mod wal;

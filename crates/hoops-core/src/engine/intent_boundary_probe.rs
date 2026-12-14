@@ -31,7 +31,10 @@ fn take_next_step(engine: &mut SimulationEngine) -> NextStep {
     step(engine);
     NextStep {
         hashes: engine.last_hashes,
-        state: engine.state.to_canonical_le_bytes(),
+        state: engine
+            .state
+            .try_to_canonical_le_bytes()
+            .expect("encode state"),
         intent: engine.intent.clone(),
     }
 }
@@ -63,7 +66,7 @@ fn both_checkpoint_paths_carry_the_live_intent_and_the_next_step_is_identical() 
         snapshot.intent.is_some(),
         "production capture carries the intent block"
     );
-    let bytes = snapshot.to_canonical_le_bytes();
+    let bytes = snapshot.try_to_canonical_le_bytes().expect("encode");
     assert!(
         bytes
             .windows(4)
@@ -113,7 +116,7 @@ fn a_historical_snapshot_without_the_intent_tail_restores_fresh_commitments() {
     step(&mut engine);
     let mut historical = engine.capture_checkpoint_snapshot();
     historical.intent = None;
-    let bytes = historical.to_canonical_le_bytes();
+    let bytes = historical.try_to_canonical_le_bytes().expect("encode");
     let decoded = EngineCheckpointSnapshotV2::decode_compat(&bytes).expect("legacy decode");
     assert!(decoded.intent.is_none(), "no INT1 tail is read as None");
     let mut sink = crate::model::VecSimSink::default();

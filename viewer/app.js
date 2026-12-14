@@ -38,6 +38,7 @@ const state = {
   scoreEvents: new Map(),
   // Own-side coach sidecars by tick (live 0x03 composites and post-game SCD1 bundles).
   sidecarByTick: new Map(), coachPanelKey: null, narrative: [], narrativeFilter: 'all', bookmarks: [],
+  models: [],
 };
 
 function labelOf(dict, key) {
@@ -67,11 +68,11 @@ function setConnStatus(text) {
   $('conn-status').textContent = text;
 }
 
-async function apiFetch(path, { body, signal, auth = state.auth } = {}) {
+async function apiFetch(path, { body, method, signal, auth = state.auth } = {}) {
   const headers = new Headers();
   if (auth) headers.set('Authorization', `Bearer ${auth.token}`);
   if (body) headers.set('Content-Type', 'application/json');
-  const res = await fetch(path, { headers, signal, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) });
+  const res = await fetch(path, { headers, signal, method: method ?? (body ? 'POST' : 'GET'), body: body && JSON.stringify(body) });
   if (!res.ok) {
     const data = (res.headers.get('content-type') ?? '').includes('application/json') ? await res.json() : null;
     const error = new Error(data?.error?.message ?? data?.reason ?? `请求失败（HTTP ${res.status}）`);
@@ -459,7 +460,7 @@ function openMobilePanel(panelKey) {
     button.setAttribute('aria-pressed', String(active));
   }
   for (const card of document.querySelectorAll('[data-mobile-card]')) card.classList.toggle('mobile-active', card.dataset.mobileCard === panelKey);
-  const dataTab = ['pbp', 'box', 'diag'].includes(panelKey);
+  const dataTab = ['pbp', 'box', 'decisions', 'diag'].includes(panelKey);
   document.querySelector('.data-tabs').classList.toggle('mobile-active', dataTab);
   if (!dataTab) return;
   const id = `tab-${panelKey}`;
@@ -922,10 +923,15 @@ $('launch-form').onsubmit = async (event) => {
   event.preventDefault();
   if ($('launch-fields').disabled) return;
   const mode = $('cfg-mode').value;
+  const selectedKinds = Array.from(document.querySelectorAll('.cfg-dec-kind:checked')).map((el) => el.value);
+  const homeModelId = $('cfg-home-decision').value;
+  const awayModelId = $('cfg-away-decision').value;
   const body = {
     mode, rule_id: $('cfg-rule').value, home_team_id: $('cfg-home').value,
     away_team_id: $('cfg-away').value, seed: $('cfg-seed').valueAsNumber,
     ...(mode === 'live' ? { pace_multiplier: Number($('cfg-pace').value) } : { max_ticks: $('cfg-max-ticks').valueAsNumber }),
+    ...(homeModelId ? { home_decision: { model_profile_id: homeModelId, kinds: selectedKinds } } : {}),
+    ...(awayModelId ? { away_decision: { model_profile_id: awayModelId, kinds: selectedKinds } } : {}),
   };
   state.launching = true;
   setNotice(mode === 'live' ? '正在启动直播。' : '正在运行批量模拟。');
@@ -1187,10 +1193,273 @@ $('btn-forfeit').onclick = () => {
   if (window.confirm(`确认代表${side}认输并结束比赛？`)) return sendCoachCommand({}, '弃权指令已接受，正在归档。', 'forfeit');
 };
 
+const PROTOCOL_LABELS = {
+  systemone: 'SystemOne',
+  openai: 'OpenAI',
+  openai_decisions: 'OpenAI Decisions',
+  gemini: 'Gemini',
+  anthropic: 'Anthropic',
+  openai_compatible: 'OpenAI Compatible',
+};
+const PROTOCOL_HINTS = {
+  systemone: { baseUrl: 'https://api.typesafe.ai', modelId: 'jev-latest' },
+  openai: { baseUrl: 'https://api.openai.com/v1', modelId: 'gpt-4o-mini' },
+  openai_decisions: { baseUrl: 'https://api.openai.com/v1', modelId: 'gpt-4o-mini' },
+  gemini: { baseUrl: 'https://generativelanguage.googleapis.com', modelId: 'gemini-2.5-flash' },
+  anthropic: { baseUrl: 'https://api.anthropic.com', modelId: 'claude-3-5-haiku-latest' },
+  openai_compatible: { baseUrl: 'http://127.0.0.1:11434/v1', modelId: 'qwen2.5:7b' },
+};
+const DECISION_KIND_ZH = {
+  play_call: '进攻战术',
+  defense_scheme: '防守策略',
+  game_management: '暂停/换人',
+  on_ball_decision: '持球决策',
+  off_ball_decision: '无球跑位',
+  defensive_reaction: '防守应对',
+};
+
+function updateProtocolPlaceholders() {
+  const proto = $('mdl-protocol').value;
+  const hint = PROTOCOL_HINTS[proto] ?? PROTOCOL_HINTS.systemone;
+  $('mdl-base-url').placeholder = hint.baseUrl;
+  $('mdl-model-id').placeholder = hint.modelId;
+}
+
+function resetModelForm() {
+  $('mdl-id').value = '';
+  $('mdl-name').value = '';
+  $('mdl-protocol').value = 'systemone';
+  $('mdl-base-url').value = '';
+  $('mdl-api-key').value = '';
+  $('mdl-model-id').value = '';
+  $('mdl-timeout').value = '10000';
+  $('mdl-temp').value = '0.1';
+  $('mdl-max-tokens').value = '256';
+  updateProtocolPlaceholders();
+}
+
+function fillModelForm(model) {
+  $('mdl-id').value = model.id;
+  $('mdl-name').value = model.name;
+  $('mdl-protocol').value = model.protocol;
+  $('mdl-base-url').value = model.base_url;
+  $('mdl-api-key').value = '';
+  $('mdl-model-id').value = model.model_id;
+  $('mdl-timeout').value = String(model.timeout_ms ?? 10000);
+  $('mdl-temp').value = String(model.temperature ?? 0.1);
+  $('mdl-max-tokens').value = String(model.max_tokens ?? 256);
+  updateProtocolPlaceholders();
+  setNotice(`正在编辑模型「${model.name}」（API Key 留空将保留原密钥）。`);
+}
+
+function readModelFormPayload() {
+  const id = $('mdl-id').value.trim() || `mdl_${Date.now().toString(36)}`;
+  return {
+    id,
+    name: $('mdl-name').value.trim(),
+    protocol: $('mdl-protocol').value,
+    base_url: $('mdl-base-url').value.trim(),
+    api_key: $('mdl-api-key').value.trim(),
+    model_id: $('mdl-model-id').value.trim(),
+    timeout_ms: Number($('mdl-timeout').value) || 10000,
+    temperature: Number($('mdl-temp').value) || 0.1,
+    max_tokens: Number($('mdl-max-tokens').value) || 256,
+    extra_headers: {},
+  };
+}
+
+function renderModelTestResult(res) {
+  const box = $('model-test-result');
+  box.classList.remove('hidden');
+  box.classList.toggle('error', !res.ok);
+  const lines = [];
+  if (res.ok) {
+    lines.push(`✅ 测试通过 · ${PROTOCOL_LABELS[res.protocol] ?? res.protocol} · HTTP ${res.http_status ?? 200} · ${res.latency_ms} ms`);
+    lines.push(`Endpoint: ${res.endpoint_url}`);
+    lines.push(`结构化决策输出：${res.selected_action ?? '—'}${res.confidence != null ? `（置信度 ${(res.confidence * 100).toFixed(1)}%）` : ''}`);
+    if (res.rationale) lines.push(`理由：${res.rationale}`);
+    if (res.probabilities) {
+      const probs = Object.entries(res.probabilities).map(([k, v]) => `${k}=${(v * 100).toFixed(1)}%`).join(', ');
+      lines.push(`动作分布：${probs}`);
+    }
+  } else {
+    lines.push(`❌ 测试失败 · ${PROTOCOL_LABELS[res.protocol] ?? res.protocol}${res.http_status ? ` · HTTP ${res.http_status}` : ''} · ${res.latency_ms} ms`);
+    lines.push(`Endpoint: ${res.endpoint_url}`);
+    lines.push(`错误：${res.error ?? '未知错误'}`);
+  }
+  box.replaceChildren(...lines.map((line) => element('div', line)));
+}
+
+function populateDecisionEngineSelects() {
+  for (const selId of ['cfg-home-decision', 'cfg-away-decision']) {
+    const sel = $(selId);
+    const prev = sel.value;
+    const opts = [new Option('内置代码引擎', '')];
+    for (const m of state.models) {
+      opts.push(new Option(`[${PROTOCOL_LABELS[m.protocol] ?? m.protocol}] ${m.name} (${m.model_id})`, m.id));
+    }
+    sel.replaceChildren(...opts);
+    if (state.models.some((m) => m.id === prev)) sel.value = prev;
+  }
+}
+
+function renderModelsList() {
+  const container = $('models-list');
+  populateDecisionEngineSelects();
+  if (!state.models.length) {
+    container.replaceChildren(element('div', '暂未配置外部模型，当前所有决策由内置代码引擎执行。', 'empty-hint'));
+    return;
+  }
+  const nodes = state.models.map((m) => {
+    const btnEdit = element('button', '编辑', 'btn-secondary');
+    btnEdit.type = 'button';
+    btnEdit.onclick = () => fillModelForm(m);
+
+    const btnTest = element('button', '测试', 'btn-accent');
+    btnTest.type = 'button';
+    btnTest.onclick = async () => {
+      setNotice(`正在测试模型「${m.name}」...`);
+      try {
+        const res = await apiJson(`/api/v1/models/${encodeURIComponent(m.id)}/test`, { body: {} });
+        renderModelTestResult(res);
+        setNotice(res.ok ? `模型「${m.name}」测试通过（${res.latency_ms} ms）。` : `模型「${m.name}」测试失败。`, !res.ok);
+      } catch (err) {
+        setNotice(`模型测试请求失败：${err.message}`, true);
+      }
+    };
+
+    const btnDel = element('button', '删除', 'btn-danger');
+    btnDel.type = 'button';
+    btnDel.onclick = async () => {
+      if (!window.confirm(`确认删除模型配置「${m.name}」？`)) return;
+      try {
+        await apiJson(`/api/v1/models/${encodeURIComponent(m.id)}`, { method: 'DELETE' });
+        if ($('mdl-id').value === m.id) resetModelForm();
+        await refreshModels();
+        setNotice(`已删除模型「${m.name}」。`);
+      } catch (err) {
+        setNotice(`删除模型失败：${err.message}`, true);
+      }
+    };
+
+    return element('div', [
+      element('div', [
+        element('strong', m.name),
+        element('span', PROTOCOL_LABELS[m.protocol] ?? m.protocol, 'model-proto-badge'),
+      ], 'model-item-head'),
+      element('div', `${m.model_id} · ${m.base_url} · Key: ${m.api_key_masked || '无'}`, 'model-item-meta'),
+      element('div', [btnEdit, btnTest, btnDel], 'model-item-actions'),
+    ], 'model-item');
+  });
+  container.replaceChildren(...nodes);
+}
+
+async function refreshModels() {
+  const data = await apiJson('/api/v1/models');
+  state.models = data.models ?? [];
+  renderModelsList();
+}
+
+async function refreshDecisions() {
+  if (!state.sim) {
+    $('decisions-summary').textContent = '请先选择或启动一场对局。';
+    $('decisions-list').replaceChildren(element('div', '暂无决策记录。', 'empty-hint'));
+    return;
+  }
+  const data = await apiJson(`${simPath()}/decisions`);
+  const list = data.decisions ?? [];
+  let modelCount = 0;
+  let fallbackCount = 0;
+  for (const r of list) {
+    const src = r.source?.kind ?? '';
+    if (src === 'model') modelCount += 1;
+    else if (src === 'model_fallback') fallbackCount += 1;
+  }
+  $('decisions-summary').textContent = `共 ${list.length} 条决策（模型直出 ${modelCount} · 回退代码 ${fallbackCount} · 代码引擎 ${list.length - modelCount - fallbackCount}）`;
+  if (!list.length) {
+    $('decisions-list').replaceChildren(element('div', '本场对局暂无已记录的统一决策轨迹。', 'empty-hint'));
+    return;
+  }
+  const recent = list.slice(-120).reverse();
+  const table = document.createElement('table');
+  table.className = 'decisions-table';
+  const thead = element('thead', [
+    element('tr', ['帧号', '球队', '决策域', '来源', '选定动作', '耗时/置信度', '说明'].map((h) => element('th', h))),
+  ]);
+  const tbody = element('tbody', recent.map((rec) => {
+    const src = rec.source?.kind ?? 'code';
+    const srcClass = src === 'model' ? 'model' : src === 'model_fallback' ? 'fallback' : 'code';
+    const srcLabel = src === 'model' ? '模型' : src === 'model_fallback' ? '回退' : '代码';
+    const teamLabel = rec.side === 'home' ? '主队' : '客队';
+    const kindLabel = DECISION_KIND_ZH[rec.kind] ?? rec.kind;
+    const latency = rec.source?.latency_ms ?? 0;
+    const meta = `${latency}ms${rec.confidence != null ? ` / ${(rec.confidence * 100).toFixed(0)}%` : ''}`;
+    const detail = rec.rationale
+      ?? (rec.source?.reason ? `回退原因：${rec.source.reason}` : null)
+      ?? (rec.source?.model_id ? `${rec.source.protocol ?? ''}:${rec.source.model_id}` : (rec.source?.engine ?? ''));
+    return element('tr', [
+      element('td', String(rec.tick ?? 0)),
+      element('td', teamLabel),
+      element('td', kindLabel),
+      element('td', [element('span', srcLabel, `src-badge ${srcClass}`)]),
+      element('td', rec.action_id ?? '—'),
+      element('td', meta),
+      element('td', detail),
+    ]);
+  }));
+  table.append(thead, tbody);
+  $('decisions-list').replaceChildren(table);
+}
+
+$('mdl-protocol').onchange = updateProtocolPlaceholders;
+$('btn-reset-model').onclick = () => {
+  resetModelForm();
+  $('model-test-result').classList.add('hidden');
+};
+$('btn-refresh-models').onclick = () => void refreshModels().catch((e) => setNotice(`刷新模型列表失败：${e.message}`, true));
+$('btn-refresh-decisions').onclick = () => void refreshDecisions().catch((e) => setNotice(`刷新决策日志失败：${e.message}`, true));
+
+$('model-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const payload = readModelFormPayload();
+  const isEdit = Boolean($('mdl-id').value.trim());
+  try {
+    if (isEdit) {
+      await apiJson(`/api/v1/models/${encodeURIComponent(payload.id)}`, { method: 'PUT', body: payload });
+    } else {
+      await apiJson('/api/v1/models', { method: 'POST', body: payload });
+    }
+    await refreshModels();
+    resetModelForm();
+    setNotice(`模型配置「${payload.name}」已保存。`);
+  } catch (err) {
+    setNotice(`保存模型配置失败：${err.message}`, true);
+  }
+};
+
+$('btn-test-model').onclick = async () => {
+  const payload = readModelFormPayload();
+  if (!payload.base_url || !payload.model_id) {
+    setNotice('请先填写 Base URL 和 Model ID 后再测试模型。', true);
+    return;
+  }
+  if (!payload.name) payload.name = payload.model_id;
+  setNotice('正在向模型发送标准篮球决策测试请求...');
+  try {
+    const res = await apiJson('/api/v1/models/test', { body: payload });
+    renderModelTestResult(res);
+    setNotice(res.ok ? `模型连通性与结构化决策测试通过（${res.latency_ms} ms）。` : `模型测试失败：${res.error ?? ''}`, !res.ok);
+  } catch (err) {
+    setNotice(`模型测试请求失败：${err.message}`, true);
+  }
+};
+
 function showPanel(panel) {
   openMobilePanel(panel);
   if (panel === 'diag') void refreshHealth().catch((error) => setNotice(`读取系统状态失败：${error.message}`, true));
   if (panel === 'sims') void refreshSimList();
+  if (panel === 'models') void refreshModels().catch((error) => setNotice(`读取模型配置失败：${error.message}`, true));
+  if (panel === 'decisions') void refreshDecisions().catch((error) => setNotice(`读取决策日志失败：${error.message}`, true));
 }
 for (const button of document.querySelectorAll('.mnav-btn')) button.onclick = () => showPanel(button.dataset.panel);
 for (const button of document.querySelectorAll('.tab')) button.onclick = () => showPanel(button.dataset.tab.slice(4));
@@ -1202,6 +1471,8 @@ requestAnimationFrame(stepRaf);
 try {
   state.auth = await acquireToken('home');
   await loadCatalog();
+  updateProtocolPlaceholders();
+  void refreshModels().catch(() => {});
   setConnStatus('就绪');
   void refreshSimList();
 } catch (error) {

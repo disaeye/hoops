@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# Opt-in propagation for read-only baseline diagnostics; remains disabled by default.
 baseline-probe = ["hoops-core/baseline-probe"]
 
 [dependencies]

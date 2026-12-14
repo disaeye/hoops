@@ -253,3 +253,61 @@ fn wire_modules_re_export_the_domain_types_so_legacy_paths_resolve() {
     let _: hoops_core::config_ir::MatchInitSpecV2;
     let _: hoops_core::defense_plan::TeamDefensePlan;
 }
+
+#[test]
+fn guard1_game_state_and_checkpoint_do_not_implement_public_canonical_le_bytes() {
+    // Plan A: GameState and EngineCheckpointSnapshotV2 must only expose fallible
+    // validated serialization (`try_write_canonical_le` / `try_to_canonical_le_bytes`),
+    // never infallible `impl CanonicalLeBytes`.
+    let state_wire = fs::read_to_string(src_dir().join("wire_schema_v1/state.rs")).unwrap();
+    for forbidden in [
+        "impl CanonicalLeBytes for GameState",
+        "impl CanonicalLeBytes for EngineCheckpointSnapshotV2",
+    ] {
+        assert!(
+            !state_wire
+                .lines()
+                .any(|l| code_line(l) && l.contains(forbidden)),
+            "Guard 1 violated: found `{forbidden}` in wire_schema_v1/state.rs"
+        );
+    }
+}
+
+#[test]
+fn guard2_shot_lifecycle_and_pending_release_writes_stay_in_allowlist() {
+    const WRITE_ALLOWLIST: &[&str] = &[
+        "engine/mod.rs",
+        "engine/offense.rs",
+        "engine/rules_commit.rs",
+        "wire_schema_v1/state.rs",
+    ];
+    let mut files = Vec::new();
+    collect_rust_files(&src_dir(), &mut files);
+    let mut violations = String::new();
+    for path in files {
+        let r = rel(&path);
+        if r.ends_with("_probe.rs") || WRITE_ALLOWLIST.contains(&r.as_str()) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        for (i, line) in content.lines().enumerate() {
+            if !code_line(line) {
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed.contains(".shot_lifecycle =")
+                || trimmed.contains(".shot_lifecycle.")
+                    && trimmed.contains(" = ")
+                || trimmed.contains(".pending_release =")
+            {
+                violations.push_str(&format!("{}:{}: {}
+", r, i + 1, line));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Guard 2 violated: unauthorized write to shot_lifecycle/pending_release:
+{violations}"
+    );
+}
