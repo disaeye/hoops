@@ -213,6 +213,7 @@ struct HandlerEpvScoreContext<'a> {
     fake_gain: f64,
     switch_iso_drive_bonus: f64,
     switch_iso_shot_bonus: f64,
+    closeout_blowby: f64,
     shooter_snap: &'a CompiledPlayerSnapshot,
     def_snap: &'a CompiledPlayerSnapshot,
     epv_eval: &'a EpvEvaluator<'a>,
@@ -2920,7 +2921,26 @@ impl SimulationEngine {
         } else {
             0.0
         };
-        let c_geom = ((1.0 - min_def_d / 2.6).clamp(0.0, 1.0) + rim_help).clamp(0.0, 1.0);
+        let (base_primary_c, closeout_blowby) = if self.shot_kinematics.is_some()
+            && nearest_def_r != ROSTER_IDX_NONE
+        {
+            let nd = &self.state.players[usize::from(nearest_def_r)];
+            let assess = crate::resolve::assess_defender_contest_kinematics(
+                (nd.x_m, nd.y_m),
+                (nd.vx_m_s, nd.vy_m_s),
+                nd.facing_rad,
+                nd.z_m,
+                nd.vz_m_s,
+                (ox, oy),
+            );
+            (
+                (1.0 - min_def_d / 2.6).clamp(0.0, 1.0) * assess.contest_scale,
+                assess.closeout_blowby,
+            )
+        } else {
+            ((1.0 - min_def_d / 2.6).clamp(0.0, 1.0), 0.0)
+        };
+        let c_geom = (base_primary_c + rim_help).clamp(0.0, 1.0);
         let in_backcourt_phase = !self.state.ball_in_frontcourt || (ox * attack_dir) < 0.9;
 
         if let Some(pending) = self.state.ball.pending_release {
@@ -3421,6 +3441,7 @@ impl SimulationEngine {
                 fake_gain,
                 switch_iso_drive_bonus,
                 switch_iso_shot_bonus,
+                closeout_blowby,
                 shooter_snap,
                 def_snap,
                 epv_eval: &epv_eval,
@@ -4429,7 +4450,12 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
-                    dv + ctx.switch_iso_drive_bonus + paint_drive_boost
+                    let closeout_drive_boost = if !ctx.in_backcourt_phase && corridor <= 2 {
+                        0.26 * ctx.closeout_blowby
+                    } else {
+                        0.0
+                    };
+                    dv + ctx.switch_iso_drive_bonus + paint_drive_boost + closeout_drive_boost
                 }
                 CandidateAction::Pivot { .. } => {
                     ctx.epv_eval.epv_hold(0.004)
@@ -4485,6 +4511,7 @@ impl SimulationEngine {
                 CandidateAction::PumpFake => {
                     ctx.epv_eval.epv_hold(0.004) + 0.18 * ctx.c_geom - paint_passive_penalty
                         + ctx.fake_gain
+                        + 0.22 * ctx.closeout_blowby
                 }
             };
             let tendencies = &ctx.shooter_snap.tendencies;
@@ -5444,12 +5471,23 @@ impl SimulationEngine {
                 } else {
                     0.0
                 };
-            let pressure = shot_contest_3d(
+            let mut pressure = shot_contest_3d(
                 (ox - defender.x_m, oy - defender.y_m),
                 z0,
                 hand_z,
                 defender.facing_rad,
             );
+            if self.shot_kinematics.is_some() {
+                let assess = crate::resolve::assess_defender_contest_kinematics(
+                    (defender.x_m, defender.y_m),
+                    (defender.vx_m_s, defender.vy_m_s),
+                    defender.facing_rad,
+                    defender.z_m,
+                    defender.vz_m_s,
+                    (ox, oy),
+                );
+                pressure *= assess.contest_scale;
+            }
             let pressure = apply_badges_for_hook(
                 pressure,
                 if dist_rim <= 3.0 { 5 } else { 4 },

@@ -118,6 +118,78 @@ pub fn compute_imbalance_logit_pen(
     (raw * scale).clamp(0.0, cfg.max_imbalance_logit_pen)
 }
 
+/// Phase I: Defender kinematic state evaluated relative to the shooter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicContestAssessment {
+    /// Multiplier applied to base geometric contest (`0.40..=1.15`).
+    pub contest_scale: f64,
+    /// Hard closeout / airborne fly-by vulnerability (`0.0..=1.0`), used by
+    /// decision-side `Drive` and `PumpFake` to reward attacking closeout momentum.
+    pub closeout_blowby: f64,
+}
+
+/// Evaluates defender kinematics (facing orientation, closing/retreating velocity
+/// along the defender->shooter vector, and airborne/descending state) to distinguish
+/// stationary contests, back-turned defenders, hard closeouts, retreating defenders,
+/// and defenders who already bit on a fake.
+#[inline]
+pub fn assess_defender_contest_kinematics(
+    def_pos_xy: (f64, f64),
+    def_vel_xy: (f64, f64),
+    def_facing_rad: f64,
+    def_z_m: f64,
+    def_vz_m_s: f64,
+    shooter_pos_xy: (f64, f64),
+) -> DynamicContestAssessment {
+    let dsx = shooter_pos_xy.0 - def_pos_xy.0;
+    let dsy = shooter_pos_xy.1 - def_pos_xy.1;
+    let dist = libm::hypot(dsx, dsy);
+    if dist < 1.0e-6 {
+        return DynamicContestAssessment {
+            contest_scale: 1.0,
+            closeout_blowby: 0.0,
+        };
+    }
+    let ux = dsx / dist;
+    let uy = dsy / dist;
+    let angle_to_shooter = libm::atan2(dsy, dsx);
+    let facing_err = crate::physics::wrap_angle_pi(angle_to_shooter - def_facing_rad).abs();
+    let facing_scale = if facing_err > 1.2 {
+        let t = ((facing_err - 1.2) / (core::f64::consts::PI - 1.2)).clamp(0.0, 1.0);
+        1.0 - 0.35 * t
+    } else {
+        1.0
+    };
+
+    let v_toward = def_vel_xy.0 * ux + def_vel_xy.1 * uy;
+    let vel_scale = if v_toward < -1.2 {
+        (1.0 + 0.12 * (v_toward + 1.2)).clamp(0.75, 1.0)
+    } else if v_toward > 3.0 {
+        (1.0 + 0.04 * (v_toward - 3.0)).clamp(1.0, 1.12)
+    } else {
+        1.0
+    };
+
+    let (air_scale, air_blowby) = if def_z_m > 0.25 && def_vz_m_s < -0.2 {
+        (0.58, 0.55)
+    } else if def_z_m > 0.35 && dist > 1.6 {
+        (0.72, 0.45)
+    } else {
+        (1.0, 0.0)
+    };
+
+    let sprint_blowby = if dist <= 2.8 && v_toward > 2.8 {
+        ((v_toward - 2.8) / 3.0).clamp(0.0, 0.75)
+    } else {
+        0.0
+    };
+
+    DynamicContestAssessment {
+        contest_scale: (facing_scale * vel_scale * air_scale).clamp(0.40, 1.15),
+        closeout_blowby: sprint_blowby.max(air_blowby).clamp(0.0, 1.0),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ShotOutcomeProbs {
     pub p_blk_tov: f64,
