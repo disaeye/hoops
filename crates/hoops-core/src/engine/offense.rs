@@ -250,6 +250,39 @@ struct HandlerExecutionContext {
     shooter_speed_attr: f64,
 }
 
+/// 10-bit compact bitmask over the `C(5, 2) = 10` unordered offensive teammate pairs `(i, j)`.
+/// Used to exempt intentional close-quarters actions (ball screens, DHOs, off-ball screens)
+/// from soft teammate separation without disabling physical CCD collision resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ActiveTeammatePairs(pub u16);
+
+impl ActiveTeammatePairs {
+    pub const EMPTY: Self = Self(0);
+
+    #[inline]
+    fn bit(a: usize, b: usize) -> u16 {
+        if a >= 5 || b >= 5 || a == b {
+            return 0;
+        }
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        // Row offsets for lo = 0..4: 0, 4, 7, 9
+        const ROW_OFFSET: [usize; 4] = [0, 4, 7, 9];
+        let idx = ROW_OFFSET[lo] + (hi - lo - 1);
+        1u16 << idx
+    }
+
+    #[inline]
+    pub fn insert(&mut self, a: usize, b: usize) {
+        self.0 |= Self::bit(a, b);
+    }
+
+    #[inline]
+    pub fn contains(&self, a: usize, b: usize) -> bool {
+        let b_mask = Self::bit(a, b);
+        b_mask != 0 && (self.0 & b_mask) != 0
+    }
+}
+
 /// 进攻目标间距（米）：普通队友目标之间至少保持该距离
 const OFF_TARGET_MIN_SEP_M: f64 = 2.5;
 /// 掩护 / 递手参与者在目标层面的最小间距（持球人借掩护时仍留在分离半径之外）
@@ -1596,7 +1629,8 @@ impl SimulationEngine {
     }
 
     /// 进攻球员速度级分离：对当前距离或 0.5 s 预测最近距离小于 2.0 m 的队友对施加分离速度。
-    /// 接球者保留来球落点；掩护者与紧急退三秒球员不让路；持球人只对设掩护者/退区者让路。
+    /// 接球者保留来球落点；掩护者与紧急退三秒球员不让路；持球人只对设掩护者/退区者让路；
+    /// `exempt_pairs` 中的主动配合队友对（挡拆、手递手、无球掩护）豁免软排斥。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enforce_offensive_separation(
         &mut self,
@@ -1605,6 +1639,7 @@ impl SimulationEngine {
         receiver_pos: Option<usize>,
         holding_screen: &[bool; 5],
         must_exit_paint: &[bool; 5],
+        exempt_pairs: ActiveTeammatePairs,
         caps: &[f64; 5],
         navigation: &[NavigationVelocity; 5],
         actors: &mut [CcdActor],
@@ -1630,7 +1665,7 @@ impl SimulationEngine {
                     continue;
                 }
                 for j in (i + 1)..5 {
-                    if !active[j] {
+                    if !active[j] || exempt_pairs.contains(i, j) {
                         continue;
                     }
                     let (hold_i, hold_j) = (

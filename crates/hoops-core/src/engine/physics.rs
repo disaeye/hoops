@@ -1016,6 +1016,7 @@ impl SimulationEngine {
             None,
             &[false; 5],
             &[false; 5],
+            super::offense::ActiveTeammatePairs::EMPTY,
             &off_caps,
             &off_navigation,
             &mut actors[..actor_count],

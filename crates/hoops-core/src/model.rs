@@ -13,10 +13,39 @@ pub const SUB_DS_UNITS: u32 = 10_000;
 pub struct CcdSubSegment {
     pub tau_start: f64,
     pub tau_end: f64,
+    pub start_positions: [(f64, f64); 10],
     pub positions: [(f64, f64); 10],
     pub velocities: [(f64, f64); 10],
     pub radii: [f64; 10],
     pub active_mask: u16,
+}
+
+impl CcdSubSegment {
+    /// Analytic minimum Euclidean distance `d_min(tau*)` between two active slots over
+    /// `[tau_start, tau_end]` using linear motion between `start_positions` and `positions`.
+    pub fn analytic_pair_min_distance(&self, slot_a: usize, slot_b: usize) -> Option<f64> {
+        if slot_a >= 10 || slot_b >= 10 || slot_a == slot_b {
+            return None;
+        }
+        let bit_a = 1u16 << slot_a;
+        let bit_b = 1u16 << slot_b;
+        if (self.active_mask & bit_a) == 0 || (self.active_mask & bit_b) == 0 {
+            return None;
+        }
+        let p0x = self.start_positions[slot_b].0 - self.start_positions[slot_a].0;
+        let p0y = self.start_positions[slot_b].1 - self.start_positions[slot_a].1;
+        let p1x = self.positions[slot_b].0 - self.positions[slot_a].0;
+        let p1y = self.positions[slot_b].1 - self.positions[slot_a].1;
+        let dx = p1x - p0x;
+        let dy = p1y - p0y;
+        let dd = dx * dx + dy * dy;
+        let s_star = if dd > 1.0e-12 {
+            (-(p0x * dx + p0y * dy) / dd).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(libm::hypot(p0x + s_star * dx, p0y + s_star * dy))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

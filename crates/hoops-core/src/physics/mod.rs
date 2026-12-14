@@ -868,8 +868,19 @@ fn pair_toi(a: &CcdActor, b: &CcdActor) -> f64 {
     }
 }
 
+fn capture_actor_positions(actors: &[CcdActor]) -> [(f64, f64); 10] {
+    let mut out = [(0.0, 0.0); 10];
+    for a in actors {
+        if a.slot < 10 {
+            out[a.slot] = (a.x, a.y);
+        }
+    }
+    out
+}
+
 fn record_sub_segment(
     audit: &mut AuditGroundTruthRecord,
+    start_positions: [(f64, f64); 10],
     actors: &[CcdActor],
     tau_start: f64,
     tau_end: f64,
@@ -889,6 +900,7 @@ fn record_sub_segment(
     audit.ccd_sub_segments.push(CcdSubSegment {
         tau_start,
         tau_end,
+        start_positions,
         positions,
         velocities,
         radii,
@@ -948,6 +960,11 @@ pub fn run_swept_ccd_step(
             }
         }
         if tau_min > t_rem {
+            let start_pos = if hooks.capture_sub_segments {
+                capture_actor_positions(actors)
+            } else {
+                [(0.0, 0.0); 10]
+            };
             for a in actors.iter_mut() {
                 a.x += a.vx * t_rem;
                 a.y += a.vy * t_rem;
@@ -956,13 +973,18 @@ pub fn run_swept_ccd_step(
                 a.y = cy;
             }
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, dt_s);
+                record_sub_segment(audit, start_pos, actors, tau_prev, dt_s);
             }
             t_rem = 0.0;
             break;
         }
 
         if tau_min > 0.0 {
+            let start_pos = if hooks.capture_sub_segments {
+                capture_actor_positions(actors)
+            } else {
+                [(0.0, 0.0); 10]
+            };
             for a in actors.iter_mut() {
                 a.x += a.vx * tau_min;
                 a.y += a.vy * tau_min;
@@ -972,7 +994,7 @@ pub fn run_swept_ccd_step(
             }
             let tau_next = tau_prev + tau_min;
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, tau_next);
+                record_sub_segment(audit, start_pos, actors, tau_prev, tau_next);
             }
             tau_prev = tau_next;
             t_rem -= tau_min;
@@ -1088,6 +1110,11 @@ pub fn run_swept_ccd_step(
                 0.0
             };
             if tau_step > 0.0 {
+                let start_pos = if hooks.capture_sub_segments {
+                    capture_actor_positions(actors)
+                } else {
+                    [(0.0, 0.0); 10]
+                };
                 for a in actors.iter_mut() {
                     a.x += a.vx * tau_step;
                     a.y += a.vy * tau_step;
@@ -1097,7 +1124,7 @@ pub fn run_swept_ccd_step(
                 }
                 let next_t = tau_prev + tau_step;
                 if hooks.capture_sub_segments {
-                    record_sub_segment(audit, actors, tau_prev, next_t);
+                    record_sub_segment(audit, start_pos, actors, tau_prev, next_t);
                 }
                 tau_prev = next_t;
                 t_rem -= tau_step;
@@ -1118,6 +1145,11 @@ pub fn run_swept_ccd_step(
                     }
                 }
             }
+            let start_pos = if hooks.capture_sub_segments {
+                capture_actor_positions(actors)
+            } else {
+                [(0.0, 0.0); 10]
+            };
             for (i, a) in actors.iter_mut().enumerate().take(n) {
                 if locked[i] {
                     continue;
@@ -1133,7 +1165,7 @@ pub fn run_swept_ccd_step(
             project_joint_depenetration(actors, tick, hooks, audit);
             clamp_near_contact_and_wall_velocities(actors, closing_speed);
             if hooks.capture_sub_segments {
-                record_sub_segment(audit, actors, tau_prev, dt_s);
+                record_sub_segment(audit, start_pos, actors, tau_prev, dt_s);
             }
         }
     }

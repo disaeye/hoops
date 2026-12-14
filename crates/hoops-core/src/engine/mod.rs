@@ -8133,12 +8133,32 @@ impl SimulationEngine {
                 (batch.actors[i].vx, batch.actors[i].vy)
             }
         });
+        let mut exempt_pairs = offense::ActiveTeammatePairs::EMPTY;
+        if self.shot_kinematics.is_some() {
+            if let Some((scr, usr)) = active_ball_screen {
+                exempt_pairs.insert(scr, usr);
+            }
+            if let Some((scr, tgt)) = screens.nearby_screen {
+                exempt_pairs.insert(scr, tgt);
+            }
+            for obs in &offball_screens_buf[..offball_screen_count] {
+                exempt_pairs.insert(obs.screener_pos, obs.cutter_pos);
+            }
+            if let Some(hp) = handler_pos_opt {
+                for (p_pos, &is_dho) in is_screen_or_dho.iter().enumerate() {
+                    if is_dho && p_pos != hp {
+                        exempt_pairs.insert(hp, p_pos);
+                    }
+                }
+            }
+        }
         self.enforce_offensive_separation(
             off_idx,
             handler_pos_opt,
             receiver_pos,
             &batch.off_holding_screen,
             &kinematic_plans.must_exit_paint,
+            exempt_pairs,
             &batch.off_caps,
             &batch.off_navigation,
             &mut batch.actors[..batch.actor_count],
