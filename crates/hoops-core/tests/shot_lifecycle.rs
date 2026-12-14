@@ -248,7 +248,7 @@ fn standalone_game_state_and_v2_checkpoint_roundtrip_with_shl1_extension() {
                 takeoff_at_tick: Some(55),
                 release_at_tick: Some(57),
                 takeoff_snapshot: None,
-    }
+            }
         } else {
             ShotLifecycleState::default()
         };
@@ -354,7 +354,10 @@ fn legacy_v2_mid_windup_checkpoint_preserves_countdown_and_foul_semantics() {
     });
     engine.state.shot_lifecycle = ShotLifecycleState::default();
 
-    let bytes = engine.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
+    let bytes = engine
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode");
     assert!(
         find_subslice(&bytes, SHOT_LIFECYCLE_TAG).is_none(),
         "historical mid-windup V2 checkpoint has no SHL1 tail"
@@ -456,7 +459,8 @@ fn legacy_v2_mid_windup_checkpoint_preserves_countdown_and_foul_semantics() {
 
         let cp_bytes = foul_eng
             .capture_checkpoint_snapshot()
-            .try_to_canonical_le_bytes().expect("encode");
+            .try_to_canonical_le_bytes()
+            .expect("encode");
         assert!(find_subslice(&cp_bytes, SHOT_LIFECYCLE_TAG).is_none());
         let decoded_cp = EngineCheckpointSnapshotV2::decode_compat(&cp_bytes).unwrap();
         let mut foul_sink = VecSimSink::default();
@@ -529,7 +533,7 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 takeoff_at_tick: Some(101),
                 release_at_tick: Some(101),
                 takeoff_snapshot: None,
-    }
+            }
         );
         let p = &engine.state.players[shooter];
         assert_eq!(p.shot_windup_ticks, 1);
@@ -586,7 +590,7 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 takeoff_at_tick: Some(102),
                 release_at_tick: Some(102),
                 takeoff_snapshot: None,
-    }
+            }
         );
         assert_eq!(
             engine.state.players[shooter].footwork.dribble_status,
@@ -651,7 +655,7 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 takeoff_at_tick: Some(102),
                 release_at_tick: Some(103),
                 takeoff_snapshot: None,
-    }
+            }
         );
         assert!(
             !engine.state.players[shooter]
@@ -717,7 +721,7 @@ fn shot_lifecycle_windup_boundaries_0_1_2_3_and_footwork_orthogonality() {
                 takeoff_at_tick: None,
                 release_at_tick: Some(102),
                 takeoff_snapshot: None,
-    }
+            }
         );
     }
 }
@@ -800,7 +804,7 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             takeoff_at_tick: Some(102),
             release_at_tick: Some(103),
             takeoff_snapshot: None,
-    };
+        };
 
         let status = engine.step(&mut sink);
         assert!(matches!(
@@ -862,7 +866,7 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             takeoff_at_tick: Some(102),
             release_at_tick: Some(103),
             takeoff_snapshot: None,
-    };
+        };
 
         assert!(matches!(
             engine.step(&mut sink),
@@ -905,7 +909,7 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             takeoff_at_tick: Some(102),
             release_at_tick: Some(103),
             takeoff_snapshot: None,
-    };
+        };
 
         let status = engine.step(&mut sink);
         assert!(matches!(status, StepStatus::AwaitingPostWhistle { .. }));
@@ -947,7 +951,7 @@ fn ground_prep_ball_is_held_at_chest_height_until_air_rise() {
             takeoff_at_tick: Some(99),
             release_at_tick: Some(102),
             takeoff_snapshot: None,
-    };
+        };
 
         let status = engine.step(&mut sink);
         assert!(matches!(status, StepStatus::AwaitingPostWhistle { .. }));
@@ -987,7 +991,10 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
     assert_eq!(live.state.players[shooter].z_m, 0.0);
 
     // Capture and restore a real V2 checkpoint during GroundPrep.
-    let gp_bytes = live.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
+    let gp_bytes = live
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode");
     assert!(find_subslice(&gp_bytes, SHOT_LIFECYCLE_TAG).is_some());
     let gp_cp = EngineCheckpointSnapshotV2::decode_compat(&gp_bytes).unwrap();
     assert_eq!(gp_cp.state.shot_lifecycle.phase, ShotPhase::GroundPrep);
@@ -1029,7 +1036,10 @@ fn real_checkpoint_restore_in_ground_prep_and_air_rise_matches_uninterrupted_run
     assert_eq!(from_gp_sink.events, live_sink.events[live_ev_before_102..]);
 
     // Capture and restore a real V2 checkpoint during AirRise (after tick 102).
-    let air_bytes = live.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
+    let air_bytes = live
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode");
     assert!(find_subslice(&air_bytes, SHOT_LIFECYCLE_TAG).is_some());
     let air_cp = EngineCheckpointSnapshotV2::decode_compat(&air_bytes).unwrap();
     assert_eq!(air_cp.state.shot_lifecycle.phase, ShotPhase::AirRise);
@@ -1121,7 +1131,8 @@ fn shl2_round_trips_and_rejects_invalid_invariants() {
         .expect("valid SHL2 state encodes");
     assert!(find_subslice(&state_bytes, SHOT_LIFECYCLE_V2_TAG).is_some());
     assert!(find_subslice(&state_bytes, SHOT_LIFECYCLE_TAG).is_none());
-    let decoded_state = GameState::from_canonical_le_bytes(&state_bytes).expect("decode SHL2 state");
+    let decoded_state =
+        GameState::from_canonical_le_bytes(&state_bytes).expect("decode SHL2 state");
     assert_eq!(decoded_state.shot_lifecycle, engine.state.shot_lifecycle);
 
     let cp = engine.capture_checkpoint_snapshot();
@@ -1291,7 +1302,12 @@ fn shl2_payload_bytes_matching_tag_magic_do_not_trigger_false_duplicate_rejectio
     let decoded = EngineCheckpointSnapshotV2::decode_compat(&bytes)
         .expect("structured parser must not falsely reject payload bytes matching SHL1");
     assert_eq!(
-        decoded.state.shot_lifecycle.takeoff_snapshot.unwrap().takeoff_tick,
+        decoded
+            .state
+            .shot_lifecycle
+            .takeoff_snapshot
+            .unwrap()
+            .takeoff_tick,
         tag_as_u32
     );
 }
@@ -1388,7 +1404,8 @@ fn ground_prep_kinematics_zero_drift_when_none_and_brakes_when_enabled() {
         "18.0 m/s^2 over 0.1s from 4.5 m/s must yield exact 2.7 m/s (unclamped by separation), got {spd_some:.6}"
     );
     assert!(
-        (eng_some.state.players[shooter].facing_rad - (core::f64::consts::FRAC_PI_2 - 1.2)).abs() < 1e-6,
+        (eng_some.state.players[shooter].facing_rad - (core::f64::consts::FRAC_PI_2 - 1.2)).abs()
+            < 1e-6,
         "12.0 rad/s yaw rate over 0.1s must rotate facing by 1.2 rad toward rim, got {}",
         eng_some.state.players[shooter].facing_rad
     );
@@ -1446,13 +1463,15 @@ fn phase_d_captures_takeoff_snapshot_and_applies_imbalance_penalty_with_floater_
         .try_to_canonical_le_bytes()
         .expect("SHL2 checkpoint encodes");
     let decoded = EngineCheckpointSnapshotV2::decode_compat(&cp_bytes).expect("SHL2 decodes");
-    assert_eq!(decoded.state.shot_lifecycle.takeoff_snapshot, Some(captured));
+    assert_eq!(
+        decoded.state.shot_lifecycle.takeoff_snapshot,
+        Some(captured)
+    );
 
     // Tick 103 -> release clears shot_lifecycle cleanly
     let _ = eng.step(&mut sink);
     assert_eq!(eng.state.shot_lifecycle, ShotLifecycleState::default());
 }
-
 
 #[test]
 fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
@@ -1471,13 +1490,7 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
     let valid_osh = OffballSpacingHysteresis {
         possession_id: 42,
         active_mask: 0b00101,
-        target_xy_m: [
-            [4.5, -3.2],
-            [0.0, 0.0],
-            [6.1, 2.4],
-            [0.0, 0.0],
-            [0.0, 0.0],
-        ],
+        target_xy_m: [[4.5, -3.2], [0.0, 0.0], [6.1, 2.4], [0.0, 0.0], [0.0, 0.0]],
         hold_ticks: [3, 0, 1, 0, 0],
     };
     let valid_srp = ScreenReadPersistence {
@@ -1493,7 +1506,10 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         .expect("valid OSH1 + SRP1 GameState must serialize");
     let gs_rt = hoops_core::state::GameState::from_canonical_le_bytes(&gs_bytes)
         .expect("valid OSH1 + SRP1 GameState must round-trip");
-    assert_eq!(gs_rt.offball_spacing_hysteresis.as_deref(), Some(&valid_osh));
+    assert_eq!(
+        gs_rt.offball_spacing_hysteresis.as_deref(),
+        Some(&valid_osh)
+    );
     assert_eq!(gs_rt.screen_read_persistence, Some(valid_srp));
 
     let snap = EngineCheckpointSnapshotV2 {
@@ -1507,7 +1523,10 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         .expect("valid OSH1 + SRP1 snapshot must serialize");
     let snap_rt = EngineCheckpointSnapshotV2::decode_compat(&snap_bytes)
         .expect("valid OSH1 + SRP1 snapshot must decode via decode_compat");
-    assert_eq!(snap_rt.state.offball_spacing_hysteresis.as_deref(), Some(&valid_osh));
+    assert_eq!(
+        snap_rt.state.offball_spacing_hysteresis.as_deref(),
+        Some(&valid_osh)
+    );
     assert_eq!(snap_rt.state.screen_read_persistence, Some(valid_srp));
 
     // Verify partial tag prefixes b"OS" and b"SR" short-circuit V1 fallback (Case B).
@@ -1652,13 +1671,24 @@ fn phase_fg_live_simulation_barrier_and_zero_drift() {
             .expect("every live tick must satisfy all extension invariants");
         let rt = hoops_core::state::GameState::from_canonical_le_bytes(&bytes)
             .expect("every live tick must round-trip cleanly");
-        assert_eq!(rt.offball_spacing_hysteresis, eng_skc.state.offball_spacing_hysteresis);
-        assert_eq!(rt.screen_read_persistence, eng_skc.state.screen_read_persistence);
+        assert_eq!(
+            rt.offball_spacing_hysteresis,
+            eng_skc.state.offball_spacing_hysteresis
+        );
+        assert_eq!(
+            rt.screen_read_persistence,
+            eng_skc.state.screen_read_persistence
+        );
     }
-    assert!(saw_osh1, "expected OSH1 to activate during 400-tick live sim");
-    assert!(saw_deadball_clear, "expected at least one non-LiveBall tick verifying exit barrier");
+    assert!(
+        saw_osh1,
+        "expected OSH1 to activate during 400-tick live sim"
+    );
+    assert!(
+        saw_deadball_clear,
+        "expected at least one non-LiveBall tick verifying exit barrier"
+    );
 }
-
 
 #[test]
 #[ignore = "Phase H deterministic A/B diagnostic across seeds [33, 34, 35]"]
@@ -1735,7 +1765,10 @@ fn phase_h_ab_verification_seeds_33_34_35() {
             }
             results.push((fga, fgm, tpa, tpm, shl2_ticks, osh1_ticks, srp1_ticks));
         }
-        assert!(results[1].4 > 0, "seed={seed} expected SHL2 takeoff snapshots");
+        assert!(
+            results[1].4 > 0,
+            "seed={seed} expected SHL2 takeoff snapshots"
+        );
         assert!(results[1].5 > 0, "seed={seed} expected OSH1 ticks");
     }
 }

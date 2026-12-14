@@ -294,12 +294,16 @@ fn guard2_shot_lifecycle_and_pending_release_writes_stay_in_allowlist() {
             }
             let trimmed = line.trim();
             if trimmed.contains(".shot_lifecycle =")
-                || trimmed.contains(".shot_lifecycle.")
-                    && trimmed.contains(" = ")
+                || trimmed.contains(".shot_lifecycle.") && trimmed.contains(" = ")
                 || trimmed.contains(".pending_release =")
             {
-                violations.push_str(&format!("{}:{}: {}
-", r, i + 1, line));
+                violations.push_str(&format!(
+                    "{}:{}: {}
+",
+                    r,
+                    i + 1,
+                    line
+                ));
             }
         }
     }
@@ -421,7 +425,10 @@ fn guard6_model_observation_strips_internal_heuristic_scores() {
     };
     let sanitized = input.sanitized_for_model();
     assert!(
-        sanitized.legal_actions.iter().all(|a| a.code_score.is_none()),
+        sanitized
+            .legal_actions
+            .iter()
+            .all(|a| a.code_score.is_none()),
         "Guard 6 violated: sanitized_for_model() leaked internal code_score"
     );
 }
@@ -448,7 +455,11 @@ fn guard7_decision_kind_exhaustive_roundtrip_and_router_isolation() {
         );
 
         let mut router = DecisionRouter::default();
-        let custom = Arc::new(CodeDecisionProvider::new(format!("custom_{name}"), 0.0, true));
+        let custom = Arc::new(CodeDecisionProvider::new(
+            format!("custom_{name}"),
+            0.0,
+            true,
+        ));
         router.set_scoped_provider(TeamSide::Home, kind, custom);
         assert!(router.has_custom_provider(TeamSide::Home, kind));
         assert!(!router.has_custom_provider(TeamSide::Away, kind));
