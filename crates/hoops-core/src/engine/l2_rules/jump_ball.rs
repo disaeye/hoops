@@ -81,7 +81,9 @@ impl SimulationEngine {
                         |_| Some(Jump),
                         |_| true,
                     );
-                    if self.accept_policy::<execution_hooks::JumpTiming>(side, proposal) != Some(Jump) {
+                    if self.accept_policy::<execution_hooks::JumpTiming>(side, proposal)
+                        != Some(Jump)
+                    {
                         continue;
                     }
                     let p = &mut self.state.players[usize::from(r)];
@@ -222,7 +224,8 @@ impl SimulationEngine {
             let fixed = self.state.team_states[side]
                 .active_lineup_slots
                 .map(|r| r == ROSTER_IDX_NONE || jb.is_some_and(|j| j.jumpers[side] == r));
-            let indices = self.set_piece_alignment(side, execution_hooks::AlignmentCue::JumpBall, fixed);
+            let indices =
+                self.set_piece_alignment(side, execution_hooks::AlignmentCue::JumpBall, fixed);
             let default: [[f64; 2]; 5] = out[side * 5..side * 5 + 5].try_into().unwrap();
             for (slot, target) in indices.into_iter().enumerate() {
                 out[side * 5 + slot] = default[usize::from(target)];

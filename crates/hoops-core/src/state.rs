@@ -1011,7 +1011,6 @@ impl ShotLifecycleState {
     }
 }
 
-
 /// Phase F (`OSH1`): Authoritative per-possession off-ball spacing target hysteresis.
 /// Stabilizes off-ball spacing target jitter during `LiveBall` when `shot_kinematics` is enabled.
 /// Cleared deterministically outside `LiveBall` or on possession change by `run_stage8`.

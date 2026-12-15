@@ -44,10 +44,13 @@ fn spec_for(scheme: &str) -> MatchInitSpecV2 {
 fn policies(seen: CoordinationSeen) -> MatchPolicies {
     let mut registry = execution_hooks::PolicyRegistry::default();
     registry
-        .register::<execution_hooks::CoordinateDefense, _>("record_coordination", move |request, _| {
-            seen.lock().unwrap().push(*request.observation);
-            Ok(None)
-        })
+        .register::<execution_hooks::CoordinateDefense, _>(
+            "record_coordination",
+            move |request, _| {
+                seen.lock().unwrap().push(*request.observation);
+                Ok(None)
+            },
+        )
         .unwrap();
     let mut policies = MatchPolicies::new(registry);
     policies

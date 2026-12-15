@@ -100,7 +100,10 @@ pub(in crate::engine) struct CcdActorBatch {
 }
 
 impl SimulationEngine {
-    pub(in crate::engine) fn resolve_kinematic_screens(&mut self, ctx: &KinematicScreenContext<'_>) -> ResolvedScreens {
+    pub(in crate::engine) fn resolve_kinematic_screens(
+        &mut self,
+        ctx: &KinematicScreenContext<'_>,
+    ) -> ResolvedScreens {
         let &KinematicScreenContext {
             off_idx,
             in_frontcourt,
@@ -203,7 +206,9 @@ impl SimulationEngine {
                     })
                 }),
             };
-            let policy = self.policies.at::<execution_hooks::AssignScreens>(team.side);
+            let policy = self
+                .policies
+                .at::<execution_hooks::AssignScreens>(team.side);
             let proposed = execution_hooks::decide_without_rng(
                 policy,
                 &observation,
@@ -265,7 +270,10 @@ impl SimulationEngine {
         }
     }
 
-    pub(in crate::engine) fn compute_kinematic_plans(&mut self, ctx: KinematicPlanContext<'_>) -> KinematicPlans {
+    pub(in crate::engine) fn compute_kinematic_plans(
+        &mut self,
+        ctx: KinematicPlanContext<'_>,
+    ) -> KinematicPlans {
         let KinematicPlanContext {
             off_idx,
             def_idx,
@@ -398,7 +406,8 @@ impl SimulationEngine {
                                         && choice.action.is_none_or(|action| match action {
                                             PlayerActionState::Idle
                                             | PlayerActionState::Jog
-                                            | PlayerActionState::Sprint => true,
+                                            | PlayerActionState::Sprint
+                                            | PlayerActionState::PostBackdown => true,
                                             PlayerActionState::SetScreen => {
                                                 !point_is_handler
                                                     && (active_ball_screen
@@ -418,10 +427,11 @@ impl SimulationEngine {
                                         })
                                 };
                             let target = if is_handler {
-                                let policy = self.policies.at_player::<execution_hooks::OnBallMovement>(
-                                    observation,
-                                    self.player_policy_slot(observation.roster),
-                                );
+                                let policy =
+                                    self.policies.at_player::<execution_hooks::OnBallMovement>(
+                                        observation,
+                                        self.player_policy_slot(observation.roster),
+                                    );
                                 let result = execution_hooks::decide_without_rng(
                                     policy,
                                     &observation,
@@ -431,7 +441,8 @@ impl SimulationEngine {
                                         let target = legacy_target();
                                         handoff_error = target.handoff_error;
                                         let mut choice = to_choice(target);
-                                        let (cx, cy) = bounds.clamp(choice.target_m[0], choice.target_m[1]);
+                                        let (cx, cy) =
+                                            bounds.clamp(choice.target_m[0], choice.target_m[1]);
                                         choice.target_m = [cx, cy];
                                         choice.tempo = choice.tempo.clamp(0.0, 1.05);
                                         Some(choice)
@@ -445,10 +456,11 @@ impl SimulationEngine {
                                     result,
                                 )
                             } else {
-                                let policy = self.policies.at_player::<execution_hooks::OffBallTarget>(
-                                    observation,
-                                    self.player_policy_slot(observation.roster),
-                                );
+                                let policy =
+                                    self.policies.at_player::<execution_hooks::OffBallTarget>(
+                                        observation,
+                                        self.player_policy_slot(observation.roster),
+                                    );
                                 let result = execution_hooks::decide_without_rng(
                                     policy,
                                     &observation,
@@ -458,7 +470,8 @@ impl SimulationEngine {
                                         let target = legacy_target();
                                         handoff_error = target.handoff_error;
                                         let mut choice = to_choice(target);
-                                        let (cx, cy) = bounds.clamp(choice.target_m[0], choice.target_m[1]);
+                                        let (cx, cy) =
+                                            bounds.clamp(choice.target_m[0], choice.target_m[1]);
                                         choice.target_m = [cx, cy];
                                         choice.tempo = choice.tempo.clamp(0.0, 1.05);
                                         Some(choice)
@@ -599,6 +612,7 @@ impl SimulationEngine {
                                             | PlayerActionState::Sprint
                                             | PlayerActionState::DefSlide
                                             | PlayerActionState::Closeout
+                                            | PlayerActionState::NavScreen
                                     )
                                 })
                         },
@@ -629,7 +643,28 @@ impl SimulationEngine {
                 if is_off {
                     plans[slot_idx] = Some(plan);
                 } else {
-                    let (plan, exit) = self.paint_tap_out_override(def_idx, r, in_frontcourt, plan);
+                    // Consume L3 DefensiveDecision intent target into L1 defender kinematics
+                    // BEFORE `paint_tap_out_override` so the 3-second lane tap-out safety
+                    // constraint always has final authority over the blended target.
+                    let mut blended_plan = plan;
+                    let def_paint_caution = self.ruleset.clocks.defensive_3sec_enabled
+                        && r != crate::ROSTER_IDX_NONE
+                        && self.state.players[usize::from(r)].paint_timer_ds >= 10;
+                    if in_frontcourt
+                        && r != crate::ROSTER_IDX_NONE
+                        && !def_paint_caution
+                        && blended_plan.2 != Some(PlayerActionState::NavScreen)
+                    {
+                        if let Some([dx_i, dy_i]) = self.defense_intent_target_xy(def_idx, r) {
+                            let w_l3 = if blended_plan.4 { 0.40 } else { 0.55 };
+                            let w_l1 = 1.0 - w_l3;
+                            blended_plan.0 =
+                                (blended_plan.0 * w_l1 + dx_i * w_l3).clamp(-13.8, 13.8);
+                            blended_plan.1 = (blended_plan.1 * w_l1 + dy_i * w_l3).clamp(-7.2, 7.2);
+                        }
+                    }
+                    let (plan, exit) =
+                        self.paint_tap_out_override(def_idx, r, in_frontcourt, blended_plan);
                     plans[slot_idx] = Some(plan);
                     immediate_lane_exit[slot_idx] = exit;
                 }
@@ -643,7 +678,10 @@ impl SimulationEngine {
         }
     }
 
-    pub(in crate::engine) fn build_ccd_actors(&mut self, ctx: CcdBuildContext<'_>) -> CcdActorBatch {
+    pub(in crate::engine) fn build_ccd_actors(
+        &mut self,
+        ctx: CcdBuildContext<'_>,
+    ) -> CcdActorBatch {
         let CcdBuildContext {
             off_idx,
             def_idx,
@@ -698,20 +736,26 @@ impl SimulationEngine {
                     && self.uses_strict_offball(off_idx, r);
                 let mut eff_tx = tx;
                 let mut eff_ty = ty;
-                // Consume L3 DefensiveDecision intent target into L1 defender kinematics
-                // (preserving safety overrides for 3-second lane exit and screen navigation).
-                if !is_off
-                    && in_frontcourt
-                    && r != crate::ROSTER_IDX_NONE
-                    && !immediate_lane_exit[slot_idx]
-                    && desired_action != Some(PlayerActionState::NavScreen)
-                {
-                    if let Some([dx_i, dy_i]) = self.defense_intent_target_xy(def_idx, r) {
-                        let w_l3 = if is_on_ball_def_slot { 0.40 } else { 0.55 };
-                        let w_l1 = 1.0 - w_l3;
-                        eff_tx = (eff_tx * w_l1 + dx_i * w_l3).clamp(-13.8, 13.8);
-                        eff_ty = (eff_ty * w_l1 + dy_i * w_l3).clamp(-7.2, 7.2);
-                    }
+                let mut eff_speed_scale = speed_scale;
+                let mut lane_exit_override = immediate_lane_exit[slot_idx];
+                // Final defensive 3-second lane tap-out safety barrier right before steering.
+                if !is_off && in_frontcourt && r != crate::ROSTER_IDX_NONE {
+                    let ((ox, oy, _, ospd, _), exit) = self.paint_tap_out_override(
+                        def_idx,
+                        r,
+                        in_frontcourt,
+                        (
+                            eff_tx,
+                            eff_ty,
+                            desired_action,
+                            eff_speed_scale,
+                            is_on_ball_def_slot,
+                        ),
+                    );
+                    eff_tx = ox;
+                    eff_ty = oy;
+                    eff_speed_scale = ospd;
+                    lane_exit_override = lane_exit_override || exit;
                 }
                 let base_tx = eff_tx;
                 let base_ty = eff_ty;
@@ -725,8 +769,11 @@ impl SimulationEngine {
                         let is_xout = self.state.xout_rotator_slot[def_idx]
                             == CourtSlot::try_from_raw(slot_idx as u8)
                             && self.state.xout_timer_ds[def_idx] > 0;
+                        let urgent_lane_exit = self.ruleset.clocks.defensive_3sec_enabled
+                            && p.paint_timer_ds >= Self::DEF_3S_TAP_OUT_DS;
                         if is_xout
-                            || immediate_lane_exit[slot_idx]
+                            || lane_exit_override
+                            || urgent_lane_exit
                             || desired_action == Some(PlayerActionState::NavScreen)
                             || !p.help_target_valid
                         {
@@ -769,7 +816,6 @@ impl SimulationEngine {
                     }
                 }
 
-                let mut eff_speed_scale = speed_scale;
                 if is_off
                     && !is_handler
                     && receiver_pos != Some(p_pos)
@@ -910,9 +956,12 @@ impl SimulationEngine {
                 if hold_plant || is_grounded_shot_prep {
                     self.transient_target_xy[slot_idx] = (p.x_m, p.y_m);
                 }
-                let use_skc_ground_prep =
-                    is_grounded_shot_prep && self.shot_kinematics.is_some();
-                if let Some(skc) = self.shot_kinematics.as_ref().filter(|_| use_skc_ground_prep) {
+                let use_skc_ground_prep = is_grounded_shot_prep && self.shot_kinematics.is_some();
+                if let Some(skc) = self
+                    .shot_kinematics
+                    .as_ref()
+                    .filter(|_| use_skc_ground_prep)
+                {
                     let pos_xy = (p.x_m, p.y_m);
                     crate::physics::step_ground_prep_kinematics(
                         &mut p.vx_m_s,

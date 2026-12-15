@@ -1445,7 +1445,9 @@ impl<'a> EpvEvaluator<'a> {
         imbalance_logit_pen: f64,
     ) -> ShotEvalInputs {
         let zone = self.geom.shot_zone(ctx.x_m, ctx.y_m, self.attack_dir);
-        let is_three = self.geom.is_three_pointer(ctx.x_m, ctx.y_m, self.attack_dir);
+        let is_three = self
+            .geom
+            .is_three_pointer(ctx.x_m, ctx.y_m, self.attack_dir);
         let dist = self.geom.dist_to_rim(ctx.x_m, ctx.y_m, self.attack_dir);
         let form = form_override.unwrap_or_else(|| shot_form_at(shooter, dist));
         ShotEvalInputs {
@@ -1587,7 +1589,8 @@ impl<'a> EpvEvaluator<'a> {
         } else {
             self.build_projected_catch_shot_inputs(h_snap, drive_shot_ctx)
         };
-        let shoot_val = self.epv_shoot_with_inputs(h_snap, drive_inputs, drive_shot_ctx) * dist_factor;
+        let shoot_val =
+            self.epv_shoot_with_inputs(h_snap, drive_inputs, drive_shot_ctx) * dist_factor;
 
         if d == 0 {
             return p_survive * shoot_val
@@ -2368,15 +2371,13 @@ pub fn assess_mismatch_advantage(
             - f64::from(def_snap.attributes[AttrIdx::TopSpeed]);
         let perim_gap = f64::from(off_snap.attributes[AttrIdx::BallHandle])
             - f64::from(def_snap.attributes[AttrIdx::PerimeterDefense]);
-        (((speed_gap - 8.0).max(0.0) / 30.0) * 0.16
-            + ((perim_gap - 10.0).max(0.0) / 35.0) * 0.14)
+        (((speed_gap - 8.0).max(0.0) / 30.0) * 0.16 + ((perim_gap - 10.0).max(0.0) / 35.0) * 0.14)
             .clamp(0.0, 0.28)
     } else {
         0.0
     };
     let post_seal_edge = if dist_rim_m <= 4.8 {
-        let height_gap_cm =
-            f64::from(off_snap.physical.height_cm) - f64::from(def_snap.physical.height_cm);
+        let height_gap_cm = off_snap.physical.height_cm - def_snap.physical.height_cm;
         let strength_gap = f64::from(off_snap.attributes[AttrIdx::Strength])
             - f64::from(def_snap.attributes[AttrIdx::InteriorDefense]);
         (((height_gap_cm - 7.0).max(0.0) / 20.0) * 0.16

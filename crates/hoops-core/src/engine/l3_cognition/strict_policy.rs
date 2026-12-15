@@ -1,7 +1,7 @@
 //! Native strict policy adapters. Legacy call sites remain the fallback when unbound.
 
-use crate::engine::{execution_hooks, offense::OffensePlan, OffBallScreen, SimulationEngine};
 use crate::config_ir::PlayActionKindV2;
+use crate::engine::{execution_hooks, offense::OffensePlan, OffBallScreen, SimulationEngine};
 use crate::intent::{MoveCommitment, MoveWindow, ObservedPlay, OffBallMoveIntent, OffBallRoute};
 use crate::offball::{
     plan_offball, MoveTarget, OffBallActor, OffBallJob, OffBallRequest, StrictOffBallObservation,
@@ -68,14 +68,22 @@ impl SimulationEngine {
     /// only exclusion: the in-flight receiver is a hidden orchestration fact, so
     /// asking them is not conditional on it. Execution still keeps the catch
     /// target (passed as engine-owned below).
-    pub(in crate::engine) fn strict_offball_slots(&self, team: usize, handler: Option<usize>) -> [bool; 5] {
+    pub(in crate::engine) fn strict_offball_slots(
+        &self,
+        team: usize,
+        handler: Option<usize>,
+    ) -> [bool; 5] {
         core::array::from_fn(|slot| {
             let roster = self.state.team_states[team].active_lineup_slots[slot];
             Some(slot) != handler && self.uses_strict_offball(team, roster)
         })
     }
 
-    pub(in crate::engine) fn strict_shot_motion(&mut self, team: usize, roster: u8) -> Option<bool> {
+    pub(in crate::engine) fn strict_shot_motion(
+        &mut self,
+        team: usize,
+        roster: u8,
+    ) -> Option<bool> {
         let policy = self.policies.at_actor::<execution_hooks::StrictShotMotion>(
             Self::policy_side(team),
             roster,
@@ -478,8 +486,11 @@ impl SimulationEngine {
         let resolved = plan_offball(&self.geom, side, self.state.quarter, jobs, |request| {
             let roster = request.observation.own.roster;
             let slot = lineup.iter().position(|&bound| bound == roster)?;
-            let policy =
-                policies.at_actor::<execution_hooks::StrictOffBall>(policy_side, roster, Some(slot as u8));
+            let policy = policies.at_actor::<execution_hooks::StrictOffBall>(
+                policy_side,
+                roster,
+                Some(slot as u8),
+            );
             Self::resolve_strict_offball(policy, request, slot, &lanes, &directives)
         });
         for slot in 0..5 {

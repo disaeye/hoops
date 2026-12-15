@@ -113,8 +113,8 @@ pub fn compute_imbalance_logit_pen(
     }
     let excess_speed = (snapshot.horiz_speed_m_s - cfg.balanced_speed_threshold_m_s).max(0.0);
     let excess_yaw = (snapshot.facing_err_rad - cfg.aligned_yaw_threshold_rad).max(0.0);
-    let raw = excess_speed * cfg.speed_imbalance_logit_slope
-        + excess_yaw * cfg.yaw_imbalance_logit_slope;
+    let raw =
+        excess_speed * cfg.speed_imbalance_logit_slope + excess_yaw * cfg.yaw_imbalance_logit_slope;
     (raw * scale).clamp(0.0, cfg.max_imbalance_logit_pen)
 }
 

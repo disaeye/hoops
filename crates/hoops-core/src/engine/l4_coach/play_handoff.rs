@@ -1,8 +1,8 @@
 //! Resolve a scripted handoff from actual control, never from an off-ball anchor.
-use crate::engine::SimulationEngine;
 use crate::config_ir::CompiledPlayPhase;
-use crate::execution_hooks::{self, DecisionError};
+use crate::engine::SimulationEngine;
 use crate::enums::{GamePhase, PlayerActionState, ROSTER_IDX_NONE};
+use crate::execution_hooks::{self, DecisionError};
 use crate::model::{PlayHandoffAudit, PlayHandoffMode};
 
 #[derive(Clone, Copy)]
@@ -13,7 +13,12 @@ pub(in crate::engine) struct HandoffPlan {
 }
 
 impl SimulationEngine {
-    pub(in crate::engine) fn record_play_handoff(&mut self, off: usize, from_phase: u8, to_phase: u8) {
+    pub(in crate::engine) fn record_play_handoff(
+        &mut self,
+        off: usize,
+        from_phase: u8,
+        to_phase: u8,
+    ) {
         let Some(owner) = self
             .state
             .ball

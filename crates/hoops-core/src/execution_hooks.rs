@@ -74,7 +74,9 @@ impl DecisionSlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamSide {
     Home,
@@ -561,7 +563,6 @@ points! {
     StrictShotMotion: DefenseAction, crate::perception::request::ShotMotionObservation => crate::perception::request::ContestIntent;
 }
 
-
 /// Architectural layer classification for internal deterministic execution hooks.
 /// Only L4/L3/L2-referee semantic decisions route through `crate::execution_hooks::DecisionProvider`;
 /// L1/L2 geometry and mechanical hooks stay strictly inside deterministic execution.
@@ -780,7 +781,6 @@ pub(crate) fn sample_legacy_on_ball(
         RngPurpose::DecisionSoftmax,
     )
 }
-
 
 pub type PolicyOutcome<T> = Result<Option<T>, DecisionRandomError>;
 type Callback<P> = dyn for<'a, 'r> Fn(

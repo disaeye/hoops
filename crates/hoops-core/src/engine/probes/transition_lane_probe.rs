@@ -38,7 +38,11 @@ fn policies(seen: Seen, assignments: Arc<Mutex<Vec<[u8; 5]>>>) -> MatchPolicies 
     let mut policies = MatchPolicies::new(registry);
     for side in [TeamSide::Home, TeamSide::Away] {
         policies
-            .bind(side, execution_hooks::DecisionPointId::StrictOffBall, "record")
+            .bind(
+                side,
+                execution_hooks::DecisionPointId::StrictOffBall,
+                "record",
+            )
             .unwrap();
         policies
             .bind(
@@ -269,7 +273,7 @@ fn a_restored_transition_keeps_the_same_lanes_and_lane_spots() {
     let mut anchor = crate::slice::ReplayBoundary::opening(&engine.state).unwrap();
     let mut commands = Vec::new();
     let mut found = false;
-    for _ in 0..4000 {
+    for _ in 0..12000 {
         let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
         let (next, _) = anchor.observe_step(status, &engine.state).unwrap().unwrap();
         anchor = next;

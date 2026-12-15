@@ -82,23 +82,26 @@ mod tests {
     use super::*;
     use crate::canonical_le_bytes::CanonicalLeBytes;
     use crate::engine::{step_with_batch_ai, SimulationEngine, StepStatus};
+    use crate::enums::ROSTER_IDX_NONE;
     use crate::events::{GameRecordEventPayload, GameRecordEventV1};
     use crate::hash::compute_state_hash;
     use crate::model::{NullSimSink, VecSimSink};
-    use crate::enums::ROSTER_IDX_NONE;
     use crate::test_common as common;
+
+    type PlayerSnapshotTuple = (u8, f64, f64, f64, f64, f64, f64, f64, u8, u8, u8);
+    type TickHashTuple = (u32, [u8; 32], [u8; 32], [u8; 32]);
 
     #[derive(Debug, Clone, PartialEq)]
     struct TickObservation {
         tick: u32,
         state_hash: [u8; 32],
-        players: Vec<(u8, f64, f64, f64, f64, f64, f64, f64, u8, u8, u8)>,
+        players: Vec<PlayerSnapshotTuple>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct FullSpectrumRun {
         trace_len: usize,
-        tick_hashes: Vec<(u32, [u8; 32], [u8; 32], [u8; 32])>,
+        tick_hashes: Vec<TickHashTuple>,
         events: Vec<GameRecordEventV1>,
         final_state_bytes: Vec<u8>,
         final_state_hash: [u8; 32],
@@ -181,13 +184,17 @@ mod tests {
                         p.vy_m_s,
                     );
                 }
-                for side in 0..2 {
+                for (side, (&before, &after)) in ready_before
+                    .iter()
+                    .zip(engine.state.screen_ready_ticks.iter())
+                    .enumerate()
+                {
                     let slot = engine.state.ball.owner_slot.unwrap_or(0xff);
                     record_pipeline(
                         engine.state.sim_tick,
                         slot,
                         stage::SCREEN_READY_BEFORE,
-                        f64::from(ready_before[side]),
+                        f64::from(before),
                         side as f64,
                         0.0,
                         0.0,
@@ -196,7 +203,7 @@ mod tests {
                         engine.state.sim_tick,
                         slot,
                         stage::SCREEN_READY_AFTER,
-                        f64::from(engine.state.screen_ready_ticks[side]),
+                        f64::from(after),
                         side as f64,
                         0.0,
                         0.0,
@@ -249,10 +256,9 @@ mod tests {
                         box_fga_fgm_3pa_3pm[2] += 1;
                     }
                 }
-                GameRecordEventPayload::ShotResolved {
-                    points_awarded,
-                    ..
-                } if points_awarded > 0 => {
+                GameRecordEventPayload::ShotResolved { points_awarded, .. }
+                    if points_awarded > 0 =>
+                {
                     box_fga_fgm_3pa_3pm[1] += 1;
                     if points_awarded == 3 {
                         box_fga_fgm_3pa_3pm[3] += 1;

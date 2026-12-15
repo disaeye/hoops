@@ -1336,29 +1336,30 @@ fn shot_interception_switches_only_on_the_next_pre_tick_after_restore() {
         SwitchPolicyBinding, TeamSide,
     };
     use std::sync::{Arc, Mutex};
-    let registry = |log: Arc<Mutex<Vec<Notice>>>,
-                    observations: Arc<Mutex<Vec<execution_hooks::TeamDecision>>>| {
-        let mut r = PolicyRegistry::default();
-        r.register::<StartPlay, _>("old_start", move |request, _| {
-            observations.lock().unwrap().push(*request.observation);
-            Ok(None)
-        })
-        .unwrap();
-        r.register::<StartPlay, _>("new_start", |request, _| {
-            Ok(request.candidates.first().copied())
-        })
-        .unwrap();
-        for id in ["old_start", "new_start"] {
-            let log = log.clone();
-            r.register_lifecycle(id, move |notice| log.lock().unwrap().push(notice))
-                .unwrap();
-        }
-        let mut policies = MatchPolicies::new(r);
-        policies
-            .bind(TeamSide::Away, DecisionPointId::StartPlay, "old_start")
+    let registry =
+        |log: Arc<Mutex<Vec<Notice>>>,
+         observations: Arc<Mutex<Vec<execution_hooks::TeamDecision>>>| {
+            let mut r = PolicyRegistry::default();
+            r.register::<StartPlay, _>("old_start", move |request, _| {
+                observations.lock().unwrap().push(*request.observation);
+                Ok(None)
+            })
             .unwrap();
-        policies
-    };
+            r.register::<StartPlay, _>("new_start", |request, _| {
+                Ok(request.candidates.first().copied())
+            })
+            .unwrap();
+            for id in ["old_start", "new_start"] {
+                let log = log.clone();
+                r.register_lifecycle(id, move |notice| log.lock().unwrap().push(notice))
+                    .unwrap();
+            }
+            let mut policies = MatchPolicies::new(r);
+            policies
+                .bind(TeamSide::Away, DecisionPointId::StartPlay, "old_start")
+                .unwrap();
+            policies
+        };
     let spec = common::make_init_spec(42);
     let (log, original_calls) = (
         Arc::new(Mutex::new(Vec::new())),

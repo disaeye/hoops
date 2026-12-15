@@ -159,7 +159,11 @@ impl NavigationVelocity {
 
     /// Don't let spacing corrections add outward speed beyond the safe
     /// envelope; if already sliding, they can help brake but cannot worsen it.
-    pub(in crate::engine) fn spacing_delta(self, base: (f64, f64), delta: (f64, f64)) -> (f64, f64) {
+    pub(in crate::engine) fn spacing_delta(
+        self,
+        base: (f64, f64),
+        delta: (f64, f64),
+    ) -> (f64, f64) {
         let limit = |v: f64, d: f64, lo: f64, hi: f64| d.clamp(lo.min(v) - v, hi.max(v) - v);
         (
             limit(base.0, delta.0, self.min.0, self.max.0),
@@ -1083,7 +1087,8 @@ impl SimulationEngine {
             shot_in_flight: during_shot_flight,
         };
         let proposed = execution_hooks::decide_without_rng(
-            self.policies.at::<execution_hooks::CrashAssignments>(team.side),
+            self.policies
+                .at::<execution_hooks::CrashAssignments>(team.side),
             &observation,
             &[],
             &default_crash,

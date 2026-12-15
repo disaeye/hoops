@@ -12,13 +12,13 @@ use std::collections::BTreeMap;
 
 use hoops_spec::AttrIdx;
 
-use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
-use crate::rng::Philox4x32_10;
 use crate::decision::{
     CodeDecisionProvider, CourtObservation, DecisionInput, DecisionKind, DecisionOutput,
     DecisionProvider, DecisionProviderError, DecisionRecord, DecisionRoleContext, DecisionSource,
     LegalAction, OffBallIntent, PlayerIntent,
 };
+use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
+use crate::rng::Philox4x32_10;
 
 use crate::engine::SimulationEngine;
 
@@ -130,9 +130,7 @@ fn intent_description(intent: OffBallIntent) -> &'static str {
         OffBallIntent::SpaceToDunker { left: false } => {
             "Hold the right baseline dunker spot for a dump-off pass or offensive rebound angle."
         }
-        OffBallIntent::CutToRim => {
-            "Make a hard diagonal cut into open space toward the basket."
-        }
+        OffBallIntent::CutToRim => "Make a hard diagonal cut into open space toward the basket.",
         OffBallIntent::BackdoorCut => {
             "Explode backdoor behind an overplaying defender toward the rim."
         }
@@ -175,7 +173,9 @@ fn intent_min_commit_ticks(intent: OffBallIntent, t_min_ticks: u8, cadence_ticks
         | OffBallIntent::CrashOffensiveGlass
         | OffBallIntent::TransitionGetBack => t_min_ticks,
     };
-    desired.min(cadence_ticks).max(t_min_ticks.min(cadence_ticks))
+    desired
+        .min(cadence_ticks)
+        .max(t_min_ticks.min(cadence_ticks))
 }
 
 impl SimulationEngine {
@@ -292,7 +292,11 @@ impl SimulationEngine {
     /// Wake all 4 off-ball offensive actors in response to a court event (pass, drive,
     /// shot release, screen contact, etc.), computing each player's cadence strictly
     /// within their fixed physiological `[t_min_ticks, t_max_ticks]` bounds.
-    pub(in crate::engine) fn wake_offball_actors_on_event(&mut self, off_idx: usize, interrupt_commit: bool) {
+    pub(in crate::engine) fn wake_offball_actors_on_event(
+        &mut self,
+        off_idx: usize,
+        interrupt_commit: bool,
+    ) {
         if off_idx >= 2 {
             return;
         }
@@ -331,17 +335,20 @@ impl SimulationEngine {
         }
     }
 
-    fn build_offball_legal_actions(
+    fn score_offball_candidates(
         &self,
         off_idx: usize,
         roster_idx: u8,
         attack_dir: f64,
         shot_in_flight: bool,
-    ) -> Vec<LegalAction> {
+    ) -> ([(OffBallIntent, f64); 16], usize) {
+        let mut buf = [(OffBallIntent::SpaceToWing { left: true }, 0.0_f64); 16];
+        let mut len = 0usize;
+
         let r_usize = usize::from(roster_idx);
         let rank = r_usize % 15;
         let Some(snap) = self.teams[off_idx].players.get(rank) else {
-            return Vec::new();
+            return (buf, 0);
         };
         let attrs = &snap.attributes.0;
         let player = &self.state.players[r_usize];
@@ -365,15 +372,12 @@ impl SimulationEngine {
         let hustle = attr_norm(attrs, AttrIdx::Hustle);
         let perim_def = attr_norm(attrs, AttrIdx::PerimeterDefense);
 
-        let mut actions = Vec::with_capacity(10);
-        let push_action = |out: &mut Vec<LegalAction>, intent: OffBallIntent, score: f64| {
-            let rounded = (score * 1000.0).round() / 1000.0;
-            out.push(LegalAction {
-                id: intent_action_id(intent),
-                label: intent_label(intent).to_string(),
-                description: intent_description(intent).to_string(),
-                code_score: Some(rounded),
-            });
+        let mut push_action = |intent: OffBallIntent, score: f64| {
+            if len < buf.len() {
+                let rounded = (score * 1000.0).round() / 1000.0;
+                buf[len] = (intent, rounded);
+                len += 1;
+            }
         };
 
         if shot_in_flight {
@@ -384,9 +388,9 @@ impl SimulationEngine {
                 + 0.18 * perim_def
                 + 0.12 * hustle
                 + ((dist_to_rim - 4.0) / 6.0).clamp(0.0, 1.0) * 0.35;
-            push_action(&mut actions, OffBallIntent::CrashOffensiveGlass, crash_score);
-            push_action(&mut actions, OffBallIntent::TransitionGetBack, back_score);
-            return actions;
+            push_action(OffBallIntent::CrashOffensiveGlass, crash_score);
+            push_action(OffBallIntent::TransitionGetBack, back_score);
+            return (buf, len);
         }
 
         let handler = self.current_handler_xy(off_idx);
@@ -403,15 +407,13 @@ impl SimulationEngine {
                 && dist_to_handler <= 3.2);
 
         if active_screen_for_actor {
-            let roll_score =
-                0.55 + 0.25 * dunk + 0.18 * layup + 0.12 * hands + 0.10 * top_speed;
+            let roll_score = 0.55 + 0.25 * dunk + 0.18 * layup + 0.12 * hands + 0.10 * top_speed;
             let short_roll_score =
                 0.48 + 0.25 * pass_vision + 0.18 * mid_range + 0.14 * close_touch + 0.10 * hands;
-            let pop_score =
-                0.50 + 0.35 * three_pt + 0.25 * catch_shoot + 0.08 * offball_mv;
-            push_action(&mut actions, OffBallIntent::RollToRim, roll_score);
-            push_action(&mut actions, OffBallIntent::ShortRoll, short_roll_score);
-            push_action(&mut actions, OffBallIntent::PopToPerimeter, pop_score);
+            let pop_score = 0.50 + 0.35 * three_pt + 0.25 * catch_shoot + 0.08 * offball_mv;
+            push_action(OffBallIntent::RollToRim, roll_score);
+            push_action(OffBallIntent::ShortRoll, short_roll_score);
+            push_action(OffBallIntent::PopToPerimeter, pop_score);
         }
 
         // Spacing candidates (corner deconfliction prevents 2 teammates targeting same corner).
@@ -422,29 +424,25 @@ impl SimulationEngine {
                 let d_corner = libm::hypot(player.x_m - target[0], player.y_m - target[1]);
                 let prox = (1.0 - (d_corner / 12.0).clamp(0.0, 1.0)) * 0.18;
                 let score = 0.42 + 0.34 * shooter_fit + 0.10 * offball_mv + prox;
-                push_action(&mut actions, OffBallIntent::SpaceToCorner { left }, score);
+                push_action(OffBallIntent::SpaceToCorner { left }, score);
             }
         }
 
         for left in [true, false] {
             let side_sign = if left { attack_dir } else { -attack_dir };
             let r = self.geom.three_arc_radius_m + 0.45;
-            let wing_xy = self.clamp_court_xy(rim.0 - attack_dir * (r * 0.70), side_sign * (r * 0.74));
+            let wing_xy =
+                self.clamp_court_xy(rim.0 - attack_dir * (r * 0.70), side_sign * (r * 0.74));
             let d_wing = libm::hypot(player.x_m - wing_xy[0], player.y_m - wing_xy[1]);
             let prox = (1.0 - (d_wing / 12.0).clamp(0.0, 1.0)) * 0.16;
             let score = 0.40 + 0.30 * shooter_fit + 0.10 * offball_mv + prox;
-            push_action(&mut actions, OffBallIntent::SpaceToWing { left }, score);
+            push_action(OffBallIntent::SpaceToWing { left }, score);
         }
 
         let dunker_left = (player.y_m * attack_dir) >= 0.0;
-        let dunker_score = 0.36
-            + 0.25 * dunk
-            + 0.20 * layup
-            + 0.15 * close_touch
-            + 0.12 * oreb
-            - 0.22 * three_pt;
+        let dunker_score =
+            0.36 + 0.25 * dunk + 0.20 * layup + 0.15 * close_touch + 0.12 * oreb - 0.22 * three_pt;
         push_action(
-            &mut actions,
             OffBallIntent::SpaceToDunker { left: dunker_left },
             dunker_score,
         );
@@ -478,13 +476,9 @@ impl SimulationEngine {
 
         if dist_to_rim > 2.4 && active_cutters < 2 {
             let open_paint = if paint_crowded { -0.15 } else { 0.14 };
-            let cut_score = 0.40
-                + 0.28 * offball_mv
-                + 0.18 * layup
-                + 0.14 * accel
-                + 0.10 * dunk
-                + open_paint;
-            push_action(&mut actions, OffBallIntent::CutToRim, cut_score);
+            let cut_score =
+                0.40 + 0.28 * offball_mv + 0.18 * layup + 0.14 * accel + 0.10 * dunk + open_paint;
+            push_action(OffBallIntent::CutToRim, cut_score);
         }
 
         if dist_to_rim > 4.2 && nearest_def <= 2.6 && active_cutters < 2 {
@@ -495,7 +489,7 @@ impl SimulationEngine {
                 + 0.12 * hands
                 + 0.10 * layup
                 + overplay_bonus;
-            push_action(&mut actions, OffBallIntent::BackdoorCut, backdoor_score);
+            push_action(OffBallIntent::BackdoorCut, backdoor_score);
         }
 
         // Ball screen candidate.
@@ -507,9 +501,30 @@ impl SimulationEngine {
             let prox = (1.0 - (dist_to_handler / 8.5).clamp(0.0, 1.0)) * 0.18;
             let screen_score =
                 0.34 + 0.34 * screen_set + 0.22 * strength + 0.10 * hustle + prox - 0.12 * three_pt;
-            push_action(&mut actions, OffBallIntent::SetBallScreen, screen_score);
+            push_action(OffBallIntent::SetBallScreen, screen_score);
         }
 
+        (buf, len)
+    }
+
+    fn build_offball_legal_actions(
+        &self,
+        off_idx: usize,
+        roster_idx: u8,
+        attack_dir: f64,
+        shot_in_flight: bool,
+    ) -> Vec<LegalAction> {
+        let (buf, len) =
+            self.score_offball_candidates(off_idx, roster_idx, attack_dir, shot_in_flight);
+        let mut actions = Vec::with_capacity(len);
+        for &(intent, rounded) in &buf[..len] {
+            actions.push(LegalAction {
+                id: intent_action_id(intent),
+                label: intent_label(intent).to_string(),
+                description: intent_description(intent).to_string(),
+                code_score: Some(rounded),
+            });
+        }
         actions
     }
 
@@ -567,8 +582,9 @@ impl SimulationEngine {
         let clutch_active = self.is_offball_clutch_active();
         let owner_slot = self.state.ball.owner_slot;
 
-        // Collect due off-ball slots in canonical order 0..5.
-        let mut due_slots: Vec<(usize, u8)> = Vec::with_capacity(4);
+        // Collect due off-ball slots in canonical order 0..5 on the stack (zero allocations).
+        let mut due_slots = [(0usize, 0u8); 5];
+        let mut due_count = 0usize;
         for slot in 0..5usize {
             let roster_idx = self.state.team_states[off_idx].active_lineup_slots[slot];
             if roster_idx == ROSTER_IDX_NONE {
@@ -582,10 +598,104 @@ impl SimulationEngine {
                 .decision_clock
                 .is_due(sim_tick)
             {
-                due_slots.push((slot, roster_idx));
+                due_slots[due_count] = (slot, roster_idx);
+                due_count += 1;
             }
         }
-        if due_slots.is_empty() {
+        if due_count == 0 {
+            return;
+        }
+
+        let allow_legacy_bridge =
+            self.state.ball_in_frontcourt && self.state.transition_lanes.is_none();
+
+        let any_needs_provider = (0..due_count).any(|i| {
+            let (_, roster_idx) = due_slots[i];
+            self.decision_router.should_invoke_for_actor(
+                side,
+                Some(roster_idx),
+                DecisionKind::OffBallDecision,
+            ) || self
+                .decision_router
+                .provider_for_actor(side, Some(roster_idx), DecisionKind::OffBallDecision)
+                .id()
+                != "code_default"
+        });
+
+        if !any_needs_provider {
+            // Zero-allocation native fast path matching `CodeDecisionProvider::default()` (argmax).
+            let mut claimed_corner = [false; 2];
+            for slot in 0..5usize {
+                let r = self.state.team_states[off_idx].active_lineup_slots[slot];
+                if r == ROSTER_IDX_NONE || (0..due_count).any(|i| due_slots[i].1 == r) {
+                    continue;
+                }
+                if let PlayerIntent::OffBall(OffBallIntent::SpaceToCorner { left }) =
+                    self.state.players[usize::from(r)]
+                        .decision_clock
+                        .active_intent
+                {
+                    claimed_corner[usize::from(left)] = true;
+                }
+            }
+
+            for &(_slot, roster_idx) in &due_slots[..due_count] {
+                let r_usize = usize::from(roster_idx);
+                let rank = r_usize % 15;
+                let Some(snap) = self.teams[off_idx].players.get(rank) else {
+                    continue;
+                };
+                let (scored, count) =
+                    self.score_offball_candidates(off_idx, roster_idx, attack_dir, shot_in_flight);
+                if count == 0 {
+                    continue;
+                }
+                let jitter = self.offball_deterministic_sample(roster_idx, RNG_TAG_STEP_JITTER, 0);
+                let player = &self.state.players[r_usize];
+                let cadence_ticks = player.decision_clock.compute_cadence(
+                    &snap.attributes.0,
+                    DecisionRoleContext::OffBall,
+                    player.cumulative_stamina,
+                    player.burst_energy,
+                    player.contact_recovery_ticks,
+                    clutch_active,
+                    jitter,
+                );
+                let mut chosen_intent = scored[..count]
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|&(intent, _)| intent)
+                    .unwrap_or(scored[0].0);
+
+                if let OffBallIntent::SpaceToCorner { left } = chosen_intent {
+                    if claimed_corner[usize::from(left)] {
+                        chosen_intent = if !claimed_corner[usize::from(!left)] {
+                            OffBallIntent::SpaceToCorner { left: !left }
+                        } else {
+                            OffBallIntent::SpaceToWing { left }
+                        };
+                    }
+                }
+                if let OffBallIntent::SpaceToCorner { left } = chosen_intent {
+                    claimed_corner[usize::from(left)] = true;
+                }
+
+                let t_min = self.state.players[r_usize]
+                    .decision_clock
+                    .bounds
+                    .t_min_ticks;
+                let min_commit_ticks = intent_min_commit_ticks(chosen_intent, t_min, cadence_ticks);
+
+                self.state.players[r_usize].decision_clock.commit_intent(
+                    sim_tick,
+                    PlayerIntent::OffBall(chosen_intent),
+                    cadence_ticks,
+                    min_commit_ticks,
+                );
+                if allow_legacy_bridge {
+                    self.apply_offball_legacy_bridge(roster_idx, chosen_intent);
+                }
+            }
             return;
         }
 
@@ -598,8 +708,8 @@ impl SimulationEngine {
         );
         let base_obs: CourtObservation = self.build_court_observation(off_idx, None, base_ctx);
 
-        let mut due_actors: Vec<DueOffballActor> = Vec::with_capacity(due_slots.len());
-        for (slot, roster_idx) in due_slots {
+        let mut due_actors: Vec<DueOffballActor> = Vec::with_capacity(due_count);
+        for &(slot, roster_idx) in &due_slots[..due_count] {
             let r_usize = usize::from(roster_idx);
             let rank = r_usize % 15;
             let Some(snap) = self.teams[off_idx].players.get(rank) else {
@@ -644,9 +754,9 @@ impl SimulationEngine {
                 DecisionKind::OffBallDecision,
             );
             let provider_id = provider.id().to_string();
-            let provider_key = std::ptr::from_ref::<dyn DecisionProvider>(provider) as *const ()
-                as usize;
-            let is_custom_actor = self.decision_router.has_custom_provider_for_actor(
+            let provider_key =
+                std::ptr::from_ref::<dyn DecisionProvider>(provider) as *const () as usize;
+            let is_custom_actor = self.decision_router.should_invoke_for_actor(
                 side,
                 Some(roster_idx),
                 DecisionKind::OffBallDecision,
@@ -719,8 +829,10 @@ impl SimulationEngine {
             if r == ROSTER_IDX_NONE || due_actors.iter().any(|a| a.roster_idx == r) {
                 continue;
             }
-            if let PlayerIntent::OffBall(OffBallIntent::SpaceToCorner { left }) =
-                self.state.players[usize::from(r)].decision_clock.active_intent
+            if let PlayerIntent::OffBall(OffBallIntent::SpaceToCorner { left }) = self.state.players
+                [usize::from(r)]
+            .decision_clock
+            .active_intent
             {
                 claimed_corner[usize::from(left)] = true;
             }
@@ -742,58 +854,43 @@ impl SimulationEngine {
                 s
             };
 
-            let (mut chosen_intent, chosen_label, chosen_conf, chosen_probs, chosen_rationale, chosen_source) =
-                match raw_results[actor_idx].take().unwrap() {
-                    Ok(out) => {
-                        let matched_action = actor
-                            .input
-                            .legal_actions
-                            .iter()
-                            .find(|a| a.id == out.action_id);
-                        let parsed = matched_action
-                            .and_then(|a| parse_intent_action_id(&a.id).map(|i| (a, i)));
-                        if let Some((action, intent)) = parsed {
-                            (
-                                intent,
-                                action.label.clone(),
-                                out.confidence,
-                                out.probabilities,
-                                out.rationale,
-                                out.source,
-                            )
-                        } else {
-                            let fb = fallback_provider
-                                .decide(&actor.input, &mut fallback_rng)
-                                .ok();
-                            let fb_action = fb
-                                .as_ref()
-                                .and_then(|o| {
-                                    actor.input.legal_actions.iter().find(|a| a.id == o.action_id)
-                                })
-                                .unwrap_or(&actor.input.legal_actions[0]);
-                            let fb_intent = parse_intent_action_id(&fb_action.id)
-                                .unwrap_or(OffBallIntent::SpaceToWing { left: true });
-                            (
-                                fb_intent,
-                                fb_action.label.clone(),
-                                None,
-                                None,
-                                Some(format!("illegal action '{}' rejected", out.action_id)),
-                                DecisionSource::ModelFallback {
-                                    profile_id: actor.provider_id.clone(),
-                                    reason: format!("illegal action_id '{}'", out.action_id),
-                                },
-                            )
-                        }
-                    }
-                    Err(err) => {
+            let (
+                mut chosen_intent,
+                chosen_label,
+                chosen_conf,
+                chosen_probs,
+                chosen_rationale,
+                chosen_source,
+            ) = match raw_results[actor_idx].take().unwrap() {
+                Ok(out) => {
+                    let matched_action = actor
+                        .input
+                        .legal_actions
+                        .iter()
+                        .find(|a| a.id == out.action_id);
+                    let parsed =
+                        matched_action.and_then(|a| parse_intent_action_id(&a.id).map(|i| (a, i)));
+                    if let Some((action, intent)) = parsed {
+                        (
+                            intent,
+                            action.label.clone(),
+                            out.confidence,
+                            out.probabilities,
+                            out.rationale,
+                            out.source,
+                        )
+                    } else {
                         let fb = fallback_provider
                             .decide(&actor.input, &mut fallback_rng)
                             .ok();
                         let fb_action = fb
                             .as_ref()
                             .and_then(|o| {
-                                actor.input.legal_actions.iter().find(|a| a.id == o.action_id)
+                                actor
+                                    .input
+                                    .legal_actions
+                                    .iter()
+                                    .find(|a| a.id == o.action_id)
                             })
                             .unwrap_or(&actor.input.legal_actions[0]);
                         let fb_intent = parse_intent_action_id(&fb_action.id)
@@ -803,14 +900,43 @@ impl SimulationEngine {
                             fb_action.label.clone(),
                             None,
                             None,
-                            Some(format!("provider error: {err}")),
+                            Some(format!("illegal action '{}' rejected", out.action_id)),
                             DecisionSource::ModelFallback {
                                 profile_id: actor.provider_id.clone(),
-                                reason: err.to_string(),
+                                reason: format!("illegal action_id '{}'", out.action_id),
                             },
                         )
                     }
-                };
+                }
+                Err(err) => {
+                    let fb = fallback_provider
+                        .decide(&actor.input, &mut fallback_rng)
+                        .ok();
+                    let fb_action = fb
+                        .as_ref()
+                        .and_then(|o| {
+                            actor
+                                .input
+                                .legal_actions
+                                .iter()
+                                .find(|a| a.id == o.action_id)
+                        })
+                        .unwrap_or(&actor.input.legal_actions[0]);
+                    let fb_intent = parse_intent_action_id(&fb_action.id)
+                        .unwrap_or(OffBallIntent::SpaceToWing { left: true });
+                    (
+                        fb_intent,
+                        fb_action.label.clone(),
+                        None,
+                        None,
+                        Some(format!("provider error: {err}")),
+                        DecisionSource::ModelFallback {
+                            profile_id: actor.provider_id.clone(),
+                            reason: err.to_string(),
+                        },
+                    )
+                }
+            };
 
             // Prevent two teammates evaluating on the same tick from targeting the exact same corner.
             if let OffBallIntent::SpaceToCorner { left } = chosen_intent {
@@ -830,7 +956,8 @@ impl SimulationEngine {
                 .decision_clock
                 .bounds
                 .t_min_ticks;
-            let min_commit_ticks = intent_min_commit_ticks(chosen_intent, t_min, actor.cadence_ticks);
+            let min_commit_ticks =
+                intent_min_commit_ticks(chosen_intent, t_min, actor.cadence_ticks);
 
             self.state.players[usize::from(actor.roster_idx)]
                 .decision_clock
@@ -840,7 +967,9 @@ impl SimulationEngine {
                     actor.cadence_ticks,
                     min_commit_ticks,
                 );
-            self.apply_offball_legacy_bridge(actor.roster_idx, chosen_intent);
+            if allow_legacy_bridge {
+                self.apply_offball_legacy_bridge(actor.roster_idx, chosen_intent);
+            }
 
             if actor.is_custom_actor
                 && self.decision_router.record_tape()
@@ -876,6 +1005,11 @@ impl SimulationEngine {
         roster_idx: u8,
     ) -> Option<[f64; 2]> {
         if off_idx >= 2 || usize::from(roster_idx) >= self.state.players.len() {
+            return None;
+        }
+        // Yield to backcourt advance and active fast-break transition lanes so half-court
+        // L3 off-ball intents never pull the local outlet or break runners out of position.
+        if !self.state.ball_in_frontcourt || self.state.transition_lanes.is_some() {
             return None;
         }
         let player = &self.state.players[usize::from(roster_idx)];
@@ -965,9 +1099,9 @@ mod tests {
 
     use super::*;
     use crate::decision::TeamSide;
+    use crate::decision::{CognitiveBounds, DecisionRouter};
     use crate::model::VecSimSink;
     use crate::test_common as common;
-    use crate::decision::{CognitiveBounds, DecisionRouter};
 
     fn setup_live_offense_engine(seed: u64) -> SimulationEngine {
         let spec = common::make_init_spec(seed);
@@ -987,11 +1121,11 @@ mod tests {
         let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
         // Position 5 home attackers in half-court offense (slot 0 is ball handler).
         let off_coords = [
-            (attack_dir * 5.0, 0.0),   // slot 0: ball handler
-            (attack_dir * 8.0, 5.2),   // slot 1: left wing
-            (attack_dir * 8.0, -5.2),  // slot 2: right wing
-            (attack_dir * 11.2, 4.0),  // slot 3: forward
-            (attack_dir * 7.2, 1.4),   // slot 4: screener / big
+            (attack_dir * 5.0, 0.0),  // slot 0: ball handler
+            (attack_dir * 8.0, 5.2),  // slot 1: left wing
+            (attack_dir * 8.0, -5.2), // slot 2: right wing
+            (attack_dir * 11.2, 4.0), // slot 3: forward
+            (attack_dir * 7.2, 1.4),  // slot 4: screener / big
         ];
         for (slot, &(x, y)) in off_coords.iter().enumerate() {
             let r = usize::from(engine.state.team_states[0].active_lineup_slots[slot]);
@@ -1087,7 +1221,8 @@ mod tests {
             for i in 0..4 {
                 if was_due[i] {
                     eval_ticks[i].push(tick);
-                    let clock = engine.state.players[usize::from(offball_rosters[i])].decision_clock;
+                    let clock =
+                        engine.state.players[usize::from(offball_rosters[i])].decision_clock;
                     assert!(
                         matches!(clock.active_intent, PlayerIntent::OffBall(_)),
                         "off-ball slot {} should have committed an OffBall intent",
@@ -1140,7 +1275,9 @@ mod tests {
         engine.wake_offball_actors_on_event(0, true);
         for i in 0..4 {
             let clock = engine.state.players[usize::from(offball_rosters[i])].decision_clock;
-            let wake = clock.pending_event_tick.expect("wake tick must be scheduled");
+            let wake = clock
+                .pending_event_tick
+                .expect("wake tick must be scheduled");
             assert!(
                 wake >= 50 + u32::from(custom_bounds[i].t_min_ticks),
                 "wake tick {} violated t_min floor {}",
@@ -1261,13 +1398,14 @@ mod tests {
     fn custom_provider_override_illegal_fallback_and_deterministic_replay() {
         let batch_sizes = Arc::new(Mutex::new(Vec::new()));
 
-        let run_once = |seed: u64, batch_log: Arc<Mutex<Vec<usize>>>| -> (
+        type OffballReplayOutcome = (
             [PlayerIntent; 4],
             [Option<[f64; 2]>; 4],
             Vec<DecisionRecord>,
             u8,
             u8,
-        ) {
+        );
+        let run_once = |seed: u64, batch_log: Arc<Mutex<Vec<usize>>>| -> OffballReplayOutcome {
             let mut engine = setup_live_offense_engine(seed);
             let r1 = engine.state.team_states[0].active_lineup_slots[1];
             let r2 = engine.state.team_states[0].active_lineup_slots[2];

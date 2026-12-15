@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use crate::decision::{DecisionKind, LegalAction};
 use crate::execution_hooks::{
     self, ReplacementObservation, RotationObservation, RotationPlan, RotationPlayer, Substitution,
 };
@@ -11,7 +12,6 @@ use crate::rotation::{
     update_clutch_coaching_flags, ClutchCoachingContext, SubstitutionPlanContext,
 };
 use crate::rules::{inbound_window_permissions, is_team_in_bonus, validate_substitution};
-use crate::decision::{DecisionKind, LegalAction};
 use crate::{enums::*, events::*};
 
 use crate::engine::SimulationEngine;
@@ -319,7 +319,8 @@ impl SimulationEngine {
     ) -> (Vec<SubstitutionCandidate>, BTreeMap<String, String>) {
         let default_plan = self.build_default_rotation_plan(team_idx, side, upcoming_offense);
         let default_subs: Vec<Substitution> = default_plan.into_iter().flatten().collect();
-        let default_valid = !default_subs.is_empty() && self.valid_voluntary_plan(side, &default_plan);
+        let default_valid =
+            !default_subs.is_empty() && self.valid_voluntary_plan(side, &default_plan);
 
         let mut candidates = Vec::new();
         let empty_plan = [None; crate::rotation::MAX_PLANNED_SUBSTITUTIONS];
@@ -568,9 +569,12 @@ impl SimulationEngine {
                     }
                 }
                 let policy_side = Self::policy_side(team_idx);
+                let has_custom_sub = self
+                    .decision_router
+                    .has_custom_provider(policy_side, DecisionKind::Substitution);
                 if self
                     .decision_router
-                    .has_custom_provider(policy_side, DecisionKind::Substitution)
+                    .should_invoke(policy_side, DecisionKind::Substitution)
                 {
                     let (candidates, ctx) =
                         self.build_substitution_candidates(team_idx, side, upcoming_offense);
@@ -587,19 +591,21 @@ impl SimulationEngine {
                             ctx,
                             &mut rng,
                         ) {
-                            if let Some(chosen) =
-                                candidates.iter().find(|c| c.action.id == chosen_id)
-                            {
-                                if self.valid_voluntary_plan(side, &chosen.plan) {
-                                    for sub in chosen.plan.into_iter().flatten() {
-                                        self.apply_substitution(
-                                            side,
-                                            sub.out,
-                                            sub.incoming,
-                                            sub.priority_tier,
-                                        );
+                            if has_custom_sub {
+                                if let Some(chosen) =
+                                    candidates.iter().find(|c| c.action.id == chosen_id)
+                                {
+                                    if self.valid_voluntary_plan(side, &chosen.plan) {
+                                        for sub in chosen.plan.into_iter().flatten() {
+                                            self.apply_substitution(
+                                                side,
+                                                sub.out,
+                                                sub.incoming,
+                                                sub.priority_tier,
+                                            );
+                                        }
+                                        continue;
                                     }
-                                    continue;
                                 }
                             }
                         }
@@ -693,19 +699,20 @@ mod unified_substitution_tests {
     };
 
     use crate::decision::TeamSide;
-    use crate::enums::{GamePhase, ROSTER_IDX_NONE};
-    use crate::model::NullSimSink;
-    use crate::test_common as common;
     use crate::decision::{
         DecisionInput, DecisionKind, DecisionOutput, DecisionProvider, DecisionProviderError,
         DecisionRouter, DecisionSource,
     };
+    use crate::enums::{GamePhase, ROSTER_IDX_NONE};
+    use crate::model::NullSimSink;
+    use crate::test_common as common;
     use hoops_spec::RuleSet;
 
     use super::SimulationEngine;
 
     fn make_timeout_engine() -> SimulationEngine {
-        let spec = common::make_init_spec_with_ruleset(42, RuleSet::nba_default(), "home", "away", 12);
+        let spec =
+            common::make_init_spec_with_ruleset(42, RuleSet::nba_default(), "home", "away", 12);
         let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
         engine.state.q1_game_clock_ever_started = true;
         engine.state.quarter = 2;
@@ -772,7 +779,10 @@ mod unified_substitution_tests {
                 .get("on_court")
                 .expect("on_court context present");
             assert!(on_court_ctx.contains("stamina=85%"), "got: {on_court_ctx}");
-            assert!(!on_court_ctx.contains("8500%"), "unnormalized stamina: {on_court_ctx}");
+            assert!(
+                !on_court_ctx.contains("8500%"),
+                "unnormalized stamina: {on_court_ctx}"
+            );
 
             let swap = input
                 .legal_actions

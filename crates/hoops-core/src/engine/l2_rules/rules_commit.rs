@@ -694,7 +694,11 @@ impl SimulationEngine {
         self.open_pending_ruling(rid, self.state.sim_tick, call, false);
     }
 
-    pub(in crate::engine) fn advance_backcourt_count(&mut self, side: CommandSide, handler: u8) -> bool {
+    pub(in crate::engine) fn advance_backcourt_count(
+        &mut self,
+        side: CommandSide,
+        handler: u8,
+    ) -> bool {
         if !self.state.game_clock_ticked_this_step {
             return false;
         }

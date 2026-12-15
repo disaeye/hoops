@@ -837,7 +837,11 @@ impl SimulationEngine {
         }
     }
 
-    pub(in crate::engine) fn perform_stage6b_review(&mut self, requester: CommandSide, review_origin: u8) {
+    pub(in crate::engine) fn perform_stage6b_review(
+        &mut self,
+        requester: CommandSide,
+        review_origin: u8,
+    ) {
         let mut ruling = match self.state.active_pending_ruling.take() {
             Some(r) => r,
             None => return,

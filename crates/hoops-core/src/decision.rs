@@ -216,6 +216,7 @@ impl PlayerDecisionClock {
     /// Compute the effective cadence in ticks as:
     /// `clamp(base_ticks + delta_role + delta_state + delta_jitter, t_min_ticks, t_max_ticks)`.
     /// `t_min_ticks` and `t_max_ticks` remain pure individual physiological bounds.
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_cadence(
         &self,
         attrs: &[u8; 38],
@@ -243,7 +244,9 @@ impl PlayerDecisionClock {
             }
             DecisionRoleContext::Defense => {
                 let def_skill = norm(AttrIdx::PerimeterDefense).max(norm(AttrIdx::InteriorDefense));
-                0.40 * norm(AttrIdx::HelpDefenseIq) + 0.35 * norm(AttrIdx::Hustle) + 0.25 * def_skill
+                0.40 * norm(AttrIdx::HelpDefenseIq)
+                    + 0.35 * norm(AttrIdx::Hustle)
+                    + 0.25 * def_skill
             }
         };
         let delta_role = (0.5 - engagement) * 4.0;
@@ -278,15 +281,19 @@ impl PlayerDecisionClock {
         };
 
         let raw = f64::from(self.bounds.base_ticks) + delta_role + delta_state + delta_jitter;
-        raw.round()
-            .clamp(
-                f64::from(self.bounds.t_min_ticks),
-                f64::from(self.bounds.t_max_ticks),
-            ) as u8
+        raw.round().clamp(
+            f64::from(self.bounds.t_min_ticks),
+            f64::from(self.bounds.t_max_ticks),
+        ) as u8
     }
 
     /// Schedule an event-driven wake-up; strictly bounded below by `t_min_ticks`.
-    pub fn schedule_event_wake(&mut self, sim_tick: u32, cadence_ticks: u8, interrupt_commit: bool) {
+    pub fn schedule_event_wake(
+        &mut self,
+        sim_tick: u32,
+        cadence_ticks: u8,
+        interrupt_commit: bool,
+    ) {
         let half = ((f64::from(cadence_ticks) * 0.5).round() as u8)
             .max(self.bounds.t_min_ticks)
             .min(self.bounds.t_max_ticks);
@@ -597,7 +604,14 @@ impl DecisionProvider for CodeDecisionProvider {
         let chosen = &input.legal_actions[chosen_idx];
         let mut probs = BTreeMap::new();
         for (idx, action) in input.legal_actions.iter().enumerate() {
-            probs.insert(action.id.clone(), if sum_w > 0.0 { weights[idx] / sum_w } else { 0.0 });
+            probs.insert(
+                action.id.clone(),
+                if sum_w > 0.0 {
+                    weights[idx] / sum_w
+                } else {
+                    0.0
+                },
+            );
         }
         Ok(DecisionOutput {
             action_id: chosen.id.clone(),
@@ -653,7 +667,7 @@ impl Default for DecisionRouter {
             scoped_providers: BTreeMap::new(),
             player_providers: BTreeMap::new(),
             referee_provider: None,
-            record_tape: true,
+            record_tape: false,
             max_tape_records: 8192,
         }
     }
@@ -663,12 +677,14 @@ impl DecisionRouter {
     pub fn with_default(provider: Arc<dyn DecisionProvider>) -> Self {
         Self {
             default_provider: provider,
+            record_tape: true,
             ..Self::default()
         }
     }
 
     pub fn set_side_provider(&mut self, side: TeamSide, provider: Arc<dyn DecisionProvider>) {
         self.side_providers.insert(side, provider);
+        self.record_tape = true;
     }
 
     pub fn set_scoped_provider(
@@ -682,6 +698,7 @@ impl DecisionRouter {
         } else {
             self.scoped_providers.insert((side, kind), provider);
         }
+        self.record_tape = true;
     }
 
     pub fn set_player_provider(
@@ -693,10 +710,12 @@ impl DecisionRouter {
     ) {
         self.player_providers
             .insert((side, roster_idx, kind), provider);
+        self.record_tape = true;
     }
 
     pub fn set_referee_provider(&mut self, provider: Arc<dyn DecisionProvider>) {
         self.referee_provider = Some(provider);
+        self.record_tape = true;
     }
 
     pub fn has_custom_referee_provider(&self) -> bool {
@@ -738,6 +757,19 @@ impl DecisionRouter {
         self.scoped_providers.contains_key(&(side, kind)) || self.side_providers.contains_key(&side)
     }
 
+    pub fn should_invoke(&self, side: TeamSide, kind: DecisionKind) -> bool {
+        self.record_tape || self.has_custom_provider(side, kind)
+    }
+
+    pub fn should_invoke_for_actor(
+        &self,
+        side: TeamSide,
+        actor_roster_idx: Option<u8>,
+        kind: DecisionKind,
+    ) -> bool {
+        self.record_tape || self.has_custom_provider_for_actor(side, actor_roster_idx, kind)
+    }
+
     pub fn provider_for(&self, side: TeamSide, kind: DecisionKind) -> &dyn DecisionProvider {
         self.provider_for_actor(side, None, kind)
     }
@@ -767,6 +799,10 @@ impl DecisionRouter {
 
     pub fn record_tape(&self) -> bool {
         self.record_tape
+    }
+
+    pub fn set_record_tape(&mut self, record_tape: bool) {
+        self.record_tape = record_tape;
     }
 
     pub fn max_tape_records(&self) -> usize {
@@ -818,7 +854,10 @@ mod tests {
     fn code_provider_selects_highest_scored_action_and_sanitizes_for_models() {
         let input = sample_input();
         let sanitized = input.sanitized_for_model();
-        assert!(sanitized.legal_actions.iter().all(|a| a.code_score.is_none()));
+        assert!(sanitized
+            .legal_actions
+            .iter()
+            .all(|a| a.code_score.is_none()));
 
         let provider = CodeDecisionProvider::default();
         let mut rng = || 0.5;
@@ -860,7 +899,10 @@ mod tests {
             false,
             0.5,
         );
-        assert!(def_fresh < off_fresh, "expected def ({def_fresh}) < off ({off_fresh})");
+        assert!(
+            def_fresh < off_fresh,
+            "expected def ({def_fresh}) < off ({off_fresh})"
+        );
         assert!(def_fresh >= bounds.t_min_ticks && off_fresh <= bounds.t_max_ticks);
 
         // Extreme fatigue + contact recovery + jitter must NEVER exceed t_max_ticks
@@ -893,17 +935,61 @@ mod tests {
         router.set_referee_provider(ref_p);
 
         assert_eq!(
-            router.provider_for_actor(TeamSide::Home, Some(0), DecisionKind::OffBallDecision).id(),
+            router
+                .provider_for_actor(TeamSide::Home, Some(0), DecisionKind::OffBallDecision)
+                .id(),
             "star_p"
         );
         assert_eq!(
-            router.provider_for_actor(TeamSide::Home, Some(1), DecisionKind::OffBallDecision).id(),
+            router
+                .provider_for_actor(TeamSide::Home, Some(1), DecisionKind::OffBallDecision)
+                .id(),
             "team_p"
         );
         assert_eq!(
-            router.provider_for_actor(TeamSide::Home, None, DecisionKind::RefereeCall).id(),
+            router
+                .provider_for_actor(TeamSide::Home, None, DecisionKind::RefereeCall)
+                .id(),
             "ref_p"
         );
         assert!(router.has_custom_referee_provider());
+    }
+
+    #[test]
+    fn should_invoke_unifies_record_tape_and_custom_provider_gates() {
+        let mut router = DecisionRouter::default();
+        assert!(!router.record_tape());
+        assert!(!router.has_custom_provider(TeamSide::Home, DecisionKind::PlayCall));
+        assert!(!router.should_invoke(TeamSide::Home, DecisionKind::PlayCall));
+        assert!(!router.should_invoke_for_actor(
+            TeamSide::Home,
+            Some(0),
+            DecisionKind::OnBallDecision
+        ));
+
+        router.set_record_tape(true);
+        assert!(router.record_tape());
+        assert!(router.should_invoke(TeamSide::Home, DecisionKind::PlayCall));
+        assert!(router.should_invoke_for_actor(
+            TeamSide::Home,
+            Some(0),
+            DecisionKind::OnBallDecision
+        ));
+
+        let custom = Arc::new(CodeDecisionProvider::new("custom_p", 0.0, true));
+        router.set_player_provider(TeamSide::Home, 0, DecisionKind::OnBallDecision, custom);
+        assert!(router.record_tape());
+        router.set_record_tape(false);
+        assert!(router.should_invoke(TeamSide::Home, DecisionKind::OnBallDecision));
+        assert!(router.should_invoke_for_actor(
+            TeamSide::Home,
+            Some(0),
+            DecisionKind::OnBallDecision
+        ));
+        assert!(!router.should_invoke_for_actor(
+            TeamSide::Home,
+            Some(1),
+            DecisionKind::OnBallDecision
+        ));
     }
 }

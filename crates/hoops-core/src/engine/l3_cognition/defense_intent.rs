@@ -14,13 +14,13 @@
 use std::collections::BTreeMap;
 
 use crate::config_ir::AttrIdx;
-use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
-use crate::rng::Philox4x32_10;
 use crate::decision::{
     CodeDecisionProvider, CourtObservation, DecisionInput, DecisionKind, DecisionOutput,
     DecisionProvider, DecisionProviderError, DecisionRecord, DecisionRoleContext, DecisionSource,
     DefensiveIntent, LegalAction, PlayerIntent,
 };
+use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
+use crate::rng::Philox4x32_10;
 
 use crate::engine::SimulationEngine;
 
@@ -222,8 +222,7 @@ impl SimulationEngine {
         let clutch_active = self.is_defense_clutch_active();
         let lineup = self.state.team_states[def_idx].active_lineup_slots;
 
-        for slot in 0..5 {
-            let roster_idx = lineup[slot];
+        for (slot, &roster_idx) in lineup.iter().enumerate() {
             if roster_idx == ROSTER_IDX_NONE || usize::from(roster_idx) >= self.state.players.len()
             {
                 continue;
@@ -263,21 +262,94 @@ impl SimulationEngine {
         let clutch_active = self.is_defense_clutch_active();
         let lineup = self.state.team_states[def_idx].active_lineup_slots;
 
-        let mut base_obs: Option<CourtObservation> = None;
-        let mut pending: Vec<PendingDefenseActor> = Vec::with_capacity(5);
-
-        for slot in 0..5 {
-            let roster_idx = lineup[slot];
+        let mut due_slots = [(0usize, 0u8); 5];
+        let mut due_count = 0usize;
+        for (slot, &roster_idx) in lineup.iter().enumerate() {
             if roster_idx == ROSTER_IDX_NONE || usize::from(roster_idx) >= self.state.players.len()
             {
                 continue;
             }
-            if !self.state.players[usize::from(roster_idx)]
+            if self.state.players[usize::from(roster_idx)]
                 .decision_clock
                 .is_due(sim_tick)
             {
-                continue;
+                due_slots[due_count] = (slot, roster_idx);
+                due_count += 1;
             }
+        }
+        if due_count == 0 {
+            return;
+        }
+
+        let any_needs_provider = (0..due_count).any(|i| {
+            let (_, roster_idx) = due_slots[i];
+            self.decision_router.should_invoke_for_actor(
+                side,
+                Some(roster_idx),
+                DecisionKind::DefensiveDecision,
+            ) || self
+                .decision_router
+                .provider_for_actor(side, Some(roster_idx), DecisionKind::DefensiveDecision)
+                .id()
+                != "code_default"
+        });
+
+        if !any_needs_provider {
+            // Zero-allocation native fast path matching `CodeDecisionProvider::default()` (argmax).
+            for &(slot, roster_idx) in &due_slots[..due_count] {
+                let Some(attrs) = self.defense_player_attrs(def_idx, roster_idx) else {
+                    continue;
+                };
+                let jitter =
+                    self.defense_deterministic_u53(roster_idx, SALT_STEP_JITTER, slot as u32);
+                let player = &self.state.players[usize::from(roster_idx)];
+                let cadence_ticks = player.decision_clock.compute_cadence(
+                    &attrs,
+                    DecisionRoleContext::Defense,
+                    player.cumulative_stamina,
+                    player.burst_energy,
+                    player.contact_recovery_ticks,
+                    clutch_active,
+                    jitter,
+                );
+                let situation = self.classify_defense_situation(def_idx, slot, roster_idx);
+                let (scored, count) =
+                    self.score_defense_candidates(def_idx, slot, roster_idx, &attrs, situation);
+                if count == 0 {
+                    continue;
+                }
+                let chosen_intent = scored[..count]
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|&(intent, _)| intent)
+                    .unwrap_or(scored[0].0);
+                let min_commit = min_commit_ticks_for(chosen_intent, cadence_ticks);
+                {
+                    let player = &mut self.state.players[usize::from(roster_idx)];
+                    player.decision_clock.commit_intent(
+                        sim_tick,
+                        PlayerIntent::Defense(chosen_intent),
+                        cadence_ticks,
+                        min_commit,
+                    );
+                }
+                if let Some(target_xy) = self.defense_intent_target_xy(def_idx, roster_idx) {
+                    let player = &mut self.state.players[usize::from(roster_idx)];
+                    player.help_committed_xy = target_xy;
+                    player.help_target_valid = true;
+                    player.help_reaction_timer_ds = 0;
+                } else {
+                    let player = &mut self.state.players[usize::from(roster_idx)];
+                    player.help_target_valid = false;
+                }
+            }
+            return;
+        }
+
+        let mut base_obs: Option<CourtObservation> = None;
+        let mut pending: Vec<PendingDefenseActor> = Vec::with_capacity(due_count);
+
+        for &(slot, roster_idx) in &due_slots[..due_count] {
             let Some(attrs) = self.defense_player_attrs(def_idx, roster_idx) else {
                 continue;
             };
@@ -309,18 +381,19 @@ impl SimulationEngine {
             actor_obs
                 .context
                 .insert("def_slot".to_string(), slot.to_string());
-            actor_obs.context.insert(
-                "situation".to_string(),
-                situation.tag_str().to_string(),
-            );
+            actor_obs
+                .context
+                .insert("situation".to_string(), situation.tag_str().to_string());
             let assigned_off_slot = self.state.defense_plans[def_idx].matchups()[slot];
             actor_obs.context.insert(
                 "assigned_off_slot".to_string(),
                 assigned_off_slot.to_string(),
             );
 
-            let legal_actions: Vec<LegalAction> =
-                candidates.iter().map(|(action, _)| action.clone()).collect();
+            let legal_actions: Vec<LegalAction> = candidates
+                .iter()
+                .map(|(action, _)| action.clone())
+                .collect();
             let input = DecisionInput {
                 kind: DecisionKind::DefensiveDecision,
                 instruction: format!(
@@ -398,7 +471,9 @@ impl SimulationEngine {
                 Philox4x32_10::words_to_u53_low(words)
             };
 
-            let mut outputs = provider.decide_batch(&batch_inputs, &mut rng_sample).into_iter();
+            let mut outputs = provider
+                .decide_batch(&batch_inputs, &mut rng_sample)
+                .into_iter();
             for &member_idx in &member_indices {
                 let res = outputs.next().unwrap_or_else(|| {
                     Err(DecisionProviderError::Protocol(
@@ -424,10 +499,8 @@ impl SimulationEngine {
             let (chosen_intent, chosen_action, record_source, confidence, probabilities, rationale) =
                 match result {
                     Ok(out) => {
-                        if let Some((action, intent)) = actor
-                            .candidates
-                            .iter()
-                            .find(|(a, _)| a.id == out.action_id)
+                        if let Some((action, intent)) =
+                            actor.candidates.iter().find(|(a, _)| a.id == out.action_id)
                         {
                             (
                                 *intent,
@@ -632,12 +705,31 @@ impl SimulationEngine {
                     .offense_slot_xy(off_idx, target_slot)
                     .unwrap_or(handler_xy);
                 let (ux, uy, dist) = unit_vec(target_xy, rim_xy);
-                if dist > 1.0e-6 {
-                    let step = (dist * 0.55).clamp(1.3, 3.2).min(dist * 0.85);
+                let mut pt = if dist > 1.0e-6 {
+                    let step = (dist * 0.45).clamp(1.2, 2.6).min(dist * 0.75);
                     [target_xy[0] + ux * step, target_xy[1] + uy * step]
                 } else {
                     rim_xy
+                };
+                // Under defensive 3-second rules, keep weak-side help shading on the edge
+                // of the lane rather than camping dead-center in the paint.
+                if self.ruleset.clocks.defensive_3sec_enabled {
+                    let radius = self.teams[def_idx].players[usize::from(roster_idx) % 15]
+                        .physical
+                        .collision_radius_m();
+                    if self.geom.footprint_intersects_paint(
+                        pt[0],
+                        pt[1],
+                        off_attack_dir,
+                        Self::DEF_3S_LANE_EXTEND_M,
+                        radius,
+                    ) {
+                        let lane_edge = self.geom.paint_width_m * 0.5 + radius + 0.25;
+                        let side_sign = if self_xy[1] >= 0.0 { 1.0 } else { -1.0 };
+                        pt[1] = side_sign * lane_edge;
+                    }
                 }
+                pt
             }
             DefensiveIntent::Closeout { target_slot } => {
                 let target_xy = self
@@ -657,7 +749,15 @@ impl SimulationEngine {
             ],
         };
 
-        Some(self.clamp_defense_target_xy(raw_target))
+        let clamped = self.clamp_defense_target_xy(raw_target);
+        // Always enforce the 3-second lane tap-out safety constraint when active.
+        let ((tx, ty, _, _, _), _) = self.paint_tap_out_override(
+            def_idx,
+            roster_idx,
+            self.state.ball_in_frontcourt,
+            (clamped[0], clamped[1], None, 0.9, false),
+        );
+        Some([tx, ty])
     }
 
     pub(crate) fn classify_defense_situation(
@@ -741,7 +841,8 @@ impl SimulationEngine {
         let assigned_xy = self
             .offense_slot_xy(off_idx, assigned_off_slot as u8)
             .unwrap_or([player.x_m, player.y_m]);
-        let dist_to_assigned = libm::hypot(assigned_xy[0] - player.x_m, assigned_xy[1] - player.y_m);
+        let dist_to_assigned =
+            libm::hypot(assigned_xy[0] - player.x_m, assigned_xy[1] - player.y_m);
         let dist_to_ball = libm::hypot(ball_xy[0] - player.x_m, ball_xy[1] - player.y_m);
 
         let opposite_half_y = assigned_xy[1] * ball_xy[1] < -0.5;
@@ -762,14 +863,14 @@ impl SimulationEngine {
         }
     }
 
-    pub(crate) fn build_defense_candidates(
+    fn score_defense_candidates(
         &self,
         def_idx: usize,
         def_slot: usize,
         roster_idx: u8,
         attrs: &[u8; 38],
         situation: DefenseTacticalSituation,
-    ) -> Vec<(LegalAction, DefensiveIntent)> {
+    ) -> ([(DefensiveIntent, f64); 8], usize) {
         let off_idx = 1 - def_idx;
         let matchups = self.state.defense_plans[def_idx].matchups();
         let assigned_off_slot = matchups[def_slot].min(4);
@@ -785,41 +886,48 @@ impl SimulationEngine {
         let box_out = attr_norm(attrs, AttrIdx::BoxOut);
         let def_reb = attr_norm(attrs, AttrIdx::DefensiveRebound);
 
-        let mut list: Vec<(DefensiveIntent, f64)> = Vec::with_capacity(6);
+        let mut buf = [(DefensiveIntent::StayHome, 0.0_f64); 8];
+        let mut len = 0usize;
+        let mut push = |intent: DefensiveIntent, score: f64| {
+            if len < buf.len() {
+                buf[len] = (intent, (score * 1000.0).round() / 1000.0);
+                len += 1;
+            }
+        };
 
         match situation {
             DefenseTacticalSituation::ShotOrReboundWindow => {
                 let box_score = 0.60 + 0.30 * box_out + 0.10 * inter;
                 let chase_score = 0.55 + 0.25 * def_reb + 0.20 * hustle;
-                list.push((
+                push(
                     DefensiveIntent::BoxOut {
                         target_slot: assigned_off_slot,
                     },
                     box_score,
-                ));
-                list.push((DefensiveIntent::ChaseRebound, chase_score));
+                );
+                push(DefensiveIntent::ChaseRebound, chase_score);
             }
             DefenseTacticalSituation::OnBallScreenEngaged { partner_slot } => {
-                list.push((
+                push(
                     DefensiveIntent::FightOverScreen,
                     0.55 + 0.30 * screen_nav + 0.15 * perim,
-                ));
-                list.push((
+                );
+                push(
                     DefensiveIntent::GoUnderScreen,
                     0.50 + 0.20 * help_iq + 0.10 * inter,
-                ));
-                list.push((
+                );
+                push(
                     DefensiveIntent::CallSwitch { partner_slot },
                     0.52 + 0.25 * help_iq + 0.15 * perim,
-                ));
-                list.push((
+                );
+                push(
                     DefensiveIntent::HedgeAndRecover,
                     0.48 + 0.25 * hustle + 0.15 * screen_nav,
-                ));
-                list.push((
+                );
+                push(
                     DefensiveIntent::BlitzTrap,
                     0.40 + 0.25 * steal + 0.20 * hustle,
-                ));
+                );
             }
             DefenseTacticalSituation::OnBall {
                 shooter_threatening,
@@ -828,29 +936,29 @@ impl SimulationEngine {
                 let near_sideline = libm::fabs(player.y_m) >= self.geom.half_width_m - 2.6;
                 let late_clock = self.state.shot_clock_ds.is_some_and(|sc| sc <= 50);
 
-                list.push((
+                push(
                     DefensiveIntent::TightPressure,
                     0.55 + 0.30 * perim + 0.15 * steal,
-                ));
-                list.push((
+                );
+                push(
                     DefensiveIntent::SagContain,
                     0.52 + 0.25 * help_iq + 0.15 * inter,
-                ));
+                );
                 if shooter_threatening {
-                    list.push((
+                    push(
                         DefensiveIntent::ContestJump,
                         0.68 + 0.22 * block + 0.10 * closeout,
-                    ));
-                    list.push((
+                    );
+                    push(
                         DefensiveIntent::StayDown,
                         0.60 + 0.25 * help_iq + 0.10 * perim,
-                    ));
+                    );
                 }
                 if near_sideline || late_clock {
-                    list.push((
+                    push(
                         DefensiveIntent::BlitzTrap,
                         0.50 + 0.25 * steal + 0.20 * hustle,
-                    ));
+                    );
                 }
             }
             DefenseTacticalSituation::OffBall {
@@ -858,46 +966,82 @@ impl SimulationEngine {
                 closeout_target_slot,
                 help_target_slot,
             } => {
-                list.push((
+                push(
                     DefensiveIntent::StayHome,
                     0.54 + 0.20 * perim + 0.15 * help_iq,
-                ));
-                list.push((
+                );
+                push(
                     DefensiveIntent::DenyPass,
                     0.48 + 0.25 * steal + 0.20 * hustle + if weak_side { -0.08 } else { 0.10 },
-                ));
-                list.push((
+                );
+                push(
                     DefensiveIntent::StuntAndRecover,
                     0.50 + 0.25 * help_iq + 0.15 * hustle,
-                ));
+                );
                 if weak_side {
                     let target_slot = help_target_slot.unwrap_or_else(|| {
                         self.offense_handler_slot(off_idx)
                             .map(|s| s as u8)
                             .unwrap_or(assigned_off_slot)
                     });
-                    list.push((
+                    let player = &self.state.players[usize::from(roster_idx)];
+                    let off_attack_dir =
+                        crate::rules::attack_direction(self.state.quarter, off_idx);
+                    let rim = self.geom.rim_xy(off_attack_dir);
+                    let handler_attacking = self
+                        .offense_handler_slot(off_idx)
+                        .and_then(|hs| {
+                            let hr = self.state.team_states[off_idx].active_lineup_slots[hs];
+                            (hr != ROSTER_IDX_NONE).then_some(&self.state.players[usize::from(hr)])
+                        })
+                        .is_some_and(|hp| {
+                            hp.action_state == PlayerActionState::Drive
+                                || libm::hypot(hp.x_m - rim.0, hp.y_m - rim.1) <= 4.8
+                        });
+                    let paint_penalty = if self.ruleset.clocks.defensive_3sec_enabled
+                        && player.paint_timer_ds >= 6
+                    {
+                        -0.35
+                    } else {
+                        0.0
+                    };
+                    let base = if handler_attacking { 0.62 } else { 0.48 };
+                    push(
                         DefensiveIntent::HelpRotate { target_slot },
-                        0.62 + 0.25 * help_iq + 0.15 * inter,
-                    ));
+                        base + 0.25 * help_iq + 0.15 * inter + paint_penalty,
+                    );
                 }
                 if let Some(target_slot) = closeout_target_slot {
-                    list.push((
+                    push(
                         DefensiveIntent::Closeout { target_slot },
                         0.58 + 0.25 * closeout + 0.15 * hustle,
-                    ));
+                    );
                 }
             }
         }
 
-        list.into_iter()
-            .map(|(intent, score)| {
+        (buf, len)
+    }
+
+    pub(crate) fn build_defense_candidates(
+        &self,
+        def_idx: usize,
+        def_slot: usize,
+        roster_idx: u8,
+        attrs: &[u8; 38],
+        situation: DefenseTacticalSituation,
+    ) -> Vec<(LegalAction, DefensiveIntent)> {
+        let (buf, len) =
+            self.score_defense_candidates(def_idx, def_slot, roster_idx, attrs, situation);
+        buf[..len]
+            .iter()
+            .map(|&(intent, rounded_score)| {
                 let (label, description) = intent_label_and_desc(intent);
                 let action = LegalAction {
                     id: intent_action_id(intent),
                     label,
                     description,
-                    code_score: Some((score * 1000.0).round() / 1000.0),
+                    code_score: Some(rounded_score),
                 };
                 (action, intent)
             })
@@ -941,7 +1085,10 @@ impl SimulationEngine {
     fn defense_player_attrs(&self, def_idx: usize, roster_idx: u8) -> Option<[u8; 38]> {
         let offset = def_idx * 15;
         let rank = usize::from(roster_idx).checked_sub(offset)?;
-        self.teams[def_idx].players.get(rank).map(|s| s.attributes.0)
+        self.teams[def_idx]
+            .players
+            .get(rank)
+            .map(|s| s.attributes.0)
     }
 
     fn defense_deterministic_u53(&self, roster_idx: u8, salt: u32, lane: u32) -> f64 {
@@ -1031,15 +1178,21 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::decision::TeamSide;
+    use crate::decision::{CognitiveBounds, DecisionRouter, PlayerDecisionClock};
     use crate::engine::screens::ScreenObservation;
     use crate::model::VecSimSink;
     use crate::test_common as common;
-    use crate::decision::{CognitiveBounds, DecisionRouter, PlayerDecisionClock};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     fn make_live_engine(seed: u64) -> SimulationEngine {
-        let spec = common::make_init_spec_with_ruleset(seed, crate::config_ir::RuleSet::nba_default(), "h", "a", 12);
+        let spec = common::make_init_spec_with_ruleset(
+            seed,
+            crate::config_ir::RuleSet::nba_default(),
+            "h",
+            "a",
+            12,
+        );
         let mut sink = VecSimSink::default();
         let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
         engine.state.sim_tick = 100;
@@ -1073,11 +1226,11 @@ mod tests {
 
         // Place defense (Away, team 1) guarding their matchups.
         let def_coords = [
-            (6.5, 2.2),  // slot 0: on-ball defender
-            (8.0, 5.5),  // slot 1: strong-side off-ball
-            (8.5, -3.5), // slot 2: weak-side off-ball (> 1.8m from matchup -> closeout eligible)
+            (6.5, 2.2),   // slot 0: on-ball defender
+            (8.0, 5.5),   // slot 1: strong-side off-ball
+            (8.5, -3.5),  // slot 2: weak-side off-ball (> 1.8m from matchup -> closeout eligible)
             (10.5, -3.0), // slot 3: weak-side low-man help
-            (9.5, 1.2),  // slot 4: big defender
+            (9.5, 1.2),   // slot 4: big defender
         ];
         for (slot, &(x, y)) in def_coords.iter().enumerate() {
             let r = engine.state.team_states[1].active_lineup_slots[slot];
@@ -1199,11 +1352,14 @@ mod tests {
         assert!(on_ball_cands.contains(&DefensiveIntent::SagContain));
         assert!(on_ball_cands.contains(&DefensiveIntent::ContestJump));
         assert!(on_ball_cands.contains(&DefensiveIntent::StayDown));
-        assert!(
-            !on_ball_cands
-                .iter()
-                .any(|i| matches!(i, DefensiveIntent::HelpRotate { .. } | DefensiveIntent::BoxOut { .. } | DefensiveIntent::ChaseRebound | DefensiveIntent::DenyPass | DefensiveIntent::FightOverScreen))
-        );
+        assert!(!on_ball_cands.iter().any(|i| matches!(
+            i,
+            DefensiveIntent::HelpRotate { .. }
+                | DefensiveIntent::BoxOut { .. }
+                | DefensiveIntent::ChaseRebound
+                | DefensiveIntent::DenyPass
+                | DefensiveIntent::FightOverScreen
+        )));
 
         // 2. Weak-side off-ball defender (slot 2 is on -Y opposite +Y ball, > 1.8m away).
         let weak_r = engine.state.team_states[def_idx].active_lineup_slots[2];
@@ -1227,16 +1383,14 @@ mod tests {
         assert!(weak_cands.contains(&DefensiveIntent::StuntAndRecover));
         assert!(weak_cands.contains(&DefensiveIntent::HelpRotate { target_slot: 0 }));
         assert!(weak_cands.contains(&DefensiveIntent::Closeout { target_slot: 2 }));
-        assert!(
-            !weak_cands.iter().any(|i| matches!(
-                i,
-                DefensiveIntent::TightPressure
-                    | DefensiveIntent::FightOverScreen
-                    | DefensiveIntent::ContestJump
-                    | DefensiveIntent::BoxOut { .. }
-                    | DefensiveIntent::ChaseRebound
-            ))
-        );
+        assert!(!weak_cands.iter().any(|i| matches!(
+            i,
+            DefensiveIntent::TightPressure
+                | DefensiveIntent::FightOverScreen
+                | DefensiveIntent::ContestJump
+                | DefensiveIntent::BoxOut { .. }
+                | DefensiveIntent::ChaseRebound
+        )));
 
         // 3. On-ball with active screen engaged.
         let screener_r = engine.state.team_states[0].active_lineup_slots[4];
@@ -1264,19 +1418,21 @@ mod tests {
         assert!(screen_cands.contains(&DefensiveIntent::CallSwitch { partner_slot: 4 }));
         assert!(screen_cands.contains(&DefensiveIntent::HedgeAndRecover));
         assert!(screen_cands.contains(&DefensiveIntent::BlitzTrap));
-        assert!(
-            !screen_cands.iter().any(|i| matches!(
-                i,
-                DefensiveIntent::StayHome
-                    | DefensiveIntent::HelpRotate { .. }
-                    | DefensiveIntent::BoxOut { .. }
-            ))
-        );
+        assert!(!screen_cands.iter().any(|i| matches!(
+            i,
+            DefensiveIntent::StayHome
+                | DefensiveIntent::HelpRotate { .. }
+                | DefensiveIntent::BoxOut { .. }
+        )));
 
         // 4. Shot in flight / rebound window.
         engine.state.game_phase = GamePhase::ShotInFlight;
         engine.state.ball.ball_state = BallState::ShotFlight;
-        let reb_sit = engine.classify_defense_situation(def_idx, 3, engine.state.team_states[def_idx].active_lineup_slots[3]);
+        let reb_sit = engine.classify_defense_situation(
+            def_idx,
+            3,
+            engine.state.team_states[def_idx].active_lineup_slots[3],
+        );
         assert_eq!(reb_sit, DefenseTacticalSituation::ShotOrReboundWindow);
         let reb_r = engine.state.team_states[def_idx].active_lineup_slots[3];
         let reb_attrs = engine.defense_player_attrs(def_idx, reb_r).unwrap();
@@ -1449,7 +1605,9 @@ mod tests {
         engine.state.players[usize::from(on_ball_r)]
             .decision_clock
             .active_intent = PlayerIntent::None;
-        assert!(engine.defense_intent_target_xy(def_idx, on_ball_r).is_none());
+        assert!(engine
+            .defense_intent_target_xy(def_idx, on_ball_r)
+            .is_none());
 
         let all_intents = [
             DefensiveIntent::TightPressure,

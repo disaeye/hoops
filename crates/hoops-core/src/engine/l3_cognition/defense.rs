@@ -130,7 +130,12 @@ impl SimulationEngine {
     ) -> bool {
         use execution_hooks::Reaction::{Jump, StayDown};
         let side = Self::policy_side(def_idx);
-        if self.decision_router.has_custom_provider_for_actor(
+        let has_custom_def = self.decision_router.has_custom_provider_for_actor(
+            side,
+            Some(roster),
+            crate::decision::DecisionKind::DefensiveDecision,
+        );
+        if self.decision_router.should_invoke_for_actor(
             side,
             Some(roster),
             crate::decision::DecisionKind::DefensiveDecision,
@@ -161,13 +166,17 @@ impl SimulationEngine {
                 ctx,
                 &mut rng,
             ) {
-                return chosen_id == "jump_contest";
+                if has_custom_def {
+                    return chosen_id == "jump_contest";
+                }
             }
         }
         let player = self.player_policy_observation(def_idx, roster);
         let proposed = execution_hooks::decide_without_rng(
-            self.policies
-                .at_player::<execution_hooks::Contest>(player, self.player_policy_slot(player.roster)),
+            self.policies.at_player::<execution_hooks::Contest>(
+                player,
+                self.player_policy_slot(player.roster),
+            ),
             &(player, cue),
             &[StayDown, Jump],
             &(),
@@ -189,7 +198,10 @@ impl SimulationEngine {
     /// Position the defense for a dead-ball inbound from within the defense domain.
     /// The offense setup passes public court geometry and inbound location; only
     /// this module reads the defensive matchup state used to place defenders.
-    pub(in crate::engine) fn setup_defensive_inbound_formation(&mut self, setup: InboundDefenseSetup) {
+    pub(in crate::engine) fn setup_defensive_inbound_formation(
+        &mut self,
+        setup: InboundDefenseSetup,
+    ) {
         let InboundDefenseSetup {
             off_idx,
             def_idx,
@@ -419,21 +431,55 @@ impl SimulationEngine {
         });
         let gameplan_id = self.state.defense_plans[def_idx].gameplan_id();
         let side = Self::policy_side(def_idx);
-        if self.decision_router.has_custom_provider(
-            side,
-            crate::decision::DecisionKind::DefenseScheme,
-        ) {
+        let has_custom_scheme = self
+            .decision_router
+            .has_custom_provider(side, crate::decision::DecisionKind::DefenseScheme);
+        if self
+            .decision_router
+            .should_invoke(side, crate::decision::DecisionKind::DefenseScheme)
+        {
             let current = self.state.defense_plans[def_idx].adaptive_coverage();
             let mut dctx = std::collections::BTreeMap::new();
-            dctx.insert("current_coverage".to_string(), format!("{:?}", current.active_coverage));
+            dctx.insert(
+                "current_coverage".to_string(),
+                format!("{:?}", current.active_coverage),
+            );
             dctx.insert("points_allowed".to_string(), points_allowed.to_string());
-            dctx.insert("opposing_three_point_threat".to_string(), off_has_three_threat.to_string());
+            dctx.insert(
+                "opposing_three_point_threat".to_string(),
+                off_has_three_threat.to_string(),
+            );
             let cov_options = [
-                (PnrCoverageKind::Drop, "drop", "Drop", "Drop big toward the paint to protect the rim"),
-                (PnrCoverageKind::Switch, "switch", "Switch", "Switch all ball screens to neutralize pull-ups"),
-                (PnrCoverageKind::Blitz, "blitz", "Blitz", "Trap the ball handler aggressively off the screen"),
-                (PnrCoverageKind::HighShowAndRecover, "hedge", "Hedge", "Hard show and recover on the ball handler"),
-                (PnrCoverageKind::Ice, "ice", "Ice", "Force the ball handler away from the screen toward the sideline"),
+                (
+                    PnrCoverageKind::Drop,
+                    "drop",
+                    "Drop",
+                    "Drop big toward the paint to protect the rim",
+                ),
+                (
+                    PnrCoverageKind::Switch,
+                    "switch",
+                    "Switch",
+                    "Switch all ball screens to neutralize pull-ups",
+                ),
+                (
+                    PnrCoverageKind::Blitz,
+                    "blitz",
+                    "Blitz",
+                    "Trap the ball handler aggressively off the screen",
+                ),
+                (
+                    PnrCoverageKind::HighShowAndRecover,
+                    "hedge",
+                    "Hedge",
+                    "Hard show and recover on the ball handler",
+                ),
+                (
+                    PnrCoverageKind::Ice,
+                    "ice",
+                    "Ice",
+                    "Force the ball handler away from the screen toward the sideline",
+                ),
             ];
             let legal: Vec<crate::decision::LegalAction> = cov_options
                 .iter()
@@ -441,7 +487,11 @@ impl SimulationEngine {
                     id: id.to_string(),
                     label: label.to_string(),
                     description: desc.to_string(),
-                    code_score: Some(if cov == current.active_coverage { 0.8 } else { 0.5 }),
+                    code_score: Some(if cov == current.active_coverage {
+                        0.8
+                    } else {
+                        0.5
+                    }),
                 })
                 .collect();
             let mut rng = || 0.5;
@@ -454,11 +504,15 @@ impl SimulationEngine {
                 dctx,
                 &mut rng,
             ) {
-                if let Some(&(cov, _, _, _)) = cov_options.iter().find(|&&(_, id, _, _)| id == chosen_id) {
-                    let mut next_cov = current;
-                    next_cov.active_coverage = cov;
-                    self.state.defense_plans[def_idx].set_adaptive_coverage(next_cov);
-                    return;
+                if has_custom_scheme {
+                    if let Some(&(cov, _, _, _)) =
+                        cov_options.iter().find(|&&(_, id, _, _)| id == chosen_id)
+                    {
+                        let mut next_cov = current;
+                        next_cov.active_coverage = cov;
+                        self.state.defense_plans[def_idx].set_adaptive_coverage(next_cov);
+                        return;
+                    }
                 }
             }
         }
@@ -485,8 +539,8 @@ impl SimulationEngine {
             if current.cooldown_remaining > 0 {
                 next.cooldown_remaining -= 1;
             } else {
-                let mut candidates = Vec::new();
-                candidates.push(current.active_coverage);
+                let mut candidates_buf = [current.active_coverage; 16];
+                let mut candidates_len = 1usize;
                 for trigger in &gp.adaptation_triggers {
                     let alternate = if !current.escalated
                         && current.active_coverage == trigger.watch_coverage
@@ -499,14 +553,20 @@ impl SimulationEngine {
                     } else {
                         None
                     };
-                    if let Some(value) = alternate.filter(|value| !candidates.contains(value)) {
-                        candidates.push(value);
+                    if let Some(value) =
+                        alternate.filter(|value| !candidates_buf[..candidates_len].contains(value))
+                    {
+                        if candidates_len < candidates_buf.len() {
+                            candidates_buf[candidates_len] = value;
+                            candidates_len += 1;
+                        }
                     }
                 }
+                let candidates = &candidates_buf[..candidates_len];
                 let proposed = execution_hooks::decide_without_rng(
                     policy,
                     &observation,
-                    &candidates,
+                    candidates,
                     &(&observation, gp),
                     |&(obs, gp)| {
                         let mut probe = obs.current;
@@ -933,7 +993,8 @@ impl SimulationEngine {
             |m| Some(*m),
             |m| candidates.contains(m),
         );
-        let Some(new_matchups) = self.accept_policy::<execution_hooks::DominoRotation>(def_idx, proposed)
+        let Some(new_matchups) =
+            self.accept_policy::<execution_hooks::DominoRotation>(def_idx, proposed)
         else {
             return 0;
         };
@@ -1138,8 +1199,9 @@ impl SimulationEngine {
                 |_| Some(true),
                 |_| true,
             );
-            Self::accept_policy_at::<execution_hooks::SwitchAssignment>(rejection, tick, def_idx, proposed)
-                == Some(true)
+            Self::accept_policy_at::<execution_hooks::SwitchAssignment>(
+                rejection, tick, def_idx, proposed,
+            ) == Some(true)
         };
         // One-shot PnR / off-ball screen defensive switch (never oscillates tick-to-tick)
         if in_frontcourt
@@ -1541,7 +1603,8 @@ impl SimulationEngine {
             sag_target: per_opp_sag_target.map(|op| op as u8),
         };
         let proposed = execution_hooks::decide_without_rng(
-            self.policies.at::<execution_hooks::CoordinateDefense>(team.side),
+            self.policies
+                .at::<execution_hooks::CoordinateDefense>(team.side),
             &observation,
             &[],
             &defaults,

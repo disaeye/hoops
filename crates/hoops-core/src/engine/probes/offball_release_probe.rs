@@ -26,7 +26,9 @@ type SeenLog = Arc<Mutex<Vec<Seen>>>;
 fn policies(seen: SeenLog, route: OffBallRoute) -> MatchPolicies {
     let mut registry = execution_hooks::PolicyRegistry::default();
     registry
-        .register::<execution_hooks::AssignRoles, _>("identity_roles", |_, _| Ok(Some([0, 1, 2, 3, 4])))
+        .register::<execution_hooks::AssignRoles, _>("identity_roles", |_, _| {
+            Ok(Some([0, 1, 2, 3, 4]))
+        })
         .unwrap();
     registry
         .register::<execution_hooks::StrictOffBall, _>("choose_release", move |request, _| {
@@ -67,7 +69,11 @@ fn policies(seen: SeenLog, route: OffBallRoute) -> MatchPolicies {
         .unwrap();
     let mut policies = MatchPolicies::new(registry);
     policies
-        .bind(TeamSide::Home, execution_hooks::AssignRoles::ID, "identity_roles")
+        .bind(
+            TeamSide::Home,
+            execution_hooks::AssignRoles::ID,
+            "identity_roles",
+        )
         .unwrap();
     policies
         .bind_personal(

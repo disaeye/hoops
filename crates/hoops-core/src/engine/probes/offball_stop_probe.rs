@@ -24,7 +24,11 @@ fn policies(seen: Seen) -> MatchPolicies {
     let mut policies = MatchPolicies::new(registry);
     for side in [TeamSide::Home, TeamSide::Away] {
         policies
-            .bind(side, execution_hooks::DecisionPointId::StrictOffBall, "record")
+            .bind(
+                side,
+                execution_hooks::DecisionPointId::StrictOffBall,
+                "record",
+            )
             .unwrap();
     }
     policies

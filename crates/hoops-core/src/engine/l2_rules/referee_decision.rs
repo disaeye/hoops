@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::decision::{DecisionKind, LegalAction, RefereeProfile};
 use crate::engine::SimulationEngine;
 use crate::enums::ROSTER_IDX_NONE;
-use crate::decision::{DecisionKind, LegalAction, RefereeProfile};
 
 /// Minimum allowed referee whistle reaction delay in ticks (0.1s).
 pub(in crate::engine) const MIN_WHISTLE_REACTION_TICKS: u8 = 1;
@@ -210,7 +210,10 @@ fn make_legal_action(
     }
 }
 
-fn best_scored_verdict(legal_actions: &[LegalAction], default_verdict: RefereeVerdict) -> RefereeVerdict {
+fn best_scored_verdict(
+    legal_actions: &[LegalAction],
+    default_verdict: RefereeVerdict,
+) -> RefereeVerdict {
     legal_actions
         .iter()
         .max_by(|a, b| {
@@ -251,7 +254,10 @@ impl SimulationEngine {
     /// by `self.referee_profile.strictness`, `event.contact_intensity`, and `event.view_confidence`.
     /// Falls back gracefully to the highest-scored built-in verdict if the provider errors or
     /// returns an illegal `action_id`.
-    pub(in crate::engine) fn adjudicate_gray_zone(&mut self, event: &GrayZoneContactEvent) -> RefereeVerdict {
+    pub(in crate::engine) fn adjudicate_gray_zone(
+        &mut self,
+        event: &GrayZoneContactEvent,
+    ) -> RefereeVerdict {
         let strictness = f64::from(self.referee_profile.strictness).clamp(0.0, 1.0);
         let intensity = event.contact_intensity.clamp(0.0, 1.0);
         let view = f64::from(event.view_confidence).clamp(0.0, 1.0);
@@ -270,35 +276,91 @@ impl SimulationEngine {
             .map(|p| libm::hypot(p.vx_m_s, p.vy_m_s))
             .unwrap_or(1.0);
 
+        let (block_bias, charge_bias) = if defender_speed <= SET_GUARDING_POSITION_SPEED_M_S {
+            (-0.04, 0.08)
+        } else {
+            (0.06, -0.06)
+        };
+        let cont_good = 0.50 * (1.0 - intensity) + 0.35 * view + 0.25 * (1.0 - strictness);
+        let no_cont = 0.50 * intensity + 0.20 * (1.0 - view) + 0.35 * strictness;
+        let uphold = 0.55 * intensity + 0.25 * strictness + 0.35 * (1.0 - view) + 0.10;
+        let overturn = 0.55 * (1.0 - intensity) + 0.25 * (1.0 - strictness) + 0.45 * view;
+
+        // Compute deterministic fallback verdict on the stack with zero heap allocations.
+        let fallback_verdict = match event.kind {
+            GrayZoneKind::BlockOrCharge => [
+                (RefereeVerdict::BlockFoul, foul_base + block_bias),
+                (RefereeVerdict::ChargeFoul, foul_base + charge_bias),
+                (RefereeVerdict::PlayOn, play_on_base),
+            ]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(RefereeVerdict::PlayOn, |(v, _)| v),
+            GrayZoneKind::ShootingContact => [
+                (RefereeVerdict::ShootingFoul, foul_base),
+                (RefereeVerdict::PlayOn, play_on_base),
+            ]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(RefereeVerdict::PlayOn, |(v, _)| v),
+            GrayZoneKind::MovingScreen => [
+                (RefereeVerdict::IllegalScreen, foul_base - 0.05),
+                (RefereeVerdict::PlayOn, play_on_base + 0.05),
+            ]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(RefereeVerdict::PlayOn, |(v, _)| v),
+            GrayZoneKind::Continuation => [
+                (RefereeVerdict::ContinuationGood, cont_good),
+                (RefereeVerdict::NoContinuation, no_cont),
+            ]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(RefereeVerdict::NoContinuation, |(v, _)| v),
+            GrayZoneKind::ChallengeReview => [
+                (RefereeVerdict::UpholdCall, uphold),
+                (RefereeVerdict::OverturnCall, overturn),
+            ]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(RefereeVerdict::UpholdCall, |(v, _)| v),
+        };
+
+        // Fast path: zero heap allocations when no custom referee provider and no tape recording.
+        let team_idx = event.team_idx.min(1);
+        if !self
+            .decision_router
+            .should_invoke(Self::policy_side(team_idx), DecisionKind::RefereeCall)
+        {
+            return fallback_verdict;
+        }
+
         let legal_actions = match event.kind {
-            GrayZoneKind::BlockOrCharge => {
-                let (block_bias, charge_bias) = if defender_speed <= SET_GUARDING_POSITION_SPEED_M_S
-                {
-                    (-0.04, 0.08)
-                } else {
-                    (0.06, -0.06)
-                };
-                vec![
-                    make_legal_action(
-                        RefereeVerdict::BlockFoul,
-                        "Blocking Foul",
-                        "Call defensive blocking foul on defender arriving late to the spot",
-                        foul_base + block_bias,
-                    ),
-                    make_legal_action(
-                        RefereeVerdict::ChargeFoul,
-                        "Charging Foul",
-                        "Call offensive charging foul against ball-handler dislodging a set defender",
-                        foul_base + charge_bias,
-                    ),
-                    make_legal_action(
-                        RefereeVerdict::PlayOn,
-                        "Play On",
-                        "Rule marginal drive contact incidental and allow play to continue",
-                        play_on_base,
-                    ),
-                ]
-            }
+            GrayZoneKind::BlockOrCharge => vec![
+                make_legal_action(
+                    RefereeVerdict::BlockFoul,
+                    "Blocking Foul",
+                    "Call defensive blocking foul on defender arriving late to the spot",
+                    foul_base + block_bias,
+                ),
+                make_legal_action(
+                    RefereeVerdict::ChargeFoul,
+                    "Charging Foul",
+                    "Call offensive charging foul against ball-handler dislodging a set defender",
+                    foul_base + charge_bias,
+                ),
+                make_legal_action(
+                    RefereeVerdict::PlayOn,
+                    "Play On",
+                    "Rule marginal drive contact incidental and allow play to continue",
+                    play_on_base,
+                ),
+            ],
             GrayZoneKind::ShootingContact => vec![
                 make_legal_action(
                     RefereeVerdict::ShootingFoul,
@@ -327,50 +389,35 @@ impl SimulationEngine {
                     play_on_base + 0.05,
                 ),
             ],
-            GrayZoneKind::Continuation => {
-                let cont_good = 0.50 * (1.0 - intensity) + 0.35 * view + 0.25 * (1.0 - strictness);
-                let no_cont = 0.50 * intensity + 0.20 * (1.0 - view) + 0.35 * strictness;
-                vec![
-                    make_legal_action(
-                        RefereeVerdict::ContinuationGood,
-                        "Continuation Good",
-                        "Shooter had already gathered into shooting motion; count basket / shooting foul",
-                        cont_good,
-                    ),
-                    make_legal_action(
-                        RefereeVerdict::NoContinuation,
-                        "No Continuation",
-                        "Contact occurred prior to gather; rule foul on the floor",
-                        no_cont,
-                    ),
-                ]
-            }
-            GrayZoneKind::ChallengeReview => {
-                let uphold = 0.55 * intensity + 0.25 * strictness + 0.35 * (1.0 - view) + 0.10;
-                let overturn = 0.55 * (1.0 - intensity) + 0.25 * (1.0 - strictness) + 0.45 * view;
-                vec![
-                    make_legal_action(
-                        RefereeVerdict::UpholdCall,
-                        "Uphold Call",
-                        "Insufficient conclusive evidence to overturn; on-court ruling stands",
-                        uphold,
-                    ),
-                    make_legal_action(
-                        RefereeVerdict::OverturnCall,
-                        "Overturn Call",
-                        "Clear and conclusive evidence contradicts the initial ruling; overturn call",
-                        overturn,
-                    ),
-                ]
-            }
+            GrayZoneKind::Continuation => vec![
+                make_legal_action(
+                    RefereeVerdict::ContinuationGood,
+                    "Continuation Good",
+                    "Shooter had already gathered into shooting motion; count basket / shooting foul",
+                    cont_good,
+                ),
+                make_legal_action(
+                    RefereeVerdict::NoContinuation,
+                    "No Continuation",
+                    "Contact occurred prior to gather; rule foul on the floor",
+                    no_cont,
+                ),
+            ],
+            GrayZoneKind::ChallengeReview => vec![
+                make_legal_action(
+                    RefereeVerdict::UpholdCall,
+                    "Uphold Call",
+                    "Insufficient conclusive evidence to overturn; on-court ruling stands",
+                    uphold,
+                ),
+                make_legal_action(
+                    RefereeVerdict::OverturnCall,
+                    "Overturn Call",
+                    "Clear and conclusive evidence contradicts the initial ruling; overturn call",
+                    overturn,
+                ),
+            ],
         };
-
-        let default_verdict = match event.kind {
-            GrayZoneKind::Continuation => RefereeVerdict::NoContinuation,
-            GrayZoneKind::ChallengeReview => RefereeVerdict::UpholdCall,
-            _ => RefereeVerdict::PlayOn,
-        };
-        let fallback_verdict = best_scored_verdict(&legal_actions, default_verdict);
 
         let mut context = BTreeMap::new();
         context.insert(
@@ -387,15 +434,9 @@ impl SimulationEngine {
             "defense_roster_idx".to_string(),
             event.defense_roster_idx.to_string(),
         );
-        context.insert(
-            "contact_intensity".to_string(),
-            format!("{intensity:.3}"),
-        );
+        context.insert("contact_intensity".to_string(), format!("{intensity:.3}"));
         context.insert("view_confidence".to_string(), format!("{view:.3}"));
-        context.insert(
-            "referee_strictness".to_string(),
-            format!("{strictness:.3}"),
-        );
+        context.insert("referee_strictness".to_string(), format!("{strictness:.3}"));
 
         let mut rng_sample = || 0.5;
         if let Some(chosen_id) = self.invoke_decision(
@@ -423,12 +464,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::model::NullSimSink;
-    use crate::test_common as common;
     use crate::decision::{
         DecisionInput, DecisionOutput, DecisionProvider, DecisionProviderError, DecisionRouter,
         DecisionSource,
     };
+    use crate::model::NullSimSink;
+    use crate::test_common as common;
 
     fn make_engine() -> SimulationEngine {
         let spec = common::make_init_spec(2026);
@@ -586,7 +627,10 @@ mod tests {
 
         let overridden = engine.adjudicate_gray_zone(&event);
         assert_eq!(overridden, RefereeVerdict::ShootingFoul);
-        let last_record = engine.decision_tape().last().expect("recorded referee decision");
+        let last_record = engine
+            .decision_tape()
+            .last()
+            .expect("recorded referee decision");
         assert_eq!(last_record.kind, DecisionKind::RefereeCall);
         assert_eq!(last_record.action_id, "shooting_foul");
 
@@ -601,7 +645,11 @@ mod tests {
         let fallback_illegal = engine.adjudicate_gray_zone(&event);
         assert_eq!(fallback_illegal, baseline);
         assert!(matches!(
-            engine.decision_tape().last().expect("fallback record").source,
+            engine
+                .decision_tape()
+                .last()
+                .expect("fallback record")
+                .source,
             DecisionSource::ModelFallback { .. }
         ));
 
@@ -624,7 +672,11 @@ mod tests {
         let fallback_err = engine.adjudicate_gray_zone(&event);
         assert_eq!(fallback_err, baseline);
         assert!(matches!(
-            engine.decision_tape().last().expect("error fallback record").source,
+            engine
+                .decision_tape()
+                .last()
+                .expect("error fallback record")
+                .source,
             DecisionSource::ModelFallback { .. }
         ));
     }
@@ -645,9 +697,12 @@ mod tests {
             whistle_reaction_ticks: 9,
         };
 
-        let ev_zero = GrayZoneContactEvent::new(50, &zero_lag, GrayZoneKind::MovingScreen, 1, 6, 0.6, 0.8, 0);
-        let ev_mid = GrayZoneContactEvent::new(50, &mid_lag, GrayZoneKind::MovingScreen, 1, 6, 0.6, 0.8, 0);
-        let ev_huge = GrayZoneContactEvent::new(50, &huge_lag, GrayZoneKind::MovingScreen, 1, 6, 0.6, 0.8, 0);
+        let ev_zero =
+            GrayZoneContactEvent::new(50, &zero_lag, GrayZoneKind::MovingScreen, 1, 6, 0.6, 0.8, 0);
+        let ev_mid =
+            GrayZoneContactEvent::new(50, &mid_lag, GrayZoneKind::MovingScreen, 1, 6, 0.6, 0.8, 0);
+        let ev_huge =
+            GrayZoneContactEvent::new(50, &huge_lag, GrayZoneKind::MovingScreen, 1, 6, 0.6, 0.8, 0);
 
         assert_eq!(ev_zero.due_tick, 51);
         assert!(!ev_zero.is_due(50));

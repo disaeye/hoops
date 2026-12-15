@@ -1,0 +1,874 @@
+// 投篮出手与犯规结算：出手风阻/干扰计算、助攻窗口、造犯规与球体释放。
+
+use crate::canonical_le_bytes::quantize_mm;
+use crate::engine::SimulationEngine;
+use crate::execution_hooks;
+use crate::model::{PnrAuditEvent, ShotAuditSample, BALL_RADIUS_M};
+use crate::physics::shot::ShotBasket;
+use crate::resolve::{
+    apply_badges_for_hook, compute_shot_probabilities, sample_intended_shot_outcome,
+    weak_hand_finish, ShotEvalInputs, ShotForm, ShotRngContext,
+};
+use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
+use crate::rotation::{canonical_actor_id, player_fatigue};
+use crate::rules::{compute_shot_clock_reset, ShotClockScenario};
+use crate::{config_ir::*, enums::*, events::*, state::*, tunables::*};
+
+/// Referee miss probability for a borderline three-point line call.
+/// `referee_base_error_rate` controls overall uncertainty; a positive
+/// `home_whistle_bias` makes ambiguous outcomes more likely to favor the home team.
+fn borderline_three_call_error_probability(
+    tunables: &EngineTunables,
+    attacking_side: CommandSide,
+    actual_is_three: bool,
+) -> f64 {
+    let base = tunables.referee.referee_base_error_rate.clamp(0.0, 1.0);
+    // Flipping a true three to two favors the defense; flipping a true two to
+    // three favors the offense. Apply home bias according to which side benefits.
+    let error_favors_home = if actual_is_three {
+        attacking_side == CommandSide::Away
+    } else {
+        attacking_side == CommandSide::Home
+    };
+    let bias = tunables.referee.home_whistle_bias.clamp(-1.0, 1.0);
+    (base + if error_favors_home { bias } else { -bias }).clamp(0.0, 1.0)
+}
+
+impl SimulationEngine {
+    /// Assist crediting windows (NBA Rule 13 §V-a: a pass that leads directly
+    /// to a field goal; the scorer may take several dribbles). The receiver may
+    /// dribble up to this many movement ticks after the catch, and must release
+    /// within this many ticks of the catch, for the last passer to be credited.
+    pub(in crate::engine) const ASSIST_MAX_DRIBBLE_TICKS: u8 = 8;
+    pub(in crate::engine) const ASSIST_MAX_PASS_AGE_TICKS: u32 = 25;
+
+    /// The passer to credit for an assist on a released shot, if any.
+    pub(in crate::engine) fn assist_candidate(
+        owner_r: u8,
+        last_passer_r: Option<u8>,
+        dribbles_since_catch: u8,
+        pass_age_ticks: u32,
+        off_idx: usize,
+    ) -> Option<u8> {
+        match last_passer_r {
+            Some(pr)
+                if pr != owner_r
+                    && ((pr as usize) / 15) == off_idx
+                    && dribbles_since_catch <= Self::ASSIST_MAX_DRIBBLE_TICKS
+                    && pass_age_ticks <= Self::ASSIST_MAX_PASS_AGE_TICKS =>
+            {
+                Some(pr)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn shot_assist_quality(&self, off_idx: usize, catch_and_shoot: bool) -> f64 {
+        if !catch_and_shoot
+            || self
+                .state
+                .sim_tick
+                .saturating_sub(self.state.ball.last_pass_completed_tick)
+                > 14
+        {
+            return 0.0;
+        }
+        let Some(passer) = self
+            .state
+            .ball
+            .last_passer_roster_idx
+            .filter(|&r| usize::from(r) / 15 == off_idx)
+        else {
+            return 0.0;
+        };
+        let snap = &self.teams[off_idx].players[usize::from(passer) % 15];
+        let dimer = apply_badges_for_hook(1.0, 3, &snap.badge_indices, &self.badges) - 1.0;
+        dimer * self.state.team_states[off_idx].on_court_chemistry
+    }
+
+    /// Rip-Through 判罚：假动作期间防守人伸手接触，按普通防守犯规停表，进攻方保留球权
+    pub(super) fn open_rip_through_foul(
+        &mut self,
+        off_idx: usize,
+        owner_r: u8,
+        defender_r: u8,
+        ox: f64,
+        oy: f64,
+    ) {
+        let off_side = if off_idx == 0 {
+            CommandSide::Home
+        } else {
+            CommandSide::Away
+        };
+        let def_side = off_side.opponent();
+        let restart_sc = compute_shot_clock_reset(
+            if self.state.ball_in_frontcourt {
+                ShotClockScenario::OffenseFrontcourtNonShotDefFoul
+            } else {
+                ShotClockScenario::OffenseBackcourtRetain {
+                    is_foul_or_kick: true,
+                }
+            },
+            self.state.shot_clock_ds,
+            self.state.game_clock_ds,
+            &self.ruleset,
+        );
+        self.state.oob_spot_xy = [ox, oy];
+        self.state.oob_is_endline = false;
+        let rid = self.state.next_ruling_id;
+        self.state.next_ruling_id += 1;
+        let call = RuleCallSnapshot {
+            rule_code: RuleCode::FOUL_REACH_COMMON,
+            offending_side: def_side,
+            offender_roster_idx: defender_r,
+            victim_roster_idx: Some(owner_r),
+            ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
+            interruption_spot: InboundSpot::NearestToInterruption,
+            stoppage_sideline_side: CourtSideLine::from_y_m(oy),
+            restart_shot_clock_ds: restart_sc,
+            ..RuleCallSnapshot::default()
+        };
+        self.open_pending_ruling(rid, self.state.sim_tick, call, false);
+    }
+
+    /// 前摇期间投篮人腾空后，贴地防守人进入其解析落地点圆柱体即构成着陆区侵犯（NBA Rule 12B §VI / FIBA Art. 33.7）
+    /// 返回 `true` 表示已开启判罚窗口，本拍决策终止
+    pub(super) fn landing_zone_foul_during_windup(
+        &mut self,
+        off_idx: usize,
+        shooter_r: u8,
+    ) -> Result<bool, RngBudgetExceeded> {
+        if self.state.shot_lifecycle.phase == ShotPhase::GroundPrep {
+            return Ok(false);
+        }
+        let def_idx = 1 - off_idx;
+        let shooter = &self.state.players[usize::from(shooter_r)];
+        if shooter.z_m <= 0.05 && shooter.vz_m_s <= 0.05 {
+            return Ok(false);
+        }
+        let landing = crate::physics::projectile::landing_spot(
+            [shooter.x_m, shooter.y_m, shooter.z_m],
+            [shooter.vx_m_s, shooter.vy_m_s, shooter.vz_m_s],
+            crate::model::GRAVITY_M_S2,
+        );
+        let shooter_radius = self.teams[off_idx].players[usize::from(shooter_r) % 15]
+            .physical
+            .collision_radius_m();
+        let speed_sq = shooter.vx_m_s * shooter.vx_m_s + shooter.vy_m_s * shooter.vy_m_s;
+        let mut intruder = None;
+        for &roster in &self.state.team_states[def_idx].active_lineup_slots {
+            if roster == ROSTER_IDX_NONE {
+                continue;
+            }
+            let defender = &self.state.players[usize::from(roster)];
+            let combined = shooter_radius
+                + self.teams[def_idx].players[usize::from(roster) % 15]
+                    .physical
+                    .collision_radius_m();
+            // 投篮人主动跳向防守人（水平速度指向防守人）时属进攻方责任，不判侵犯
+            let toward = (defender.x_m - shooter.x_m) * shooter.vx_m_s
+                + (defender.y_m - shooter.y_m) * shooter.vy_m_s;
+            let shooter_jumping_into = speed_sq > 0.25 && toward / libm::sqrt(speed_sq) > 0.0;
+            if crate::physics::projectile::landing_zone_intrusion(
+                landing,
+                [defender.x_m, defender.y_m],
+                defender.z_m <= 0.05 && defender.vz_m_s <= 0.05,
+                combined,
+                shooter_jumping_into,
+            )
+            .is_some()
+            {
+                intruder = Some(roster);
+                break;
+            }
+        }
+        let Some(offender_r) = intruder else {
+            return Ok(false);
+        };
+        let off_side = if off_idx == 0 {
+            CommandSide::Home
+        } else {
+            CommandSide::Away
+        };
+        let def_side = off_side.opponent();
+        let (ox, oy) = (shooter.x_m, shooter.y_m);
+        let restart_sc = compute_shot_clock_reset(
+            if self.state.ball_in_frontcourt {
+                ShotClockScenario::OffenseFrontcourtNonShotDefFoul
+            } else {
+                ShotClockScenario::OffenseBackcourtRetain {
+                    is_foul_or_kick: true,
+                }
+            },
+            self.state.shot_clock_ds,
+            self.state.game_clock_ds,
+            &self.ruleset,
+        );
+        self.state.oob_spot_xy = [ox, oy];
+        self.state.oob_is_endline = false;
+        let rid = self.state.next_ruling_id;
+        self.state.next_ruling_id += 1;
+        let call = RuleCallSnapshot {
+            rule_code: RuleCode::FOUL_BLOCKING,
+            offending_side: def_side,
+            offender_roster_idx: offender_r,
+            victim_roster_idx: Some(shooter_r),
+            ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
+            interruption_spot: InboundSpot::NearestToInterruption,
+            stoppage_sideline_side: CourtSideLine::from_y_m(oy),
+            restart_shot_clock_ds: restart_sc,
+            ..RuleCallSnapshot::default()
+        };
+        self.open_pending_ruling(rid, self.state.sim_tick, call, false);
+        Ok(true)
+    }
+
+    pub(super) fn react_to_shot_motion(
+        &mut self,
+        def_idx: usize,
+        defender: u8,
+        x: f64,
+        y: f64,
+        distance: f64,
+    ) {
+        if defender == ROSTER_IDX_NONE {
+            return;
+        }
+        // Strict defenders get their own locally derived offer, not the result
+        // of the legacy geometry/eligibility checks below.
+        let strict = self.strict_shot_motion(def_idx, defender);
+        if strict == Some(false) || distance > self.tunables.physics.shot_windup_params[3] {
+            return;
+        }
+        let player = &self.state.players[usize::from(defender)];
+        let alignment = (x - player.x_m) * libm::cos(player.facing_rad)
+            + (y - player.y_m) * libm::sin(player.facing_rad);
+        if player.z_m > 0.0 || player.vz_m_s != 0.0 || alignment < 0.35 * distance {
+            return;
+        }
+        if strict.is_none()
+            && !self.choose_contest(def_idx, defender, execution_hooks::ShotCue::MotionObserved)
+        {
+            return;
+        }
+        let snap = &self.teams[def_idx].players[usize::from(defender) % 15];
+        let player = &mut self.state.players[usize::from(defender)];
+        player.action_state = PlayerActionState::ContestJump;
+        player.vz_m_s = 2.5 + 0.9 * f64::from(snap.attributes[AttrIdx::Vertical]) / 99.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn release_field_goal(
+        &mut self,
+        off_idx: usize,
+        owner_slot: u8,
+        owner_r: u8,
+        nearest_def_slot: u8,
+        nearest_def_r: u8,
+        min_def_d: f64,
+        is_catch_and_shoot: bool,
+        windup_deferred_foul: Option<DeferredShotFoul>,
+        takeoff_snapshot: Option<crate::TakeoffKinematicsSnapshot>,
+    ) -> Result<(), RngBudgetExceeded> {
+        {
+            let shooter = &mut self.state.players[usize::from(owner_r)];
+            crate::engine::frames::register_gather(
+                &mut shooter.footwork,
+                shooter.x_m,
+                shooter.y_m,
+                self.state.sim_tick,
+                self.state.game_clock_ds,
+            );
+        }
+        let def_idx = 1 - off_idx;
+        let off_side = if off_idx == 0 {
+            CommandSide::Home
+        } else {
+            CommandSide::Away
+        };
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let rank = usize::from(owner_r) % 15;
+        let cid = canonical_actor_id(self.canonical_team_ids[off_idx], rank);
+        let shooter_snap = &self.teams[off_idx].players[rank];
+        let def_snap = &self.teams[def_idx].players[usize::from(nearest_def_r) % 15];
+        let owner = &self.state.players[usize::from(owner_r)];
+        let (ox, oy) = (owner.x_m, owner.y_m);
+        let dist_rim = self.geom.dist_to_rim(ox, oy, attack_dir);
+        let is_three = self.geom.is_three_pointer(ox, oy, attack_dir);
+        let zone = self.geom.shot_zone(ox, oy, attack_dir);
+        let in_backcourt_phase = !self.state.ball_in_frontcourt || ox * attack_dir < 0.9;
+        let shooter_vert_attr = f64::from(shooter_snap.attributes[AttrIdx::Vertical]);
+        let def_vert_attr = f64::from(def_snap.attributes[AttrIdx::Vertical]);
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let form = crate::engine::shot_forms::field_goal_form(
+            shooter_snap,
+            owner,
+            &self.geom,
+            attack_dir,
+            owner.z_m,
+        );
+        let release =
+            crate::engine::shot_forms::field_goal_release(shooter_snap, owner, rim_xy, form);
+        let z0 = release[2];
+        let mut contest = [0.0_f64; 2];
+        for &roster in &self.state.team_states[def_idx].active_lineup_slots {
+            if roster == ROSTER_IDX_NONE {
+                continue;
+            }
+            let defender = &self.state.players[usize::from(roster)];
+            let snap = &self.teams[def_idx].players[usize::from(roster) % 15];
+            let hand_z = snap.physical.standing_reach_cm * 0.01
+                + defender.z_m
+                + if defender.action_state == PlayerActionState::ContestJump {
+                    0.10
+                } else {
+                    0.0
+                };
+            let mut pressure = shot_contest_3d(
+                (ox - defender.x_m, oy - defender.y_m),
+                z0,
+                hand_z,
+                defender.facing_rad,
+            );
+            if self.shot_kinematics.is_some() {
+                let assess = crate::resolve::assess_defender_contest_kinematics(
+                    (defender.x_m, defender.y_m),
+                    (defender.vx_m_s, defender.vy_m_s),
+                    defender.facing_rad,
+                    defender.z_m,
+                    defender.vz_m_s,
+                    (ox, oy),
+                );
+                pressure *= assess.contest_scale;
+            }
+            let pressure = apply_badges_for_hook(
+                pressure,
+                if dist_rim <= 3.0 { 5 } else { 4 },
+                &snap.badge_indices,
+                &self.badges,
+            );
+            if pressure > contest[0] {
+                contest = [pressure, contest[0]];
+            } else if pressure > contest[1] {
+                contest[1] = pressure;
+            }
+        }
+        let c_geom = (contest[0]
+            + if dist_rim <= 3.0 {
+                contest[1] * 0.35
+            } else {
+                0.0
+            })
+        .min(1.0);
+        let mut shot_inp = ShotEvalInputs {
+            clutch: self.state.quarter >= 4
+                && self.state.game_clock_ds <= self.tunables.decision.wp_mode_max_game_clock_ds
+                && self.state.team_states[off_idx]
+                    .score_on_court
+                    .abs_diff(self.state.team_states[def_idx].score_on_court)
+                    <= u16::from(self.tunables.decision.wp_mode_max_abs_score_diff),
+            assist_quality: self.shot_assist_quality(off_idx, is_catch_and_shoot),
+            form,
+            weak_hand_finish: weak_hand_finish(shooter_snap.physical.dominant_hand, oy, attack_dir),
+            zone,
+            is_three,
+            dist_to_rim_m: dist_rim,
+            is_catch_and_shoot,
+            c_geom,
+            backboard_angle_factor: if form == ShotForm::Dunk {
+                0.0
+            } else {
+                self.geom
+                    .backboard_angle_factor(ox, oy, attack_dir, is_three)
+            },
+            fatigue_penalty: player_fatigue(owner, &self.tunables),
+            rhythm_score: owner.rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25,
+            // 前摇期间已判定投篮犯规时，本次出手按犯规结算（Art. 15.1.5 / OBRI 15-7）。
+            release_foul: windup_deferred_foul.is_some(),
+            imbalance_logit_pen: match (takeoff_snapshot, self.shot_kinematics.as_ref()) {
+                (Some(snap), Some(skc)) => {
+                    crate::resolve::compute_imbalance_logit_pen(snap, form, is_catch_and_shoot, skc)
+                }
+                _ => 0.0,
+            },
+        };
+        let release_block = min_def_d <= 0.85 && c_geom >= 0.35;
+        let shot_probs = compute_shot_probabilities(
+            shooter_snap,
+            &self.tunables,
+            &self.badges,
+            shot_inp,
+            f64::from(def_snap.attributes[AttrIdx::InteriorDefense]),
+            if release_block {
+                f64::from(def_snap.attributes[AttrIdx::Block])
+            } else {
+                0.0
+            },
+        );
+        self.state.players[usize::from(owner_r)]
+            .footwork
+            .release_tick = Some(self.state.sim_tick);
+        {
+            // Check shooting foul BEFORE sampling ShotOutcome (uses ContactAndFoulRoll budget = 64)
+            let p_foul = if self.shot_kinematics.is_some() {
+                if zone == 0 {
+                    ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.50).clamp(0.0, 0.44)
+                } else {
+                    ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.24).clamp(0.0, 0.44)
+                }
+            } else if zone == 0 {
+                ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.45).clamp(0.0, 0.42)
+            } else {
+                (shot_probs.p_and1 + shot_probs.p_foul_miss).clamp(0.0, 0.42)
+            };
+            if ((zone == 0 && min_def_d < 2.2) || (c_geom > 0.16 && min_def_d < 1.95))
+                && p_foul > 0.001
+                && windup_deferred_foul.is_none()
+            {
+                let u_foul = sample_u53_checked(
+                    self.philox_key,
+                    self.state.possession_id,
+                    self.state.possession_tick,
+                    &mut self.state.rng_sample_counters.0,
+                    cid,
+                    RngPurpose::ContactAndFoulRoll,
+                )?;
+                if u_foul < p_foul {
+                    shot_inp.release_foul = true;
+                }
+            }
+
+            let (outcome, _) = sample_intended_shot_outcome(
+                ShotRngContext {
+                    philox_key: self.philox_key,
+                    possession_id: self.state.possession_id,
+                    possession_tick: self.state.possession_tick,
+                    counters: &mut self.state.rng_sample_counters.0,
+                    canonical_actor_id: cid,
+                },
+                shot_probs,
+                &self.tunables,
+                shot_inp,
+            )?;
+
+            let shot_id = self.state.next_shot_id;
+            self.state.next_shot_id += 1;
+            let mut called_three = is_three;
+            if self.ruleset.challenges.mode == 2 {
+                let rim = self.geom.rim_xy(attack_dir);
+                let dx = ox - rim.0;
+                let dy = oy - rim.1;
+                let radial = libm::hypot(dx, dy);
+                if radial > 0.0 {
+                    let toward_rim = self.geom.is_three_pointer(
+                        ox - 0.08 * dx / radial,
+                        oy - 0.08 * dy / radial,
+                        attack_dir,
+                    );
+                    let away_from_rim = self.geom.is_three_pointer(
+                        ox + 0.08 * dx / radial,
+                        oy + 0.08 * dy / radial,
+                        attack_dir,
+                    );
+                    if toward_rim != away_from_rim {
+                        let noise = sample_u53_checked(
+                            self.philox_key,
+                            self.state.possession_id,
+                            self.state.possession_tick,
+                            &mut self.state.rng_sample_counters.0,
+                            cid,
+                            RngPurpose::RefereeNoise,
+                        )?;
+                        let error_probability = borderline_three_call_error_probability(
+                            &self.tunables,
+                            off_side,
+                            is_three,
+                        );
+                        if noise < error_probability {
+                            called_three = !is_three;
+                        }
+                    }
+                }
+            }
+            let shot_val = if called_three { 3 } else { 2 };
+            let (rx_mm, _) = quantize_mm(ox).unwrap_or((0, true));
+            let (ry_mm, _) = quantize_mm(oy).unwrap_or((0, true));
+            let def_dist_mm = (min_def_d * 1000.0).round().clamp(0.0, 65535.0) as u16;
+            let c_centi = (c_geom * 100.0).round().clamp(0.0, 65535.0) as u16;
+
+            let dribbles_since_catch =
+                self.state.players[usize::from(owner_r)].dribbles_since_catch;
+            let pass_age_ticks = self
+                .state
+                .sim_tick
+                .saturating_sub(self.state.ball.last_pass_completed_tick);
+            let assist_roster_idx = Self::assist_candidate(
+                owner_r,
+                self.state.ball.last_passer_roster_idx,
+                dribbles_since_catch,
+                pass_age_ticks,
+                off_idx,
+            )
+            .filter(|_| {
+                self.shot_kinematics.is_none()
+                    || (dribbles_since_catch <= 2 && pass_age_ticks <= 14)
+            });
+
+            self.push_event(GameRecordEventPayload::ShotReleased {
+                shot_id,
+                shooter_roster_idx: owner_r,
+                shot_value: shot_val,
+                release_zone: zone,
+                defender_slot: nearest_def_slot,
+                nearest_def_dist_mm: def_dist_mm,
+                c_geom_centi: c_centi,
+                release_x_mm: rx_mm,
+                release_y_mm: ry_mm,
+            });
+
+            self.pending_audit.shots.push(ShotAuditSample {
+                tick: self.state.sim_tick,
+                shooter_slot: owner_slot,
+                is_three,
+                c_geom,
+                dist_to_rim_m: dist_rim,
+                outcome,
+                is_rim_or_close: zone == 0,
+            });
+
+            // Immediate release block (never if release_foul) -> LiveBall -> ReboundScramble
+            if outcome == IntendedOutcomeClass::Blocked {
+                self.push_event(GameRecordEventPayload::ShotResolved {
+                    shot_id,
+                    shooter_roster_idx: owner_r,
+                    scorer_team: 0xFF,
+                    points_awarded: 0,
+                    outcome_class: IntendedOutcomeClass::Blocked as u8,
+                    rim_touched: 0,
+                    backboard_contact: BackboardContact::None as u8,
+                    is_blocked: 1,
+                    blocker_roster_idx: nearest_def_r,
+                    is_goaltend: 0,
+                    assist_roster_idx: 0xFF,
+                    foul_on_shot: 0,
+                    telemetry: ShotTelemetryPublic {
+                        release_tick: self.state.sim_tick,
+                        release_game_clock_ds: self.state.game_clock_ds,
+                        whistle_game_clock_ds: 0xFFFF,
+                        whistle_tick: 0xFFFF_FFFF,
+                        flight_resolved_tick: self.state.sim_tick,
+                        basket_scored_tick: 0xFFFF_FFFF,
+                    },
+                });
+                self.state.ball.ball_state = BallState::Loose;
+                self.state.ball.owner_slot = None;
+                self.state.ball.last_passer_roster_idx = None;
+                self.state.ball.position_m = [ox, oy, z0];
+                self.state.ball.velocity_m_s =
+                    [attack_dir * 1.5, if oy >= 0.0 { 4.4 } else { -4.4 }, 2.0];
+                self.state.ball_fx_flags |= 0x04;
+                self.state.ball_fx_timer_ds = 5;
+                if nearest_def_r != ROSTER_IDX_NONE {
+                    self.state.players[nearest_def_r as usize].action_state =
+                        PlayerActionState::ContestJump;
+                    self.state.players[nearest_def_r as usize].action_timer_ds = 5;
+                }
+                self.state.scramble_origin = Some(ScrambleOrigin::FromNoRimMissOrBlock {
+                    prior_offense: off_side,
+                });
+                self.state.game_phase = GamePhase::ReboundScramble;
+                self.state.scramble_ticks = 0;
+                return Ok(());
+            }
+
+            // Wake off-ball attackers & defenders on shot release (respecting individual t_min_ticks)
+            self.wake_offball_actors_on_event(off_idx, true);
+            self.wake_defense_actors_on_event(def_idx, true);
+
+            let has_custom_ref = self.decision_router.has_custom_referee_provider();
+            let ref_release_foul = if windup_deferred_foul.is_none()
+                && nearest_def_r != ROSTER_IDX_NONE
+                && (shot_inp.release_foul || (has_custom_ref && min_def_d < 1.85))
+            {
+                let view_conf = self.compute_referee_view_confidence(ox, oy);
+                let intensity = if shot_inp.release_foul {
+                    0.75
+                } else {
+                    (1.0 - (min_def_d / 1.85)).clamp(0.15, 0.70)
+                };
+                let gz_ev = crate::engine::referee_decision::GrayZoneContactEvent::new(
+                    self.state.sim_tick,
+                    &self.referee_profile,
+                    crate::engine::referee_decision::GrayZoneKind::ShootingContact,
+                    owner_r,
+                    nearest_def_r,
+                    intensity,
+                    view_conf,
+                    def_idx,
+                );
+                let verdict = self.adjudicate_gray_zone(&gz_ev);
+                if has_custom_ref {
+                    verdict == crate::engine::referee_decision::RefereeVerdict::ShootingFoul
+                } else {
+                    shot_inp.release_foul
+                }
+            } else {
+                shot_inp.release_foul
+            };
+
+            let deferred_foul_call = if let Some(mut windup_foul) = windup_deferred_foul {
+                // 前摇期已判投篮犯规：分值在离手时确定，罚球数在飞行结算时确定。
+                windup_foul.call.points_if_made = shot_val;
+                windup_foul.call.ft_count = shot_val;
+                Some(windup_foul)
+            } else if ref_release_foul {
+                Some(DeferredShotFoul {
+                    call: RuleCallSnapshot {
+                        rule_code: RuleCode::FOUL_SHOOTING,
+                        offending_side: off_side.opponent(),
+                        offender_roster_idx: nearest_def_r,
+                        victim_roster_idx: Some(owner_r),
+                        points_if_made: shot_val,
+                        ft_count: shot_val,
+                        is_shooting_foul: true,
+                        in_shooting_motion_before_whistle: true,
+                        foul_occurred_after_shooting_motion_started: true,
+                        whistle_after_shooting_motion_started: true,
+                        ball_in_frontcourt_at_call: true,
+                        interruption_spot: InboundSpot::FrontcourtSideline28ft,
+                        stoppage_sideline_side: CourtSideLine::from_y_m(oy),
+                        restart_shot_clock_ds: Some(self.ruleset.clocks.reset_shot_clock_ds),
+                        foul_category: 0,
+                        ..RuleCallSnapshot::default()
+                    },
+                    whistle_tick: self.state.sim_tick,
+                    whistle_game_clock_ds: self.state.game_clock_ds,
+                })
+            } else {
+                None
+            };
+
+            // All forms still use swept ball, board, rim and hand-contact resolution.
+            let basket = ShotBasket {
+                rim_xy,
+                rim_z: self.geom.rim_height_m,
+                attack_dir,
+            };
+            self.state.ball.position_m = release;
+            self.state.ball.velocity_m_s = basket.launch_field_goal(release, outcome, form);
+            self.state.ball.ball_state = BallState::ShotFlight;
+            self.state.ball.owner_slot = None;
+            self.state.ball.rim_touched_this_shot = false;
+            self.state.ball.backboard_contact_this_shot = BackboardContact::None;
+            self.state.shot_sub_stage = 0;
+            self.state.shot_stage_ticks = 0;
+            self.state.shot_gc_expired_pending = false;
+            self.state.ball.shot_ctx = Some(ShotContext {
+                shot_id,
+                shooter_roster_idx: owner_r,
+                assist_roster_idx,
+                blocker_roster_idx: None,
+                shot_value: shot_val,
+                ground_truth_is_three_pointer: is_three,
+                release_zone: zone,
+                release_x_mm: rx_mm,
+                release_y_mm: ry_mm,
+                intended_outcome: outcome,
+                release_tick: self.state.sim_tick,
+                release_game_clock_ds: self.state.game_clock_ds,
+                whistle_tick: deferred_foul_call.as_ref().map(|df| df.whistle_tick),
+                whistle_game_clock_ds: deferred_foul_call
+                    .as_ref()
+                    .map(|df| df.whistle_game_clock_ds),
+                deferred_foul_call,
+                flight_resolved_tick: None,
+                basket_scored_tick: None,
+                rim_touched: false,
+                backboard_contact: BackboardContact::None,
+                released_before_shot_clock_zero: true,
+            });
+            self.state.game_phase = GamePhase::ShotInFlight;
+            self.state.players[owner_r as usize].facing_rad =
+                libm::atan2(rim_xy.1 - oy, rim_xy.0 - ox);
+            self.state.players[owner_r as usize].action_state = shot_action_for(form);
+            self.state.players[owner_r as usize].action_timer_ds = 5;
+            if self.state.players[owner_r as usize].z_m <= 0.01 {
+                self.state.players[owner_r as usize].vz_m_s =
+                    2.2 + (shooter_vert_attr / 99.0) * 1.35;
+            }
+            if min_def_d <= 2.15
+                && nearest_def_r != ROSTER_IDX_NONE
+                && self.choose_contest(def_idx, nearest_def_r, execution_hooks::ShotCue::Released)
+            {
+                let dp = &mut self.state.players[nearest_def_r as usize];
+                dp.action_state = PlayerActionState::ContestJump;
+                dp.action_timer_ds = 5;
+                dp.facing_rad = libm::atan2(oy - dp.y_m, ox - dp.x_m);
+                if dp.z_m <= 0.01 {
+                    dp.vz_m_s = 2.1 + (def_vert_attr / 99.0) * 1.3;
+                }
+            }
+            if !in_backcourt_phase && is_three && self.state.play_screen_contact_ds[off_idx] >= 2 {
+                let cov = self.audit_defensive_coverage(def_idx);
+                self.pending_audit.pnr_events.push(PnrAuditEvent {
+                    tick: self.state.sim_tick,
+                    possession_id: self.state.possession_id,
+                    offense_side: off_side,
+                    coverage: cov,
+                    handler_pullup_3: !is_catch_and_shoot,
+                    passed_out_of_blitz: false,
+                    roller_drew_help: false,
+                    extra_pass_to_corner: false,
+                    open_corner_3_attempt: c_geom < 0.25 && oy.abs() > 5.5,
+                    handler_tov: false,
+                    pre_switch_triggered: cov == PnrCoverageKind::Switch,
+                    big_forced_iso: false,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn shot_action_for(form: ShotForm) -> PlayerActionState {
+    match form {
+        ShotForm::Dunk => PlayerActionState::Dunk,
+        ShotForm::Layup => PlayerActionState::Layup,
+        ShotForm::Floater | ShotForm::Jumper => PlayerActionState::ShootJumper,
+    }
+}
+
+pub(super) fn shot_contest_3d(delta: (f64, f64), release_z: f64, hand_z: f64, facing: f64) -> f64 {
+    let horizontal = libm::hypot(delta.0, delta.1);
+    let distance = libm::hypot(horizontal, (release_z + BALL_RADIUS_M - hand_z).max(0.0));
+    let alignment = if horizontal > 1.0e-6 {
+        (delta.0 * libm::cos(facing) + delta.1 * libm::sin(facing)) / horizontal
+    } else {
+        1.0
+    };
+    (1.0 - distance / 2.6).max(0.0) * (0.35 + 0.65 * alignment.clamp(0.0, 1.0))
+}
+
+pub(super) fn shot_windup_for(
+    tunables: &EngineTunables,
+    action: PlayerActionState,
+    catch_and_shoot: bool,
+) -> u8 {
+    match action {
+        PlayerActionState::Layup => tunables.physics.shot_windup_params[0] as u8,
+        PlayerActionState::Dunk => tunables.physics.shot_windup_params[1] as u8,
+        _ if catch_and_shoot => tunables
+            .physics
+            .shot_release_duration_ds
+            .saturating_sub(1)
+            .clamp(2, 3) as u8,
+        _ => tunables
+            .physics
+            .shot_release_duration_ds
+            .clamp(1, u16::from(u8::MAX)) as u8,
+    }
+}
+
+#[cfg(test)]
+mod p0_referee_tunable_tests {
+    use super::{borderline_three_call_error_probability, EngineTunables};
+    use crate::enums::CommandSide;
+
+    #[test]
+    fn referee_noise_probability_uses_error_rate_and_home_bias() {
+        let mut tunables = EngineTunables::default();
+        assert_eq!(
+            borderline_three_call_error_probability(&tunables, CommandSide::Home, true),
+            0.08,
+            "zero home bias uses the configured referee error rate"
+        );
+        assert_eq!(
+            borderline_three_call_error_probability(&tunables, CommandSide::Away, true),
+            0.08
+        );
+
+        tunables.referee.referee_base_error_rate = 0.12;
+        tunables.referee.home_whistle_bias = 0.03;
+        assert!(
+            (borderline_three_call_error_probability(&tunables, CommandSide::Home, false) - 0.15)
+                .abs()
+                < f64::EPSILON
+        );
+        assert!(
+            (borderline_three_call_error_probability(&tunables, CommandSide::Away, false) - 0.09)
+                .abs()
+                < f64::EPSILON
+        );
+        assert!(
+            (borderline_three_call_error_probability(&tunables, CommandSide::Away, true) - 0.15)
+                .abs()
+                < f64::EPSILON
+        );
+        assert!(
+            (borderline_three_call_error_probability(&tunables, CommandSide::Home, true) - 0.09)
+                .abs()
+                < f64::EPSILON
+        );
+
+        tunables.referee.referee_base_error_rate = 0.99;
+        tunables.referee.home_whistle_bias = 0.99;
+        assert_eq!(
+            borderline_three_call_error_probability(&tunables, CommandSide::Home, false),
+            1.0
+        );
+        tunables.referee.referee_base_error_rate = 0.01;
+        tunables.referee.home_whistle_bias = 0.99;
+        assert_eq!(
+            borderline_three_call_error_probability(&tunables, CommandSide::Away, false),
+            0.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod assist_candidate_tests {
+    use super::SimulationEngine;
+
+    #[test]
+    fn assist_windows_credit_a_teammate_passer_within_both_limits() {
+        let d = SimulationEngine::ASSIST_MAX_DRIBBLE_TICKS;
+        let a = SimulationEngine::ASSIST_MAX_PASS_AGE_TICKS;
+        // Home offense (off_idx 0): passer 3, shooter 7, exactly on both limits.
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), d, a, 0),
+            Some(3)
+        );
+        // One tick past either window loses the credit.
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), d + 1, a, 0),
+            None
+        );
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), d, a + 1, 0),
+            None
+        );
+        // No passer, the scorer himself, or an opponent is never credited.
+        assert_eq!(SimulationEngine::assist_candidate(7, None, 0, 0, 0), None);
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(7), 0, 0, 0),
+            None
+        );
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(18), 0, 0, 0),
+            None
+        );
+        // Away offense: roster ranks 15..=29 belong to the away block.
+        assert_eq!(
+            SimulationEngine::assist_candidate(22, Some(19), 1, 1, 1),
+            Some(19)
+        );
+        assert_eq!(
+            SimulationEngine::assist_candidate(22, Some(4), 1, 1, 1),
+            None
+        );
+        // The windows stay NBA-plausible: a couple of dribbles and a release
+        // within a few seconds of the catch.
+        assert!((6..=20).contains(&d), "dribble window {d} ticks");
+        assert!((15..=50).contains(&a), "pass-age window {a} ticks");
+    }
+}

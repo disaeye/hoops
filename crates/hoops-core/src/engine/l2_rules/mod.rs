@@ -2,7 +2,13 @@
 
 pub(in crate::engine) mod commands;
 pub(in crate::engine) mod contact_adjudication;
+pub(in crate::engine) mod contact_rules;
+pub(in crate::engine) mod free_throws;
+pub(in crate::engine) mod inbound;
 pub(in crate::engine) mod ingress;
 pub(in crate::engine) mod jump_ball;
+pub(in crate::engine) mod pass_flight;
+pub(in crate::engine) mod rebound;
 pub(in crate::engine) mod referee_decision;
 pub(in crate::engine) mod rules_commit;
+pub(in crate::engine) mod shot_flight;

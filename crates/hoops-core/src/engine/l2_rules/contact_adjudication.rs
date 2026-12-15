@@ -5,14 +5,14 @@ use crate::engine::{
     attacker_path_direct_to_rim, charge_contact_candidate, charge_contact_is_legal,
     defender_is_vertical_shot_contest, fiba_ncsc_suppresses_charge,
     nba_restricted_area_forbids_charge, player_has_foot_in_restricted_area,
-    shooting_motion_foul_probability,
-    ChargeAttacker, ChargeDefender, SimulationEngine, FLOPPING_PROB_PER_UNCALLED_CONTACT,
+    shooting_motion_foul_probability, ChargeAttacker, ChargeDefender, SimulationEngine,
+    FLOPPING_PROB_PER_UNCALLED_CONTACT,
 };
 use crate::physics::MAX_CONTACT_PAIRS_PER_TICK;
-use crate::RefereeOverride;
 use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
 use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::rules::{compute_shot_clock_reset, ShotClockScenario};
+use crate::RefereeOverride;
 use crate::{enums::*, events::*, state::*};
 
 impl SimulationEngine {
@@ -71,7 +71,10 @@ impl SimulationEngine {
     /// after every contact-foul roll declined) is sold as a foul; the handler's
     /// team is assessed a technical foul (one free throw, no personal foul,
     /// possession unchanged).
-    pub(in crate::engine) fn flopping_fires(&mut self, contact_pairs: &[(u8, u8)]) -> Result<bool, RngBudgetExceeded> {
+    pub(in crate::engine) fn flopping_fires(
+        &mut self,
+        contact_pairs: &[(u8, u8)],
+    ) -> Result<bool, RngBudgetExceeded> {
         let Some(handler_slot) = self.state.ball.owner_slot else {
             return Ok(false);
         };
@@ -231,8 +234,14 @@ impl SimulationEngine {
                             d_cid,
                             RngPurpose::ContactAndFoulRoll,
                         )?;
-                        let in_gray_zone = self.decision_router.has_custom_referee_provider()
-                            || (p_shoot_foul > 0.04
+                        let has_custom_ref = self.decision_router.has_custom_referee_provider();
+                        let should_invoke_ref = self.decision_router.should_invoke(
+                            Self::policy_side(def_idx),
+                            crate::decision::DecisionKind::RefereeCall,
+                        );
+                        let in_gray_zone = has_custom_ref
+                            || (should_invoke_ref
+                                && p_shoot_foul > 0.04
                                 && u >= p_shoot_foul * 0.65
                                 && u <= p_shoot_foul * 1.35);
                         let call_shoot_foul = if in_gray_zone {
@@ -248,8 +257,12 @@ impl SimulationEngine {
                                 view_conf,
                                 def_idx,
                             );
-                            self.adjudicate_gray_zone(&gz_ev)
-                                == super::referee_decision::RefereeVerdict::ShootingFoul
+                            let verdict = self.adjudicate_gray_zone(&gz_ev);
+                            if has_custom_ref {
+                                verdict == super::referee_decision::RefereeVerdict::ShootingFoul
+                            } else {
+                                u < p_shoot_foul
+                            }
                         } else {
                             u < p_shoot_foul
                         };
@@ -288,9 +301,14 @@ impl SimulationEngine {
                     RngPurpose::ContactAndFoulRoll,
                 )?;
                 let forced = self.debug_referee_override == Some(RefereeOverride::MovingScreen);
+                let has_custom_ref = self.decision_router.has_custom_referee_provider();
+                let should_invoke_ref = self.decision_router.should_invoke(
+                    Self::policy_side(off_idx),
+                    crate::decision::DecisionKind::RefereeCall,
+                );
                 let screen_gray_zone = !forced
-                    && (self.decision_router.has_custom_referee_provider()
-                        || (u >= p_ill * 0.65 && u <= p_ill * 1.35));
+                    && (has_custom_ref
+                        || (should_invoke_ref && u >= p_ill * 0.65 && u <= p_ill * 1.35));
                 let call_illegal_screen = if forced {
                     true
                 } else if screen_gray_zone {
@@ -306,8 +324,12 @@ impl SimulationEngine {
                         view_conf,
                         off_idx,
                     );
-                    self.adjudicate_gray_zone(&gz_ev)
-                        == super::referee_decision::RefereeVerdict::IllegalScreen
+                    let verdict = self.adjudicate_gray_zone(&gz_ev);
+                    if has_custom_ref {
+                        verdict == super::referee_decision::RefereeVerdict::IllegalScreen
+                    } else {
+                        u < p_ill
+                    }
                 } else {
                     u < p_ill
                 };
@@ -461,10 +483,18 @@ impl SimulationEngine {
                         d_cid,
                         RngPurpose::ContactAndFoulRoll,
                     )?;
-                    let p_charge = (self.tunables.referee.charge_block_contact_scale * 0.157)
-                        .clamp(0.0, 1.0);
-                    let in_charge_gray_zone = self.decision_router.has_custom_referee_provider()
-                        || (p_charge > 0.03 && u >= p_charge * 0.55 && u <= p_charge * 1.45);
+                    let p_charge =
+                        (self.tunables.referee.charge_block_contact_scale * 0.157).clamp(0.0, 1.0);
+                    let has_custom_ref = self.decision_router.has_custom_referee_provider();
+                    let should_invoke_ref = self.decision_router.should_invoke(
+                        Self::policy_side(off_idx),
+                        crate::decision::DecisionKind::RefereeCall,
+                    );
+                    let in_charge_gray_zone = has_custom_ref
+                        || (should_invoke_ref
+                            && p_charge > 0.03
+                            && u >= p_charge * 0.55
+                            && u <= p_charge * 1.45);
                     let call_charge = if in_charge_gray_zone {
                         let contact_xy = [(op.x_m + dp.x_m) * 0.5, (op.y_m + dp.y_m) * 0.5];
                         let view_conf =
@@ -480,8 +510,12 @@ impl SimulationEngine {
                             view_conf,
                             off_idx,
                         );
-                        self.adjudicate_gray_zone(&gz_ev)
-                            == super::referee_decision::RefereeVerdict::ChargeFoul
+                        let verdict = self.adjudicate_gray_zone(&gz_ev);
+                        if has_custom_ref {
+                            verdict == super::referee_decision::RefereeVerdict::ChargeFoul
+                        } else {
+                            u < p_charge
+                        }
                     } else {
                         u < p_charge
                     };
@@ -545,8 +579,16 @@ impl SimulationEngine {
                         d_cid,
                         RngPurpose::ContactAndFoulRoll,
                     )?;
-                    let in_block_gray_zone = self.decision_router.has_custom_referee_provider()
-                        || (p_block > 0.04 && u >= p_block * 0.60 && u <= p_block * 1.40);
+                    let has_custom_ref = self.decision_router.has_custom_referee_provider();
+                    let should_invoke_ref = self.decision_router.should_invoke(
+                        Self::policy_side(def_idx),
+                        crate::decision::DecisionKind::RefereeCall,
+                    );
+                    let in_block_gray_zone = has_custom_ref
+                        || (should_invoke_ref
+                            && p_block > 0.04
+                            && u >= p_block * 0.60
+                            && u <= p_block * 1.40);
                     let call_block = if in_block_gray_zone {
                         let contact_xy = [(op.x_m + dp.x_m) * 0.5, (op.y_m + dp.y_m) * 0.5];
                         let view_conf =
@@ -562,8 +604,12 @@ impl SimulationEngine {
                             view_conf,
                             def_idx,
                         );
-                        self.adjudicate_gray_zone(&gz_ev)
-                            == super::referee_decision::RefereeVerdict::BlockFoul
+                        let verdict = self.adjudicate_gray_zone(&gz_ev);
+                        if has_custom_ref {
+                            verdict == super::referee_decision::RefereeVerdict::BlockFoul
+                        } else {
+                            u < p_block
+                        }
                     } else {
                         u < p_block
                     };

@@ -81,10 +81,18 @@ fn follow_play_policy(asked: Arc<std::sync::atomic::AtomicUsize>) -> MatchPolici
         .bind(TeamSide::Home, execution_hooks::OnBallCadence::ID, "always")
         .unwrap();
     policies
-        .bind(TeamSide::Home, execution_hooks::OnBallAction::ID, "continue")
+        .bind(
+            TeamSide::Home,
+            execution_hooks::OnBallAction::ID,
+            "continue",
+        )
         .unwrap();
     policies
-        .bind(TeamSide::Home, execution_hooks::OnBallRead::ID, "no_switch_iso")
+        .bind(
+            TeamSide::Home,
+            execution_hooks::OnBallRead::ID,
+            "no_switch_iso",
+        )
         .unwrap();
     policies
 }

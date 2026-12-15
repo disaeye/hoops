@@ -22,7 +22,11 @@ fn policies(seen: Seen) -> MatchPolicies {
     let mut policies = MatchPolicies::new(registry);
     for side in [TeamSide::Home, TeamSide::Away] {
         policies
-            .bind(side, execution_hooks::TransitionWindow::ID, "record-transition")
+            .bind(
+                side,
+                execution_hooks::TransitionWindow::ID,
+                "record-transition",
+            )
             .unwrap();
     }
     policies
@@ -249,10 +253,18 @@ fn end_transition_policy_ends_only_lane_duty_not_control_or_the_new_play() {
         .unwrap();
     let mut policies = MatchPolicies::new(registry);
     policies
-        .bind(TeamSide::Home, execution_hooks::EndTransition::ID, "record-end")
+        .bind(
+            TeamSide::Home,
+            execution_hooks::EndTransition::ID,
+            "record-end",
+        )
         .unwrap();
     policies
-        .bind(TeamSide::Home, execution_hooks::TransitionWindow::ID, "open")
+        .bind(
+            TeamSide::Home,
+            execution_hooks::TransitionWindow::ID,
+            "open",
+        )
         .unwrap();
 
     let (mut engine, mut sink) = engine(advantageous_geometry(), Seen::default());

@@ -116,7 +116,9 @@ type Seen = Arc<Mutex<Vec<(u8, Option<crate::perception::CoachInstruction>)>>>;
 fn policies(seen: Seen, proposals: Arc<Mutex<Vec<(u8, OffBallRoute)>>>) -> MatchPolicies {
     let mut registry = execution_hooks::PolicyRegistry::default();
     registry
-        .register::<execution_hooks::AssignRoles, _>("identity_roles", |_, _| Ok(Some([0, 1, 2, 3, 4])))
+        .register::<execution_hooks::AssignRoles, _>("identity_roles", |_, _| {
+            Ok(Some([0, 1, 2, 3, 4]))
+        })
         .unwrap();
     registry
         .register::<execution_hooks::StrictOffBall, _>("record", move |request, _| {
@@ -131,11 +133,19 @@ fn policies(seen: Seen, proposals: Arc<Mutex<Vec<(u8, OffBallRoute)>>>) -> Match
         .unwrap();
     let mut policies = MatchPolicies::new(registry);
     policies
-        .bind(TeamSide::Home, execution_hooks::AssignRoles::ID, "identity_roles")
+        .bind(
+            TeamSide::Home,
+            execution_hooks::AssignRoles::ID,
+            "identity_roles",
+        )
         .unwrap();
     for side in [TeamSide::Home, TeamSide::Away] {
         policies
-            .bind(side, execution_hooks::DecisionPointId::StrictOffBall, "record")
+            .bind(
+                side,
+                execution_hooks::DecisionPointId::StrictOffBall,
+                "record",
+            )
             .unwrap();
     }
     policies

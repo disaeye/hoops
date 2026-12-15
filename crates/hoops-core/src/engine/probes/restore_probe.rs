@@ -37,7 +37,10 @@ fn restored_engine_replays_the_continuous_tick_hashes() {
     let mut cmds = Vec::new();
     let mut prefix = SimulationEngine::new(&spec, &mut sink).unwrap();
     run(&mut prefix, &mut sink, &mut cmds, anchor);
-    let encoded = prefix.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
+    let encoded = prefix
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode");
     let decoded = EngineCheckpointSnapshotV2::decode_compat(&encoded).unwrap();
     let mut restored =
         SimulationEngine::from_checkpoint_snapshot(&spec, decoded, &mut sink).unwrap();
@@ -45,7 +48,8 @@ fn restored_engine_replays_the_continuous_tick_hashes() {
     assert_eq!(
         restored
             .capture_checkpoint_snapshot()
-            .try_to_canonical_le_bytes().expect("encode"),
+            .try_to_canonical_le_bytes()
+            .expect("encode"),
         encoded,
         "a restore must re-encode to the same canonical checkpoint"
     );

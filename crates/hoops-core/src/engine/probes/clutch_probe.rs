@@ -2,7 +2,9 @@
 
 use crate::engine::slice_runner::{run_slice, SliceBoundary, SliceRunInput};
 use crate::engine::*;
-use crate::execution_hooks::{DecisionPointId, OnBallAction, OnBallObservation, PolicyRegistry, TeamSide};
+use crate::execution_hooks::{
+    DecisionPointId, OnBallAction, OnBallObservation, PolicyRegistry, TeamSide,
+};
 use crate::journal::PossessionJournal;
 use crate::model::{FollowPlayTarget, VecSimSink};
 use crate::slice::{ReplayBoundary, ReplayPosition, SliceStopReason};

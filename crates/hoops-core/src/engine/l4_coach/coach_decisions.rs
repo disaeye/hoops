@@ -1,10 +1,10 @@
 //! L4 教练决策入口：统一决策观测构建、`invoke_decision` 路由、暂停与挑战决策。
 
 use crate::engine::SimulationEngine;
+use crate::enums::*;
 use crate::execution_hooks;
 use crate::model::ChallengeWindowSnapshotV1;
 use crate::rotation::player_fatigue;
-use crate::enums::*;
 
 impl SimulationEngine {
     pub(in crate::engine) fn build_court_observation(
@@ -33,7 +33,9 @@ impl SimulationEngine {
                     y_m: (p.y_m * 100.0).round() / 100.0,
                     vx_m_s: (p.vx_m_s * 100.0).round() / 100.0,
                     vy_m_s: (p.vy_m_s * 100.0).round() / 100.0,
-                    stamina: ((1.0 - player_fatigue(p, &self.tunables)).clamp(0.0, 1.0) * 1000.0).round() / 1000.0,
+                    stamina: ((1.0 - player_fatigue(p, &self.tunables)).clamp(0.0, 1.0) * 1000.0)
+                        .round()
+                        / 1000.0,
                     personal_fouls: p.personal_fouls,
                     action_state: format!("{:?}", p.action_state),
                 });
@@ -60,6 +62,7 @@ impl SimulationEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn invoke_decision(
         &mut self,
         team_idx: usize,
@@ -81,7 +84,9 @@ impl SimulationEngine {
             observation,
             legal_actions,
         };
-        let provider = self.decision_router.provider_for_actor(side, actor_roster_idx, kind);
+        let provider = self
+            .decision_router
+            .provider_for_actor(side, actor_roster_idx, kind);
         let provider_id = provider.id().to_string();
         match provider.decide(&input, rng_sample) {
             Ok(out) => {
@@ -102,7 +107,12 @@ impl SimulationEngine {
                             confidence: out.confidence,
                             probabilities: out.probabilities,
                             rationale: out.rationale,
-                            cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
+                            cadence_ticks: actor_roster_idx.and_then(|r| {
+                                self.state
+                                    .players
+                                    .get(usize::from(r))
+                                    .map(|p| p.decision_clock.last_cadence_ticks)
+                            }),
                             source: out.source,
                         });
                     }
@@ -123,8 +133,13 @@ impl SimulationEngine {
                             confidence: None,
                             probabilities: None,
                             rationale: Some(format!("illegal action '{}' rejected", out.action_id)),
-                            cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
-                        source: crate::decision::DecisionSource::ModelFallback {
+                            cadence_ticks: actor_roster_idx.and_then(|r| {
+                                self.state
+                                    .players
+                                    .get(usize::from(r))
+                                    .map(|p| p.decision_clock.last_cadence_ticks)
+                            }),
+                            source: crate::decision::DecisionSource::ModelFallback {
                                 profile_id: provider_id,
                                 reason: format!("illegal action_id '{}'", out.action_id),
                             },
@@ -149,7 +164,12 @@ impl SimulationEngine {
                         confidence: None,
                         probabilities: None,
                         rationale: Some(format!("provider error: {err}")),
-                        cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
+                        cadence_ticks: actor_roster_idx.and_then(|r| {
+                            self.state
+                                .players
+                                .get(usize::from(r))
+                                .map(|p| p.decision_clock.last_cadence_ticks)
+                        }),
                         source: crate::decision::DecisionSource::ModelFallback {
                             profile_id: provider_id,
                             reason: err.to_string(),
@@ -161,7 +181,11 @@ impl SimulationEngine {
         }
     }
 
-    pub(in crate::engine) fn choose_auto_timeout(&mut self, team_idx: usize, def_idx: usize) -> execution_hooks::TimeoutChoice {
+    pub(in crate::engine) fn choose_auto_timeout(
+        &mut self,
+        team_idx: usize,
+        def_idx: usize,
+    ) -> execution_hooks::TimeoutChoice {
         use execution_hooks::TimeoutChoice::{Call, Continue};
         let team = self.team_policy_observation(team_idx);
         let observation = execution_hooks::TimeoutObservation {
@@ -170,9 +194,12 @@ impl SimulationEngine {
             opponent_scoring_run: u16::from(self.state.scoring_run_pts[def_idx]),
         };
         let side = Self::policy_side(team_idx);
+        let has_custom_gm = self
+            .decision_router
+            .has_custom_provider(side, crate::decision::DecisionKind::GameManagement);
         if self
             .decision_router
-            .has_custom_provider(side, crate::decision::DecisionKind::GameManagement)
+            .should_invoke(side, crate::decision::DecisionKind::GameManagement)
         {
             let mut ctx = std::collections::BTreeMap::new();
             ctx.insert(
@@ -193,8 +220,23 @@ impl SimulationEngine {
                 crate::decision::LegalAction {
                     id: "call_timeout".to_string(),
                     label: "Call Timeout".to_string(),
-                    description: "Stop the opponent run or draw up a play with a timeout".to_string(),
-                    code_score: Some(if observation.opponent_scoring_run >= 8 { 1.0 } else { 0.2 }),
+                    description: "Stop the opponent run or draw up a play with a timeout"
+                        .to_string(),
+                    code_score: Some({
+                        let deficit = i32::from(observation.team.score[def_idx])
+                            - i32::from(observation.team.score[team_idx]);
+                        let run = observation.opponent_scoring_run;
+                        if run >= 8
+                            || (observation.team.quarter >= 4
+                                && observation.team.game_clock_ds <= 900
+                                && (1..=6).contains(&deficit)
+                                && run >= 2)
+                        {
+                            1.0
+                        } else {
+                            0.2
+                        }
+                    }),
                 },
             ];
             let mut zero_rng = || 0.5;
@@ -207,11 +249,13 @@ impl SimulationEngine {
                 ctx,
                 &mut zero_rng,
             ) {
-                return if chosen_id == "call_timeout" {
-                    Call
-                } else {
-                    Continue
-                };
+                if has_custom_gm {
+                    return if chosen_id == "call_timeout" {
+                        Call
+                    } else {
+                        Continue
+                    };
+                }
             }
         }
         let candidates = [Continue, Call];
@@ -260,7 +304,8 @@ impl SimulationEngine {
             remaining_timeouts: runtime.timeouts_remaining,
         };
         let proposed = execution_hooks::decide_without_rng(
-            self.policies.at::<execution_hooks::ChallengeWindow>(team.side),
+            self.policies
+                .at::<execution_hooks::ChallengeWindow>(team.side),
             &observation,
             &[NoRequest],
             &(),

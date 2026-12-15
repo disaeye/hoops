@@ -2,4 +2,5 @@
 
 pub(in crate::engine) mod coach_decisions;
 pub(in crate::engine) mod play_handoff;
+pub(in crate::engine) mod play_orchestration;
 pub(in crate::engine) mod rotation;

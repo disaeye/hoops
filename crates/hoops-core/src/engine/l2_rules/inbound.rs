@@ -1,0 +1,704 @@
+//! L2 界外发球（Inbound）站位、发球人选择、5 秒违例与发球前接触裁决。
+
+use crate::engine::{frames::footwork_for_catch, RefereeOverride, SimulationEngine};
+use crate::execution_hooks;
+use crate::model::SUB_DS_UNITS;
+use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
+use crate::rules::{
+    advance_clocks_sub_ds, charge_team_timeout_with_mandatory_slots, inbound_window_permissions,
+};
+use crate::{enums::*, events::*, state::*};
+
+impl SimulationEngine {
+    /// Minimum pre-impulse closing speed (m/s) of a defender into the inbound
+    /// receiver for the contact to be a foul before the throw-in is released.
+    pub const INBOUND_BUMP_MIN_CLOSING_SPEED_M_S: f64 = 2.0;
+    /// Probability per qualifying contact tick that a pre-release bump is
+    /// whistled. The inbound formation re-creates the same collision when the
+    /// throw-in is re-administered, so a deterministic call would loop forever
+    /// (measured: seed 520 reached 3 567 fouls per team); the draw makes the
+    /// loop a geometric series that ends almost immediately.
+    pub const INBOUND_BUMP_PROB_PER_CONTACT_TICK: f64 = 0.01;
+
+    /// Returns the defender who bumped the inbound receiver this tick, if any.
+    fn inbound_receiver_bump(
+        &self,
+        def_idx: usize,
+        pg_slot: u8,
+        contact_pairs: &[(u8, u8)],
+    ) -> Option<u8> {
+        let bumped = contact_pairs.iter().any(|&(a, b)| {
+            let other = if a == pg_slot {
+                b
+            } else if b == pg_slot {
+                a
+            } else {
+                return false;
+            };
+            usize::from(other) / 5 == def_idx
+        });
+        if !bumped
+            || self.transient_contact_closing_m_s[usize::from(pg_slot)]
+                < Self::INBOUND_BUMP_MIN_CLOSING_SPEED_M_S
+        {
+            return None;
+        }
+        (0..5)
+            .map(|p| self.state.team_states[def_idx].active_lineup_slots[p])
+            .find(|&r| r != ROSTER_IDX_NONE)
+    }
+
+    pub(in crate::engine) fn set_piece_alignment(
+        &mut self,
+        team_idx: usize,
+        cue: execution_hooks::AlignmentCue,
+        fixed_slots: [bool; 5],
+    ) -> [u8; 5] {
+        const IDENTITY: [u8; 5] = [0, 1, 2, 3, 4];
+        let team = self.team_policy_observation(team_idx);
+        let policy = self
+            .policies
+            .at::<execution_hooks::SetPieceAlignment>(team.side);
+        if !policy.is_registered() {
+            return IDENTITY;
+        }
+        let observation = execution_hooks::AlignmentObservation {
+            team,
+            cue,
+            fixed_slots,
+        };
+        let proposal = execution_hooks::decide_without_rng(
+            policy,
+            &observation,
+            &[],
+            &IDENTITY,
+            |p| Some(*p),
+            |permutation| {
+                let mut used = [false; 5];
+                for (slot, &source) in permutation.iter().enumerate() {
+                    let source = usize::from(source);
+                    if source >= 5 || used[source] || (fixed_slots[slot] && source != slot) {
+                        return false;
+                    }
+                    used[source] = true;
+                }
+                true
+            },
+        );
+        self.accept_policy::<execution_hooks::SetPieceAlignment>(team_idx, proposal)
+            .unwrap_or(IDENTITY)
+    }
+
+    pub(in crate::engine) fn inbound_roles_started(&self, inb: &InboundContext) -> bool {
+        self.state.inbound_sub_stage != 0
+            || self.state.inbound_stage_ticks != 0
+            || inb.inbound_ball_at_disposal
+    }
+
+    pub(in crate::engine) fn choose_inbound_roles(
+        &mut self,
+        team_idx: usize,
+        inb: &InboundContext,
+    ) -> (usize, usize) {
+        let initiator = if inb.spot == InboundSpot::BackcourtEndline {
+            4
+        } else {
+            3
+        };
+        let default = execution_hooks::SetPieceRoles {
+            initiator,
+            receiver: self.preferred_handler_pos(team_idx, Some(usize::from(initiator))) as u8,
+        };
+        let slots = |roles: execution_hooks::SetPieceRoles| {
+            (usize::from(roles.initiator), usize::from(roles.receiver))
+        };
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        if let Some((side, previous_lineup, roles)) = self.intent.inbound_roles {
+            if side == inb.side
+                && [roles.initiator, roles.receiver].into_iter().all(|slot| {
+                    let slot = usize::from(slot);
+                    previous_lineup[slot] == lineup[slot]
+                })
+            {
+                return slots(roles);
+            }
+        } else if self.inbound_roles_started(inb) {
+            // Older checkpoints omit the legacy pair. Pick it by the old rule,
+            // not by a policy that may have been installed after the walk began.
+            self.intent.inbound_roles = Some((inb.side, lineup, default));
+            return slots(default);
+        }
+        let team = self.team_policy_observation(team_idx);
+        let policy = self.policies.at::<execution_hooks::InboundRoles>(team.side);
+        if !policy.is_registered() {
+            self.intent.inbound_roles = Some((inb.side, lineup, default));
+            return slots(default);
+        }
+        let observation = execution_hooks::InboundRolesObservation {
+            team,
+            spot: inb.spot,
+            suggested: default,
+        };
+        let mut candidates = [default; 20];
+        let mut count = 0;
+        for (a, &thrower) in lineup.iter().enumerate() {
+            for (b, &receiver) in lineup.iter().enumerate() {
+                if a != b && thrower != ROSTER_IDX_NONE && receiver != ROSTER_IDX_NONE {
+                    candidates[count] = execution_hooks::SetPieceRoles {
+                        initiator: a as u8,
+                        receiver: b as u8,
+                    };
+                    count += 1;
+                }
+            }
+        }
+        let candidates = &candidates[..count];
+        let proposed = execution_hooks::decide_without_rng(
+            policy,
+            &observation,
+            candidates,
+            &default,
+            |value| Some(*value),
+            |roles| candidates.contains(roles),
+        );
+        let roles = self
+            .accept_policy::<execution_hooks::InboundRoles>(team_idx, proposed)
+            .unwrap_or_else(|| {
+                if candidates.contains(&default) {
+                    default
+                } else {
+                    candidates.first().copied().unwrap_or(default)
+                }
+            });
+        self.intent.inbound_roles = Some((inb.side, lineup, roles));
+        slots(roles)
+    }
+
+    pub(in crate::engine) fn step_inbound_setup(&mut self) -> Result<(), RngBudgetExceeded> {
+        self.step_player_vertical_kinematics();
+        let mut inb = match self.state.inbound_context.take() {
+            Some(i) => i,
+            None => {
+                self.state.game_phase = GamePhase::LiveBall;
+                return Ok(());
+            }
+        };
+        let team_idx = inb.side.team_index().unwrap_or(0);
+        let def_idx = 1 - team_idx;
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, team_idx);
+        let (inb_xy, mut recv_xy) = self.inbound_spot_targets(&inb, attack_dir);
+        let frontcourt_or_midcourt_inbound = match inb.spot {
+            InboundSpot::BackcourtEndline => false,
+            InboundSpot::NearestToInterruption | InboundSpot::OriginalInboundSpot => {
+                inb_xy.0 * attack_dir >= 0.0
+            }
+            InboundSpot::CenterLineExtendedOppositeTable
+            | InboundSpot::FrontcourtSideline28ft
+            | InboundSpot::FreeThrowLineExtended
+            | InboundSpot::FibaFrontcourtThrowInLine => true,
+        };
+        let nba_l2m_frontcourt_inbound =
+            crate::rules::nba_l2m_frontcourt_or_midcourt_inbound_to_backcourt_allowed(
+                &self.ruleset,
+                self.state.quarter,
+                self.state.game_clock_ds,
+                frontcourt_or_midcourt_inbound,
+            );
+        if nba_l2m_frontcourt_inbound {
+            // NBA 第四节或加时最后两分钟，前场或中线发球允许直接传入后场。
+            recv_xy.0 = -attack_dir * 1.4;
+        }
+        let rim_xy = self.geom.rim_xy(-attack_dir);
+
+        if !inb.inbound_ball_at_disposal {
+            self.state.inbound_context = Some(inb);
+            if self.consume_queued_timeout() {
+                return Ok(());
+            }
+            inb = self.state.inbound_context.take().unwrap();
+        }
+
+        // AI coach timeout on opponent scoring run or clutch Q4/OT run (strictly respecting inbound_window_permissions)
+        if (self.state.quarter > 1 || self.state.q1_game_clock_ever_started)
+            && !inb.inbound_ball_at_disposal
+            && (inb.post_made_fg || inb.post_made_last_ft)
+            && self.state.inbound_stage_ticks == 0
+        {
+            let perms = inbound_window_permissions(&self.state, &inb, &self.ruleset);
+            let can_to = if team_idx == 0 {
+                perms.home_can_timeout
+            } else {
+                perms.away_can_timeout
+            };
+            if can_to
+                && self.state.team_states[team_idx].timeouts_remaining > 0
+                && self
+                    .state
+                    .sim_tick
+                    .saturating_sub(self.state.last_timeout_tick[team_idx])
+                    >= 1200
+                && self.choose_auto_timeout(team_idx, def_idx)
+                    == execution_hooks::TimeoutChoice::Call
+            {
+                if let Some((rtag, dur, ch)) = charge_team_timeout_with_mandatory_slots(
+                    &mut self.state,
+                    inb.side,
+                    &self.ruleset,
+                ) {
+                    self.state.last_timeout_tick[team_idx] = self.state.sim_tick;
+                    self.state.scoring_run_pts = [0, 0];
+                    if self.ruleset.challenges.mode == 2 {
+                        inb.allow_both_sides_advance = true;
+                    }
+                    self.state.inbound_context = Some(inb);
+                    self.enter_timeout_state(rtag, dur, ch);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Helper closure to advance live clock cleanly during running-clock post-make inbounds
+        let adv_live_inbound_clock = |engine: &mut Self, inb_ctx: &InboundContext| -> bool {
+            if !inb_ctx.stop_clock_until_touch && engine.state.game_clock_running {
+                let (_, gc_exp, _) = advance_clocks_sub_ds(&mut engine.state, 1.0);
+                if gc_exp {
+                    engine.handle_period_expiration();
+                    return true;
+                }
+            }
+            false
+        };
+
+        // No role has been used if a timeout took this tick. Lock the pair only
+        // now, just before the first formation or approach consumes it.
+        let (inbounder_pos, receiver_pos) = self.choose_inbound_roles(team_idx, &inb);
+        let inbounder_slot = (team_idx * 5 + inbounder_pos) as u8;
+        let pg_slot = (team_idx * 5 + receiver_pos) as u8;
+
+        // For deadball inbounds (fouls, OOB, start of period), align cleanly in Stage 1 immediately
+        if !inb.post_made_fg && !inb.post_made_last_ft && self.state.inbound_sub_stage == 0 {
+            self.state.inbound_sub_stage = 1;
+            self.state.inbound_stage_ticks = 0;
+            self.setup_deadball_inbound_formation(
+                team_idx,
+                def_idx,
+                inb_xy,
+                recv_xy,
+                inbounder_pos,
+                receiver_pos,
+            );
+            self.state.ball.ball_state = BallState::Held;
+            self.state.ball.owner_slot = Some(inbounder_slot);
+            self.state.ball.last_touched_by_slot = Some(inbounder_slot);
+            self.state.ball.last_passer_roster_idx = None;
+            self.state.ball.position_m = [inb_xy.0, inb_xy.1, 1.45];
+            self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+            inb.inbound_ball_at_disposal = true;
+        }
+
+        // Stage 0 (NetDrop): Ball falls visibly through the net & bounces softly under basket after a make
+        if self.state.inbound_sub_stage == 0 {
+            self.state.inbound_stage_ticks = self.state.inbound_stage_ticks.saturating_add(1);
+            self.state.ball.ball_state = BallState::Loose;
+            self.state.ball.owner_slot = None;
+            self.state.ball.last_passer_roster_idx = None;
+            self.advance_ball_with_floor();
+            let _ = self.step_inbound_approach_kinematics(
+                team_idx,
+                def_idx,
+                inb_xy,
+                recv_xy,
+                inbounder_pos,
+                receiver_pos,
+            )?;
+            if adv_live_inbound_clock(self, &inb) {
+                return Ok(());
+            }
+            if self.state.inbound_stage_ticks >= 5 {
+                self.state.inbound_sub_stage = 1;
+                self.state.inbound_stage_ticks = 0;
+            }
+            self.state.inbound_context = Some(inb);
+            return Ok(());
+        }
+
+        // Stage 1 (RetrieveAndSet): Inbounder steps behind line with ball & scans while teammates break upcourt
+        if self.state.inbound_sub_stage == 1 {
+            self.state.inbound_stage_ticks = self.state.inbound_stage_ticks.saturating_add(1);
+            let contact_pairs = self.step_inbound_approach_kinematics(
+                team_idx,
+                def_idx,
+                inb_xy,
+                recv_xy,
+                inbounder_pos,
+                receiver_pos,
+            )?;
+            // Contact on the receiver before the throw-in is released (Rule 12B §I-4):
+            // a defensive bump re-administers the throw-in from the original spot
+            // with a fresh five-second count and the pending shot clock.
+            if let Some(bump) =
+                self.inbound_receiver_bump(def_idx, pg_slot, contact_pairs.as_slice())
+            {
+                let forced = self.debug_referee_override == Some(RefereeOverride::InboundBump);
+                let u = sample_u53_checked(
+                    self.philox_key,
+                    self.state.possession_id,
+                    self.state.possession_tick,
+                    &mut self.state.rng_sample_counters.0,
+                    0x1F,
+                    RngPurpose::RefereeNoise,
+                )?;
+                if !forced && u >= Self::INBOUND_BUMP_PROB_PER_CONTACT_TICK {
+                    self.state.inbound_context = Some(inb);
+                    return Ok(());
+                }
+                let rid = self.state.next_ruling_id;
+                self.state.next_ruling_id += 1;
+                let call = RuleCallSnapshot {
+                    rule_code: RuleCode::FOUL_INBOUND_BEFORE_RELEASE,
+                    offending_side: if def_idx == 0 {
+                        CommandSide::Home
+                    } else {
+                        CommandSide::Away
+                    },
+                    offender_roster_idx: bump,
+                    victim_roster_idx: Some(
+                        self.state.team_states[team_idx].active_lineup_slots
+                            [usize::from(pg_slot) % 5],
+                    ),
+                    ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
+                    interruption_spot: inb.spot,
+                    stoppage_sideline_side: inb.sideline_side,
+                    ..RuleCallSnapshot::default()
+                };
+                self.state.inbound_context = Some(inb);
+                self.open_pending_ruling(rid, self.state.sim_tick, call, false);
+                return Ok(());
+            }
+
+            let inb_r = self.state.team_states[team_idx].active_lineup_slots[inbounder_pos];
+            let (mut inb_x, mut inb_y) = if inb_r != ROSTER_IDX_NONE {
+                let p = &self.state.players[inb_r as usize];
+                (p.x_m, p.y_m)
+            } else {
+                inb_xy
+            };
+            let is_endline_spot = inb.spot == InboundSpot::BackcourtEndline
+                || (self.state.oob_is_endline
+                    && matches!(
+                        inb.spot,
+                        InboundSpot::NearestToInterruption | InboundSpot::OriginalInboundSpot
+                    ));
+            let mut inbounder_behind_line = if is_endline_spot {
+                libm::fabs(inb_x) >= self.geom.half_length_m + 0.10
+            } else {
+                libm::fabs(inb_x) >= self.geom.half_length_m + 0.10
+                    || libm::fabs(inb_y) >= self.geom.half_width_m + 0.10
+            };
+            if !inbounder_behind_line
+                && self.state.inbound_stage_ticks >= 16
+                && inb_r != ROSTER_IDX_NONE
+            {
+                let ip = &mut self.state.players[inb_r as usize];
+                ip.x_m = inb_xy.0;
+                ip.y_m = inb_xy.1;
+                ip.vx_m_s = 0.0;
+                ip.vy_m_s = 0.0;
+                inb_x = inb_xy.0;
+                inb_y = inb_xy.1;
+                inbounder_behind_line = true;
+            }
+
+            let d_to_spot = libm::hypot(inb_x - inb_xy.0, inb_y - inb_xy.1);
+            let d_to_rim = libm::hypot(inb_x - rim_xy.0, inb_y - rim_xy.1);
+
+            if inbounder_behind_line
+                && (d_to_spot <= 0.95
+                    || self.state.inbound_stage_ticks >= 8
+                    || (!inb.post_made_fg && !inb.post_made_last_ft))
+            {
+                inb.inbound_ball_at_disposal = true;
+                self.state.ball.ball_state = BallState::Held;
+                self.state.ball.owner_slot = Some(inbounder_slot);
+                self.state.ball.last_touched_by_slot = Some(inbounder_slot);
+                self.state.ball.position_m = [inb_x, inb_y, 1.45];
+                self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+            } else if d_to_rim <= 1.35 || self.state.inbound_stage_ticks >= 3 {
+                self.state.ball.ball_state = BallState::Held;
+                self.state.ball.owner_slot = Some(inbounder_slot);
+                self.state.ball.position_m = [inb_x, inb_y, 1.25];
+            } else {
+                // Ball waits gently under rim until inbounder reaches it
+                self.state.ball.ball_state = BallState::Loose;
+                self.state.ball.owner_slot = None;
+                self.advance_ball_with_floor();
+            }
+
+            if adv_live_inbound_clock(self, &inb) {
+                return Ok(());
+            }
+
+            if inb.inbound_ball_at_disposal {
+                inb.inbound_5s_timer_ds = inb.inbound_5s_timer_ds.saturating_add(1);
+                if inb.inbound_5s_timer_ds >= 50 {
+                    if inb.is_period_start_arrow_inbound
+                        && self.ruleset.fouls.possession_start_mode == 1
+                    {
+                        self.state.possession_arrow = inb.side.opponent();
+                    }
+                    self.trigger_turnover_stoppage(RuleCode::VIO_5S_INBOUND, inb.side, inb_r);
+                    return Ok(());
+                }
+            }
+
+            let pg_r = self.state.team_states[team_idx].active_lineup_slots[receiver_pos];
+            let (pg_x, pg_y) = if pg_r != ROSTER_IDX_NONE {
+                let p = &self.state.players[pg_r as usize];
+                (p.x_m, p.y_m)
+            } else {
+                recv_xy
+            };
+            let pg_dist = libm::hypot(pg_x - recv_xy.0, pg_y - recv_xy.1);
+            let ready_to_pass = if !inb.post_made_fg && !inb.post_made_last_ft {
+                inbounder_behind_line
+                    && inb.inbound_ball_at_disposal
+                    && inb.inbound_5s_timer_ds >= 2
+                    && self.state.inbound_stage_ticks >= 3
+            } else {
+                inbounder_behind_line
+                    && inb.inbound_ball_at_disposal
+                    && inb.inbound_5s_timer_ds >= 2
+                    && ((self.state.inbound_stage_ticks >= 4 && pg_dist <= 2.4)
+                        || self.state.inbound_stage_ticks >= 10)
+            };
+
+            let release = ready_to_pass
+                && (inb_r == ROSTER_IDX_NONE || {
+                    let player = self.player_policy_observation(team_idx, inb_r);
+                    let proposed = execution_hooks::decide_without_rng(
+                        self.policies.at_player::<execution_hooks::InboundRelease>(
+                            player,
+                            self.player_policy_slot(player.roster),
+                        ),
+                        &player,
+                        &[false, true],
+                        &(),
+                        |_| Some(true),
+                        |_| true,
+                    );
+                    self.accept_policy::<execution_hooks::InboundRelease>(team_idx, proposed)
+                        == Some(true)
+                });
+            if release {
+                if inb_r != ROSTER_IDX_NONE {
+                    let ip = &mut self.state.players[inb_r as usize];
+                    ip.action_state = PlayerActionState::Pass;
+                    ip.action_timer_ds = 4;
+                    ip.facing_rad = libm::atan2(pg_y - inb_y, pg_x - inb_x);
+                }
+                self.state.inbound_pass_start_m = [inb_x, inb_y, 1.45];
+                self.state.inbound_pass_target_m = [pg_x, pg_y, 1.25];
+                self.state.ball.ball_state = BallState::PassFlight;
+                self.state.ball.owner_slot = None;
+                self.state.ball.last_touched_by_slot = Some(inbounder_slot);
+                self.state.inbound_sub_stage = 2;
+                self.state.inbound_stage_ticks = 0;
+            }
+            self.state.inbound_context = Some(inb);
+            return Ok(());
+        }
+
+        // Stage 2 (InboundPassFlight): Real inbound pass flight arc from inbounder to PG
+        self.state.inbound_stage_ticks = self.state.inbound_stage_ticks.saturating_add(1);
+        let _ = self.step_inbound_approach_kinematics(
+            team_idx,
+            def_idx,
+            inb_xy,
+            recv_xy,
+            inbounder_pos,
+            receiver_pos,
+        )?;
+
+        let pg_roster = self.state.team_states[team_idx].active_lineup_slots[receiver_pos];
+        let (pg_cur_x, pg_cur_y) = if pg_roster != ROSTER_IDX_NONE {
+            let p = &self.state.players[pg_roster as usize];
+            self.geom.inbounds_nav_bounds(0.60).clamp(p.x_m, p.y_m)
+        } else {
+            recv_xy
+        };
+        self.state.inbound_pass_target_m = [pg_cur_x, pg_cur_y, 1.25];
+        let pass_dist = libm::hypot(
+            self.state.inbound_pass_target_m[0] - self.state.inbound_pass_start_m[0],
+            self.state.inbound_pass_target_m[1] - self.state.inbound_pass_start_m[1],
+        );
+        let total_flight = ((pass_dist / 1.35).round().clamp(3.0, 5.0)) as u8;
+        let frac = (self.state.inbound_stage_ticks as f64 / total_flight.max(1) as f64).min(1.0);
+        for k in 0..2 {
+            self.state.ball.position_m[k] = self.state.inbound_pass_start_m[k]
+                + (self.state.inbound_pass_target_m[k] - self.state.inbound_pass_start_m[k]) * frac;
+        }
+        self.state.ball.position_m[2] = self.state.inbound_pass_start_m[2]
+            + (self.state.inbound_pass_target_m[2] - self.state.inbound_pass_start_m[2]) * frac
+            + 0.28 * 4.0 * frac * (1.0 - frac);
+        self.state.ball.ball_state = BallState::PassFlight;
+        self.state.ball.owner_slot = None;
+
+        if self.state.inbound_stage_ticks < total_flight {
+            if adv_live_inbound_clock(self, &inb) {
+                return Ok(());
+            }
+            self.state.inbound_context = Some(inb);
+            return Ok(());
+        }
+
+        // Complete inbound catch by PG cleanly inside court lines
+        self.intent.inbound_roles = None;
+        inb.inbound_touched_court_player = true;
+        let nav_in = self.geom.inbounds_nav_bounds(0.60);
+        let (pg_x, pg_y) = if pg_roster != ROSTER_IDX_NONE {
+            let p = &mut self.state.players[pg_roster as usize];
+            if !inb.post_made_fg && !inb.post_made_last_ft {
+                let d_recv = libm::hypot(p.x_m - recv_xy.0, p.y_m - recv_xy.1);
+                if d_recv > 3.5 {
+                    p.x_m = recv_xy.0;
+                    p.y_m = recv_xy.1;
+                }
+            }
+            let (cl_x, cl_y) = nav_in.clamp(p.x_m, p.y_m);
+            p.x_m = cl_x;
+            p.y_m = cl_y;
+            p.oob_reentry_pending = false;
+            p.dribbles_since_catch = 0;
+            p.caught_ball_inside_ldb = self.geom.is_in_ldb(cl_x, cl_y, attack_dir);
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.action_state = PlayerActionState::Catch;
+            p.action_timer_ds = 4;
+            p.feet_set_ticks = 0;
+            p.footwork = footwork_for_catch(
+                p.z_m > 0.02 || p.vz_m_s > 0.0,
+                self.state.sim_tick,
+                self.state.game_clock_ds,
+            );
+            (p.x_m, p.y_m)
+        } else {
+            (pg_cur_x, pg_cur_y)
+        };
+        // Inbounder steps smoothly just inside court after releasing pass
+        let inb_r = self.state.team_states[team_idx].active_lineup_slots[inbounder_pos];
+        if inb_r != ROSTER_IDX_NONE {
+            let ip = &mut self.state.players[inb_r as usize];
+            let (ix, iy) = self.geom.inbounds_nav_bounds(0.55).clamp(ip.x_m, ip.y_m);
+            ip.x_m = ix;
+            ip.y_m = iy;
+            ip.oob_reentry_pending = false;
+            ip.action_state = PlayerActionState::Jog;
+        }
+        self.state.oob_is_endline = false;
+
+        self.state.ball.position_m = [pg_x, pg_y, 1.25];
+        self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+        self.state.ball.ball_state = BallState::Held;
+        self.state.ball.owner_slot = Some(pg_slot);
+        self.state.ball.last_touched_by_slot = Some(pg_slot);
+        let retained_control = self.state.ball.last_team_control_side == Some(inb.side);
+        self.state.ball.last_team_control_side = Some(inb.side);
+        self.state.ball.rim_touched_this_shot = false;
+        self.state.ball.backboard_contact_this_shot = BackboardContact::None;
+        self.state.possession_side = Some(inb.side);
+        let inbound_catch_ball_x =
+            pg_x + libm::cos(self.state.players[usize::from(pg_roster)].facing_rad) * 0.28;
+        self.state.ball_in_frontcourt =
+            self.player_control_is_in_frontcourt(team_idx, pg_roster, inbound_catch_ball_x);
+        let l2m_frontcourt_inbound_to_backcourt =
+            nba_l2m_frontcourt_inbound && !self.state.ball_in_frontcourt;
+        if frontcourt_or_midcourt_inbound
+            && !self.state.ball_in_frontcourt
+            && !l2m_frontcourt_inbound_to_backcourt
+        {
+            self.trigger_turnover_stoppage(RuleCode::VIO_BACKCOURT, inb.side, pg_roster);
+            return Ok(());
+        }
+        if !retained_control
+            || self.state.ball_in_frontcourt
+            || inb.post_made_fg
+            || inb.post_made_last_ft
+            || l2m_frontcourt_inbound_to_backcourt
+        {
+            self.state.backcourt_8s_timer_ds = 0;
+        }
+
+        if inb.is_period_start_arrow_inbound {
+            // Flip alternating arrow upon inbound completion
+            self.state.possession_arrow = inb.side.opponent();
+        }
+
+        // Clocks start upon legal touch on court
+        self.state.game_clock_running = true;
+        if !inb.is_period_start_arrow_inbound
+            || matches!(
+                self.ruleset.clocks.shot_clock_policy,
+                ShotClockResetPolicy::NbaRule7
+            )
+        {
+            let target_sc = inb.pending_shot_clock_ds;
+            let new_sc = target_sc.filter(|&s| self.state.game_clock_ds > s);
+            self.state.shot_clock_ds = new_sc;
+            self.state.shot_clock_rem_10us = new_sc.map(|s| (s as u32) * SUB_DS_UNITS);
+            self.state.shot_clock_running = new_sc.is_some();
+        } else {
+            // FIBA Art. 29.2.1 period-start inbound: game_clock runs on first touch, shot_clock starts on control
+            let new_sc = inb
+                .pending_shot_clock_ds
+                .filter(|&s| self.state.game_clock_ds > s);
+            self.state.shot_clock_ds = new_sc;
+            self.state.shot_clock_rem_10us = new_sc.map(|s| (s as u32) * SUB_DS_UNITS);
+            self.state.shot_clock_running = true;
+        }
+
+        self.refresh_live_ball_03s_restriction(true);
+
+        // Record Comments II-L baseline on NBA stopped-clock inbound
+        if inb.stop_clock_until_touch
+            && matches!(
+                self.ruleset.clocks.shot_clock_policy,
+                ShotClockResetPolicy::NbaRule7
+            )
+        {
+            self.state.comments_iil_origin_clocks = Some(CommentsIILOrigin {
+                kind: 0,
+                start_gc_rem_10us: self.state.game_clock_rem_10us,
+                start_sc_rem_10us: self.state.shot_clock_rem_10us,
+            });
+        }
+
+        self.reset_possession_epoch();
+        self.reset_substage_counters();
+        let inb_team_idx = inb.side.team_index().unwrap_or(0);
+        let is_ato_inb = inb.allow_both_sides_advance
+            || (!inb.post_made_fg && !inb.post_made_last_ft && self.state.ball_in_frontcourt);
+        self.start_offensive_possession(inb_team_idx, is_ato_inb, false);
+        self.state.last_stoppage_resume_event_seq = self.state.next_event_seq.saturating_sub(1);
+        self.state
+            .recent_reviewable_events
+            .mark_stoppage_occurred(self.state.last_stoppage_resume_event_seq);
+        self.state.team_states[0].consecutive_timeouts_used_in_deadball = 0;
+        self.state.team_states[1].consecutive_timeouts_used_in_deadball = 0;
+
+        let (_, gc_exp, sc_exp) = advance_clocks_sub_ds(&mut self.state, 0.5);
+        self.state.game_phase = GamePhase::LiveBall;
+        self.push_event(GameRecordEventPayload::PossessionEstablished {
+            possession_id: self.state.possession_id,
+            side: inb.side as u8,
+            handler_roster_idx: pg_roster,
+            trigger_kind: 1,
+            new_shot_clock_ds: self.state.shot_clock_ds.unwrap_or(0xFFFF),
+        });
+        if gc_exp {
+            self.handle_period_expiration();
+        } else if sc_exp {
+            self.trigger_shot_clock_violation();
+        }
+        Ok(())
+    }
+}
