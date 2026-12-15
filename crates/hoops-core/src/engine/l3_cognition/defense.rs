@@ -41,6 +41,7 @@ pub(in crate::engine) struct DefenseCoordination {
     active_screener_pos: Option<usize>,
     active_screen_xy: Option<(f64, f64)>,
     low_man_def_pos: Option<usize>,
+    second_help_def_pos: Option<usize>,
     double_team_def_pos: Option<usize>,
     per_opp_sag_target: Option<usize>,
     per_opp_sag_strength: f64,
@@ -1271,11 +1272,19 @@ impl SimulationEngine {
             }
         }
 
-        // Precompute low-man help defender slot without repeated inner scans
+        // Precompute low-man & secondary help defender slots by estimated time-to-arrive (TTA)
+        // at the rim-protection spot using each defender's speed and current velocity vector.
         let mut low_man_def_pos = None;
+        let mut second_help_def_pos = None;
         let mut low_man_choices = [None; 6];
         let mut low_man_count = 1;
-        let mut best_rim_d = 99.0_f64;
+        let mut best_tta = f64::INFINITY;
+        let mut second_tta = f64::INFINITY;
+        let coord_rim_xy = self.geom.rim_xy(attack_dir);
+        let rim_protect_xy = (
+            coord_rim_xy.0 - attack_dir * 1.35,
+            self.state.ball.position_m[1] * 0.35,
+        );
         for dp in 0..5 {
             let opp = (self.state.defense_plans[def_idx].matchups()[dp] as usize).min(4);
             if opp == handler_pos_idx || active_screener_pos == Some(opp) {
@@ -1285,14 +1294,23 @@ impl SimulationEngine {
             if dr != ROSTER_IDX_NONE {
                 low_man_choices[low_man_count] = Some(dp as u8);
                 low_man_count += 1;
-                let d_rim = self.geom.dist_to_rim(
-                    self.state.players[dr as usize].x_m,
-                    self.state.players[dr as usize].y_m,
-                    attack_dir,
-                );
-                if d_rim < best_rim_d {
-                    best_rim_d = d_rim;
+                let pr = &self.state.players[dr as usize];
+                let d_snap = &self.teams[def_idx].players[(dr as usize) % 15];
+                let dx = rim_protect_xy.0 - pr.x_m;
+                let dy = rim_protect_xy.1 - pr.y_m;
+                let dist_help = libm::hypot(dx, dy);
+                let max_spd = 4.6 + (f64::from(d_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 2.4;
+                let v_toward =
+                    ((pr.vx_m_s * dx + pr.vy_m_s * dy) / dist_help.max(0.1)).clamp(-2.0, 2.5);
+                let tta = dist_help / (max_spd + 0.35 * v_toward).max(2.5);
+                if tta < best_tta {
+                    second_tta = best_tta;
+                    second_help_def_pos = low_man_def_pos;
+                    best_tta = tta;
                     low_man_def_pos = Some(dp);
+                } else if tta < second_tta {
+                    second_tta = tta;
+                    second_help_def_pos = Some(dp);
                 }
             }
         }
@@ -1672,6 +1690,7 @@ impl SimulationEngine {
             active_screener_pos,
             active_screen_xy,
             low_man_def_pos,
+            second_help_def_pos: second_help_def_pos.filter(|&sp| Some(sp) != low_man_def_pos),
             double_team_def_pos,
             per_opp_sag_target,
             per_opp_sag_strength: per_opp_sag.map_or(0.0, |adjustment| adjustment.strength),
@@ -2158,12 +2177,22 @@ impl SimulationEngine {
                         );
                         (cx, cy, 0.90)
                     } else if paint_rim_threat {
-                        // Help directly onto the rim-to-ball protect line when ball penetrates the paint.
+                        // Help directly onto the rim-to-ball protect line; scale urgency by TTA vs attacker.
                         let (cx, cy) = bounds.clamp(
                             ball_xy.0 * 0.35 + (rim_xy.0 - attack_dir * 1.35) * 0.65,
                             ball_xy.1 * 0.45,
                         );
-                        (cx, cy, 0.94)
+                        let attacker_tta = (ball_dist_rim - 1.2).max(0.2) / 5.5;
+                        let def_top_speed = self.teams[def_idx].players[(r as usize) % 15]
+                            .attributes[AttrIdx::TopSpeed];
+                        let def_spd = 4.6 + (f64::from(def_top_speed) / 99.0) * 2.4;
+                        let helper_tta = libm::hypot(cx - px, cy - py) / def_spd.max(2.5);
+                        let urgent_spd = if helper_tta > attacker_tta - 0.10 {
+                            0.96
+                        } else {
+                            0.90
+                        };
+                        (cx, cy, urgent_spd)
                     } else {
                         let roller_xy = (rim_xy.0 - attack_dir * 2.1, -ball_xy.1.signum() * 1.1);
                         let (cx, cy) = bounds.clamp(
@@ -2205,6 +2234,11 @@ impl SimulationEngine {
                 {
                     help_shrink = help_shrink.max(82.0);
                 }
+                let is_second_help = coordination.second_help_def_pos == Some(p_pos)
+                    && (paint_rim_threat || handler_is_driving);
+                if is_second_help {
+                    help_shrink = help_shrink.max(78.0);
+                }
                 let (_, _, help_xy) = compute_help_triangle(
                     HelpTriangleInput {
                         ball_xy,
@@ -2222,7 +2256,13 @@ impl SimulationEngine {
                 (
                     help_xy.0,
                     help_xy.1,
-                    if paint_rim_threat { 0.86 } else { 0.78 },
+                    if is_second_help {
+                        0.88
+                    } else if paint_rim_threat {
+                        0.86
+                    } else {
+                        0.78
+                    },
                     false,
                 )
             } else {

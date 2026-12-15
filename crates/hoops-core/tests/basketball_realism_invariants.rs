@@ -23,6 +23,9 @@ fn multi_seed_basketball_realism_metrics() {
     let mut paint_threat_frames = 0u64;
     let mut paint_help_within_35m_frames = 0u64;
     let mut paint_lowman_active_frames = 0u64;
+    let mut paint_2nd_def_dist_sum = 0.0_f64;
+    let mut total_passes = 0u32;
+    let mut perim_chain_passes = 0u32;
 
     for seed in seeds {
         let spec = common::make_init_spec_with_ruleset(
@@ -115,13 +118,18 @@ fn multi_seed_basketball_realism_metrics() {
                             paint_threat_frames += 1;
                             let def_range = if def_side == 0 { 0..5 } else { 5..10 };
                             let mut close_defs = 0u32;
-                            for slot in def_range.clone() {
+                            let mut def_rim_dists = [99.0_f64; 5];
+                            for (i, slot) in def_range.clone().enumerate() {
                                 let dx = frame.players[slot].x_mm as f64 / 1000.0;
                                 let dy = frame.players[slot].y_mm as f64 / 1000.0;
-                                if libm::hypot(dx - rim_xy.0, dy - rim_xy.1) <= 3.5 {
+                                let dr = libm::hypot(dx - rim_xy.0, dy - rim_xy.1);
+                                def_rim_dists[i] = dr;
+                                if dr <= 3.5 {
                                     close_defs += 1;
                                 }
                             }
+                            def_rim_dists.sort_by(|a, b| a.total_cmp(b));
+                            paint_2nd_def_dist_sum += def_rim_dists[1];
                             if close_defs >= 2 {
                                 paint_help_within_35m_frames += 1;
                             }
@@ -167,6 +175,58 @@ fn multi_seed_basketball_realism_metrics() {
                     req_id += 1;
                 }
                 _ => break,
+            }
+        }
+
+        // Count perimeter pass chains (consecutive passes within 30 ticks both > 5.8m from rim)
+        let mut prev_pass: Option<(u8, u32, bool)> = None;
+        for ev in &sink.events {
+            match ev.payload {
+                GameRecordEventPayload::PassCompleted {
+                    passer_roster_idx,
+                    catcher_roster_idx,
+                    ..
+                } => {
+                    total_passes += 1;
+                    let team_side = if passer_roster_idx < 15 {
+                        0usize
+                    } else {
+                        1usize
+                    };
+                    let attack_dir = rules::attack_direction(ev.quarter, team_side);
+                    let rim_xy = geom.rim_xy(attack_dir);
+                    let is_perim = sink
+                        .public_frames
+                        .iter()
+                        .find(|f| f.tick == ev.tick)
+                        .is_some_and(|f| {
+                            let find_xy = |r: u8| {
+                                f.players.iter().find(|p| p.roster_idx == r).map(|p| {
+                                    libm::hypot(
+                                        p.x_mm as f64 / 1000.0 - rim_xy.0,
+                                        p.y_mm as f64 / 1000.0 - rim_xy.1,
+                                    )
+                                })
+                            };
+                            find_xy(passer_roster_idx).is_some_and(|d| d > 5.8)
+                                && find_xy(catcher_roster_idx).is_some_and(|d| d > 5.8)
+                        });
+                    if let Some((pside, ptick, p_perim)) = prev_pass {
+                        if pside == team_side as u8
+                            && ev.tick.saturating_sub(ptick) <= 30
+                            && p_perim
+                            && is_perim
+                        {
+                            perim_chain_passes += 1;
+                        }
+                    }
+                    prev_pass = Some((team_side as u8, ev.tick, is_perim));
+                }
+                GameRecordEventPayload::ShotReleased { .. }
+                | GameRecordEventPayload::PossessionEstablished { .. } => {
+                    prev_pass = None;
+                }
+                _ => {}
             }
         }
 
@@ -243,8 +303,10 @@ fn multi_seed_basketball_realism_metrics() {
          non_urgent_deep_3pa={non_urgent_deep_3pa}\n\
          I-06 transition_frames={transition_frames}, mean_spread={mean_trans_spread:.2}m, \
          wide_ge_8m={trans_wide_pct:.1}%\n\
+         I-05b total_passes={total_passes}, perim_chain_passes={perim_chain_passes}\n\
          I-07 paint_threat_frames={paint_threat_frames}, help_within_35m={paint_help_pct:.1}%, \
-         lowman_active={paint_lowman_pct:.1}%"
+         lowman_active={paint_lowman_pct:.1}%, mean_2nd_def_rim_dist={:.2}m",
+        if paint_threat_frames > 0 { paint_2nd_def_dist_sum / paint_threat_frames as f64 } else { 0.0 }
     );
 
     assert!(
