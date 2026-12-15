@@ -488,7 +488,9 @@ impl SimulationEngine {
             || sc_ds <= 45
             || self.state.game_clock_ds <= 35
             || handler.footwork.dribble_status == DribbleStatus::Gathered
-            || handler.paint_timer_ds >= 16;
+            || handler.paint_timer_ds >= 16
+            || self.state.screen_ready_ticks[off_idx] >= 1
+            || self.state.play_screen_contact_ds[off_idx] >= 1;
         if follow_play_continuing && !urgent {
             #[cfg(test)]
             crate::engine::clutch_probe::no_request("follow_play_continuation");
@@ -508,7 +510,11 @@ impl SimulationEngine {
                 || sc_ds <= 45
                 || self.state.game_clock_ds <= 35
                 || handler.footwork.dribble_status == DribbleStatus::Gathered
-                || handler.paint_timer_ds >= 16;
+                || handler.paint_timer_ds >= 16
+                || (!in_backcourt_phase
+                    && handler_feet_ticks >= 2
+                    && (self.state.screen_ready_ticks[off_idx] == 1
+                        || self.state.play_screen_contact_ds[off_idx] == 1));
             if !urgent
                 && hold_status != crate::engine::HoldCommitmentStatus::Reevaluate
                 && !follow_play_interrupted
@@ -1235,34 +1241,54 @@ impl SimulationEngine {
                 || self.state.play_screen_contact_ds[ctx.off_idx] >= 1)
             && corridor <= 2
             && valid_scr_r != ctx.owner_r
-            && ctx.observed_coverage.is_some()
         {
             let sx = self.state.players[valid_scr_r as usize].x_m;
             let sy = self.state.players[valid_scr_r as usize].y_m;
             let scr_dist = libm::hypot(sx - ctx.ox, sy - ctx.oy);
+            let rub_sign = if (sy - ctx.oy).abs() > 0.15 {
+                (sy - ctx.oy).signum()
+            } else if sy >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let need_shoulder_rub = self.state.play_screen_contact_ds[ctx.off_idx] == 0
+                && (sx - ctx.ox) * ctx.attack_dir > -0.35
+                && scr_dist < 4.5;
             match cov {
                 PnrCoverageKind::Switch => {
-                    self.state.pnr_read_branch[ctx.off_idx] = 5;
-                    (rim_xy.0 - ctx.attack_dir * 1.35, ctx.oy * 0.65)
+                    if ctx.observed_coverage.is_some() {
+                        self.state.pnr_read_branch[ctx.off_idx] = 5;
+                    }
+                    if need_shoulder_rub {
+                        Self::push_outside_radius(
+                            sx + ctx.attack_dir * 0.65,
+                            sy + rub_sign * 0.78,
+                            sx,
+                            sy,
+                            0.88,
+                        )
+                    } else {
+                        (rim_xy.0 - ctx.attack_dir * 1.35, ctx.oy * 0.65)
+                    }
                 }
                 PnrCoverageKind::Ice => {
-                    if !switch_iso_active {
+                    if ctx.observed_coverage.is_some() && !switch_iso_active {
                         self.state.pnr_read_branch[ctx.off_idx] = 2;
                     }
                     (rim_xy.0 - ctx.attack_dir * 1.65, ctx.oy * 0.55)
                 }
                 _ => {
-                    if !switch_iso_active {
+                    if ctx.observed_coverage.is_some() && !switch_iso_active {
                         self.state.pnr_read_branch[ctx.off_idx] = 1;
                     }
-                    if scr_dist > 1.35 {
-                        (
-                            sx + ctx.attack_dir * 1.15,
-                            if ctx.oy.abs() > 1.5 {
-                                ctx.oy * 0.55
-                            } else {
-                                sy * 0.7
-                            },
+                    if need_shoulder_rub {
+                        Self::push_outside_radius(
+                            sx + ctx.attack_dir * 0.65,
+                            sy + rub_sign * 0.78,
+                            sx,
+                            sy,
+                            0.88,
                         )
                     } else {
                         (rim_xy.0 - ctx.attack_dir * 2.1, ctx.oy * 0.42)
@@ -1314,9 +1340,10 @@ impl SimulationEngine {
 
         // Log PnR audit event with actual screener & coverage context
         if self.state.ball_in_frontcourt
-            && (self.state.play_screen_contact_ds[ctx.off_idx] >= 2
-                || self.state.screen_ready_ticks[ctx.off_idx] >= 2
-                || (corridor <= 1 && self.state.possession_tick.is_multiple_of(10)))
+            && (self.state.play_screen_contact_ds[ctx.off_idx] >= 1
+                || self.state.screen_ready_ticks[ctx.off_idx] >= 1
+                || (corridor <= 1
+                    && (self.state.possession_tick.is_multiple_of(10) || ctx.screener.is_some())))
         {
             self.pending_audit.pnr_events.push(PnrAuditEvent {
                 tick: self.state.sim_tick,
@@ -1779,6 +1806,29 @@ impl SimulationEngine {
                 None,
                 immediate_snapshot,
             );
+        }
+        if self.state.ball_in_frontcourt
+            && (self.state.screen_ready_ticks[ctx.off_idx] >= 1
+                || self.state.play_screen_contact_ds[ctx.off_idx] >= 1)
+        {
+            let cov = ctx
+                .observed_coverage
+                .unwrap_or_else(|| self.audit_defensive_coverage(ctx.def_idx));
+            let is_three = self.geom.is_three_pointer(ctx.ox, ctx.oy, ctx.attack_dir);
+            self.pending_audit.pnr_events.push(PnrAuditEvent {
+                tick: self.state.sim_tick,
+                possession_id: self.state.possession_id,
+                offense_side: ctx.off_side,
+                coverage: cov,
+                handler_pullup_3: is_three,
+                passed_out_of_blitz: false,
+                roller_drew_help: ctx.second_def_d < 2.6,
+                extra_pass_to_corner: false,
+                open_corner_3_attempt: false,
+                handler_tov: false,
+                pre_switch_triggered: cov == PnrCoverageKind::Switch,
+                big_forced_iso: false,
+            });
         }
         let start_tick = self.state.sim_tick;
         let release_at_tick = start_tick.saturating_add(u32::from(ctx.windup_ticks));

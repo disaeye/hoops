@@ -662,10 +662,42 @@ impl SimulationEngine {
                         >= 2.25
                 });
         let screen_active_now = self.state.screen_ready_ticks[off_idx] > 0;
-        let should_advance = elapsed >= phase.max_duration_ds
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let screen_approaching = phase.exit_trigger_kind == PhaseExitTriggerKind::OnScreenContact
+            && owner_pos.is_some_and(|h_pos| {
+                let h_r = self.state.team_states[off_idx].active_lineup_slots[h_pos];
+                if h_r == ROSTER_IDX_NONE {
+                    return false;
+                }
+                let hp = &self.state.players[usize::from(h_r)];
+                phase.actions.iter().enumerate().any(|(role, act)| {
+                    if act.0 != 2 {
+                        return false;
+                    }
+                    let Some(s_slot) = self.bound_role_slot(off_idx, role) else {
+                        return false;
+                    };
+                    let s_r = self.state.team_states[off_idx].active_lineup_slots[usize::from(s_slot)];
+                    if s_r == ROSTER_IDX_NONE || s_r == h_r {
+                        return false;
+                    }
+                    let sp = &self.state.players[usize::from(s_r)];
+                    sp.x_m * attack_dir > 0.5
+                        && libm::hypot(sp.x_m - hp.x_m, sp.y_m - hp.y_m) < 7.0
+                })
+            });
+        let effective_max_ds = if phase.exit_trigger_kind == PhaseExitTriggerKind::OnScreenContact
+            && (screen_active_now || screen_approaching)
+        {
+            phase.max_duration_ds.max(46)
+        } else {
+            phase.max_duration_ds
+        };
+        let should_advance = elapsed >= effective_max_ds
             || match phase.exit_trigger_kind {
                 PhaseExitTriggerKind::OnScreenContact => {
-                    screen_done || (!screen_active_now && elapsed >= fallback)
+                    screen_done
+                        || (!screen_active_now && !screen_approaching && elapsed >= fallback)
                 }
                 PhaseExitTriggerKind::OnPassCompleted => ball_entered_target || elapsed >= fallback,
                 PhaseExitTriggerKind::OnPlayerReachedAnchor => {

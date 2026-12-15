@@ -220,7 +220,7 @@ pub(in crate::engine) type OffensePlan = (f64, f64, Option<PlayerActionState>, f
 impl SimulationEngine {
     /// 把点 `(x, y)` 推到以 `(cx, cy)` 为圆心、半径 `radius` 的圆外，已在圆外时原样返回
     #[inline]
-    fn push_outside_radius(x: f64, y: f64, cx: f64, cy: f64, radius: f64) -> (f64, f64) {
+    pub(super) fn push_outside_radius(x: f64, y: f64, cx: f64, cy: f64, radius: f64) -> (f64, f64) {
         let dx = x - cx;
         let dy = y - cy;
         let d = libm::hypot(dx, dy);
@@ -963,25 +963,66 @@ impl SimulationEngine {
             }
         }
 
-        // Handler synchronized setup / rub-off when an active on-ball screen targets this handler
+        // Handler synchronized setup (Staging) / shoulder-rub when an active on-ball screen targets this handler
         if is_handler && in_frontcourt {
             if let Some((b_scr_p, b_tgt_p)) = active_ball_screen {
                 if b_tgt_p == p_pos && akind != 5 {
                     let s_xy = off_xy[b_scr_p];
-                    if libm::hypot(s_xy.0 - px, s_xy.1 - py) < 5.5 {
-                        let s_sign = if s_xy.1 >= 0.0 { 1.0 } else { -1.0 };
-                        let (raw_hx, raw_hy, spd) = if self.state.screen_ready_ticks[off_idx] < 2 {
-                            // Calmly set up opposite the screen so screener reaches hip
-                            (s_xy.0 - attack_dir * 0.55, s_xy.1 - s_sign * 1.05, 0.48)
-                        } else if (handler_def_xy.1 - py) * s_sign > 0.35 {
-                            // Reject screen when on-ball defender overplays screen side
-                            (px + attack_dir * 1.15, py - s_sign * 1.15, 0.72)
+                    let dist_scr = libm::hypot(s_xy.0 - px, s_xy.1 - py);
+                    let sc_ds = self.state.shot_clock_ds.unwrap_or(240);
+                    let screen_ready = self.state.screen_ready_ticks[off_idx] >= 1;
+                    let screen_contact = self.state.play_screen_contact_ds[off_idx] >= 1;
+                    if !screen_ready && !screen_contact && sc_ds > 70 {
+                        // Staging: hold calmly near the high tactical anchor so the screener
+                        // can sprint to a stationary hip target instead of chasing a moving ball handler.
+                        if dist_scr > 1.4 {
+                            let (mut cx, cy) = bounds.clamp(anchor_xy.0, anchor_xy.1);
+                            cx = if attack_dir > 0.0 {
+                                cx.max(1.35)
+                            } else {
+                                cx.min(-1.35)
+                            };
+                            let dist_anchor = libm::hypot(cx - px, cy - py);
+                            let spd = if px * attack_dir < 1.2 {
+                                0.65 * tempo
+                            } else if dist_anchor > 1.0 {
+                                0.45 * tempo
+                            } else {
+                                0.15 * tempo
+                            };
+                            return OffenseKinematicTarget::new(cx, cy, None, spd, None);
                         } else {
-                            // Tight rub off screener's outer shoulder
-                            (s_xy.0 + attack_dir * 0.55, s_xy.1 + s_sign * 0.88, 0.68)
+                            let (mut cx, cy) = bounds.clamp(px - attack_dir * 0.15, py);
+                            cx = if attack_dir > 0.0 {
+                                cx.max(1.35)
+                            } else {
+                                cx.min(-1.35)
+                            };
+                            let spd = if px * attack_dir < 1.2 {
+                                0.65 * tempo
+                            } else {
+                                0.20 * tempo
+                            };
+                            return OffenseKinematicTarget::new(cx, cy, None, spd, None);
+                        }
+                    } else if (screen_ready || screen_contact) && dist_scr < 5.5 {
+                        let s_sign = if s_xy.1 >= 0.0 { 1.0 } else { -1.0 };
+                        let rub_sign = if (s_xy.1 - py).abs() > 0.15 {
+                            (s_xy.1 - py).signum()
+                        } else {
+                            s_sign
+                        };
+                        let (raw_hx, raw_hy, spd) = if (handler_def_xy.1 - py) * rub_sign > 0.35
+                            && !screen_contact
+                        {
+                            // Reject screen when on-ball defender overplays screen side
+                            (px + attack_dir * 1.25, py - rub_sign * 1.15, 0.80)
+                        } else {
+                            // Tight shoulder-rub tangent ~1.02m outside screener center
+                            (s_xy.0 + attack_dir * 0.65, s_xy.1 + rub_sign * 0.78, 0.88)
                         };
                         let (raw_hx, raw_hy) =
-                            Self::push_outside_radius(raw_hx, raw_hy, s_xy.0, s_xy.1, 1.95);
+                            Self::push_outside_radius(raw_hx, raw_hy, s_xy.0, s_xy.1, 0.88);
                         let (mut cx, cy) = bounds.clamp(raw_hx, raw_hy);
                         cx = if attack_dir > 0.0 {
                             cx.max(1.35)
@@ -1118,8 +1159,8 @@ impl SimulationEngine {
                 let dy_h = sdef_xy.1 - target_xy.1;
                 let dn = libm::hypot(dx_h, dy_h).max(0.25);
                 let hip_side = if target_xy.1 >= 0.0 { 1.0 } else { -1.0 };
-                let mut sx = sdef_xy.0 - (dx_h / dn) * 0.35;
-                let mut sy = sdef_xy.1 + hip_side * 0.62;
+                let mut sx = sdef_xy.0 - (dx_h / dn) * 0.18;
+                let mut sy = sdef_xy.1 + hip_side * 0.58;
                 if let Some(angle) = screen_angle_rad.filter(|angle| angle.abs() > 1.0e-9) {
                     sx = sdef_xy.0 - (dx_h / dn) * 0.35 + 0.62 * libm::cos(angle);
                     sy = sdef_xy.1 + 0.62 * libm::sin(angle);
@@ -1160,7 +1201,13 @@ impl SimulationEngine {
                     };
                 }
                 let dist_spot = libm::hypot(cx - px, cy - py);
-                if dist_spot < 0.90 {
+                let already_planted = pr.action_state == PlayerActionState::SetScreen;
+                let plant_radius = if target_xy.0 * attack_dir > 0.5 {
+                    if already_planted { 1.65 } else { 1.15 }
+                } else {
+                    0.90
+                };
+                if dist_spot < plant_radius {
                     // Request the plant now. The physics observation still rejects
                     // a moving or airborne setter; attempted moving contact remains foulable.
                     OffenseKinematicTarget::new(
@@ -1171,15 +1218,10 @@ impl SimulationEngine {
                         None,
                     )
                 } else {
-                    let ov = if dist_spot > 3.6 {
-                        Some(PlayerActionState::Sprint)
+                    let (ov, app_spd) = if dist_spot > 1.6 {
+                        (Some(PlayerActionState::Sprint), 0.95 * tempo)
                     } else {
-                        Some(PlayerActionState::Jog)
-                    };
-                    let app_spd = if dist_spot < 2.2 {
-                        0.74 * tempo
-                    } else {
-                        0.82 * tempo
+                        (Some(PlayerActionState::Jog), 0.84 * tempo)
                     };
                     OffenseKinematicTarget::new(cx, cy, ov, app_spd, None)
                 }

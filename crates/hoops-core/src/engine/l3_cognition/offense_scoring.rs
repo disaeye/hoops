@@ -860,6 +860,38 @@ impl SimulationEngine {
             && (self.screen_used_this_tick || self.state.play_screen_contact_ds[ctx.off_idx] >= 1);
         let screen_ready =
             !ctx.in_backcourt_phase && self.state.screen_ready_ticks[ctx.off_idx] >= 1;
+        let ball_screen_forming = !ctx.in_backcourt_phase
+            && !in_transition
+            && !screen_ready
+            && !has_screen_advantage
+            && self.state.play_phase_elapsed_ds[ctx.off_idx] >= 2
+            && ctx.sc_ds > 80
+            && ctx.dist_rim > 4.2
+            && (ctx.c_geom >= 0.08 || !ctx.is_three || ctx.sc_ds > 120)
+            && active_phase.as_ref().is_some_and(|phase| {
+                phase.actions.iter().enumerate().any(|(role, act)| {
+                    if act.0 != 2 {
+                        return false;
+                    }
+                    let tgt_role = usize::from(act.3).min(4);
+                    let targets_handler =
+                        tgt_role == handler_role_idx || phase.actions[tgt_role].0 == 1;
+                    if !targets_handler {
+                        return false;
+                    }
+                    let Some(s_slot) = self.bound_role_slot(ctx.off_idx, role) else {
+                        return false;
+                    };
+                    let s_r = self.state.team_states[ctx.off_idx].active_lineup_slots
+                        [usize::from(s_slot)];
+                    if s_r == ROSTER_IDX_NONE || s_r == ctx.owner_r {
+                        return false;
+                    }
+                    let sp = &self.state.players[usize::from(s_r)];
+                    sp.x_m * ctx.attack_dir > 0.5
+                        && libm::hypot(sp.x_m - ctx.ox, sp.y_m - ctx.oy) < 7.0
+                })
+            });
         let active_pnr_cov = if screen_ready || has_screen_advantage {
             ctx.observed_coverage.unwrap_or(PnrCoverageKind::Drop)
         } else {
@@ -1003,6 +1035,12 @@ impl SimulationEngine {
                     });
                     let rim_bonus = if ctx.dist_rim <= 2.5 {
                         0.45
+                    } else if ctx.form == ShotForm::Floater
+                        && ctx.zone == 1
+                        && !ctx.in_backcourt_phase
+                        && ctx.c_geom < 0.48
+                    {
+                        0.18 * (1.0 - ctx.c_geom).max(0.40)
                     } else if ctx.c_geom < 0.25
                         && ctx.dist_rim <= 7.8
                         && !ctx.in_backcourt_phase
@@ -1025,6 +1063,7 @@ impl SimulationEngine {
                     let paint_clock_bonus = if paint_urgent { 0.28 } else { 0.0 };
                     let midrange_discipline = if !ctx.in_backcourt_phase
                         && !ctx.is_three
+                        && ctx.form != ShotForm::Floater
                         && ctx.dist_rim > 3.5
                         && ctx.sc_ds > 45
                         && !ctx.is_buzzer_situation
@@ -1390,6 +1429,14 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
+                    let screen_drive_attack = if !ctx.in_backcourt_phase
+                        && corridor <= 2
+                        && (has_screen_advantage || screen_ready)
+                    {
+                        if ctx.c_geom < 0.35 { 0.24 } else { 0.14 }
+                    } else {
+                        0.0
+                    };
                     let mismatch_screen_boost = if self.shot_kinematics.is_some()
                         && !ctx.in_backcourt_phase
                         && corridor <= 2
@@ -1399,15 +1446,9 @@ impl SimulationEngine {
                             ctx.def_snap,
                             ctx.dist_rim,
                         );
-                        let corner_turn =
-                            if (has_screen_advantage || screen_ready) && ctx.c_geom < 0.35 {
-                                0.10
-                            } else {
-                                0.0
-                            };
-                        mm.perimeter_drive_edge + corner_turn
+                        mm.perimeter_drive_edge + screen_drive_attack
                     } else {
-                        0.0
+                        screen_drive_attack
                     };
                     dv + ctx.switch_iso_drive_bonus
                         + paint_drive_boost
@@ -1424,6 +1465,8 @@ impl SimulationEngine {
                     debug_assert!(ctx.follow_play_target.is_some());
                     let base_follow = if !ctx.in_backcourt_phase && (screen_ready || has_screen_advantage) {
                         set_play_rhythm - 0.45
+                    } else if ball_screen_forming {
+                        set_play_rhythm + 0.42
                     } else if !ctx.in_backcourt_phase
                         && active_phase.is_some_and(|ph| {
                             ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted

@@ -526,9 +526,14 @@ impl SimulationEngine {
             };
             let pg_dist = libm::hypot(pg_x - recv_xy.0, pg_y - recv_xy.1);
             let pg_inbounds = !self.geom.is_out_of_bounds(pg_x, pg_y);
+            let pg_frontcourt_legal = !frontcourt_or_midcourt_inbound
+                || nba_l2m_frontcourt_inbound
+                || (pg_x * attack_dir > 0.35)
+                || inb.inbound_5s_timer_ds >= 45;
             let ready_to_pass = if !inb.post_made_fg && !inb.post_made_last_ft {
                 inbounder_behind_line
                     && pg_inbounds
+                    && pg_frontcourt_legal
                     && inb.inbound_ball_at_disposal
                     && inb.inbound_5s_timer_ds >= 2
                     && ((self.state.inbound_stage_ticks >= 3 && pg_dist <= 2.4)

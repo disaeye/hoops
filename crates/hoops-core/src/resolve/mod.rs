@@ -62,7 +62,7 @@ pub fn shot_form_at(shooter: &CompiledPlayerSnapshot, distance: f64) -> ShotForm
         ShotForm::Dunk
     } else if distance <= 2.3 {
         ShotForm::Layup
-    } else if distance <= 4.0 && shooter.attributes[AttrIdx::CloseTouch] >= 70 {
+    } else if distance <= 4.2 && shooter.attributes[AttrIdx::CloseTouch] >= 65 {
         ShotForm::Floater
     } else {
         ShotForm::Jumper
@@ -244,7 +244,14 @@ pub fn compute_shot_probabilities(
         1 | 2 => 1,
         _ => 2,
     };
-    let paint_zone_lift = if inp.zone == 1 { 0.08 } else { 0.0 };
+    let paint_zone_lift = if inp.zone == 1 { 0.36 } else { 0.0 };
+    let contest_form_scale = if inp.form == ShotForm::Floater { 0.52 } else { 1.0 };
+    let rim_protect_pen = if inp.zone == 0 && inp.c_geom > 0.25 {
+        let prot = 0.55 * (def_interior_attr / 99.0) + 0.45 * (def_block_attr / 99.0);
+        (inp.c_geom - 0.25) * (0.24 + 0.48 * prot)
+    } else {
+        0.0
+    };
     let mut eta_clean = tunables.resolution.shot_zone_bias_3[bias_idx]
         + paint_zone_lift
         + tunables.resolution.shot_alpha_zone * (a_zone - 75.0) / 25.0
@@ -252,7 +259,9 @@ pub fn compute_shot_probabilities(
         - tunables.resolution.shot_alpha_range * (inp.dist_to_rim_m - r_range).max(0.0)
         - tunables.resolution.shot_alpha_contest
             * inp.c_geom
+            * contest_form_scale
             * (1.0 - tunables.resolution.shot_contest_attr_relief * (a_contested / 99.0))
+        - rim_protect_pen
         - hand_penalty
         - tunables.resolution.shot_alpha_fatigue
             * inp.fatigue_penalty
