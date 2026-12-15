@@ -68,19 +68,43 @@
           <h2 id="court-title">比赛球场</h2>
           <span id="court-status">等待开始模拟</span>
         </div>
+        <div class="sim-engine-bar" id="sim-engine-bar" aria-label="引擎模拟状态与控制">
+          <div class="sim-engine-meta">
+            <span class="strip-tag">引擎模拟</span>
+            <span id="sim-state-pill" class="engine-pill idle">等待中</span>
+            <span id="sim-frontier" class="engine-metric">已推演 0 帧</span>
+            <span id="sim-rate" class="engine-metric">— 帧/秒</span>
+          </div>
+          <div class="sim-engine-actions">
+            <button id="btn-sim-pause" class="btn-secondary" type="button" disabled>暂停模拟</button>
+          </div>
+        </div>
         <canvas id="court-canvas" aria-label="篮球场与球员位置"></canvas>
         <div class="scrubber-bar">
           <div class="scrubber-actions">
-            <button id="btn-play-pause" class="btn-secondary" disabled>播放</button>
-            <button id="btn-live-tail" class="btn-accent hidden">回到实时</button>
-            <label class="inline-select">回放倍率
-              <select id="replay-speed" disabled>
-                <option value="0.5">0.5x 慢放</option>
-                <option value="1" selected>1x 正常</option>
-                <option value="2">2x</option>
-                <option value="4">4x</option>
-              </select>
-            </label>
+            <div class="playback-left">
+              <span class="strip-tag">比赛展示</span>
+              <button id="btn-play-pause" class="btn-secondary" type="button" disabled>播放画面</button>
+              <button id="btn-live-tail" class="btn-accent hidden" type="button">回到实时</button>
+            </div>
+            <div class="playback-right">
+              <label class="inline-select">展示倍率
+                <select id="replay-speed" disabled>
+                  <option value="0.5">0.5x 慢放</option>
+                  <option value="1" selected>1x 正常</option>
+                  <option value="2">2x</option>
+                  <option value="4">4x</option>
+                </select>
+              </label>
+              <label class="inline-select">平滑缓冲
+                <select id="buffer-mode">
+                  <option value="12" selected>流畅 1.2s</option>
+                  <option value="25">稳健 2.5s</option>
+                  <option value="0">即时 0s</option>
+                </select>
+              </label>
+              <span id="buffer-badge" class="buffer-badge">缓冲 0.0s</span>
+            </div>
           </div>
           <div class="slider-wrap">
             <input id="tick-slider" type="range" min="0" max="0" value="0" aria-label="时间轴进度" disabled />

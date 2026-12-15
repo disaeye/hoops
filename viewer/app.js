@@ -32,7 +32,9 @@ const state = {
   refreshing: false, controllingPlayback: false, loadingArchive: false, archiveTask: null,
   archived: false, archiveEnd: 0, header: null, frames: [], previewFrame: null, debugFrames: null,
   liveFollow: true, paused: true, livePaused: false, freezeTick: null, playhead: 0,
-  livePace: 1, replaySpeed: 1, lastDrawnIdx: -1, lastRafMs: 0,
+  livePace: 1, replaySpeed: 1, bufferTargetTicks: 12, buffering: false,
+  simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
+  lastDrawnIdx: -1, lastRafMs: 0,
   activeChallenge: null, clientReqSeq: 0, latestEvents: [], afterEventSeq: 0, pollTimer: null,
   archiveCache: null, archivePrefetch: null, atArchiveEnd: false, seekTimer: null, resumeAfterSeek: false,
   scoreEvents: new Map(),
@@ -169,7 +171,10 @@ function resetScore() {
   $('sb-home-name').textContent = teamName(sim?.home_team_id, '主队');
   $('sb-away-name').textContent = teamName(sim?.away_team_id, '客队');
   updateScorebug(sim ?? { quarter: 1, game_clock_ds: (rule?.quarter_sec ?? 720) * 10, score_home: 0, score_away: 0, shot_clock_ds: 0xffff, game_phase: 0 });
-  $('tick-slider').min = $('tick-slider').max = $('tick-slider').value = '0';
+  const slider = $('tick-slider');
+  slider.min = slider.max = slider.value = '0';
+  slider.style.setProperty('--played-pct', '0%');
+  slider.style.setProperty('--buffered-pct', '0%');
   $('slider-label').textContent = '暂无帧';
 }
 
@@ -188,25 +193,115 @@ function canControlLive() {
   return isParticipant() && state.sim.owner_user_id === state.auth.sub;
 }
 
+function bufferedAheadTicks() {
+  if (!state.frames.length) return 0;
+  return Math.max(0, (state.frames.length - 1) - state.playhead);
+}
+
+function updateEngineBar(live, busy, frozen) {
+  const pill = $('sim-state-pill');
+  const frontier = $('sim-frontier');
+  const rateEl = $('sim-rate');
+  const simBtn = $('btn-sim-pause');
+  const badge = $('buffer-badge');
+  const sim = state.sim;
+  const latestTick = state.archived
+    ? state.archiveEnd
+    : (state.frames.length ? state.frames.at(-1).tick : (sim?.last_tick ?? 0));
+  frontier.textContent = sim ? `已推演 ${latestTick} 帧` : '已推演 0 帧';
+
+  const now = performance.now();
+  const streaming = live && state.ready && !frozen;
+  const expectedTps = state.replaySpeed * 10;
+  const slowEngine = streaming
+    && state.simConnectedAtMs > 0
+    && (now - state.simConnectedAtMs) >= 1200
+    && state.simRateTps !== null
+    && state.simRateTps < expectedTps * 0.85;
+
+  let pillText = '等待中';
+  let pillCls = 'idle';
+  if (!sim) {
+    pillText = '等待中';
+    pillCls = 'idle';
+  } else if (sim.lifecycle === 'aborted') {
+    pillText = '已中止';
+    pillCls = 'aborted';
+  } else if (sim.lifecycle === 'finished') {
+    pillText = '已完赛';
+    pillCls = 'finished';
+  } else if (live) {
+    if (!state.ready) {
+      pillText = '同步中';
+      pillCls = 'idle';
+    } else if (frozen) {
+      pillText = '已暂停';
+      pillCls = 'paused';
+    } else if (slowEngine) {
+      pillText = '慢速推演中';
+      pillCls = 'slow';
+    } else {
+      pillText = '推演中';
+      pillCls = 'running';
+    }
+  }
+  pill.textContent = pillText;
+  pill.className = `engine-pill ${pillCls}`;
+
+  if (streaming && state.simRateTps !== null) {
+    rateEl.textContent = `${state.simRateTps.toFixed(1)} 帧/秒`;
+  } else if (live && frozen) {
+    rateEl.textContent = '0.0 帧/秒';
+  } else {
+    rateEl.textContent = '— 帧/秒';
+  }
+
+  const canPauseSim = live && state.ready && canControlLive();
+  simBtn.disabled = busy || state.controllingPlayback || !canPauseSim;
+  simBtn.textContent = frozen ? '继续模拟' : '暂停模拟';
+  simBtn.title = canPauseSim ? '暂停或继续后端引擎模拟（不影响本地画面回看）' : '仅主/客队对局发起者可在直播时控制模拟引擎';
+
+  const avail = bufferedAheadTicks();
+  if (!sim || !state.frames.length) {
+    badge.textContent = '缓冲 0.0s';
+    badge.className = 'buffer-badge';
+  } else if (state.archived) {
+    badge.textContent = '录像回放';
+    badge.className = 'buffer-badge';
+  } else if (live && state.buffering && !frozen) {
+    const target = Math.max(1, state.bufferTargetTicks);
+    badge.textContent = `缓冲中 ${Math.min(target, Math.floor(avail))}/${target} 帧`;
+    badge.className = 'buffer-badge buffering';
+  } else if (live && frozen) {
+    badge.textContent = `引擎已暂停 · 余 ${Math.floor(avail)} 帧`;
+    badge.className = 'buffer-badge';
+  } else if (live) {
+    const sec = (avail / Math.max(1, expectedTps)).toFixed(1);
+    badge.textContent = `缓冲 +${sec}s`;
+    badge.className = avail >= state.bufferTargetTicks ? 'buffer-badge healthy' : 'buffer-badge';
+  } else {
+    badge.textContent = '等待录像';
+    badge.className = 'buffer-badge';
+  }
+}
+
 function updatePlaybackControls(live, busy, reviewing, frozen) {
   const anyFrames = state.frames.length > 0;
-  const liveControl = live && !reviewing && canControlLive();
   const play = $('btn-play-pause');
-  play.disabled = busy || state.controllingPlayback || !anyFrames || (liveControl && !state.ready);
-  play.title = liveControl ? '暂停或继续服务器模拟' : '控制当前页面的画面播放';
-  if (liveControl) play.textContent = frozen ? '继续模拟' : '暂停模拟';
-  else if (live && !reviewing && frozen) {
-    play.textContent = '回看画面';
-    play.disabled = busy || state.frames.length < 2;
-  } else play.textContent = state.paused ? '播放画面' : '暂停画面';
+  play.disabled = busy || !anyFrames;
+  play.title = '仅控制当前页面的比赛画面播放与暂停（不影响后端模拟）';
+  play.textContent = state.paused ? '播放画面' : '暂停画面';
   const slider = $('tick-slider');
-  slider.disabled = state.selecting || state.changingRole || state.controllingPlayback || !anyFrames || slider.max === slider.min;
-  $('replay-speed').disabled = busy || !anyFrames || (live && !reviewing);
+  slider.disabled = state.selecting || state.changingRole || !anyFrames || slider.max === slider.min;
+  $('replay-speed').disabled = busy || !anyFrames;
+  $('buffer-mode').disabled = busy || state.archived;
   const liveTail = $('btn-live-tail');
-  liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow));
+  const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(20, state.bufferTargetTicks + 15);
+  liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow && !behindLive));
   liveTail.textContent = state.ready ? '回到实时' : '重新连接';
-  liveTail.disabled = busy || state.controllingPlayback || (!state.ready && Boolean(state.ws));
+  liveTail.disabled = busy || (!state.ready && Boolean(state.ws));
   $('chk-debug').disabled = busy || !state.archived || !state.sim.published_debug_uri || state.auth.role === 'spectator';
+  updateEngineBar(live, busy, frozen);
 }
 
 function updateCoachControls(live, busy, reviewing, frozen) {
@@ -247,6 +342,7 @@ function courtStatus(live, reviewing, frozen) {
   if (!live) return sim.archive_status.status === 'archive_failed' ? '录像无法载入' : '正在准备录像';
   if (!state.ready) return '正在等待直播帧';
   if (reviewing) return '直播回看';
+  if (state.buffering && !frozen) return '画面缓冲中（引擎推演中）';
   return frozen ? '模拟已暂停' : '直播进行中';
 }
 
@@ -281,12 +377,21 @@ function updateSliderUi(idx) {
   const frame = state.frames[idx];
   if (!frame) return;
   const slider = $('tick-slider');
+  const firstTick = state.archived ? 0 : state.frames[0].tick;
   const lastTick = state.archived ? state.archiveEnd : state.frames.at(-1).tick;
-  slider.min = state.archived ? '0' : String(state.frames[0].tick);
+  const bufferedEndTick = state.frames.at(-1).tick;
+  slider.min = String(firstTick);
   slider.max = String(lastTick);
+  const span = Math.max(1, lastTick - firstTick);
+  const playedPct = Math.max(0, Math.min(100, ((frame.tick - firstTick) / span) * 100));
+  const bufferedPct = Math.max(playedPct, Math.min(100, ((bufferedEndTick - firstTick) / span) * 100));
+  slider.style.setProperty('--played-pct', `${playedPct.toFixed(2)}%`);
+  slider.style.setProperty('--buffered-pct', `${bufferedPct.toFixed(2)}%`);
   if (state.seekTimer === null && !state.loadingArchive) {
     slider.value = String(frame.tick);
-    $('slider-label').textContent = `${frame.tick} / ${lastTick} 帧`;
+    $('slider-label').textContent = liveRunning()
+      ? `展示 ${frame.tick} / 已推演 ${lastTick} 帧`
+      : `${frame.tick} / ${lastTick} 帧`;
   }
   updateScorebug(frame);
 }
@@ -344,16 +449,37 @@ function stepRaf(now) {
   // cue before the first draw following a delayed compositor frame.
   const elapsed = state.lastRafMs ? Math.min(0.10, (now - state.lastRafMs) / 1000) : 0;
   state.lastRafMs = now;
-  const catchingUp = liveRunning() && !state.ready && state.liveFollow;
-  if (state.frames.length && !catchingUp && !state.paused && !state.loadingArchive && !(state.liveFollow && state.livePaused)) {
+  const live = liveRunning();
+  const catchingUp = live && !state.ready && state.liveFollow;
+  if (state.frames.length && !catchingUp && !state.paused && !state.loadingArchive) {
     const last = state.frames.length - 1;
     const prev = Math.floor(state.playhead);
     let nextWindowTick = null;
-    if (liveRunning() && state.liveFollow) {
-      const lag = last - state.playhead;
-      const lead = Math.max(1, state.livePace * 0.45);
-      if (lag > 28) drawAt(Math.max(0, last - Math.ceil(lead)));
-      else state.playhead = Math.min(last, state.playhead + elapsed * state.livePace * 10 * Math.max(0.65, Math.min(1.45, 1 + (lag - lead) * 0.12)));
+    if (live) {
+      const avail = last - state.playhead;
+      const targetBuf = state.livePaused ? 0 : state.bufferTargetTicks;
+      if (state.buffering) {
+        if (state.livePaused || targetBuf === 0 || avail >= targetBuf) {
+          state.buffering = false;
+          updateControls();
+        }
+      } else if (!state.livePaused && targetBuf > 0 && avail <= 0.05) {
+        state.buffering = true;
+        updateControls();
+      }
+      if (!state.buffering) {
+        let rate = state.replaySpeed * 10;
+        if (state.liveFollow && !state.livePaused && targetBuf === 0) {
+          const lead = Math.max(1, state.livePace * 0.45);
+          if (avail > 28) drawAt(Math.max(0, last - Math.ceil(lead)));
+          else rate = state.livePace * 10 * Math.max(0.65, Math.min(1.45, 1 + (avail - lead) * 0.12));
+        }
+        state.playhead = Math.min(last, state.playhead + elapsed * rate);
+        if (state.livePaused && state.playhead >= last) {
+          state.paused = true;
+          updateControls();
+        }
+      }
     } else {
       state.playhead = Math.min(last, state.playhead + elapsed * state.replaySpeed * 10);
       if (state.archived && state.playhead >= last - ARCHIVE_PREFETCH_TICKS && state.frames[last].tick < state.archiveEnd) {
@@ -370,8 +496,19 @@ function stepRaf(now) {
         }
       }
     }
-    if (prev !== Math.floor(state.playhead) || state.playhead < last || nextWindowTick !== null) drawCurrent();
+    if (!state.buffering && (prev !== Math.floor(state.playhead) || state.playhead < last || nextWindowTick !== null)) {
+      drawCurrent();
+    }
     if (nextWindowTick !== null) void seekArchive(nextWindowTick, false, $('chk-debug').checked, true);
+  }
+  if (live && state.ready && now - state.lastTelemetryMs >= 250) {
+    state.lastTelemetryMs = now;
+    if (!state.livePaused && state.simSamples.length) {
+      const lastSample = state.simSamples.at(-1);
+      if (now - lastSample.t > 2500) state.simRateTps = 0;
+    }
+    const busy = state.changingRole || state.selecting || state.loadingArchive || state.launching;
+    updateEngineBar(live, busy, state.livePaused);
   }
   requestAnimationFrame(stepRaf);
 }
@@ -509,9 +646,18 @@ function showLivePauseFrame(tick) {
 function applyLivePlayback(paused, tick = null) {
   state.livePaused = paused;
   state.freezeTick = paused ? tick : null;
-  if (state.liveFollow) {
-    state.paused = paused;
-    if (paused && state.ready && state.frames.length) showLivePauseFrame(tick);
+  if (paused) {
+    state.buffering = false;
+    state.simSamples = [];
+    if (state.liveFollow && state.ready && state.frames.length) {
+      showLivePauseFrame(tick);
+      state.paused = true;
+    }
+  } else {
+    state.simSamples = [];
+    state.simRateTps = null;
+    state.simConnectedAtMs = performance.now();
+    if (state.liveFollow) state.paused = false;
   }
   updateControls();
 }
@@ -526,6 +672,8 @@ async function selectSimulation(sim, launched = false) {
     sim, selecting: true, archived: false, archiveEnd: 0, loadingArchive: false,
     header: null, frames: [], previewFrame: null, debugFrames: null, liveFollow: true, paused: true,
     livePaused: Boolean(sim.playback_paused), freezeTick: null, playhead: 0, retry: 0,
+    buffering: false, simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
+    bufferTargetTicks: Number($('buffer-mode').value),
     livePace: sim.pace_multiplier, latestEvents: [], afterEventSeq: 0, activeChallenge: null,
     atArchiveEnd: false, archiveCache: null, resumeAfterSeek: false, scoreEvents: new Map(),
   });
@@ -639,8 +787,13 @@ function handleLiveTransport(event) {
       state.ready = true;
       state.retry = 0;
       state.previewFrame = null;
-      if (state.liveFollow) drawAt(state.frames.length - 1);
-      else updateSliderUi(Math.floor(state.playhead));
+      state.simSamples = [];
+      state.simRateTps = null;
+      state.simConnectedAtMs = performance.now();
+      if (state.liveFollow) {
+        const lead = state.livePaused ? 0 : Math.min(state.bufferTargetTicks, Math.max(0, state.frames.length - 1));
+        drawAt(Math.max(0, state.frames.length - 1 - lead));
+      } else updateSliderUi(Math.floor(state.playhead));
       setConnStatus('直播已连接');
       updateControls();
       break;
@@ -692,6 +845,15 @@ function ingestFrame(frame) {
   if (!state.ready) {
     if (!state.previewFrame && state.frames.length === 1) drawAt(0);
     return;
+  }
+  const now = performance.now();
+  state.simSamples.push({ t: now, tick: frame.tick });
+  while (state.simSamples.length > 2 && now - state.simSamples[0].t > 2500) {
+    state.simSamples.shift();
+  }
+  if (state.simSamples.length >= 2) {
+    const dt = (now - state.simSamples[0].t) / 1000;
+    if (dt >= 0.3) state.simRateTps = (frame.tick - state.simSamples[0].tick) / dt;
   }
   if (state.frames.length === 1) drawAt(state.frames.length - 1);
   else if (state.liveFollow && state.freezeTick === frame.tick) showLivePauseFrame(frame.tick);
@@ -884,37 +1046,45 @@ async function sendCoachCommand(body, success, endpoint = 'commands') {
   }
 }
 
-async function togglePlayback() {
-  if ($('btn-play-pause').disabled) return;
-  if (liveRunning() && state.liveFollow && canControlLive()) {
-    const selection = state.selection;
-    state.controllingPlayback = true;
-    updateControls();
-    try {
-      const out = await apiJson(`${simPath()}/playback`, { body: { paused: !state.livePaused }, signal: selection.signal });
-      if (!selection.signal.aborted) {
-        applyLivePlayback(out.paused, out.tick);
-        setNotice(out.paused ? '模拟已暂停。' : '模拟已继续。');
-      }
-    } catch (error) {
-      if (!selection.signal.aborted) setNotice(`控制模拟失败：${error.message}`, true);
-    } finally {
-      state.controllingPlayback = false;
-      updateControls();
+async function toggleSimPlayback() {
+  if ($('btn-sim-pause').disabled || !liveRunning() || !canControlLive()) return;
+  const selection = state.selection;
+  state.controllingPlayback = true;
+  updateControls();
+  try {
+    const out = await apiJson(`${simPath()}/playback`, { body: { paused: !state.livePaused }, signal: selection.signal });
+    if (!selection.signal.aborted) {
+      applyLivePlayback(out.paused, out.tick);
+      setNotice(out.paused ? '引擎模拟已暂停（仍可自由回看已推演画面）。' : '引擎模拟已继续。');
     }
-    return;
+  } catch (error) {
+    if (!selection.signal.aborted) setNotice(`控制模拟失败：${error.message}`, true);
+  } finally {
+    state.controllingPlayback = false;
+    updateControls();
   }
-  if (liveRunning() && state.liveFollow) {
-    state.liveFollow = false;
-    state.paused = !state.livePaused;
-    if (state.livePaused) drawAt(Math.max(0, state.frames.length - 1 - 50));
-  } else if (state.archived && state.seekTimer !== null) {
+}
+
+function togglePlayback() {
+  if ($('btn-play-pause').disabled) return;
+  if (state.archived && state.seekTimer !== null) {
     state.resumeAfterSeek = !state.resumeAfterSeek;
     state.paused = !state.resumeAfterSeek;
   } else if (state.archived && state.paused && state.atArchiveEnd) {
     void seekArchive(0, false);
+  } else if (liveRunning() && state.liveFollow && !state.paused) {
+    state.liveFollow = false;
+    state.paused = true;
+    state.buffering = false;
+  } else if (state.paused) {
+    if (state.frames.length >= 2 && state.playhead >= state.frames.length - 1 && (!liveRunning() || state.livePaused)) {
+      drawAt(Math.max(0, state.frames.length - 1 - 50));
+    }
+    state.paused = false;
+    state.buffering = false;
   } else {
-    state.paused = !state.paused;
+    state.paused = true;
+    state.buffering = false;
   }
   updateControls();
 }
@@ -953,19 +1123,32 @@ $('launch-form').onsubmit = async (event) => {
 
 for (const id of ['cfg-mode', 'cfg-rule', 'cfg-home', 'cfg-away']) $(id).onchange = updateLaunchFields;
 $('btn-refresh-sims').onclick = refreshSimList;
+$('btn-sim-pause').onclick = toggleSimPlayback;
 $('btn-play-pause').onclick = togglePlayback;
 $('btn-live-tail').onclick = () => {
   if (!liveRunning()) return;
   state.liveFollow = true;
-  state.paused = state.livePaused;
-  if (state.frames.length) drawAt(state.frames.length - 1);
+  state.paused = false;
+  state.buffering = false;
+  if (state.frames.length) {
+    const lead = state.livePaused ? 0 : Math.min(state.bufferTargetTicks, state.frames.length - 1);
+    drawAt(Math.max(0, state.frames.length - 1 - lead));
+  }
   if (!state.ready) {
     state.retry = 0;
     connectLiveWs(state.selection);
   }
   updateControls();
 };
-$('replay-speed').onchange = (event) => { state.replaySpeed = Number(event.target.value); };
+$('replay-speed').onchange = (event) => {
+  state.replaySpeed = Number(event.target.value);
+  updateControls();
+};
+$('buffer-mode').onchange = (event) => {
+  state.bufferTargetTicks = Number(event.target.value);
+  if (state.bufferTargetTicks === 0) state.buffering = false;
+  updateControls();
+};
 $('tick-slider').oninput = (event) => {
   const tick = Number(event.target.value);
   state.liveFollow = false;
