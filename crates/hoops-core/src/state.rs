@@ -1146,6 +1146,10 @@ pub struct GameState {
     pub ft_sub_stage: u8,
     pub ft_stage_ticks: u8,
     pub ft_pending_made: bool,
+    #[serde(default)]
+    pub timeout_sub_stage: u8,
+    #[serde(default)]
+    pub timeout_stage_ticks: u8,
     pub tip_flight_ticks: u8,
     pub ball_fx_flags: u8,
     pub ball_fx_timer_ds: u8,

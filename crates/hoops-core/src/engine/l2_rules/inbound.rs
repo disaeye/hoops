@@ -275,25 +275,17 @@ impl SimulationEngine {
         let inbounder_slot = (team_idx * 5 + inbounder_pos) as u8;
         let pg_slot = (team_idx * 5 + receiver_pos) as u8;
 
-        // For deadball inbounds (fouls, OOB, start of period), align cleanly in Stage 1 immediately
+        // 死球发球（犯规/出界/暂停后/节初）不再瞬移站位，直接进入 Stage 1 由物理引擎走位就位
         if !inb.post_made_fg && !inb.post_made_last_ft && self.state.inbound_sub_stage == 0 {
             self.state.inbound_sub_stage = 1;
             self.state.inbound_stage_ticks = 0;
-            self.setup_deadball_inbound_formation(
-                team_idx,
-                def_idx,
-                inb_xy,
-                recv_xy,
-                inbounder_pos,
-                receiver_pos,
-            );
-            self.state.ball.ball_state = BallState::Held;
-            self.state.ball.owner_slot = Some(inbounder_slot);
-            self.state.ball.last_touched_by_slot = Some(inbounder_slot);
-            self.state.ball.last_passer_roster_idx = None;
-            self.state.ball.position_m = [inb_xy.0, inb_xy.1, 1.45];
-            self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
-            inb.inbound_ball_at_disposal = true;
+            if !inb.inbound_ball_at_disposal {
+                self.state.ball.ball_state = BallState::Dead;
+                self.state.ball.owner_slot = None;
+                self.state.ball.last_passer_roster_idx = None;
+                self.state.ball.position_m = [inb_xy.0, inb_xy.1, 1.15];
+                self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+            }
         }
 
         // Stage 0 (NetDrop): Ball falls visibly through the net & bounces softly under basket after a make
@@ -395,8 +387,13 @@ impl SimulationEngine {
                 libm::fabs(inb_x) >= self.geom.half_length_m + 0.10
                     || libm::fabs(inb_y) >= self.geom.half_width_m + 0.10
             };
+            let max_walk_ticks = if !inb.post_made_fg && !inb.post_made_last_ft {
+                28
+            } else {
+                16
+            };
             if !inbounder_behind_line
-                && self.state.inbound_stage_ticks >= 16
+                && self.state.inbound_stage_ticks >= max_walk_ticks
                 && inb_r != ROSTER_IDX_NONE
             {
                 let ip = &mut self.state.players[inb_r as usize];
@@ -413,15 +410,22 @@ impl SimulationEngine {
             let d_to_rim = libm::hypot(inb_x - rim_xy.0, inb_y - rim_xy.1);
 
             if inbounder_behind_line
-                && (d_to_spot <= 0.95
-                    || self.state.inbound_stage_ticks >= 8
-                    || (!inb.post_made_fg && !inb.post_made_last_ft))
+                && (d_to_spot <= 1.25
+                    || self.state.inbound_stage_ticks >= max_walk_ticks
+                    || ((inb.post_made_fg || inb.post_made_last_ft)
+                        && self.state.inbound_stage_ticks >= 8))
             {
                 inb.inbound_ball_at_disposal = true;
                 self.state.ball.ball_state = BallState::Held;
                 self.state.ball.owner_slot = Some(inbounder_slot);
                 self.state.ball.last_touched_by_slot = Some(inbounder_slot);
                 self.state.ball.position_m = [inb_x, inb_y, 1.45];
+                self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+            } else if !inb.post_made_fg && !inb.post_made_last_ft {
+                // 死球发球发球人走位途中，球停在发球点由裁判持有，到达后移交发球人
+                self.state.ball.ball_state = BallState::Dead;
+                self.state.ball.owner_slot = None;
+                self.state.ball.position_m = [inb_xy.0, inb_xy.1, 1.15];
                 self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
             } else if d_to_rim <= 1.35 || self.state.inbound_stage_ticks >= 3 {
                 self.state.ball.ball_state = BallState::Held;
@@ -463,7 +467,8 @@ impl SimulationEngine {
                 inbounder_behind_line
                     && inb.inbound_ball_at_disposal
                     && inb.inbound_5s_timer_ds >= 2
-                    && self.state.inbound_stage_ticks >= 3
+                    && ((self.state.inbound_stage_ticks >= 3 && pg_dist <= 2.4)
+                        || self.state.inbound_stage_ticks >= 28)
             } else {
                 inbounder_behind_line
                     && inb.inbound_ball_at_disposal

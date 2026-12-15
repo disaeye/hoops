@@ -590,7 +590,7 @@ fn inbound_after_sideline_exit(last_touch_slot: u8, restart_side: CommandSide, r
     let switches = restart_side != CommandSide::Home;
     let mut commands = Vec::new();
     let mut saw_pass = false;
-    for i in 0..32 {
+    for i in 0..64 {
         let cursor = sink.events.len();
         assert!(SAMPLES.with_borrow_mut(|slot| slot.replace(Vec::new()).is_none()));
         let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);

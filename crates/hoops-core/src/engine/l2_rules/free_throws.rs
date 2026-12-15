@@ -155,6 +155,86 @@ impl SimulationEngine {
             .position(|&r| r == shooter_idx)
             .map(|p| (team_idx * 5 + p) as u8);
 
+        // Stage 20 (WalkToLine): 球员从当前位置（或暂停替补席）平滑走到罚球线与油漆区两侧站位
+        if self.state.ft_sub_stage == 20 {
+            if self.state.ft_stage_ticks == 0 {
+                self.reset_active_player_transient_states();
+                self.state.ball.rim_touched_this_shot = false;
+                self.state.ball.backboard_contact_this_shot = BackboardContact::None;
+            }
+            let nav_b = self.geom.inbounds_nav_bounds(0.75);
+            let lane_slot_y = self.geom.free_throw_lane_slot_y();
+            let mut targets = [(0.0_f64, 0.0_f64); 10];
+            let face_targets = [rim_xy; 10];
+
+            let off_lineup = self.state.team_states[team_idx].active_lineup_slots;
+            let mut off_lane_slot = 0usize;
+            for (p_pos, &r) in off_lineup.iter().enumerate() {
+                if r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let (raw_tx, raw_ty) = if r == shooter_idx {
+                    (ft_x, 0.0)
+                } else {
+                    off_lane_slot += 1;
+                    if lane_positions_active {
+                        match off_lane_slot {
+                            1 => (rim_xy.0 - attack_dir * 2.15, lane_slot_y),
+                            2 => (rim_xy.0 - attack_dir * 2.15, -lane_slot_y),
+                            3 => (ft_x - attack_dir * 2.6, -3.5),
+                            _ => (ft_x - attack_dir * 2.6, 3.5),
+                        }
+                    } else {
+                        match off_lane_slot {
+                            1 => (ft_x - attack_dir * 4.5, -5.8),
+                            2 => (ft_x - attack_dir * 4.5, 5.8),
+                            3 => (ft_x - attack_dir * 4.5, -6.8),
+                            _ => (ft_x - attack_dir * 4.5, 6.8),
+                        }
+                    }
+                };
+                targets[team_idx * 5 + p_pos] = nav_b.clamp(raw_tx, raw_ty);
+            }
+
+            let def_lineup = self.state.team_states[def_idx].active_lineup_slots;
+            for (p_pos, &dr) in def_lineup.iter().enumerate() {
+                if dr == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let (raw_tx, raw_ty) = if lane_positions_active {
+                    match p_pos {
+                        4 => (rim_xy.0 - attack_dir * 1.15, lane_slot_y),
+                        3 => (rim_xy.0 - attack_dir * 1.15, -lane_slot_y),
+                        2 => (ft_x + attack_dir * 3.10, lane_slot_y),
+                        1 => (ft_x - attack_dir * 3.2, -2.7),
+                        _ => (ft_x - attack_dir * 3.2, 0.0),
+                    }
+                } else {
+                    let clearance_x = ft_x - attack_dir * 7.5;
+                    match p_pos {
+                        0 => (clearance_x, -6.8),
+                        1 => (clearance_x, -5.3),
+                        2 => (clearance_x, -3.8),
+                        3 => (clearance_x, 3.8),
+                        _ => (clearance_x, 5.3),
+                    }
+                };
+                targets[def_idx * 5 + p_pos] = nav_b.clamp(raw_tx, raw_ty);
+            }
+
+            self.state.ft_stage_ticks = self.state.ft_stage_ticks.saturating_add(1);
+            let arrived = self.step_deadball_walk_kinematics(targets, face_targets, 5.0, false);
+            self.state.ball.ball_state = BallState::Dead;
+            self.state.ball.owner_slot = None;
+            self.state.ball.position_m = [ft_x + attack_dir * 0.25, 0.0, 1.15];
+            self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+            if arrived || self.state.ft_stage_ticks >= 26 {
+                self.state.ft_sub_stage = 0;
+                self.state.ft_stage_ticks = 0;
+            }
+            return Ok(());
+        }
+
         // Stage 0 (Prep, 5 ticks = 0.5s): Line up (live rebound lane vs cleared tech/non-last FT), bounce routine, release
         if self.state.ft_sub_stage == 0 || self.state.ft_sub_stage == 3 {
             let retrying_free_throw = self.state.ft_sub_stage == 3;

@@ -49,11 +49,24 @@ impl SimulationEngine {
         self.state.players[out_r as usize].on_court_slot = None;
         self.state.players[out_r as usize].stint_lock_remaining_live_ticks = 0;
 
+        let (spawn_x, spawn_y) = if matches!(
+            self.state.game_phase,
+            GamePhase::Timeout
+                | GamePhase::PeriodBreak
+                | GamePhase::InboundSetup
+                | GamePhase::FreeThrows
+                | GamePhase::WhistlePendingCommit
+        ) {
+            self.bench_spot_xy(team_idx, lineup_idx)
+        } else {
+            (out_x, out_y)
+        };
         self.state.players[in_r as usize].on_court_slot = Some(slot_pos);
-        self.state.players[in_r as usize].x_m = out_x;
-        self.state.players[in_r as usize].y_m = out_y;
+        self.state.players[in_r as usize].x_m = spawn_x;
+        self.state.players[in_r as usize].y_m = spawn_y;
         self.state.players[in_r as usize].vx_m_s = 0.0;
         self.state.players[in_r as usize].vy_m_s = 0.0;
+        self.state.players[in_r as usize].facing_rad = libm::atan2(-spawn_y, -spawn_x);
         self.state.players[in_r as usize].stint_lock_remaining_live_ticks =
             self.tunables.coach.rotation_p0_stint_lock_live_ticks;
 

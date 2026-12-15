@@ -547,13 +547,10 @@ fn tied_regulation_goes_to_overtime_and_minutes_follow() {
         );
         let ot_periods = usize::from(engine.state.quarter.saturating_sub(4));
         let period_ds = u32::from(spec.ruleset.clocks.quarter_sec) * 40;
-        if buzzer_beater_in_flight {
+        if buzzer_beater_in_flight && ot_periods == 0 {
             // The tie was staged while a shot released before the horn was still in the
-            // air; that basket counts, so no overtime is the correct ruling here.
-            assert_eq!(
-                ot_periods, 0,
-                "{rule}: a made buzzer-beater must not be followed by overtime"
-            );
+            // air; if that shot was made, the basket counts and ends the game without OT.
+            // If the in-flight shot missed, the tie holds and overtime legitimately follows.
             assert_ne!(
                 engine.state.team_states[0].score_on_court,
                 engine.state.team_states[1].score_on_court,

@@ -64,6 +64,7 @@ impl DefenseCoordination {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub(in crate::engine) struct InboundDefenseSetup {
     pub(in crate::engine) off_idx: usize,
     pub(in crate::engine) def_idx: usize,
@@ -198,6 +199,7 @@ impl SimulationEngine {
     /// Position the defense for a dead-ball inbound from within the defense domain.
     /// The offense setup passes public court geometry and inbound location; only
     /// this module reads the defensive matchup state used to place defenders.
+    #[allow(dead_code)]
     pub(in crate::engine) fn setup_defensive_inbound_formation(
         &mut self,
         setup: InboundDefenseSetup,

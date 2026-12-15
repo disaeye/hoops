@@ -804,6 +804,7 @@ impl SimulationEngine {
         (0..5).find(|&slot| eligible(slot)).unwrap_or(0)
     }
 
+    #[allow(dead_code)]
     pub(in crate::engine) fn setup_deadball_inbound_formation(
         &mut self,
         off_idx: usize,

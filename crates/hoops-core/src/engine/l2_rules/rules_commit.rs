@@ -333,6 +333,8 @@ impl SimulationEngine {
         self.state.game_clock_running = false;
         self.state.shot_clock_running = false;
         self.state.game_phase = GamePhase::Timeout;
+        self.state.timeout_sub_stage = 0;
+        self.state.timeout_stage_ticks = 0;
         self.clear_pending_shot();
         self.state.ball.pass_ctx = None;
         self.state.ball.shot_ctx = None;
@@ -354,35 +356,69 @@ impl SimulationEngine {
         self.state.game_clock_running = false;
         self.state.game_clock_ticked_this_step = false;
         self.state.shot_clock_running = false;
-        let dt = self
-            .state
-            .dead_time_pending
-            .take()
-            .unwrap_or(DeadTimeRecord {
-                duration_ds: self.ruleset.timeouts.team_to_ds,
-                reason_tag: 0,
+        self.step_player_vertical_kinematics();
+
+        let mut targets = [(0.0_f64, 0.0_f64); 10];
+        let mut face_targets = [(0.0_f64, 0.0_f64); 10];
+        for team_idx in 0..2 {
+            let coach_x = if team_idx == 0 { -6.5 } else { 6.5 };
+            let coach_y = -(self.geom.half_width_m + 1.8);
+            for p_pos in 0..5 {
+                let slot = team_idx * 5 + p_pos;
+                targets[slot] = self.bench_spot_xy(team_idx, p_pos);
+                face_targets[slot] = (coach_x, coach_y);
+            }
+        }
+
+        // Stage 0 (WalkToBench): 场上 10 名球员平滑走向各自替补席（最多 14 拍 / 1.4s）
+        if self.state.timeout_sub_stage == 0 {
+            self.state.timeout_stage_ticks = self.state.timeout_stage_ticks.saturating_add(1);
+            let arrived = self.step_deadball_walk_kinematics(targets, face_targets, 5.8, true);
+            if arrived || self.state.timeout_stage_ticks >= 28 {
+                self.state.timeout_sub_stage = 1;
+                self.state.timeout_stage_ticks = 0;
+            }
+            return;
+        }
+
+        // Stage 1 (Huddle): 首拍执行暂停规则结算与换人，随后在替补席围拢停顿 6 拍（0.6s）后恢复比赛
+        if self.state.timeout_stage_ticks == 0 {
+            let dt = self
+                .state
+                .dead_time_pending
+                .take()
+                .unwrap_or(DeadTimeRecord {
+                    duration_ds: self.ruleset.timeouts.team_to_ds,
+                    reason_tag: 0,
+                });
+            self.push_event(GameRecordEventPayload::DeadTime {
+                duration_ds: dt.duration_ds,
+                reason_tag: dt.reason_tag,
             });
-        self.push_event(GameRecordEventPayload::DeadTime {
-            duration_ds: dt.duration_ds,
-            reason_tag: dt.reason_tag,
-        });
-        apply_deadtime_stamina_recovery(&mut self.state.players, dt.reason_tag, &self.tunables);
+            apply_deadtime_stamina_recovery(&mut self.state.players, dt.reason_tag, &self.tunables);
 
-        // Decay team momentum on timeout
-        let decay = 1.0 - self.tunables.resolution.timeout_momentum_decay_ratio;
-        for ts in self.state.team_states.iter_mut() {
-            ts.team_momentum *= decay;
+            // Decay team momentum on timeout
+            let decay = 1.0 - self.tunables.resolution.timeout_momentum_decay_ratio;
+            for ts in self.state.team_states.iter_mut() {
+                ts.team_momentum *= decay;
+            }
+            if dt.reason_tag == 1 && self.state.mandatory_timeout_state.slot_under_3m_taken {
+                self.state.mandatory_timeout_state.slot_under_3m_completed = true;
+            }
+            apply_q4_timeout_caps(&mut self.state, &self.ruleset);
+
+            // AI substitutions during timeout (incoming players spawn at bench sideline)
+            self.execute_stage2_coach_and_rotation();
         }
-        if dt.reason_tag == 1 && self.state.mandatory_timeout_state.slot_under_3m_taken {
-            self.state.mandatory_timeout_state.slot_under_3m_completed = true;
+
+        self.state.timeout_stage_ticks = self.state.timeout_stage_ticks.saturating_add(1);
+        let _ = self.step_deadball_walk_kinematics(targets, face_targets, 3.0, true);
+        if self.state.timeout_stage_ticks < 6 {
+            return;
         }
+
         let advance_request = self.state.pending_post_commit_timeout.take();
-        apply_q4_timeout_caps(&mut self.state, &self.ruleset);
-
-        // AI substitutions during timeout
-        self.execute_stage2_coach_and_rotation();
-
-        // Restore suspended state
+        // Restore suspended state (players will walk from bench to court formation in the next phase)
         match self.state.suspended_states.pop() {
             Some(SuspendedGameState::Inbound(mut inb)) => {
                 inb.inbound_ball_at_disposal = false;
@@ -405,6 +441,9 @@ impl SimulationEngine {
         }
         self.reset_possession_epoch();
         self.reset_substage_counters();
+        if self.state.game_phase == GamePhase::FreeThrows {
+            self.state.ft_sub_stage = 20;
+        }
     }
 
     pub(crate) fn clear_pending_shot(&mut self) {
@@ -432,6 +471,8 @@ impl SimulationEngine {
         self.state.ft_sub_stage = 0;
         self.state.ft_stage_ticks = 0;
         self.state.ft_pending_made = false;
+        self.state.timeout_sub_stage = 0;
+        self.state.timeout_stage_ticks = 0;
     }
 
     pub(in crate::engine) fn reset_active_player_transient_states(&mut self) {
@@ -1008,6 +1049,8 @@ impl SimulationEngine {
                     },
                 });
                 self.state.game_phase = GamePhase::FreeThrows;
+                self.state.ft_sub_stage = 20;
+                self.state.ft_stage_ticks = 0;
             }
             if let Some(offender) = short_handed_tech {
                 self.assess_short_handed_technical(
@@ -1018,6 +1061,8 @@ impl SimulationEngine {
                 );
                 ft_enqueued = ft_enqueued.saturating_add(1);
                 self.state.game_phase = GamePhase::FreeThrows;
+                self.state.ft_sub_stage = 20;
+                self.state.ft_stage_ticks = 0;
             }
         }
 
@@ -1056,6 +1101,8 @@ impl SimulationEngine {
                 },
             });
             self.state.game_phase = GamePhase::FreeThrows;
+            self.state.ft_sub_stage = 20;
+            self.state.ft_stage_ticks = 0;
         } else if call.rule_code == RuleCode::HELD_BALL
             && self.ruleset.fouls.possession_start_mode == 1
         {
@@ -1172,6 +1219,8 @@ impl SimulationEngine {
         if ft_enqueued > 0 {
             self.reset_substage_counters();
             self.state.game_phase = GamePhase::FreeThrows;
+            self.state.ft_sub_stage = 20;
+            self.state.ft_stage_ticks = 0;
         } else if ruling.period_expired_after_ruling || self.state.game_clock_rem_10us == 0 {
             self.handle_period_expiration();
         } else if call.rule_code == RuleCode::HELD_BALL

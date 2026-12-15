@@ -414,11 +414,16 @@ fn timeout_called_during_open_whistle_is_consumed_once_after_ruling_commit() {
         Some((CommandSide::Home, AdvanceOption::StayBackcourt))
     );
 
-    let resume_status = engine.step(&mut sink);
-    assert!(
-        matches!(resume_status, StepStatus::TickCompleted { .. }),
-        "{resume_status:?}"
-    );
+    for _ in 0..40 {
+        let resume_status = engine.step(&mut sink);
+        assert!(
+            matches!(resume_status, StepStatus::TickCompleted { .. }),
+            "{resume_status:?}"
+        );
+        if engine.state.game_phase != GamePhase::Timeout {
+            break;
+        }
+    }
     assert_eq!(engine.state.game_phase, GamePhase::InboundSetup);
     assert_eq!(
         engine.state.team_states[0].timeouts_remaining,
@@ -521,10 +526,15 @@ fn mandatory_timeout_is_charged_once_and_resumes_the_ruling() {
         }
     )));
     let stopped_clock = engine.state.game_clock_ds;
-    assert!(matches!(
-        engine.step(&mut sink),
-        StepStatus::TickCompleted { .. }
-    ));
+    for _ in 0..40 {
+        assert!(matches!(
+            engine.step(&mut sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        if engine.state.game_phase != GamePhase::Timeout {
+            break;
+        }
+    }
     assert_eq!(engine.state.game_phase, GamePhase::InboundSetup);
     assert_eq!(
         engine.state.inbound_context.unwrap().side,
@@ -1086,7 +1096,12 @@ fn test_oob_and_backcourt_and_5s_inbound_rules() {
         }
     }
     assert_eq!(eng_oob.state.game_phase, GamePhase::InboundSetup);
-    let _ = step_with_batch_ai(&mut eng_oob, &mut sink_oob, &mut cmds_oob);
+    for _ in 0..32 {
+        let _ = step_with_batch_ai(&mut eng_oob, &mut sink_oob, &mut cmds_oob);
+        if eng_oob.state.ball.owner_slot.is_some() {
+            break;
+        }
+    }
     let inb_slot = eng_oob
         .state
         .ball
@@ -3325,9 +3340,9 @@ fn shooting_motion_contact_is_called_as_a_shooting_foul_and_continues_the_shot()
         "the fouled shooting motion must still release the ball"
     );
 
-    // 飞行结算后开出投篮犯规：命中 1 罚，未中 2/3 罚。
+    // 飞行结算后开出投篮犯规：命中 1 罚，未中 2/3 罚（若触发官方暂停则含多拍走向替补席动画）。
     let mut ruled = false;
-    for _ in 0..24 {
+    for _ in 0..72 {
         step_with_batch_ai(&mut engine, &mut sink, &mut commands);
         if engine.state.game_phase == GamePhase::FreeThrows {
             ruled = true;
@@ -4064,5 +4079,123 @@ fn ccd_sub_segment_captures_start_positions_and_analytic_min_distance() {
     assert!(
         d_min < d_start,
         "analytic mid-segment minimum distance ({d_min:.4}) must be strictly smaller than start distance ({d_start:.4})"
+    );
+}
+
+#[test]
+fn timeout_and_deadball_transitions_walk_without_teleport() {
+    let spec = make_init_spec_with_ruleset(77, RuleSet::nba_default(), "h", "a", 12);
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut cmds = Vec::new();
+    for _ in 0..80 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+        if engine.state.q1_game_clock_ever_started
+            && engine.state.game_phase == GamePhase::LiveBall
+            && engine.state.possession_side.is_some()
+            && matches!(
+                engine.state.ball.ball_state,
+                BallState::Held | BallState::Dribble
+            )
+        {
+            break;
+        }
+    }
+    assert_eq!(engine.state.game_phase, GamePhase::LiveBall);
+
+    // 叫一次暂停，验证多拍走向替补席 -> 替补席聚集 -> 平滑走回发球落位，全程无瞬移
+    let pos_side = engine.state.possession_side.unwrap_or(CommandSide::Home);
+    engine
+        .enqueue_command(
+            IngressCommand {
+                client_request_id: 9001,
+                apply_at_tick: None,
+                phase: CommandPhase::PreTick,
+                side: pos_side,
+                payload: CommandPayload::Player(PlayerCoachCommand::CallTimeout {
+                    queue_if_live_disallowed: true,
+                    advance: AdvanceOption::StayBackcourt,
+                }),
+            },
+            &mut sink,
+        )
+        .unwrap();
+
+    let mut timeout_ticks = 0usize;
+    let mut max_step_jump_m = 0.0_f64;
+    let mut reached_bench = false;
+    let mut checkpoint_verified = false;
+    let mut prev_pos = [None; 30];
+    for (slot, player) in prev_pos.iter_mut().zip(engine.state.players.iter()) {
+        if player.on_court_slot.is_some() {
+            *slot = Some((player.x_m, player.y_m));
+        }
+    }
+
+    for _ in 0..80 {
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+        for (slot, player) in prev_pos.iter_mut().zip(engine.state.players.iter()) {
+            if player.on_court_slot.is_some() {
+                let cur = (player.x_m, player.y_m);
+                if let Some((px, py)) = *slot {
+                    let jump = (cur.0 - px).hypot(cur.1 - py);
+                    if jump > max_step_jump_m {
+                        max_step_jump_m = jump;
+                    }
+                }
+                *slot = Some(cur);
+            } else {
+                *slot = None;
+            }
+        }
+        if engine.state.game_phase == GamePhase::Timeout {
+            timeout_ticks += 1;
+            if engine.state.timeout_sub_stage == 1 && !checkpoint_verified {
+                // 暂停中途做 Checkpoint 往返，验证 TMA1 扩展 100% 保真
+                let snap = engine.capture_checkpoint_snapshot();
+                let bytes = snap.try_to_canonical_le_bytes().unwrap();
+                let decoded = EngineCheckpointSnapshotV2::from_canonical_le_bytes(&bytes).unwrap();
+                assert_eq!(
+                    decoded.state.timeout_sub_stage,
+                    engine.state.timeout_sub_stage
+                );
+                assert_eq!(
+                    decoded.state.timeout_stage_ticks,
+                    engine.state.timeout_stage_ticks
+                );
+                checkpoint_verified = true;
+            }
+            let all_near_bench = (0..2).all(|t| {
+                engine.state.team_states[t]
+                    .active_lineup_slots
+                    .iter()
+                    .filter(|&&r| r != ROSTER_IDX_NONE)
+                    .all(|&r| {
+                        engine.state.players[usize::from(r)].y_m < -engine.geom.half_width_m + 1.2
+                    })
+            });
+            if all_near_bench {
+                reached_bench = true;
+            }
+        } else if timeout_ticks > 0 && engine.state.game_phase == GamePhase::LiveBall {
+            break;
+        }
+    }
+
+    assert!(
+        timeout_ticks >= 7,
+        "expected multi-tick timeout animation, got {timeout_ticks} ticks"
+    );
+    assert!(
+        reached_bench,
+        "players should walk toward their benches during timeout"
+    );
+    assert!(
+        checkpoint_verified,
+        "should hit timeout huddle stage and verify TMA1 checkpoint"
+    );
+    assert!(
+        max_step_jump_m < 1.2,
+        "expected smooth walking without teleport across timeout & deadball inbound, worst jump = {max_step_jump_m:.3}m"
     );
 }

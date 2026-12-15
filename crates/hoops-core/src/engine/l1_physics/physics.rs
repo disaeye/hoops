@@ -849,6 +849,125 @@ impl SimulationEngine {
         }
     }
 
+    /// 技术台侧己方替补席边线坐标：主队位于左半场，客队位于右半场，5 人沿边线排开。
+    pub(in crate::engine) fn bench_spot_xy(&self, team_idx: usize, p_pos: usize) -> (f64, f64) {
+        let side_sign = if team_idx == 0 { -1.0 } else { 1.0 };
+        let x = side_sign * (4.2 + (p_pos.min(4) as f64) * 1.15);
+        let y = -(self.geom.half_width_m + 0.55);
+        (
+            x.clamp(
+                -(self.geom.half_length_m - 1.2),
+                self.geom.half_length_m - 1.2,
+            ),
+            y,
+        )
+    }
+
+    /// 零堆分配死球走位运动学（用于暂停走向替补席/聚集、罚球落位等）：
+    /// 返回场上全部 10 名球员是否均已到达目标点 0.45m 范围内。
+    pub(in crate::engine) fn step_deadball_walk_kinematics(
+        &mut self,
+        targets: [(f64, f64); 10],
+        face_targets: [(f64, f64); 10],
+        max_speed_m_s: f64,
+        allow_outside_sideline: bool,
+    ) -> bool {
+        self.tick_player_action_timers();
+        let mut cur_xy = [(0.0_f64, 0.0_f64); 10];
+        let mut rosters = [ROSTER_IDX_NONE; 10];
+        for team_idx in 0..2 {
+            for p_pos in 0..5 {
+                let slot = team_idx * 5 + p_pos;
+                let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
+                rosters[slot] = r;
+                if r != ROSTER_IDX_NONE {
+                    let p = &self.state.players[usize::from(r)];
+                    cur_xy[slot] = (p.x_m, p.y_m);
+                }
+            }
+        }
+
+        let nav_bounds = self.geom.inbounds_nav_bounds(0.45);
+        let max_x = self.geom.half_length_m + 0.85;
+        let max_y = self.geom.half_width_m + 0.95;
+        let dt = 0.1_f64;
+        let mut all_arrived = true;
+
+        for slot in 0..10 {
+            let r = rosters[slot];
+            if r == ROSTER_IDX_NONE {
+                continue;
+            }
+            let (tx, ty) = targets[slot];
+            self.transient_target_xy[slot] = (tx, ty);
+            let (cx, cy) = cur_xy[slot];
+            let dx = tx - cx;
+            let dy = ty - cy;
+            let dist = libm::hypot(dx, dy);
+
+            let (mut vx, mut vy, arrived) = if dist <= 0.28 {
+                (0.0, 0.0, true)
+            } else {
+                let speed = (dist * 3.2).clamp(1.2, max_speed_m_s);
+                let step_speed = speed.min(dist / dt);
+                (dx / dist * step_speed, dy / dist * step_speed, dist <= 0.45)
+            };
+            if !arrived {
+                all_arrived = false;
+            }
+
+            // 轻微避障排斥，防止走位或替补席聚集时球员互相穿模重叠
+            if !arrived {
+                for other in 0..10 {
+                    if other == slot || rosters[other] == ROSTER_IDX_NONE {
+                        continue;
+                    }
+                    let ox = cx - cur_xy[other].0;
+                    let oy = cy - cur_xy[other].1;
+                    let od = libm::hypot(ox, oy);
+                    if od > 1e-4 && od < 0.72 {
+                        let push = (0.72 - od) * 2.2;
+                        vx += (ox / od) * push;
+                        vy += (oy / od) * push;
+                    }
+                }
+                let sp = libm::hypot(vx, vy);
+                if sp > max_speed_m_s {
+                    let scale = max_speed_m_s / sp;
+                    vx *= scale;
+                    vy *= scale;
+                }
+            }
+
+            let raw_nx = cx + vx * dt;
+            let raw_ny = cy + vy * dt;
+            let (nx, ny) = if allow_outside_sideline {
+                (raw_nx.clamp(-max_x, max_x), raw_ny.clamp(-max_y, max_y))
+            } else {
+                nav_bounds.clamp(raw_nx, raw_ny)
+            };
+
+            let (fx, fy) = face_targets[slot];
+            let p = &mut self.state.players[usize::from(r)];
+            p.x_m = nx;
+            p.y_m = ny;
+            p.vx_m_s = vx;
+            p.vy_m_s = vy;
+            p.facing_rad = if !arrived && libm::hypot(vx, vy) > 0.35 {
+                libm::atan2(vy, vx)
+            } else {
+                libm::atan2(fy - ny, fx - nx)
+            };
+            p.action_state = if arrived {
+                PlayerActionState::Idle
+            } else {
+                PlayerActionState::Jog
+            };
+            p.action_timer_ds = 0;
+        }
+        all_arrived
+    }
+
     pub(in crate::engine) fn step_inbound_approach_kinematics(
         &mut self,
         off_idx: usize,

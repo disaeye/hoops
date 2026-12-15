@@ -293,6 +293,8 @@ impl SimulationEngine {
             ft_sub_stage: 0,
             ft_stage_ticks: 0,
             ft_pending_made: false,
+            timeout_sub_stage: 0,
+            timeout_stage_ticks: 0,
             tip_flight_ticks: 0,
             ball_fx_flags: 0,
             ball_fx_timer_ds: 0,

@@ -344,6 +344,11 @@ pub(crate) fn write_game_state_extensions(state: &GameState, out: &mut Vec<u8>) 
             player.decision_clock.write_canonical_le(out);
         }
     }
+    if state.timeout_sub_stage != 0 || state.timeout_stage_ticks != 0 {
+        out.extend_from_slice(TIMEOUT_ANIM_TAG);
+        state.timeout_sub_stage.write_canonical_le(out);
+        state.timeout_stage_ticks.write_canonical_le(out);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -362,13 +367,14 @@ impl V2TailEvidence {
         let rem = reader.remaining();
         if rem > 0 && rem < 4 {
             if let Some(bytes) = reader.peek_bytes(rem) {
-                const KNOWN: [&[u8; 4]; 7] = [
+                const KNOWN: [&[u8; 4]; 8] = [
                     TRANSITION_STATE_TAG,
                     SHOT_LIFECYCLE_TAG,
                     SHOT_LIFECYCLE_V2_TAG,
                     OFFBALL_SPACING_HYSTERESIS_TAG,
                     SCREEN_READ_PERSISTENCE_TAG,
                     PLAYER_DECISION_CLOCK_TAG,
+                    TIMEOUT_ANIM_TAG,
                     INTENT_STATE_TAG,
                 ];
                 if KNOWN.iter().any(|tag| &tag[..rem] == bytes) {
@@ -426,6 +432,12 @@ impl GameState {
             for player in &mut self.players {
                 player.decision_clock = PlayerDecisionClock::read_canonical_le(reader)?;
             }
+        }
+        if reader.peek_bytes(TIMEOUT_ANIM_TAG.len()) == Some(TIMEOUT_ANIM_TAG) {
+            ev.matched_any_v2_tag = true;
+            reader.read_bytes(TIMEOUT_ANIM_TAG.len())?;
+            self.timeout_sub_stage = u8::read_canonical_le(reader)?;
+            self.timeout_stage_ticks = u8::read_canonical_le(reader)?;
         }
         Ok(shl_presence)
     }
@@ -654,6 +666,8 @@ impl GameState {
             ft_sub_stage: u8::read_canonical_le(reader)?,
             ft_stage_ticks: u8::read_canonical_le(reader)?,
             ft_pending_made: bool::read_canonical_le(reader)?,
+            timeout_sub_stage: 0,
+            timeout_stage_ticks: 0,
             tip_flight_ticks: u8::read_canonical_le(reader)?,
             ball_fx_flags: u8::read_canonical_le(reader)?,
             ball_fx_timer_ds: u8::read_canonical_le(reader)?,
@@ -1438,6 +1452,8 @@ pub const OFFBALL_SPACING_HYSTERESIS_TAG: &[u8; 4] = b"OSH1";
 pub const SCREEN_READ_PERSISTENCE_TAG: &[u8; 4] = b"SRP1";
 // Per-player asynchronous decision clock & L3 intent state (after SRP1, before INT1).
 pub const PLAYER_DECISION_CLOCK_TAG: &[u8; 4] = b"PDC1";
+/// Timeout multi-tick animation sub-stage extension (after PDC1, before INT1).
+pub const TIMEOUT_ANIM_TAG: &[u8; 4] = b"TMA1";
 
 impl CanonicalLeBytes for CognitiveBounds {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
