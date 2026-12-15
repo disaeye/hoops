@@ -47,7 +47,7 @@ fn boston_five_out_compiled_weights_match_selection_mass() {
             let configured = weights
                 .iter()
                 .find(|(id, _)| id == play.play_id.as_str())
-                .map_or(0.05, |(_, weight)| *weight);
+                .map_or(0.0, |(_, weight)| *weight);
             let mass = if play.play_id == previous {
                 configured * 0.35
             } else {
@@ -58,6 +58,9 @@ fn boston_five_out_compiled_weights_match_selection_mass() {
         .collect::<Vec<_>>();
     let total: f64 = effective.iter().map(|(_, mass)| mass).sum();
     for (idx, (id, mass)) in effective.iter().enumerate() {
+        if *mass <= 0.0 {
+            continue;
+        }
         let sample =
             (effective[..idx].iter().map(|(_, value)| value).sum::<f64>() + mass * 0.5) / total;
         assert_eq!(

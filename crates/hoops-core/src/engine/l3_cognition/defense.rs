@@ -2579,14 +2579,41 @@ impl SimulationEngine {
                     0.86,
                     false,
                 ),
+                PnrCoverageKind::Switch => {
+                    let (sx, sy) = if opp_r != ROSTER_IDX_NONE {
+                        (
+                            self.state.players[opp_r as usize].x_m,
+                            self.state.players[opp_r as usize].y_m,
+                        )
+                    } else {
+                        ball_xy
+                    };
+                    let mid_x = sx * 0.65 + ball_xy.0 * 0.35;
+                    let mid_y = sy * 0.65 + ball_xy.1 * 0.35;
+                    let to_rim_x = rim_xy.0 - mid_x;
+                    let to_rim_y = rim_xy.1 - mid_y;
+                    let to_rim_n = libm::hypot(to_rim_x, to_rim_y).max(0.25);
+                    (
+                        (mid_x + (to_rim_x / to_rim_n) * 0.40).clamp(
+                            -self.geom.half_length_m + 1.5,
+                            self.geom.half_length_m - 1.5,
+                        ),
+                        (mid_y + (to_rim_y / to_rim_n) * 0.40).clamp(
+                            -self.geom.half_width_m + 0.8,
+                            self.geom.half_width_m - 0.8,
+                        ),
+                        0.92,
+                        false,
+                    )
+                }
                 PnrCoverageKind::Drop => (
-                    rim_xy.0 - attack_dir * 3.8,
-                    (ball_xy.1 * 0.45).clamp(-1.85, 1.85),
-                    0.84,
+                    rim_xy.0 - attack_dir * 3.50,
+                    (ball_xy.1 * 0.42).clamp(-1.75, 1.75),
+                    0.86,
                     false,
                 ),
                 _ => (
-                    (rim_xy.0 - attack_dir * 3.1).clamp(
+                    (rim_xy.0 - attack_dir * 3.4).clamp(
                         -self.geom.half_length_m + 1.5,
                         self.geom.half_length_m - 1.5,
                     ),

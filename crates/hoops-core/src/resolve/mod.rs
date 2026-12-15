@@ -244,7 +244,9 @@ pub fn compute_shot_probabilities(
         1 | 2 => 1,
         _ => 2,
     };
+    let paint_zone_lift = if inp.zone == 1 { 0.08 } else { 0.0 };
     let mut eta_clean = tunables.resolution.shot_zone_bias_3[bias_idx]
+        + paint_zone_lift
         + tunables.resolution.shot_alpha_zone * (a_zone - 75.0) / 25.0
         + tunables.resolution.shot_alpha_style * (a_style - 75.0) / 25.0
         - tunables.resolution.shot_alpha_range * (inp.dist_to_rim_m - r_range).max(0.0)

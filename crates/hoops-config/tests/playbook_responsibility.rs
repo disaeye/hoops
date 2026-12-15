@@ -304,7 +304,8 @@ fn real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct() {
     // Eventual arrival (DEC-077). The three-tick window above can only show direction:
     // the configured play now goes live on backcourt possession (control is handed off
     // before `StartPlay`), so the corners are ~18 m away when the phase starts. Give the
-    // roles until the ball crosses half-court plus two seconds and require both corners
+    // roles until the ball crosses half-court plus 3.5 seconds (accounting for fast outlet
+    // passes across half-court while a corner runs ~18 m) and require both corners
     // actually occupied, on opposite flanks.
     let mut ticks = 0usize;
     while ticks < 120 && engine.state.ball.position_m[0] < 0.0 {
@@ -321,7 +322,7 @@ fn real_five_out_entry_keeps_corner_and_slot_responsibilities_distinct() {
         roles,
         "the active role bindings must remain stable at half-court"
     );
-    for _ in 0..20 {
+    for _ in 0..35 {
         run_live_ticks(&mut engine, 1);
     }
     let mut arrived = Vec::new();

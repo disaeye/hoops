@@ -60,7 +60,11 @@ pub fn select_offensive_play(
             .iter()
             .find(|(pid, _)| pid == pb.play_id.as_str())
             .map(|(_, w)| *w)
-            .unwrap_or(if fallback { 0.1 } else { 0.05 });
+            .unwrap_or(if fallback || play_weights.is_empty() {
+                0.1
+            } else {
+                0.0
+            });
         if fallback {
             let w = base_w.max(0.01);
             if pb.play_id == previous_play && playbooks.len() > 1 {
@@ -590,6 +594,16 @@ impl SimulationEngine {
             .unwrap_or_else(|| self.state.game_clock_ds.min(240));
         let is_ato_window = ato_window_is_open(sc_ds, is_ato_inbound);
 
+        let filter_by_configured_weights = !self.teams[off_idx].tactics.play_weights.is_empty()
+            && self.playbooks.iter().any(|play| {
+                sc_ds >= play.min_shot_clock_ds
+                    && self.teams[off_idx]
+                        .tactics
+                        .play_weights
+                        .iter()
+                        .any(|(pid, w)| pid == play.play_id.as_str() && *w > 0.0)
+            });
+
         let side = Self::policy_side(off_idx);
         let has_custom_play_call = self
             .decision_router
@@ -604,7 +618,15 @@ impl SimulationEngine {
             let legal: Vec<crate::decision::LegalAction> = self
                 .playbooks
                 .iter()
-                .filter(|play| sc_ds >= play.min_shot_clock_ds)
+                .filter(|play| {
+                    sc_ds >= play.min_shot_clock_ds
+                        && (!filter_by_configured_weights
+                            || self.teams[off_idx]
+                                .tactics
+                                .play_weights
+                                .iter()
+                                .any(|(pid, w)| pid == play.play_id.as_str() && *w > 0.0))
+                })
                 .map(|play| crate::decision::LegalAction {
                     id: play.play_id.as_str().to_string(),
                     label: play.play_id.as_str().to_string(),
@@ -1042,8 +1064,9 @@ mod offensive_play_selection_tests {
     fn unlisted_play_gets_normal_and_fallback_weights_separately() {
         let plays = vec![make_playbook("spread_pnr"), make_playbook("five_out_delay")];
         let only_spread = vec![("spread_pnr".to_owned(), 1.0)];
-        // Normal path: unlisted play receives 0.05; fallback is entered only if
-        // every configured play is filtered/zero-weight, then it receives 0.1.
+        // Normal path: configured playbooks stay faithful to configured plays
+        // (unlisted plays get 0.0); fallback is entered only if every configured
+        // play is filtered/zero-weight, then unlisted plays receive 0.1.
         assert_eq!(
             select_offensive_play(
                 &plays,
@@ -1053,7 +1076,7 @@ mod offensive_play_selection_tests {
                 false,
                 0.99
             ),
-            plays[1].play_id
+            plays[0].play_id
         );
         let zero = vec![("spread_pnr".to_owned(), 0.0)];
         assert_eq!(

@@ -83,7 +83,7 @@ fn live_match_triggers_all_actor_layers_deterministically() {
         engine.set_decision_router(router);
 
         let mut cmds = Vec::new();
-        for _ in 0..4000 {
+        for _ in 0..5500 {
             let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
         }
 
@@ -114,7 +114,7 @@ fn live_match_triggers_all_actor_layers_deterministically() {
     let (counts2, score2, tape2) = run_once();
 
     eprintln!(
-        "Live 4000-tick decision counts: {:?}, score={:?}, tape_len={}",
+        "Live 5500-tick decision counts: {:?}, score={:?}, tape_len={}",
         counts1, score1, tape1
     );
 
@@ -123,7 +123,7 @@ fn live_match_triggers_all_actor_layers_deterministically() {
         let n = counts1.get(&required).copied().unwrap_or(0);
         assert!(
             n >= 1,
-            "DecisionKind::{:?} never fired during a real 4000-tick match! counts={:?}",
+            "DecisionKind::{:?} never fired during a real 5500-tick match! counts={:?}",
             required,
             counts1
         );

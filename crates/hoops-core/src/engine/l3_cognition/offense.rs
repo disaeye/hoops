@@ -1226,13 +1226,16 @@ impl SimulationEngine {
         let handler_pos_idx = ctx.owner_slot.lineup_pos();
         let valid_scr_r = ctx.screener.unwrap_or(ctx.owner_r);
         let cov = ctx.observed_coverage.unwrap_or(PnrCoverageKind::Drop);
+        let switch_iso_active = self.intent.switch_iso[ctx.off_idx].ticks_left > 0;
 
         // Steer initial velocity cleanly off screen / toward driving corridor
         let rim_xy = self.geom.rim_xy(ctx.attack_dir);
         let (raw_tx, raw_ty) = if self.state.ball_in_frontcourt
-            && self.state.screen_ready_ticks[ctx.off_idx] >= 2
+            && (self.state.screen_ready_ticks[ctx.off_idx] >= 1
+                || self.state.play_screen_contact_ds[ctx.off_idx] >= 1)
             && corridor <= 2
             && valid_scr_r != ctx.owner_r
+            && ctx.observed_coverage.is_some()
         {
             let sx = self.state.players[valid_scr_r as usize].x_m;
             let sy = self.state.players[valid_scr_r as usize].y_m;
@@ -1243,11 +1246,15 @@ impl SimulationEngine {
                     (rim_xy.0 - ctx.attack_dir * 1.35, ctx.oy * 0.65)
                 }
                 PnrCoverageKind::Ice => {
-                    self.state.pnr_read_branch[ctx.off_idx] = 2;
+                    if !switch_iso_active {
+                        self.state.pnr_read_branch[ctx.off_idx] = 2;
+                    }
                     (rim_xy.0 - ctx.attack_dir * 1.65, ctx.oy * 0.55)
                 }
                 _ => {
-                    self.state.pnr_read_branch[ctx.off_idx] = 1;
+                    if !switch_iso_active {
+                        self.state.pnr_read_branch[ctx.off_idx] = 1;
+                    }
                     if scr_dist > 1.35 {
                         (
                             sx + ctx.attack_dir * 1.15,

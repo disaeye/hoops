@@ -856,9 +856,10 @@ impl SimulationEngine {
             });
         let in_transition =
             !ctx.in_backcourt_phase && self.state.transition_window_ds[ctx.off_idx] > 0;
-        let has_screen_advantage = !ctx.in_backcourt_phase && self.screen_used_this_tick;
+        let has_screen_advantage = !ctx.in_backcourt_phase
+            && (self.screen_used_this_tick || self.state.play_screen_contact_ds[ctx.off_idx] >= 1);
         let screen_ready =
-            !ctx.in_backcourt_phase && self.state.screen_ready_ticks[ctx.off_idx] >= 2;
+            !ctx.in_backcourt_phase && self.state.screen_ready_ticks[ctx.off_idx] >= 1;
         let active_pnr_cov = if screen_ready || has_screen_advantage {
             ctx.observed_coverage.unwrap_or(PnrCoverageKind::Drop)
         } else {
@@ -1022,6 +1023,30 @@ impl SimulationEngine {
                             && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 80,
                     );
                     let paint_clock_bonus = if paint_urgent { 0.28 } else { 0.0 };
+                    let midrange_discipline = if !ctx.in_backcourt_phase
+                        && !ctx.is_three
+                        && ctx.dist_rim > 3.5
+                        && ctx.sc_ds > 45
+                        && !ctx.is_buzzer_situation
+                    {
+                        let contest_pen = if ctx.c_geom > 0.22 {
+                            -(0.28 + 0.45 * (ctx.c_geom - 0.22))
+                        } else {
+                            0.0
+                        };
+                        let long_two_pen = if ctx.dist_rim > 4.4 && ctx.sc_ds > 50 {
+                            if ctx.shooter_snap.attributes[AttrIdx::MidRange] >= 88 {
+                                -0.07
+                            } else {
+                                -0.15
+                            }
+                        } else {
+                            0.0
+                        };
+                        contest_pen + long_two_pen
+                    } else {
+                        0.0
+                    };
                     let early_discipline = if ctx.in_backcourt_phase && !ctx.is_buzzer_situation {
                         -2.5
                     } else if ctx.sc_ds > 140
@@ -1037,7 +1062,7 @@ impl SimulationEngine {
                         -0.18
                     } else {
                         0.0
-                    };
+                    } + midrange_discipline;
                     let deep_three_discipline = if ctx.is_three
                         && ctx.dist_rim > 8.10
                         && ctx.sc_ds > 40
@@ -1300,29 +1325,41 @@ impl SimulationEngine {
                             None
                         },
                     );
+                    let screen_adv = has_screen_advantage || screen_ready;
                     if ctx.in_backcourt_phase {
                         dv -= 0.45;
-                    } else if ctx.sc_ds > 145
-                        && ctx.c_geom >= 0.12
-                        && !in_transition
-                        && !has_screen_advantage
-                        && !screen_ready
-                    {
-                        dv -= 0.22;
-                    } else if ctx.handler_feet_ticks < 5 {
-                        dv -= 0.16;
                     } else {
-                        if ctx.dist_rim > 2.8
-                            && ctx.dist_rim < 10.5
-                            && corridor <= 2
-                            && ctx.sc_ds <= 135
+                        if ctx.sc_ds > 145
+                            && ctx.c_geom >= 0.12
+                            && !in_transition
+                            && !screen_adv
                         {
-                            dv += 0.20;
+                            dv -= 0.22;
+                        } else {
+                            if ctx.handler_feet_ticks < 5 && !screen_adv {
+                                dv -= 0.14;
+                            }
+                            if ctx.dist_rim >= 2.2
+                                && ctx.dist_rim <= 6.2
+                                && corridor <= 2
+                                && ctx.c_geom < 0.55
+                                && (ctx.sc_ds <= 135 || screen_adv)
+                            {
+                                dv += 0.30;
+                            } else if ctx.dist_rim > 6.2
+                                && ctx.dist_rim < 10.5
+                                && corridor <= 2
+                                && ctx.sc_ds <= 135
+                            {
+                                dv += 0.22;
+                            }
+                            if in_transition && corridor <= 2 && ctx.dist_rim > 2.6 {
+                                dv += 0.26;
+                            }
+                            if is_post_handler && corridor <= 2 {
+                                dv += 0.25;
+                            }
                         }
-                        if in_transition && corridor <= 2 && ctx.dist_rim > 2.6 {
-                            dv += 0.26;
-                        }
-                        let screen_adv = has_screen_advantage || screen_ready;
                         if screen_adv && corridor <= 2 {
                             dv += if matches!(
                                 active_pnr_cov,
@@ -1330,18 +1367,15 @@ impl SimulationEngine {
                                     | PnrCoverageKind::Switch
                                     | PnrCoverageKind::Ice
                             ) {
-                                0.26
+                                0.36
                             } else {
-                                0.20
+                                0.26
                             };
                         } else if screen_adv
                             && corridor == 3
                             && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 80
                         {
                             dv += 0.18;
-                        }
-                        if is_post_handler && corridor <= 2 {
-                            dv += 0.25;
                         }
                     }
                     // 小打大: attack the switched-on big off the dribble (any corridor,
@@ -1388,12 +1422,14 @@ impl SimulationEngine {
                 }
                 CandidateAction::FollowPlay => {
                     debug_assert!(ctx.follow_play_target.is_some());
-                    let base_follow = if !ctx.in_backcourt_phase
-                        && (screen_ready
-                            || active_phase.is_some_and(|ph| {
-                                ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted
-                                    && handler_role_idx != (ph.exit_target_role as usize).min(4)
-                            })) {
+                    let base_follow = if !ctx.in_backcourt_phase && (screen_ready || has_screen_advantage) {
+                        set_play_rhythm - 0.45
+                    } else if !ctx.in_backcourt_phase
+                        && active_phase.is_some_and(|ph| {
+                            ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted
+                                && handler_role_idx != (ph.exit_target_role as usize).min(4)
+                        })
+                    {
                         set_play_rhythm - 0.18
                     } else {
                         set_play_rhythm

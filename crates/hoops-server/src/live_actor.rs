@@ -1611,6 +1611,7 @@ impl LiveActor {
         while ev_idx < sink.events.len() {
             let ev = &sink.events[ev_idx];
             if ev.event_seq > self.last_published_event_seq {
+                self.boxscore.apply_event(ev);
                 let pbp = self.pbp_context.render(&self.header_pub, ev);
                 self.events_all.push(ev.clone());
                 self.open_tail_events.push(ev.clone());

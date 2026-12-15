@@ -1118,11 +1118,11 @@ impl SimulationEngine {
                 let dy_h = sdef_xy.1 - target_xy.1;
                 let dn = libm::hypot(dx_h, dy_h).max(0.25);
                 let hip_side = if target_xy.1 >= 0.0 { 1.0 } else { -1.0 };
-                let mut sx = sdef_xy.0 - (dx_h / dn) * 0.45;
-                let mut sy = sdef_xy.1 + hip_side * 0.78;
+                let mut sx = sdef_xy.0 - (dx_h / dn) * 0.35;
+                let mut sy = sdef_xy.1 + hip_side * 0.62;
                 if let Some(angle) = screen_angle_rad.filter(|angle| angle.abs() > 1.0e-9) {
-                    sx = sdef_xy.0 - (dx_h / dn) * 0.45 + 0.78 * libm::cos(angle);
-                    sy = sdef_xy.1 + 0.78 * libm::sin(angle);
+                    sx = sdef_xy.0 - (dx_h / dn) * 0.35 + 0.62 * libm::cos(angle);
+                    sy = sdef_xy.1 + 0.62 * libm::sin(angle);
                 }
 
                 let is_second_stagger = (0..role_idx).any(|prev| {
@@ -1147,9 +1147,9 @@ impl SimulationEngine {
                     sx += (dx_h / dn) * ghost_offset;
                     sy += (dy_h / dn) * ghost_offset;
                 }
-                // 持球掩护的落位与持球人保持 2.05 m 以上，持球人借掩护时仍留在分离半径之外
+                // 持球掩护紧贴防守人外髋设障，同时与持球人保持 1.28 m 以上安全体距
                 if target_pos == handler_pos_idx {
-                    (sx, sy) = Self::push_outside_radius(sx, sy, handler_xy.0, handler_xy.1, 2.05);
+                    (sx, sy) = Self::push_outside_radius(sx, sy, handler_xy.0, handler_xy.1, 1.28);
                 }
                 let (mut cx, cy) = bounds.clamp(sx, sy);
                 if in_frontcourt {
@@ -1160,7 +1160,7 @@ impl SimulationEngine {
                     };
                 }
                 let dist_spot = libm::hypot(cx - px, cy - py);
-                if dist_spot < 0.70 {
+                if dist_spot < 0.90 {
                     // Request the plant now. The physics observation still rejects
                     // a moving or airborne setter; attempted moving contact remains foulable.
                     OffenseKinematicTarget::new(

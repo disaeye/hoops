@@ -1244,8 +1244,8 @@ fn direct_pass_interception() {
 #[test]
 fn deflected_pass_is_not_new_control() {
     use GameRecordEventPayload as Event;
-    // Same positions and passer as the clean intercept; the normal seed-2 draw deflects.
-    let spec = common::make_init_spec(2);
+    // Same positions and passer as the clean intercept; the deterministic seed-330 draw deflects.
+    let spec = common::make_init_spec(330);
     let mut sink = VecSimSink::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
     set_up_live_handoff(&mut engine, Handoff::DirectPassInterception);

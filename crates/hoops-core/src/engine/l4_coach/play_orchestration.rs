@@ -88,11 +88,13 @@ impl SimulationEngine {
         {
             return HoldCommitmentStatus::Reevaluate;
         }
-        // Objective opportunities and clocks invalidate the commitment immediately.
+        // Objective opportunities, live ball screens, and clocks invalidate the commitment immediately.
         if dist_rim <= 2.45
             || shot_clock_ds <= 45
             || self.state.game_clock_ds <= 35
             || self.state.ball.live_ball_03s_restricted
+            || self.state.screen_ready_ticks[off_idx] == 1
+            || self.state.play_screen_contact_ds[off_idx] == 1
         {
             return HoldCommitmentStatus::Reevaluate;
         }
@@ -659,9 +661,12 @@ impl SimulationEngine {
                         .fold(f64::INFINITY, f64::min)
                         >= 2.25
                 });
+        let screen_active_now = self.state.screen_ready_ticks[off_idx] > 0;
         let should_advance = elapsed >= phase.max_duration_ds
             || match phase.exit_trigger_kind {
-                PhaseExitTriggerKind::OnScreenContact => screen_done || elapsed >= fallback,
+                PhaseExitTriggerKind::OnScreenContact => {
+                    screen_done || (!screen_active_now && elapsed >= fallback)
+                }
                 PhaseExitTriggerKind::OnPassCompleted => ball_entered_target || elapsed >= fallback,
                 PhaseExitTriggerKind::OnPlayerReachedAnchor => {
                     advantage_created || elapsed >= fallback

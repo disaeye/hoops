@@ -686,6 +686,7 @@ impl SimulationEngine {
                             | PlayerActionState::DefSlide
                             | PlayerActionState::Sprint
                             | PlayerActionState::Closeout
+                            | PlayerActionState::Jog
                     );
                 let b_hits_screen = b_screens
                     && matches!(
@@ -694,6 +695,7 @@ impl SimulationEngine {
                             | PlayerActionState::DefSlide
                             | PlayerActionState::Sprint
                             | PlayerActionState::Closeout
+                            | PlayerActionState::Jog
                     );
                 if a_hits_screen || b_hits_screen {
                     let (screen, runner, setter, navigator, sign) = if a_hits_screen {
@@ -707,7 +709,7 @@ impl SimulationEngine {
                     let (tx, ty) = (-ny, nx);
                     let tangent = actors[runner].vx * tx + actors[runner].vy * ty;
                     let normal = actors[runner].vx * nx * sign + actors[runner].vy * ny * sign;
-                    if normal < -0.05 {
+                    if normal <= 0.15 {
                         let (setter_slot, defender_slot) =
                             if a_hits_screen { (sa, sb) } else { (sb, sa) };
                         self.body_screen_contacts[setter_slot] |= 1 << (defender_slot % 5);

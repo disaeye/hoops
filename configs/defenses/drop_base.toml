@@ -28,7 +28,7 @@ kind = "Cmp"
 subject = 1
 metric_key = "three_point"
 op = 0
-val = 82.0
+val = 91.0
 
 [[pnr_rules]]
 rule_id = "switch_like_size"
@@ -52,7 +52,7 @@ kind = "Cmp"
 subject = 1
 metric_key = "three_point"
 op = 3
-val = 82.0
+val = 91.0
 
 [[adaptation_triggers]]
 watch_coverage = "Drop"
