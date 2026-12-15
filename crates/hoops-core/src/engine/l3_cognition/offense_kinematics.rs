@@ -1415,14 +1415,32 @@ impl SimulationEngine {
                             &self.tunables,
                         );
                         let d_sp = libm::hypot(spaced.0 - px, spaced.1 - py);
-                        let sp_spd = if d_sp > 2.2 {
-                            0.66 * tempo
+                        let (target_x, target_y, sp_spd) = if d_sp > 2.2 {
+                            (spaced.0, spaced.1, 0.66 * tempo)
                         } else if d_sp > 0.55 {
-                            0.50 * tempo
+                            (spaced.0, spaced.1, 0.50 * tempo)
                         } else {
-                            0.0
+                            // Anti-statue perimeter relocation: corner lift/drift or tangential arc shake
+                            let phase = (self.state.sim_tick as f64) * 0.16
+                                + (p_pos as f64) * std::f64::consts::FRAC_PI_2;
+                            let wave = libm::sin(phase);
+                            let in_corner = (rim_xy.0 - px) * attack_dir < 3.8 && py.abs() > 4.8;
+                            let (dx, dy) = if in_corner {
+                                // Corner lift/drift along sideline away from baseline (never clamped on baseline)
+                                let lift = 0.25 + 1.25 * 0.5 * (1.0 + wave);
+                                (-attack_dir * lift, -py.signum() * 0.22 * (1.0 - wave.abs()))
+                            } else {
+                                let rx = px - rim_xy.0;
+                                let ry = py - rim_xy.1;
+                                let rn = libm::hypot(rx, ry).max(1.0);
+                                (-ry / rn * 1.05 * wave, rx / rn * 1.05 * wave)
+                            };
+                            let (cx, cy) = bounds.clamp(spaced.0 + dx, spaced.1 + dy);
+                            let (rx, ry) =
+                                Self::push_outside_radius(cx, cy, handler_xy.0, handler_xy.1, 2.1);
+                            (rx, ry, (0.36 * tempo).clamp(0.28, 0.46))
                         };
-                        return OffenseKinematicTarget::new(spaced.0, spaced.1, None, sp_spd, None);
+                        return OffenseKinematicTarget::new(target_x, target_y, None, sp_spd, None);
                     }
                 }
                 OffenseKinematicTarget::new(

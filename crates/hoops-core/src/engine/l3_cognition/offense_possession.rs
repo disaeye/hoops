@@ -266,12 +266,22 @@ impl SimulationEngine {
                     .total_cmp(&player(b).y_m)
                     .then_with(|| a.cmp(&b))
             });
-            for (lane, &slot) in runners[..count]
-                .iter()
-                .filter(|&&s| s != leading)
-                .enumerate()
-            {
-                lanes[slot] = lane as u8;
+            let mut rem = [usize::MAX; 3];
+            let mut rem_count = 0usize;
+            for &slot in runners[..count].iter().filter(|&&s| s != leading) {
+                rem[rem_count] = slot;
+                rem_count += 1;
+            }
+            if rem_count == 3 {
+                // Keep outer runners on their natural sidelines and place middle runner on its own side
+                // (lane 3 = +corner when on +y side, lane 1 = -wing when on -y side) to avoid cross-court crowding.
+                lanes[rem[0]] = 0;
+                lanes[rem[1]] = if player(rem[1]).y_m >= 0.0 { 3 } else { 1 };
+                lanes[rem[2]] = 2;
+            } else {
+                for (lane, &slot) in rem[..rem_count].iter().enumerate() {
+                    lanes[slot] = lane as u8;
+                }
             }
         }
         TransitionLanes {

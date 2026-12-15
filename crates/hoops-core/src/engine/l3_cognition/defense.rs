@@ -2128,43 +2128,60 @@ impl SimulationEngine {
                     }
                 }
 
-                // Low-Man Tag roller & paint protection during active drive / Blitz
+                let ball_dist_rim = libm::hypot(rim_xy.0 - ball_xy.0, rim_xy.1 - ball_xy.1);
+                let paint_rim_threat =
+                    ball_dist_rim <= 4.5 && (ball_xy.0 - rim_xy.0) * attack_dir <= 0.8;
+                // Low-Man Tag roller & paint protection during active drive / Blitz / paint rim threat
                 if in_frontcourt
                     && low_man_def_pos == Some(p_pos)
                     && (handler_is_driving
+                        || paint_rim_threat
                         || (screen_active
                             && matches!(
                                 active_pnr_cov,
                                 PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover
                             )))
                 {
-                    let roller_xy = active_screener_pos
-                        .and_then(|sp| {
-                            let sr = self.state.team_states[off_idx].active_lineup_slots[sp];
-                            (sr != ROSTER_IDX_NONE).then(|| {
-                                (
-                                    self.state.players[sr as usize].x_m,
-                                    self.state.players[sr as usize].y_m,
-                                )
-                            })
-                        })
-                        .unwrap_or((rim_xy.0 - attack_dir * 2.1, -ball_xy.1.signum() * 1.1));
-                    let (tx_lm, ty_lm) = bounds.clamp(
-                        roller_xy.0 * 0.60 + (rim_xy.0 - attack_dir * 1.45) * 0.40,
-                        roller_xy.1 * 0.55,
-                    );
+                    let (tx_lm, ty_lm, lm_spd) = if let Some(sp) = active_screener_pos {
+                        let sr = self.state.team_states[off_idx].active_lineup_slots[sp];
+                        let roller_xy = if sr != ROSTER_IDX_NONE {
+                            (
+                                self.state.players[sr as usize].x_m,
+                                self.state.players[sr as usize].y_m,
+                            )
+                        } else {
+                            (rim_xy.0 - attack_dir * 2.1, -ball_xy.1.signum() * 1.1)
+                        };
+                        let (cx, cy) = bounds.clamp(
+                            roller_xy.0 * 0.60 + (rim_xy.0 - attack_dir * 1.45) * 0.40,
+                            roller_xy.1 * 0.55,
+                        );
+                        (cx, cy, 0.90)
+                    } else if paint_rim_threat {
+                        // Help directly onto the rim-to-ball protect line when ball penetrates the paint.
+                        let (cx, cy) = bounds.clamp(
+                            ball_xy.0 * 0.35 + (rim_xy.0 - attack_dir * 1.35) * 0.65,
+                            ball_xy.1 * 0.45,
+                        );
+                        (cx, cy, 0.94)
+                    } else {
+                        let roller_xy = (rim_xy.0 - attack_dir * 2.1, -ball_xy.1.signum() * 1.1);
+                        let (cx, cy) = bounds.clamp(
+                            roller_xy.0 * 0.60 + (rim_xy.0 - attack_dir * 1.45) * 0.40,
+                            roller_xy.1 * 0.55,
+                        );
+                        (cx, cy, 0.90)
+                    };
                     debug_flags |= 1 << 3;
                     return DefenseKinematicTarget::new(
                         tx_lm,
                         ty_lm,
                         None,
-                        0.90,
+                        lm_spd,
                         false,
                         debug_flags,
                     );
                 }
-
-                let ball_dist_rim = libm::hypot(rim_xy.0 - ball_xy.0, rim_xy.1 - ball_xy.1);
                 let pen_t = ((7.0 - ball_dist_rim) / 4.2).clamp(0.0, 1.0);
                 let gp_shrink = gp_opt.map_or(55, |g| g.help_shrink_level) as f64;
                 let mut help_shrink =
@@ -2202,7 +2219,12 @@ impl SimulationEngine {
                     &self.geom,
                     &self.tunables,
                 );
-                (help_xy.0, help_xy.1, 0.78, false)
+                (
+                    help_xy.0,
+                    help_xy.1,
+                    if paint_rim_threat { 0.86 } else { 0.78 },
+                    false,
+                )
             } else {
                 (mx, my, 0.78, false)
             }

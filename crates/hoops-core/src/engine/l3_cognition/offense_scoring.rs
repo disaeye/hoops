@@ -1038,11 +1038,27 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
+                    let deep_three_discipline = if ctx.is_three
+                        && ctx.dist_rim > 8.10
+                        && ctx.sc_ds > 40
+                        && !ctx.is_buzzer_situation
+                    {
+                        let excess_m = ctx.dist_rim - 8.10;
+                        let range_factor = (1.0
+                            - (f64::from(ctx.shooter_snap.attributes[AttrIdx::ShotRange]) - 75.0)
+                                .max(0.0)
+                                * 0.012)
+                            .clamp(0.55, 1.0);
+                        -(0.32 * excess_m + 0.14 * excess_m * excess_m) * range_factor
+                    } else {
+                        0.0
+                    };
                     base + urgent
                         + rim_bonus
                         + screen_open_bonus
                         + paint_clock_bonus
                         + early_discipline
+                        + deep_three_discipline
                         + ctx.switch_iso_shot_bonus
                 }
                 CandidateAction::Pass { target_slot, .. } => {
@@ -1081,8 +1097,13 @@ impl SimulationEngine {
                         if ctx.handler_feet_ticks < 6 {
                             v -= 0.26;
                         }
-                        if ctx.last_passer_opt == Some(target_r) && ctx.pass_age < 16 {
-                            v -= 0.35;
+                        if ctx.last_passer_opt == Some(target_r) {
+                            if ctx.pass_age < 16 {
+                                v -= 0.42;
+                            } else if ctx.pass_age < 24 && target_c >= 0.25 && target_dist_rim > 5.0
+                            {
+                                v -= 0.24;
+                            }
                         }
                         if ctx.in_backcourt_phase {
                             if (target_x - ctx.ox) * ctx.attack_dir > 3.0
