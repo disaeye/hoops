@@ -3,6 +3,14 @@ import { CourtRenderer, PHASE_NAMES } from './renderer.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, scoreEventsByTick } from './playback-fx.js';
 import { displayPlayerName } from './display-name.js';
+import {
+  HTTP_FRAME_BATCH_SIZE,
+  HTTP_POLL_BASE_MS,
+  classifyHttpFrameStatus,
+  computeLayerCapabilities,
+  findActivePbpIndex,
+  nextHttpFrameRange,
+} from './live-transport.js';
 
 const RULE_NAMES_ZH = { nba: 'NBA · 48 分钟', fiba: 'FIBA · 40 分钟' };
 const TEAM_NAMES_ZH = {
@@ -26,8 +34,14 @@ const playbackEffects = new PlaybackEffects();
 const $ = (id) => document.getElementById(id);
 const canvas = $('court-canvas');
 const renderer = new CourtRenderer(canvas);
+const WS_RECOVERY_PROBE_MS = 15000;
+const PBP_SCROLL_HOLD_MS = 4000;
+
 const state = {
-  auth: null, catalog: null, sim: null, ws: null, ready: false, retry: 0, retryTimer: null,
+  auth: null, catalog: null, sim: null, ws: null, probeWs: null,
+  transportMode: 'idle', ready: false, framesReady: false, sessionSynced: false,
+  coachTelemetryAvailable: false, retry: 0, retryTimer: null,
+  httpPollTimer: null, httpPollBackoffMs: HTTP_POLL_BASE_MS, wsProbeTimer: null,
   selection: null, selecting: false, launching: false, changingRole: false, submitting: false,
   refreshing: false, controllingPlayback: false, loadingArchive: false, archiveTask: null,
   archived: false, archiveEnd: 0, header: null, frames: [], previewFrame: null, debugFrames: null,
@@ -36,6 +50,7 @@ const state = {
   simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
   lastDrawnIdx: -1, lastRafMs: 0,
   activeChallenge: null, clientReqSeq: 0, latestEvents: [], afterEventSeq: 0, pollTimer: null,
+  pbpAsc: [], pbpNodes: [], pbpActiveIdx: -1, pbpUserScrolledUntilMs: 0, archiveEventsLoaded: false,
   archiveCache: null, archivePrefetch: null, atArchiveEnd: false, seekTimer: null, resumeAfterSeek: false,
   scoreEvents: new Map(),
   // Own-side coach sidecars by tick (live 0x03 composites and post-game SCD1 bundles).
@@ -299,9 +314,30 @@ function updatePlaybackControls(live, busy, reviewing, frozen) {
   const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(20, state.bufferTargetTicks + 15);
   liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow && !behindLive));
   liveTail.textContent = state.ready ? '回到实时' : '重新连接';
-  liveTail.disabled = busy || (!state.ready && Boolean(state.ws));
+  liveTail.disabled = busy || (!state.ready && (Boolean(state.ws) || state.transportMode === 'http'));
   $('chk-debug').disabled = busy || !state.archived || !state.sim.published_debug_uri || state.auth.role === 'spectator';
+  updateLayerControls(anyFrames);
   updateEngineBar(live, busy, frozen);
+}
+
+function updateLayerControls(anyFrames = state.frames.length > 0) {
+  const caps = computeLayerCapabilities({
+    anyFrames,
+    hasSidecars: state.sidecarByTick.size > 0,
+    coachTelemetryAvailable: state.coachTelemetryAvailable,
+    archivedDebug: state.archived && renderer.showDebug,
+    isSpectator: state.auth?.role === 'spectator',
+  });
+  for (const [id, cap] of Object.entries(caps)) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = !cap.enabled;
+    const label = el.closest('label');
+    if (label) {
+      label.title = cap.reason;
+      label.classList.toggle('disabled', !cap.enabled);
+    }
+  }
 }
 
 function updateCoachControls(live, busy, reviewing, frozen) {
@@ -329,7 +365,9 @@ function updateCoachControls(live, busy, reviewing, frozen) {
   else if (!state.ready) status.textContent = '等待直播连接。';
   else if (frozen) status.textContent = '继续模拟后可提交战术和球队暂停指令。';
   else if (waitingForRuling) status.textContent = '等待裁决结束后可提交战术和球队暂停指令。';
-  else status.textContent = '指令由服务器按比赛规则处理。';
+  else if (state.transportMode === 'http' || state.transportMode === 'recovering') {
+    status.textContent = 'HTTP 降级直播中：可通过 REST 提交战术/暂停指令（无实时 Sidecar 与挑战推送）。';
+  } else status.textContent = '指令由服务器按比赛规则处理。';
 }
 
 function courtStatus(live, reviewing, frozen) {
@@ -343,7 +381,10 @@ function courtStatus(live, reviewing, frozen) {
   if (!state.ready) return '正在等待直播帧';
   if (reviewing) return '直播回看';
   if (state.buffering && !frozen) return '画面缓冲中（引擎推演中）';
-  return frozen ? '模拟已暂停' : '直播进行中';
+  if (frozen) return '模拟已暂停';
+  return (state.transportMode === 'http' || state.transportMode === 'recovering')
+    ? '直播进行中（HTTP 降级）'
+    : '直播进行中';
 }
 
 function updateDownloadLinks(busy) {
@@ -441,6 +482,7 @@ function drawCurrent() {
   if (state.lastDrawnIdx !== idx) {
     state.lastDrawnIdx = idx;
     updateSliderUi(idx);
+    syncPbpHighlight(first.tick);
   }
 }
 
@@ -521,14 +563,53 @@ function emptyHint(id, text) {
 }
 
 function renderPbpList(items) {
+  state.pbpActiveIdx = -1;
   if (!items.length) {
+    state.pbpAsc = [];
+    state.pbpNodes = [];
     emptyHint('pbp-list', '等待比赛事件。');
     return;
   }
-  const entries = items.toReversed().map((item) => element('div', [
-    element('span', `#${item.event_seq} · 帧 ${item.tick}`, 'pbp-meta'), item.pbp_zh,
-  ], 'pbp-item'));
-  $('pbp-list').replaceChildren(...entries);
+  const sorted = items.slice().sort((a, b) => (a.tick - b.tick) || (a.event_seq - b.event_seq));
+  state.pbpAsc = sorted;
+  const nodesByAsc = new Array(sorted.length);
+  const domOrder = [];
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const item = sorted[i];
+    const row = element('div', [
+      element('span', `#${item.event_seq} · 帧 ${item.tick}`, 'pbp-meta'),
+      item.pbp_zh,
+    ], 'pbp-item');
+    row.title = `点击跳转到第 ${item.tick} 帧`;
+    row.onclick = () => jumpToDecisionTick(item.tick);
+    nodesByAsc[i] = row;
+    domOrder.push(row);
+  }
+  state.pbpNodes = nodesByAsc;
+  $('pbp-list').replaceChildren(...domOrder);
+  const curTick = state.frames[Math.floor(state.playhead)]?.tick;
+  if (Number.isFinite(curTick)) syncPbpHighlight(curTick, false);
+}
+
+function syncPbpHighlight(currentTick, allowScroll = true) {
+  if (!state.pbpAsc.length || !state.pbpNodes.length) return;
+  const idx = findActivePbpIndex(state.pbpAsc, currentTick);
+  if (idx === state.pbpActiveIdx) return;
+  if (state.pbpActiveIdx >= 0 && state.pbpNodes[state.pbpActiveIdx]) {
+    state.pbpNodes[state.pbpActiveIdx].classList.remove('active');
+  }
+  state.pbpActiveIdx = idx;
+  if (idx < 0 || !state.pbpNodes[idx]) return;
+  const activeNode = state.pbpNodes[idx];
+  activeNode.classList.add('active');
+  if (!allowScroll || performance.now() < state.pbpUserScrolledUntilMs) return;
+  const list = $('pbp-list');
+  if (!list || list.clientHeight <= 0) return;
+  const top = activeNode.offsetTop;
+  const bottom = top + activeNode.offsetHeight;
+  if (top < list.scrollTop || bottom > list.scrollTop + list.clientHeight) {
+    list.scrollTop = Math.max(0, top - Math.floor((list.clientHeight - activeNode.offsetHeight) / 3));
+  }
 }
 
 function renderBoxScore(box) {
@@ -609,13 +690,33 @@ function openMobilePanel(panelKey) {
   for (const pane of document.querySelectorAll('.tab-pane')) pane.classList.toggle('active', pane.id === id);
 }
 
+function stopHttpPolling() {
+  clearTimeout(state.httpPollTimer);
+  state.httpPollTimer = null;
+  state.httpPollBackoffMs = HTTP_POLL_BASE_MS;
+}
+
+function stopWsProbe() {
+  clearTimeout(state.wsProbeTimer);
+  state.wsProbeTimer = null;
+  const probe = state.probeWs;
+  state.probeWs = null;
+  probe?.close();
+}
+
 function closeWs() {
   const ws = state.ws;
   state.ws = null;
   state.ready = false;
+  state.framesReady = false;
+  state.sessionSynced = false;
+  state.coachTelemetryAvailable = false;
+  state.transportMode = 'idle';
   ws?.close();
   clearTimeout(state.retryTimer);
   state.retryTimer = null;
+  stopHttpPolling();
+  stopWsProbe();
 }
 
 function stopSelection() {
@@ -675,6 +776,8 @@ async function selectSimulation(sim, launched = false) {
     buffering: false, simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
     bufferTargetTicks: Number($('buffer-mode').value),
     livePace: sim.pace_multiplier, latestEvents: [], afterEventSeq: 0, activeChallenge: null,
+    pbpAsc: [], pbpNodes: [], pbpActiveIdx: -1, pbpUserScrolledUntilMs: 0, archiveEventsLoaded: false,
+    transportMode: 'idle', ready: false, framesReady: false, sessionSynced: false, coachTelemetryAvailable: false,
     atArchiveEnd: false, archiveCache: null, resumeAfterSeek: false, scoreEvents: new Map(),
   });
   $('chk-debug').checked = false;
@@ -732,18 +835,23 @@ async function loadLivePreview(tick, selection) {
   }
 }
 
-function connectLiveWs(selection, fromTick = null) {
-  if (selection.signal.aborted || !liveRunning()) return;
-  closeWs();
+function buildLiveWsUrl(fromTick = null) {
   const url = new URL(`/api/v1/ws/simulations/${encodeURIComponent(state.sim.sim_id)}`, window.location.href);
   url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const last = state.frames.at(-1);
   url.searchParams.set('from_tick', String(fromTick ?? (last ? last.tick + 1 : (state.sim.last_tick ?? 0))));
   url.searchParams.set('after_event_seq', String(state.afterEventSeq));
   url.searchParams.set('token', state.auth.token);
-  const ws = new WebSocket(url);
+  return url;
+}
+
+function connectLiveWs(selection, fromTick = null) {
+  if (selection.signal.aborted || !liveRunning()) return;
+  closeWs();
+  const ws = new WebSocket(buildLiveWsUrl(fromTick));
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
+  state.transportMode = 'connecting';
   setConnStatus('连接直播中');
   updateControls();
 
@@ -761,17 +869,210 @@ function connectLiveWs(selection, fromTick = null) {
     if (state.ws !== ws || selection.signal.aborted) return;
     state.ws = null;
     state.ready = false;
+    state.framesReady = false;
+    state.sessionSynced = false;
+    state.coachTelemetryAvailable = false;
     state.activeChallenge = null;
-    updateControls();
-    if (!liveRunning()) return;
-    if (event.code === 1000 && event.reason === 'MatchFinished') {
-      setConnStatus('直播结束，正在载入录像');
+    if (!liveRunning()) {
+      state.transportMode = 'closed';
+      updateControls();
       return;
     }
-    setConnStatus(`直播已断开（${event.code}）`);
-    if (state.retry < 3) {
+    if (event.code === 1000 && event.reason === 'MatchFinished') {
+      state.transportMode = 'closed';
+      setConnStatus('直播结束，正在载入录像');
+      updateControls();
+      return;
+    }
+    if (state.retry < 2) {
       state.retry += 1;
+      state.transportMode = 'connecting';
+      setConnStatus(`直播重连中（${state.retry}/2 · ${event.code}）`);
+      updateControls();
       state.retryTimer = setTimeout(() => connectLiveWs(selection), state.retry * 700);
+    } else {
+      startHttpFramePolling(selection, event.code);
+    }
+  };
+}
+
+function startHttpFramePolling(selection, closeCode = null) {
+  if (selection.signal.aborted || !liveRunning()) return;
+  stopHttpPolling();
+  stopWsProbe();
+  state.transportMode = 'http';
+  state.coachTelemetryAvailable = false;
+  state.activeChallenge = null;
+  state.httpPollBackoffMs = HTTP_POLL_BASE_MS;
+  setConnStatus(closeCode ? `HTTP 降级直播中（WS ${closeCode}）` : 'HTTP 降级直播中');
+  updateControls();
+  void pollHttpFramesOnce(selection);
+  scheduleWsRecoveryProbe(selection);
+}
+
+async function pollHttpFramesOnce(selection) {
+  const { signal } = selection;
+  if (signal.aborted || !liveRunning() || (state.transportMode !== 'http' && state.transportMode !== 'recovering')) {
+    return;
+  }
+  const lastTick = state.frames.length ? state.frames.at(-1).tick : null;
+  const { fromTick, toTick } = nextHttpFrameRange(lastTick, state.sim?.last_tick ?? 0, HTTP_FRAME_BATCH_SIZE);
+  const path = `${simPath()}/frames?format=raw&from_tick=${fromTick}&to_tick=${toTick}`;
+  let retryMs = HTTP_POLL_BASE_MS;
+  try {
+    const headers = new Headers();
+    if (state.auth) headers.set('Authorization', `Bearer ${state.auth.token}`);
+    const res = await fetch(path, { headers, signal });
+    if (signal.aborted || state.selection !== selection || (state.transportMode !== 'http' && state.transportMode !== 'recovering')) {
+      return;
+    }
+    let errorCode = null;
+    if (!res.ok && (res.headers.get('content-type') ?? '').includes('application/json')) {
+      const data = await res.json().catch(() => null);
+      errorCode = data?.error?.code ?? null;
+    }
+    const decision = classifyHttpFrameStatus(res.status, errorCode, state.httpPollBackoffMs);
+    if (decision.action === 'decode') {
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (signal.aborted || state.selection !== selection || (state.transportMode !== 'http' && state.transportMode !== 'recovering')) {
+        return;
+      }
+      const bundle = decodeHps1PlusRawBundle(bytes);
+      state.header ??= bundle.header;
+      const wasReady = state.framesReady;
+      if (!wasReady && bundle.frames.length) {
+        state.framesReady = true;
+        state.ready = true;
+        state.sessionSynced = true;
+        state.previewFrame = null;
+        state.simSamples = [];
+        state.simRateTps = null;
+        state.simConnectedAtMs = performance.now();
+        applyLivePlayback(Boolean(state.sim?.playback_paused), state.sim?.last_tick ?? null);
+      }
+      for (const frame of bundle.frames) ingestFrame(frame);
+      if (!wasReady && state.frames.length) {
+        if (state.liveFollow) {
+          const lead = state.livePaused ? 0 : Math.min(state.bufferTargetTicks, Math.max(0, state.frames.length - 1));
+          drawAt(Math.max(0, state.frames.length - 1 - lead));
+        } else {
+          updateSliderUi(Math.floor(state.playhead));
+        }
+        setConnStatus('直播已连接（HTTP 降级）');
+        updateControls();
+      }
+      state.httpPollBackoffMs = decision.retryMs;
+      retryMs = decision.retryMs;
+    } else if (decision.action === 'hold_cursor') {
+      retryMs = decision.retryMs;
+    } else if (decision.action === 'stop_aborted') {
+      stopHttpPolling();
+      stopWsProbe();
+      state.transportMode = 'closed';
+      state.paused = true;
+      setConnStatus('对局已中止');
+      updateControls();
+      return;
+    } else if (decision.action === 'stop_auth') {
+      stopHttpPolling();
+      stopWsProbe();
+      state.transportMode = 'closed';
+      setConnStatus('直播鉴权失败');
+      setNotice(`HTTP 直播鉴权失败（HTTP ${res.status}），请重新切换身份或刷新页面。`, true);
+      updateControls();
+      return;
+    } else {
+      state.httpPollBackoffMs = decision.retryMs;
+      retryMs = decision.retryMs;
+      if (!liveRunning()) {
+        stopHttpPolling();
+        stopWsProbe();
+        return;
+      }
+    }
+  } catch (error) {
+    if (signal.aborted || state.selection !== selection) return;
+    const fallback = classifyHttpFrameStatus(0, null, state.httpPollBackoffMs);
+    state.httpPollBackoffMs = fallback.retryMs;
+    retryMs = fallback.retryMs;
+  }
+  if (!signal.aborted && state.selection === selection && liveRunning() && (state.transportMode === 'http' || state.transportMode === 'recovering')) {
+    state.httpPollTimer = setTimeout(() => void pollHttpFramesOnce(selection), retryMs);
+  }
+}
+
+function scheduleWsRecoveryProbe(selection) {
+  stopWsProbe();
+  if (selection.signal.aborted || !liveRunning() || state.transportMode !== 'http') return;
+  state.wsProbeTimer = setTimeout(() => attemptWsRecovery(selection), WS_RECOVERY_PROBE_MS);
+}
+
+function attemptWsRecovery(selection) {
+  if (selection.signal.aborted || !liveRunning() || state.transportMode !== 'http') return;
+  const probe = new WebSocket(buildLiveWsUrl());
+  probe.binaryType = 'arraybuffer';
+  state.probeWs = probe;
+  state.transportMode = 'recovering';
+
+  const bufferedPackets = [];
+  let pendingSync = null;
+
+  probe.onmessage = ({ data }) => {
+    if (state.probeWs !== probe || selection.signal.aborted) return;
+    if (typeof data === 'string') {
+      const evt = JSON.parse(data);
+      if (evt.type === 'session_sync') pendingSync = evt;
+      else if (evt.type === 'catch_up_complete') {
+        // Seamless handoff from HTTP fallback back to live WebSocket.
+        stopHttpPolling();
+        clearTimeout(state.wsProbeTimer);
+        state.wsProbeTimer = null;
+        state.probeWs = null;
+        state.ws = probe;
+        state.transportMode = 'ws';
+        state.retry = 0;
+        probe.onmessage = ({ data: liveData }) => {
+          if (state.ws !== probe) return;
+          try {
+            if (typeof liveData === 'string') handleLiveTransport(JSON.parse(liveData));
+            else handleLivePacket(new Uint8Array(liveData));
+          } catch (error) {
+            setNotice(`直播数据读取失败：${error.message}`, true);
+            probe.close(4000, 'Invalid stream');
+          }
+        };
+        probe.onclose = (closeEvt) => {
+          if (state.ws !== probe || selection.signal.aborted) return;
+          state.ws = null;
+          state.ready = false;
+          state.framesReady = false;
+          state.sessionSynced = false;
+          state.coachTelemetryAvailable = false;
+          state.activeChallenge = null;
+          if (!liveRunning()) return;
+          if (closeEvt.code === 1000 && closeEvt.reason === 'MatchFinished') {
+            state.transportMode = 'closed';
+            setConnStatus('直播结束，正在载入录像');
+            updateControls();
+            return;
+          }
+          startHttpFramePolling(selection, closeEvt.code);
+        };
+        for (const pkt of bufferedPackets) handleLivePacket(pkt);
+        if (pendingSync) handleLiveTransport(pendingSync);
+        handleLiveTransport(evt);
+      }
+    } else {
+      bufferedPackets.push(new Uint8Array(data));
+    }
+  };
+
+  probe.onclose = () => {
+    if (state.probeWs !== probe) return;
+    state.probeWs = null;
+    if (!selection.signal.aborted && liveRunning() && state.transportMode === 'recovering') {
+      state.transportMode = 'http';
+      scheduleWsRecoveryProbe(selection);
     }
   };
 }
@@ -779,12 +1080,16 @@ function connectLiveWs(selection, fromTick = null) {
 function handleLiveTransport(event) {
   switch (event.type) {
     case 'session_sync':
+      state.sessionSynced = true;
       state.livePace = event.pace_multiplier;
       state.activeChallenge = event.active_challenge_window;
       applyLivePlayback(event.playback_paused, event.last_published_frame_tick);
       break;
     case 'catch_up_complete':
+      state.transportMode = 'ws';
       state.ready = true;
+      state.framesReady = true;
+      state.coachTelemetryAvailable = coachSide() !== null;
       state.retry = 0;
       state.previewFrame = null;
       state.simSamples = [];
@@ -875,7 +1180,11 @@ async function refreshSimDetails(selection, first = false) {
       state.narrative = [];
       emptyHint('narrative-list', '叙述复盘在比赛结束后可用。');
     }
-    if (!state.ready && liveRunning() && !state.ws) applyLivePlayback(Boolean(sim.playback_paused), sim.last_tick);
+    if (liveRunning() && (!state.ready && !state.ws || state.transportMode === 'http' || state.transportMode === 'recovering')) {
+      if (Boolean(sim.playback_paused) !== state.livePaused || !state.sessionSynced) {
+        applyLivePlayback(Boolean(sim.playback_paused), sim.last_tick);
+      }
+    }
     if (sim.lifecycle === 'finished' && sim.kind !== 'batch_fast' && sim.published_artifact_uri && !state.archived) {
       const tick = state.frames[Math.floor(state.playhead)]?.tick ?? 0;
       const following = state.liveFollow;
@@ -894,14 +1203,24 @@ async function refreshSimDetails(selection, first = false) {
       setConnStatus('批量统计已完成');
     }
 
+    const needFullArchiveEvents = sim.kind !== 'batch_fast' && sim.lifecycle === 'finished' && !state.archiveEventsLoaded;
+    const eventsQuery = needFullArchiveEvents
+      ? `${base}/events?after_event_seq=0`
+      : `${base}/events?after_event_seq=${state.afterEventSeq}&limit=90`;
     const [box, report] = await Promise.all([
       apiJson(`${base}/boxscore`, { signal }),
-      sim.kind === 'batch_fast' ? null : apiJson(`${base}/events?after_event_seq=${state.afterEventSeq}&limit=90`, { signal }),
+      sim.kind === 'batch_fast' ? null : apiJson(eventsQuery, { signal }),
     ]);
     if (signal.aborted) return;
     renderBoxScore(box);
-    if (report?.events.length) {
-      state.latestEvents = state.latestEvents.concat(report.events).slice(-90);
+    if (needFullArchiveEvents && report) {
+      state.archiveEventsLoaded = true;
+      state.latestEvents = report.events ?? [];
+      state.afterEventSeq = state.latestEvents.length ? state.latestEvents.at(-1).event_seq : 0;
+      renderPbpList(state.latestEvents);
+    } else if (report?.events.length) {
+      state.latestEvents = state.latestEvents.concat(report.events);
+      if (state.latestEvents.length > 2000) state.latestEvents = state.latestEvents.slice(-2000);
       state.afterEventSeq = report.events.at(-1).event_seq;
       renderPbpList(state.latestEvents);
     } else if (report && first) renderPbpList([]);
@@ -1200,7 +1519,12 @@ function updateCoachSidecar(sample) {
     return;
   }
   if (!sidecar) {
-    box.replaceChildren(element('span', state.frames.length ? '本拍无己方 Sidecar（直播连接后或完赛勾选复盘叠加层后可用）。' : '暂无数据。', 'panel-note'));
+    const sidecarMsg = !state.frames.length
+      ? '暂无数据。'
+      : (state.transportMode === 'http' || state.transportMode === 'recovering')
+        ? 'HTTP 降级直播不包含己方 Sidecar（WS 恢复后或完赛勾选复盘叠加层后可用）。'
+        : '本拍无己方 Sidecar（直播连接后或完赛勾选复盘叠加层后可用）。';
+    box.replaceChildren(element('span', sidecarMsg, 'panel-note'));
     return;
   }
   const decision = decisionValid
@@ -1563,7 +1887,10 @@ function renderModelsList() {
         element('strong', m.name),
         element('span', PROTOCOL_LABELS[m.protocol] ?? m.protocol, 'model-proto-badge'),
       ], 'model-item-head'),
-      element('div', `${m.model_id} · ${m.base_url} · Key: ${m.api_key_masked || '无'}`, 'model-item-meta'),
+      element('div', [
+        element('span', `${m.model_id} · ${m.base_url} ·`),
+        element('span', `Key: ${m.api_key_masked || '无'}`, 'model-key'),
+      ], 'model-item-meta'),
       element('div', [btnEdit, btnTest, btnDel], 'model-item-actions'),
     ], 'model-item');
   });
@@ -1705,6 +2032,11 @@ function showPanel(panel) {
 for (const button of document.querySelectorAll('.mnav-btn')) button.onclick = () => showPanel(button.dataset.panel);
 for (const button of document.querySelectorAll('.tab')) button.onclick = () => showPanel(button.dataset.tab.slice(4));
 
+for (const evtName of ['wheel', 'pointerdown', 'touchstart']) {
+  $('pbp-list')?.addEventListener(evtName, () => {
+    state.pbpUserScrolledUntilMs = performance.now() + PBP_SCROLL_HOLD_MS;
+  }, { passive: true });
+}
 new ResizeObserver(drawCurrent).observe(canvas);
 openMobilePanel('launch');
 updateControls();

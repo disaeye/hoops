@@ -551,6 +551,15 @@ body .hidden { display: none; }
   border-left: 3px solid var(--accent);
   line-height: 1.55;
   overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.pbp-item:hover {
+  background: #141e2e;
+}
+.pbp-item.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-left-color: #38bdf8;
 }
 .pbp-meta {
   color: var(--muted);
@@ -805,7 +814,17 @@ table.box-table th:first-child, table.box-table td:first-child {
 .model-item-meta {
   font-size: 0.78rem;
   color: var(--muted, #94a3b8);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.35rem;
+  align-items: baseline;
+}
+.model-key {
+  white-space: nowrap;
+  word-break: normal;
+  display: inline-block;
 }
 .model-item-actions {
   display: flex;
