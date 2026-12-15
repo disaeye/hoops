@@ -347,6 +347,17 @@ pub type RecoveredWalSimulation = (
     Vec<(u64, u64, WalRecord)>,
 );
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalLatencyBreakdown {
+    pub last_total_us: u64,
+    pub last_batch_wait_us: u64,
+    pub last_wal_write_sync_us: u64,
+    pub last_manifest_persist_us: u64,
+    pub last_compaction_us: u64,
+    pub max_wal_write_sync_us: u64,
+    pub max_manifest_persist_us: u64,
+}
+
 struct WalSharedState {
     base_dir: PathBuf,
     manifest: Mutex<WalCommitManifest>,
@@ -356,6 +367,12 @@ struct WalSharedState {
     poisoned: AtomicBool,
     wal_batches_total: AtomicU64,
     last_commit_latency_us: AtomicU64,
+    last_batch_wait_us: AtomicU64,
+    last_wal_write_sync_us: AtomicU64,
+    last_manifest_persist_us: AtomicU64,
+    last_compaction_us: AtomicU64,
+    max_wal_write_sync_us: AtomicU64,
+    max_manifest_persist_us: AtomicU64,
     /// Test-only fault injection: the next batch's frame write is failed without
     /// touching the file, to exercise the manifest rollback path.
     fail_next_wal_write: AtomicBool,
@@ -503,6 +520,12 @@ impl SharedDurableWalStore {
             poisoned: AtomicBool::new(false),
             wal_batches_total: AtomicU64::new(0),
             last_commit_latency_us: AtomicU64::new(0),
+            last_batch_wait_us: AtomicU64::new(0),
+            last_wal_write_sync_us: AtomicU64::new(0),
+            last_manifest_persist_us: AtomicU64::new(0),
+            last_compaction_us: AtomicU64::new(0),
+            max_wal_write_sync_us: AtomicU64::new(0),
+            max_manifest_persist_us: AtomicU64::new(0),
             fail_next_wal_write: AtomicBool::new(false),
         });
 
@@ -536,6 +559,8 @@ impl SharedDurableWalStore {
                             Err(_) => break,
                         }
                     }
+                    let batch_wait_us = batch_start.elapsed().as_micros() as u64;
+                    let batch_records = batch.len();
 
                     let fd = *worker_shared.lock_fault_domain();
                     let mut manifest = worker_shared.lock_manifest();
@@ -663,6 +688,7 @@ impl SharedDurableWalStore {
                     }
 
                     let mut io_err: Option<String> = None;
+                    let wal_sync_start = Instant::now();
                     if !raw_buf.is_empty() {
                         if worker_shared
                             .fail_next_wal_write
@@ -675,15 +701,28 @@ impl SharedDurableWalStore {
                             io_err = Some(e.to_string());
                         }
                     }
+                    let wal_write_sync_us = if !raw_buf.is_empty() {
+                        wal_sync_start.elapsed().as_micros() as u64
+                    } else {
+                        0
+                    };
+                    let manifest_start = Instant::now();
+                    let mut manifest_persisted = false;
                     if io_err.is_none()
                         && !poisoned
                         && fd != StorageFaultDomain::WalWriteStalled
                         && (!pending_acks.is_empty() || !cp_acks.is_empty())
                     {
+                        manifest_persisted = true;
                         if let Err(e) = worker_shared.persist_manifest_locked(&mut pending) {
                             io_err = Some(e.to_string());
                         }
                     }
+                    let manifest_persist_us = if manifest_persisted {
+                        manifest_start.elapsed().as_micros() as u64
+                    } else {
+                        0
+                    };
                     if io_err.is_some() {
                         worker_shared.poisoned.store(true, Ordering::Release);
                     }
@@ -705,6 +744,8 @@ impl SharedDurableWalStore {
                         let _ = tx_ack.send(ack_with_io_err(&io_err, res));
                     }
 
+                    let compact_start = Instant::now();
+                    let mut ran_compaction = false;
                     let mut compact_results: Vec<PendingCompactAck> =
                         Vec::with_capacity(compact_acks.len());
                     if !compact_acks.is_empty() {
@@ -720,6 +761,7 @@ impl SharedDurableWalStore {
                                 compact_results.push((ack, Err(WalError::Io(e.clone()))));
                             }
                         } else {
+                            ran_compaction = true;
                             let res = compact_wal_locked(
                                 &worker_shared,
                                 &mut wal_file,
@@ -752,6 +794,7 @@ impl SharedDurableWalStore {
                         // failed compaction must not affect them. `compact_wal_locked` only
                         // swaps `wal_file` after a successful rename, so an error here never
                         // leaves the committer holding a stale handle.
+                        ran_compaction = true;
                         let _ = compact_wal_locked(
                             &worker_shared,
                             &mut wal_file,
@@ -761,12 +804,48 @@ impl SharedDurableWalStore {
                     }
                     drop(manifest);
 
+                    let compaction_us = if ran_compaction {
+                        compact_start.elapsed().as_micros() as u64
+                    } else {
+                        0
+                    };
+                    let total_us = batch_start.elapsed().as_micros() as u64;
                     worker_shared
                         .wal_batches_total
                         .fetch_add(1, Ordering::Relaxed);
                     worker_shared
                         .last_commit_latency_us
-                        .store(batch_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        .store(total_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_batch_wait_us
+                        .store(batch_wait_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_wal_write_sync_us
+                        .store(wal_write_sync_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_manifest_persist_us
+                        .store(manifest_persist_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_compaction_us
+                        .store(compaction_us, Ordering::Relaxed);
+                    worker_shared
+                        .max_wal_write_sync_us
+                        .fetch_max(wal_write_sync_us, Ordering::Relaxed);
+                    worker_shared
+                        .max_manifest_persist_us
+                        .fetch_max(manifest_persist_us, Ordering::Relaxed);
+                    if wal_write_sync_us.saturating_add(manifest_persist_us) >= 50_000 {
+                        eprintln!(
+                            "[wal.slow_commit] records={} bytes={} batch_wait_us={} wal_sync_us={} manifest_us={} compact_us={} total_us={}",
+                            batch_records,
+                            raw_buf.len(),
+                            batch_wait_us,
+                            wal_write_sync_us,
+                            manifest_persist_us,
+                            compaction_us,
+                            total_us,
+                        );
+                    }
 
                     for (tx_ack, res) in compact_results {
                         let _ = tx_ack.send(res);
@@ -812,6 +891,18 @@ impl SharedDurableWalStore {
             self.shared.wal_batches_total.load(Ordering::Relaxed),
             self.shared.last_commit_latency_us.load(Ordering::Relaxed),
         )
+    }
+
+    pub fn latency_breakdown(&self) -> WalLatencyBreakdown {
+        WalLatencyBreakdown {
+            last_total_us: self.shared.last_commit_latency_us.load(Ordering::Relaxed),
+            last_batch_wait_us: self.shared.last_batch_wait_us.load(Ordering::Relaxed),
+            last_wal_write_sync_us: self.shared.last_wal_write_sync_us.load(Ordering::Relaxed),
+            last_manifest_persist_us: self.shared.last_manifest_persist_us.load(Ordering::Relaxed),
+            last_compaction_us: self.shared.last_compaction_us.load(Ordering::Relaxed),
+            max_wal_write_sync_us: self.shared.max_wal_write_sync_us.load(Ordering::Relaxed),
+            max_manifest_persist_us: self.shared.max_manifest_persist_us.load(Ordering::Relaxed),
+        }
     }
 
     pub fn register_live_simulation(
@@ -2270,5 +2361,27 @@ mod tests {
         reopened.deregister_terminal_sim("sim-1", 1).unwrap();
         drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_latency_breakdown_tracks_segmented_stages() {
+        let (dir, store, mut engine) = recovery_fixture("latency-breakdown");
+        store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut engine),
+            )
+            .await
+            .unwrap();
+        // Allow committer loop to publish post-ack metrics
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let b = store.latency_breakdown();
+        assert!(b.last_total_us >= b.last_wal_write_sync_us);
+        assert!(b.last_total_us >= b.last_manifest_persist_us);
+        assert!(b.max_wal_write_sync_us >= b.last_wal_write_sync_us);
+        assert!(b.max_manifest_persist_us >= b.last_manifest_persist_us);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

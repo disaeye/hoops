@@ -186,6 +186,14 @@ pub enum ActorControlMsg {
     GetSnapshotState {
         reply: oneshot::Sender<LiveSnapshotQuery>,
     },
+    /// Lightweight frame-range query for live REST `/frames?from_tick=&to_tick=`:
+    /// clones only the public header, overlapping sealed chunk paths, and in-range
+    /// tail frames/events without cloning boxscore, auth header, debug frames, or full PBP.
+    GetFrameRange {
+        from_tick: u32,
+        to_tick: u32,
+        reply: oneshot::Sender<LiveFrameRangeQuery>,
+    },
     /// Hot view for the live Viewer polls: the boxscore plus only the events after
     /// `after_event_seq` (bounded by `limit`, at most 1,000) with the same partition
     /// semantics as `GET /events`. No headers, tail frames or debug frames are cloned.
@@ -202,6 +210,13 @@ pub enum ActorControlMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct LiveFrameRangeQuery {
+    pub header_pub: Hps1Header,
+    pub tail_frames: Vec<PublicFrameV1>,
+    pub events: Vec<GameRecordEventV1>,
+    pub sealed_chunk_paths: Vec<(u32, u16, String)>,
+}
+
 pub struct LiveSnapshotQuery {
     pub header_pub: Hps1Header,
     pub header_auth: Hps1Header,
@@ -310,6 +325,24 @@ impl LiveMatchHandle {
         let (tx, rx) = oneshot::channel();
         self.ctrl_tx
             .send(ActorControlMsg::GetSnapshotState { reply: tx })
+            .await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor has terminated"))?;
+        rx.await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor dropped reply"))
+    }
+
+    pub async fn query_frame_range(
+        &self,
+        from_tick: u32,
+        to_tick: u32,
+    ) -> Result<LiveFrameRangeQuery, ApiError> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(ActorControlMsg::GetFrameRange {
+                from_tick,
+                to_tick,
+                reply: tx,
+            })
             .await
             .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor has terminated"))?;
         rx.await
@@ -693,6 +726,40 @@ impl LiveActor {
                                 tail_debug_frames: self.open_tail_debug.clone(),
                                 sealed_chunk_paths: self.sealed_chunk_paths.clone(),
                                 finished: self.finished,
+                            });
+                        }
+                        Some(ActorControlMsg::GetFrameRange {
+                            from_tick,
+                            to_tick,
+                            reply,
+                        }) => {
+                            let sealed_chunk_paths = self
+                                .sealed_chunk_paths
+                                .iter()
+                                .filter(|(start, count, _)| {
+                                    *start <= to_tick
+                                        && start.saturating_add(u32::from(*count).saturating_sub(1))
+                                            >= from_tick
+                                })
+                                .cloned()
+                                .collect();
+                            let tail_frames = self
+                                .open_tail_frames
+                                .iter()
+                                .filter(|f| f.tick >= from_tick && f.tick <= to_tick)
+                                .copied()
+                                .collect();
+                            let events = self
+                                .events_with_pbp
+                                .iter()
+                                .filter(|(e, _)| e.tick >= from_tick && e.tick <= to_tick)
+                                .map(|(e, _)| e.clone())
+                                .collect();
+                            let _ = reply.send(LiveFrameRangeQuery {
+                                header_pub: self.header_pub.clone(),
+                                tail_frames,
+                                events,
+                                sealed_chunk_paths,
                             });
                         }
                         Some(ActorControlMsg::GetLiveView {

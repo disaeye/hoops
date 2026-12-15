@@ -376,6 +376,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
     let live_count = state.live_handles.read().await.len();
     let ws_count = state.quotas.ws_connections.load(Ordering::Relaxed);
     let (wal_seq, wal_batches, wal_lat_us) = state.wal.stats();
+    let wal_breakdown = state.wal.latency_breakdown();
     Json(serde_json::json!({
         "ok": true,
         "bind": state.config.bind,
@@ -386,6 +387,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
         "wal_seq": wal_seq,
         "wal_batches": wal_batches,
         "wal_last_latency_us": wal_lat_us,
+        "wal_latency_breakdown": wal_breakdown,
         "pools": {
             "batch_used_bytes": state.quotas.batch_pool.used(),
             "batch_cap_bytes": state.quotas.batch_pool.cap(),
@@ -1083,11 +1085,11 @@ async fn frames_handler(
         _ => {
             // Live match running or finalizing: assemble from actor snapshot + sealed chunks
             if let Some(handle) = state.live_handles.read().await.get(&sim_id).cloned() {
-                let snap = handle.query_state().await?;
                 let lo = q.from_tick.unwrap_or(0);
                 let hi = q.to_tick.unwrap_or(u32::MAX);
+                let range = handle.query_frame_range(lo, hi).await?;
                 let mut all_f = Vec::new();
-                for (start, count, c_path) in &snap.sealed_chunk_paths {
+                for (start, count, c_path) in &range.sealed_chunk_paths {
                     if *start > hi || start.saturating_add(u32::from(*count).saturating_sub(1)) < lo
                     {
                         continue;
@@ -1098,7 +1100,7 @@ async fn frames_handler(
                         }
                     }
                 }
-                all_f.extend(snap.tail_frames);
+                all_f.extend(range.tail_frames);
                 all_f.sort_by_key(|f| f.tick);
                 all_f.dedup_by_key(|f| f.tick);
 
@@ -1112,16 +1114,10 @@ async fn frames_handler(
                         1,
                     ));
                 }
-                let sliced_e: Vec<_> = snap
-                    .events
-                    .into_iter()
-                    .map(|(e, _)| e)
-                    .filter(|e| e.tick >= lo && e.tick <= hi)
-                    .collect();
                 let bytes = if want_raw {
-                    decode_raw_bundle_for_browser(&snap.header_pub, &sliced_f, None, &sliced_e)
+                    decode_raw_bundle_for_browser(&range.header_pub, &sliced_f, None, &range.events)
                 } else {
-                    encode_soa_zstd_archive(&snap.header_pub, &sliced_f, &sliced_e, 3)
+                    encode_soa_zstd_archive(&range.header_pub, &sliced_f, &range.events, 3)
                         .map_err(|e| ApiError::internal(format!("encode zstd: {e}")))?
                 };
                 return Ok(binary_response(StatusCode::PARTIAL_CONTENT, bytes));
