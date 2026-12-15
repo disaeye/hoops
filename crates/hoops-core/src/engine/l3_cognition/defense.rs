@@ -91,6 +91,7 @@ pub(in crate::engine) struct DefenseTargetContext<'a> {
     pub(in crate::engine) attack_dir: f64,
     pub(in crate::engine) rim_xy: (f64, f64),
     pub(in crate::engine) coordination: &'a DefenseCoordination,
+    pub(in crate::engine) jump_lane_override: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +125,292 @@ impl DefenseKinematicTarget {
 }
 
 impl SimulationEngine {
+    pub(in crate::engine) fn decide_switch_assignment(
+        &mut self,
+        def_idx: usize,
+        team: execution_hooks::TeamDecision,
+        cue: execution_hooks::SwitchCue,
+        a: usize,
+        b: usize,
+        matchups: [u8; 5],
+    ) -> bool {
+        let side = Self::policy_side(def_idx);
+        let has_custom = self.decision_router.has_custom_provider(
+            side,
+            crate::decision::DecisionKind::DefensiveDecision,
+        );
+        if self.decision_router.should_invoke(
+            side,
+            crate::decision::DecisionKind::DefensiveDecision,
+        ) {
+            let mut ctx = std::collections::BTreeMap::new();
+            ctx.insert("sub_decision".to_string(), "switch_assignment".to_string());
+            ctx.insert("switch_cue".to_string(), format!("{cue:?}"));
+            ctx.insert("defender_slots".to_string(), format!("{a},{b}"));
+            let legal = vec![
+                crate::decision::LegalAction {
+                    id: "switch".to_string(),
+                    label: "Switch Matchups".to_string(),
+                    description: "Swap defensive matchups between the two involved defenders"
+                        .to_string(),
+                    code_score: Some(1.0),
+                },
+                crate::decision::LegalAction {
+                    id: "stay_matchup".to_string(),
+                    label: "Stay With Matchup".to_string(),
+                    description: "Fight through the action and preserve original matchups"
+                        .to_string(),
+                    code_score: Some(0.35),
+                },
+            ];
+            let mut rng = || 0.5;
+            if let Some(chosen_id) = self.invoke_decision(
+                def_idx,
+                crate::decision::DecisionKind::DefensiveDecision,
+                None,
+                "Decide whether the defense should switch matchups on this screen/action.",
+                legal,
+                ctx,
+                &mut rng,
+            ) {
+                if has_custom {
+                    return chosen_id == "switch";
+                }
+            }
+        }
+        let observation = execution_hooks::SwitchObservation {
+            team,
+            cue,
+            defender_slots: [a as u8, b as u8],
+            matchups,
+        };
+        let proposed = execution_hooks::decide_without_rng(
+            self.policies
+                .at::<execution_hooks::SwitchAssignment>(team.side),
+            &observation,
+            &[false, true],
+            &(),
+            |_| Some(true),
+            |_| true,
+        );
+        let tick = self.state.sim_tick;
+        Self::accept_policy_at::<execution_hooks::SwitchAssignment>(
+            &mut self.first_policy_rejection,
+            tick,
+            def_idx,
+            proposed,
+        ) == Some(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine) fn decide_jump_passing_lane_batch(
+        &mut self,
+        def_idx: usize,
+        in_frontcourt: bool,
+        full_press: bool,
+        handler_pos_idx: usize,
+        handler_is_driving: bool,
+        rim_xy: (f64, f64),
+        coordination: &DefenseCoordination,
+    ) -> [Option<bool>; 5] {
+        let mut overrides = [None; 5];
+        if !(in_frontcourt || full_press)
+            || handler_is_driving
+            || self.state.xout_timer_ds[def_idx] > 0
+        {
+            return overrides;
+        }
+        let Some(pass) = self.state.ball.pass_ctx else {
+            return overrides;
+        };
+        if pass.total_flight_ticks < 3
+            || pass.pass_kind == crate::physics::pass::HANDOFF
+            || pass.ticks_elapsed >= pass.total_flight_ticks
+        {
+            return overrides;
+        }
+        let side = Self::policy_side(def_idx);
+        let duration_s = f64::from(pass.total_flight_ticks.max(1)) * 0.1;
+        let cur_frac = (f64::from(pass.ticks_elapsed)
+            / f64::from(pass.total_flight_ticks.max(1)))
+        .min(1.0);
+        let rem_frac = (1.0 - cur_frac).max(0.0);
+
+        // Pre-filter geometrically & tactically eligible defenders before building
+        // any DecisionInput, keeping default path zero-alloc and avoiding wasted RTTs.
+        let mut pending: Vec<(usize, u8, bool, crate::decision::DecisionInput)> = Vec::new();
+        for p_pos in 0..5 {
+            let r = self.state.team_states[def_idx].active_lineup_slots[p_pos];
+            if r == ROSTER_IDX_NONE || coordination.low_man_def_pos == Some(p_pos) {
+                continue;
+            }
+            let opp_pos = self.state.defense_plans[def_idx].matchups()[p_pos] as usize;
+            if opp_pos == handler_pos_idx {
+                continue;
+            }
+            if !self.decision_router.should_invoke_for_actor(
+                side,
+                Some(r),
+                crate::decision::DecisionKind::DefensiveDecision,
+            ) {
+                continue;
+            }
+            let dp = &self.state.players[usize::from(r)];
+            let (px, py) = (dp.x_m, dp.y_m);
+            if libm::hypot(px - rim_xy.0, py - rim_xy.1) <= 3.8 {
+                continue;
+            }
+            let d_rank = (r as usize).saturating_sub(def_idx * 15);
+            let Some(def_snap) = self.teams[def_idx].players.get(d_rank) else {
+                continue;
+            };
+            let max_spd =
+                4.6 + (f64::from(def_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 2.4;
+            let max_hand_z = def_snap.physical.standing_reach_cm * 0.01 + dp.z_m + 0.25;
+            let mut reachable = false;
+            for ratio in [0.35_f64, 0.58, 0.78] {
+                let cand_frac = (cur_frac + rem_frac * ratio).min(0.88);
+                let pt = crate::physics::pass::position_at(
+                    pass.pass_kind,
+                    pass.start_pos_m,
+                    pass.target_pos_m,
+                    cand_frac,
+                    duration_s,
+                );
+                if pt[2] < 0.65 || pt[2] > max_hand_z {
+                    continue;
+                }
+                let dist = libm::hypot(pt[0] - px, pt[1] - py);
+                let time_until = (cand_frac - cur_frac) * duration_s;
+                if dist <= 2.15
+                    && dist / max_spd <= time_until + 0.08
+                    && crate::physics::pass::facing_cos((px, py), dp.facing_rad, pt) >= 0.20
+                {
+                    reachable = true;
+                    break;
+                }
+            }
+            if !reachable {
+                continue;
+            }
+            let has_custom = self.decision_router.has_custom_provider_for_actor(
+                side,
+                Some(r),
+                crate::decision::DecisionKind::DefensiveDecision,
+            );
+            let mut ctx = std::collections::BTreeMap::new();
+            ctx.insert("sub_decision".to_string(), "jump_passing_lane".to_string());
+            ctx.insert("pass_kind".to_string(), pass.pass_kind.to_string());
+            ctx.insert(
+                "flight_ticks_remaining".to_string(),
+                pass.total_flight_ticks
+                    .saturating_sub(pass.ticks_elapsed)
+                    .to_string(),
+            );
+            let observation = self.build_court_observation(def_idx, Some(r), ctx);
+            let legal_actions = vec![
+                crate::decision::LegalAction {
+                    id: "jump_lane".to_string(),
+                    label: "Jump Passing Lane".to_string(),
+                    description: "Sprint toward the pass corridor to attempt an interception (risks losing position)".to_string(),
+                    code_score: Some(0.65),
+                },
+                crate::decision::LegalAction {
+                    id: "stay_home".to_string(),
+                    label: "Stay Home".to_string(),
+                    description: "Maintain defensive position and protect against blow-by or cut"
+                        .to_string(),
+                    code_score: Some(0.55),
+                },
+            ];
+            pending.push((
+                p_pos,
+                r,
+                has_custom,
+                crate::decision::DecisionInput {
+                    kind: crate::decision::DecisionKind::DefensiveDecision,
+                    instruction: "A pass is in flight within reach. Decide whether to gamble and jump the passing lane or stay home.".to_string(),
+                    observation,
+                    legal_actions,
+                },
+            ));
+        }
+
+        if pending.is_empty() {
+            return overrides;
+        }
+
+        // Group eligible defenders by their resolved provider pointer so per-actor
+        // providers are strictly respected while sharing a single concurrent decide_batch RTT.
+        let mut raw_results: Vec<Option<Result<crate::decision::DecisionOutput, crate::decision::DecisionProviderError>>> =
+            (0..pending.len()).map(|_| None).collect();
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (idx, (_, r, _, _)) in pending.iter().enumerate() {
+            let provider = self.decision_router.provider_for_actor(
+                side,
+                Some(*r),
+                crate::decision::DecisionKind::DefensiveDecision,
+            );
+            let key = std::ptr::from_ref::<dyn crate::decision::DecisionProvider>(provider)
+                as *const () as usize;
+            if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                indices.push(idx);
+            } else {
+                groups.push((key, vec![idx]));
+            }
+        }
+        let mut rng = || 0.5;
+        for (_, indices) in groups {
+            let first_r = pending[indices[0]].1;
+            let provider = self.decision_router.provider_for_actor(
+                side,
+                Some(first_r),
+                crate::decision::DecisionKind::DefensiveDecision,
+            );
+            let batch_inputs: Vec<crate::decision::DecisionInput> =
+                indices.iter().map(|&i| pending[i].3.clone()).collect();
+            let batch_res = provider.decide_batch(&batch_inputs, &mut rng);
+            for (idx, res) in indices.into_iter().zip(batch_res.into_iter()) {
+                raw_results[idx] = Some(res);
+            }
+        }
+
+        for ((p_pos, r, has_custom, inp), res_opt) in pending.into_iter().zip(raw_results.into_iter()) {
+            let Some(res) = res_opt else { continue; };
+            if let Ok(out) = res {
+                if let Some(action) = inp.legal_actions.iter().find(|a| a.id == out.action_id) {
+                    if self.decision_router.record_tape()
+                        && self.decision_tape.len() < self.decision_router.max_tape_records()
+                    {
+                        self.decision_tape.push(crate::decision::DecisionRecord {
+                            tick: self.state.sim_tick,
+                            quarter: self.state.quarter,
+                            game_clock_ds: self.state.game_clock_ds,
+                            side,
+                            kind: crate::decision::DecisionKind::DefensiveDecision,
+                            actor_roster_idx: Some(r),
+                            action_id: action.id.clone(),
+                            action_label: action.label.clone(),
+                            confidence: out.confidence,
+                            probabilities: out.probabilities,
+                            rationale: out.rationale,
+                            cadence_ticks: self
+                                .state
+                                .players
+                                .get(usize::from(r))
+                                .map(|p| p.decision_clock.last_cadence_ticks),
+                            source: out.source,
+                        });
+                    }
+                    if has_custom {
+                        overrides[p_pos] = Some(action.id == "jump_lane");
+                    }
+                }
+            }
+        }
+        overrides
+    }
+
     pub(in crate::engine) fn choose_contest(
         &mut self,
         def_idx: usize,
@@ -1038,11 +1325,15 @@ impl SimulationEngine {
             .defenses
             .index_of(&self.state.defense_plans[def_idx].gameplan_id());
 
-        let gp_opt = gp_idx_opt.map(|i| &self.defenses.0[i]);
-        let gp_base_scheme = gp_opt.map_or(0, |gp| gp.base_scheme);
+        let gp_base_scheme = gp_idx_opt.map_or(0, |i| self.defenses.0[i].base_scheme);
+        let gp_switch_max_hdiff = gp_idx_opt.map(|i| self.defenses.0[i].switch_max_height_diff_cm);
+        let gp_pre_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].pre_switch_enabled);
+        let gp_pre_switch_radius = gp_idx_opt.map_or(0.0, |i| self.defenses.0[i].pre_switch_trigger_radius_m);
+        let gp_scram_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].scram_switch_enabled);
+        let gp_peel_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].peel_switch_enabled);
         let (legacy_coverage, mut local_rule_idx) = if gp_base_scheme == 3 {
             (PnrCoverageKind::Drop, 0xFFFF)
-        } else if let Some(gp) = gp_opt {
+        } else if let Some(gp) = gp_idx_opt.map(|i| &self.defenses.0[i]) {
             let h_def_pos = (0..5)
                 .find(|&dp| {
                     self.state.defense_plans[def_idx].matchups()[dp] as usize == handler_pos_idx
@@ -1147,6 +1438,77 @@ impl SimulationEngine {
             }
             coverage
         };
+        let active_pnr_cov = if gp_base_scheme != 3
+            && in_frontcourt
+            && self.state.screen_ready_ticks[off_idx] == 1
+        {
+            let side = Self::policy_side(def_idx);
+            let has_custom_cov = self.decision_router.has_custom_provider(
+                side,
+                crate::decision::DecisionKind::DefenseScheme,
+            );
+            let mut coverage = active_pnr_cov;
+            if self.decision_router.should_invoke(
+                side,
+                crate::decision::DecisionKind::DefenseScheme,
+            ) {
+                let choices = [
+                    PnrCoverageKind::Drop,
+                    PnrCoverageKind::HighShowAndRecover,
+                    PnrCoverageKind::Blitz,
+                    PnrCoverageKind::Switch,
+                    PnrCoverageKind::Ice,
+                ];
+                let mut dctx = std::collections::BTreeMap::new();
+                dctx.insert("sub_decision".to_string(), "pnr_coverage".to_string());
+                let legal: Vec<crate::decision::LegalAction> = choices
+                    .iter()
+                    .map(|&cov| {
+                        let (id, label, desc) = match cov {
+                            PnrCoverageKind::Drop => ("drop", "Drop", "Big drops to protect paint"),
+                            PnrCoverageKind::HighShowAndRecover => ("high_show_and_recover", "Show & Recover", "Big hedges high then recovers"),
+                            PnrCoverageKind::Blitz => ("blitz", "Blitz", "Trap ball-handler aggressively"),
+                            PnrCoverageKind::Switch => ("switch", "Switch", "Switch screener and handler matchups"),
+                            PnrCoverageKind::Ice => ("ice", "Ice", "Force ball-handler away from screen toward sideline"),
+                        };
+                        crate::decision::LegalAction {
+                            id: id.to_string(),
+                            label: label.to_string(),
+                            description: desc.to_string(),
+                            code_score: Some(if cov == coverage { 1.0 } else { 0.4 }),
+                        }
+                    })
+                    .collect();
+                let mut rng = || 0.5;
+                if let Some(chosen_id) = self.invoke_decision(
+                    def_idx,
+                    crate::decision::DecisionKind::DefenseScheme,
+                    None,
+                    "Choose the pick-and-roll defensive coverage for the active ball screen.",
+                    legal,
+                    dctx,
+                    &mut rng,
+                ) {
+                    if has_custom_cov {
+                        let next_cov = match chosen_id.as_str() {
+                            "drop" => PnrCoverageKind::Drop,
+                            "high_show_and_recover" => PnrCoverageKind::HighShowAndRecover,
+                            "blitz" => PnrCoverageKind::Blitz,
+                            "switch" => PnrCoverageKind::Switch,
+                            "ice" => PnrCoverageKind::Ice,
+                            _ => coverage,
+                        };
+                        if next_cov != coverage {
+                            local_rule_idx = 0xFFFF;
+                            coverage = next_cov;
+                        }
+                    }
+                }
+            }
+            coverage
+        } else {
+            active_pnr_cov
+        };
         if let Some(plan_index) = gp_idx_opt.filter(|_| local_rule_idx != 0xFFFF) {
             let rule_index =
                 pnr_rule_dict_offset(&self.defenses.0, plan_index) + usize::from(local_rule_idx);
@@ -1154,9 +1516,9 @@ impl SimulationEngine {
         }
 
         let protected_targets = self.state.defense_plans[def_idx].protect_targets();
-        let is_protected = |roster_idx, snapshot: &CompiledPlayerSnapshot| {
+        let is_protected = |defenses: &[CompiledDefenseGameplan], roster_idx, snapshot: &CompiledPlayerSnapshot| {
             protected_targets.as_slice().contains(&roster_idx)
-                || gp_opt.is_some_and(|plan| is_protected_defender(plan, snapshot))
+                || gp_idx_opt.is_some_and(|i| is_protected_defender(&defenses[i], snapshot))
         };
         // 教练手动对位锁：涉及被锁定防守人或被锁定进攻人的任何换防一律跳过
         let [locked_defender, locked_attacker] =
@@ -1185,27 +1547,6 @@ impl SimulationEngine {
         };
 
         let tick = self.state.sim_tick;
-        let policies = &self.policies;
-        let rejection = &mut self.first_policy_rejection;
-        let allow_switch = |rejection: &mut _, cue, a: usize, b: usize, matchups| {
-            let observation = execution_hooks::SwitchObservation {
-                team,
-                cue,
-                defender_slots: [a as u8, b as u8],
-                matchups,
-            };
-            let proposed = execution_hooks::decide_without_rng(
-                policies.at::<execution_hooks::SwitchAssignment>(team.side),
-                &observation,
-                &[false, true],
-                &(),
-                |_| Some(true),
-                |_| true,
-            );
-            Self::accept_policy_at::<execution_hooks::SwitchAssignment>(
-                rejection, tick, def_idx, proposed,
-            ) == Some(true)
-        };
         // One-shot PnR / off-ball screen defensive switch (never oscillates tick-to-tick)
         if in_frontcourt
             && gp_base_scheme != 3
@@ -1229,8 +1570,8 @@ impl SimulationEngine {
                             let sr = self.state.team_states[off_idx].active_lineup_slots[scr_pos];
                             let h_diff_ok = if gp_base_scheme == 1 {
                                 true
-                            } else if let (Some(gp), true, true) =
-                                (gp_opt, tr != ROSTER_IDX_NONE, sr != ROSTER_IDX_NONE)
+                            } else if let (Some(max_hdiff), true, true) =
+                                (gp_switch_max_hdiff, tr != ROSTER_IDX_NONE, sr != ROSTER_IDX_NONE)
                             {
                                 let t_snap = &self.teams[off_idx].players
                                     [(tr as usize).saturating_sub(off_idx * 15)];
@@ -1239,10 +1580,10 @@ impl SimulationEngine {
                                 let ds_snap = &self.teams[def_idx].players
                                     [(dsr as usize).saturating_sub(def_idx * 15)];
                                 (t_snap.physical.height_cm - ds_snap.physical.height_cm).abs()
-                                    <= gp.switch_max_height_diff_cm
+                                    <= max_hdiff
                                     && (dh_snap.physical.height_cm - ds_snap.physical.height_cm)
                                         .abs()
-                                        <= gp.switch_max_height_diff_cm + 6.0
+                                        <= max_hdiff + 6.0
                             } else {
                                 false
                             };
@@ -1254,8 +1595,9 @@ impl SimulationEngine {
                                     dh,
                                     ds,
                                 )
-                                && allow_switch(
-                                    rejection,
+                                && self.decide_switch_assignment(
+                                    def_idx,
+                                    team,
                                     execution_hooks::SwitchCue::ScreenContact,
                                     dh,
                                     ds,
@@ -1316,21 +1658,79 @@ impl SimulationEngine {
         }
 
         let proposed = execution_hooks::decide_without_rng(
-            policies.at::<execution_hooks::LowMan>(team.side),
+            self.policies.at::<execution_hooks::LowMan>(team.side),
             &team,
             &low_man_choices[..low_man_count],
             &low_man_def_pos,
             |slot| Some(slot.map(|s| s as u8)),
             |value| low_man_choices[..low_man_count].contains(value),
         );
-        let low_man_def_pos =
-            Self::accept_policy_at::<execution_hooks::LowMan>(rejection, tick, def_idx, proposed)
-                .flatten()
-                .map(usize::from);
+        let mut low_man_def_pos = Self::accept_policy_at::<execution_hooks::LowMan>(
+            &mut self.first_policy_rejection,
+            tick,
+            def_idx,
+            proposed,
+        )
+        .flatten()
+        .map(usize::from);
+        if in_frontcourt
+            && low_man_count > 1
+            && (self.state.possession_tick <= 2
+                || self.state.screen_ready_ticks[off_idx] == 1
+                || self.state.sim_tick % 10 == 0)
+        {
+            let side = Self::policy_side(def_idx);
+            let has_custom_lm = self.decision_router.has_custom_provider(
+                side,
+                crate::decision::DecisionKind::DefensiveDecision,
+            );
+            if self.decision_router.should_invoke(
+                side,
+                crate::decision::DecisionKind::DefensiveDecision,
+            ) {
+                let mut dctx = std::collections::BTreeMap::new();
+                dctx.insert("sub_decision".to_string(), "low_man_assignment".to_string());
+                let mut legal = Vec::with_capacity(low_man_count);
+                for &opt in &low_man_choices[..low_man_count] {
+                    let (id, label) = match opt {
+                        Some(s) => (format!("low_man_slot_{s}"), format!("Low Man Slot {s}")),
+                        None => ("no_low_man".to_string(), "No Low Man".to_string()),
+                    };
+                    legal.push(crate::decision::LegalAction {
+                        id,
+                        label,
+                        description: "Designate weak-side low-man help defender".to_string(),
+                        code_score: Some(if opt.map(usize::from) == low_man_def_pos { 1.0 } else { 0.4 }),
+                    });
+                }
+                let mut rng = || 0.5;
+                if let Some(chosen_id) = self.invoke_decision(
+                    def_idx,
+                    crate::decision::DecisionKind::DefensiveDecision,
+                    None,
+                    "Choose the weak-side low-man help defender.",
+                    legal,
+                    dctx,
+                    &mut rng,
+                ) {
+                    if has_custom_lm {
+                        if chosen_id == "no_low_man" {
+                            low_man_def_pos = None;
+                        } else if let Some(rest) = chosen_id.strip_prefix("low_man_slot_") {
+                            if let Ok(s) = rest.parse::<u8>() {
+                                if low_man_choices[..low_man_count].contains(&Some(s)) {
+                                    low_man_def_pos = Some(usize::from(s));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Dynamic Pre-Switch, Scram-Switch, and Peel-Switch (§5.3)
         if in_frontcourt && gp_base_scheme != 3 {
-            if let Some(gp) = gp_opt {
-                if gp.pre_switch_enabled
+            if gp_idx_opt.is_some() {
+                if gp_pre_switch
                     && self.state.screen_ready_ticks[off_idx] == 0
                     && self.state.play_screen_contact_ds[off_idx] == 0
                 {
@@ -1339,7 +1739,7 @@ impl SimulationEngine {
                             off_xy[scr_p].0 - off_xy[tgt_p].0,
                             off_xy[scr_p].1 - off_xy[tgt_p].1,
                         );
-                        if d_scr_h <= gp.pre_switch_trigger_radius_m && d_scr_h > 1.25 {
+                        if d_scr_h <= gp_pre_switch_radius && d_scr_h > 1.25 {
                             let dh_opt = (0..5).find(|&dp| {
                                 self.state.defense_plans[def_idx].matchups()[dp] as usize == tgt_p
                             });
@@ -1354,7 +1754,7 @@ impl SimulationEngine {
                                         [(dhr as usize).saturating_sub(def_idx * 15)];
                                     let ds_snap = &self.teams[def_idx].players
                                         [(dsr as usize).saturating_sub(def_idx * 15)];
-                                    if is_protected(dhr, dh_snap) || is_protected(dsr, ds_snap) {
+                                    if is_protected(&self.defenses.0, dhr, dh_snap) || is_protected(&self.defenses.0, dsr, ds_snap) {
                                         let mut alt_dp = None;
                                         let mut alt_d = 99.0_f64;
                                         for cand_dp in 0..5 {
@@ -1378,7 +1778,7 @@ impl SimulationEngine {
                                             {
                                                 let cs = &self.teams[def_idx].players
                                                     [(cr as usize).saturating_sub(def_idx * 15)];
-                                                if !is_protected(cr, cs) {
+                                                if !is_protected(&self.defenses.0, cr, cs) {
                                                     let d_to_s = libm::hypot(
                                                         def_xy[cand_dp].0 - off_xy[scr_p].0,
                                                         def_xy[cand_dp].1 - off_xy[scr_p].1,
@@ -1390,18 +1790,24 @@ impl SimulationEngine {
                                                 }
                                             }
                                         }
-                                        if let Some(adp) = alt_dp.filter(|&adp| {
-                                            let from =
-                                                if is_protected(dsr, ds_snap) { ds } else { dh };
-                                            allow_switch(
-                                                rejection,
+                                        let ds_prot = is_protected(&self.defenses.0, dsr, ds_snap);
+                                        let adp_allowed = if let Some(adp) = alt_dp {
+                                            let from = if ds_prot { ds } else { dh };
+                                            let matchups_snap = self.state.defense_plans[def_idx].matchups();
+                                            self.decide_switch_assignment(
+                                                def_idx,
+                                                team,
                                                 execution_hooks::SwitchCue::PreSwitch,
                                                 from,
                                                 adp,
-                                                self.state.defense_plans[def_idx].matchups(),
+                                                matchups_snap,
                                             )
-                                        }) {
-                                            if is_protected(dsr, ds_snap) {
+                                            .then_some(adp)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(adp) = adp_allowed {
+                                            if ds_prot {
                                                 self.state.defense_plans[def_idx]
                                                     .matchups_mut()
                                                     .swap(ds, adp);
@@ -1420,7 +1826,7 @@ impl SimulationEngine {
                         }
                     }
                 }
-                if gp.scram_switch_enabled {
+                if gp_scram_switch {
                     let mut mismatch_dp = None;
                     for dp in 0..5 {
                         let opp_p =
@@ -1467,8 +1873,9 @@ impl SimulationEngine {
                                         mdp,
                                         bdp,
                                     )
-                                    && allow_switch(
-                                        rejection,
+                                    && self.decide_switch_assignment(
+                                        def_idx,
+                                        team,
                                         execution_hooks::SwitchCue::Scram,
                                         mdp,
                                         bdp,
@@ -1486,7 +1893,7 @@ impl SimulationEngine {
                         }
                     }
                 }
-                if gp.peel_switch_enabled && handler_is_driving {
+                if gp_peel_switch && handler_is_driving {
                     if let (Some(h_def_pos), Some(lm)) = (
                         (0..5).find(|&dp| {
                             self.state.defense_plans[def_idx].matchups()[dp] as usize
@@ -1511,8 +1918,9 @@ impl SimulationEngine {
                                 h_def_pos,
                                 lm,
                             )
-                            && allow_switch(
-                                rejection,
+                            && self.decide_switch_assignment(
+                                def_idx,
+                                team,
                                 execution_hooks::SwitchCue::Peel,
                                 h_def_pos,
                                 lm,
@@ -1882,6 +2290,7 @@ impl SimulationEngine {
             attack_dir,
             rim_xy,
             coordination,
+            jump_lane_override,
         } = ctx;
         let mut debug_flags = 0u8;
         let on_ball_def_xy = coordination.on_ball_def_xy;
@@ -1958,8 +2367,9 @@ impl SimulationEngine {
                             let op = &self.state.players[usize::from(opp_r)];
                             libm::hypot(op.x_m - rim_xy.0, op.y_m - rim_xy.1) < 2.2
                         };
-                        let willing_to_jump = (is_receiver_matchup && steal_attr >= 68)
+                        let heuristic_jump = (is_receiver_matchup && steal_attr >= 68)
                             || (!rim_cutter_threat && steal_attr >= 73 && perim_attr >= 70);
+                        let willing_to_jump = jump_lane_override.unwrap_or(heuristic_jump);
                         if willing_to_jump {
                             let duration_s = f64::from(pass.total_flight_ticks.max(1)) * 0.1;
                             let cur_frac = (f64::from(pass.ticks_elapsed)

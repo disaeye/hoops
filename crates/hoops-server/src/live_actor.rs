@@ -681,16 +681,20 @@ impl LiveTrace {
 
 impl LiveActor {
     async fn run(mut self) -> Option<BatchResultRecord> {
+        const LIVE_SIM_TICK_MS: u64 = 100;
+        const LIVE_LEAD_BUFFER_TICKS: u64 = 60;
         let clock = Arc::clone(&self.clock);
-        // Keep production pacing on Tokio's monotonic interval. Only the explicit
-        // test clock uses a manually advanced deadline for stepping.
-        let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
-        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 10 Hz is simulation time (dt = 0.1s), NOT a rigid wall-clock interval.
+        // In production, advance freely up to a lead-buffer watermark ahead of playback
+        // so fast ticks immediately build buffer and slow decision-model ticks never waste
+        // wall-clock sleep or drop ticks via MissedTickBehavior::Skip.
         #[cfg(any(test, feature = "test-clock"))]
         let manual_pacing = clock.manual_pacing();
         #[cfg(not(any(test, feature = "test-clock")))]
         let manual_pacing = false;
         let mut next_manual_tick = clock.now_ms();
+        let mut sim_origin_wall_ms = clock.now_ms();
+        let mut sim_origin_tick = u64::from(self.engine.state.sim_tick);
 
         loop {
             let playback_running = self.paused_at_wall_ms.is_none();
@@ -793,7 +797,8 @@ impl LiveActor {
                         Some(ActorControlMsg::SetPlaybackPaused { paused, reply }) => {
                             let result = self.set_playback_paused(paused);
                             if result.is_ok() && !paused && !playback_running {
-                                tick_interval.reset();
+                                sim_origin_wall_ms = clock.now_ms();
+                                sim_origin_tick = u64::from(self.engine.state.sim_tick);
                                 next_manual_tick = clock.now_ms().saturating_add(100);
                             }
                             let _ = reply.send(result);
@@ -817,24 +822,51 @@ impl LiveActor {
                 // (2b) ServiceTimer expiration (PostWhistle Confirm/Close or DeadTimeDwell wake)
                 _ = timer_sleep, if playback_running => {
                     let lease_lost = self.handle_service_timer_expired().await;
+                    sim_origin_wall_ms = clock.now_ms();
+                    sim_origin_tick = u64::from(self.engine.state.sim_tick);
                     if lease_lost || self.finished {
                         break;
                     }
                 }
 
-                // (3) 10 Hz simulation step timer (paused during WindowClose / GrantConfirm / DeadTimeDwell)
+                // (3) Simulation-time credit scheduler (10 Hz = sim time, decoupled from wall-clock)
                 _ = async {
                     if manual_pacing {
                         clock.sleep_until(next_manual_tick).await;
                     } else {
-                        tick_interval.tick().await;
+                        let pace = u64::from(self.pace_multiplier.clamp(1, 5));
+                        let lead_ticks = (LIVE_LEAD_BUFFER_TICKS * pace).min(120);
+                        let now_ms = clock.now_ms();
+                        let elapsed_wall_ms = now_ms.saturating_sub(sim_origin_wall_ms);
+                        let allowed_sim_tick = sim_origin_tick
+                            .saturating_add(elapsed_wall_ms.saturating_mul(pace) / LIVE_SIM_TICK_MS)
+                            .saturating_add(lead_ticks);
+                        let current_sim_tick = u64::from(self.engine.state.sim_tick);
+                        if current_sim_tick < allowed_sim_tick {
+                            tokio::task::yield_now().await;
+                        } else {
+                            let ticks_from_origin = current_sim_tick
+                                .saturating_sub(sim_origin_tick)
+                                .saturating_sub(lead_ticks)
+                                .saturating_add(1);
+                            let target_wall_ms = sim_origin_wall_ms.saturating_add(
+                                ticks_from_origin.saturating_mul(LIVE_SIM_TICK_MS) / pace,
+                            );
+                            let wait_ms = target_wall_ms.saturating_sub(now_ms).max(5);
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        }
                     }
                 }, if playback_running && !self.finished && self.service_timer.kind == ServiceTimerKind::None as u8 => {
                     if manual_pacing {
                         let elapsed = clock.now_ms().saturating_sub(next_manual_tick);
                         next_manual_tick = next_manual_tick.saturating_add((elapsed / 100 + 1).saturating_mul(100));
                     }
-                    let lease_lost = self.handle_step_batch().await;
+                    let step_limit = if manual_pacing {
+                        self.pace_multiplier.clamp(1, 5)
+                    } else {
+                        1
+                    };
+                    let lease_lost = self.handle_step_batch(step_limit, manual_pacing).await;
                     if lease_lost || self.finished {
                         break;
                     }
@@ -1346,10 +1378,15 @@ impl LiveActor {
         self.broadcast_window();
 
         // Advance Stage 8 completion step after closing window
-        self.handle_step_batch().await
+        #[cfg(any(test, feature = "test-clock"))]
+        let manual_pacing = self.clock.manual_pacing();
+        #[cfg(not(any(test, feature = "test-clock")))]
+        let manual_pacing = false;
+        self.handle_step_batch(self.pace_multiplier.clamp(1, 5), manual_pacing)
+            .await
     }
 
-    async fn handle_step_batch(&mut self) -> bool {
+    async fn handle_step_batch(&mut self, target_steps: u8, enable_deadtime_dwell: bool) -> bool {
         if self.finished {
             return false;
         }
@@ -1359,7 +1396,7 @@ impl LiveActor {
         let mut steps_taken = 0u8;
         let mut new_timer = ServiceTimerState::default();
 
-        let target_steps = self.pace_multiplier.clamp(1, 5);
+        let target_steps = target_steps.clamp(1, 5);
         for _ in 0..target_steps {
             let st = self.engine.step(&mut sink);
             steps_taken += 1;
@@ -1409,7 +1446,10 @@ impl LiveActor {
                     return true;
                 }
                 StepStatus::TickCompleted { .. } => {
-                    // Flush-on-DeadTime if 0x17 DeadTime emitted this tick
+                    // Flush-on-DeadTime only for manual test clocks; in production
+                    // keep pre-computing frames during ordinary dead time so slow
+                    // decision models refill the lead buffer without stalling.
+                    if enable_deadtime_dwell {
                     if let Some(dt_ds) = sink.events.iter().rev().find_map(|e| {
                         if e.tick == self.engine.last_public_frame.tick {
                             if let hoops_core::GameRecordEventPayload::DeadTime {
@@ -1435,6 +1475,7 @@ impl LiveActor {
                             paused_open_remaining_ms: 0,
                         };
                         break;
+                    }
                     }
                 }
             }

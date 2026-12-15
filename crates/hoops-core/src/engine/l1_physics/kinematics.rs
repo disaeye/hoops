@@ -302,6 +302,15 @@ impl SimulationEngine {
             strict_offball,
             initial_active_cutter_count,
         } = ctx;
+        let jump_lane_overrides = self.decide_jump_passing_lane_batch(
+            def_idx,
+            in_frontcourt,
+            full_press,
+            handler_pos_idx,
+            handler_is_driving,
+            rim_xy,
+            coordination,
+        );
         let pb_opt = pb_index.map(|i| &self.playbooks[i]);
         let phase_storage = self.active_play_phase(off_idx);
         let phase_opt = phase_storage.as_ref();
@@ -549,6 +558,7 @@ impl SimulationEngine {
                     planned_off_xy[p_pos] = (tx, ty);
                     (tx, ty, act_ov, spd_scale, false)
                 } else {
+                    let jump_lane_override = jump_lane_overrides[p_pos];
                     let debug_flags = std::cell::Cell::new(0);
                     let legacy_target = || {
                         let target =
@@ -567,6 +577,7 @@ impl SimulationEngine {
                                 attack_dir,
                                 rim_xy,
                                 coordination,
+                                jump_lane_override,
                             });
                         debug_flags.set(target.debug_flags);
                         (

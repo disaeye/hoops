@@ -556,8 +556,54 @@ impl SimulationEngine {
                         |_| Some(true),
                         |_| true,
                     );
-                    self.accept_policy::<execution_hooks::InboundRelease>(team_idx, proposed)
-                        == Some(true)
+                    let mut allow_rel = self
+                        .accept_policy::<execution_hooks::InboundRelease>(team_idx, proposed)
+                        == Some(true);
+                    if allow_rel {
+                        let side = Self::policy_side(team_idx);
+                        let has_custom_inb = self.decision_router.has_custom_provider_for_actor(
+                            side,
+                            Some(inb_r),
+                            crate::decision::DecisionKind::OnBallDecision,
+                        );
+                        if self.decision_router.should_invoke_for_actor(
+                            side,
+                            Some(inb_r),
+                            crate::decision::DecisionKind::OnBallDecision,
+                        ) {
+                            let mut dctx = std::collections::BTreeMap::new();
+                            dctx.insert("sub_decision".to_string(), "inbound_release".to_string());
+                            let legal = vec![
+                                crate::decision::LegalAction {
+                                    id: "release_inbound".to_string(),
+                                    label: "Release Inbound Pass".to_string(),
+                                    description: "Throw the inbound pass to the selected receiver now".to_string(),
+                                    code_score: Some(1.0),
+                                },
+                                crate::decision::LegalAction {
+                                    id: "hold_inbound".to_string(),
+                                    label: "Hold Inbound".to_string(),
+                                    description: "Hold the ball briefly to wait for better separation".to_string(),
+                                    code_score: Some(0.3),
+                                },
+                            ];
+                            let mut rng = || 0.5;
+                            if let Some(chosen_id) = self.invoke_decision(
+                                team_idx,
+                                crate::decision::DecisionKind::OnBallDecision,
+                                Some(inb_r),
+                                "Decide whether to release the inbound pass now or hold briefly.",
+                                legal,
+                                dctx,
+                                &mut rng,
+                            ) {
+                                if has_custom_inb {
+                                    allow_rel = chosen_id == "release_inbound";
+                                }
+                            }
+                        }
+                    }
+                    allow_rel
                 });
             if release {
                 if inb_r != ROSTER_IDX_NONE {

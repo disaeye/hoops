@@ -168,24 +168,74 @@ impl SimulationEngine {
         );
         let read = self.intent.switch_iso[off_idx];
         let switch_iso_active = if read.ticks_left > 0 && read.guard == Some(nearest_def_r) {
-            let observation = execution_hooks::SwitchReadObservation {
-                player: self.player_policy_observation(off_idx, owner_r),
-                ticks_left: read.ticks_left,
-                small_vs_big: read.small_vs_big,
-            };
-            let proposed = execution_hooks::decide_without_rng(
-                self.policies.at_player::<execution_hooks::OnBallRead>(
-                    observation.player,
-                    self.player_policy_slot(observation.player.roster),
-                ),
-                &observation,
-                &[false, true],
-                &(),
-                |_| Some(true),
-                |_| true,
+            let side = Self::policy_side(off_idx);
+            let has_custom_read = self.decision_router.has_custom_provider_for_actor(
+                side,
+                Some(owner_r),
+                crate::decision::DecisionKind::OnBallDecision,
             );
-            self.accept_policy::<execution_hooks::OnBallRead>(off_idx, proposed)
-                .unwrap_or(false)
+            let mut router_override = None;
+            if self.decision_router.should_invoke_for_actor(
+                side,
+                Some(owner_r),
+                crate::decision::DecisionKind::OnBallDecision,
+            ) {
+                let mut ctx = std::collections::BTreeMap::new();
+                ctx.insert("sub_decision".to_string(), "switch_iso_read".to_string());
+                ctx.insert("ticks_left".to_string(), read.ticks_left.to_string());
+                ctx.insert("small_vs_big".to_string(), read.small_vs_big.to_string());
+                let legal = vec![
+                    crate::decision::LegalAction {
+                        id: "attack_mismatch".to_string(),
+                        label: "Attack Mismatch".to_string(),
+                        description: "Exploit the switch mismatch in isolation".to_string(),
+                        code_score: Some(1.0),
+                    },
+                    crate::decision::LegalAction {
+                        id: "stay_in_set".to_string(),
+                        label: "Stay In Set".to_string(),
+                        description: "Keep running the called play instead of hunting the switch"
+                            .to_string(),
+                        code_score: Some(0.35),
+                    },
+                ];
+                let mut rng = || 0.5;
+                if let Some(chosen_id) = self.invoke_decision(
+                    off_idx,
+                    crate::decision::DecisionKind::OnBallDecision,
+                    Some(owner_r),
+                    "Decide whether to attack the switch mismatch or stay in the offensive set.",
+                    legal,
+                    ctx,
+                    &mut rng,
+                ) {
+                    if has_custom_read {
+                        router_override = Some(chosen_id == "attack_mismatch");
+                    }
+                }
+            }
+            if let Some(v) = router_override {
+                v
+            } else {
+                let observation = execution_hooks::SwitchReadObservation {
+                    player: self.player_policy_observation(off_idx, owner_r),
+                    ticks_left: read.ticks_left,
+                    small_vs_big: read.small_vs_big,
+                };
+                let proposed = execution_hooks::decide_without_rng(
+                    self.policies.at_player::<execution_hooks::OnBallRead>(
+                        observation.player,
+                        self.player_policy_slot(observation.player.roster),
+                    ),
+                    &observation,
+                    &[false, true],
+                    &(),
+                    |_| Some(true),
+                    |_| true,
+                );
+                self.accept_policy::<execution_hooks::OnBallRead>(off_idx, proposed)
+                    .unwrap_or(false)
+            }
         } else {
             false
         };
@@ -1388,10 +1438,74 @@ impl SimulationEngine {
             },
             |kind| options.contains(kind),
         );
-        let Some(kind) = self.accept_policy::<execution_hooks::PassStyle>(ctx.off_idx, proposed)
+        let Some(mut kind) = self.accept_policy::<execution_hooks::PassStyle>(ctx.off_idx, proposed)
         else {
             return Ok(());
         };
+        {
+            let side = Self::policy_side(ctx.off_idx);
+            let has_custom_pass = self.decision_router.has_custom_provider_for_actor(
+                side,
+                Some(ctx.owner_r),
+                crate::decision::DecisionKind::OnBallDecision,
+            );
+            if options.len() > 1
+                && self.decision_router.should_invoke_for_actor(
+                    side,
+                    Some(ctx.owner_r),
+                    crate::decision::DecisionKind::OnBallDecision,
+                )
+            {
+                let mut dctx = std::collections::BTreeMap::new();
+                dctx.insert("sub_decision".to_string(), "pass_style".to_string());
+                dctx.insert("pass_dist_m".to_string(), format!("{dist:.2}"));
+                dctx.insert("lane_clearance_m".to_string(), format!("{best_lane_d:.2}"));
+                dctx.insert("in_backcourt".to_string(), ctx.in_backcourt_phase.to_string());
+                let legal: Vec<crate::decision::LegalAction> = options
+                    .iter()
+                    .map(|&opt| {
+                        let (id, label, desc) = match opt {
+                            PassKind::Chest => ("chest", "Chest Pass", "Fast direct chest pass"),
+                            PassKind::Bounce => ("bounce", "Bounce Pass", "Low bounce pass under defender arms"),
+                            PassKind::Lob => ("lob", "Lob Pass", "High-arc lob pass over the defense"),
+                            PassKind::Handoff => ("handoff", "Handoff", "Close dribble handoff"),
+                            PassKind::Outlet => ("outlet", "Outlet Pass", "Long transition outlet pass"),
+                            PassKind::Reserved => ("chest", "Chest Pass", "Fast direct chest pass"),
+                        };
+                        crate::decision::LegalAction {
+                            id: id.to_string(),
+                            label: label.to_string(),
+                            description: desc.to_string(),
+                            code_score: Some(if opt == kind { 1.0 } else { 0.4 }),
+                        }
+                    })
+                    .collect();
+                let mut rng = || 0.5;
+                if let Some(chosen_id) = self.invoke_decision(
+                    ctx.off_idx,
+                    crate::decision::DecisionKind::OnBallDecision,
+                    Some(ctx.owner_r),
+                    "Choose the pass trajectory/style for this pass.",
+                    legal,
+                    dctx,
+                    &mut rng,
+                ) {
+                    if has_custom_pass {
+                        let mapped = match chosen_id.as_str() {
+                            "chest" => Some(PassKind::Chest),
+                            "bounce" => Some(PassKind::Bounce),
+                            "lob" => Some(PassKind::Lob),
+                            "handoff" => Some(PassKind::Handoff),
+                            "outlet" => Some(PassKind::Outlet),
+                            _ => None,
+                        };
+                        if let Some(k) = mapped.filter(|k| options.contains(k)) {
+                            kind = k;
+                        }
+                    }
+                }
+            }
+        }
         let pass_kind_u8 = kind as u8;
         // The physics draw remains after a successful legal pass choice;
         // a rejected pass style must not spend the StealRoll budget.
@@ -1484,10 +1598,66 @@ impl SimulationEngine {
                     |slot| *slot,
                     |slot| eligible.contains(slot),
                 );
-                if let Some(rot_dp) = self
+                let mut chosen_rot_dp = self
                     .accept_policy::<execution_hooks::XOut>(ctx.def_idx, proposed)
-                    .map(usize::from)
-                {
+                    .map(usize::from);
+                if !eligible.is_empty() {
+                    let def_side = Self::policy_side(ctx.def_idx);
+                    let has_custom_xout = self.decision_router.has_custom_provider(
+                        def_side,
+                        crate::decision::DecisionKind::DefensiveDecision,
+                    );
+                    if self.decision_router.should_invoke(
+                        def_side,
+                        crate::decision::DecisionKind::DefensiveDecision,
+                    ) {
+                        let mut dctx = std::collections::BTreeMap::new();
+                        dctx.insert("sub_decision".to_string(), "xout_rotation".to_string());
+                        let mut legal = Vec::with_capacity(eligible.len() + 1);
+                        for &dp in eligible {
+                            legal.push(crate::decision::LegalAction {
+                                id: format!("rotate_slot_{dp}"),
+                                label: format!("X-Out Rotate Slot {dp}"),
+                                description: "Rotate weak-side defender to cover corner/wing shooter"
+                                    .to_string(),
+                                code_score: Some(if Some(usize::from(dp)) == chosen_rot_dp {
+                                    1.0
+                                } else {
+                                    0.45
+                                }),
+                            });
+                        }
+                        legal.push(crate::decision::LegalAction {
+                            id: "no_xout".to_string(),
+                            label: "Hold Assignments".to_string(),
+                            description: "Do not trigger X-Out rotation on this pass".to_string(),
+                            code_score: Some(if chosen_rot_dp.is_none() { 1.0 } else { 0.25 }),
+                        });
+                        let mut rng = || 0.5;
+                        if let Some(chosen_id) = self.invoke_decision(
+                            ctx.def_idx,
+                            crate::decision::DecisionKind::DefensiveDecision,
+                            None,
+                            "Choose which weak-side defender executes the X-Out rotation on the kickout pass.",
+                            legal,
+                            dctx,
+                            &mut rng,
+                        ) {
+                            if has_custom_xout {
+                                if chosen_id == "no_xout" {
+                                    chosen_rot_dp = None;
+                                } else if let Some(rest) = chosen_id.strip_prefix("rotate_slot_") {
+                                    if let Ok(dp) = rest.parse::<u8>() {
+                                        if eligible.contains(&dp) {
+                                            chosen_rot_dp = Some(usize::from(dp));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(rot_dp) = chosen_rot_dp {
                     self.transient_debug_flags[ctx.def_idx * 5 + rot_dp] |= 1 << 4;
                     self.state.xout_rotator_slot[ctx.def_idx] =
                         CourtSlot::from_team_pos(ctx.def_idx, rot_dp);
@@ -1767,5 +1937,75 @@ impl SimulationEngine {
             trigger_kind: 3,
             new_shot_clock_ds: encode_shot_clock_opt(self.state.shot_clock_ds),
         });
+    }
+}
+
+impl SimulationEngine {
+    pub(in crate::engine) fn decide_crash_offensive_glass(
+        &mut self,
+        off_idx: usize,
+        crash: &mut [bool; 5],
+    ) {
+        let side = Self::policy_side(off_idx);
+        let has_custom_crash = self.decision_router.has_custom_provider(
+            side,
+            crate::decision::DecisionKind::OffBallDecision,
+        );
+        if !self.decision_router.should_invoke(
+            side,
+            crate::decision::DecisionKind::OffBallDecision,
+        ) {
+            return;
+        }
+        let mut dctx = std::collections::BTreeMap::new();
+        dctx.insert("sub_decision".to_string(), "crash_offensive_glass".to_string());
+        let legal = vec![
+            crate::decision::LegalAction {
+                id: "balanced_crash".to_string(),
+                label: "Balanced Glass".to_string(),
+                description: "Use standard offensive glass crash assignments".to_string(),
+                code_score: Some(1.0),
+            },
+            crate::decision::LegalAction {
+                id: "crash_aggressive".to_string(),
+                label: "Crash Aggressively".to_string(),
+                description: "Send up to 3 players to crash the offensive glass (risks transition defense)".to_string(),
+                code_score: Some(0.5),
+            },
+            crate::decision::LegalAction {
+                id: "get_back_transition".to_string(),
+                label: "Get Back on D".to_string(),
+                description: "Prioritize transition defense over offensive rebounds".to_string(),
+                code_score: Some(0.5),
+            },
+        ];
+        let mut rng = || 0.5;
+        if let Some(chosen_id) = self.invoke_decision(
+            off_idx,
+            crate::decision::DecisionKind::OffBallDecision,
+            None,
+            "A shot is in the air. Decide offensive rebounding crash posture vs transition defense.",
+            legal,
+            dctx,
+            &mut rng,
+        ) {
+            if has_custom_crash {
+                match chosen_id.as_str() {
+                    "crash_aggressive" => {
+                        let mut count = crash.iter().filter(|&&c| c).count();
+                        for c in crash.iter_mut() {
+                            if !*c && count < 3 {
+                                *c = true;
+                                count += 1;
+                            }
+                        }
+                    }
+                    "get_back_transition" => {
+                        *crash = [false; 5];
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

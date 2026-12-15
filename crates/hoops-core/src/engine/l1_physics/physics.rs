@@ -1288,9 +1288,14 @@ impl SimulationEngine {
                         .all(|(&assigned, r)| !assigned || r.is_some())
             },
         );
-        let crash = self
+        let mut crash = self
             .accept_policy::<execution_hooks::CrashAssignments>(off_idx, proposed)
             .unwrap_or(default_crash);
+        if (during_shot_flight && self.state.shot_stage_ticks <= 1)
+            || (!during_shot_flight && self.state.scramble_ticks <= 1)
+        {
+            self.decide_crash_offensive_glass(off_idx, &mut crash);
+        }
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
         let mut actor_count = 0usize;

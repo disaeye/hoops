@@ -46,7 +46,7 @@ const state = {
   refreshing: false, controllingPlayback: false, loadingArchive: false, archiveTask: null,
   archived: false, archiveEnd: 0, header: null, frames: [], previewFrame: null, debugFrames: null,
   liveFollow: true, paused: true, livePaused: false, freezeTick: null, playhead: 0,
-  livePace: 1, replaySpeed: 1, bufferTargetTicks: 12, buffering: false,
+  livePace: 1, replaySpeed: 1, bufferTargetTicks: 25, buffering: false,
   simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
   lastDrawnIdx: -1, lastRafMs: 0,
   activeChallenge: null, clientReqSeq: 0, latestEvents: [], afterEventSeq: 0, pollTimer: null,
@@ -311,7 +311,7 @@ function updatePlaybackControls(live, busy, reviewing, frozen) {
   $('replay-speed').disabled = busy || !anyFrames;
   $('buffer-mode').disabled = busy || state.archived;
   const liveTail = $('btn-live-tail');
-  const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(20, state.bufferTargetTicks + 15);
+  const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(85, state.bufferTargetTicks + 55);
   liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow && !behindLive));
   liveTail.textContent = state.ready ? '回到实时' : '重新连接';
   liveTail.disabled = busy || (!state.ready && (Boolean(state.ws) || state.transportMode === 'http'));
@@ -515,6 +515,14 @@ function stepRaf(now) {
           const lead = Math.max(1, state.livePace * 0.45);
           if (avail > 28) drawAt(Math.max(0, last - Math.ceil(lead)));
           else rate = state.livePace * 10 * Math.max(0.65, Math.min(1.45, 1 + (avail - lead) * 0.12));
+        } else if (state.liveFollow && !state.livePaused && targetBuf > 0) {
+          // Elastic low-watermark time-scale: smoothly ease speed instead of hard freezing
+          // when slow decision-model ticks briefly narrow the buffer.
+          const lowMark = Math.max(4, targetBuf * 0.45);
+          if (avail < lowMark) {
+            const ratio = Math.max(0, avail / lowMark);
+            rate *= 0.78 + 0.22 * ratio;
+          }
         }
         state.playhead = Math.min(last, state.playhead + elapsed * rate);
         if (state.livePaused && state.playhead >= last) {
