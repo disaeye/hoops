@@ -1184,6 +1184,42 @@ impl SimulationEngine {
                             {
                                 v += 0.36;
                             }
+                            // Unproductive perimeter pass-chain damping: penalize lateral
+                            // perimeter-to-perimeter passes that create neither an open look
+                            // nor paint/cutter/play advantage, escalating on back-to-back chains.
+                            let is_play_or_cut_pass = target_act
+                                .is_some_and(|ta| ta.0 == 3 || ta.0 == 4)
+                                || (target_r != ROSTER_IDX_NONE
+                                    && matches!(
+                                        self.state.players[target_r as usize].offball_cut_kind,
+                                        1 | 2 | 4 | 5
+                                    ))
+                                || active_phase.is_some_and(|ph| {
+                                    ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted
+                                        && target_role_idx == (ph.exit_target_role as usize).min(4)
+                                })
+                                || handler_act.is_some_and(|ha| {
+                                    ha.0 == 5 && (ha.3 as usize).min(4) == target_role_idx
+                                });
+                            if !in_transition
+                                && !is_play_or_cut_pass
+                                && ctx.dist_rim > 5.8
+                                && target_dist_rim > 5.8
+                                && target_c >= 0.22
+                                && target_c >= ctx.c_geom - 0.08
+                            {
+                                let chain_pen =
+                                    if ctx.last_passer_opt.is_some() && ctx.pass_age <= 30 {
+                                        if ctx.sc_ds <= 120 {
+                                            -0.46
+                                        } else {
+                                            -0.34
+                                        }
+                                    } else {
+                                        -0.14
+                                    };
+                                v += chain_pen;
+                            }
                             // Drive-and-kick / Post kick-out to open 3PT shooter
                             let target_is_three =
                                 self.geom
