@@ -2489,7 +2489,6 @@ fn epv_shot_input_builders_distinguish_handler_drive_finish_and_projected_catch(
     );
 }
 
-
 #[test]
 fn phase_i_dynamic_contest_kinematics_distinguishes_five_defender_states() {
     use hoops_core::resolve::assess_defender_contest_kinematics;
@@ -2498,7 +2497,8 @@ fn phase_i_dynamic_contest_kinematics_distinguishes_five_defender_states() {
     let defender = (6.5, 0.0); // 1.5 m away, shooter is at angle 0.0 from defender
 
     // 1. Squared-up stationary defender
-    let stationary = assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.0, 0.0, shooter);
+    let stationary =
+        assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.0, 0.0, shooter);
     assert!((stationary.contest_scale - 1.0).abs() < 1e-9);
     assert_eq!(stationary.closeout_blowby, 0.0);
 
@@ -2518,7 +2518,8 @@ fn phase_i_dynamic_contest_kinematics_distinguishes_five_defender_states() {
     );
 
     // 3. Full-speed hard closeout: higher contest on immediate jumper, but exposes blow-by vulnerability
-    let hard_closeout = assess_defender_contest_kinematics(defender, (5.0, 0.0), 0.0, 0.0, 0.0, shooter);
+    let hard_closeout =
+        assess_defender_contest_kinematics(defender, (5.0, 0.0), 0.0, 0.0, 0.0, shooter);
     assert!(hard_closeout.contest_scale > stationary.contest_scale);
     assert!(
         hard_closeout.closeout_blowby > 0.5,
@@ -2527,16 +2528,17 @@ fn phase_i_dynamic_contest_kinematics_distinguishes_five_defender_states() {
     );
 
     // 4. Already jumped / descending after biting on a fake
-    let bit_fake = assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.45, -1.2, shooter);
+    let bit_fake =
+        assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.45, -1.2, shooter);
     assert!(bit_fake.contest_scale < 0.65);
     assert!(bit_fake.closeout_blowby >= 0.50);
 
     // 5. Retreating defender facing shooter
-    let retreating = assess_defender_contest_kinematics(defender, (-2.8, 0.0), 0.0, 0.0, 0.0, shooter);
+    let retreating =
+        assess_defender_contest_kinematics(defender, (-2.8, 0.0), 0.0, 0.0, 0.0, shooter);
     assert!(retreating.contest_scale < stationary.contest_scale);
     assert!(retreating.contest_scale > back_turned.contest_scale);
 }
-
 
 #[test]
 fn phase_j_mismatch_assessment_distinguishes_perimeter_speed_and_post_size_edges() {

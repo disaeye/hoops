@@ -1,9 +1,8 @@
 use hoops_core::{
     defense_strategy_extension_bytes, playbook_graphs_extension_bytes, sha256_bytes,
-    shot_kinematics_extension_bytes, BadgeDef,
-    CanonicalLeBytes, CompiledDefenseGameplan, CompiledDefenseStrategyV2, CompiledPlaybook,
-    CompiledPlaybookGraphV2, CompiledTeamSnapshot, ConfigHashes, EngineTunables, RuleSet,
-    ShotKinematicsConfigV1,
+    shot_kinematics_extension_bytes, BadgeDef, CanonicalLeBytes, CompiledDefenseGameplan,
+    CompiledDefenseStrategyV2, CompiledPlaybook, CompiledPlaybookGraphV2, CompiledTeamSnapshot,
+    ConfigHashes, EngineTunables, RuleSet, ShotKinematicsConfigV1,
 };
 
 pub struct ConfigHashInputs<'a> {

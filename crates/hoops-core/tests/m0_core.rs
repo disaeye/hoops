@@ -676,7 +676,10 @@ fn unknown_spec_revision_is_rejected_not_guessed() {
     // the shorter V1 layout does not fit either.
     let mut sink = VecSimSink::default();
     let engine = SimulationEngine::new(&make_init_spec(42), &mut sink).unwrap();
-    let checkpoint = engine.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
+    let checkpoint = engine
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode");
     assert!(
         EngineCheckpointSnapshotV2::decode_compat(&checkpoint[..checkpoint.len() - 1]).is_err(),
         "a truncated checkpoint must not decode"
@@ -803,7 +806,10 @@ fn write_current_v2_golden_vectors() {
     }
     std::fs::write(
         format!("{dir}/engine_checkpoint_v2.bin"),
-        engine.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode"),
+        engine
+            .capture_checkpoint_snapshot()
+            .try_to_canonical_le_bytes()
+            .expect("encode"),
     )
     .unwrap();
     let frame = sink.public_frames[100];
@@ -861,7 +867,13 @@ fn current_v2_golden_vectors_decode_byte_exact() {
     let cp_bytes = include_bytes!("fixtures/current_v2/engine_checkpoint_v2.bin");
     let checkpoint = EngineCheckpointSnapshotV2::from_canonical_le_bytes(cp_bytes)
         .expect("frozen v2 checkpoint");
-    assert_eq!(checkpoint.try_to_canonical_le_bytes().expect("encode").as_slice(), cp_bytes);
+    assert_eq!(
+        checkpoint
+            .try_to_canonical_le_bytes()
+            .expect("encode")
+            .as_slice(),
+        cp_bytes
+    );
 
     let public_bytes = include_bytes!("fixtures/current_v2/public_frame_v2.bin");
     assert_eq!(public_bytes.len(), PUBLIC_FRAME_BYTES);
@@ -942,14 +954,19 @@ fn skc1_extension_round_trips_and_protects_replay_manifest() {
     let skc_bytes = with_skc.to_canonical_le_bytes();
     assert!(skc_bytes.len() > base_bytes.len());
     let decoded = MatchInitSpecV2::decode_compat(&skc_bytes).expect("SKC1 decode");
-    assert_eq!(decoded.shot_kinematics, Some(ShotKinematicsConfigV1::default()));
+    assert_eq!(
+        decoded.shot_kinematics,
+        Some(ShotKinematicsConfigV1::default())
+    );
     let eng = SimulationEngine::new(&decoded, &mut NullSimSink).expect("engine init with SKC1");
     assert_eq!(eng.shot_kinematics, Some(ShotKinematicsConfigV1::default()));
 
     // Invalid SKC1 rejected at SimulationEngine::new
     let mut bad_skc = base;
-    let mut cfg = ShotKinematicsConfigV1::default();
-    cfg.prep_brake_decel_m_s2 = -1.0;
+    let cfg = ShotKinematicsConfigV1 {
+        prep_brake_decel_m_s2: -1.0,
+        ..Default::default()
+    };
     bad_skc.shot_kinematics = Some(cfg);
     assert!(matches!(
         SimulationEngine::new(&bad_skc, &mut NullSimSink),

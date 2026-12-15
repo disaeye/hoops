@@ -66,7 +66,9 @@ fn safe_switches_use_sequence_order_and_leave_anchored_commands_alone() {
     assert_eq!(
         e.enqueue_policy_switch(switch(DecisionPointId::CallTimeout, "press", tick))
             .unwrap_err(),
-        PolicySwitchError::Reference(hoops_core::execution_hooks::PolicyReferenceError::IncompatiblePoint)
+        PolicySwitchError::Reference(
+            hoops_core::execution_hooks::PolicyReferenceError::IncompatiblePoint
+        )
     );
     assert_eq!(
         e.enqueue_policy_switch(switch(DecisionPointId::CallTimeout, "call", tick))

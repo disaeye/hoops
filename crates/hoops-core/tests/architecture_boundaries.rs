@@ -211,7 +211,21 @@ fn engine_intent_type_paths_remain_compatible() {
 
 #[test]
 fn offense_does_not_read_private_defense_plan_fields() {
-    let src = fs::read_to_string(src_dir().join("engine/l3_cognition/offense.rs")).unwrap();
+    let l3_dir = src_dir().join("engine/l3_cognition");
+    let mut offense_files = Vec::new();
+    for entry in fs::read_dir(&l3_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("offense") && name.ends_with(".rs") {
+                offense_files.push(path);
+            }
+        }
+    }
+    offense_files.sort();
+    assert!(
+        !offense_files.is_empty(),
+        "expected offense*.rs files under engine/l3_cognition/"
+    );
     let forbidden = [
         "gameplan_id(",
         "protect_targets",
@@ -220,12 +234,16 @@ fn offense_does_not_read_private_defense_plan_fields() {
         "adaptive_coverage",
     ];
     let mut violations = String::new();
-    for (i, line) in src.lines().enumerate() {
-        if !code_line(line) {
-            continue;
-        }
-        if forbidden.iter().any(|needle| line.contains(needle)) {
-            violations.push_str(&format!("engine/l3_cognition/offense.rs:{}: {line}\n", i + 1));
+    for path in offense_files {
+        let rel = path.strip_prefix(src_dir()).unwrap().display().to_string();
+        let src = fs::read_to_string(&path).unwrap();
+        for (i, line) in src.lines().enumerate() {
+            if !code_line(line) {
+                continue;
+            }
+            if forbidden.iter().any(|needle| line.contains(needle)) {
+                violations.push_str(&format!("{rel}:{}: {line}\n", i + 1));
+            }
         }
     }
     assert!(
@@ -295,12 +313,16 @@ fn guard2_shot_lifecycle_and_pending_release_writes_stay_in_allowlist() {
             }
             let trimmed = line.trim();
             if trimmed.contains(".shot_lifecycle =")
-                || trimmed.contains(".shot_lifecycle.")
-                    && trimmed.contains(" = ")
+                || trimmed.contains(".shot_lifecycle.") && trimmed.contains(" = ")
                 || trimmed.contains(".pending_release =")
             {
-                violations.push_str(&format!("{}:{}: {}
-", r, i + 1, line));
+                violations.push_str(&format!(
+                    "{}:{}: {}
+",
+                    r,
+                    i + 1,
+                    line
+                ));
             }
         }
     }
@@ -422,7 +444,10 @@ fn guard6_model_observation_strips_internal_heuristic_scores() {
     };
     let sanitized = input.sanitized_for_model();
     assert!(
-        sanitized.legal_actions.iter().all(|a| a.code_score.is_none()),
+        sanitized
+            .legal_actions
+            .iter()
+            .all(|a| a.code_score.is_none()),
         "Guard 6 violated: sanitized_for_model() leaked internal code_score"
     );
 }
@@ -449,7 +474,11 @@ fn guard7_decision_kind_exhaustive_roundtrip_and_router_isolation() {
         );
 
         let mut router = DecisionRouter::default();
-        let custom = Arc::new(CodeDecisionProvider::new(format!("custom_{name}"), 0.0, true));
+        let custom = Arc::new(CodeDecisionProvider::new(
+            format!("custom_{name}"),
+            0.0,
+            true,
+        ));
         router.set_scoped_provider(TeamSide::Home, kind, custom);
         assert!(router.has_custom_provider(TeamSide::Home, kind));
         if kind != DecisionKind::RefereeCall {
@@ -499,7 +528,10 @@ fn guard8_four_layer_engine_boundaries() {
     // 3. L1 Physics MUST NEVER reference L3/L4 decision providers or routers
     let mut l1_files = Vec::new();
     collect_rust_files(&src_dir().join("engine/l1_physics"), &mut l1_files);
-    assert!(!l1_files.is_empty(), "Guard 8: engine/l1_physics has no .rs files");
+    assert!(
+        !l1_files.is_empty(),
+        "Guard 8: engine/l1_physics has no .rs files"
+    );
     let l1_forbidden = [
         "DecisionProvider",
         "DecisionRouter",
@@ -515,8 +547,13 @@ fn guard8_four_layer_engine_boundaries() {
                 continue;
             }
             if l1_forbidden.iter().any(|needle| line.contains(needle)) {
-                l1_violations.push_str(&format!("{}:{}: {}
-", r, i + 1, line));
+                l1_violations.push_str(&format!(
+                    "{}:{}: {}
+",
+                    r,
+                    i + 1,
+                    line
+                ));
             }
         }
     }
@@ -529,7 +566,10 @@ fn guard8_four_layer_engine_boundaries() {
     // 4. L2 Rules MUST NEVER reference L3 player intent cognition modules
     let mut l2_files = Vec::new();
     collect_rust_files(&src_dir().join("engine/l2_rules"), &mut l2_files);
-    assert!(!l2_files.is_empty(), "Guard 8: engine/l2_rules has no .rs files");
+    assert!(
+        !l2_files.is_empty(),
+        "Guard 8: engine/l2_rules has no .rs files"
+    );
     let l2_forbidden = [
         "OffBallIntent",
         "DefensiveIntent",
@@ -545,8 +585,13 @@ fn guard8_four_layer_engine_boundaries() {
                 continue;
             }
             if l2_forbidden.iter().any(|needle| line.contains(needle)) {
-                l2_violations.push_str(&format!("{}:{}: {}
-", r, i + 1, line));
+                l2_violations.push_str(&format!(
+                    "{}:{}: {}
+",
+                    r,
+                    i + 1,
+                    line
+                ));
             }
         }
     }
@@ -580,8 +625,13 @@ fn guard8_four_layer_engine_boundaries() {
         let content = fs::read_to_string(&path).unwrap();
         for (i, line) in content.lines().enumerate() {
             if line.contains("unified_decision") {
-                stale_hits.push_str(&format!("{}:{}: {}
-", r, i + 1, line));
+                stale_hits.push_str(&format!(
+                    "{}:{}: {}
+",
+                    r,
+                    i + 1,
+                    line
+                ));
             }
         }
     }
@@ -591,4 +641,3 @@ fn guard8_four_layer_engine_boundaries() {
 {stale_hits}"
     );
 }
-

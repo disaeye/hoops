@@ -115,7 +115,7 @@ fn engine_rejects_unsafe_revision_two_physics_tunables() {
 fn representative_engine_steps_allocation_probe() {
     // Preserve the original timed slice and add a second, fixed audit-covering slice.
     let primary = measure_engine_steps(0xB0D6E7);
-    let additional = measure_engine_steps(210);
+    let additional = measure_engine_steps(217);
     assert!(
         primary.shot_records + additional.shot_records > 0,
         "probe must exercise shot audit growth"

@@ -1887,8 +1887,9 @@ fn mismatch_hunt_lands_at_the_real_possession_start_and_stays_put() {
             })
     };
     let mut ticks = 0usize;
+    let mut cmds = Vec::new();
     while !home_live(&engine) {
-        engine.step(&mut sink);
+        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
         ticks += 1;
         assert!(ticks < 6000, "no live home possession within {ticks} ticks");
     }

@@ -113,7 +113,10 @@ fn live_match_triggers_all_actor_layers_deterministically() {
     let (counts1, score1, tape1) = run_once();
     let (counts2, score2, tape2) = run_once();
 
-    eprintln!("Live 4000-tick decision counts: {:?}, score={:?}, tape_len={}", counts1, score1, tape1);
+    eprintln!(
+        "Live 4000-tick decision counts: {:?}, score={:?}, tape_len={}",
+        counts1, score1, tape1
+    );
 
     // Every primary actor layer MUST genuinely fire during a real match (no island modules)
     for required in DecisionKind::ALL {
@@ -128,12 +131,20 @@ fn live_match_triggers_all_actor_layers_deterministically() {
 
     // Off-ball (4 attackers) and Defense (5 defenders) must fire at genuinely high frequency (>100 each)
     assert!(
-        counts1.get(&DecisionKind::OffBallDecision).copied().unwrap_or(0) > 100,
+        counts1
+            .get(&DecisionKind::OffBallDecision)
+            .copied()
+            .unwrap_or(0)
+            > 100,
         "OffBallDecision frequency too low: {:?}",
         counts1
     );
     assert!(
-        counts1.get(&DecisionKind::DefensiveDecision).copied().unwrap_or(0) > 100,
+        counts1
+            .get(&DecisionKind::DefensiveDecision)
+            .copied()
+            .unwrap_or(0)
+            > 100,
         "DefensiveDecision frequency too low: {:?}",
         counts1
     );
@@ -182,19 +193,18 @@ impl DecisionProvider for ChallengeAndActorTracker {
                 .context
                 .get("situation")
                 .is_some_and(|s| s == "coach_challenge_window")
+            && input.legal_actions.iter().any(|a| a.id == "challenge_call")
         {
-            if input.legal_actions.iter().any(|a| a.id == "challenge_call") {
-                *self.challenge_requests.lock().unwrap() += 1;
-                return Ok(DecisionOutput {
-                    action_id: "challenge_call".to_string(),
-                    confidence: Some(0.99),
-                    probabilities: None,
-                    rationale: Some("test force coach challenge".to_string()),
-                    source: DecisionSource::Code {
-                        provider_id: self.id().to_string(),
-                    },
-                });
-            }
+            *self.challenge_requests.lock().unwrap() += 1;
+            return Ok(DecisionOutput {
+                action_id: "challenge_call".to_string(),
+                confidence: Some(0.99),
+                probabilities: None,
+                rationale: Some("test force coach challenge".to_string()),
+                source: DecisionSource::Code {
+                    provider_id: self.id().to_string(),
+                },
+            });
         }
         if input.kind == DecisionKind::RefereeCall
             && input
@@ -248,11 +258,24 @@ fn coach_challenge_and_single_player_provider_isolation_e2e() {
     let mut engine = SimulationEngine::new(&spec, &mut sink).expect("new engine");
     let tracker = Arc::new(ChallengeAndActorTracker::new());
     let mut router = DecisionRouter::default();
-    router.set_scoped_provider(TeamSide::Home, DecisionKind::GameManagement, tracker.clone());
-    router.set_scoped_provider(TeamSide::Away, DecisionKind::GameManagement, tracker.clone());
+    router.set_scoped_provider(
+        TeamSide::Home,
+        DecisionKind::GameManagement,
+        tracker.clone(),
+    );
+    router.set_scoped_provider(
+        TeamSide::Away,
+        DecisionKind::GameManagement,
+        tracker.clone(),
+    );
     router.set_referee_provider(tracker.clone());
     // Bind OnBallDecision strictly to Home roster_idx 0 only!
-    router.set_player_provider(TeamSide::Home, 0, DecisionKind::OnBallDecision, tracker.clone());
+    router.set_player_provider(
+        TeamSide::Home,
+        0,
+        DecisionKind::OnBallDecision,
+        tracker.clone(),
+    );
     engine.set_decision_router(router);
 
     let mut cmds = Vec::new();

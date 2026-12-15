@@ -1142,7 +1142,6 @@ pub struct ConfigHashes {
     pub rosters_sha256: [u8; 32],
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShotKinematicsConfigError {
     NonFiniteField(&'static str),
@@ -1158,7 +1157,10 @@ impl core::fmt::Display for ShotKinematicsConfigError {
         match self {
             Self::NonFiniteField(field) => write!(f, "non-finite shot_kinematics field: {field}"),
             Self::OutOfRange { field, min, max } => {
-                write!(f, "shot_kinematics field {field} out of range [{min}, {max}]")
+                write!(
+                    f,
+                    "shot_kinematics field {field} out of range [{min}, {max}]"
+                )
             }
         }
     }

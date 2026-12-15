@@ -1148,7 +1148,6 @@ fn read_defense_strategy_extension(
     Ok(Some(strategy))
 }
 
-
 pub const SHOT_KINEMATICS_EXTENSION_MAGIC: u32 = u32::from_le_bytes(*b"SKC1");
 pub const SHOT_KINEMATICS_EXTENSION_VERSION: u16 = 1;
 
@@ -1544,8 +1543,10 @@ mod shot_kinematics_extension_tests {
         );
 
         // Out-of-range field rejected
-        let mut bad_cfg = ShotKinematicsConfigV1::default();
-        bad_cfg.prep_brake_decel_m_s2 = 0.0;
+        let bad_cfg = ShotKinematicsConfigV1 {
+            prep_brake_decel_m_s2: 0.0,
+            ..Default::default()
+        };
         let bad_bytes = shot_kinematics_extension_bytes(Some(&bad_cfg));
         let mut reader = CanonicalReader::new(&bad_bytes);
         assert_eq!(

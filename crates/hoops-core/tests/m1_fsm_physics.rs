@@ -284,7 +284,10 @@ fn test_m1_mandatory_timeout_comments_iil_and_between_ft_rules() {
     )));
 
     // Checkpoint snapshot canonical roundtrip restores exact state & prev_rolling_hash
-    let cp = eng.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode");
+    let cp = eng
+        .capture_checkpoint_snapshot()
+        .try_to_canonical_le_bytes()
+        .expect("encode");
     let cp_dec = EngineCheckpointSnapshotV2::decode_compat(&cp).unwrap();
     let eng_restored = SimulationEngine::from_checkpoint_snapshot(
         &make_init_spec_with_ruleset(3, nba, "h", "a", 12),
