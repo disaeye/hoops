@@ -1268,7 +1268,7 @@ impl SimulationEngine {
                 })
                 .collect();
             let mut u_rng = || u;
-            if let Some(chosen_id) = self.invoke_unified_decision(
+            if let Some(chosen_id) = self.invoke_decision(
                 off_idx,
                 crate::decision::DecisionKind::PlayCall,
                 None,
@@ -3606,7 +3606,7 @@ impl SimulationEngine {
                 })
                 .collect();
             let mut fixed_rng = || 0.5;
-            self.invoke_unified_decision(
+            self.invoke_decision(
                 off_idx,
                 crate::decision::DecisionKind::OnBallDecision,
                 Some(owner_r),
@@ -3886,7 +3886,7 @@ impl SimulationEngine {
                     },
                 ];
                 let mut rng = || 0.5;
-                if let Some(chosen) = self.invoke_unified_decision(
+                if let Some(chosen) = self.invoke_decision(
                     def_idx,
                     crate::decision::DecisionKind::GameManagement,
                     None,

@@ -276,6 +276,7 @@ fn guard2_shot_lifecycle_and_pending_release_writes_stay_in_allowlist() {
     const WRITE_ALLOWLIST: &[&str] = &[
         "engine/mod.rs",
         "engine/l3_cognition/offense.rs",
+        "engine/l2_rules/contact_adjudication.rs",
         "engine/l2_rules/rules_commit.rs",
         "wire_schema_v1/state.rs",
     ];
@@ -503,7 +504,7 @@ fn guard8_four_layer_engine_boundaries() {
         "DecisionProvider",
         "DecisionRouter",
         "DecisionKind",
-        "invoke_unified_decision",
+        "invoke_decision",
     ];
     let mut l1_violations = String::new();
     for path in l1_files {
@@ -559,4 +560,35 @@ fn guard8_four_layer_engine_boundaries() {
     for &pt in hoops_core::execution_hooks::DecisionPointId::ALL {
         let _layer: hoops_core::execution_hooks::ExecutionLayer = pt.layer();
     }
+
+    // 6. Core extracted layer files exist and zero stale `unified_decision` tokens remain in src/
+    for core_file in [
+        "engine/l4_coach/coach_decisions.rs",
+        "engine/l2_rules/contact_adjudication.rs",
+        "engine/l1_physics/kinematics.rs",
+    ] {
+        assert!(
+            src_dir().join(core_file).is_file(),
+            "Guard 8 violated: missing extracted core layer file src/{core_file}"
+        );
+    }
+    let mut all_src = Vec::new();
+    collect_rust_files(&src_dir(), &mut all_src);
+    let mut stale_hits = String::new();
+    for path in all_src {
+        let r = rel(&path);
+        let content = fs::read_to_string(&path).unwrap();
+        for (i, line) in content.lines().enumerate() {
+            if line.contains("unified_decision") {
+                stale_hits.push_str(&format!("{}:{}: {}
+", r, i + 1, line));
+            }
+        }
+    }
+    assert!(
+        stale_hits.is_empty(),
+        "Guard 8 violated: stale `unified_decision` reference(s) remain in src/:
+{stale_hits}"
+    );
 }
+

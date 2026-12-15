@@ -578,7 +578,7 @@ impl SimulationEngine {
                         let legal_actions: Vec<LegalAction> =
                             candidates.iter().map(|c| c.action.clone()).collect();
                         let mut rng = || 0.5;
-                        if let Some(chosen_id) = self.invoke_unified_decision(
+                        if let Some(chosen_id) = self.invoke_decision(
                             team_idx,
                             DecisionKind::Substitution,
                             None,

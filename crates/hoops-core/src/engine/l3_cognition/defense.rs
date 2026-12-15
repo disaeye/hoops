@@ -152,7 +152,7 @@ impl SimulationEngine {
                 },
             ];
             let mut rng = || 0.5;
-            if let Some(chosen_id) = self.invoke_unified_decision(
+            if let Some(chosen_id) = self.invoke_decision(
                 def_idx,
                 crate::decision::DecisionKind::DefensiveDecision,
                 Some(roster),
@@ -445,7 +445,7 @@ impl SimulationEngine {
                 })
                 .collect();
             let mut rng = || 0.5;
-            if let Some(chosen_id) = self.invoke_unified_decision(
+            if let Some(chosen_id) = self.invoke_decision(
                 def_idx,
                 crate::decision::DecisionKind::DefenseScheme,
                 None,

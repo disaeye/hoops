@@ -398,7 +398,7 @@ impl SimulationEngine {
         );
 
         let mut rng_sample = || 0.5;
-        if let Some(chosen_id) = self.invoke_unified_decision(
+        if let Some(chosen_id) = self.invoke_decision(
             event.team_idx.min(1),
             DecisionKind::RefereeCall,
             None,

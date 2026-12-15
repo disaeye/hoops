@@ -1,6 +1,7 @@
-//! L2 — 篮球动作与规则裁决层（规则提交、裁判主观灰区、命令与挑战状态机、跳球）。
+//! L2 — 篮球动作与规则裁决层（规则提交、接触犯规裁决、裁判主观灰区、命令与挑战状态机、跳球）。
 
 pub(in crate::engine) mod commands;
+pub(in crate::engine) mod contact_adjudication;
 pub(in crate::engine) mod ingress;
 pub(in crate::engine) mod jump_ball;
 pub(in crate::engine) mod referee_decision;
