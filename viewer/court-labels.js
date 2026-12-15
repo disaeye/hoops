@@ -123,9 +123,30 @@ export function drawCourtLabel(ctx, label) {
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
   ctx.setLineDash([]);
-  ctx.fillStyle = 'rgba(11, 16, 23, 0.88)';
-  ctx.fillRect(label.x, label.y, label.w, label.h);
-  ctx.fillStyle = label.color;
-  ctx.fillText(label.text, label.x + label.insetX, label.y + label.baseline);
+  if (label.style === 'minimal') {
+    // Clean FM-style borderless floating surname with crisp dark halo
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(11, 16, 23, 0.88)';
+    ctx.lineWidth = 3.2;
+    ctx.strokeText(label.text, label.x + label.insetX, label.y + label.baseline);
+    ctx.fillStyle = label.color;
+    ctx.fillText(label.text, label.x + label.insetX, label.y + label.baseline);
+  } else {
+    ctx.fillStyle = 'rgba(11, 16, 23, 0.84)';
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(label.x, label.y, label.w, label.h, 4);
+      ctx.fill();
+      if (label.borderColor) {
+        ctx.strokeStyle = label.borderColor;
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+      }
+    } else {
+      ctx.fillRect(label.x, label.y, label.w, label.h);
+    }
+    ctx.fillStyle = label.color;
+    ctx.fillText(label.text, label.x + label.insetX, label.y + label.baseline);
+  }
   ctx.restore();
 }

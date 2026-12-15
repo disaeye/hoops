@@ -1,7 +1,7 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
 import { CourtRenderer, PHASE_NAMES } from './renderer.js';
 import { sampleReplay } from './replay-state.js';
-import { PlaybackEffects, scoreEventsByTick } from './playback-fx.js';
+import { PlaybackEffects, passEventsByTick, scoreEventsByTick } from './playback-fx.js';
 import { displayPlayerName } from './display-name.js';
 import {
   HTTP_FRAME_BATCH_SIZE,
@@ -477,7 +477,7 @@ function drawCurrent() {
   const start = Math.max(0, state.lastDrawnIdx);
   playbackEffects.consume(state.frames, start, idx, state.scoreEvents);
   const effects = playbackEffects.at(first.tick + alpha);
-  renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects);
+  renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects, state.frames[idx + 2] ?? null);
   updateCoachSidecar(sample);
   if (state.lastDrawnIdx !== idx) {
     state.lastDrawnIdx = idx;
@@ -1306,6 +1306,7 @@ async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').ch
     if (coachError) setNotice(`己方 Sidecar 读取失败：${coachError.message}`, true);
     state.archiveCache = loaded;
     state.scoreEvents = scoreEventsByTick(decoded.events);
+    renderer.setPassEvents(passEventsByTick(decoded.events));
     state.archived = true;
     state.previewFrame = null;
     state.header = decoded.header;

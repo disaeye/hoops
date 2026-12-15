@@ -3,10 +3,96 @@ const DEAD = 5;
 const DRIBBLE = 1;
 const CONTACT_FLAGS = 0x0f;
 const MAX_BALL_STEP_MM = 3600;
+const MAX_PLAYER_STEP_M = 3.2;
 const METERS_PER_TICK_SQUARED = 9.81 * 0.1 ** 2;
 
 const lerp = (a, b, t) => a + (b - a) * t;
 const boundedAlpha = (t) => Math.min(1, Math.max(0, t));
+
+function lerpAngle(angA, angB, t) {
+  let diff = angB - angA;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return angA + diff * t;
+}
+
+function catmullRom(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return 0.5 * (
+    (2 * p1)
+    + (-p0 + p2) * t
+    + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2
+    + (-p0 + 3 * p1 - 3 * p2 + p3) * t3
+  );
+}
+
+function samePlayerSegment(f1, f2, slot, rosterIdx) {
+  if (!f1 || !f2 || f2.tick !== f1.tick + 1 || f1.quarter !== f2.quarter) return false;
+  if (f1.game_phase !== f2.game_phase) return false;
+  const p1 = f1.players?.[slot];
+  const p2 = f2.players?.[slot];
+  if (!p1 || !p2 || p1.roster_idx !== rosterIdx || p2.roster_idx !== rosterIdx) return false;
+  return Math.hypot(p2.x_mm - p1.x_mm, p2.y_mm - p1.y_mm) / 1000 < MAX_PLAYER_STEP_M;
+}
+
+/**
+ * Smooth Catmull-Rom player interpolation across consecutive same-phase ticks,
+ * with velocity & hard-cut intensity derivation for FM-style body language.
+ */
+export function samplePlayerMotion(history, fA, fB, fNext, slot, alpha) {
+  const pA = fA?.players?.[slot];
+  if (!pA || pA.roster_idx === 0xff) return null;
+  const t = fA === fB ? 0 : boundedAlpha(alpha);
+  const ax = pA.x_mm / 1000;
+  const ay = pA.y_mm / 1000;
+  const angA = (pA.facing_bin / 256) * Math.PI * 2;
+
+  if (!samePlayerSegment(fA, fB, slot, pA.roster_idx)) {
+    return { xm: ax, ym: ay, ang: angA, vx: 0, vy: 0, speedMps: 0, cutIntensity: 0 };
+  }
+
+  const pB = fB.players[slot];
+  const bx = pB.x_mm / 1000;
+  const by = pB.y_mm / 1000;
+  const angB = (pB.facing_bin / 256) * Math.PI * 2;
+  const ang = lerpAngle(angA, angB, t);
+
+  const fPrev = history?.length >= 2 ? history[history.length - 2] : null;
+  const hasPrev = samePlayerSegment(fPrev, fA, slot, pA.roster_idx);
+  const hasNext = samePlayerSegment(fB, fNext, slot, pA.roster_idx);
+
+  const p0x = hasPrev ? fPrev.players[slot].x_mm / 1000 : ax - (bx - ax);
+  const p0y = hasPrev ? fPrev.players[slot].y_mm / 1000 : ay - (by - ay);
+  const p3x = hasNext ? fNext.players[slot].x_mm / 1000 : bx + (bx - ax);
+  const p3y = hasNext ? fNext.players[slot].y_mm / 1000 : by + (by - ay);
+
+  // Clamp Catmull-Rom overshoot on sudden stops or collisions
+  const inContact = ((pA.public_flags | pB.public_flags) & 0x40) !== 0;
+  const rawX = inContact ? lerp(ax, bx, t) : catmullRom(p0x, ax, bx, p3x, t);
+  const rawY = inContact ? lerp(ay, by, t) : catmullRom(p0y, ay, by, p3y, t);
+  const segLen = Math.hypot(bx - ax, by - ay);
+  const pad = Math.min(0.28, segLen * 0.35 + 0.03);
+  const xm = Math.max(Math.min(ax, bx) - pad, Math.min(Math.max(ax, bx) + pad, rawX));
+  const ym = Math.max(Math.min(ay, by) - pad, Math.min(Math.max(ay, by) + pad, rawY));
+
+  const vx = (bx - ax) * 10;
+  const vy = (by - ay) * 10;
+  const speedMps = Math.hypot(vx, vy);
+
+  let cutIntensity = 0;
+  if (hasPrev) {
+    const prevVx = (ax - p0x) * 10;
+    const prevVy = (ay - p0y) * 10;
+    const prevSpd = Math.hypot(prevVx, prevVy);
+    if (prevSpd > 2.4) {
+      const dv = Math.hypot(vx - prevVx, vy - prevVy);
+      if (dv > 2.2) cutIntensity = Math.min(1, (dv - 2.2) / 3.8);
+    }
+  }
+
+  return { xm, ym, ang, vx, vy, speedMps, cutIntensity };
+}
 
 export function sameBallRun(a, b) {
   if (!a || !b || b.tick !== a.tick + 1 || a.quarter !== b.quarter) return false;
