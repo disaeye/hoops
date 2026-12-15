@@ -4979,8 +4979,30 @@ impl SimulationEngine {
         if let Some(df) = sctx.deferred_foul_call {
             self.state.deferred_def_3s_violation = None;
             let mut call = df.call;
-            call.basket_made_on_play = made;
-            call.ft_count = if made { 1 } else { sctx.shot_value };
+            let continuation_good = if made {
+                let sp = &self.state.players[usize::from(sctx.shooter_roster_idx)];
+                let view_conf = self.compute_referee_view_confidence(sp.x_m, sp.y_m);
+                let gz_ev = referee_decision::GrayZoneContactEvent::new(
+                    df.whistle_tick,
+                    &self.referee_profile,
+                    referee_decision::GrayZoneKind::Continuation,
+                    sctx.shooter_roster_idx,
+                    df.call.offender_roster_idx,
+                    0.20,
+                    view_conf,
+                    df.call.offending_side.team_index().unwrap_or(0),
+                );
+                self.adjudicate_gray_zone(&gz_ev)
+                    == referee_decision::RefereeVerdict::ContinuationGood
+            } else {
+                false
+            };
+            call.basket_made_on_play = made && continuation_good;
+            call.ft_count = if made {
+                if continuation_good { 1 } else { 0 }
+            } else {
+                sctx.shot_value
+            };
             let rid = self.state.next_ruling_id;
             self.state.next_ruling_id += 1;
             let period_exp = df.whistle_game_clock_ds == 0 || self.state.game_clock_rem_10us == 0;
@@ -7792,11 +7814,53 @@ impl SimulationEngine {
                             |&count| Some(count >= 4),
                             |_| true,
                         );
-                        let decision = if decision::should_end_transition(&observation) {
+                        let mut decision = if decision::should_end_transition(&observation) {
                             Some(true)
                         } else {
                             self.accept_policy::<decision::EndTransition>(off_idx, proposed)
                         };
+                        if !decision::should_end_transition(&observation)
+                            && self.state.possession_tick % 10 == 0
+                            && self.decision_router.has_custom_provider(
+                                observation.team.side,
+                                crate::unified_decision::DecisionKind::PlayCall,
+                            )
+                        {
+                            let mut tctx = std::collections::BTreeMap::new();
+                            tctx.insert("situation".to_string(), "transition_pace".to_string());
+                            tctx.insert("frontcourt_defenders".to_string(), front_count.to_string());
+                            tctx.insert(
+                                "transition_window_ds".to_string(),
+                                self.state.transition_window_ds[off_idx].to_string(),
+                            );
+                            let default_end = decision == Some(true);
+                            let legal = vec![
+                                crate::unified_decision::LegalAction {
+                                    id: "push_transition".to_string(),
+                                    label: "Push Transition".to_string(),
+                                    description: "Keep pushing fast-break pace before defense sets".to_string(),
+                                    code_score: Some(if default_end { 0.35 } else { 0.85 }),
+                                },
+                                crate::unified_decision::LegalAction {
+                                    id: "set_halfcourt_offense".to_string(),
+                                    label: "Set Halfcourt Offense".to_string(),
+                                    description: "Pull out of transition and organize a halfcourt set".to_string(),
+                                    code_score: Some(if default_end { 0.85 } else { 0.35 }),
+                                },
+                            ];
+                            let mut rng = || 0.5;
+                            if let Some(chosen_id) = self.invoke_unified_decision(
+                                off_idx,
+                                crate::unified_decision::DecisionKind::PlayCall,
+                                None,
+                                "Decide whether to keep pushing transition or pull out into halfcourt offense.",
+                                legal,
+                                tctx,
+                                &mut rng,
+                            ) {
+                                decision = Some(chosen_id == "set_halfcourt_offense");
+                            }
+                        }
                         if decision == Some(true) {
                             self.state.transition_window_ds[off_idx] = 0;
                             self.release_transition_plan(off_idx);
@@ -8202,8 +8266,47 @@ impl SimulationEngine {
                 },
                 |_| true,
             );
-            self.accept_policy::<decision::FullCourtPress>(def_idx, proposed)
-                .unwrap_or(false)
+            let mut use_press = self
+                .accept_policy::<decision::FullCourtPress>(def_idx, proposed)
+                .unwrap_or(false);
+            if !in_frontcourt
+                && self.state.possession_tick == 1
+                && self.decision_router.has_custom_provider(
+                    observation.side,
+                    crate::unified_decision::DecisionKind::DefenseScheme,
+                )
+            {
+                let mut pctx = std::collections::BTreeMap::new();
+                pctx.insert("situation".to_string(), "full_court_press_check".to_string());
+                pctx.insert("score_deficit".to_string(), score_deficit.to_string());
+                let legal = vec![
+                    crate::unified_decision::LegalAction {
+                        id: "halfcourt_defense".to_string(),
+                        label: "Halfcourt Defense".to_string(),
+                        description: "Drop back into standard halfcourt defensive shell".to_string(),
+                        code_score: Some(if use_press { 0.35 } else { 0.85 }),
+                    },
+                    crate::unified_decision::LegalAction {
+                        id: "enable_full_court_press".to_string(),
+                        label: "Enable Full Court Press".to_string(),
+                        description: "Apply full-court pressure on backcourt ball advance".to_string(),
+                        code_score: Some(if use_press { 0.85 } else { 0.25 }),
+                    },
+                ];
+                let mut rng = || 0.5;
+                if let Some(chosen_id) = self.invoke_unified_decision(
+                    def_idx,
+                    crate::unified_decision::DecisionKind::DefenseScheme,
+                    None,
+                    "Decide whether to apply a full-court press or drop into halfcourt defense.",
+                    legal,
+                    pctx,
+                    &mut rng,
+                ) {
+                    use_press = chosen_id == "enable_full_court_press";
+                }
+            }
+            use_press
         };
 
         let handler_r = self.state.team_states[off_idx].active_lineup_slots[handler_pos_idx];
