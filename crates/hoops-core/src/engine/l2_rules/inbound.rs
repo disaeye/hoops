@@ -578,12 +578,17 @@ impl SimulationEngine {
             return Ok(());
         }
 
-        // Stage 2 (InboundPassFlight): Real inbound pass flight arc from inbounder to PG
+        // Stage 2 (InboundPassFlight): Real inbound pass flight arc from inbounder to PG;
+        // inbounder immediately steps smoothly back inbounds once the pass is released.
         self.state.inbound_stage_ticks = self.state.inbound_stage_ticks.saturating_add(1);
+        let inb_reentry_xy = self
+            .geom
+            .inbounds_nav_bounds(0.65)
+            .clamp(inb_xy.0, inb_xy.1);
         let _ = self.step_inbound_approach_kinematics(
             team_idx,
             def_idx,
-            inb_xy,
+            inb_reentry_xy,
             recv_xy,
             inbounder_pos,
             receiver_pos,

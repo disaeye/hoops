@@ -1455,8 +1455,12 @@ impl SimulationEngine {
                 self.offball_intent_target_xy(off_idx, rr),
                 kinematic_plans.plans[off_idx * 5 + p_pos].as_mut(),
             ) {
-                *tx = (*tx * 0.35 + ix * 0.65).clamp(-13.8, 13.8);
-                *ty = (*ty * 0.35 + iy * 0.65).clamp(-7.2, 7.2);
+                let (bx, by) = self
+                    .geom
+                    .inbounds_nav_bounds(0.85)
+                    .clamp(*tx * 0.35 + ix * 0.65, *ty * 0.35 + iy * 0.65);
+                *tx = bx;
+                *ty = by;
                 let pr = &self.state.players[usize::from(rr)];
                 if *spd < 0.45 && libm::hypot(*tx - pr.x_m, *ty - pr.y_m) > 0.35 {
                     *spd = 0.52;

@@ -1436,8 +1436,9 @@ impl SimulationEngine {
                                 (-ry / rn * 0.80 * wave, rx / rn * 0.80 * wave)
                             };
                             let (cx, cy) = bounds.clamp(spaced.0 + dx, spaced.1 + dy);
-                            let (rx, ry) =
+                            let (px_out, py_out) =
                                 Self::push_outside_radius(cx, cy, handler_xy.0, handler_xy.1, 2.1);
+                            let (rx, ry) = bounds.clamp(px_out, py_out);
                             (rx, ry, (0.36 * tempo).clamp(0.28, 0.46))
                         };
                         return OffenseKinematicTarget::new(target_x, target_y, None, sp_spd, None);
