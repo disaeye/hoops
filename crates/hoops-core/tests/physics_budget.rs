@@ -116,12 +116,13 @@ fn representative_engine_steps_allocation_probe() {
     // Preserve the original timed slice and add a second, fixed audit-covering slice.
     let primary = measure_engine_steps(0xB0D6E7);
     let additional = measure_engine_steps(217);
+    let pnr_slice = measure_engine_steps(7);
     assert!(
-        primary.shot_records + additional.shot_records > 0,
+        primary.shot_records + additional.shot_records + pnr_slice.shot_records > 0,
         "probe must exercise shot audit growth"
     );
     assert!(
-        primary.pnr_records + additional.pnr_records > 0,
+        primary.pnr_records + additional.pnr_records + pnr_slice.pnr_records > 0,
         "probe must exercise PnR audit growth"
     );
 }

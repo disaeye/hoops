@@ -12,7 +12,7 @@ use crate::{enums::*, events::*, state::*};
 
 /// 传球落空后的散球速度（m/s）：水平方向保留传球方向但大幅降速，竖直方向下落到地面
 /// 由地面物理（恢复系数 / 切向保留 / 滚动减速）接管。
-const LOOSE_PASS_SPEED_M_S: f64 = 2.4;
+const LOOSE_PASS_SPEED_M_S: f64 = 4.8;
 
 fn loose_pass_velocity(velocity: [f64; 3]) -> [f64; 3] {
     let horizontal = libm::hypot(velocity[0], velocity[1]);
@@ -24,15 +24,15 @@ fn loose_pass_velocity(velocity: [f64; 3]) -> [f64; 3] {
     [velocity[0] * scale, velocity[1] * scale, -1.0]
 }
 
-struct PassCorridorContext {
-    pass: PassFlightContext,
-    pass_team: usize,
-    def_idx: usize,
-    off_side: CommandSide,
-    def_side: CommandSide,
-    pass_r: RosterIdx,
-    recv_r: RosterIdx,
-    frac: f64,
+pub(in crate::engine) struct PassCorridorContext {
+    pub pass: PassFlightContext,
+    pub pass_team: usize,
+    pub def_idx: usize,
+    pub off_side: CommandSide,
+    pub def_side: CommandSide,
+    pub pass_r: RosterIdx,
+    pub recv_r: RosterIdx,
+    pub frac: f64,
 }
 
 struct PassArrivalContext {
@@ -77,12 +77,14 @@ impl SimulationEngine {
         let prev_pos = self.state.ball.position_m;
         // 落点跟随接球人的预测位置：接球人的速度在飞行期间会变化，出手瞬间锁定的落点
         // 会与之错开 1–3 m（实测每场约 60 次落空，进而伪造出额外出手与篮板）。
+        let duration_s = f64::from(pass.total_flight_ticks.max(1)) * 0.1;
         let frac = ((pass.ticks_elapsed as f64) / (pass.total_flight_ticks.max(1) as f64)).min(1.0);
-        let new_pos = crate::physics::pass::position(
+        let new_pos = crate::physics::pass::position_at(
             pass.pass_kind,
             pass.start_pos_m,
             pass.target_pos_m,
             frac,
+            duration_s,
         );
         self.state.ball.position_m = new_pos;
         self.state.ball.velocity_m_s = core::array::from_fn(|i| 10.0 * (new_pos[i] - prev_pos[i]));
@@ -112,7 +114,53 @@ impl SimulationEngine {
             return Ok(());
         }
 
-        if pass.ticks_elapsed >= pass.total_flight_ticks {
+        let early_catch_pos = if pass.ticks_elapsed < pass.total_flight_ticks
+            && pass.pass_kind != crate::physics::pass::HANDOFF
+            && recv_r != ROSTER_IDX_NONE
+        {
+            let receiver = &self.state.players[usize::from(recv_r)];
+            let snap = &self.teams[recv_team].players[usize::from(recv_r) % 15];
+            let fraction_start = (f64::from(pass.ticks_elapsed.saturating_sub(1))
+                / f64::from(pass.total_flight_ticks.max(1)))
+            .min(1.0);
+            let span = crate::physics::pass::PassSpan {
+                kind: pass.pass_kind,
+                start: pass.start_pos_m,
+                target: pass.target_pos_m,
+                duration_s,
+                fraction_start,
+                fraction_end: frac,
+            };
+            let dist_to_end = libm::hypot(
+                receiver.x_m - pass.target_pos_m[0],
+                receiver.y_m - pass.target_pos_m[1],
+            );
+            // 仅当接球人主动迎出落点去截球时才触发提前接球；若已站在预定落点等待，则自然在到达拍完成接球。
+            if dist_to_end > 0.35 {
+                let min_frac = if pass.pass_kind == crate::physics::pass::BOUNCE {
+                    crate::physics::pass::BOUNCE_TIME_FRACTION + 0.04
+                } else {
+                    0.50
+                };
+                crate::physics::pass::receiver_early_catch_sample(
+                    (receiver.x_m, receiver.y_m),
+                    0.45,
+                    snap.physical.standing_reach_cm * 0.01 + receiver.z_m + 0.14,
+                    snap.physical.reach_radius_m() * 0.85,
+                    min_frac,
+                    span,
+                )
+                .map(|(pt, _)| pt)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if pass.ticks_elapsed >= pass.total_flight_ticks || early_catch_pos.is_some() {
+            let arrival_pos = early_catch_pos.unwrap_or(new_pos);
+            self.state.ball.position_m = arrival_pos;
             if self.resolve_pass_arrival(PassArrivalContext {
                 pass,
                 recv_team,
@@ -123,7 +171,7 @@ impl SimulationEngine {
                 recv_r,
                 pass_r,
                 prev_pos,
-                new_pos,
+                new_pos: arrival_pos,
                 counting_backcourt,
             })? {
                 return Ok(());
@@ -154,7 +202,7 @@ impl SimulationEngine {
         Ok(())
     }
 
-    fn evaluate_pass_corridor_interference(
+    pub(in crate::engine) fn evaluate_pass_corridor_interference(
         &mut self,
         ctx: PassCorridorContext,
     ) -> Result<bool, RngBudgetExceeded> {
@@ -202,6 +250,7 @@ impl SimulationEngine {
                     kind: pass.pass_kind,
                     start: pass.start_pos_m,
                     target: pass.target_pos_m,
+                    duration_s: f64::from(pass.total_flight_ticks.max(1)) * 0.1,
                     fraction_start,
                     fraction_end: frac,
                 };

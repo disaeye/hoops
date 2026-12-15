@@ -1410,28 +1410,34 @@ impl SimulationEngine {
             pass::BOUNCE => 0.85,
             _ => 1.0,
         };
-        let final_flight_ticks = if is_dho_pass && !fake_dho_keep {
-            2
-        } else {
-            let min_ticks = if pass_kind_u8 == pass::LOB { 6.0 } else { 2.0 };
-            (10.0 * dist / (speed * flight_scale))
-                .round()
-                .clamp(min_ticks, 24.0) as u16
-        };
-        // 传球必须瞄准接球人在飞行结束时所在的位置：接球人整段飞行时间都在移动，
-        // 只提前 0.45 s 会让球落到接球人身后的空处（实测每场约 100 次落空）。
-        // 传球必须瞄准接球人在整段飞行时间结束时所在的位置：接球人全程都在移动，
-        // 只提前不足半秒会让球落到接球人身后的空处（实测每场约 60 次落空）。
-        let lead_s = (f64::from(final_flight_ticks) * 0.1) * 0.25;
-        let bounds = self.geom.inbounds_nav_bounds(1.20);
-        let (catch_x, catch_y) =
-            bounds.clamp(tx + receiver.vx_m_s * lead_s, ty + receiver.vy_m_s * lead_s);
         let start = [
             ctx.ox,
             ctx.oy,
             1.4 + self.state.players[usize::from(ctx.owner_r)].z_m,
         ];
-        let target = [catch_x, catch_y, 1.35 + receiver.z_m];
+        let target_z = if pass_kind_u8 == pass::BOUNCE {
+            1.15 + receiver.z_m
+        } else {
+            1.35 + receiver.z_m
+        };
+        let final_flight_ticks = if is_dho_pass && !fake_dho_keep {
+            2
+        } else if pass_kind_u8 == pass::LOB {
+            pass::lob_flight_ticks(start, [tx, ty, target_z])
+        } else {
+            (10.0 * dist / (speed * flight_scale))
+                .round()
+                .clamp(2.0, 24.0) as u16
+        };
+        let lead_s = if is_dho_pass && !fake_dho_keep {
+            0.0
+        } else {
+            (f64::from(final_flight_ticks) * 0.1 * 0.40).min(0.38)
+        };
+        let bounds = self.geom.inbounds_nav_bounds(0.55);
+        let (catch_x, catch_y) =
+            bounds.clamp(tx + receiver.vx_m_s * lead_s, ty + receiver.vy_m_s * lead_s);
+        let target = [catch_x, catch_y, target_z];
         let is_extra = self.state.ball.last_passer_roster_idx.is_some() && ctx.pass_age <= 12;
 
         // Activate weak-side X-Out rotation on penetration/PnR kickout to corner

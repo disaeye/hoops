@@ -599,8 +599,46 @@ impl SimulationEngine {
             if let Some(receiver_slot) = CourtSlot::from_team_pos(off_idx, p_pos) {
                 if pass.target_slot == receiver_slot && pass.passer_slot != receiver_slot {
                     let land = pass.target_pos_m;
-                    let (cx, cy) = self.geom.inbounds_nav_bounds(1.20).clamp(land[0], land[1]);
-                    return OffenseKinematicTarget::new(cx, cy, None, 0.7, None);
+                    let def_idx = 1 - off_idx;
+                    let nearest_def_d = self.state.team_states[def_idx]
+                        .active_lineup_slots
+                        .iter()
+                        .filter(|&&dr| dr != ROSTER_IDX_NONE)
+                        .map(|&dr| {
+                            let dp = &self.state.players[usize::from(dr)];
+                            libm::hypot(dp.x_m - land[0], dp.y_m - land[1])
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    let mut goal_x = land[0];
+                    let mut goal_y = land[1];
+                    // 防守紧逼绕前时主动迎球（Meet the Pass）：沿来球方向前跨卡位截住传球，
+                    // 但不把三分线外的空位射手强行往三分线内拽。
+                    let land_is_three = self.geom.is_three_pointer(land[0], land[1], attack_dir);
+                    if nearest_def_d < 1.55
+                        && pass.pass_kind != crate::physics::pass::HANDOFF
+                        && pass.pass_kind != crate::physics::pass::LOB
+                    {
+                        let vx = pass.start_pos_m[0] - land[0];
+                        let vy = pass.start_pos_m[1] - land[1];
+                        let vlen = libm::hypot(vx, vy);
+                        if vlen > 1.5 {
+                            let step = 0.50_f64.min(vlen * 0.22);
+                            let cand_x = land[0] + (vx / vlen) * step;
+                            let cand_y = land[1] + (vy / vlen) * step;
+                            if !land_is_three || self.geom.is_three_pointer(cand_x, cand_y, attack_dir) {
+                                goal_x = cand_x;
+                                goal_y = cand_y;
+                            }
+                        }
+                    }
+                    let (cx, cy) = self.geom.inbounds_nav_bounds(0.55).clamp(goal_x, goal_y);
+                    let dist_to_goal = libm::hypot(cx - px, cy - py);
+                    let urgency = if dist_to_goal > 0.60 || nearest_def_d < 1.55 {
+                        0.96
+                    } else {
+                        0.74
+                    };
+                    return OffenseKinematicTarget::new(cx, cy, None, urgency, None);
                 }
             }
         }

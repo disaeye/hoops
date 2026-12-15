@@ -1934,6 +1934,88 @@ impl SimulationEngine {
             }
         }
 
+        // 传球飞行中的球路扑抢博弈（Jump the Passing Lane）：
+        // 具备视野与到达时间可行性的防守人可主动加速扑向传球路径拦截点；
+        // 若被接球人迎球截走或传球越过，则自然承担失位代价。
+        if (in_frontcourt || full_press)
+            && !is_on_ball_def
+            && !handler_is_driving
+            && low_man_def_pos != Some(p_pos)
+            && self.state.xout_timer_ds[def_idx] == 0
+            && libm::hypot(px - rim_xy.0, py - rim_xy.1) > 3.8
+        {
+            if let Some(pass) = self.state.ball.pass_ctx {
+                if pass.total_flight_ticks >= 3
+                    && pass.pass_kind != crate::physics::pass::HANDOFF
+                    && pass.ticks_elapsed < pass.total_flight_ticks
+                {
+                    let d_rank = (r as usize).saturating_sub(def_idx * 15);
+                    if let Some(def_snap) = self.teams[def_idx].players.get(d_rank) {
+                        let steal_attr = def_snap.attributes[AttrIdx::Steal];
+                        let perim_attr = def_snap.attributes[AttrIdx::PerimeterDefense];
+                        let is_receiver_matchup = opp_pos == pass.target_slot.lineup_pos();
+                        let rim_cutter_threat = opp_r != ROSTER_IDX_NONE && {
+                            let op = &self.state.players[usize::from(opp_r)];
+                            libm::hypot(op.x_m - rim_xy.0, op.y_m - rim_xy.1) < 2.2
+                        };
+                        let willing_to_jump = (is_receiver_matchup && steal_attr >= 68)
+                            || (!rim_cutter_threat && steal_attr >= 73 && perim_attr >= 70);
+                        if willing_to_jump {
+                            let duration_s = f64::from(pass.total_flight_ticks.max(1)) * 0.1;
+                            let cur_frac = (f64::from(pass.ticks_elapsed)
+                                / f64::from(pass.total_flight_ticks.max(1)))
+                            .min(1.0);
+                            let rem_frac = (1.0 - cur_frac).max(0.0);
+                            let max_spd = 4.6
+                                + (f64::from(def_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 2.4;
+                            let dp = &self.state.players[usize::from(r)];
+                            let max_hand_z =
+                                def_snap.physical.standing_reach_cm * 0.01 + dp.z_m + 0.25;
+                            let mut best_jump: Option<(f64, [f64; 3])> = None;
+                            for ratio in [0.35_f64, 0.58, 0.78] {
+                                let cand_frac = (cur_frac + rem_frac * ratio).min(0.88);
+                                let pt = crate::physics::pass::position_at(
+                                    pass.pass_kind,
+                                    pass.start_pos_m,
+                                    pass.target_pos_m,
+                                    cand_frac,
+                                    duration_s,
+                                );
+                                if pt[2] < 0.65 || pt[2] > max_hand_z {
+                                    continue;
+                                }
+                                let dist = libm::hypot(pt[0] - px, pt[1] - py);
+                                let time_until = (cand_frac - cur_frac) * duration_s;
+                                if dist <= 2.15
+                                    && dist / max_spd <= time_until + 0.08
+                                    && crate::physics::pass::facing_cos(
+                                        (px, py),
+                                        dp.facing_rad,
+                                        pt,
+                                    ) >= 0.20
+                                {
+                                    if best_jump.is_none_or(|(bd, _)| dist < bd) {
+                                        best_jump = Some((dist, pt));
+                                    }
+                                }
+                            }
+                            if let Some((_, jump_pt)) = best_jump {
+                                let (jx, jy) = bounds.clamp(jump_pt[0], jump_pt[1]);
+                                return DefenseKinematicTarget::new(
+                                    jx,
+                                    jy,
+                                    None,
+                                    1.0,
+                                    true,
+                                    debug_flags,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Scheme 3: true 2-3 Zone in frontcourt (guards up top, wings bottom corners, center anchors paint)
         if base_scheme == 3 && in_frontcourt {
             let zone_role = usize::from(coordination.zone_roles[p_pos]);

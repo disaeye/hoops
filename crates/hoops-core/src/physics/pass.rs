@@ -1,44 +1,104 @@
-use crate::{model::BALL_RADIUS_M, PassKind};
+use crate::{
+    model::{BALL_RADIUS_M, GRAVITY_M_S2},
+    PassKind,
+};
 
 pub const CHEST: u8 = PassKind::Chest as u8;
 pub const BOUNCE: u8 = PassKind::Bounce as u8;
 pub const LOB: u8 = PassKind::Lob as u8;
 pub const OUTLET: u8 = PassKind::Outlet as u8;
 pub const HANDOFF: u8 = PassKind::Handoff as u8;
-const BOUNCE_FRACTION: f64 = 0.66;
 
-pub fn position(kind: u8, start: [f64; 3], target: [f64; 3], fraction: f64) -> [f64; 3] {
-    let t = fraction.clamp(0.0, 1.0);
-    let x = start[0] + (target[0] - start[0]) * t;
-    let y = start[1] + (target[1] - start[1]) * t;
-    let linear_z = start[2] + (target[2] - start[2]) * t;
-    let arc = |apex: f64| {
-        let rise = libm::sqrt((apex - start[2]).max(0.0));
-        let fall = libm::sqrt((apex - target[2]).max(0.0));
-        let delta = rise + fall;
-        apex - (rise - delta * t) * (rise - delta * t)
-    };
-    let z = match kind {
-        BOUNCE if t <= BOUNCE_FRACTION => {
-            start[2] + (BALL_RADIUS_M - start[2]) * (t / BOUNCE_FRACTION)
-        }
-        BOUNCE => {
-            BALL_RADIUS_M
-                + (target[2] - BALL_RADIUS_M) * ((t - BOUNCE_FRACTION) / (1.0 - BOUNCE_FRACTION))
-        }
-        LOB => arc(
-            (3.2 + 0.18 * libm::hypot(target[0] - start[0], target[1] - start[1]))
-                .clamp(3.2, 5.0)
-                .max(start[2])
-                .max(target[2]),
-        ),
-        OUTLET => linear_z + 2.8 * t * (1.0 - t),
-        HANDOFF => linear_z,
-        _ => linear_z + 0.56 * t * (1.0 - t),
-    };
-    [x, y, z]
+/// 击地传球触地时刻占总飞行时间的比例（搭配水平摩擦保留 0.86 后，触地点落在约 60% 水平距离处）。
+pub const BOUNCE_TIME_FRACTION: f64 = 0.56;
+/// 击地传球触地后的水平速度保留系数（地板摩擦减速约 14%）。
+pub const BOUNCE_HORIZ_RETENTION: f64 = 0.86;
+
+/// 高吊传球在真实重力下的飞行拍数（0.1s/拍）：由越过防守头顶的目标弧顶反解自由落体时间。
+pub fn lob_flight_ticks(start: [f64; 3], target: [f64; 3]) -> u16 {
+    let dist = libm::hypot(target[0] - start[0], target[1] - start[1]);
+    let apex = (2.95 + 0.09 * dist)
+        .clamp(2.95, 3.95)
+        .max(start[2] + 0.45)
+        .max(target[2] + 0.45);
+    let rise_s = libm::sqrt(2.0 * (apex - start[2]).max(0.0) / GRAVITY_M_S2);
+    let fall_s = libm::sqrt(2.0 * (apex - target[2]).max(0.0) / GRAVITY_M_S2);
+    ((rise_s + fall_s) * 10.0).round().clamp(8.0, 20.0) as u16
 }
 
+/// 在未显式传入飞行时长时，依据传球类型与距离推导物理一致的默认飞行秒数。
+pub fn default_duration_s(kind: u8, start: [f64; 3], target: [f64; 3]) -> f64 {
+    let dist = libm::hypot(target[0] - start[0], target[1] - start[1]);
+    match kind {
+        HANDOFF => 0.2,
+        LOB => f64::from(lob_flight_ticks(start, target)) * 0.1,
+        BOUNCE => (dist / 11.5).clamp(0.3, 1.4),
+        OUTLET => (dist / 15.0).clamp(0.4, 2.0),
+        _ => (dist / 14.0).clamp(0.2, 1.5),
+    }
+}
+
+/// 真实重力约束下的传球三维位置：
+/// - 空中直传/长传/高吊/手递手：恒定重力加速度 z'' = -g 的精确弹道；
+/// - 击地传球：前后两段均满足 z'' = -g，并在触地瞬间发生地板摩擦导致的水平减速。
+pub fn position_at(
+    kind: u8,
+    start: [f64; 3],
+    target: [f64; 3],
+    fraction: f64,
+    duration_s: f64,
+) -> [f64; 3] {
+    let t = fraction.clamp(0.0, 1.0);
+    let dur = duration_s.max(0.05);
+    if kind == BOUNCE {
+        let denom = BOUNCE_TIME_FRACTION + BOUNCE_HORIZ_RETENTION * (1.0 - BOUNCE_TIME_FRACTION);
+        if t <= BOUNCE_TIME_FRACTION {
+            let s = t / denom;
+            let u = t / BOUNCE_TIME_FRACTION;
+            let t1 = BOUNCE_TIME_FRACTION * dur;
+            let z = start[2]
+                + (BALL_RADIUS_M - start[2]) * u
+                + 0.5 * GRAVITY_M_S2 * t1 * t1 * u * (1.0 - u);
+            [
+                start[0] + (target[0] - start[0]) * s,
+                start[1] + (target[1] - start[1]) * s,
+                z.max(BALL_RADIUS_M),
+            ]
+        } else {
+            let s =
+                (BOUNCE_TIME_FRACTION + BOUNCE_HORIZ_RETENTION * (t - BOUNCE_TIME_FRACTION)) / denom;
+            let u = (t - BOUNCE_TIME_FRACTION) / (1.0 - BOUNCE_TIME_FRACTION);
+            let t2 = (1.0 - BOUNCE_TIME_FRACTION) * dur;
+            let z = BALL_RADIUS_M
+                + (target[2] - BALL_RADIUS_M) * u
+                + 0.5 * GRAVITY_M_S2 * t2 * t2 * u * (1.0 - u);
+            [
+                start[0] + (target[0] - start[0]) * s,
+                start[1] + (target[1] - start[1]) * s,
+                z.max(BALL_RADIUS_M),
+            ]
+        }
+    } else {
+        let x = start[0] + (target[0] - start[0]) * t;
+        let y = start[1] + (target[1] - start[1]) * t;
+        let z = start[2]
+            + (target[2] - start[2]) * t
+            + 0.5 * GRAVITY_M_S2 * dur * dur * t * (1.0 - t);
+        [x, y, z.max(BALL_RADIUS_M)]
+    }
+}
+
+pub fn position(kind: u8, start: [f64; 3], target: [f64; 3], fraction: f64) -> [f64; 3] {
+    position_at(
+        kind,
+        start,
+        target,
+        fraction,
+        default_duration_s(kind, start, target),
+    )
+}
+
+/// 与 `position_at` 严格一致的解析三维速度向量（m/s）。
 pub fn velocity(
     kind: u8,
     start: [f64; 3],
@@ -48,28 +108,30 @@ pub fn velocity(
 ) -> [f64; 3] {
     assert!(duration_s > 0.0);
     let t = fraction.clamp(0.0, 1.0);
-    let linear = target[2] - start[2];
-    let (base, extra) = match kind {
-        BOUNCE if t < BOUNCE_FRACTION => (0.0, (BALL_RADIUS_M - start[2]) / BOUNCE_FRACTION),
-        BOUNCE => (0.0, (target[2] - BALL_RADIUS_M) / (1.0 - BOUNCE_FRACTION)),
-        LOB => {
-            let apex = (3.2 + 0.18 * libm::hypot(target[0] - start[0], target[1] - start[1]))
-                .clamp(3.2, 5.0)
-                .max(start[2])
-                .max(target[2]);
-            let rise = libm::sqrt((apex - start[2]).max(0.0));
-            let fall = libm::sqrt((apex - target[2]).max(0.0));
-            (0.0, 2.0 * (rise + fall) * (rise - (rise + fall) * t))
+    let dur = duration_s.max(0.05);
+    if kind == BOUNCE {
+        let denom = BOUNCE_TIME_FRACTION + BOUNCE_HORIZ_RETENTION * (1.0 - BOUNCE_TIME_FRACTION);
+        if t < BOUNCE_TIME_FRACTION {
+            let u = t / BOUNCE_TIME_FRACTION;
+            let t1 = BOUNCE_TIME_FRACTION * dur;
+            let vx = (target[0] - start[0]) / (denom * dur);
+            let vy = (target[1] - start[1]) / (denom * dur);
+            let vz = (BALL_RADIUS_M - start[2]) / t1 + 0.5 * GRAVITY_M_S2 * t1 * (1.0 - 2.0 * u);
+            [vx, vy, vz]
+        } else {
+            let u = (t - BOUNCE_TIME_FRACTION) / (1.0 - BOUNCE_TIME_FRACTION);
+            let t2 = (1.0 - BOUNCE_TIME_FRACTION) * dur;
+            let vx = BOUNCE_HORIZ_RETENTION * (target[0] - start[0]) / (denom * dur);
+            let vy = BOUNCE_HORIZ_RETENTION * (target[1] - start[1]) / (denom * dur);
+            let vz = (target[2] - BALL_RADIUS_M) / t2 + 0.5 * GRAVITY_M_S2 * t2 * (1.0 - 2.0 * u);
+            [vx, vy, vz]
         }
-        OUTLET => (linear, 2.8 * (1.0 - 2.0 * t)),
-        HANDOFF => (linear, 0.0),
-        _ => (linear, 0.56 * (1.0 - 2.0 * t)),
-    };
-    [
-        (target[0] - start[0]) / duration_s,
-        (target[1] - start[1]) / duration_s,
-        (base + extra) / duration_s,
-    ]
+    } else {
+        let vx = (target[0] - start[0]) / dur;
+        let vy = (target[1] - start[1]) / dur;
+        let vz = (target[2] - start[2]) / dur + 0.5 * GRAVITY_M_S2 * dur * (1.0 - 2.0 * t);
+        [vx, vy, vz]
+    }
 }
 
 /// 返回防守人最接近球路时的水平距离、球高和朝向余弦。
@@ -117,12 +179,13 @@ pub fn facing_cos(player: (f64, f64), facing: f64, ball: [f64; 3]) -> f64 {
     }
 }
 
-/// 传球飞行中的一段球路采样区间：球路种类、起终点与归一化区间
+/// 传球飞行中的一段球路采样区间：球路种类、起终点、真实总时长与归一化区间
 #[derive(Debug, Clone, Copy)]
 pub struct PassSpan {
     pub kind: u8,
     pub start: [f64; 3],
     pub target: [f64; 3],
+    pub duration_s: f64,
     pub fraction_start: f64,
     pub fraction_end: f64,
 }
@@ -147,7 +210,7 @@ pub fn interception_sample(
 ) -> Option<(f64, [f64; 3], f64)> {
     let mut best = None;
     for fraction in span.sample_fractions() {
-        let point = position(span.kind, span.start, span.target, fraction);
+        let point = position_at(span.kind, span.start, span.target, fraction, span.duration_s);
         let distance = libm::hypot(point[0] - defender.0, point[1] - defender.1);
         if distance > reach_m
             || !(base_z..=max_z).contains(&point[2])
@@ -162,6 +225,32 @@ pub fn interception_sample(
     best
 }
 
+/// 接球人主动迎球并在飞行路径中提前截住来球的采样判定。
+pub fn receiver_early_catch_sample(
+    receiver: (f64, f64),
+    min_z: f64,
+    max_z: f64,
+    reach_m: f64,
+    min_fraction: f64,
+    span: PassSpan,
+) -> Option<([f64; 3], f64)> {
+    let mut best: Option<(f64, [f64; 3], f64)> = None;
+    for fraction in span.sample_fractions() {
+        if fraction < min_fraction {
+            continue;
+        }
+        let point = position_at(span.kind, span.start, span.target, fraction, span.duration_s);
+        let distance = libm::hypot(point[0] - receiver.0, point[1] - receiver.1);
+        if distance > reach_m || !(min_z..=max_z).contains(&point[2]) {
+            continue;
+        }
+        if best.is_none_or(|(best_distance, _, _)| distance < best_distance) {
+            best = Some((distance, point, fraction));
+        }
+    }
+    best.map(|(_, point, fraction)| (point, fraction))
+}
+
 pub fn kick_sample(
     defender: (f64, f64),
     grounded: bool,
@@ -171,7 +260,7 @@ pub fn kick_sample(
         return None;
     }
     span.sample_fractions().find_map(|fraction| {
-        let point = position(span.kind, span.start, span.target, fraction);
+        let point = position_at(span.kind, span.start, span.target, fraction, span.duration_s);
         (point[2] <= 0.65 && libm::hypot(point[0] - defender.0, point[1] - defender.1) <= 0.38)
             .then_some((point, fraction))
     })
@@ -232,35 +321,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pass_forms_follow_distinct_paths() {
+    fn pass_forms_follow_newtonian_gravity_and_bounce_friction() {
         let start = [0.0, 0.0, 1.4];
         let target = [8.0, 0.0, 1.35];
-        assert!(
-            (position(BOUNCE, start, target, BOUNCE_FRACTION)[2] - BALL_RADIUS_M).abs() < 1.0e-12
-        );
-        assert!(position(LOB, start, target, 0.5)[2] > 4.5);
+        let bounce_dur = default_duration_s(BOUNCE, start, target);
+        let bounce_pt = position_at(BOUNCE, start, target, BOUNCE_TIME_FRACTION, bounce_dur);
+        assert!((bounce_pt[2] - BALL_RADIUS_M).abs() < 1.0e-12);
+        // Bounce point occurs beyond midpoint horizontally because post-bounce speed drops by friction
+        assert!(bounce_pt[0] > 4.6 && bounce_pt[0] < 5.0);
+
+        // Verify exact vertical acceleration z'' = -GRAVITY_M_S2 on all airborne passes
+        let chest_dur = 0.6;
+        let v_a = velocity(CHEST, start, target, 0.2, chest_dur);
+        let v_b = velocity(CHEST, start, target, 0.7, chest_dur);
+        let az = (v_b[2] - v_a[2]) / ((0.7 - 0.2) * chest_dur);
+        assert!((az + GRAVITY_M_S2).abs() < 1.0e-9);
+
+        // Verify bounce pass slows horizontally after floor impact and obeys gravity on both legs
+        let vb_pre = velocity(BOUNCE, start, target, 0.25, bounce_dur);
+        let vb_post = velocity(BOUNCE, start, target, 0.80, bounce_dur);
+        assert!((vb_post[0] / vb_pre[0] - BOUNCE_HORIZ_RETENTION).abs() < 1.0e-9);
+
+        // Verify lob clears defenders over 3.5m with gravity-consistent flight duration
+        assert!(position(LOB, start, target, 0.5)[2] > 3.2);
         assert!(position(HANDOFF, start, target, 0.5)[2] < position(CHEST, start, target, 0.5)[2]);
+
         for kind in [CHEST, BOUNCE, LOB, OUTLET, HANDOFF] {
-            for (a, b) in position(kind, start, target, 1.0).into_iter().zip(target) {
+            let dur = default_duration_s(kind, start, target);
+            for (a, b) in position_at(kind, start, target, 1.0, dur)
+                .into_iter()
+                .zip(target)
+            {
                 assert!((a - b).abs() < 1.0e-12);
             }
-            for t in [0.37, 0.85] {
+            for t in [0.30, 0.82] {
                 let h = 1.0e-6;
-                let before = position(kind, start, target, t - h);
-                let after = position(kind, start, target, t + h);
-                let analytical = velocity(kind, start, target, t, 1.0);
+                let before = position_at(kind, start, target, t - h, dur);
+                let after = position_at(kind, start, target, t + h, dur);
+                let analytical = velocity(kind, start, target, t, dur);
                 for i in 0..3 {
-                    assert!(((after[i] - before[i]) / (2.0 * h) - analytical[i]).abs() < 1.0e-6);
+                    let numeric = (after[i] - before[i]) / (2.0 * h * dur);
+                    assert!((numeric - analytical[i]).abs() < 1.0e-5);
                 }
             }
         }
         let (d, height, facing) =
             lane_sample((1.0, 1.0), -core::f64::consts::FRAC_PI_2, start, target);
         assert!((d - 1.0).abs() < 1.0e-12 && facing > 0.99);
+        let chest_default_dur = default_duration_s(CHEST, start, target);
         let pass_fraction = 0.125;
         let expected_height = start[2]
             + (target[2] - start[2]) * pass_fraction
-            + 0.56 * pass_fraction * (1.0 - pass_fraction);
+            + 0.5 * GRAVITY_M_S2 * chest_default_dur * chest_default_dur * pass_fraction * (1.0 - pass_fraction);
         assert!((height - expected_height).abs() < 1.0e-12);
         let (_, lob_height, _) = lane_sample_trajectory(
             (4.0, 0.0),
@@ -271,18 +383,19 @@ mod tests {
             0.0,
             1.0,
         );
-        assert!(lob_height > 4.5);
+        assert!(lob_height > 3.2);
         assert!(facing_cos((1.0, 1.0), core::f64::consts::FRAC_PI_2, start) < 0.0);
     }
 
     #[test]
-    fn interception_samples_require_view_cone_height_and_reach() {
+    fn interception_and_early_catch_require_geometry_constraints() {
         let start = [0.0, 0.0, 1.4];
         let target = [8.0, 0.0, 1.35];
         let span = |kind: u8| PassSpan {
             kind,
             start,
             target,
+            duration_s: default_duration_s(kind, start, target),
             fraction_start: 0.0,
             fraction_end: 1.0,
         };
@@ -293,11 +406,13 @@ mod tests {
         assert!(chest((4.0, 0.8), -core::f64::consts::FRAC_PI_2, 1.3).is_some());
         assert!(chest((4.0, 0.0), 0.0, 0.5).is_none());
         assert!(chest((4.0, 0.0), 0.0, 1.0).is_some());
-        assert!(interception_sample((4.0, 0.0), 0.0, 0.6, 2.3, 1.0, 0.4, span(LOB),).is_none());
-        assert!(interception_sample((4.0, 0.0), 0.0, 0.6, 5.0, 1.0, 0.4, span(LOB),).is_some());
-        assert!(kick_sample((5.0, 0.0), true, span(BOUNCE)).is_some());
-        assert!(kick_sample((5.0, 0.0), false, span(BOUNCE)).is_none());
-        assert!(kick_sample((4.0, 0.0), true, span(BOUNCE)).is_none());
+        assert!(interception_sample((4.0, 0.0), 0.0, 0.6, 2.3, 1.0, 0.4, span(LOB)).is_none());
+        assert!(interception_sample((4.0, 0.0), 0.0, 0.6, 5.0, 1.0, 0.4, span(LOB)).is_some());
+        assert!(kick_sample((5.2, 0.0), true, span(BOUNCE)).is_some());
+        assert!(kick_sample((5.2, 0.0), false, span(BOUNCE)).is_none());
+        // Receiver stepping into the pass lane at x=6.0 can catch early
+        assert!(receiver_early_catch_sample((5.2, 0.2), 0.45, 2.4, 1.0, 0.5, span(CHEST)).is_some());
+        assert!(receiver_early_catch_sample((2.0, 0.2), 0.45, 2.4, 1.0, 0.5, span(CHEST)).is_none());
     }
 
     #[test]

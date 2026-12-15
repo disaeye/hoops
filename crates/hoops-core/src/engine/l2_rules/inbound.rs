@@ -578,45 +578,93 @@ impl SimulationEngine {
             return Ok(());
         }
 
-        // Stage 2 (InboundPassFlight): Real inbound pass flight arc from inbounder to PG;
-        // inbounder immediately steps smoothly back inbounds once the pass is released.
+        // Stage 2 (InboundPassFlight): 锁定出手时的发球目标点，采用与活球传球统一的
+        // 真实重力弹道推进，并允许防守方在路径中拦截/拨飞发球。
         self.state.inbound_stage_ticks = self.state.inbound_stage_ticks.saturating_add(1);
         let inb_reentry_xy = self
             .geom
             .inbounds_nav_bounds(0.65)
             .clamp(inb_xy.0, inb_xy.1);
-        let _ = self.step_inbound_approach_kinematics(
-            team_idx,
-            def_idx,
-            inb_reentry_xy,
-            recv_xy,
-            inbounder_pos,
-            receiver_pos,
-        )?;
-
+        let locked_target_xy = (
+            self.state.inbound_pass_target_m[0],
+            self.state.inbound_pass_target_m[1],
+        );
         let pg_roster = self.state.team_states[team_idx].active_lineup_slots[receiver_pos];
-        let (pg_cur_x, pg_cur_y) = if pg_roster != ROSTER_IDX_NONE {
-            let p = &self.state.players[pg_roster as usize];
-            self.geom.inbounds_nav_bounds(0.08).clamp(p.x_m, p.y_m)
-        } else {
-            recv_xy
-        };
-        self.state.inbound_pass_target_m = [pg_cur_x, pg_cur_y, 1.25];
+        let inb_roster = self.state.team_states[team_idx].active_lineup_slots[inbounder_pos];
         let pass_dist = libm::hypot(
             self.state.inbound_pass_target_m[0] - self.state.inbound_pass_start_m[0],
             self.state.inbound_pass_target_m[1] - self.state.inbound_pass_start_m[1],
         );
         let total_flight = ((pass_dist / 1.35).round().clamp(3.0, 5.0)) as u8;
+        let duration_s = f64::from(total_flight.max(1)) * 0.1;
         let frac = (self.state.inbound_stage_ticks as f64 / total_flight.max(1) as f64).min(1.0);
-        for k in 0..2 {
-            self.state.ball.position_m[k] = self.state.inbound_pass_start_m[k]
-                + (self.state.inbound_pass_target_m[k] - self.state.inbound_pass_start_m[k]) * frac;
-        }
-        self.state.ball.position_m[2] = self.state.inbound_pass_start_m[2]
-            + (self.state.inbound_pass_target_m[2] - self.state.inbound_pass_start_m[2]) * frac
-            + 0.28 * 4.0 * frac * (1.0 - frac);
+        let prev_ball_pos = self.state.ball.position_m;
+        let new_ball_pos = crate::physics::pass::position_at(
+            crate::physics::pass::CHEST,
+            self.state.inbound_pass_start_m,
+            self.state.inbound_pass_target_m,
+            frac,
+            duration_s,
+        );
+        self.state.ball.position_m = new_ball_pos;
+        self.state.ball.velocity_m_s =
+            core::array::from_fn(|k| 10.0 * (new_ball_pos[k] - prev_ball_pos[k]));
         self.state.ball.ball_state = BallState::PassFlight;
         self.state.ball.owner_slot = None;
+
+        if let (Some(passer_slot_typed), Some(target_slot_typed)) = (
+            CourtSlot::from_team_pos(team_idx, inbounder_pos),
+            CourtSlot::from_team_pos(team_idx, receiver_pos),
+        ) {
+            let inb_pass_ctx = PassFlightContext {
+                passer_slot: passer_slot_typed,
+                target_slot: target_slot_typed,
+                pass_kind: crate::physics::pass::CHEST,
+                is_extra_pass: false,
+                ticks_elapsed: u16::from(self.state.inbound_stage_ticks),
+                total_flight_ticks: u16::from(total_flight),
+                start_pos_m: self.state.inbound_pass_start_m,
+                target_pos_m: self.state.inbound_pass_target_m,
+                intercepted_by: None,
+                will_bobble: false,
+            };
+            if self.evaluate_pass_corridor_interference(
+                crate::engine::l2_rules::pass_flight::PassCorridorContext {
+                    pass: inb_pass_ctx,
+                    pass_team: team_idx,
+                    def_idx,
+                    off_side: inb.side,
+                    def_side: inb.side.opponent(),
+                    pass_r: inb_roster,
+                    recv_r: pg_roster,
+                    frac,
+                },
+            )? {
+                self.state.inbound_context = None;
+                self.intent.inbound_roles = None;
+                self.state.oob_is_endline = false;
+                if self.state.game_phase == GamePhase::InboundSetup {
+                    self.state.game_phase = GamePhase::LiveBall;
+                    self.state.game_clock_running = true;
+                }
+                return Ok(());
+            }
+        }
+
+        let _ = self.step_inbound_approach_kinematics(
+            team_idx,
+            def_idx,
+            inb_reentry_xy,
+            locked_target_xy,
+            inbounder_pos,
+            receiver_pos,
+        )?;
+        let (pg_cur_x, pg_cur_y) = if pg_roster != ROSTER_IDX_NONE {
+            let p = &self.state.players[pg_roster as usize];
+            self.geom.inbounds_nav_bounds(0.08).clamp(p.x_m, p.y_m)
+        } else {
+            locked_target_xy
+        };
 
         if self.state.inbound_stage_ticks < total_flight {
             if adv_live_inbound_clock(self, &inb) {
