@@ -1427,13 +1427,13 @@ impl SimulationEngine {
                             let in_corner = (rim_xy.0 - px) * attack_dir < 3.8 && py.abs() > 4.8;
                             let (dx, dy) = if in_corner {
                                 // Corner lift/drift along sideline away from baseline (never clamped on baseline)
-                                let lift = 0.25 + 1.25 * 0.5 * (1.0 + wave);
+                                let lift = 0.15 + 0.65 * 0.5 * (1.0 + wave);
                                 (-attack_dir * lift, -py.signum() * 0.22 * (1.0 - wave.abs()))
                             } else {
                                 let rx = px - rim_xy.0;
                                 let ry = py - rim_xy.1;
                                 let rn = libm::hypot(rx, ry).max(1.0);
-                                (-ry / rn * 1.05 * wave, rx / rn * 1.05 * wave)
+                                (-ry / rn * 0.80 * wave, rx / rn * 0.80 * wave)
                             };
                             let (cx, cy) = bounds.clamp(spaced.0 + dx, spaced.1 + dy);
                             let (rx, ry) =
