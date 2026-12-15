@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { parseArgs } from 'node:util';
 import { assertStepStatus, HTR_HEADER_BYTES, HTR_RECORD_BYTES, validateNativeTrace } from './wasm_trace.mjs';
 import { createSystemCommandDriver, lastHashes } from './wasm_step.mjs';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
 const { values, positionals } = parseArgs({
   options: { wasm: { type: 'string' }, 'require-finished': { type: 'boolean' } },
   allowPositionals: true,

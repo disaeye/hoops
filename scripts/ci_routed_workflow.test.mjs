@@ -3,16 +3,18 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { ALL_GATES, GATE_NAMES, routeGates } from './ci_routes.mjs';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Routing invariants of the ACTIVE workflow (.github/workflows/ci.yml), which
 // was approved for activation. The structural merge-gate guard lives in
 // ci_workflow.test.mjs; these cases freeze how a pull request may shrink the
 // matrix and model GitHub's `needs` + `if: always()` result propagation. The
 // shell cases execute the real `route` step script against a throwaway Git
 // repository; they do not execute GitHub Actions itself.
-const workflow = readFileSync(path.join(import.meta.dirname, '../.github/workflows/ci.yml'), 'utf8');
+const workflow = readFileSync(path.join(__dirname, '../.github/workflows/ci.yml'), 'utf8');
 const checksHeader = workflow.indexOf('\n  checks:');
 const routeJob = workflow.slice(workflow.indexOf('\n  route:'), checksHeader);
 const checksJob = workflow.slice(checksHeader, workflow.indexOf('\n  required:'));
@@ -60,7 +62,7 @@ test('shared scripts, the workflow and unknown paths retain all four gates; no t
 // every reached script to be routed to that gate. This is what keeps a script
 // such as dev_local.sh, which only the browser gate runs, from being filed as
 // lint-only.
-const ROOT = path.join(import.meta.dirname, '..');
+const ROOT = path.join(__dirname, '..');
 const PKG = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const CHECK_SH = readFileSync(path.join(ROOT, 'scripts/check.sh'), 'utf8');
 // A reference is a `scripts/x.mjs` path anywhere in the file (also inside
@@ -200,7 +202,7 @@ test('the route step script runs every gate for the merge queue and a base witho
   assert.equal(routed('pull_request', 'HEAD'), `matrix=${JSON.stringify(matrixFor(ALL_GATES))}`);
   // Once the base carries the router, a documentation-only pull request routes to lint ...
   mkdirSync(path.join(dir, 'scripts'), { recursive: true });
-  writeFileSync(path.join(dir, 'scripts/ci_routes.mjs'), readFileSync(path.join(import.meta.dirname, 'ci_routes.mjs')));
+  writeFileSync(path.join(dir, 'scripts/ci_routes.mjs'), readFileSync(path.join(__dirname, 'ci_routes.mjs')));
   git('add', '.');
   commit();
   mkdirSync(path.join(dir, 'docs'), { recursive: true });

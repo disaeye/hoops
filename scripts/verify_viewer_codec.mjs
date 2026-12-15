@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { zstdDecompressSync } from 'node:zlib';
 
@@ -9,7 +10,8 @@ import {
   decodePublicFrameV1,
   decodeSoaZstdArchive, decodeCoachCompositePacket, decodeSidecarBundle } from '../viewer/codec.js';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
 const FIXTURES = path.join(ROOT, 'crates/hoops-output/tests/fixtures');
 
 // 1. Verify golden PublicFrameV1 (124 B) matches Rust JSON output bit-identically

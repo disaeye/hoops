@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 
-const script = path.join(import.meta.dirname, 'test_fast.sh');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const script = path.join(__dirname, 'test_fast.sh');
 
 function runFast(args, { stdout = '', code = 0, fastDev = '0' } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'hoops-fast-test-'));

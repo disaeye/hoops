@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Structural guard for the merge gate. It freezes what makes the four checks
 // binding: triggers, the frozen gate set, the required aggregation and the
 // evidence upload. Timing, caching and the pull-request routing job may
 // change; these may not. Routing invariants live in ci_routed_workflow.test.mjs.
-const workflow = readFileSync(path.join(import.meta.dirname, '../.github/workflows/ci.yml'), 'utf8');
+const workflow = readFileSync(path.join(__dirname, '../.github/workflows/ci.yml'), 'utf8');
 
 const GATE_NAMES = {
   lint: 'Format, Clippy and JS',

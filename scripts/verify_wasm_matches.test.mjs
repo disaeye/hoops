@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 
-const script = path.join(import.meta.dirname, 'verify_wasm_matches.sh');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const script = path.join(__dirname, 'verify_wasm_matches.sh');
 
 function runMatches(args, { failNative = '', failWasm = '' } = {}) {
   const target = mkdtempSync(path.join(tmpdir(), 'hoops wasm gate '));

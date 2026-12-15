@@ -3,9 +3,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { ALL_GATES, GATES, routeGates } from './ci_routes.mjs';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NAMES = {
   lint: 'Format, Clippy and JS',
   rust: 'Rust workspace tests',
@@ -55,7 +57,7 @@ test('the gate list is the frozen four-gate matrix in its fixed order', () => {
 });
 
 test('the CLI reports gates for a real commit range and the active workflow invokes it from the base revision', () => {
-  const active = readFileSync(path.join(import.meta.dirname, '../.github/workflows/ci.yml'), 'utf8');
+  const active = readFileSync(path.join(__dirname, '../.github/workflows/ci.yml'), 'utf8');
   assert.match(active, /git show "\$BASE_SHA:scripts\/ci_routes\.mjs" > "\$RUNNER_TEMP\/hoops-ci-routes\.mjs"/, 'routing is wired into the active workflow');
   assert.match(active, /node "\$RUNNER_TEMP\/hoops-ci-routes\.mjs" "\$BASE_SHA" HEAD/, 'the base revision router, not PR code, selects the gates');
   assert.match(active, /needs: \[route, checks\]/, 'the required check aggregates routing');
@@ -93,10 +95,10 @@ test('the git diff sees both sides of a rename and literal unusual paths', (t) =
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
   const commit = () => git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'test');
-  const call = () => JSON.parse(execFileSync(process.execPath, [path.join(import.meta.dirname, 'ci_routes.mjs'), 'HEAD~1', 'HEAD'], {
+  const call = () => JSON.parse(execFileSync(process.execPath, [path.join(__dirname, 'ci_routes.mjs'), 'HEAD~1', 'HEAD'], {
     cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request' },
   }).slice('matrix='.length));
-  const badRepository = spawnSync(process.execPath, [path.join(import.meta.dirname, 'ci_routes.mjs'), 'HEAD', 'HEAD'], {
+  const badRepository = spawnSync(process.execPath, [path.join(__dirname, 'ci_routes.mjs'), 'HEAD', 'HEAD'], {
     cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request' },
   });
   assert.equal(badRepository.status, 2);

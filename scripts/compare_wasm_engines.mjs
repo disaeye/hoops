@@ -1,10 +1,12 @@
 // 逐拍比较两份 hoops_core.wasm（重构前/后）在同一 MatchInitSpecV1 下的公开帧、调试帧与事件字节流。
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { parseArgs } from 'node:util';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
 const { values, positionals } = parseArgs({
   options: { 'max-ticks': { type: 'string' }, 'require-finished': { type: 'boolean' } },
   allowPositionals: true,
