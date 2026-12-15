@@ -169,8 +169,14 @@ async fn systemone_model_crud_test_and_live_decision_binding() {
     let models = list_json["models"].as_array().unwrap();
     assert_eq!(models.len(), 1);
     let masked = models[0]["api_key_masked"].as_str().unwrap();
-    assert!(!masked.contains("secret_9876"), "raw api key leaked: {masked}");
-    assert!(models[0].get("api_key").is_none(), "raw api_key field must not be serialized");
+    assert!(
+        !masked.contains("secret_9876"),
+        "raw api key leaked: {masked}"
+    );
+    assert!(
+        models[0].get("api_key").is_none(),
+        "raw api_key field must not be serialized"
+    );
 
     // 6. Test the saved model via POST /api/v1/models/sys1_jev/test
     let test_resp = app
@@ -187,7 +193,11 @@ async fn systemone_model_crud_test_and_live_decision_binding() {
         .unwrap();
     assert_eq!(test_resp.status(), StatusCode::OK);
     let test_json = read_json(test_resp).await;
-    assert_eq!(test_json["ok"].as_bool(), Some(true), "test failed: {test_json}");
+    assert_eq!(
+        test_json["ok"].as_bool(),
+        Some(true),
+        "test failed: {test_json}"
+    );
     assert_eq!(test_json["protocol"].as_str(), Some("systemone"));
     assert_eq!(test_json["confidence"].as_f64(), Some(0.91));
     assert!(test_json["selected_action"].as_str().is_some());
@@ -243,7 +253,10 @@ async fn systemone_model_crud_test_and_live_decision_binding() {
             .unwrap();
         assert_eq!(dec_resp.status(), StatusCode::OK);
         let dec_json = read_json(dec_resp).await;
-        decisions = dec_json["decisions"].as_array().cloned().unwrap_or_default();
+        decisions = dec_json["decisions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let has_model = decisions
             .iter()
             .any(|d| d["source"]["kind"].as_str() == Some("model"));
@@ -260,7 +273,10 @@ async fn systemone_model_crud_test_and_live_decision_binding() {
         });
     assert_eq!(model_dec["side"].as_str(), Some("home"));
     assert_eq!(model_dec["source"]["protocol"].as_str(), Some("systemone"));
-    assert_eq!(model_dec["source"]["model_id"].as_str(), Some("jev-mock-v1"));
+    assert_eq!(
+        model_dec["source"]["model_id"].as_str(),
+        Some("jev-mock-v1")
+    );
     assert_eq!(model_dec["confidence"].as_f64(), Some(0.91));
 
     // 9. Delete model profile and verify removal
@@ -289,7 +305,13 @@ async fn systemone_model_crud_test_and_live_decision_binding() {
         )
         .await
         .unwrap();
-    assert_eq!(read_json(list_after).await["models"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        read_json(list_after).await["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert!(
         hits.load(Ordering::SeqCst) >= 2,
         "mock SystemOne endpoint should have been called during live simulation"

@@ -115,7 +115,9 @@ pub struct SealedCmdSegMetaV1 {
 
 mod canonical_checkpoint_serde {
     use hoops_core::EngineCheckpointSnapshotV2;
-    use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{
+        de::Error as _, ser::Error as _, Deserialize, Deserializer, Serialize, Serializer,
+    };
 
     pub fn serialize<S: Serializer>(
         cp: &EngineCheckpointSnapshotV2,
@@ -128,14 +130,17 @@ mod canonical_checkpoint_serde {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<EngineCheckpointSnapshotV2, D::Error> {
+    ) -> Result<Box<EngineCheckpointSnapshotV2>, D::Error> {
         let val = serde_json::Value::deserialize(deserializer)?;
         if val.is_array() {
             let bytes: Vec<u8> = serde_json::from_value(val).map_err(D::Error::custom)?;
             EngineCheckpointSnapshotV2::decode_compat(&bytes)
+                .map(Box::new)
                 .map_err(|e| D::Error::custom(format!("{e:?}")))
         } else {
-            serde_json::from_value(val).map_err(D::Error::custom)
+            serde_json::from_value(val)
+                .map(Box::new)
+                .map_err(D::Error::custom)
         }
     }
 }
@@ -150,7 +155,7 @@ pub struct LiveServiceCheckpointV1 {
     pub sim_wal_applied_seq: u64,
     pub service_timer: ServiceTimerState,
     #[serde(with = "canonical_checkpoint_serde")]
-    pub engine_checkpoint: EngineCheckpointSnapshotV2,
+    pub engine_checkpoint: Box<EngineCheckpointSnapshotV2>,
     pub boxscore_state: LiveBoxScoreState,
     pub unsealed_tail_frames: Vec<PublicFrameV1>,
     pub unsealed_debug_frames: Vec<DebugOverlayFrameV1>,
@@ -337,8 +342,8 @@ type PendingCompactAck = (
 pub type RecoveredWalSimulation = (
     MatchInitSpecV2,
     LiveSessionConfigV1,
-    LiveServiceCheckpointV1,
-    SimulationEngine,
+    Box<LiveServiceCheckpointV1>,
+    Box<SimulationEngine>,
     Vec<(u64, u64, WalRecord)>,
 );
 
@@ -886,7 +891,7 @@ impl SharedDurableWalStore {
         lease_epoch: u64,
         init_spec: Arc<MatchInitSpecV2>,
         session_cfg: LiveSessionConfigV1,
-        baseline_cp: LiveServiceCheckpointV1,
+        baseline_cp: Box<LiveServiceCheckpointV1>,
     ) -> Result<([u8; 32], [u8; 32]), WalError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -1083,8 +1088,9 @@ impl SharedDurableWalStore {
             slot.durable_checkpoint_writer_epoch, slot.durable_checkpoint_gen
         ));
         let cp_bytes = fs::read(&cp_path).map_err(|e| WalError::Io(e.to_string()))?;
-        let cp: LiveServiceCheckpointV1 =
-            serde_json::from_slice(&cp_bytes).map_err(|e| WalError::Corrupted(e.to_string()))?;
+        let cp: Box<LiveServiceCheckpointV1> = Box::new(
+            serde_json::from_slice(&cp_bytes).map_err(|e| WalError::Corrupted(e.to_string()))?,
+        );
         if cp.sim_id != sim_id
             || cp.cp_gen != slot.durable_checkpoint_gen
             || cp.writer_lease_epoch != slot.durable_checkpoint_writer_epoch
@@ -1097,12 +1103,14 @@ impl SharedDurableWalStore {
         }
 
         let mut null_sink = VecSimSink::default();
-        let mut engine = SimulationEngine::from_checkpoint_snapshot(
-            &init_spec,
-            cp.engine_checkpoint.clone(),
-            &mut null_sink,
-        )
-        .map_err(|e| WalError::Corrupted(format!("checkpoint engine init: {e:?}")))?;
+        let mut engine = Box::new(
+            SimulationEngine::from_checkpoint_snapshot(
+                &init_spec,
+                (*cp.engine_checkpoint).clone(),
+                &mut null_sink,
+            )
+            .map_err(|e| WalError::Corrupted(format!("checkpoint engine init: {e:?}")))?,
+        );
 
         // Scan wal_log.bin bounded by authoritative_committed_wal_seq and > cp.wal_applied_seq
         let wal_path = self.shared.base_dir.join("wal_log.bin");
@@ -1656,8 +1664,8 @@ mod tests {
         cp_gen: u64,
         wal_applied_seq: u64,
         engine: &SimulationEngine,
-    ) -> LiveServiceCheckpointV1 {
-        LiveServiceCheckpointV1 {
+    ) -> Box<LiveServiceCheckpointV1> {
+        Box::new(LiveServiceCheckpointV1 {
             schema_version: 1,
             sim_id: sim_id.to_owned(),
             cp_gen,
@@ -1665,7 +1673,7 @@ mod tests {
             wal_applied_seq,
             sim_wal_applied_seq: wal_applied_seq,
             service_timer: ServiceTimerState::default(),
-            engine_checkpoint: engine.capture_checkpoint_snapshot(),
+            engine_checkpoint: Box::new(engine.capture_checkpoint_snapshot()),
             boxscore_state: LiveBoxScoreState::default(),
             unsealed_tail_frames: Vec::new(),
             unsealed_debug_frames: Vec::new(),
@@ -1679,7 +1687,7 @@ mod tests {
             events_snapshot: Vec::new(),
             state_hash_checkpoints: Vec::new(),
             missing_frame_ranges: Vec::new(),
-        }
+        })
     }
 
     #[tokio::test]
@@ -1697,7 +1705,7 @@ mod tests {
             )
             .unwrap();
         let mut null_sink = hoops_core::NullSimSink;
-        let mut ref_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
+        let mut ref_engine = Box::new(SimulationEngine::new(&spec, &mut null_sink).unwrap());
 
         let store = SharedDurableWalStore::open(&dir).unwrap();
         let session_cfg = LiveSessionConfigV1 {
@@ -1801,8 +1809,8 @@ mod tests {
         // `wal_engine` is the actor's engine: it steps and commits. `durable_engine`
         // only steps after a commit is acknowledged, so it always equals what the WAL
         // can recover — the invariant an actor upholds by aborting on a failed append.
-        let mut wal_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
-        let mut durable_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
+        let mut wal_engine = Box::new(SimulationEngine::new(&spec, &mut null_sink).unwrap());
+        let mut durable_engine = Box::new(SimulationEngine::new(&spec, &mut null_sink).unwrap());
 
         let store = SharedDurableWalStore::open(&dir).unwrap();
         let session_cfg = LiveSessionConfigV1 {
@@ -1871,7 +1879,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn recovery_fixture(tag: &str) -> (PathBuf, SharedDurableWalStore, SimulationEngine) {
+    fn recovery_fixture(tag: &str) -> (PathBuf, SharedDurableWalStore, Box<SimulationEngine>) {
         let dir = temp_sim_dir(tag);
         let cfg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs");
         let bundle = hoops_config::ConfigBundle::load_from_dir(&cfg_dir).unwrap();
@@ -1884,7 +1892,7 @@ mod tests {
                 hoops_core::StateHashMode::PerTickRolling,
             )
             .unwrap();
-        let engine = SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap();
+        let engine = Box::new(SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap());
         let store = SharedDurableWalStore::open(&dir).unwrap();
         let session = LiveSessionConfigV1 {
             schema_version: 1,
@@ -2028,7 +2036,8 @@ mod tests {
             hoops_core::StateHashMode::PerTickRolling,
         )
         .unwrap();
-        let mut second = SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap();
+        let mut second =
+            Box::new(SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap());
         let cfg = LiveSessionConfigV1 {
             schema_version: 1,
             sim_id: "sim-2".to_owned(),
@@ -2128,15 +2137,20 @@ mod tests {
         assert_eq!(
             restored_second
                 .capture_checkpoint_snapshot()
-                .try_to_canonical_le_bytes().expect("encode checkpoint"),
-            second.capture_checkpoint_snapshot().try_to_canonical_le_bytes().expect("encode checkpoint"),
+                .try_to_canonical_le_bytes()
+                .expect("encode checkpoint"),
+            second
+                .capture_checkpoint_snapshot()
+                .try_to_canonical_le_bytes()
+                .expect("encode checkpoint"),
             "checkpoint-only recovery must restore the canonical engine snapshot"
         );
         let cp_path = reopened
             .sim_dir("sim-2")
             .join("epoch_1_checkpoint_gen_1.bin");
         let cp_bytes = fs::read(&cp_path).unwrap();
-        let mut altered: LiveServiceCheckpointV1 = serde_json::from_slice(&cp_bytes).unwrap();
+        let mut altered: Box<LiveServiceCheckpointV1> =
+            Box::new(serde_json::from_slice(&cp_bytes).unwrap());
         altered.sim_wal_applied_seq = 0;
         fs::write(&cp_path, serde_json::to_vec(&altered).unwrap()).unwrap();
         assert!(matches!(

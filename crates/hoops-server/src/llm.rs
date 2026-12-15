@@ -612,12 +612,13 @@ pub fn parse_protocol_response(
                 .get("content")
                 .and_then(Value::as_array)
                 .and_then(|arr| {
-                    arr.iter().find(|block| {
-                        block.get("type").and_then(Value::as_str) == Some("tool_use")
-                    })
+                    arr.iter()
+                        .find(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
                 })
                 .and_then(|block| block.get("input"))
-                .ok_or_else(|| "missing tool_use content block in Anthropic response".to_string())?;
+                .ok_or_else(|| {
+                    "missing tool_use content block in Anthropic response".to_string()
+                })?;
             let action_id = tool_input
                 .get("action_id")
                 .and_then(Value::as_str)
@@ -658,7 +659,9 @@ fn extract_json_object(raw: &str) -> Result<Value, String> {
                 .map_err(|e| format!("failed to parse JSON object: {e}"));
         }
     }
-    Err(format!("model response did not contain valid JSON: {trimmed}"))
+    Err(format!(
+        "model response did not contain valid JSON: {trimmed}"
+    ))
 }
 
 fn build_headers(config: &ModelProfileConfig) -> Result<HeaderMap, String> {
@@ -722,7 +725,9 @@ pub async fn call_decision_model(
     let resp = client
         .post(&url)
         .headers(headers)
-        .timeout(Duration::from_millis(config.timeout_ms.clamp(1_000, 120_000)))
+        .timeout(Duration::from_millis(
+            config.timeout_ms.clamp(1_000, 120_000),
+        ))
         .json(&payload)
         .send()
         .await
@@ -737,7 +742,11 @@ pub async fn call_decision_model(
 
     if !(200..300).contains(&status) {
         let preview: String = text.chars().take(400).collect();
-        return Err((Some(status), latency_ms, format!("HTTP {status}: {preview}")));
+        return Err((
+            Some(status),
+            latency_ms,
+            format!("HTTP {status}: {preview}"),
+        ));
     }
 
     let json_body: Value = serde_json::from_str(&text)
@@ -778,7 +787,10 @@ pub async fn call_decision_model(
 /// Build a canonical end-of-game basketball decision scenario for model connectivity & schema testing.
 pub fn sample_test_decision_input() -> DecisionInput {
     let mut ctx = BTreeMap::new();
-    ctx.insert("situation".to_string(), "4th quarter clutch possession, trailing by 2".to_string());
+    ctx.insert(
+        "situation".to_string(),
+        "4th quarter clutch possession, trailing by 2".to_string(),
+    );
     DecisionInput {
         kind: DecisionKind::OnBallDecision,
         instruction: "You have the ball at the top of the key with 8 seconds left, trailing by 2. Choose the best legal basketball action.".to_string(),
@@ -920,10 +932,7 @@ impl ModelDecisionProvider {
     }
 }
 
-fn block_on_runtime<F: std::future::Future>(
-    handle: &tokio::runtime::Handle,
-    fut: F,
-) -> F::Output {
+fn block_on_runtime<F: std::future::Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
     if tokio::runtime::Handle::try_current().is_ok() {
         tokio::task::block_in_place(|| handle.block_on(fut))
     } else {
@@ -945,10 +954,7 @@ impl DecisionProvider for ModelDecisionProvider {
         let config = self.config.clone();
         let input_owned = input.clone();
         let handle = self.runtime.clone();
-        let result = block_on_runtime(
-            &handle,
-            call_decision_model(&client, &config, &input_owned),
-        );
+        let result = block_on_runtime(&handle, call_decision_model(&client, &config, &input_owned));
         match result {
             Ok((out, _status)) => Ok(out),
             Err((_status, _latency, err)) => Err(DecisionProviderError::Transport(err)),

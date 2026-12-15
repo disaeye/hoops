@@ -122,8 +122,10 @@ pub fn build_checkpoint_index(
     raw_stream_sha256: [u8; 32],
 ) -> Result<CheckpointIndex, ApiError> {
     let mut sink = VecSimSink::default();
-    let mut eng = SimulationEngine::new(&manifest.init_spec, &mut sink)
-        .map_err(|e| ApiError::internal(format!("index engine init: {e:?}")))?;
+    let mut eng = Box::new(
+        SimulationEngine::new(&manifest.init_spec, &mut sink)
+            .map_err(|e| ApiError::internal(format!("index engine init: {e:?}")))?,
+    );
     let mut builder = CheckpointIndexBuilder::default();
     builder.after_construction(&eng);
     let cmds = &manifest.applied_commands;
@@ -187,8 +189,10 @@ pub fn run_full_trace_with_index(
     max_ticks: usize,
 ) -> Result<FullTraceRun, ApiError> {
     let mut sink = VecSimSink::default();
-    let mut eng = SimulationEngine::new(init_spec, &mut sink)
-        .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?;
+    let mut eng = Box::new(
+        SimulationEngine::new(init_spec, &mut sink)
+            .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?,
+    );
     let mut cmds = Vec::new();
     let mut builder = CheckpointIndexBuilder::default();
     builder.after_construction(&eng);

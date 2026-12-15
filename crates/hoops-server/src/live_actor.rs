@@ -397,8 +397,10 @@ pub(crate) async fn spawn_live_match_with_clock(
     let guards = vec![g_player, g_sys, g_ev, g_tail];
 
     let mut init_sink = VecSimSink::default();
-    let mut engine = SimulationEngine::new(&init_spec, &mut init_sink)
-        .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?;
+    let mut engine = Box::new(
+        SimulationEngine::new(&init_spec, &mut init_sink)
+            .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?,
+    );
     engine.set_decision_router(decision_router);
 
     let header_pub = Hps1Header::from_init_spec(&init_spec, StreamVisibility::PublicOnly);
@@ -438,7 +440,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         .debug_frames
         .first()
         .unwrap_or(&engine.last_debug_frame);
-    let cp0 = LiveServiceCheckpointV1 {
+    let cp0 = Box::new(LiveServiceCheckpointV1 {
         schema_version: 1,
         sim_id: sim_id.clone(),
         cp_gen: 0,
@@ -446,7 +448,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         wal_applied_seq: 0,
         sim_wal_applied_seq: 0,
         service_timer: ServiceTimerState::default(),
-        engine_checkpoint: engine.capture_checkpoint_snapshot(),
+        engine_checkpoint: Box::new(engine.capture_checkpoint_snapshot()),
         boxscore_state: boxscore.clone(),
         unsealed_tail_frames: vec![init_frame],
         unsealed_debug_frames: vec![init_dbg],
@@ -460,7 +462,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         events_snapshot: init_sink.events.clone(),
         state_hash_checkpoints: vec![(0, engine.last_hashes.2)],
         missing_frame_ranges: Vec::new(),
-    };
+    });
 
     // Registration writes three files and fsyncs the manifest; keep it off the runtime.
     let init_spec_arc = Arc::new(init_spec);
@@ -487,10 +489,10 @@ pub(crate) async fn spawn_live_match_with_clock(
         header_auth: header_auth.clone(),
         ctrl_tx,
         sealing_rx,
-            decision_tape: shared_decision_tape,
-};
+        decision_tape: shared_decision_tape,
+    };
 
-    let actor = LiveActor {
+    let actor = Box::new(LiveActor {
         sim_id,
         lease_epoch,
         pace_multiplier,
@@ -533,7 +535,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         decision_tape: actor_decision_tape,
         #[cfg(feature = "live-trace")]
         trace: LiveTrace::from_env(),
-    };
+    });
 
     // The actor task returns its terminal record on natural finish (None on abort or
     // lease loss); the caller reaps the handle and promotes the record when it exits.
@@ -550,7 +552,7 @@ struct LiveActor {
     lease_epoch: u64,
     pace_multiplier: u8,
     init_spec: Arc<MatchInitSpecV2>,
-    engine: SimulationEngine,
+    engine: Box<SimulationEngine>,
     clock: Arc<dyn ServiceClock>,
     header_pub: Hps1Header,
     header_auth: Hps1Header,
@@ -1650,7 +1652,7 @@ impl LiveActor {
             return Ok(());
         }
         self.cp_gen += 1;
-        let cp = LiveServiceCheckpointV1 {
+        let cp = Box::new(LiveServiceCheckpointV1 {
             schema_version: 1,
             sim_id: self.sim_id.clone(),
             cp_gen: self.cp_gen,
@@ -1658,7 +1660,7 @@ impl LiveActor {
             wal_applied_seq: wal_seq,
             sim_wal_applied_seq: sim_wal_seq,
             service_timer: self.service_timer,
-            engine_checkpoint: self.engine.capture_checkpoint_snapshot(),
+            engine_checkpoint: Box::new(self.engine.capture_checkpoint_snapshot()),
             boxscore_state: self.boxscore.clone(),
             unsealed_tail_frames: self.open_tail_frames.clone(),
             unsealed_debug_frames: self.open_tail_debug.clone(),
@@ -1672,7 +1674,7 @@ impl LiveActor {
             events_snapshot: self.open_tail_events.clone(),
             state_hash_checkpoints: self.state_hash_checkpoints.clone(),
             missing_frame_ranges: self.missing_frame_ranges.clone(),
-        };
+        });
         self.wal
             .save_and_register_checkpoint(&self.sim_id, self.lease_epoch, &cp)
             .await

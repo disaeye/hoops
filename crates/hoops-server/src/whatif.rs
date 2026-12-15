@@ -214,7 +214,7 @@ struct BaselineReplayOutput {
     init_spec: MatchInitSpecV2,
     applied_commands: Vec<AnchoredCommand>,
     base_sink: VecSimSink,
-    branch_snapshot: EngineCheckpointSnapshotV2,
+    branch_snapshot: Box<EngineCheckpointSnapshotV2>,
     branch_prefix_frames: usize,
     branch_prefix_debug: usize,
     branch_prefix_events: usize,
@@ -1007,9 +1007,10 @@ fn baseline_from_checkpoint_index(
     }
 
     let mut sink = NullSimSink;
-    let mut eng =
+    let mut eng = Box::new(
         SimulationEngine::from_checkpoint_snapshot(init_spec, snapshot.clone(), &mut sink)
-            .map_err(|e| internal(&format!("index engine restore: {e:?}")))?;
+            .map_err(|e| internal(&format!("index engine restore: {e:?}")))?,
+    );
     if eng.state.sim_tick != anchor_tick {
         return Err(internal("restored engine tick disagrees with its anchor"));
     }
@@ -1057,7 +1058,7 @@ fn baseline_from_checkpoint_index(
             "match ended before the branch tick during index catch-up",
         ));
     }
-    let branch_snapshot = eng.capture_checkpoint_snapshot();
+    let branch_snapshot = Box::new(eng.capture_checkpoint_snapshot());
     let branch_prefix_frames = frames.partition_point(|f| f.tick < effective_branch);
     let branch_prefix_debug = debug.partition_point(|d| d.tick < effective_branch);
     let branch_prefix_events = events.partition_point(|e| e.tick < effective_branch);
@@ -1102,11 +1103,13 @@ fn replay_baseline_from_tick_zero(
     let init_spec = manifest.init_spec;
     let applied_commands = manifest.applied_commands;
     let mut base_sink = VecSimSink::default();
-    let mut eng = SimulationEngine::new(&init_spec, &mut base_sink)
-        .map_err(|e| ApiError::internal(format!("baseline engine init: {e:?}")))?;
+    let mut eng = Box::new(
+        SimulationEngine::new(&init_spec, &mut base_sink)
+            .map_err(|e| ApiError::internal(format!("baseline engine init: {e:?}")))?,
+    );
 
     let mut ci = 0usize;
-    let mut branch_snapshot: Option<EngineCheckpointSnapshotV2> = None;
+    let mut branch_snapshot: Option<Box<EngineCheckpointSnapshotV2>> = None;
     let mut branch_prefix_frames = 0usize;
     let mut branch_prefix_debug = 0usize;
     let mut branch_prefix_events = 0usize;
@@ -1114,7 +1117,7 @@ fn replay_baseline_from_tick_zero(
     let mut branch_cmd_split_idx = 0usize;
 
     if branch_tick == 0 {
-        branch_snapshot = Some(eng.capture_checkpoint_snapshot());
+        branch_snapshot = Some(Box::new(eng.capture_checkpoint_snapshot()));
         branch_prefix_frames = base_sink.public_frames.len();
         branch_prefix_debug = base_sink.debug_frames.len();
         branch_prefix_events = base_sink.events.len();
@@ -1125,7 +1128,7 @@ fn replay_baseline_from_tick_zero(
     let mut guard = 0usize;
     while !matches!(eng.state.cursor, EngineCursor::GameFinished) && guard < 220_000 {
         if branch_snapshot.is_none() && eng.state.sim_tick >= branch_tick {
-            branch_snapshot = Some(eng.capture_checkpoint_snapshot());
+            branch_snapshot = Some(Box::new(eng.capture_checkpoint_snapshot()));
             branch_prefix_frames = base_sink.public_frames.len();
             branch_prefix_debug = base_sink.debug_frames.len();
             branch_prefix_events = base_sink.events.len();
@@ -1172,7 +1175,7 @@ fn replay_baseline_from_tick_zero(
         branch_prefix_events = base_sink.events.len();
         branch_prefix_hashes = base_sink.hashes.len();
         branch_cmd_split_idx = ci;
-        eng.capture_checkpoint_snapshot()
+        Box::new(eng.capture_checkpoint_snapshot())
     });
 
     let baseline_score = extract_engine_scores(&eng);
@@ -1377,14 +1380,16 @@ fn stitch_prefix_and_suffix(
 
 fn run_from_branch_checkpoint(
     spec: &MatchInitSpecV2,
-    snapshot: EngineCheckpointSnapshotV2,
+    snapshot: Box<EngineCheckpointSnapshotV2>,
     historical_cmds: &[AnchoredCommand],
     overrides: &[PreparedOverrideCommand],
     horizon_cutoff: Option<u32>,
 ) -> Result<SimulationRunResult, ApiError> {
     let mut sink = VecSimSink::default();
-    let mut eng = SimulationEngine::from_checkpoint_snapshot(spec, snapshot, &mut sink)
-        .map_err(|e| ApiError::internal(format!("branch checkpoint init: {e:?}")))?;
+    let mut eng = Box::new(
+        SimulationEngine::from_checkpoint_snapshot(spec, *snapshot, &mut sink)
+            .map_err(|e| ApiError::internal(format!("branch checkpoint init: {e:?}")))?,
+    );
 
     let mut next_client_req_id = [
         eng.state.highest_client_request_id[0].saturating_add(1),
@@ -2013,7 +2018,7 @@ mod baseline_differential_tests {
             )
             .unwrap();
         let mut sink = VecSimSink::default();
-        SimulationEngine::new(&spec, &mut sink).unwrap();
+        let _eng = Box::new(SimulationEngine::new(&spec, &mut sink).unwrap());
         let header = Hps1Header::from_init_spec(&spec, StreamVisibility::AuthoritativeFull);
         let stream = hoops_output::encode_raw_stream(
             &sink.public_frames,
@@ -2090,7 +2095,7 @@ mod baseline_differential_tests {
             .find(|(anchor, _)| *anchor == tick)
             .map(|(_, snapshot)| snapshot)
             .expect("periodic anchor at receipt tick");
-        assert_eq!(old.branch_snapshot, *snapshot);
+        assert_eq!(*old.branch_snapshot, *snapshot);
         assert_eq!(snapshot.state.next_ingress_seq, ingress);
         assert_eq!(old.branch_cmd_split_idx, insertion);
     }

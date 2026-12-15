@@ -302,10 +302,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/models",
             get(list_models_handler).post(upsert_model_handler),
         )
-        .route(
-            "/api/v1/models/test",
-            post(test_model_draft_handler),
-        )
+        .route("/api/v1/models/test", post(test_model_draft_handler))
         .route(
             "/api/v1/models/{model_id}",
             put(update_model_handler).delete(delete_model_handler),
@@ -1735,7 +1732,6 @@ pub fn _unused_helpers_routes(sc: u16, spec: &MatchInitSpecV2) -> bool {
     decode_shot_clock_opt(sc).is_ok() && !spec.to_canonical_le_bytes().is_empty()
 }
 
-
 fn build_decision_router(
     state: &AppState,
     home: Option<&TeamDecisionBinding>,
@@ -1820,9 +1816,7 @@ fn build_decision_router(
     Ok(router)
 }
 
-async fn list_models_handler(
-    State(state): State<AppState>,
-) -> Json<serde_json::Value> {
+async fn list_models_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "models": state.model_store.list_public(),
         "protocols": [
@@ -1845,7 +1839,10 @@ async fn upsert_model_handler(
         .model_store
         .upsert(payload)
         .map_err(|e| ApiError::bad_request("InvalidModelConfig", e))?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "model": saved }))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "model": saved })),
+    ))
 }
 
 async fn update_model_handler(
@@ -1870,7 +1867,10 @@ async fn delete_model_handler(
         .delete(&model_id)
         .map_err(|e| ApiError::internal(format!("failed to delete model: {e}")))?;
     if !deleted {
-        return Err(ApiError::not_found("ModelNotFound", "model profile not found"));
+        return Err(ApiError::not_found(
+            "ModelNotFound",
+            "model profile not found",
+        ));
     }
     Ok(Json(serde_json::json!({ "deleted": true, "id": model_id })))
 }
@@ -1895,7 +1895,9 @@ async fn test_model_saved_handler(
         .model_store
         .get(&model_id)
         .ok_or_else(|| ApiError::not_found("ModelNotFound", "model profile not found"))?;
-    Ok(Json(crate::llm::test_model_profile(&state.http_client, &cfg).await))
+    Ok(Json(
+        crate::llm::test_model_profile(&state.http_client, &cfg).await,
+    ))
 }
 
 async fn decisions_handler(
