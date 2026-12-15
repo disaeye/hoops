@@ -12,19 +12,19 @@
 
 仿真引擎严格按从高层意图到底层物理的约束顺序组织，**上层只提出意图，下层拥有物理与规则否决权**：
 
-1. **L4 教练与球队战术层**（`engine/l4_coach/`）：决定进攻战术调用、防守轮转/协防体系、暂停与人员轮换意图。
-2. **L3 球员认知与决策层**（`engine/l3_cognition/`）：在有限信息与场上局势下，生成持球、无球与防守反应决策。
-3. **L2 篮球动作与规则裁决层**（`engine/l2_rules/`）：独立规则引擎依据 NBA / FIBA 规则裁决犯规、违例、投篮、篮板、球权与发球恢复，并提交权威比赛事件。
-4. **L1 连续物理与空间约束层**（`engine/l1_physics/`）：负责连续碰撞检测、运动学边界与空间占位，保证任何动作都服从物理可行性。
+1. **L4 教练与球队战术层**（`engine/l4_coach/`，含 `play_orchestration.rs` 战术编排、`coach_decisions.rs`、`rotation.rs`、`play_handoff.rs`）：决定进攻战术调用与推进编排、防守轮转/协防体系、暂停与人员轮换意图。
+2. **L3 球员认知与决策层**（`engine/l3_cognition/`，含 `offense_{kinematics,scoring,possession,shooting}.rs`、`offball_intent.rs`、`defense_intent.rs`）：在有限信息与场上局势下，生成持球、无球与防守反应决策，并将进攻运动学、得分评估、球权处理与投篮选择拆分为独立子模块。
+3. **L2 篮球动作与规则裁决层**（`engine/l2_rules/`，含 `inbound.rs`、`free_throws.rs`、`shot_flight.rs`、`rebound.rs`、`pass_flight.rs`、`contact_rules.rs`、`rules_commit.rs`）：独立规则引擎依据 NBA / FIBA 规则裁决犯规、违例、发球、罚球、投篮飞行、篮板、传球飞行与球权切换，并提交权威比赛事件。
+4. **L1 连续物理与空间约束层**（`engine/l1_physics/`，含 `shot_hand.rs`、`kinematics.rs`、`physics.rs`、`screens.rs`）：负责连续碰撞检测、运动学边界、投篮手部发力与空间占位，保证任何动作都服从物理可行性。
 
 ## 3. 统一决策层与多协议模型接入
 
 ### 单一 `DecisionProvider` 接口
-所有篮球决策统一收口到 `crates/hoops-core/src/decision.rs（底层确定性执行钩子隔离在 `execution_hooks.rs`）` 的 `DecisionProvider` trait 与 `DecisionRouter`：
+所有篮球决策统一收口到 `crates/hoops-core/src/decision.rs`（底层确定性执行钩子隔离在 `execution_hooks.rs`）的 `DecisionProvider` trait 与 `DecisionRouter`：
 
 - **内置启发式**（`CodeDecisionProvider`）、**外部 AI/LLM 模型**（`hoops-server` 中的 `ModelDecisionProvider`）与**确定性回放磁带**（`ReplayTapeDecisionProvider`）实现完全相同的 `DecisionInput` → `DecisionOutput` 契约，可按球队（主/客）和决策域细粒度路由。
 - 当前覆盖 8 个全主体决策域：球员层（`OnBallDecision`、`OffBallDecision`、`DefensiveDecision`）、教练层（`PlayCall`、`DefenseScheme`、`Substitution`、`GameManagement`）与裁判层（`RefereeCall`）。
-- **异步认知节拍原则**：L3 意图决策与 L1 10Hz 物理执行分离。每名球员拥有赛前固化的个体认知边界 `[t_min, t_max]`（纯生理/认知极限，与状态和角色无关），实际重评间隔由实时状态与当前角色投入度作为偏移量叠加在基准值上并在自身包络内截断；严禁按持球/无球/防守硬编码全局固定周期。
+- **异步认知节拍与 `PDC1` 检查点持久化**：L3 意图决策与 L1 10Hz 物理执行分离。每名球员拥有赛前固化的个体认知边界 `[t_min, t_max]`（纯生理/认知极限，与状态和角色无关），实际重评间隔由实时状态与当前角色投入度作为偏移量叠加在基准值上并在自身包络内截断；严禁按持球/无球/防守硬编码全局固定周期。每名球员的异步决策时钟 `PlayerDecisionClock` 通过检查点 TLV 扩展段 `PDC1`（位于 `SRP1` 之后、`INT1` 之前，向后兼容缺省旧快照）序列化，保证任意拍中断/恢复后的决策节拍与状态哈希逐位一致。
 - **合法性与隔离边界**：引擎先生成并过滤 `legal_actions` 供决策方选择；发往外部模型前必须经由 `sanitized_for_model()` 剥离内部 `heuristic_score`，防止模型依赖或泄露内置启发式打分；模型返回非法动作或超时出错时，引擎无痛回退至内置启发式，保证 5v5 比赛状态与确定性不被破坏。
 
 ### 多协议模型网关（`crates/hoops-server/src/llm.rs`）
