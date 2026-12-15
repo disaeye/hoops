@@ -7,6 +7,9 @@ use super::config_ir::MatchInitSpecV2;
 use super::intent_state::{EngineIntentState, INTENT_STATE_TAG};
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 use crate::commands::*;
+use crate::decision::{
+    CognitiveBounds, DefensiveIntent, OffBallIntent, PlayerDecisionClock, PlayerIntent,
+};
 use crate::defense_plan::TeamDefensePlan;
 use crate::enums::*;
 use crate::events::GameRecordEventV1;
@@ -330,6 +333,17 @@ pub(crate) fn write_game_state_extensions(state: &GameState, out: &mut Vec<u8>) 
         out.extend_from_slice(SCREEN_READ_PERSISTENCE_TAG);
         srp.write_canonical_le(out);
     }
+    let default_clock = PlayerDecisionClock::default();
+    if state
+        .players
+        .iter()
+        .any(|p| p.decision_clock != default_clock)
+    {
+        out.extend_from_slice(PLAYER_DECISION_CLOCK_TAG);
+        for player in &state.players {
+            player.decision_clock.write_canonical_le(out);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -348,12 +362,13 @@ impl V2TailEvidence {
         let rem = reader.remaining();
         if rem > 0 && rem < 4 {
             if let Some(bytes) = reader.peek_bytes(rem) {
-                const KNOWN: [&[u8; 4]; 6] = [
+                const KNOWN: [&[u8; 4]; 7] = [
                     TRANSITION_STATE_TAG,
                     SHOT_LIFECYCLE_TAG,
                     SHOT_LIFECYCLE_V2_TAG,
                     OFFBALL_SPACING_HYSTERESIS_TAG,
                     SCREEN_READ_PERSISTENCE_TAG,
+                    PLAYER_DECISION_CLOCK_TAG,
                     INTENT_STATE_TAG,
                 ];
                 if KNOWN.iter().any(|tag| &tag[..rem] == bytes) {
@@ -375,36 +390,42 @@ impl GameState {
             reader.read_bytes(TRANSITION_STATE_TAG.len())?;
             self.transition_lanes = Some(TransitionLanes::read_canonical_le(reader)?);
         }
-        let shl_presence =
-            if reader.peek_bytes(SHOT_LIFECYCLE_TAG.len()) == Some(SHOT_LIFECYCLE_TAG) {
-                ev.matched_any_v2_tag = true;
-                reader.read_bytes(SHOT_LIFECYCLE_TAG.len())?;
-                self.shot_lifecycle = ShotLifecycleState::read_canonical_le(reader)?;
-                ShotLifecycleWirePresence::WireShl1
-            } else if reader.peek_bytes(SHOT_LIFECYCLE_V2_TAG.len()) == Some(SHOT_LIFECYCLE_V2_TAG)
-            {
-                ev.matched_any_v2_tag = true;
-                reader.read_bytes(SHOT_LIFECYCLE_V2_TAG.len())?;
-                self.shot_lifecycle = ShotLifecycleState::read_v2_canonical_le(reader)?;
-                ShotLifecycleWirePresence::WireShl2
-            } else {
-                ShotLifecycleWirePresence::WireAbsent
-            };
+        let shl_presence = if reader.peek_bytes(SHOT_LIFECYCLE_TAG.len())
+            == Some(SHOT_LIFECYCLE_TAG)
+        {
+            ev.matched_any_v2_tag = true;
+            reader.read_bytes(SHOT_LIFECYCLE_TAG.len())?;
+            self.shot_lifecycle = ShotLifecycleState::read_canonical_le(reader)?;
+            ShotLifecycleWirePresence::WireShl1
+        } else if reader.peek_bytes(SHOT_LIFECYCLE_V2_TAG.len()) == Some(SHOT_LIFECYCLE_V2_TAG) {
+            ev.matched_any_v2_tag = true;
+            reader.read_bytes(SHOT_LIFECYCLE_V2_TAG.len())?;
+            self.shot_lifecycle = ShotLifecycleState::read_v2_canonical_le(reader)?;
+            ShotLifecycleWirePresence::WireShl2
+        } else {
+            ShotLifecycleWirePresence::WireAbsent
+        };
         if reader.peek_bytes(OFFBALL_SPACING_HYSTERESIS_TAG.len())
             == Some(OFFBALL_SPACING_HYSTERESIS_TAG)
         {
             ev.matched_any_v2_tag = true;
             reader.read_bytes(OFFBALL_SPACING_HYSTERESIS_TAG.len())?;
-            self.offball_spacing_hysteresis =
-                Some(Box::new(OffballSpacingHysteresis::read_canonical_le(reader)?));
+            self.offball_spacing_hysteresis = Some(Box::new(
+                OffballSpacingHysteresis::read_canonical_le(reader)?,
+            ));
         }
-        if reader.peek_bytes(SCREEN_READ_PERSISTENCE_TAG.len())
-            == Some(SCREEN_READ_PERSISTENCE_TAG)
+        if reader.peek_bytes(SCREEN_READ_PERSISTENCE_TAG.len()) == Some(SCREEN_READ_PERSISTENCE_TAG)
         {
             ev.matched_any_v2_tag = true;
             reader.read_bytes(SCREEN_READ_PERSISTENCE_TAG.len())?;
-            self.screen_read_persistence =
-                Some(ScreenReadPersistence::read_canonical_le(reader)?);
+            self.screen_read_persistence = Some(ScreenReadPersistence::read_canonical_le(reader)?);
+        }
+        if reader.peek_bytes(PLAYER_DECISION_CLOCK_TAG.len()) == Some(PLAYER_DECISION_CLOCK_TAG) {
+            ev.matched_any_v2_tag = true;
+            reader.read_bytes(PLAYER_DECISION_CLOCK_TAG.len())?;
+            for player in &mut self.players {
+                player.decision_clock = PlayerDecisionClock::read_canonical_le(reader)?;
+            }
         }
         Ok(shl_presence)
     }
@@ -1413,8 +1434,207 @@ pub const SHOT_LIFECYCLE_TAG: &[u8; 4] = b"SHL1";
 pub const SHOT_LIFECYCLE_V2_TAG: &[u8; 4] = b"SHL2";
 // Phase F extension carrying off-ball spacing target hysteresis (after SHL1/SHL2, before SRP1/INT1).
 pub const OFFBALL_SPACING_HYSTERESIS_TAG: &[u8; 4] = b"OSH1";
-// Phase G extension carrying screen-read wait persistence (after OSH1, before INT1).
+// Phase G extension carrying screen-read wait persistence (after OSH1, before PDC1/INT1).
 pub const SCREEN_READ_PERSISTENCE_TAG: &[u8; 4] = b"SRP1";
+// Per-player asynchronous decision clock & L3 intent state (after SRP1, before INT1).
+pub const PLAYER_DECISION_CLOCK_TAG: &[u8; 4] = b"PDC1";
+
+impl CanonicalLeBytes for CognitiveBounds {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.t_min_ticks.write_canonical_le(out);
+        self.t_max_ticks.write_canonical_le(out);
+        self.base_ticks.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            t_min_ticks: u8::read_canonical_le(reader)?,
+            t_max_ticks: u8::read_canonical_le(reader)?,
+            base_ticks: u8::read_canonical_le(reader)?,
+        })
+    }
+}
+
+impl CanonicalLeBytes for OffBallIntent {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::SpaceToCorner { left } => {
+                0u8.write_canonical_le(out);
+                left.write_canonical_le(out);
+            }
+            Self::SpaceToWing { left } => {
+                1u8.write_canonical_le(out);
+                left.write_canonical_le(out);
+            }
+            Self::SpaceToDunker { left } => {
+                2u8.write_canonical_le(out);
+                left.write_canonical_le(out);
+            }
+            Self::CutToRim => 3u8.write_canonical_le(out),
+            Self::BackdoorCut => 4u8.write_canonical_le(out),
+            Self::SetBallScreen => 5u8.write_canonical_le(out),
+            Self::SetOffBallScreen { target_slot } => {
+                6u8.write_canonical_le(out);
+                target_slot.write_canonical_le(out);
+            }
+            Self::RollToRim => 7u8.write_canonical_le(out),
+            Self::ShortRoll => 8u8.write_canonical_le(out),
+            Self::PopToPerimeter => 9u8.write_canonical_le(out),
+            Self::CrashOffensiveGlass => 10u8.write_canonical_le(out),
+            Self::TransitionGetBack => 11u8.write_canonical_le(out),
+        }
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let tag = u8::read_canonical_le(reader)?;
+        match tag {
+            0 => Ok(Self::SpaceToCorner {
+                left: bool::read_canonical_le(reader)?,
+            }),
+            1 => Ok(Self::SpaceToWing {
+                left: bool::read_canonical_le(reader)?,
+            }),
+            2 => Ok(Self::SpaceToDunker {
+                left: bool::read_canonical_le(reader)?,
+            }),
+            3 => Ok(Self::CutToRim),
+            4 => Ok(Self::BackdoorCut),
+            5 => Ok(Self::SetBallScreen),
+            6 => Ok(Self::SetOffBallScreen {
+                target_slot: u8::read_canonical_le(reader)?,
+            }),
+            7 => Ok(Self::RollToRim),
+            8 => Ok(Self::ShortRoll),
+            9 => Ok(Self::PopToPerimeter),
+            10 => Ok(Self::CrashOffensiveGlass),
+            11 => Ok(Self::TransitionGetBack),
+            other => Err(DecodeError::InvalidEnumValue {
+                field: "OffBallIntent",
+                value: u32::from(other),
+            }),
+        }
+    }
+}
+
+impl CanonicalLeBytes for DefensiveIntent {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::TightPressure => 0u8.write_canonical_le(out),
+            Self::SagContain => 1u8.write_canonical_le(out),
+            Self::FightOverScreen => 2u8.write_canonical_le(out),
+            Self::GoUnderScreen => 3u8.write_canonical_le(out),
+            Self::CallSwitch { partner_slot } => {
+                4u8.write_canonical_le(out);
+                partner_slot.write_canonical_le(out);
+            }
+            Self::HedgeAndRecover => 5u8.write_canonical_le(out),
+            Self::BlitzTrap => 6u8.write_canonical_le(out),
+            Self::ContestJump => 7u8.write_canonical_le(out),
+            Self::StayDown => 8u8.write_canonical_le(out),
+            Self::DenyPass => 9u8.write_canonical_le(out),
+            Self::StayHome => 10u8.write_canonical_le(out),
+            Self::StuntAndRecover => 11u8.write_canonical_le(out),
+            Self::HelpRotate { target_slot } => {
+                12u8.write_canonical_le(out);
+                target_slot.write_canonical_le(out);
+            }
+            Self::Closeout { target_slot } => {
+                13u8.write_canonical_le(out);
+                target_slot.write_canonical_le(out);
+            }
+            Self::BoxOut { target_slot } => {
+                14u8.write_canonical_le(out);
+                target_slot.write_canonical_le(out);
+            }
+            Self::ChaseRebound => 15u8.write_canonical_le(out),
+        }
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let tag = u8::read_canonical_le(reader)?;
+        match tag {
+            0 => Ok(Self::TightPressure),
+            1 => Ok(Self::SagContain),
+            2 => Ok(Self::FightOverScreen),
+            3 => Ok(Self::GoUnderScreen),
+            4 => Ok(Self::CallSwitch {
+                partner_slot: u8::read_canonical_le(reader)?,
+            }),
+            5 => Ok(Self::HedgeAndRecover),
+            6 => Ok(Self::BlitzTrap),
+            7 => Ok(Self::ContestJump),
+            8 => Ok(Self::StayDown),
+            9 => Ok(Self::DenyPass),
+            10 => Ok(Self::StayHome),
+            11 => Ok(Self::StuntAndRecover),
+            12 => Ok(Self::HelpRotate {
+                target_slot: u8::read_canonical_le(reader)?,
+            }),
+            13 => Ok(Self::Closeout {
+                target_slot: u8::read_canonical_le(reader)?,
+            }),
+            14 => Ok(Self::BoxOut {
+                target_slot: u8::read_canonical_le(reader)?,
+            }),
+            15 => Ok(Self::ChaseRebound),
+            other => Err(DecodeError::InvalidEnumValue {
+                field: "DefensiveIntent",
+                value: u32::from(other),
+            }),
+        }
+    }
+}
+
+impl CanonicalLeBytes for PlayerIntent {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::None => 0u8.write_canonical_le(out),
+            Self::OffBall(intent) => {
+                1u8.write_canonical_le(out);
+                intent.write_canonical_le(out);
+            }
+            Self::Defense(intent) => {
+                2u8.write_canonical_le(out);
+                intent.write_canonical_le(out);
+            }
+        }
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let tag = u8::read_canonical_le(reader)?;
+        match tag {
+            0 => Ok(Self::None),
+            1 => Ok(Self::OffBall(OffBallIntent::read_canonical_le(reader)?)),
+            2 => Ok(Self::Defense(DefensiveIntent::read_canonical_le(reader)?)),
+            other => Err(DecodeError::InvalidEnumValue {
+                field: "PlayerIntent",
+                value: u32::from(other),
+            }),
+        }
+    }
+}
+
+impl CanonicalLeBytes for PlayerDecisionClock {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.bounds.write_canonical_le(out);
+        self.next_eval_tick.write_canonical_le(out);
+        self.pending_event_tick.write_canonical_le(out);
+        self.active_intent.write_canonical_le(out);
+        self.commit_until_tick.write_canonical_le(out);
+        self.last_cadence_ticks.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            bounds: CognitiveBounds::read_canonical_le(reader)?,
+            next_eval_tick: u32::read_canonical_le(reader)?,
+            pending_event_tick: Option::<u32>::read_canonical_le(reader)?,
+            active_intent: PlayerIntent::read_canonical_le(reader)?,
+            commit_until_tick: u32::read_canonical_le(reader)?,
+            last_cadence_ticks: u8::read_canonical_le(reader)?,
+        })
+    }
+}
 
 impl CanonicalLeBytes for OffballSpacingHysteresis {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
@@ -1749,11 +1969,12 @@ impl EngineCheckpointSnapshotV2 {
             Err((v2_err, ev)) if ev.forbids_v1_fallback() => Err(v2_err),
             Err((v2_err, _)) => {
                 let mut reader = CanonicalReader::new(bytes);
-                match EngineCheckpointSnapshotV1::read_canonical_le(&mut reader)
-                    .and_then(|legacy| {
+                match EngineCheckpointSnapshotV1::read_canonical_le(&mut reader).and_then(
+                    |legacy| {
                         reader.ensure_eof()?;
                         Ok(legacy)
-                    }) {
+                    },
+                ) {
                     Ok(legacy) => Ok(Self {
                         state: legacy.state,
                         prev_rolling_hash: legacy.prev_rolling_hash,
@@ -1886,5 +2107,158 @@ mod checkpoint_compat_tests {
             decoded.xout_rotator_slot,
             [CourtSlot::try_from_raw(3), None]
         );
+    }
+
+    #[test]
+    fn player_decision_clock_all_variants_round_trip_and_reject_invalid_tags() {
+        let offball_variants = [
+            OffBallIntent::SpaceToCorner { left: true },
+            OffBallIntent::SpaceToCorner { left: false },
+            OffBallIntent::SpaceToWing { left: true },
+            OffBallIntent::SpaceToWing { left: false },
+            OffBallIntent::SpaceToDunker { left: true },
+            OffBallIntent::SpaceToDunker { left: false },
+            OffBallIntent::CutToRim,
+            OffBallIntent::BackdoorCut,
+            OffBallIntent::SetBallScreen,
+            OffBallIntent::SetOffBallScreen { target_slot: 4 },
+            OffBallIntent::RollToRim,
+            OffBallIntent::ShortRoll,
+            OffBallIntent::PopToPerimeter,
+            OffBallIntent::CrashOffensiveGlass,
+            OffBallIntent::TransitionGetBack,
+        ];
+        for intent in offball_variants {
+            let mut buf = Vec::new();
+            intent.write_canonical_le(&mut buf);
+            let mut reader = CanonicalReader::new(&buf);
+            assert_eq!(
+                OffBallIntent::read_canonical_le(&mut reader).unwrap(),
+                intent
+            );
+            reader.ensure_eof().unwrap();
+        }
+        assert_eq!(
+            OffBallIntent::read_canonical_le(&mut CanonicalReader::new(&[12])),
+            Err(DecodeError::InvalidEnumValue {
+                field: "OffBallIntent",
+                value: 12,
+            })
+        );
+
+        let def_variants = [
+            DefensiveIntent::TightPressure,
+            DefensiveIntent::SagContain,
+            DefensiveIntent::FightOverScreen,
+            DefensiveIntent::GoUnderScreen,
+            DefensiveIntent::CallSwitch { partner_slot: 3 },
+            DefensiveIntent::HedgeAndRecover,
+            DefensiveIntent::BlitzTrap,
+            DefensiveIntent::ContestJump,
+            DefensiveIntent::StayDown,
+            DefensiveIntent::DenyPass,
+            DefensiveIntent::StayHome,
+            DefensiveIntent::StuntAndRecover,
+            DefensiveIntent::HelpRotate { target_slot: 1 },
+            DefensiveIntent::Closeout { target_slot: 2 },
+            DefensiveIntent::BoxOut { target_slot: 4 },
+            DefensiveIntent::ChaseRebound,
+        ];
+        for intent in def_variants {
+            let mut buf = Vec::new();
+            intent.write_canonical_le(&mut buf);
+            let mut reader = CanonicalReader::new(&buf);
+            assert_eq!(
+                DefensiveIntent::read_canonical_le(&mut reader).unwrap(),
+                intent
+            );
+            reader.ensure_eof().unwrap();
+        }
+        assert_eq!(
+            DefensiveIntent::read_canonical_le(&mut CanonicalReader::new(&[16])),
+            Err(DecodeError::InvalidEnumValue {
+                field: "DefensiveIntent",
+                value: 16,
+            })
+        );
+
+        let intents = [
+            PlayerIntent::None,
+            PlayerIntent::OffBall(OffBallIntent::SetOffBallScreen { target_slot: 2 }),
+            PlayerIntent::Defense(DefensiveIntent::HelpRotate { target_slot: 4 }),
+        ];
+        for intent in intents {
+            let mut buf = Vec::new();
+            intent.write_canonical_le(&mut buf);
+            let mut reader = CanonicalReader::new(&buf);
+            assert_eq!(
+                PlayerIntent::read_canonical_le(&mut reader).unwrap(),
+                intent
+            );
+            reader.ensure_eof().unwrap();
+        }
+        assert_eq!(
+            PlayerIntent::read_canonical_le(&mut CanonicalReader::new(&[3])),
+            Err(DecodeError::InvalidEnumValue {
+                field: "PlayerIntent",
+                value: 3,
+            })
+        );
+
+        let mut gs = crate::engine::SimulationEngine::new(
+            &crate::test_common::make_init_spec(99),
+            &mut crate::model::NullSimSink,
+        )
+        .unwrap()
+        .state;
+        gs.players[0].decision_clock = PlayerDecisionClock {
+            bounds: CognitiveBounds {
+                t_min_ticks: 2,
+                t_max_ticks: 11,
+                base_ticks: 6,
+            },
+            next_eval_tick: 42,
+            pending_event_tick: Some(40),
+            active_intent: PlayerIntent::OffBall(OffBallIntent::SpaceToCorner { left: true }),
+            commit_until_tick: 47,
+            last_cadence_ticks: 5,
+        };
+        gs.players[29].decision_clock = PlayerDecisionClock {
+            bounds: CognitiveBounds {
+                t_min_ticks: 4,
+                t_max_ticks: 12,
+                base_ticks: 8,
+            },
+            next_eval_tick: 55,
+            pending_event_tick: None,
+            active_intent: PlayerIntent::Defense(DefensiveIntent::BoxOut { target_slot: 3 }),
+            commit_until_tick: 60,
+            last_cadence_ticks: 9,
+        };
+
+        let encoded = gs.try_to_canonical_le_bytes().unwrap();
+        assert!(encoded.windows(4).any(|w| w == PLAYER_DECISION_CLOCK_TAG));
+        let decoded = GameState::from_canonical_le_bytes(&encoded).unwrap();
+        assert_eq!(
+            decoded.players[0].decision_clock,
+            gs.players[0].decision_clock
+        );
+        assert_eq!(
+            decoded.players[29].decision_clock,
+            gs.players[29].decision_clock
+        );
+
+        // Backward compatibility: older snapshots lacking PDC1 decode with default clocks.
+        for p in &mut gs.players {
+            p.decision_clock = PlayerDecisionClock::default();
+        }
+        let legacy_bytes = gs.try_to_canonical_le_bytes().unwrap();
+        assert!(!legacy_bytes
+            .windows(4)
+            .any(|w| w == PLAYER_DECISION_CLOCK_TAG));
+        let legacy_decoded = GameState::from_canonical_le_bytes(&legacy_bytes).unwrap();
+        for p in &legacy_decoded.players {
+            assert_eq!(p.decision_clock, PlayerDecisionClock::default());
+        }
     }
 }
