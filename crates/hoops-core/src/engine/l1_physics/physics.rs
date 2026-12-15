@@ -965,6 +965,74 @@ impl SimulationEngine {
             };
             p.action_timer_ds = 0;
         }
+
+        // Deterministic pairwise body-radius projection so dead-ball walking never penetrates.
+        let mut radii = [0.30_f64; 10];
+        for slot in 0..10 {
+            let r = rosters[slot];
+            if r != ROSTER_IDX_NONE {
+                let team_idx = slot / 5;
+                let rank = (usize::from(r)).saturating_sub(team_idx * 15);
+                radii[slot] = self.teams[team_idx]
+                    .players
+                    .get(rank)
+                    .map_or(0.30, |snap| snap.physical.collision_radius_m());
+            }
+        }
+        for _ in 0..5 {
+            for i in 0..10 {
+                let ri = rosters[i];
+                if ri == ROSTER_IDX_NONE {
+                    continue;
+                }
+                for j in (i + 1)..10 {
+                    let rj = rosters[j];
+                    if rj == ROSTER_IDX_NONE {
+                        continue;
+                    }
+                    let (xi, yi) = {
+                        let pi = &self.state.players[usize::from(ri)];
+                        (pi.x_m, pi.y_m)
+                    };
+                    let (xj, yj) = {
+                        let pj = &self.state.players[usize::from(rj)];
+                        (pj.x_m, pj.y_m)
+                    };
+                    let dx = xi - xj;
+                    let dy = yi - yj;
+                    let d = libm::hypot(dx, dy);
+                    let min_sep = radii[i] + radii[j] + 0.02;
+                    if d < min_sep {
+                        let (nx, ny) = if d > 1e-5 {
+                            (dx / d, dy / d)
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        let push = (min_sep - d) * 0.5;
+                        let (nxi, nyi) = if allow_outside_sideline {
+                            (
+                                (xi + nx * push).clamp(-max_x, max_x),
+                                (yi + ny * push).clamp(-max_y, max_y),
+                            )
+                        } else {
+                            nav_bounds.clamp(xi + nx * push, yi + ny * push)
+                        };
+                        let (nxj, nyj) = if allow_outside_sideline {
+                            (
+                                (xj - nx * push).clamp(-max_x, max_x),
+                                (yj - ny * push).clamp(-max_y, max_y),
+                            )
+                        } else {
+                            nav_bounds.clamp(xj - nx * push, yj - ny * push)
+                        };
+                        self.state.players[usize::from(ri)].x_m = nxi;
+                        self.state.players[usize::from(ri)].y_m = nyi;
+                        self.state.players[usize::from(rj)].x_m = nxj;
+                        self.state.players[usize::from(rj)].y_m = nyj;
+                    }
+                }
+            }
+        }
         all_arrived
     }
 

@@ -89,6 +89,38 @@ impl SimulationEngine {
             .unwrap_or(IDENTITY)
     }
 
+    /// Advance a dead/loose ball continuously toward `target` at most `max_step_m` per tick
+    /// (deterministic, checkpoint-safe, zero new state fields). Returns `true` once within reach.
+    pub(in crate::engine) fn advance_dead_ball_transfer(
+        &mut self,
+        target: [f64; 3],
+        max_step_m: f64,
+    ) -> bool {
+        let cur = self.state.ball.position_m;
+        let dx = target[0] - cur[0];
+        let dy = target[1] - cur[1];
+        let dz = target[2] - cur[2];
+        let dist = libm::sqrt(dx * dx + dy * dy + dz * dz);
+        if dist <= max_step_m || dist <= 1e-6 {
+            self.state.ball.position_m = target;
+            self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+            return true;
+        }
+        let frac = max_step_m / dist;
+        let nx = cur[0] + dx * frac;
+        let ny = cur[1] + dy * frac;
+        // Subtle pass arc while transferring horizontally
+        let arc_z = if libm::hypot(dx, dy) > 1.0 { 0.14 } else { 0.0 };
+        let nz = (cur[2] + dz * frac + arc_z * frac).clamp(0.15, 2.4);
+        self.state.ball.position_m = [nx, ny, nz];
+        self.state.ball.velocity_m_s = [
+            (nx - cur[0]) / 0.1,
+            (ny - cur[1]) / 0.1,
+            (nz - cur[2]) / 0.1,
+        ];
+        false
+    }
+
     pub(in crate::engine) fn inbound_roles_started(&self, inb: &InboundContext) -> bool {
         self.state.inbound_sub_stage != 0
             || self.state.inbound_stage_ticks != 0
@@ -208,7 +240,6 @@ impl SimulationEngine {
             // NBA 第四节或加时最后两分钟，前场或中线发球允许直接传入后场。
             recv_xy.0 = -attack_dir * 1.4;
         }
-        let rim_xy = self.geom.rim_xy(-attack_dir);
 
         if !inb.inbound_ball_at_disposal {
             self.state.inbound_context = Some(inb);
@@ -283,8 +314,6 @@ impl SimulationEngine {
                 self.state.ball.ball_state = BallState::Dead;
                 self.state.ball.owner_slot = None;
                 self.state.ball.last_passer_roster_idx = None;
-                self.state.ball.position_m = [inb_xy.0, inb_xy.1, 1.15];
-                self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
             }
         }
 
@@ -388,26 +417,44 @@ impl SimulationEngine {
                     || libm::fabs(inb_y) >= self.geom.half_width_m + 0.10
             };
             let max_walk_ticks = if !inb.post_made_fg && !inb.post_made_last_ft {
-                28
+                55
             } else {
-                16
+                32
             };
             if !inbounder_behind_line
                 && self.state.inbound_stage_ticks >= max_walk_ticks
                 && inb_r != ROSTER_IDX_NONE
             {
+                // Bounded continuous step toward inbound spot instead of teleporting.
                 let ip = &mut self.state.players[inb_r as usize];
-                ip.x_m = inb_xy.0;
-                ip.y_m = inb_xy.1;
-                ip.vx_m_s = 0.0;
-                ip.vy_m_s = 0.0;
-                inb_x = inb_xy.0;
-                inb_y = inb_xy.1;
-                inbounder_behind_line = true;
+                let dx = inb_xy.0 - ip.x_m;
+                let dy = inb_xy.1 - ip.y_m;
+                let d = libm::hypot(dx, dy);
+                let step = d.min(0.58);
+                if d > 1e-6 {
+                    ip.x_m += dx / d * step;
+                    ip.y_m += dy / d * step;
+                    ip.vx_m_s = dx / d * (step / 0.1);
+                    ip.vy_m_s = dy / d * (step / 0.1);
+                } else {
+                    ip.vx_m_s = 0.0;
+                    ip.vy_m_s = 0.0;
+                }
+                inb_x = ip.x_m;
+                inb_y = ip.y_m;
+                inbounder_behind_line = if is_endline_spot {
+                    libm::fabs(inb_x) >= self.geom.half_length_m + 0.10
+                } else {
+                    libm::fabs(inb_x) >= self.geom.half_length_m + 0.10
+                        || libm::fabs(inb_y) >= self.geom.half_width_m + 0.10
+                };
             }
 
             let d_to_spot = libm::hypot(inb_x - inb_xy.0, inb_y - inb_xy.1);
-            let d_to_rim = libm::hypot(inb_x - rim_xy.0, inb_y - rim_xy.1);
+            let d_to_ball = libm::hypot(
+                inb_x - self.state.ball.position_m[0],
+                inb_y - self.state.ball.position_m[1],
+            );
 
             if inbounder_behind_line
                 && (d_to_spot <= 1.25
@@ -415,22 +462,37 @@ impl SimulationEngine {
                     || ((inb.post_made_fg || inb.post_made_last_ft)
                         && self.state.inbound_stage_ticks >= 8))
             {
-                inb.inbound_ball_at_disposal = true;
-                self.state.ball.ball_state = BallState::Held;
-                self.state.ball.owner_slot = Some(inbounder_slot);
-                self.state.ball.last_touched_by_slot = Some(inbounder_slot);
-                self.state.ball.position_m = [inb_x, inb_y, 1.45];
-                self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+                if inb.inbound_ball_at_disposal
+                    || self.advance_dead_ball_transfer([inb_x, inb_y, 1.45], 0.95)
+                {
+                    inb.inbound_ball_at_disposal = true;
+                    self.state.ball.ball_state = BallState::Held;
+                    self.state.ball.owner_slot = Some(inbounder_slot);
+                    self.state.ball.last_touched_by_slot = Some(inbounder_slot);
+                    self.state.ball.position_m = [inb_x, inb_y, 1.45];
+                    self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+                } else {
+                    self.state.ball.ball_state = BallState::Dead;
+                    self.state.ball.owner_slot = None;
+                }
             } else if !inb.post_made_fg && !inb.post_made_last_ft {
-                // 死球发球发球人走位途中，球停在发球点由裁判持有，到达后移交发球人
+                // 死球发球发球人走位途中，裁判持球连续移向发球点，到达后移交发球人
                 self.state.ball.ball_state = BallState::Dead;
                 self.state.ball.owner_slot = None;
-                self.state.ball.position_m = [inb_xy.0, inb_xy.1, 1.15];
-                self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
-            } else if d_to_rim <= 1.35 || self.state.inbound_stage_ticks >= 3 {
-                self.state.ball.ball_state = BallState::Held;
-                self.state.ball.owner_slot = Some(inbounder_slot);
-                self.state.ball.position_m = [inb_x, inb_y, 1.25];
+                let _ = self.advance_dead_ball_transfer([inb_xy.0, inb_xy.1, 1.15], 0.95);
+            } else if d_to_ball <= 1.35 {
+                if self.advance_dead_ball_transfer([inb_x, inb_y, 1.25], 0.95) {
+                    self.state.ball.ball_state = BallState::Held;
+                    self.state.ball.owner_slot = Some(inbounder_slot);
+                } else {
+                    self.state.ball.ball_state = BallState::Loose;
+                    self.state.ball.owner_slot = None;
+                }
+            } else if self.state.inbound_stage_ticks >= 6 {
+                // Smoothly feed the loose post-make ball toward the inbounder without teleporting
+                self.state.ball.ball_state = BallState::Loose;
+                self.state.ball.owner_slot = None;
+                let _ = self.advance_dead_ball_transfer([inb_x, inb_y, 1.15], 0.95);
             } else {
                 // Ball waits gently under rim until inbounder reaches it
                 self.state.ball.ball_state = BallState::Loose;
@@ -463,14 +525,17 @@ impl SimulationEngine {
                 recv_xy
             };
             let pg_dist = libm::hypot(pg_x - recv_xy.0, pg_y - recv_xy.1);
+            let pg_inbounds = !self.geom.is_out_of_bounds(pg_x, pg_y);
             let ready_to_pass = if !inb.post_made_fg && !inb.post_made_last_ft {
                 inbounder_behind_line
+                    && pg_inbounds
                     && inb.inbound_ball_at_disposal
                     && inb.inbound_5s_timer_ds >= 2
                     && ((self.state.inbound_stage_ticks >= 3 && pg_dist <= 2.4)
                         || self.state.inbound_stage_ticks >= 28)
             } else {
                 inbounder_behind_line
+                    && pg_inbounds
                     && inb.inbound_ball_at_disposal
                     && inb.inbound_5s_timer_ds >= 2
                     && ((self.state.inbound_stage_ticks >= 4 && pg_dist <= 2.4)
@@ -527,7 +592,7 @@ impl SimulationEngine {
         let pg_roster = self.state.team_states[team_idx].active_lineup_slots[receiver_pos];
         let (pg_cur_x, pg_cur_y) = if pg_roster != ROSTER_IDX_NONE {
             let p = &self.state.players[pg_roster as usize];
-            self.geom.inbounds_nav_bounds(0.60).clamp(p.x_m, p.y_m)
+            self.geom.inbounds_nav_bounds(0.08).clamp(p.x_m, p.y_m)
         } else {
             recv_xy
         };
@@ -559,22 +624,17 @@ impl SimulationEngine {
         // Complete inbound catch by PG cleanly inside court lines
         self.intent.inbound_roles = None;
         inb.inbound_touched_court_player = true;
-        let nav_in = self.geom.inbounds_nav_bounds(0.60);
+        let nav_in = self.geom.inbounds_nav_bounds(0.08);
         let (pg_x, pg_y) = if pg_roster != ROSTER_IDX_NONE {
             let p = &mut self.state.players[pg_roster as usize];
-            if !inb.post_made_fg && !inb.post_made_last_ft {
-                let d_recv = libm::hypot(p.x_m - recv_xy.0, p.y_m - recv_xy.1);
-                if d_recv > 3.5 {
-                    p.x_m = recv_xy.0;
-                    p.y_m = recv_xy.1;
-                }
+            if self.geom.is_out_of_bounds(p.x_m, p.y_m) {
+                let (cl_x, cl_y) = nav_in.clamp(p.x_m, p.y_m);
+                p.x_m = cl_x;
+                p.y_m = cl_y;
             }
-            let (cl_x, cl_y) = nav_in.clamp(p.x_m, p.y_m);
-            p.x_m = cl_x;
-            p.y_m = cl_y;
             p.oob_reentry_pending = false;
             p.dribbles_since_catch = 0;
-            p.caught_ball_inside_ldb = self.geom.is_in_ldb(cl_x, cl_y, attack_dir);
+            p.caught_ball_inside_ldb = self.geom.is_in_ldb(p.x_m, p.y_m, attack_dir);
             p.vx_m_s = 0.0;
             p.vy_m_s = 0.0;
             p.action_state = PlayerActionState::Catch;
@@ -589,15 +649,17 @@ impl SimulationEngine {
         } else {
             (pg_cur_x, pg_cur_y)
         };
-        // Inbounder steps smoothly just inside court after releasing pass
+        // Inbounder re-enters the court via normal locomotion (NavigationVelocity::reentry_target)
+        // instead of teleporting across the boundary line.
         let inb_r = self.state.team_states[team_idx].active_lineup_slots[inbounder_pos];
         if inb_r != ROSTER_IDX_NONE {
-            let ip = &mut self.state.players[inb_r as usize];
-            let (ix, iy) = self.geom.inbounds_nav_bounds(0.55).clamp(ip.x_m, ip.y_m);
-            ip.x_m = ix;
-            ip.y_m = iy;
-            ip.oob_reentry_pending = false;
-            ip.action_state = PlayerActionState::Jog;
+            let (ix, iy) = {
+                let ip = &mut self.state.players[inb_r as usize];
+                ip.oob_reentry_pending = self.geom.is_out_of_bounds(ip.x_m, ip.y_m);
+                ip.action_state = PlayerActionState::Jog;
+                self.geom.inbounds_nav_bounds(0.55).clamp(ip.x_m, ip.y_m)
+            };
+            self.transient_target_xy[usize::from(inbounder_slot)] = (ix, iy);
         }
         self.state.oob_is_endline = false;
 

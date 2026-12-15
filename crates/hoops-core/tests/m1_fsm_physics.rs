@@ -3097,7 +3097,7 @@ fn nba_l2m_inbound_pass_target_respects_quarter_clock_and_inbound_half() {
         engine.state.players[receiver].vx_m_s = 0.0;
         engine.state.players[receiver].vy_m_s = 0.0;
 
-        for _ in 0..32 {
+        for _ in 0..64 {
             if engine.state.inbound_sub_stage == 2 {
                 return sign * engine.state.inbound_pass_target_m[0];
             }

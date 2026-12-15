@@ -20,6 +20,66 @@ pub(in crate::engine) fn free_throw_lane_positions_active(
     !is_technical_or_flagrant && series_has_live_rebound_outcome && !another_ft_set_follows
 }
 
+/// Shared deterministic free-throw offense formation target (used by WalkToLine, Prep, and Retry).
+fn free_throw_offense_slot_xy(
+    rim_xy: (f64, f64),
+    ft_x: f64,
+    attack_dir: f64,
+    lane_slot_y: f64,
+    lane_positions_active: bool,
+    is_shooter: bool,
+    off_lane_slot: usize,
+) -> (f64, f64) {
+    if is_shooter {
+        return (ft_x, 0.0);
+    }
+    if lane_positions_active {
+        match off_lane_slot {
+            1 => (rim_xy.0 - attack_dir * 2.25, lane_slot_y),
+            2 => (rim_xy.0 - attack_dir * 2.25, -lane_slot_y),
+            3 => (ft_x - attack_dir * 2.6, -3.5),
+            _ => (ft_x - attack_dir * 2.6, 3.5),
+        }
+    } else {
+        match off_lane_slot {
+            1 => (ft_x - attack_dir * 4.5, -5.8),
+            2 => (ft_x - attack_dir * 4.5, 5.8),
+            3 => (ft_x - attack_dir * 4.5, -6.8),
+            _ => (ft_x - attack_dir * 4.5, 6.8),
+        }
+    }
+}
+
+/// Shared deterministic free-throw defense formation target (used by WalkToLine, Prep, and Retry).
+/// Guarantees >= 1.0m longitudinal clearance along the lane so defenders never overlap.
+fn free_throw_defense_slot_xy(
+    rim_xy: (f64, f64),
+    ft_x: f64,
+    attack_dir: f64,
+    lane_slot_y: f64,
+    lane_positions_active: bool,
+    formation_slot: usize,
+) -> (f64, f64) {
+    if lane_positions_active {
+        match formation_slot {
+            4 => (rim_xy.0 - attack_dir * 1.15, lane_slot_y),
+            3 => (rim_xy.0 - attack_dir * 1.15, -lane_slot_y),
+            2 => (rim_xy.0 - attack_dir * 3.35, lane_slot_y),
+            1 => (ft_x - attack_dir * 3.2, -2.7),
+            _ => (ft_x - attack_dir * 3.2, 0.0),
+        }
+    } else {
+        let clearance_x = ft_x - attack_dir * 7.5;
+        match formation_slot {
+            0 => (clearance_x, -6.8),
+            1 => (clearance_x, -5.3),
+            2 => (clearance_x, -3.8),
+            3 => (clearance_x, 3.8),
+            _ => (clearance_x, 5.3),
+        }
+    }
+}
+
 impl SimulationEngine {
     /// 罚球站位与进线违例检测：返回 `[进攻方, 防守方]` 首个违例球员。
     /// 规则依据：NBA Rule 9 §I-b/§I-d（罚球人越线、非占位者提前进线、占位过多、双违跳球）与
@@ -173,26 +233,19 @@ impl SimulationEngine {
                 if r == ROSTER_IDX_NONE {
                     continue;
                 }
-                let (raw_tx, raw_ty) = if r == shooter_idx {
-                    (ft_x, 0.0)
-                } else {
+                let is_shooter = r == shooter_idx;
+                if !is_shooter {
                     off_lane_slot += 1;
-                    if lane_positions_active {
-                        match off_lane_slot {
-                            1 => (rim_xy.0 - attack_dir * 2.15, lane_slot_y),
-                            2 => (rim_xy.0 - attack_dir * 2.15, -lane_slot_y),
-                            3 => (ft_x - attack_dir * 2.6, -3.5),
-                            _ => (ft_x - attack_dir * 2.6, 3.5),
-                        }
-                    } else {
-                        match off_lane_slot {
-                            1 => (ft_x - attack_dir * 4.5, -5.8),
-                            2 => (ft_x - attack_dir * 4.5, 5.8),
-                            3 => (ft_x - attack_dir * 4.5, -6.8),
-                            _ => (ft_x - attack_dir * 4.5, 6.8),
-                        }
-                    }
-                };
+                }
+                let (raw_tx, raw_ty) = free_throw_offense_slot_xy(
+                    rim_xy,
+                    ft_x,
+                    attack_dir,
+                    lane_slot_y,
+                    lane_positions_active,
+                    is_shooter,
+                    off_lane_slot,
+                );
                 targets[team_idx * 5 + p_pos] = nav_b.clamp(raw_tx, raw_ty);
             }
 
@@ -201,34 +254,24 @@ impl SimulationEngine {
                 if dr == ROSTER_IDX_NONE {
                     continue;
                 }
-                let (raw_tx, raw_ty) = if lane_positions_active {
-                    match p_pos {
-                        4 => (rim_xy.0 - attack_dir * 1.15, lane_slot_y),
-                        3 => (rim_xy.0 - attack_dir * 1.15, -lane_slot_y),
-                        2 => (ft_x + attack_dir * 3.10, lane_slot_y),
-                        1 => (ft_x - attack_dir * 3.2, -2.7),
-                        _ => (ft_x - attack_dir * 3.2, 0.0),
-                    }
-                } else {
-                    let clearance_x = ft_x - attack_dir * 7.5;
-                    match p_pos {
-                        0 => (clearance_x, -6.8),
-                        1 => (clearance_x, -5.3),
-                        2 => (clearance_x, -3.8),
-                        3 => (clearance_x, 3.8),
-                        _ => (clearance_x, 5.3),
-                    }
-                };
+                let (raw_tx, raw_ty) = free_throw_defense_slot_xy(
+                    rim_xy,
+                    ft_x,
+                    attack_dir,
+                    lane_slot_y,
+                    lane_positions_active,
+                    p_pos,
+                );
                 targets[def_idx * 5 + p_pos] = nav_b.clamp(raw_tx, raw_ty);
             }
 
             self.state.ft_stage_ticks = self.state.ft_stage_ticks.saturating_add(1);
-            let arrived = self.step_deadball_walk_kinematics(targets, face_targets, 5.0, false);
+            let arrived = self.step_deadball_walk_kinematics(targets, face_targets, 5.2, false);
             self.state.ball.ball_state = BallState::Dead;
             self.state.ball.owner_slot = None;
-            self.state.ball.position_m = [ft_x + attack_dir * 0.25, 0.0, 1.15];
-            self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
-            if arrived || self.state.ft_stage_ticks >= 26 {
+            let ball_arrived =
+                self.advance_dead_ball_transfer([ft_x + attack_dir * 0.25, 0.0, 1.15], 0.95);
+            if (arrived && ball_arrived) || self.state.ft_stage_ticks >= 42 {
                 self.state.ft_sub_stage = 0;
                 self.state.ft_stage_ticks = 0;
             }
@@ -263,23 +306,15 @@ impl SimulationEngine {
                     if r == ROSTER_IDX_NONE {
                         continue;
                     }
-                    let (raw_tx, raw_ty) = if r == shooter_idx {
-                        (ft_x, 0.0)
-                    } else if lane_positions_active {
-                        match off_lane_slot {
-                            1 => (rim_xy.0 - attack_dir * 2.15, lane_slot_y),
-                            2 => (rim_xy.0 - attack_dir * 2.15, -lane_slot_y),
-                            3 => (ft_x - attack_dir * 2.6, -3.5),
-                            _ => (ft_x - attack_dir * 2.6, 3.5),
-                        }
-                    } else {
-                        match off_lane_slot {
-                            1 => (ft_x - attack_dir * 4.5, -5.8),
-                            2 => (ft_x - attack_dir * 4.5, 5.8),
-                            3 => (ft_x - attack_dir * 4.5, -6.8),
-                            _ => (ft_x - attack_dir * 4.5, 6.8),
-                        }
-                    };
+                    let (raw_tx, raw_ty) = free_throw_offense_slot_xy(
+                        rim_xy,
+                        ft_x,
+                        attack_dir,
+                        lane_slot_y,
+                        lane_positions_active,
+                        r == shooter_idx,
+                        off_lane_slot,
+                    );
                     let (tx, ty) = nav_b.clamp(raw_tx, raw_ty);
                     self.transient_target_xy[team_idx * 5 + p_pos] = (tx, ty);
                     let p = &mut self.state.players[r as usize];
@@ -308,24 +343,14 @@ impl SimulationEngine {
                     if dr == ROSTER_IDX_NONE {
                         continue;
                     }
-                    let (raw_tx, raw_ty) = if lane_positions_active {
-                        match formation_slot {
-                            4 => (rim_xy.0 - attack_dir * 1.15, lane_slot_y),
-                            3 => (rim_xy.0 - attack_dir * 1.15, -lane_slot_y),
-                            2 => (ft_x + attack_dir * 3.10, lane_slot_y),
-                            1 => (ft_x - attack_dir * 3.2, -2.7),
-                            _ => (ft_x - attack_dir * 3.2, 0.0),
-                        }
-                    } else {
-                        let clearance_x = ft_x - attack_dir * 7.5;
-                        match formation_slot {
-                            0 => (clearance_x, -6.8),
-                            1 => (clearance_x, -5.3),
-                            2 => (clearance_x, -3.8),
-                            3 => (clearance_x, 3.8),
-                            _ => (clearance_x, 5.3),
-                        }
-                    };
+                    let (raw_tx, raw_ty) = free_throw_defense_slot_xy(
+                        rim_xy,
+                        ft_x,
+                        attack_dir,
+                        lane_slot_y,
+                        lane_positions_active,
+                        usize::from(formation_slot),
+                    );
                     let (tx, ty) = nav_b.clamp(raw_tx, raw_ty);
                     self.transient_target_xy[def_idx * 5 + p_pos] = (tx, ty);
                     let dp = &mut self.state.players[dr as usize];
@@ -753,13 +778,20 @@ impl SimulationEngine {
             return Ok(());
         }
 
-        // Stage 2 (PostResolve, 3 ticks = 0.3s): Net drop between consecutive FTs
+        // Stage 2 (PostResolve): 2 ticks net drop, then smooth referee pass back to shooter
         self.tick_player_action_timers();
         self.state.ft_stage_ticks = self.state.ft_stage_ticks.saturating_add(1);
-        self.advance_ball_with_floor();
-        if self.state.ft_stage_ticks >= 3 {
-            self.state.ft_sub_stage = 0;
-            self.state.ft_stage_ticks = 0;
+        if self.state.ft_stage_ticks <= 2 {
+            self.advance_ball_with_floor();
+        } else {
+            self.state.ball.ball_state = BallState::Dead;
+            self.state.ball.owner_slot = None;
+            let arrived =
+                self.advance_dead_ball_transfer([ft_x + attack_dir * 0.28, 0.0, 1.15], 0.95);
+            if arrived || self.state.ft_stage_ticks >= 14 {
+                self.state.ft_sub_stage = 0;
+                self.state.ft_stage_ticks = 0;
+            }
         }
         Ok(())
     }
