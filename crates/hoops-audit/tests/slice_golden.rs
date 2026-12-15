@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use hoops_config::ConfigBundle;
-use hoops_core::decision::MatchPolicies;
+use hoops_core::execution_hooks::MatchPolicies;
 use hoops_core::journal::PossessionJournal;
 use hoops_core::slice::{
     run_period_transition, run_slice, ReplayBoundary, ReplaySegment, SliceBoundary, SliceRunInput,

@@ -5,7 +5,7 @@
 //! slice checkpoint). Historical snapshots carry no tag and restore defaults,
 //! exactly as they did before intent state had a home.
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
-use crate::decision::SetPieceRoles;
+use crate::execution_hooks::SetPieceRoles;
 use crate::intent::{ActiveMoveIntent, MoveCommitment, OffBallRoute};
 use crate::intent_state::{
     DecisionOwner, HoldCommitment, SelfCoachFrameSidecar, StrictActorState, StrictPolicyState,

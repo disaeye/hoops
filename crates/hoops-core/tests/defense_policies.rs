@@ -1,7 +1,7 @@
 mod common;
 
 use common::make_init_spec;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     Contest, DecisionPoint, DefenseTarget, MatchPolicies, MovementChoice, OnBallAction,
     OnBallMovement, PolicyRegistry, Reaction, ShotCue, TeamSide,
 };
@@ -158,7 +158,7 @@ fn fake_and_real_shot_use_the_same_motion_cue_and_release_can_be_declined() {
 
 #[test]
 fn strict_shot_motion_uses_local_request_for_both_windup_and_fake() {
-    use hoops_core::decision::StrictShotMotion;
+    use hoops_core::execution_hooks::StrictShotMotion;
     use hoops_core::perception::request::{ContestIntent, PlayerTrigger};
     use std::sync::{Arc, Mutex};
 

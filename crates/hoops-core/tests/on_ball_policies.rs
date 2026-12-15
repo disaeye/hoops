@@ -1,7 +1,7 @@
 mod common;
 
 use common::make_init_spec;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     DecisionError, DecisionPoint, MatchPolicies, OnBallAction, OnBallCadence, PassStyle,
     PolicyRegistry, TeamSide,
 };
@@ -156,7 +156,7 @@ fn second_half_scene(policies: MatchPolicies, quarter: u8) -> SimulationEngine {
 #[test]
 fn on_ball_policy_observes_the_facts_needed_to_explain_its_choice() {
     use std::sync::{Arc, Mutex};
-    let seen: Arc<Mutex<Option<hoops_core::decision::OnBallObservation>>> =
+    let seen: Arc<Mutex<Option<hoops_core::execution_hooks::OnBallObservation>>> =
         Arc::new(Mutex::new(None));
     let recorder = seen.clone();
     let mut registry = PolicyRegistry::default();
@@ -226,7 +226,7 @@ fn on_ball_policy_observes_the_facts_needed_to_explain_its_choice() {
 fn hidden_opponent_information_does_not_change_the_on_ball_observation() {
     use std::sync::{Arc, Mutex};
     let capture = |perturb: bool| {
-        let seen: Arc<Mutex<Option<hoops_core::decision::OnBallObservation>>> =
+        let seen: Arc<Mutex<Option<hoops_core::execution_hooks::OnBallObservation>>> =
             Arc::new(Mutex::new(None));
         let recorder = seen.clone();
         let mut registry = PolicyRegistry::default();
@@ -652,7 +652,7 @@ fn a_newly_open_outlet_interrupts_a_live_hold() {
 
 #[test]
 fn custom_on_ball_movement_keeps_legacy_target_and_play_handoff_lazy() {
-    use hoops_core::decision::{MovementChoice, OnBallMovement, PlayHandoff};
+    use hoops_core::execution_hooks::{MovementChoice, OnBallMovement, PlayHandoff};
     use hoops_core::model::PlayHandoffMode;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

@@ -9,7 +9,7 @@ use hoops_audit::{
     bisect_hash_traces, evaluate_realism_batch, lint_match, run_calibration_check, run_paired_ab,
 };
 use hoops_config::{ConfigBundle, PolicyProfile};
-use hoops_core::decision::{MatchPolicies, PolicyRegistry};
+use hoops_core::execution_hooks::{MatchPolicies, PolicyRegistry};
 use hoops_core::*;
 use hoops_output::{
     encode_raw_stream, encode_soa_zstd_archive_with_coach_sidecars, format_clock_zh,

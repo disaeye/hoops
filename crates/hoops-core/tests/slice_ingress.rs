@@ -1,7 +1,7 @@
 mod common;
 
 use common::make_init_spec;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     DecisionPointId, FullCourtPress, MatchPolicies, PolicyRegistry, SwitchPolicyBinding, TeamSide,
 };
 use hoops_core::slice::{ReplayBoundary, ReplayPosition};

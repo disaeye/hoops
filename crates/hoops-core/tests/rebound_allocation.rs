@@ -4,7 +4,7 @@
 mod common;
 
 use common::make_init_spec_with_ruleset;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     CrashAssignments, DecisionPoint, MatchPolicies, PolicyRegistry, ReboundTarget, TeamSide,
 };
 use hoops_core::rules::set_clocks_exact_ds;
@@ -160,8 +160,8 @@ fn crash_count_changes_actor_duties_not_the_free_ball_path_or_control_rule() {
     let mut first_tick_positions = Vec::new();
     for count in [0u8, 1] {
         let crash_policy =
-            move |_: hoops_core::decision::DecisionRequest<'_, CrashAssignments>,
-                  _: &mut hoops_core::decision::DecisionRng<'_>| {
+            move |_: hoops_core::execution_hooks::DecisionRequest<'_, CrashAssignments>,
+                  _: &mut hoops_core::execution_hooks::DecisionRng<'_>| {
                 Ok(Some(if count == 0 {
                     [false; 5]
                 } else {
@@ -305,7 +305,7 @@ fn rebound_target_policy_cannot_move_an_actor_out_of_bounds() {
     let mut registry = PolicyRegistry::default();
     registry
         .register::<ReboundTarget, _>("bad", |_req, _| {
-            Ok(Some(hoops_core::decision::MovementChoice {
+            Ok(Some(hoops_core::execution_hooks::MovementChoice {
                 target_m: [1.0e6, -1.0e6],
                 tempo: 2.0,
                 action: None,
@@ -346,6 +346,6 @@ fn crash_assignment_cannot_exceed_configured_count() {
     assert_eq!(proposed.lock().unwrap().as_slice(), &[1]);
     assert_eq!(
         engine.first_policy_rejection().map(|e| e.error),
-        Some(hoops_core::decision::DecisionError::RejectedByEngine)
+        Some(hoops_core::execution_hooks::DecisionError::RejectedByEngine)
     );
 }

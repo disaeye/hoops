@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use hoops_config::ConfigBundle;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     self, DecisionPointId, MatchPolicies, PolicyRegistry, StartPlay, TeamSide,
 };
 use hoops_core::intent::OffBallRoute;
@@ -45,7 +45,7 @@ fn policies(play_id: &'static str, seen: Requests) -> MatchPolicies {
         })
         .unwrap();
     registry
-        .register::<decision::StrictOffBall, _>("observe_role", move |request, _| {
+        .register::<execution_hooks::StrictOffBall, _>("observe_role", move |request, _| {
             let proposal = local_spacing(request.observation);
             seen.lock().unwrap().push(RequestRecord {
                 roster: request.observation.player.own.roster,

@@ -1,7 +1,7 @@
 mod common;
 
 use common::make_init_spec_with_ruleset;
-use hoops_core::decision::{DecisionPoint, MatchPolicies};
+use hoops_core::execution_hooks::{DecisionPoint, MatchPolicies};
 use hoops_core::rotation::*;
 use hoops_core::rules::*;
 use hoops_core::state::{CourtSlot, RoleBindings};
@@ -384,7 +384,7 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
     fn matchup_after_screen(
         switch: bool,
         protect_screener_defender: bool,
-        switch_seen: Arc<std::sync::Mutex<Vec<hoops_core::decision::SwitchObservation>>>,
+        switch_seen: Arc<std::sync::Mutex<Vec<hoops_core::execution_hooks::SwitchObservation>>>,
     ) -> SwitchMatchupSample {
         let mut spec = make_init_spec_with_ruleset(75, RuleSet::nba_default(), "h", "a", 12);
         spec.away_team.tactics.defensive_gameplan_id = GameplanId::new("switch_all").unwrap();
@@ -393,9 +393,9 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
         // Role 3 screens for role 0 (the ball handler).
         spec.playbooks[0].phases[0].actions[3].3 = 0;
 
-        let mut registry = hoops_core::decision::PolicyRegistry::default();
+        let mut registry = hoops_core::execution_hooks::PolicyRegistry::default();
         registry
-            .register::<hoops_core::decision::SwitchAssignment, _>("record_switch", {
+            .register::<hoops_core::execution_hooks::SwitchAssignment, _>("record_switch", {
                 let switch_seen = switch_seen.clone();
                 move |request, _| {
                     switch_seen.lock().unwrap().push(*request.observation);
@@ -407,7 +407,7 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
         policies
             .bind(
                 hoops_core::decision::TeamSide::Away,
-                hoops_core::decision::SwitchAssignment::ID,
+                hoops_core::execution_hooks::SwitchAssignment::ID,
                 "record_switch",
             )
             .unwrap();
@@ -539,7 +539,7 @@ fn configured_matchup_override_and_protect_targets_reach_defense_runtime() {
     let observed_switch_requests = switch_seen.lock().unwrap().clone();
     let screen_switch_requests: Vec<_> = observed_switch_requests
         .iter()
-        .filter(|request| request.cue == hoops_core::decision::SwitchCue::ScreenContact)
+        .filter(|request| request.cue == hoops_core::execution_hooks::SwitchCue::ScreenContact)
         .collect();
     assert_eq!(
         screen_switch_requests.len(),

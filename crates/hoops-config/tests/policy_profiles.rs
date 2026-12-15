@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use hoops_config::{ConfigBundle, PolicyProfile};
-use hoops_core::decision::{DecisionPointId, PolicyRegistry, TeamSide, BUILTIN_POLICY_ID};
+use hoops_core::execution_hooks::{DecisionPointId, PolicyRegistry, TeamSide, BUILTIN_POLICY_ID};
 use hoops_core::{MatchInitSpecV2, StateHashMode};
 
 fn spec() -> MatchInitSpecV2 {

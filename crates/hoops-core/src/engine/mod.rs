@@ -1,5 +1,6 @@
 use crate::canonical_le_bytes::{quantize_mm, CanonicalLeBytes};
-use crate::decision::{self, MatchPolicies, PolicyRejection};
+use crate::decision;
+use crate::execution_hooks::{self, MatchPolicies, PolicyRejection};
 use crate::hash::{
     compute_event_hash, compute_rolling_hash, compute_state_hash_with_buf, compute_tick_digest,
 };
@@ -26,65 +27,28 @@ use crate::tactics::assign_playbook_roles;
 use crate::tactics::observe_pnr_coverage;
 use crate::{commands::*, config_ir::*, enums::*, events::*, state::*, tunables::*};
 use thiserror::Error;
-#[cfg(test)]
-mod attack_direction_probe;
-#[cfg(any(test, feature = "baseline-probe"))]
-pub mod baseline_probe;
+// --- 四层架构显式物理分目录（L4 -> L3 -> L2 -> L1） ---
+mod l1_physics;
+mod l2_rules;
+mod l3_cognition;
+mod l4_coach;
+mod probes;
+
+// 运行时基础设施（不归属单一决策层）
 mod checkpoint;
-#[cfg(test)]
-mod clutch_probe;
-mod commands;
-pub mod defense;
-pub(super) mod defense_intent;
-#[cfg(test)]
-mod follow_play_probe;
 mod frames;
-#[cfg(test)]
-mod hold_probe;
-#[cfg(test)]
-mod inbound_role_probe;
-mod ingress;
-#[cfg(test)]
-mod intent_boundary_probe;
-mod jump_ball;
-#[cfg(test)]
-mod offball_control_probe;
-pub(super) mod offball_intent;
-#[cfg(test)]
-mod offball_private_cue_probe;
-#[cfg(test)]
-mod offball_release_probe;
-#[cfg(test)]
-mod offball_role_probe;
-#[cfg(test)]
-mod offball_stop_probe;
-pub mod offense;
-mod physics;
-mod play_handoff;
-mod policy_control;
-pub(super) mod referee_decision;
-#[cfg(test)]
-mod restore_probe;
-mod rotation;
-mod rules_commit;
-mod screens;
-#[cfg(test)]
-mod shorthanded_probe;
-mod shot_forms;
-#[cfg(test)]
-mod shot_lifecycle_probe;
 pub(crate) mod slice_runner;
+
+// 公开与引擎内模块路径桥接
+#[cfg(any(test, feature = "baseline-probe"))]
+pub use probes::baseline_probe;
 #[cfg(test)]
-mod start_play_probe;
-pub mod strict_policy;
-#[cfg(test)]
-mod transition_choice_probe;
-#[cfg(test)]
-mod transition_lane_probe;
-#[cfg(test)]
-mod weakside_probe;
-#[cfg(test)]
-mod wp_pass_probe;
+use probes::{clutch_probe, hold_probe, start_play_probe};
+
+pub use l3_cognition::{defense, offense, strict_policy};
+use l1_physics::{physics, screens, shot_forms};
+use l2_rules::{ingress, referee_decision};
+use l3_cognition::policy_control;
 
 pub use checkpoint::{SliceCheckpointError, SliceCheckpointV3};
 pub use ingress::{AcceptedSliceInput, SliceIngress, SliceIngressError, SliceInput};
@@ -1203,9 +1167,9 @@ pub struct SimulationEngine {
     /// Single home for every engine-side commitment (`DEC-075`): restored
     /// engines continue from exactly these values.
     pub intent: EngineIntentState,
-    pending_policy_switches: Vec<(u64, decision::SwitchPolicyBinding)>,
+    pending_policy_switches: Vec<(u64, execution_hooks::SwitchPolicyBinding)>,
     next_policy_switch_sequence: u64,
-    policy_binding_audit: Vec<decision::PolicyBindingApplied>,
+    policy_binding_audit: Vec<execution_hooks::PolicyBindingApplied>,
     policy_control_boundary: bool,
     policy_last_control_side: Option<CommandSide>,
     // Roles already used for this throw-in, independent of subsequent policy bindings.
@@ -1261,9 +1225,9 @@ pub struct SimulationEngine {
     /// A phase chosen before movement is committed after this tick's old-phase
     /// CCD/screen observations. It is empty at every checkpoint boundary.
     pending_play_phase: [Option<(u8, bool, u8)>; 2],
-    decision_router: crate::unified_decision::DecisionRouter,
-    pub referee_profile: crate::unified_decision::RefereeProfile,
-    decision_tape: Vec<crate::unified_decision::DecisionRecord>,
+    decision_router: crate::decision::DecisionRouter,
+    pub referee_profile: crate::decision::RefereeProfile,
+    decision_tape: Vec<crate::decision::DecisionRecord>,
     state_hash_scratch: Vec<u8>,
     event_wire_scratch: Vec<u8>,
 }
@@ -1363,8 +1327,8 @@ impl SimulationEngine {
             .map(|p| p.play_id)
             .unwrap_or_else(|| PlayId::from_str_lossy("freelance"));
         let mut pick_initial_play = |team: &CompiledTeamSnapshot, side| -> PlayId {
-            let policy = policies.at::<decision::InitialPlay>(side);
-            let observation = decision::TeamDecision {
+            let policy = policies.at::<execution_hooks::InitialPlay>(side);
+            let observation = execution_hooks::TeamDecision {
                 side,
                 game_clock_ds: q_ds,
                 shot_clock_ds: None,
@@ -1377,7 +1341,7 @@ impl SimulationEngine {
                 .iter()
                 .map(|play| play.play_id)
                 .collect();
-            let result = decision::decide_without_rng(
+            let result = execution_hooks::decide_without_rng(
                 policy,
                 &observation,
                 &candidates,
@@ -1401,7 +1365,7 @@ impl SimulationEngine {
                     first_policy_rejection.get_or_insert(PolicyRejection {
                         tick: 0,
                         side,
-                        point: decision::DecisionPointId::InitialPlay,
+                        point: execution_hooks::DecisionPointId::InitialPlay,
                         error,
                     });
                     default_play
@@ -1421,8 +1385,8 @@ impl SimulationEngine {
             for (rank, p_spec) in team.players.iter().enumerate().take(15) {
                 let r = offset + rank;
                 players[r].is_present = true;
-                players[r].decision_clock = crate::unified_decision::PlayerDecisionClock::new(
-                    crate::unified_decision::CognitiveBounds::from_attributes(&p_spec.attributes.0),
+                players[r].decision_clock = crate::decision::PlayerDecisionClock::new(
+                    crate::decision::CognitiveBounds::from_attributes(&p_spec.attributes.0),
                 );
                 if rank < 5 {
                     let slot = (team_idx * 5 + rank) as u8;
@@ -1653,15 +1617,15 @@ impl SimulationEngine {
             defense_responsibility_probe: [None; 2],
             persistent_hold_semantics: true,
             pending_play_phase: [None; 2],
-            decision_router: crate::unified_decision::DecisionRouter::default(),
-            referee_profile: crate::unified_decision::RefereeProfile::default(),
+            decision_router: crate::decision::DecisionRouter::default(),
+            referee_profile: crate::decision::RefereeProfile::default(),
             decision_tape: Vec::new(),
             state_hash_scratch: Vec::with_capacity(16_384),
             event_wire_scratch: Vec::with_capacity(4_096),
         };
 
         let opening_jumpers =
-            engine.policy_jumpers([4, 19], decision::SetPieceSelectionReason::OpeningTip);
+            engine.policy_jumpers([4, 19], execution_hooks::SetPieceSelectionReason::OpeningTip);
         if let Some(context) = &mut engine.state.jump_ball_context {
             context.jumpers = opening_jumpers;
         }
@@ -1677,15 +1641,15 @@ impl SimulationEngine {
     }
 
     fn policy_lineup_selection<
-        P: decision::DecisionPoint<Observation = decision::SetPieceSelectionObservation, Output = u8>,
+        P: execution_hooks::DecisionPoint<Observation = execution_hooks::SetPieceSelectionObservation, Output = u8>,
     >(
         &mut self,
         team_idx: usize,
         fallback: u8,
-        reason: decision::SetPieceSelectionReason,
+        reason: execution_hooks::SetPieceSelectionReason,
     ) -> u8 {
         let team = self.team_policy_observation(team_idx);
-        let observation = decision::SetPieceSelectionObservation { team, reason };
+        let observation = execution_hooks::SetPieceSelectionObservation { team, reason };
         let policy = self.policies.at::<P>(team.side);
         let mut legal = [ROSTER_IDX_NONE; 5];
         let mut len = 0;
@@ -1698,7 +1662,7 @@ impl SimulationEngine {
             }
         }
         let legal = &legal[..len];
-        let proposal = decision::decide_without_rng(
+        let proposal = execution_hooks::decide_without_rng(
             policy,
             &observation,
             legal,
@@ -1718,10 +1682,10 @@ impl SimulationEngine {
     fn policy_jumpers(
         &mut self,
         defaults: [u8; 2],
-        reason: decision::SetPieceSelectionReason,
+        reason: execution_hooks::SetPieceSelectionReason,
     ) -> [u8; 2] {
         core::array::from_fn(|team| {
-            self.policy_lineup_selection::<decision::Jumper>(team, defaults[team], reason)
+            self.policy_lineup_selection::<execution_hooks::Jumper>(team, defaults[team], reason)
         })
     }
 
@@ -1939,9 +1903,9 @@ impl SimulationEngine {
             && self.state.transition_window_ds[side] == 0
     }
 
-    fn player_policy_observation(&self, team_idx: usize, roster: u8) -> decision::PlayerDecision {
+    fn player_policy_observation(&self, team_idx: usize, roster: u8) -> execution_hooks::PlayerDecision {
         let player = &self.state.players[usize::from(roster)];
-        decision::PlayerDecision {
+        execution_hooks::PlayerDecision {
             side: Self::policy_side(team_idx),
             roster,
             game_clock_ds: self.state.game_clock_ds,
@@ -1961,7 +1925,7 @@ impl SimulationEngine {
         owner_r: u8,
         attack_dir: f64,
         def_idx: usize,
-    ) -> decision::OnBallObservation {
+    ) -> execution_hooks::OnBallObservation {
         let player = &self.state.players[usize::from(owner_r)];
         let fw = &player.footwork;
         let order = self.state.team_states[off_idx].active_lineup_slots;
@@ -1982,7 +1946,7 @@ impl SimulationEngine {
                     libm::hypot(defender.x_m - teammate.x_m, defender.y_m - teammate.y_m)
                 })
                 .fold(f64::INFINITY, f64::min);
-            outlets[slot] = Some(decision::VisibleOutlet {
+            outlets[slot] = Some(execution_hooks::VisibleOutlet {
                 slot: slot as u8,
                 roster,
                 position_m: [teammate.x_m, teammate.y_m],
@@ -1990,7 +1954,7 @@ impl SimulationEngine {
                 nearest_defender_m: nearest.is_finite().then_some(nearest),
             });
         }
-        decision::OnBallObservation {
+        execution_hooks::OnBallObservation {
             player: self.player_policy_observation(off_idx, owner_r),
             quarter: self.state.quarter,
             score: [
@@ -1998,7 +1962,7 @@ impl SimulationEngine {
                 self.state.team_states[1].score_on_court,
             ],
             attack_direction: attack_dir,
-            holder: decision::HolderState {
+            holder: execution_hooks::HolderState {
                 dribble_status: fw.dribble_status,
                 steps_since_gather: fw.steps_since_gather,
                 pivot_lifted_for_shot_or_pass: fw.pivot_lifted_for_shot_or_pass,
@@ -2019,8 +1983,8 @@ impl SimulationEngine {
         }
     }
 
-    fn team_policy_observation(&self, team_idx: usize) -> decision::TeamDecision {
-        decision::TeamDecision {
+    fn team_policy_observation(&self, team_idx: usize) -> execution_hooks::TeamDecision {
+        execution_hooks::TeamDecision {
             side: Self::policy_side(team_idx),
             game_clock_ds: self.state.game_clock_ds,
             shot_clock_ds: self.state.shot_clock_ds,
@@ -2036,10 +2000,10 @@ impl SimulationEngine {
         }
     }
 
-    fn accept_policy<P: decision::DecisionPoint>(
+    fn accept_policy<P: execution_hooks::DecisionPoint>(
         &mut self,
         team_idx: usize,
-        proposed: Result<Option<P::Output>, decision::DecisionError>,
+        proposed: Result<Option<P::Output>, execution_hooks::DecisionError>,
     ) -> Option<P::Output> {
         Self::accept_policy_at::<P>(
             &mut self.first_policy_rejection,
@@ -2049,11 +2013,11 @@ impl SimulationEngine {
         )
     }
 
-    fn accept_policy_at<P: decision::DecisionPoint>(
+    fn accept_policy_at<P: execution_hooks::DecisionPoint>(
         rejection: &mut Option<PolicyRejection>,
         tick: u32,
         team_idx: usize,
-        proposed: Result<Option<P::Output>, decision::DecisionError>,
+        proposed: Result<Option<P::Output>, execution_hooks::DecisionError>,
     ) -> Option<P::Output> {
         match proposed {
             Ok(value) => value,
@@ -2701,15 +2665,15 @@ impl SimulationEngine {
         status
     }
 
-    pub fn set_decision_router(&mut self, router: crate::unified_decision::DecisionRouter) {
+    pub fn set_decision_router(&mut self, router: crate::decision::DecisionRouter) {
         self.decision_router = router;
     }
 
-    pub fn decision_router(&self) -> &crate::unified_decision::DecisionRouter {
+    pub fn decision_router(&self) -> &crate::decision::DecisionRouter {
         &self.decision_router
     }
 
-    pub fn decision_tape(&self) -> &[crate::unified_decision::DecisionRecord] {
+    pub fn decision_tape(&self) -> &[crate::decision::DecisionRecord] {
         &self.decision_tape
     }
 
@@ -2718,7 +2682,7 @@ impl SimulationEngine {
         team_idx: usize,
         actor_roster_idx: Option<u8>,
         context: std::collections::BTreeMap<String, String>,
-    ) -> crate::unified_decision::CourtObservation {
+    ) -> crate::decision::CourtObservation {
         let side = Self::policy_side(team_idx);
         let attack_direction = crate::rules::attack_direction(self.state.quarter, team_idx);
         let mut players = Vec::with_capacity(10);
@@ -2730,7 +2694,7 @@ impl SimulationEngine {
                 }
                 let p = &self.state.players[usize::from(r)];
                 let global_slot = (t * 5 + slot) as u8;
-                players.push(crate::unified_decision::ObservedPlayer {
+                players.push(crate::decision::ObservedPlayer {
                     roster_idx: r,
                     slot: slot as u8,
                     is_offense: t == team_idx,
@@ -2745,7 +2709,7 @@ impl SimulationEngine {
                 });
             }
         }
-        crate::unified_decision::CourtObservation {
+        crate::decision::CourtObservation {
             tick: self.state.sim_tick,
             quarter: self.state.quarter,
             game_clock_ds: self.state.game_clock_ds,
@@ -2769,10 +2733,10 @@ impl SimulationEngine {
     pub(super) fn invoke_unified_decision(
         &mut self,
         team_idx: usize,
-        kind: crate::unified_decision::DecisionKind,
+        kind: crate::decision::DecisionKind,
         actor_roster_idx: Option<u8>,
         instruction: &str,
-        legal_actions: Vec<crate::unified_decision::LegalAction>,
+        legal_actions: Vec<crate::decision::LegalAction>,
         context: std::collections::BTreeMap<String, String>,
         rng_sample: &mut dyn FnMut() -> f64,
     ) -> Option<String> {
@@ -2781,7 +2745,7 @@ impl SimulationEngine {
         }
         let side = Self::policy_side(team_idx);
         let observation = self.build_court_observation(team_idx, actor_roster_idx, context);
-        let input = crate::unified_decision::DecisionInput {
+        let input = crate::decision::DecisionInput {
             kind,
             instruction: instruction.to_string(),
             observation,
@@ -2796,7 +2760,7 @@ impl SimulationEngine {
                     if self.decision_router.record_tape()
                         && self.decision_tape.len() < self.decision_router.max_tape_records()
                     {
-                        self.decision_tape.push(crate::unified_decision::DecisionRecord {
+                        self.decision_tape.push(crate::decision::DecisionRecord {
                             tick: self.state.sim_tick,
                             quarter: self.state.quarter,
                             game_clock_ds: self.state.game_clock_ds,
@@ -2817,7 +2781,7 @@ impl SimulationEngine {
                     if self.decision_router.record_tape()
                         && self.decision_tape.len() < self.decision_router.max_tape_records()
                     {
-                        self.decision_tape.push(crate::unified_decision::DecisionRecord {
+                        self.decision_tape.push(crate::decision::DecisionRecord {
                             tick: self.state.sim_tick,
                             quarter: self.state.quarter,
                             game_clock_ds: self.state.game_clock_ds,
@@ -2830,7 +2794,7 @@ impl SimulationEngine {
                             probabilities: None,
                             rationale: Some(format!("illegal action '{}' rejected", out.action_id)),
                             cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
-                        source: crate::unified_decision::DecisionSource::ModelFallback {
+                        source: crate::decision::DecisionSource::ModelFallback {
                                 profile_id: provider_id,
                                 reason: format!("illegal action_id '{}'", out.action_id),
                             },
@@ -2843,7 +2807,7 @@ impl SimulationEngine {
                 if self.decision_router.record_tape()
                     && self.decision_tape.len() < self.decision_router.max_tape_records()
                 {
-                    self.decision_tape.push(crate::unified_decision::DecisionRecord {
+                    self.decision_tape.push(crate::decision::DecisionRecord {
                         tick: self.state.sim_tick,
                         quarter: self.state.quarter,
                         game_clock_ds: self.state.game_clock_ds,
@@ -2856,7 +2820,7 @@ impl SimulationEngine {
                         probabilities: None,
                         rationale: Some(format!("provider error: {err}")),
                         cadence_ticks: actor_roster_idx.and_then(|r| self.state.players.get(usize::from(r)).map(|p| p.decision_clock.last_cadence_ticks)),
-                        source: crate::unified_decision::DecisionSource::ModelFallback {
+                        source: crate::decision::DecisionSource::ModelFallback {
                             profile_id: provider_id,
                             reason: err.to_string(),
                         },
@@ -2867,10 +2831,10 @@ impl SimulationEngine {
         }
     }
 
-    fn choose_auto_timeout(&mut self, team_idx: usize, def_idx: usize) -> decision::TimeoutChoice {
-        use decision::TimeoutChoice::{Call, Continue};
+    fn choose_auto_timeout(&mut self, team_idx: usize, def_idx: usize) -> execution_hooks::TimeoutChoice {
+        use execution_hooks::TimeoutChoice::{Call, Continue};
         let team = self.team_policy_observation(team_idx);
-        let observation = decision::TimeoutObservation {
+        let observation = execution_hooks::TimeoutObservation {
             team,
             remaining_timeouts: self.state.team_states[team_idx].timeouts_remaining,
             opponent_scoring_run: u16::from(self.state.scoring_run_pts[def_idx]),
@@ -2878,7 +2842,7 @@ impl SimulationEngine {
         let side = Self::policy_side(team_idx);
         if self
             .decision_router
-            .has_custom_provider(side, crate::unified_decision::DecisionKind::GameManagement)
+            .has_custom_provider(side, crate::decision::DecisionKind::GameManagement)
         {
             let mut ctx = std::collections::BTreeMap::new();
             ctx.insert(
@@ -2890,13 +2854,13 @@ impl SimulationEngine {
                 observation.opponent_scoring_run.to_string(),
             );
             let legal = vec![
-                crate::unified_decision::LegalAction {
+                crate::decision::LegalAction {
                     id: "continue".to_string(),
                     label: "Continue Play".to_string(),
                     description: "Keep playing without calling a timeout".to_string(),
                     code_score: Some(0.5),
                 },
-                crate::unified_decision::LegalAction {
+                crate::decision::LegalAction {
                     id: "call_timeout".to_string(),
                     label: "Call Timeout".to_string(),
                     description: "Stop the opponent run or draw up a play with a timeout".to_string(),
@@ -2906,7 +2870,7 @@ impl SimulationEngine {
             let mut zero_rng = || 0.5;
             if let Some(chosen_id) = self.invoke_unified_decision(
                 team_idx,
-                crate::unified_decision::DecisionKind::GameManagement,
+                crate::decision::DecisionKind::GameManagement,
                 None,
                 "Decide whether to call a timeout or continue play.",
                 legal,
@@ -2921,8 +2885,8 @@ impl SimulationEngine {
             }
         }
         let candidates = [Continue, Call];
-        let proposed = decision::decide_without_rng(
-            self.policies.at::<decision::CallTimeout>(team.side),
+        let proposed = execution_hooks::decide_without_rng(
+            self.policies.at::<execution_hooks::CallTimeout>(team.side),
             &observation,
             &candidates,
             &observation,
@@ -2945,7 +2909,7 @@ impl SimulationEngine {
             },
             |choice| candidates.contains(choice),
         );
-        self.accept_policy::<decision::CallTimeout>(team_idx, proposed)
+        self.accept_policy::<execution_hooks::CallTimeout>(team_idx, proposed)
             .unwrap_or(Continue)
     }
 
@@ -3009,21 +2973,21 @@ impl SimulationEngine {
     fn set_piece_alignment(
         &mut self,
         team_idx: usize,
-        cue: decision::AlignmentCue,
+        cue: execution_hooks::AlignmentCue,
         fixed_slots: [bool; 5],
     ) -> [u8; 5] {
         const IDENTITY: [u8; 5] = [0, 1, 2, 3, 4];
         let team = self.team_policy_observation(team_idx);
-        let policy = self.policies.at::<decision::SetPieceAlignment>(team.side);
+        let policy = self.policies.at::<execution_hooks::SetPieceAlignment>(team.side);
         if !policy.is_registered() {
             return IDENTITY;
         }
-        let observation = decision::AlignmentObservation {
+        let observation = execution_hooks::AlignmentObservation {
             team,
             cue,
             fixed_slots,
         };
-        let proposal = decision::decide_without_rng(
+        let proposal = execution_hooks::decide_without_rng(
             policy,
             &observation,
             &[],
@@ -3041,7 +3005,7 @@ impl SimulationEngine {
                 true
             },
         );
-        self.accept_policy::<decision::SetPieceAlignment>(team_idx, proposal)
+        self.accept_policy::<execution_hooks::SetPieceAlignment>(team_idx, proposal)
             .unwrap_or(IDENTITY)
     }
 
@@ -3057,11 +3021,11 @@ impl SimulationEngine {
         } else {
             3
         };
-        let default = decision::SetPieceRoles {
+        let default = execution_hooks::SetPieceRoles {
             initiator,
             receiver: self.preferred_handler_pos(team_idx, Some(usize::from(initiator))) as u8,
         };
-        let slots = |roles: decision::SetPieceRoles| {
+        let slots = |roles: execution_hooks::SetPieceRoles| {
             (usize::from(roles.initiator), usize::from(roles.receiver))
         };
         let lineup = self.state.team_states[team_idx].active_lineup_slots;
@@ -3081,12 +3045,12 @@ impl SimulationEngine {
             return slots(default);
         }
         let team = self.team_policy_observation(team_idx);
-        let policy = self.policies.at::<decision::InboundRoles>(team.side);
+        let policy = self.policies.at::<execution_hooks::InboundRoles>(team.side);
         if !policy.is_registered() {
             self.intent.inbound_roles = Some((inb.side, lineup, default));
             return slots(default);
         }
-        let observation = decision::InboundRolesObservation {
+        let observation = execution_hooks::InboundRolesObservation {
             team,
             spot: inb.spot,
             suggested: default,
@@ -3096,7 +3060,7 @@ impl SimulationEngine {
         for (a, &thrower) in lineup.iter().enumerate() {
             for (b, &receiver) in lineup.iter().enumerate() {
                 if a != b && thrower != ROSTER_IDX_NONE && receiver != ROSTER_IDX_NONE {
-                    candidates[count] = decision::SetPieceRoles {
+                    candidates[count] = execution_hooks::SetPieceRoles {
                         initiator: a as u8,
                         receiver: b as u8,
                     };
@@ -3105,7 +3069,7 @@ impl SimulationEngine {
             }
         }
         let candidates = &candidates[..count];
-        let proposed = decision::decide_without_rng(
+        let proposed = execution_hooks::decide_without_rng(
             policy,
             &observation,
             candidates,
@@ -3114,7 +3078,7 @@ impl SimulationEngine {
             |roles| candidates.contains(roles),
         );
         let roles = self
-            .accept_policy::<decision::InboundRoles>(team_idx, proposed)
+            .accept_policy::<execution_hooks::InboundRoles>(team_idx, proposed)
             .unwrap_or_else(|| {
                 if candidates.contains(&default) {
                     default
@@ -3189,7 +3153,7 @@ impl SimulationEngine {
                     .sim_tick
                     .saturating_sub(self.state.last_timeout_tick[team_idx])
                     >= 1200
-                && self.choose_auto_timeout(team_idx, def_idx) == decision::TimeoutChoice::Call
+                && self.choose_auto_timeout(team_idx, def_idx) == execution_hooks::TimeoutChoice::Call
             {
                 if let Some((rtag, dur, ch)) = charge_team_timeout_with_mandatory_slots(
                     &mut self.state,
@@ -3426,8 +3390,8 @@ impl SimulationEngine {
             let release = ready_to_pass
                 && (inb_r == ROSTER_IDX_NONE || {
                     let player = self.player_policy_observation(team_idx, inb_r);
-                    let proposed = decision::decide_without_rng(
-                        self.policies.at_player::<decision::InboundRelease>(
+                    let proposed = execution_hooks::decide_without_rng(
+                        self.policies.at_player::<execution_hooks::InboundRelease>(
                             player,
                             self.player_policy_slot(player.roster),
                         ),
@@ -3437,7 +3401,7 @@ impl SimulationEngine {
                         |_| Some(true),
                         |_| true,
                     );
-                    self.accept_policy::<decision::InboundRelease>(team_idx, proposed) == Some(true)
+                    self.accept_policy::<execution_hooks::InboundRelease>(team_idx, proposed) == Some(true)
                 });
             if release {
                 if inb_r != ROSTER_IDX_NONE {
@@ -3798,7 +3762,7 @@ impl SimulationEngine {
                 let lineup = self.state.team_states[team_idx].active_lineup_slots;
                 let alignment = self.set_piece_alignment(
                     team_idx,
-                    decision::AlignmentCue::FreeThrow,
+                    execution_hooks::AlignmentCue::FreeThrow,
                     lineup.map(|r| r == ROSTER_IDX_NONE || r == shooter_idx),
                 );
                 let mut off_lane_slot = 0usize;
@@ -3851,7 +3815,7 @@ impl SimulationEngine {
                 let lineup = self.state.team_states[def_idx].active_lineup_slots;
                 let alignment = self.set_piece_alignment(
                     def_idx,
-                    decision::AlignmentCue::FreeThrow,
+                    execution_hooks::AlignmentCue::FreeThrow,
                     lineup.map(|r| r == ROSTER_IDX_NONE),
                 );
                 for (p_pos, formation_slot) in alignment.into_iter().enumerate() {
@@ -4287,7 +4251,7 @@ impl SimulationEngine {
                         .map(|team| team.active_lineup_slots[4]);
                     let jumpers = self.policy_jumpers(
                         defaults,
-                        decision::SetPieceSelectionReason::PostFreeThrowTip,
+                        execution_hooks::SetPieceSelectionReason::PostFreeThrowTip,
                     );
                     self.state.jump_ball_context = Some(JumpBallContext {
                         spot,
@@ -4365,7 +4329,7 @@ impl SimulationEngine {
                     let player = &self.state.players[usize::from(roster)];
                     if player.z_m <= 0.01
                         && libm::hypot(player.x_m - ball_xy.0, player.y_m - ball_xy.1) <= 1.25
-                        && self.choose_contest(def_idx, roster, decision::ShotCue::InFlight)
+                        && self.choose_contest(def_idx, roster, execution_hooks::ShotCue::InFlight)
                     {
                         let player = &mut self.state.players[usize::from(roster)];
                         let rank = usize::from(roster).saturating_sub(def_idx * 15);
@@ -6714,15 +6678,15 @@ impl SimulationEngine {
         if candidates.len() > 1
             && self
                 .decision_router
-                .has_custom_provider(observation.side, crate::unified_decision::DecisionKind::PlayCall)
+                .has_custom_provider(observation.side, crate::decision::DecisionKind::PlayCall)
         {
-            let legal: Vec<crate::unified_decision::LegalAction> = candidates
+            let legal: Vec<crate::decision::LegalAction> = candidates
                 .iter()
                 .enumerate()
                 .map(|(i, target)| {
                     let tid = format!("node_{}", target);
                     let score = if Some(*target) == default_target { 1.0 } else { 0.5 - (i as f64) * 0.01 };
-                    crate::unified_decision::LegalAction {
+                    crate::decision::LegalAction {
                         id: tid.clone(),
                         label: tid,
                         description: format!("Advance playbook graph to node {}", target),
@@ -6733,7 +6697,7 @@ impl SimulationEngine {
             let mut rng = || 0.5;
             if let Some(chosen_id) = self.invoke_unified_decision(
                 off_idx,
-                crate::unified_decision::DecisionKind::PlayCall,
+                crate::decision::DecisionKind::PlayCall,
                 None,
                 "Choose the next playbook branch node.",
                 legal,
@@ -6745,8 +6709,8 @@ impl SimulationEngine {
                 }
             }
         }
-        let policy = self.policies.at::<decision::AdvancePlay>(observation.side);
-        let proposed = decision::decide_without_rng(
+        let policy = self.policies.at::<execution_hooks::AdvancePlay>(observation.side);
+        let proposed = execution_hooks::decide_without_rng(
             policy,
             &observation,
             &candidates,
@@ -6754,7 +6718,7 @@ impl SimulationEngine {
             |target| *target,
             |target| candidates.contains(target),
         );
-        self.accept_policy::<decision::AdvancePlay>(off_idx, proposed)
+        self.accept_policy::<execution_hooks::AdvancePlay>(off_idx, proposed)
             .map(|target| (target, false))
     }
 
@@ -6833,8 +6797,8 @@ impl SimulationEngine {
             0
         } as u8;
         let observation = self.team_policy_observation(off_idx);
-        let proposed = decision::decide_without_rng(
-            self.policies.at::<decision::AdvancePlay>(observation.side),
+        let proposed = execution_hooks::decide_without_rng(
+            self.policies.at::<execution_hooks::AdvancePlay>(observation.side),
             &observation,
             &[next],
             &next,
@@ -6842,7 +6806,7 @@ impl SimulationEngine {
             |target| *target == next,
         );
         let target = self
-            .accept_policy::<decision::AdvancePlay>(off_idx, proposed)
+            .accept_policy::<execution_hooks::AdvancePlay>(off_idx, proposed)
             .or_else(|| (elapsed >= phase.max_duration_ds).then_some(next));
         target.map(|target| (target, looping && allow_mirror))
     }
@@ -7677,10 +7641,10 @@ impl SimulationEngine {
                 let d_rim = libm::hypot(pp.x_m - rim_pt.0, pp.y_m - rim_pt.1);
                 if active_cutters == 0 && paint_clear && d_rim > 4.8 && pp.offball_cut_timer_ds == 0
                 {
-                    use decision::PassCutChoice::{Cut, Stay};
+                    use execution_hooks::PassCutChoice::{Cut, Stay};
                     let observation = self.player_policy_observation(off_idx, pass_r);
-                    let proposed = decision::decide_without_rng(
-                        self.policies.at_player::<decision::PassAndCut>(
+                    let proposed = execution_hooks::decide_without_rng(
+                        self.policies.at_player::<execution_hooks::PassAndCut>(
                             observation,
                             self.player_policy_slot(observation.roster),
                         ),
@@ -7690,7 +7654,7 @@ impl SimulationEngine {
                         |&attribute| Some(if attribute >= 68 { Cut } else { Stay }),
                         |_| true,
                     );
-                    if self.accept_policy::<decision::PassAndCut>(off_idx, proposed) == Some(Cut) {
+                    if self.accept_policy::<execution_hooks::PassAndCut>(off_idx, proposed) == Some(Cut) {
                         let pp = &mut self.state.players[usize::from(pass_r)];
                         pp.offball_cut_kind = 1;
                         pp.offball_cut_timer_ds = 16;
@@ -7744,23 +7708,23 @@ impl SimulationEngine {
             let playbook = &self.playbooks[playbook_idx];
             let active = &active_off_snaps[..active_off_snap_count];
             let observation = self.team_policy_observation(off_idx);
-            let policy = self.policies.at::<decision::AssignRoles>(observation.side);
+            let policy = self.policies.at::<execution_hooks::AssignRoles>(observation.side);
             let memo = &mut self.role_binding_memo;
-            let proposed = decision::decide_without_rng(
+            let proposed = execution_hooks::decide_without_rng(
                 policy,
                 &observation,
                 &[],
                 &(playbook, active),
                 |&(play, players)| Some(memo.get_or_compute(play, players)),
                 |roles| {
-                    decision::valid_role_assignment(
+                    execution_hooks::valid_role_assignment(
                         roles,
                         &observation.lineup,
                         &playbook.role_priority,
                     )
                 },
             );
-            if let Some(roles) = self.accept_policy::<decision::AssignRoles>(off_idx, proposed) {
+            if let Some(roles) = self.accept_policy::<execution_hooks::AssignRoles>(off_idx, proposed) {
                 self.state.slot_bindings[off_idx] = RoleBindings::from_raw_slots(roles);
             }
             if self.state.ball_in_frontcourt {
@@ -7775,7 +7739,7 @@ impl SimulationEngine {
                         })
                         .count();
                     if self.state.ball.owner_slot.is_some() {
-                        let observation = decision::TransitionObservation {
+                        let observation = execution_hooks::TransitionObservation {
                             team: self.team_policy_observation(off_idx),
                             remaining_ds: self.state.transition_window_ds[off_idx],
                             frontcourt_players: front_count as u8,
@@ -7805,25 +7769,25 @@ impl SimulationEngine {
                                 })
                                 .fold(f64::INFINITY, f64::min),
                         };
-                        let proposed = decision::decide_without_rng(
+                        let proposed = execution_hooks::decide_without_rng(
                             self.policies
-                                .at::<decision::EndTransition>(observation.team.side),
+                                .at::<execution_hooks::EndTransition>(observation.team.side),
                             &observation,
                             &[false, true],
                             &front_count,
                             |&count| Some(count >= 4),
                             |_| true,
                         );
-                        let mut decision = if decision::should_end_transition(&observation) {
+                        let mut decision = if execution_hooks::should_end_transition(&observation) {
                             Some(true)
                         } else {
-                            self.accept_policy::<decision::EndTransition>(off_idx, proposed)
+                            self.accept_policy::<execution_hooks::EndTransition>(off_idx, proposed)
                         };
-                        if !decision::should_end_transition(&observation)
+                        if !execution_hooks::should_end_transition(&observation)
                             && self.state.possession_tick % 10 == 0
                             && self.decision_router.has_custom_provider(
                                 observation.team.side,
-                                crate::unified_decision::DecisionKind::PlayCall,
+                                crate::decision::DecisionKind::PlayCall,
                             )
                         {
                             let mut tctx = std::collections::BTreeMap::new();
@@ -7835,13 +7799,13 @@ impl SimulationEngine {
                             );
                             let default_end = decision == Some(true);
                             let legal = vec![
-                                crate::unified_decision::LegalAction {
+                                crate::decision::LegalAction {
                                     id: "push_transition".to_string(),
                                     label: "Push Transition".to_string(),
                                     description: "Keep pushing fast-break pace before defense sets".to_string(),
                                     code_score: Some(if default_end { 0.35 } else { 0.85 }),
                                 },
-                                crate::unified_decision::LegalAction {
+                                crate::decision::LegalAction {
                                     id: "set_halfcourt_offense".to_string(),
                                     label: "Set Halfcourt Offense".to_string(),
                                     description: "Pull out of transition and organize a halfcourt set".to_string(),
@@ -7851,7 +7815,7 @@ impl SimulationEngine {
                             let mut rng = || 0.5;
                             if let Some(chosen_id) = self.invoke_unified_decision(
                                 off_idx,
-                                crate::unified_decision::DecisionKind::PlayCall,
+                                crate::decision::DecisionKind::PlayCall,
                                 None,
                                 "Decide whether to keep pushing transition or pull out into halfcourt offense.",
                                 legal,
@@ -8250,9 +8214,9 @@ impl SimulationEngine {
             true
         } else {
             let observation = self.team_policy_observation(def_idx);
-            let proposed = decision::decide_without_rng(
+            let proposed = execution_hooks::decide_without_rng(
                 self.policies
-                    .at::<decision::FullCourtPress>(observation.side),
+                    .at::<execution_hooks::FullCourtPress>(observation.side),
                 &observation,
                 &[false, true],
                 &self.teams[def_idx].tactics.full_court_press_clutch,
@@ -8267,26 +8231,26 @@ impl SimulationEngine {
                 |_| true,
             );
             let mut use_press = self
-                .accept_policy::<decision::FullCourtPress>(def_idx, proposed)
+                .accept_policy::<execution_hooks::FullCourtPress>(def_idx, proposed)
                 .unwrap_or(false);
             if !in_frontcourt
                 && self.state.possession_tick == 1
                 && self.decision_router.has_custom_provider(
                     observation.side,
-                    crate::unified_decision::DecisionKind::DefenseScheme,
+                    crate::decision::DecisionKind::DefenseScheme,
                 )
             {
                 let mut pctx = std::collections::BTreeMap::new();
                 pctx.insert("situation".to_string(), "full_court_press_check".to_string());
                 pctx.insert("score_deficit".to_string(), score_deficit.to_string());
                 let legal = vec![
-                    crate::unified_decision::LegalAction {
+                    crate::decision::LegalAction {
                         id: "halfcourt_defense".to_string(),
                         label: "Halfcourt Defense".to_string(),
                         description: "Drop back into standard halfcourt defensive shell".to_string(),
                         code_score: Some(if use_press { 0.35 } else { 0.85 }),
                     },
-                    crate::unified_decision::LegalAction {
+                    crate::decision::LegalAction {
                         id: "enable_full_court_press".to_string(),
                         label: "Enable Full Court Press".to_string(),
                         description: "Apply full-court pressure on backcourt ball advance".to_string(),
@@ -8296,7 +8260,7 @@ impl SimulationEngine {
                 let mut rng = || 0.5;
                 if let Some(chosen_id) = self.invoke_unified_decision(
                     def_idx,
-                    crate::unified_decision::DecisionKind::DefenseScheme,
+                    crate::decision::DecisionKind::DefenseScheme,
                     None,
                     "Decide whether to apply a full-court press or drop into halfcourt defense.",
                     legal,
@@ -8892,12 +8856,12 @@ impl SimulationEngine {
         }
         if in_frontcourt && phase_opt.is_some() {
             let team = self.team_policy_observation(off_idx);
-            let observation = decision::ScreenAssignmentObservation {
+            let observation = execution_hooks::ScreenAssignmentObservation {
                 team,
                 eligible_on_ball,
                 eligible_off_ball,
             };
-            let legacy = decision::ScreenAssignments {
+            let legacy = execution_hooks::ScreenAssignments {
                 on_ball: active_ball_screen.map(|(a, b)| (a as u8, b as u8)),
                 off_ball: core::array::from_fn(|i| {
                     (i < offball_screen_count).then(|| {
@@ -8906,8 +8870,8 @@ impl SimulationEngine {
                     })
                 }),
             };
-            let policy = self.policies.at::<decision::AssignScreens>(team.side);
-            let proposed = decision::decide_without_rng(
+            let policy = self.policies.at::<execution_hooks::AssignScreens>(team.side);
+            let proposed = execution_hooks::decide_without_rng(
                 policy,
                 &observation,
                 &[],
@@ -8931,8 +8895,8 @@ impl SimulationEngine {
                 },
             );
             let selected = self
-                .accept_policy::<decision::AssignScreens>(off_idx, proposed)
-                .unwrap_or(decision::ScreenAssignments {
+                .accept_policy::<execution_hooks::AssignScreens>(off_idx, proposed)
+                .unwrap_or(execution_hooks::ScreenAssignments {
                     on_ball: None,
                     off_ball: [None; 3],
                 });
@@ -9080,7 +9044,7 @@ impl SimulationEngine {
                             let observation = self.player_policy_observation(off_idx, r);
                             let bounds = self.geom.inbounds_nav_bounds(0.05);
                             let to_choice = |target: offense::OffenseKinematicTarget| {
-                                decision::MovementChoice {
+                                execution_hooks::MovementChoice {
                                     target_m: [target.x_m, target.y_m],
                                     action: target.action,
                                     tempo: target.tempo,
@@ -9092,7 +9056,7 @@ impl SimulationEngine {
                             // `compute_offense_kinematic_target` or `PlayHandoff`.
                             let mut handoff_error = None;
                             let validate =
-                                |point_is_handler: bool, choice: &decision::MovementChoice| {
+                                |point_is_handler: bool, choice: &execution_hooks::MovementChoice| {
                                     let [x, y] = choice.target_m;
                                     x.is_finite()
                                         && y.is_finite()
@@ -9121,11 +9085,11 @@ impl SimulationEngine {
                                         })
                                 };
                             let target = if is_handler {
-                                let policy = self.policies.at_player::<decision::OnBallMovement>(
+                                let policy = self.policies.at_player::<execution_hooks::OnBallMovement>(
                                     observation,
                                     self.player_policy_slot(observation.roster),
                                 );
-                                let result = decision::decide_without_rng(
+                                let result = execution_hooks::decide_without_rng(
                                     policy,
                                     &observation,
                                     &[],
@@ -9141,18 +9105,18 @@ impl SimulationEngine {
                                     },
                                     |choice| validate(true, choice),
                                 );
-                                Self::accept_policy_at::<decision::OnBallMovement>(
+                                Self::accept_policy_at::<execution_hooks::OnBallMovement>(
                                     &mut self.first_policy_rejection,
                                     self.state.sim_tick,
                                     off_idx,
                                     result,
                                 )
                             } else {
-                                let policy = self.policies.at_player::<decision::OffBallTarget>(
+                                let policy = self.policies.at_player::<execution_hooks::OffBallTarget>(
                                     observation,
                                     self.player_policy_slot(observation.roster),
                                 );
-                                let result = decision::decide_without_rng(
+                                let result = execution_hooks::decide_without_rng(
                                     policy,
                                     &observation,
                                     &[],
@@ -9168,7 +9132,7 @@ impl SimulationEngine {
                                     },
                                     |choice| validate(false, choice),
                                 );
-                                Self::accept_policy_at::<decision::OffBallTarget>(
+                                Self::accept_policy_at::<execution_hooks::OffBallTarget>(
                                     &mut self.first_policy_rejection,
                                     self.state.sim_tick,
                                     off_idx,
@@ -9190,7 +9154,7 @@ impl SimulationEngine {
                             )
                         };
                     if let Some(error) = handoff_error {
-                        Self::accept_policy_at::<decision::PlayHandoff>(
+                        Self::accept_policy_at::<execution_hooks::PlayHandoff>(
                             &mut self.first_policy_rejection,
                             self.state.sim_tick,
                             off_idx,
@@ -9266,12 +9230,12 @@ impl SimulationEngine {
                     };
                     let legacy_sprint = std::cell::Cell::new(false);
                     let observation = self.player_policy_observation(def_idx, r);
-                    let policy = self.policies.at_player::<decision::DefenseTarget>(
+                    let policy = self.policies.at_player::<execution_hooks::DefenseTarget>(
                         observation,
                         self.player_policy_slot(observation.roster),
                     );
                     let bounds = self.geom.inbounds_nav_bounds(0.55);
-                    let proposal = decision::decide_without_rng(
+                    let proposal = execution_hooks::decide_without_rng(
                         policy,
                         &observation,
                         &[],
@@ -9280,7 +9244,7 @@ impl SimulationEngine {
                             let ((x, y, action, tempo), sprint) = legacy_target();
                             legacy_sprint.set(sprint);
                             let (cx, cy) = bounds.clamp(x, y);
-                            Some(decision::MovementChoice {
+                            Some(execution_hooks::MovementChoice {
                                 target_m: [cx, cy],
                                 action,
                                 tempo: tempo.clamp(0.0, 1.05),
@@ -9306,7 +9270,7 @@ impl SimulationEngine {
                                 })
                         },
                     );
-                    let movement = Self::accept_policy_at::<decision::DefenseTarget>(
+                    let movement = Self::accept_policy_at::<execution_hooks::DefenseTarget>(
                         &mut self.first_policy_rejection,
                         self.state.sim_tick,
                         def_idx,
@@ -10037,25 +10001,25 @@ impl SimulationEngine {
         &mut self,
         team_idx: usize,
         window: ChallengeWindowSnapshotV1,
-    ) -> decision::ChallengeChoice {
-        use decision::ChallengeChoice::NoRequest;
+    ) -> execution_hooks::ChallengeChoice {
+        use execution_hooks::ChallengeChoice::NoRequest;
         let team = self.team_policy_observation(team_idx);
         let runtime = &self.state.team_states[team_idx];
-        let observation = decision::ChallengeObservation {
+        let observation = execution_hooks::ChallengeObservation {
             team,
             window,
             remaining_challenges: runtime.challenges_remaining,
             remaining_timeouts: runtime.timeouts_remaining,
         };
-        let proposed = decision::decide_without_rng(
-            self.policies.at::<decision::ChallengeWindow>(team.side),
+        let proposed = execution_hooks::decide_without_rng(
+            self.policies.at::<execution_hooks::ChallengeWindow>(team.side),
             &observation,
             &[NoRequest],
             &(),
             |_| Some(NoRequest),
             |choice| *choice == NoRequest,
         );
-        self.accept_policy::<decision::ChallengeWindow>(team_idx, proposed)
+        self.accept_policy::<execution_hooks::ChallengeWindow>(team_idx, proposed)
             .unwrap_or(NoRequest)
     }
 }
@@ -10077,7 +10041,7 @@ pub fn step_with_batch_ai(
             if let Some(window) = engine.active_challenge_window_snapshot() {
                 let mut challenge_submitted = false;
                 for team in 0..2 {
-                    let decision::ChallengeChoice::NoRequest =
+                    let execution_hooks::ChallengeChoice::NoRequest =
                         engine.batch_challenge_choice(team, window);
                     if challenge_submitted {
                         continue;
@@ -10091,7 +10055,7 @@ pub fn step_with_batch_ai(
                         let policy_side = SimulationEngine::policy_side(team);
                         let should_eval = engine.decision_router.has_custom_provider(
                             policy_side,
-                            crate::unified_decision::DecisionKind::GameManagement,
+                            crate::decision::DecisionKind::GameManagement,
                         ) || (engine.state.quarter >= 4
                             && engine.state.game_clock_ds <= 1800
                             && (engine.state.team_states[0].score_on_court as i32
@@ -10114,13 +10078,13 @@ pub fn step_with_batch_ai(
                             let late_clutch = engine.state.quarter >= 4
                                 && engine.state.game_clock_ds <= 1200;
                             let legal = vec![
-                                crate::unified_decision::LegalAction {
+                                crate::decision::LegalAction {
                                     id: "no_challenge".to_string(),
                                     label: "No Challenge".to_string(),
                                     description: "Let the on-court ruling stand and preserve challenge/timeout".to_string(),
                                     code_score: Some(if late_clutch { 0.45 } else { 0.80 }),
                                 },
-                                crate::unified_decision::LegalAction {
+                                crate::decision::LegalAction {
                                     id: "challenge_call".to_string(),
                                     label: "Challenge Call".to_string(),
                                     description: "Use a coach's challenge to trigger replay review of this ruling".to_string(),
@@ -10131,7 +10095,7 @@ pub fn step_with_batch_ai(
                             if engine
                                 .invoke_unified_decision(
                                     team,
-                                    crate::unified_decision::DecisionKind::GameManagement,
+                                    crate::decision::DecisionKind::GameManagement,
                                     None,
                                     "Decide whether to use a coach's challenge on the current whistle ruling.",
                                     legal,

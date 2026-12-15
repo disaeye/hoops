@@ -1,7 +1,7 @@
 //! Strict, match-local policy profiles. This layer does not change the canonical match spec.
 use std::{collections::BTreeMap, fs, path::Path};
 
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     DecisionPoint, DecisionPointId, MatchPolicies, OnBallAction, PersonalScope, PolicyRegistry,
     StrictOffBall, StrictShotMotion, TeamSide, BUILTIN_POLICY_ID,
 };

@@ -12,15 +12,15 @@
 
 仿真引擎严格按从高层意图到底层物理的约束顺序组织，**上层只提出意图，下层拥有物理与规则否决权**：
 
-1. **L4 教练与球队战术层**：决定进攻战术调用、防守轮转/协防体系、暂停与人员轮换意图。
-2. **L3 球员认知与决策层**：在有限信息与场上局势下，生成持球、无球与防守反应决策。
-3. **L2 篮球动作与规则裁决层**：独立规则引擎依据 NBA / FIBA 规则裁决犯规、违例、投篮、篮板、球权与发球恢复，并提交权威比赛事件。
-4. **L1 连续物理与空间约束层**：负责连续碰撞检测、运动学边界与空间占位，保证任何动作都服从物理可行性。
+1. **L4 教练与球队战术层**（`engine/l4_coach/`）：决定进攻战术调用、防守轮转/协防体系、暂停与人员轮换意图。
+2. **L3 球员认知与决策层**（`engine/l3_cognition/`）：在有限信息与场上局势下，生成持球、无球与防守反应决策。
+3. **L2 篮球动作与规则裁决层**（`engine/l2_rules/`）：独立规则引擎依据 NBA / FIBA 规则裁决犯规、违例、投篮、篮板、球权与发球恢复，并提交权威比赛事件。
+4. **L1 连续物理与空间约束层**（`engine/l1_physics/`）：负责连续碰撞检测、运动学边界与空间占位，保证任何动作都服从物理可行性。
 
 ## 3. 统一决策层与多协议模型接入
 
 ### 单一 `DecisionProvider` 接口
-所有篮球决策统一收口到 `crates/hoops-core/src/unified_decision.rs` 的 `DecisionProvider` trait 与 `DecisionRouter`：
+所有篮球决策统一收口到 `crates/hoops-core/src/decision.rs（底层确定性执行钩子隔离在 `execution_hooks.rs`）` 的 `DecisionProvider` trait 与 `DecisionRouter`：
 
 - **内置启发式**（`CodeDecisionProvider`）、**外部 AI/LLM 模型**（`hoops-server` 中的 `ModelDecisionProvider`）与**确定性回放磁带**（`ReplayTapeDecisionProvider`）实现完全相同的 `DecisionInput` → `DecisionOutput` 契约，可按球队（主/客）和决策域细粒度路由。
 - 当前覆盖 8 个全主体决策域：球员层（`OnBallDecision`、`OffBallDecision`、`DefensiveDecision`）、教练层（`PlayCall`、`DefenseScheme`、`Substitution`、`GameManagement`）与裁判层（`RefereeCall`）。
@@ -50,7 +50,7 @@
 | `hoops-server` | HTTP/WebSocket 服务、多协议模型网关与静态托管 `viewer/` |
 | `hoops-cli` | 离线仿真与批处理命令行入口 |
 
-核心架构不变量由 `crates/hoops-core/tests/architecture_boundaries.rs`（15 项门禁测试，涵盖 `guard1`–`guard7`：领域与 Wire 解耦、投篮生命周期写入白名单、零时钟/I/O 确定性、冻结 Wire 常量计数、零 legacy 符号、模型观测脱敏、决策域穷举路由隔离）与 `scripts/verify_docs.mjs` 自动守护。
+核心架构不变量由 `crates/hoops-core/tests/architecture_boundaries.rs`（16 项门禁测试，涵盖 `guard1`–`guard8`，含四层目录与 L1/L2 决策隔离：领域与 Wire 解耦、投篮生命周期写入白名单、零时钟/I/O 确定性、冻结 Wire 常量计数、零 legacy 符号、模型观测脱敏、决策域穷举路由隔离）与 `scripts/verify_docs.mjs` 自动守护。
 
 ## 6. 当前演进主线（未完成项）
 

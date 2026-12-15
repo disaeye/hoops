@@ -1,7 +1,7 @@
 //! Native, phase-boundary checkpoint; independent of the legacy checkpoint and wire hash.
 
 use super::{RefereeOverride, SimulationEngine, SwitchIsoState};
-use crate::decision::{
+use crate::execution_hooks::{
     DecisionPointId, MatchPolicies, PersonalScope, PolicyBindingSnapshot, PolicySwitchError,
     SetPieceRoles, SwitchPolicyBinding, TeamSide,
 };

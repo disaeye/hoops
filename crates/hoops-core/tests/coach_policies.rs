@@ -1,7 +1,7 @@
 mod common;
 
 use common::{make_graph_node, make_init_spec, make_playbook};
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     AdaptCoverage, AdvancePlay, AssignMatchups, DecisionError, DecisionPoint, InitialPlay,
     MatchPolicies, PolicyRegistry, StartPlay, TeamSide,
 };

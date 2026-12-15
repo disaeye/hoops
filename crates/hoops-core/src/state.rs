@@ -769,7 +769,7 @@ pub struct PlayerRuntimeState {
     pub hip_ride_ticks: u8,
     /// 个体异步决策时钟与当前 L3 意图承诺
     #[serde(default)]
-    pub decision_clock: crate::unified_decision::PlayerDecisionClock,
+    pub decision_clock: crate::decision::PlayerDecisionClock,
 }
 
 impl Default for PlayerRuntimeState {
@@ -822,7 +822,7 @@ impl Default for PlayerRuntimeState {
             shot_windup_ticks: 0,
             pump_fake_ticks: 0,
             hip_ride_ticks: 0,
-            decision_clock: crate::unified_decision::PlayerDecisionClock::default(),
+            decision_clock: crate::decision::PlayerDecisionClock::default(),
         }
     }
 }

@@ -8,7 +8,7 @@
 //! commitments. Whether it also enters the per-tick `StateHash` is a separate
 //! wire-revision decision: hashing it would change the identity of every
 //! frozen replay, so it is deliberately not hashed here.
-use crate::decision::SetPieceRoles;
+use crate::execution_hooks::SetPieceRoles;
 use crate::intent::MoveCommitment;
 use crate::model::FollowPlayTarget;
 use crate::perception::{AssignedRole, CoachInstruction, PlayerMemory};

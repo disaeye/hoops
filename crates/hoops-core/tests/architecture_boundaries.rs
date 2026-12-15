@@ -211,7 +211,7 @@ fn engine_intent_type_paths_remain_compatible() {
 
 #[test]
 fn offense_does_not_read_private_defense_plan_fields() {
-    let src = fs::read_to_string(src_dir().join("engine/offense.rs")).unwrap();
+    let src = fs::read_to_string(src_dir().join("engine/l3_cognition/offense.rs")).unwrap();
     let forbidden = [
         "gameplan_id(",
         "protect_targets",
@@ -225,7 +225,7 @@ fn offense_does_not_read_private_defense_plan_fields() {
             continue;
         }
         if forbidden.iter().any(|needle| line.contains(needle)) {
-            violations.push_str(&format!("engine/offense.rs:{}: {line}\n", i + 1));
+            violations.push_str(&format!("engine/l3_cognition/offense.rs:{}: {line}\n", i + 1));
         }
     }
     assert!(
@@ -275,8 +275,8 @@ fn guard1_game_state_and_checkpoint_do_not_implement_public_canonical_le_bytes()
 fn guard2_shot_lifecycle_and_pending_release_writes_stay_in_allowlist() {
     const WRITE_ALLOWLIST: &[&str] = &[
         "engine/mod.rs",
-        "engine/offense.rs",
-        "engine/rules_commit.rs",
+        "engine/l3_cognition/offense.rs",
+        "engine/l2_rules/rules_commit.rs",
         "wire_schema_v1/state.rs",
     ];
     let mut files = Vec::new();
@@ -467,5 +467,96 @@ fn guard7_decision_kind_exhaustive_roundtrip_and_router_isolation() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn guard8_four_layer_engine_boundaries() {
+    // 1. All 4 architectural layer directories must physically exist under engine/
+    for layer_dir in [
+        "engine/l4_coach",
+        "engine/l3_cognition",
+        "engine/l2_rules",
+        "engine/l1_physics",
+    ] {
+        assert!(
+            src_dir().join(layer_dir).is_dir(),
+            "Guard 8 violated: missing required layer directory src/{layer_dir}"
+        );
+    }
+
+    // 2. Canonical unified decision module is src/decision.rs (no legacy unified_decision.rs split)
+    assert!(
+        src_dir().join("decision.rs").is_file(),
+        "Guard 8 violated: missing canonical src/decision.rs"
+    );
+    assert!(
+        !src_dir().join("unified_decision.rs").exists(),
+        "Guard 8 violated: legacy src/unified_decision.rs must not exist"
+    );
+
+    // 3. L1 Physics MUST NEVER reference L3/L4 decision providers or routers
+    let mut l1_files = Vec::new();
+    collect_rust_files(&src_dir().join("engine/l1_physics"), &mut l1_files);
+    assert!(!l1_files.is_empty(), "Guard 8: engine/l1_physics has no .rs files");
+    let l1_forbidden = [
+        "DecisionProvider",
+        "DecisionRouter",
+        "DecisionKind",
+        "invoke_unified_decision",
+    ];
+    let mut l1_violations = String::new();
+    for path in l1_files {
+        let r = rel(&path);
+        let content = fs::read_to_string(&path).unwrap();
+        for (i, line) in content.lines().enumerate() {
+            if !code_line(line) {
+                continue;
+            }
+            if l1_forbidden.iter().any(|needle| line.contains(needle)) {
+                l1_violations.push_str(&format!("{}:{}: {}
+", r, i + 1, line));
+            }
+        }
+    }
+    assert!(
+        l1_violations.is_empty(),
+        "Guard 8 violated: L1 physics layer referenced L3/L4 decision abstractions:
+{l1_violations}"
+    );
+
+    // 4. L2 Rules MUST NEVER reference L3 player intent cognition modules
+    let mut l2_files = Vec::new();
+    collect_rust_files(&src_dir().join("engine/l2_rules"), &mut l2_files);
+    assert!(!l2_files.is_empty(), "Guard 8: engine/l2_rules has no .rs files");
+    let l2_forbidden = [
+        "OffBallIntent",
+        "DefensiveIntent",
+        "step_offball_decisions",
+        "step_defense_decisions",
+    ];
+    let mut l2_violations = String::new();
+    for path in l2_files {
+        let r = rel(&path);
+        let content = fs::read_to_string(&path).unwrap();
+        for (i, line) in content.lines().enumerate() {
+            if !code_line(line) {
+                continue;
+            }
+            if l2_forbidden.iter().any(|needle| line.contains(needle)) {
+                l2_violations.push_str(&format!("{}:{}: {}
+", r, i + 1, line));
+            }
+        }
+    }
+    assert!(
+        l2_violations.is_empty(),
+        "Guard 8 violated: L2 rules layer referenced L3 player intent cognition:
+{l2_violations}"
+    );
+
+    // 5. Every internal execution hook carries an explicit ExecutionLayer classification
+    for &pt in hoops_core::execution_hooks::DecisionPointId::ALL {
+        let _layer: hoops_core::execution_hooks::ExecutionLayer = pt.layer();
     }
 }
