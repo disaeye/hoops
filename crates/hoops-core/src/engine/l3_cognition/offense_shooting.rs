@@ -269,6 +269,7 @@ impl SimulationEngine {
         is_catch_and_shoot: bool,
         windup_deferred_foul: Option<DeferredShotFoul>,
         takeoff_snapshot: Option<crate::TakeoffKinematicsSnapshot>,
+        initiated_off_screen: bool,
     ) -> Result<(), RngBudgetExceeded> {
         {
             let shooter = &mut self.state.players[usize::from(owner_r)];
@@ -705,8 +706,6 @@ impl SimulationEngine {
                     dp.vz_m_s = 2.1 + (def_vert_attr / 99.0) * 1.3;
                 }
             }
-            let initiated_off_screen =
-                self.pending_shot_off_screen.take() == Some((self.state.possession_id, owner_r));
             if !in_backcourt_phase
                 && (initiated_off_screen
                     || self.state.play_screen_contact_ds[off_idx] >= 1

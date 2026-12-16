@@ -312,6 +312,8 @@ impl SimulationEngine {
             }
             if windup_finished {
                 let takeoff_snapshot = self.state.shot_lifecycle.takeoff_snapshot;
+                let initiated_off_screen = self.pending_shot_off_screen.take()
+                    == Some((self.state.possession_id, owner_r));
                 self.clear_pending_shot();
                 return self.release_field_goal(
                     off_idx,
@@ -323,6 +325,7 @@ impl SimulationEngine {
                     pending.is_catch_and_shoot,
                     pending.deferred_foul,
                     takeoff_snapshot,
+                    initiated_off_screen,
                 );
             }
             return Ok(());
@@ -1792,6 +1795,9 @@ impl SimulationEngine {
             } else {
                 None
             };
+            let initiated_off_screen = self.state.ball_in_frontcourt
+                && (self.state.play_screen_contact_ds[ctx.off_idx] >= 1
+                    || self.state.screen_ready_ticks[ctx.off_idx] >= 1);
             return self.release_field_goal(
                 ctx.off_idx,
                 ctx.owner_slot.raw(),
@@ -1802,6 +1808,7 @@ impl SimulationEngine {
                 ctx.is_catch_and_shoot,
                 None,
                 immediate_snapshot,
+                initiated_off_screen,
             );
         }
         let start_tick = self.state.sim_tick;
