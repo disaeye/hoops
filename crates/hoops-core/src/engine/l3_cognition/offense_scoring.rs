@@ -12,8 +12,9 @@ use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
 use crate::rotation::player_fatigue;
 use crate::rules::{compute_shot_clock_reset, is_team_in_bonus, ShotClockScenario};
 use crate::tactics::{
-    evaluate_wp_hold, evaluate_wp_pass, evaluate_wp_shoot, follow_play_late_penalty,
-    CandidateAction, EndgameWpContext, EpvEvaluator, EpvShotContext, WpPassInput,
+    evaluate_drive_arrival_advantage, evaluate_wp_hold, evaluate_wp_pass, evaluate_wp_shoot,
+    follow_play_late_penalty, CandidateAction, DuelPlayerKinematics, EndgameWpContext,
+    EpvEvaluator, EpvShotContext, PumpFakeDuelAssessment, ShotWindowAssessment, WpPassInput,
 };
 use crate::{config_ir::*, enums::*, state::*};
 
@@ -75,6 +76,7 @@ pub(super) struct HandlerEpvScoreContext<'a> {
     pub(super) in_backcourt_phase: bool,
     pub(super) dist_rim: f64,
     pub(super) c_geom: f64,
+    pub(super) rim_help: f64,
     pub(super) sc_ds: u16,
     pub(super) is_buzzer_situation: bool,
     pub(super) is_three: bool,
@@ -89,10 +91,12 @@ pub(super) struct HandlerEpvScoreContext<'a> {
     pub(super) handler_feet_ticks: u16,
     pub(super) observed_coverage: Option<PnrCoverageKind>,
     pub(super) follow_play_target: Option<FollowPlayTarget>,
-    pub(super) fake_gain: f64,
     pub(super) switch_iso_drive_bonus: f64,
     pub(super) switch_iso_shot_bonus: f64,
-    pub(super) closeout_blowby: f64,
+    pub(super) atk_duel: DuelPlayerKinematics,
+    pub(super) def_duel: Option<DuelPlayerKinematics>,
+    pub(super) shot_window: ShotWindowAssessment,
+    pub(super) pump_fake_duel: PumpFakeDuelAssessment,
     pub(super) second_def_d: f64,
     pub(super) shooter_snap: &'a CompiledPlayerSnapshot,
     pub(super) def_snap: &'a CompiledPlayerSnapshot,
@@ -949,11 +953,12 @@ impl SimulationEngine {
         for &act in legal {
             let mut val = match act {
                 CandidateAction::Shoot => {
+                    let shoot_c_geom = (ctx.shot_window.projected_c_geom + ctx.rim_help).clamp(0.0, 1.0);
                     let base = if self.shot_kinematics.is_some() {
                         let shoot_ctx = EpvShotContext {
                             x_m: ctx.ox,
                             y_m: ctx.oy,
-                            c_geom: ctx.c_geom,
+                            c_geom: shoot_c_geom,
                             def_interior: f64::from(
                                 ctx.def_snap.attributes[AttrIdx::InteriorDefense],
                             ),
@@ -1015,7 +1020,7 @@ impl SimulationEngine {
                             EpvShotContext {
                                 x_m: ctx.ox,
                                 y_m: ctx.oy,
-                                c_geom: ctx.c_geom,
+                                c_geom: shoot_c_geom,
                                 def_interior: f64::from(
                                     ctx.def_snap.attributes[AttrIdx::InteriorDefense],
                                 ),
@@ -1042,7 +1047,7 @@ impl SimulationEngine {
                     });
                     let rim_bonus = if ctx.dist_rim <= 2.5 {
                         0.45
-                    } else if ctx.c_geom < 0.25
+                    } else if shoot_c_geom < 0.25
                         && ctx.dist_rim <= 7.8
                         && !ctx.in_backcourt_phase
                         && ctx.sc_ds <= 135
@@ -1052,7 +1057,7 @@ impl SimulationEngine {
                         0.0
                     };
                     let screen_open_bonus = Self::screen_open_bonus(
-                        ctx.c_geom < 0.28,
+                        shoot_c_geom < 0.28,
                         ctx.in_backcourt_phase,
                         has_screen_advantage,
                         screen_ready,
@@ -1069,8 +1074,8 @@ impl SimulationEngine {
                         && ctx.sc_ds > 45
                         && !ctx.is_buzzer_situation
                     {
-                        let contest_pen = if ctx.c_geom > 0.22 {
-                            -(0.28 + 0.45 * (ctx.c_geom - 0.22))
+                        let contest_pen = if shoot_c_geom > 0.22 {
+                            -(0.28 + 0.45 * (shoot_c_geom - 0.22))
                         } else {
                             0.0
                         };
@@ -1096,9 +1101,9 @@ impl SimulationEngine {
                         && !screen_ready
                     {
                         -0.42
-                    } else if ctx.sc_ds > 170 && ctx.dist_rim <= 2.5 && ctx.c_geom > 0.25 {
+                    } else if ctx.sc_ds > 170 && ctx.dist_rim <= 2.5 && shoot_c_geom > 0.25 {
                         -0.20
-                    } else if ctx.is_three && ctx.c_geom > 0.30 && ctx.sc_ds > 45 {
+                    } else if ctx.is_three && shoot_c_geom > 0.30 && ctx.sc_ds > 45 {
                         -0.18
                     } else {
                         0.0
@@ -1421,8 +1426,19 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
+                    let drive_adv = evaluate_drive_arrival_advantage(
+                        &self.geom,
+                        ctx.attack_dir,
+                        corridor,
+                        &ctx.atk_duel,
+                        ctx.def_duel.as_ref(),
+                    );
                     let closeout_drive_boost = if !ctx.in_backcourt_phase && corridor <= 2 {
-                        0.26 * ctx.closeout_blowby
+                        if drive_adv.delta_t_s >= 0.0 {
+                            0.36 * (drive_adv.delta_t_s / 0.55).clamp(0.0, 1.0)
+                        } else {
+                            -0.22 * ((-drive_adv.delta_t_s - 0.08).max(0.0) / 0.45).clamp(0.0, 1.0)
+                        }
                     } else {
                         0.0
                     };
@@ -1512,9 +1528,8 @@ impl SimulationEngine {
                         + screen_wait_bonus
                 }
                 CandidateAction::PumpFake => {
-                    ctx.epv_eval.epv_hold(0.004) + 0.18 * ctx.c_geom - paint_passive_penalty
-                        + ctx.fake_gain
-                        + 0.22 * ctx.closeout_blowby
+                    ctx.epv_eval.epv_hold(0.004) - paint_passive_penalty
+                        + ctx.pump_fake_duel.duel_bonus
                 }
             };
             let tendencies = &ctx.shooter_snap.tendencies;
@@ -1523,9 +1538,11 @@ impl SimulationEngine {
                 CandidateAction::Shoot => {
                     let iq =
                         f64::from(ctx.shooter_snap.attributes[AttrIdx::ShotSelectionIq]) / 99.0;
+                    let shoot_c_geom =
+                        (ctx.shot_window.projected_c_geom + ctx.rim_help).clamp(0.0, 1.0);
                     val -= self.tunables.decision.epv_bad_shot_iq_penalty_scale
                         * (1.0 - iq)
-                        * ctx.c_geom;
+                        * shoot_c_geom;
                     let zone_weight = tendencies.zone_weights[usize::from(ctx.zone)];
                     val += tendency_cap
                         * ((zone_weight - 0.2) * 2.0 + 0.5 - tendencies.pass_vs_shoot + 0.5
@@ -1535,10 +1552,10 @@ impl SimulationEngine {
                         // Phase L: High ShotSelectionIq avoids heavily contested looks;
                         // elite ThreePoint specialists press open 3PT windows.
                         if iq > 0.75 {
-                            val -= 0.10 * ((iq - 0.75) / 0.25) * ctx.c_geom;
+                            val -= 0.10 * ((iq - 0.75) / 0.25) * shoot_c_geom;
                         }
                         if ctx.is_three
-                            && ctx.c_geom < 0.20
+                            && shoot_c_geom < 0.20
                             && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 88
                         {
                             val += 0.04;

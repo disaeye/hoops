@@ -7,6 +7,13 @@ use crate::resolve::{
 };
 use crate::{commands::*, config_ir::*, enums::*, state::*, tunables::*};
 
+pub mod duel_1v1;
+pub use duel_1v1::{
+    drive_corridor_endpoint, evaluate_drive_arrival_advantage, evaluate_pump_fake_duel,
+    evaluate_shot_window_at_release, DriveArrivalAdvantage, DuelPlayerKinematics,
+    PumpFakeDuelAssessment, ShotWindowAssessment,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum CandidateAction {

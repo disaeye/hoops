@@ -429,7 +429,17 @@ impl SimulationEngine {
         let diff_x = dvx - p.vx_m_s;
         let diff_y = dvy - p.vy_m_s;
         let is_braking = diff_x * p.vx_m_s + diff_y * p.vy_m_s < 0.0;
-        let dv_lim = if is_braking {
+        let vel_align = if cur_spd > 1.0e-5 && desired_spd > 1.0e-5 {
+            (p.vx_m_s * dir_x + p.vy_m_s * dir_y) / cur_spd
+        } else {
+            1.0
+        };
+        let near_boundary = p.x_m.abs() > 12.6 || p.y_m.abs() > 6.3;
+        let hard_reversal =
+            !near_boundary && cur_spd > 3.2 && desired_spd > 0.5 && vel_align < 0.20;
+        let dv_lim = if hard_reversal && p.contact_recovery_ticks == 0 {
+            max_accel_m_s2 * 0.80 * 0.1
+        } else if is_braking {
             max_accel_m_s2 * 1.05 * 0.1
         } else {
             max_accel_m_s2 * 0.1

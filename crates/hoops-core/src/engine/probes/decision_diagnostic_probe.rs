@@ -58,6 +58,10 @@ pub struct DiagnosticPerceptionStage {
     pub quarter: u8,
     pub in_backcourt_phase: bool,
     pub pre_catch_scanned: bool,
+    pub drive_delta_t_ms: i16,
+    pub contest_at_release_cm: u16,
+    pub shot_window_clear: bool,
+    pub defender_closeout_overshoot: bool,
 }
 
 /// One scored candidate action in Stage 2.
@@ -99,6 +103,7 @@ pub struct DiagnosticIntentStage {
     pub switch_iso_active: bool,
     pub transition_reason: String,
     pub intent_interrupt_reason: Option<String>,
+    pub pump_fake_active: bool,
 }
 
 /// Stage 5: Final applied action or execution veto reason.

@@ -236,25 +236,54 @@ impl SimulationEngine {
         }
         // Strict defenders get their own locally derived offer, not the result
         // of the legacy geometry/eligibility checks below.
-        let strict = self.strict_shot_motion(def_idx, defender);
-        if strict == Some(false) || distance > self.tunables.physics.shot_windup_params[3] {
+        let base_reach = self.tunables.physics.shot_windup_params[3];
+        let (closing_spd, alignment, grounded) = {
+            let player = &self.state.players[usize::from(defender)];
+            let dx = x - player.x_m;
+            let dy = y - player.y_m;
+            let closing = if distance > 1.0e-5 {
+                (player.vx_m_s * dx + player.vy_m_s * dy) / distance
+            } else {
+                0.0
+            };
+            let align = dx * libm::cos(player.facing_rad) + dy * libm::sin(player.facing_rad);
+            (closing, align, player.z_m <= 0.0 && player.vz_m_s == 0.0)
+        };
+        let is_fast_closeout = closing_spd >= 1.6;
+        let eff_reach = if is_fast_closeout {
+            base_reach + ((closing_spd - 1.2) * 0.42).clamp(0.25, 1.50)
+        } else {
+            base_reach
+        };
+        if distance > eff_reach || !grounded || alignment < 0.35 * distance {
             return;
         }
-        let player = &self.state.players[usize::from(defender)];
-        let alignment = (x - player.x_m) * libm::cos(player.facing_rad)
-            + (y - player.y_m) * libm::sin(player.facing_rad);
-        if player.z_m > 0.0 || player.vz_m_s != 0.0 || alignment < 0.35 * distance {
-            return;
+        let jump_reach = if is_fast_closeout {
+            base_reach + 0.35
+        } else {
+            base_reach
+        };
+        if distance <= jump_reach {
+            let strict = self.strict_shot_motion(def_idx, defender);
+            if strict == Some(false) {
+                return;
+            }
+            if strict.is_none()
+                && !self.choose_contest(def_idx, defender, execution_hooks::ShotCue::MotionObserved)
+            {
+                return;
+            }
+            let snap = &self.teams[def_idx].players[usize::from(defender) % 15];
+            let player = &mut self.state.players[usize::from(defender)];
+            player.action_state = PlayerActionState::ContestJump;
+            player.vz_m_s = 2.5 + 0.9 * f64::from(snap.attributes[AttrIdx::Vertical]) / 99.0;
+        } else if is_fast_closeout {
+            // Mid-range aggressive closeout bites on the motion: one-shot hard brake & overshoot recovery.
+            let player = &mut self.state.players[usize::from(defender)];
+            if player.contact_recovery_ticks == 0 {
+                player.contact_recovery_ticks = 4;
+            }
         }
-        if strict.is_none()
-            && !self.choose_contest(def_idx, defender, execution_hooks::ShotCue::MotionObserved)
-        {
-            return;
-        }
-        let snap = &self.teams[def_idx].players[usize::from(defender) % 15];
-        let player = &mut self.state.players[usize::from(defender)];
-        player.action_state = PlayerActionState::ContestJump;
-        player.vz_m_s = 2.5 + 0.9 * f64::from(snap.attributes[AttrIdx::Vertical]) / 99.0;
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -632,10 +632,10 @@ fn main() {
                     };
                     println!(
                         "tick={:04} poss={:03} Q{} sc={:?} {} (r={}, side={})
-  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m pre_catch_scan={}
+  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m pre_catch_scan={} dt={}ms rel_def={}cm clear={} def_over={}
   [2 Opportunity] mode={} legal={} top=[{}]
   [3 Decision   ] window={} src={} chosen={:?} feet={} cadence={} next={}
-  [4 Intent     ] play={}:p{}({}) state={} timer={} hold={} follow={} iso={} reason={} interrupt={:?}
+  [4 Intent     ] play={}:p{}({}) state={} timer={} hold={} follow={} iso={} fake={} reason={} interrupt={:?}
   [5 Execution  ] applied={:?} veto={:?}",
                         rec.tick,
                         rec.possession_id,
@@ -653,6 +653,10 @@ fn main() {
                         rec.perception.nearest_def_roster_idx,
                         rec.perception.second_def_dist_m,
                         rec.perception.pre_catch_scanned,
+                        rec.perception.drive_delta_t_ms,
+                        rec.perception.contest_at_release_cm,
+                        rec.perception.shot_window_clear,
+                        rec.perception.defender_closeout_overshoot,
                         rec.opportunity.mode,
                         rec.opportunity.legal_count,
                         top_str,
@@ -670,6 +674,7 @@ fn main() {
                         rec.intent.hold_active,
                         rec.intent.follow_play_active,
                         rec.intent.switch_iso_active,
+                        rec.intent.pump_fake_active,
                         rec.intent.transition_reason,
                         rec.intent.intent_interrupt_reason,
                         rec.execution.applied_action,

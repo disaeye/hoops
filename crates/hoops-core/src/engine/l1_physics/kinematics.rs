@@ -1014,9 +1014,31 @@ impl SimulationEngine {
                 let is_closeout = !is_off
                     && (p_action == PlayerActionState::Closeout
                         || desired_action == Some(PlayerActionState::Closeout));
-                let closeout_slide = is_closeout
-                    && libm::hypot(ball_xy.0 - p.x_m, ball_xy.1 - p.y_m) <= 1.8
-                    && libm::hypot(p.vx_m_s, p.vy_m_s) > 4.2;
+                let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
+                let to_ball_x = ball_xy.0 - p.x_m;
+                let to_ball_y = ball_xy.1 - p.y_m;
+                let dist_to_ball = libm::hypot(to_ball_x, to_ball_y);
+                let closing_ball_spd = if dist_to_ball > 1.0e-5 {
+                    (p.vx_m_s * to_ball_x + p.vy_m_s * to_ball_y) / dist_to_ball
+                } else {
+                    0.0
+                };
+                let desired_norm = libm::hypot(dx, dy);
+                let vel_target_cos = if cur_v > 1.0e-5 && desired_norm > 1.0e-5 {
+                    (p.vx_m_s * dx + p.vy_m_s * dy) / (cur_v * desired_norm)
+                } else {
+                    1.0
+                };
+                let closeout_slide = !is_off
+                    && ((is_closeout
+                        && dist_to_ball <= 2.05
+                        && cur_v > 3.3
+                        && closing_ball_spd > 2.5)
+                        || (is_on_ball_def_slot
+                            && dist_to_ball <= 2.30
+                            && cur_v > 3.2
+                            && closing_ball_spd > 2.6
+                            && vel_target_cos < 0.25));
                 let mut profile = locomotion.for_player(snap);
                 let fatigue = player_fatigue(p, &self.tunables);
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;
@@ -1043,8 +1065,10 @@ impl SimulationEngine {
                 {
                     libm::hypot(dx, dy)
                 } else if closeout_slide {
-                    Self::brake_player(p, max_acc * 0.8);
-                    p.contact_recovery_ticks = p.contact_recovery_ticks.max(3);
+                    Self::brake_player(p, max_acc * 0.78);
+                    if p.contact_recovery_ticks == 0 {
+                        p.contact_recovery_ticks = if cur_v > 4.4 { 4 } else { 3 };
+                    }
                     libm::hypot(dx, dy)
                 } else {
                     Self::steer_player_velocity(p, dx, dy, cap_spd, max_acc, &profile, navigation)

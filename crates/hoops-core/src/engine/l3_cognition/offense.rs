@@ -13,7 +13,9 @@ use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
 use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::rules::{compute_shot_clock_reset, set_clocks_exact_ds, ShotClockScenario};
 use crate::tactics::{
-    legal_actions_for_holder, observe_pnr_coverage, pump_fake_gain, pump_fake_is_legal,
+    evaluate_drive_arrival_advantage, evaluate_pump_fake_duel, evaluate_shot_window_at_release,
+    legal_actions_for_holder, observe_pnr_coverage, pump_fake_is_legal,
+    DuelPlayerKinematics,
     CandidateAction, EpvEvaluator,
 };
 use crate::{config_ir::*, enums::*, events::*, state::*};
@@ -78,6 +80,11 @@ struct HandlerDiagnosticSnapshot<'a> {
     second_def_d: f64,
     in_backcourt_phase: bool,
     pre_catch_scanned: bool,
+    drive_delta_t_ms: i16,
+    contest_at_release_cm: u16,
+    shot_window_clear: bool,
+    defender_closeout_overshoot: bool,
+    pump_fake_active: bool,
     switch_iso_active: bool,
     mode: &'static str,
     scored: &'a [(CandidateAction, f64)],
@@ -128,6 +135,10 @@ impl SimulationEngine {
                 quarter: self.state.quarter,
                 in_backcourt_phase: snap.in_backcourt_phase,
                 pre_catch_scanned: snap.pre_catch_scanned,
+                drive_delta_t_ms: snap.drive_delta_t_ms,
+                contest_at_release_cm: snap.contest_at_release_cm,
+                shot_window_clear: snap.shot_window_clear,
+                defender_closeout_overshoot: snap.defender_closeout_overshoot,
             },
             opportunity: crate::engine::DiagnosticOpportunityStage {
                 mode: snap.mode.to_owned(),
@@ -157,6 +168,7 @@ impl SimulationEngine {
                 switch_iso_active: snap.switch_iso_active,
                 transition_reason: snap.transition_reason.to_owned(),
                 intent_interrupt_reason: snap.intent_interrupt_reason.map(str::to_owned),
+                pump_fake_active: snap.pump_fake_active,
             },
             execution: crate::engine::DiagnosticExecutionStage {
                 applied_action: snap.applied_action,
@@ -193,7 +205,7 @@ impl SimulationEngine {
         let rank = (owner_r as usize) - off_idx * 15;
         let cid = canonical_actor_id(self.canonical_team_ids[off_idx], rank);
 
-        {
+        let uninitialized_cadence_overdue = {
             let clutch_active = self.state.quarter >= 4
                 && self.state.game_clock_ds <= 1200
                 && self.state.team_states[0]
@@ -205,6 +217,7 @@ impl SimulationEngine {
                 .get(rank)
                 .map(|p| p.attributes.0);
             let owner_p = &mut self.state.players[owner_r as usize];
+            let had_uninitialized_cadence = owner_p.decision_clock.last_cadence_ticks == 0 || owner_p.decision_clock.next_eval_tick == 0;
             owner_p.feet_set_ticks = owner_p.feet_set_ticks.saturating_add(1);
             if owner_p.action_timer_ds > 0 {
                 owner_p.action_timer_ds -= 1;
@@ -231,7 +244,9 @@ impl SimulationEngine {
                         self.state.sim_tick.saturating_add(u32::from(cadence));
                 }
             }
-        }
+            had_uninitialized_cadence
+                && owner_p.feet_set_ticks >= u16::from(owner_p.decision_clock.last_cadence_ticks.max(2))
+        };
 
         if self.maybe_commit_intentional_foul(
             off_idx,
@@ -361,7 +376,7 @@ impl SimulationEngine {
         } else {
             0.0
         };
-        let (base_primary_c, closeout_blowby) =
+        let (base_primary_c, _closeout_blowby) =
             if self.shot_kinematics.is_some() && nearest_def_r != ROSTER_IDX_NONE {
                 let nd = &self.state.players[usize::from(nearest_def_r)];
                 let assess = crate::resolve::assess_defender_contest_kinematics(
@@ -379,8 +394,55 @@ impl SimulationEngine {
             } else {
                 ((1.0 - min_def_d / 2.6).clamp(0.0, 1.0), 0.0)
             };
-        let c_geom = (base_primary_c + rim_help).clamp(0.0, 1.0);
         let in_backcourt_phase = !self.state.ball_in_frontcourt || (ox * attack_dir) < 0.9;
+        let atk_duel = DuelPlayerKinematics::from_state(
+            &self.state.players[usize::from(owner_r)],
+            &self.teams[off_idx].players[rank],
+            &self.tunables,
+            false,
+        );
+        let def_duel = (nearest_def_r != ROSTER_IDX_NONE).then(|| {
+            let def_rank = usize::from(nearest_def_r) % 15;
+            DuelPlayerKinematics::from_state(
+                &self.state.players[usize::from(nearest_def_r)],
+                &self.teams[def_idx].players[def_rank],
+                &self.tunables,
+                true,
+            )
+        });
+        let est_release_z = atk_duel.standing_reach_m + 0.16;
+        let est_windup = self.tunables.physics.shot_release_duration_ds.max(2) as u8;
+        let shot_window = evaluate_shot_window_at_release(
+            &atk_duel,
+            def_duel.as_ref(),
+            est_release_z,
+            est_windup,
+        );
+        let mut best_drive_adv = evaluate_drive_arrival_advantage(
+            &self.geom,
+            attack_dir,
+            0,
+            &atk_duel,
+            def_duel.as_ref(),
+        );
+        for c in 1u8..=2 {
+            let adv = evaluate_drive_arrival_advantage(
+                &self.geom,
+                attack_dir,
+                c,
+                &atk_duel,
+                def_duel.as_ref(),
+            );
+            if adv.delta_t_s > best_drive_adv.delta_t_s {
+                best_drive_adv = adv;
+            }
+        }
+        let drive_delta_t_ms = best_drive_adv.delta_t_ms();
+        let contest_at_release_cm = shot_window.contest_at_release_cm;
+        let shot_window_clear = shot_window.shot_window_clear;
+        let defender_closeout_overshoot =
+            shot_window.defender_closeout_overshoot || best_drive_adv.defender_overshoot_risk;
+        let c_geom = (base_primary_c + rim_help).clamp(0.0, 1.0);
 
         if let Some(pending) = self.state.ball.pending_release {
             assert_eq!(pending.shooter_roster_idx, owner_r);
@@ -467,9 +529,77 @@ impl SimulationEngine {
                     RngPurpose::ContactAndFoulRoll,
                 )?;
                 if u_rip < reach_foul {
+                    if self.should_diagnose_player(owner_r) {
+                        let p = &self.state.players[usize::from(owner_r)];
+                        self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                            off_idx,
+                            owner_slot,
+                            owner_r,
+                            rank,
+                            ox,
+                            oy,
+                            handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                            handler_yaw_rad: p.facing_rad,
+                            dist_rim,
+                            nearest_def_r,
+                            min_def_d,
+                            second_def_d,
+                            in_backcourt_phase,
+                            pre_catch_scanned: false,
+                            drive_delta_t_ms,
+                            contest_at_release_cm,
+                            shot_window_clear,
+                            defender_closeout_overshoot,
+                            pump_fake_active: true,
+                            switch_iso_active,
+                            mode: "skipped",
+                            scored: &[],
+                            chosen_action: None,
+                            window_state: "pump_fake_active",
+                            source: "engine_gate",
+                            transition_reason: "rip_through_foul",
+                            intent_interrupt_reason: None,
+                            applied_action: None,
+                            veto_reason: Some("rip_through_foul"),
+                        });
+                    }
                     self.open_rip_through_foul(off_idx, owner_r, nearest_def_r, ox, oy);
                     return Ok(());
                 }
+            }
+            if self.should_diagnose_player(owner_r) {
+                let p = &self.state.players[usize::from(owner_r)];
+                self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                    off_idx,
+                    owner_slot,
+                    owner_r,
+                    rank,
+                    ox,
+                    oy,
+                    handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                    handler_yaw_rad: p.facing_rad,
+                    dist_rim,
+                    nearest_def_r,
+                    min_def_d,
+                    second_def_d,
+                    in_backcourt_phase,
+                    pre_catch_scanned: false,
+                    drive_delta_t_ms,
+                    contest_at_release_cm,
+                    shot_window_clear,
+                    defender_closeout_overshoot,
+                    pump_fake_active: true,
+                    switch_iso_active,
+                    mode: "skipped",
+                    scored: &[],
+                    chosen_action: None,
+                    window_state: "pump_fake_active",
+                    source: "engine_gate",
+                    transition_reason: "pump_fake_in_progress",
+                    intent_interrupt_reason: None,
+                    applied_action: None,
+                    veto_reason: Some("pump_fake_active"),
+                });
             }
             return Ok(());
         }
@@ -500,6 +630,11 @@ impl SimulationEngine {
                     second_def_d,
                     in_backcourt_phase,
                     pre_catch_scanned: false,
+                    drive_delta_t_ms,
+                    contest_at_release_cm,
+                    shot_window_clear,
+                    defender_closeout_overshoot,
+                    pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -652,6 +787,11 @@ impl SimulationEngine {
                     second_def_d,
                     in_backcourt_phase,
                     pre_catch_scanned,
+                    drive_delta_t_ms,
+                    contest_at_release_cm,
+                    shot_window_clear,
+                    defender_closeout_overshoot,
+                    pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -721,6 +861,11 @@ impl SimulationEngine {
                     second_def_d,
                     in_backcourt_phase,
                     pre_catch_scanned,
+                    drive_delta_t_ms,
+                    contest_at_release_cm,
+                    shot_window_clear,
+                    defender_closeout_overshoot,
+                    pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -807,14 +952,20 @@ impl SimulationEngine {
                     ),
                     &observation,
                     &[false, true],
-                    &(observation, first_eval_ticks, reeval_period),
-                    |&(obs, first_eval, period)| {
+                    &(
+                        observation,
+                        first_eval_ticks,
+                        reeval_period,
+                        uninitialized_cadence_overdue,
+                    ),
+                    |&(obs, first_eval, period, overdue)| {
                         Some(if obs.endgame_wp {
                             // Late-game play re-reads the situation every tick unless
                             // the window policy closes it.
                             true
                         } else {
-                            obs.recovering_from_fake
+                            overdue
+                                || obs.recovering_from_fake
                                 || obs.feet_set_ticks == first_eval
                                 || (obs.feet_set_ticks > first_eval
                                     && (obs.feet_set_ticks - first_eval).is_multiple_of(period))
@@ -844,6 +995,11 @@ impl SimulationEngine {
                             second_def_d,
                             in_backcourt_phase,
                             pre_catch_scanned,
+                            drive_delta_t_ms,
+                            contest_at_release_cm,
+                            shot_window_clear,
+                            defender_closeout_overshoot,
+                            pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                             switch_iso_active,
                             mode: "skipped",
                             scored: &[],
@@ -995,6 +1151,11 @@ impl SimulationEngine {
                     second_def_d,
                     in_backcourt_phase,
                     pre_catch_scanned,
+                    drive_delta_t_ms,
+                    contest_at_release_cm,
+                    shot_window_clear,
+                    defender_closeout_overshoot,
+                    pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -1065,15 +1226,18 @@ impl SimulationEngine {
             (0.0, 0.0)
         };
         // A pump fake that cannot sell is legal but scored down, never removed
-        // from the legal set (ISS-038). Observable facts only: range, the holder's
-        // own feet, and whether the nearest defender is close and still grounded.
-        let fake_gain = pump_fake_gain(
+        // from the legal set (ISS-038). Unified 1v1 duel assessment for both EPV and WP.
+        let pump_fake_duel = evaluate_pump_fake_duel(
             dist_rim,
-            handler_feet_ticks.min(u16::from(u8::MAX)) as u8,
-            (nearest_def_r != ROSTER_IDX_NONE).then_some(min_def_d),
-            nearest_def_r != ROSTER_IDX_NONE
-                && self.state.players[usize::from(nearest_def_r)].z_m > 0.02,
-            &self.tunables,
+            f64::from(shooter_snap.attributes[AttrIdx::ThreePoint]),
+            f64::from(shooter_snap.attributes[AttrIdx::MidRange]),
+            handler_feet_ticks,
+            sc_ds,
+            self.state.players[usize::from(owner_r)].action_state == PlayerActionState::PumpFake,
+            &atk_duel,
+            def_duel.as_ref(),
+            &shot_window,
+            best_drive_adv.delta_t_s,
         );
 
         let (scored_buf, scored_len) = if endgame_wp {
@@ -1092,7 +1256,7 @@ impl SimulationEngine {
                 is_three,
                 windup_ticks,
                 follow_play_target,
-                fake_gain,
+                fake_gain: pump_fake_duel.duel_bonus,
             };
             self.score_endgame_wp_actions(&wp_ctx, &legal)
         } else {
@@ -1107,6 +1271,7 @@ impl SimulationEngine {
                 in_backcourt_phase,
                 dist_rim,
                 c_geom,
+                rim_help,
                 sc_ds,
                 is_buzzer_situation,
                 is_three,
@@ -1121,10 +1286,12 @@ impl SimulationEngine {
                 handler_feet_ticks,
                 observed_coverage,
                 follow_play_target,
-                fake_gain,
                 switch_iso_drive_bonus,
                 switch_iso_shot_bonus,
-                closeout_blowby,
+                atk_duel,
+                def_duel,
+                shot_window,
+                pump_fake_duel,
                 second_def_d,
                 shooter_snap,
                 def_snap,
@@ -1329,6 +1496,11 @@ impl SimulationEngine {
                         second_def_d,
                         in_backcourt_phase,
                         pre_catch_scanned,
+                        drive_delta_t_ms,
+                        contest_at_release_cm,
+                        shot_window_clear,
+                        defender_closeout_overshoot,
+                        pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                         switch_iso_active,
                         mode: if endgame_wp { "endgame_wp" } else { "epv" },
                         scored,
@@ -1420,6 +1592,14 @@ impl SimulationEngine {
         } else {
             None
         };
+        if chosen != CandidateAction::PumpFake {
+            let holder_st = &mut self.state.players[usize::from(owner_r)];
+            if holder_st.action_state == PlayerActionState::PumpFake
+                && holder_st.pump_fake_ticks == 0
+            {
+                holder_st.action_state = PlayerActionState::Idle;
+            }
+        }
         let exec_veto: Option<&'static str> = match chosen {
             CandidateAction::Hold => {
                 if self.shot_kinematics.is_some() {
@@ -1533,6 +1713,11 @@ impl SimulationEngine {
                 second_def_d,
                 in_backcourt_phase,
                 pre_catch_scanned,
+                drive_delta_t_ms,
+                contest_at_release_cm,
+                shot_window_clear,
+                defender_closeout_overshoot,
+                pump_fake_active: chosen == CandidateAction::PumpFake || self.state.players[usize::from(owner_r)].pump_fake_ticks > 0,
                 switch_iso_active,
                 mode: if endgame_wp { "endgame_wp" } else { "epv" },
                 scored,
@@ -2395,6 +2580,13 @@ impl SimulationEngine {
         self.state.ball.last_team_control_side = Some(def_side);
         let gather_tick = self.state.sim_tick;
         let gather_game_clock_ds = self.state.game_clock_ds;
+        {
+            let victim = &mut self.state.players[usize::from(victim_r)];
+            victim.pump_fake_ticks = 0;
+            if victim.action_state == PlayerActionState::PumpFake {
+                victim.action_state = PlayerActionState::Idle;
+            }
+        }
         let (dx, dy) = {
             let dp = &mut self.state.players[usize::from(stealer_r)];
             dp.action_state = PlayerActionState::Catch;
