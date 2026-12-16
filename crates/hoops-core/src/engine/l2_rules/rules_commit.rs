@@ -447,6 +447,7 @@ impl SimulationEngine {
     }
 
     pub(crate) fn clear_pending_shot(&mut self) {
+        self.pending_shot_off_screen = None;
         if let Some(shot) = self.state.ball.pending_release.take() {
             if let Some(player) = self
                 .state

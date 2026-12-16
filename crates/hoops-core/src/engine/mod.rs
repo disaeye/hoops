@@ -209,6 +209,9 @@ pub struct SimulationEngine {
     body_screen_contacts: [u8; 10],
     moving_screen_attempt: [bool; 10],
     screen_used_this_tick: bool,
+    /// Transient audit latch: (possession_id, shooter_roster_idx) if the active windup
+    /// shot began off a live ball screen (captured before windup revokes screen counters).
+    pending_shot_off_screen: Option<(u32, u8)>,
     pub screen_observations: [Option<ScreenObservation>; 5],
     #[cfg(test)]
     pub(crate) defense_responsibility_probe:

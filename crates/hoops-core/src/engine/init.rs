@@ -392,6 +392,7 @@ impl SimulationEngine {
             body_screen_contacts: [0; 10],
             moving_screen_attempt: [false; 10],
             screen_used_this_tick: false,
+            pending_shot_off_screen: None,
             screen_observations: [None; 5],
             #[cfg(test)]
             defense_responsibility_probe: [None; 2],

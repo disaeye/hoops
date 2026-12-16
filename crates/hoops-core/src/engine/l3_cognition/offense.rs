@@ -1871,6 +1871,14 @@ impl SimulationEngine {
                 takeoff_snapshot: None,
             };
         }
+        self.pending_shot_off_screen = if self.state.ball_in_frontcourt
+            && (self.state.play_screen_contact_ds[ctx.off_idx] >= 1
+                || self.state.screen_ready_ticks[ctx.off_idx] >= 1)
+        {
+            Some((self.state.possession_id, ctx.owner_r))
+        } else {
+            None
+        };
         self.state.ball.pending_release = Some(PendingShotRelease {
             shooter_roster_idx: ctx.owner_r,
             is_catch_and_shoot: ctx.is_catch_and_shoot,

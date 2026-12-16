@@ -732,15 +732,23 @@ impl SimulationEngine {
                     ),
                 };
                 let (cx, cy) = nav.clamp(lx, ly);
+                let reversing = !in_trans
+                    && ((cx - px) * pr.vx_m_s + (cy - py) * pr.vy_m_s) < -0.5;
                 return OffenseKinematicTarget::new(
                     cx,
                     cy,
-                    if in_trans {
+                    if in_trans || reversing {
                         Some(PlayerActionState::Sprint)
                     } else {
                         None
                     },
-                    if in_trans { 0.90 } else { 0.74 },
+                    if in_trans {
+                        0.90
+                    } else if reversing {
+                        0.86
+                    } else {
+                        0.74
+                    },
                     None,
                 );
             }

@@ -705,8 +705,11 @@ impl SimulationEngine {
                     dp.vz_m_s = 2.1 + (def_vert_attr / 99.0) * 1.3;
                 }
             }
+            let initiated_off_screen =
+                self.pending_shot_off_screen.take() == Some((self.state.possession_id, owner_r));
             if !in_backcourt_phase
-                && (self.state.play_screen_contact_ds[off_idx] >= 1
+                && (initiated_off_screen
+                    || self.state.play_screen_contact_ds[off_idx] >= 1
                     || self.state.screen_ready_ticks[off_idx] >= 1)
             {
                 let cov = self.audit_defensive_coverage(def_idx);

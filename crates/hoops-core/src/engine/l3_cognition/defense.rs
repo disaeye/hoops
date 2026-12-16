@@ -2680,7 +2680,7 @@ impl SimulationEngine {
                                 PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover
                             )))
                 {
-                    let (tx_lm, ty_lm, lm_spd) = if let Some(sp) = active_screener_pos {
+                    let roller_tag_xy = active_screener_pos.and_then(|sp| {
                         let sr = self.state.team_states[off_idx].active_lineup_slots[sp];
                         let roller_xy = if sr != ROSTER_IDX_NONE {
                             (
@@ -2690,41 +2690,48 @@ impl SimulationEngine {
                         } else {
                             (rim_xy.0 - attack_dir * 2.1, -ball_xy.1.signum() * 1.1)
                         };
+                        let roller_dist_rim =
+                            libm::hypot(rim_xy.0 - roller_xy.0, rim_xy.1 - roller_xy.1);
+                        // When the ball is already threatening the paint, only prioritize
+                        // tagging the roller over direct rim help if the roller is also
+                        // diving near the rim (not popping out to the perimeter).
+                        (!paint_rim_threat || roller_dist_rim <= 4.2).then_some(roller_xy)
+                    });
+                    let (tx_lm, ty_lm, lm_act, lm_spd) = if let Some(roller_xy) = roller_tag_xy {
                         let (cx, cy) = bounds.clamp(
-                            roller_xy.0 * 0.60 + (rim_xy.0 - attack_dir * 1.45) * 0.40,
-                            roller_xy.1 * 0.55,
+                            roller_xy.0 * 0.55 + (rim_xy.0 - attack_dir * 1.35) * 0.45,
+                            roller_xy.1 * 0.50,
                         );
-                        (cx, cy, 0.90)
+                        (cx, cy, None, 0.92)
                     } else if paint_rim_threat {
-                        // Help directly onto the rim-to-ball protect line; scale urgency by TTA vs attacker.
+                        // Help directly onto the rim-to-ball protect line; sprint when late.
                         let (cx, cy) = bounds.clamp(
-                            ball_xy.0 * 0.35 + (rim_xy.0 - attack_dir * 1.35) * 0.65,
-                            ball_xy.1 * 0.45,
+                            ball_xy.0 * 0.25 + (rim_xy.0 - attack_dir * 1.15) * 0.75,
+                            ball_xy.1 * 0.35,
                         );
                         let attacker_tta = (ball_dist_rim - 1.2).max(0.2) / 5.5;
                         let def_top_speed = self.teams[def_idx].players[(r as usize) % 15]
                             .attributes[AttrIdx::TopSpeed];
                         let def_spd = 4.6 + (f64::from(def_top_speed) / 99.0) * 2.4;
                         let helper_tta = libm::hypot(cx - px, cy - py) / def_spd.max(2.5);
-                        let urgent_spd = if helper_tta > attacker_tta - 0.10 {
-                            0.96
+                        if helper_tta > attacker_tta - 0.15 {
+                            (cx, cy, Some(PlayerActionState::Sprint), 0.98)
                         } else {
-                            0.90
-                        };
-                        (cx, cy, urgent_spd)
+                            (cx, cy, None, 0.92)
+                        }
                     } else {
                         let roller_xy = (rim_xy.0 - attack_dir * 2.1, -ball_xy.1.signum() * 1.1);
                         let (cx, cy) = bounds.clamp(
-                            roller_xy.0 * 0.60 + (rim_xy.0 - attack_dir * 1.45) * 0.40,
-                            roller_xy.1 * 0.55,
+                            roller_xy.0 * 0.55 + (rim_xy.0 - attack_dir * 1.35) * 0.45,
+                            roller_xy.1 * 0.50,
                         );
-                        (cx, cy, 0.90)
+                        (cx, cy, None, 0.92)
                     };
                     debug_flags |= 1 << 3;
                     return DefenseKinematicTarget::new(
                         tx_lm,
                         ty_lm,
-                        None,
+                        lm_act,
                         lm_spd,
                         false,
                         debug_flags,
