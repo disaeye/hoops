@@ -478,6 +478,7 @@ impl SimulationEngine {
         is_fast_break: bool,
     ) {
         self.clear_follow_play_carry(off_idx);
+        self.reset_play_lifecycle(off_idx);
         self.state.play_phase_idx[off_idx] = 0;
         self.state.play_phase_elapsed_ds[off_idx] = 0;
         self.state.play_screen_contact_ds[off_idx] = 0;
@@ -944,6 +945,9 @@ impl SimulationEngine {
         owner_slot: u8,
         owner_r: u8,
     ) -> Option<FollowPlayTarget> {
+        if self.intent.play_status[off_idx].is_terminal() {
+            return None;
+        }
         if usize::from(owner_slot) / 5 != off_idx
             || self.state.ball.owner_slot != Some(owner_slot)
             || self.state.game_phase != GamePhase::LiveBall

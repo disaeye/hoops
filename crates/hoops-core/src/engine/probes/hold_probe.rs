@@ -318,7 +318,7 @@ fn v4_checkpoint_restores_the_accepted_hold_and_v3_remains_readable() {
         .unwrap()
         .encode()
         .unwrap();
-    assert_eq!(u16::from_le_bytes([v5[4], v5[5]]), 5);
+    assert_eq!(u16::from_le_bytes([v5[4], v5[5]]), 6);
     let restored_checkpoint = SliceCheckpointV3::decode(&v5).unwrap();
     let mut restored = SimulationEngine::from_slice_checkpoint(
         &spec,
@@ -374,7 +374,7 @@ fn v4_checkpoint_restores_the_accepted_hold_and_v3_remains_readable() {
         .unwrap()
         .encode()
         .unwrap();
-    assert_eq!(u16::from_le_bytes([continued_v5[4], continued_v5[5]]), 5);
+    assert_eq!(u16::from_le_bytes([continued_v5[4], continued_v5[5]]), 6);
     let continued_v5 = SliceCheckpointV3::decode(&continued_v5).unwrap();
     assert!(!continued_v5.persistent_hold_semantics_for_test());
     let mut legacy_v5_engine = SimulationEngine::from_slice_checkpoint(

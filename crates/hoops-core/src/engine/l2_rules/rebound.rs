@@ -647,6 +647,11 @@ impl SimulationEngine {
             } else {
                 self.state.play_phase_idx[win_team_idx] = 0;
                 self.state.play_phase_elapsed_ds[win_team_idx] = 0;
+                if from_loose_pass {
+                    self.mark_play_broken(win_team_idx);
+                } else {
+                    self.reset_play_lifecycle(win_team_idx);
+                }
                 self.state.play_screen_contact_ds[win_team_idx] = 0;
                 self.state.transition_window_ds[win_team_idx] = 0;
                 self.state.ball.last_passer_roster_idx = None;

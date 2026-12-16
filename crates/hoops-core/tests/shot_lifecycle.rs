@@ -2,8 +2,8 @@ mod common;
 
 use common::{make_init_spec, make_init_spec_with_ruleset};
 use hoops_core::execution_hooks::{
-    DecisionPoint, MatchPolicies, MovementChoice, OnBallAction, OnBallMovement, PolicyRegistry,
-    TeamSide,
+    DecisionPoint, MatchPolicies, MovementChoice, OnBallAction, OnBallCadence, OnBallMovement,
+    PolicyRegistry, TeamSide,
 };
 use hoops_core::intent_state::EngineIntentState;
 use hoops_core::rules::set_clocks_exact_ds;
@@ -14,6 +14,9 @@ use hoops_core::*;
 
 fn shoot_policies() -> MatchPolicies {
     let mut registry = PolicyRegistry::default();
+    registry
+        .register::<OnBallCadence, _>("always_open", |_, _| Ok(Some(true)))
+        .unwrap();
     registry
         .register::<OnBallAction, _>("always_shoot", |req, _| {
             Ok(req
@@ -34,6 +37,9 @@ fn shoot_policies() -> MatchPolicies {
         })
         .unwrap();
     let mut policies = MatchPolicies::new(registry);
+    policies
+        .bind(TeamSide::Home, OnBallCadence::ID, "always_open")
+        .unwrap();
     policies
         .bind(TeamSide::Home, OnBallAction::ID, "always_shoot")
         .unwrap();

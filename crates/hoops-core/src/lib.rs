@@ -40,6 +40,7 @@ pub use canonical_le_bytes::*;
 pub use decision::*;
 pub use engine::*;
 pub use hash::*;
+pub use intent_state::{IntentInterruptReason, PlayStatus, PreCatchScan};
 pub use model::*;
 pub use rng::*;
 pub use wasm_abi::*;

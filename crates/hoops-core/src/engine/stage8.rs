@@ -178,13 +178,13 @@ impl SimulationEngine {
                     pub_frame.players[usize::from(slot)].roster_idx,
                 )
             });
-            let sc = &mut self.intent.self_coach[side];
             if identity.is_none() || self.intent.decision_owner[side] != identity {
                 self.intent.decision_owner[side] = None;
-                self.intent.hold_commitments[side] = None;
+                self.clear_hold_commitment(side);
                 self.intent.follow_play_carry[side] = None;
-                sc.clear_decision();
+                self.intent.self_coach[side].clear_decision();
             }
+            let sc = &mut self.intent.self_coach[side];
             sc.tick = t;
             sc.side = side as u8;
             sc.handler_slot = owner.map_or(-1, |slot| (slot % 5) as i8);

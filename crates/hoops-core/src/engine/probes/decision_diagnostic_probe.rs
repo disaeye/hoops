@@ -57,6 +57,7 @@ pub struct DiagnosticPerceptionStage {
     pub game_clock_ds: u16,
     pub quarter: u8,
     pub in_backcourt_phase: bool,
+    pub pre_catch_scanned: bool,
 }
 
 /// One scored candidate action in Stage 2.
@@ -90,12 +91,14 @@ pub struct DiagnosticDecisionStage {
 pub struct DiagnosticIntentStage {
     pub active_play_id: String,
     pub play_phase_idx: u8,
+    pub play_status: String,
     pub action_state: String,
     pub action_timer_ds: u16,
     pub hold_active: bool,
     pub follow_play_active: bool,
     pub switch_iso_active: bool,
     pub transition_reason: String,
+    pub intent_interrupt_reason: Option<String>,
 }
 
 /// Stage 5: Final applied action or execution veto reason.

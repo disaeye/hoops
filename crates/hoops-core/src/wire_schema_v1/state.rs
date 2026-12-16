@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::config_ir::MatchInitSpecV2;
-use super::intent_state::{EngineIntentState, INTENT_STATE_TAG};
+use super::intent_state::{EngineIntentState, INTENT_STATE_TAG, INTENT_STATE_V1_TAG};
 use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 use crate::commands::*;
 use crate::decision::{
@@ -367,7 +367,7 @@ impl V2TailEvidence {
         let rem = reader.remaining();
         if rem > 0 && rem < 4 {
             if let Some(bytes) = reader.peek_bytes(rem) {
-                const KNOWN: [&[u8; 4]; 8] = [
+                const KNOWN: [&[u8; 4]; 9] = [
                     TRANSITION_STATE_TAG,
                     SHOT_LIFECYCLE_TAG,
                     SHOT_LIFECYCLE_V2_TAG,
@@ -375,6 +375,7 @@ impl V2TailEvidence {
                     SCREEN_READ_PERSISTENCE_TAG,
                     PLAYER_DECISION_CLOCK_TAG,
                     TIMEOUT_ANIM_TAG,
+                    INTENT_STATE_V1_TAG,
                     INTENT_STATE_TAG,
                 ];
                 if KNOWN.iter().any(|tag| &tag[..rem] == bytes) {
@@ -1939,6 +1940,15 @@ impl EngineCheckpointSnapshotV2 {
                 return Err((e, ev));
             }
             match EngineIntentState::read_canonical_le(&mut reader) {
+                Ok(i) => Some(i),
+                Err(e) => return Err((e, ev)),
+            }
+        } else if reader.peek_bytes(INTENT_STATE_V1_TAG.len()) == Some(INTENT_STATE_V1_TAG) {
+            ev.matched_any_v2_tag = true;
+            if let Err(e) = reader.read_bytes(INTENT_STATE_V1_TAG.len()) {
+                return Err((e, ev));
+            }
+            match EngineIntentState::read_v1_canonical_le(&mut reader) {
                 Ok(i) => Some(i),
                 Err(e) => return Err((e, ev)),
             }

@@ -77,6 +77,7 @@ struct HandlerDiagnosticSnapshot<'a> {
     min_def_d: f64,
     second_def_d: f64,
     in_backcourt_phase: bool,
+    pre_catch_scanned: bool,
     switch_iso_active: bool,
     mode: &'static str,
     scored: &'a [(CandidateAction, f64)],
@@ -84,6 +85,7 @@ struct HandlerDiagnosticSnapshot<'a> {
     window_state: &'static str,
     source: &'static str,
     transition_reason: &'static str,
+    intent_interrupt_reason: Option<&'static str>,
     applied_action: Option<String>,
     veto_reason: Option<&'static str>,
 }
@@ -125,6 +127,7 @@ impl SimulationEngine {
                 game_clock_ds: self.state.game_clock_ds,
                 quarter: self.state.quarter,
                 in_backcourt_phase: snap.in_backcourt_phase,
+                pre_catch_scanned: snap.pre_catch_scanned,
             },
             opportunity: crate::engine::DiagnosticOpportunityStage {
                 mode: snap.mode.to_owned(),
@@ -146,12 +149,14 @@ impl SimulationEngine {
             intent: crate::engine::DiagnosticIntentStage {
                 active_play_id: self.state.active_play_id[snap.off_idx].as_str().to_owned(),
                 play_phase_idx: self.state.play_phase_idx[snap.off_idx],
+                play_status: self.intent.play_status[snap.off_idx].as_str().to_owned(),
                 action_state: format!("{:?}", p.action_state),
                 action_timer_ds: p.action_timer_ds,
                 hold_active: self.intent.hold_commitments[snap.off_idx].is_some(),
                 follow_play_active: self.intent.follow_play_carry[snap.off_idx].is_some(),
                 switch_iso_active: snap.switch_iso_active,
                 transition_reason: snap.transition_reason.to_owned(),
+                intent_interrupt_reason: snap.intent_interrupt_reason.map(str::to_owned),
             },
             execution: crate::engine::DiagnosticExecutionStage {
                 applied_action: snap.applied_action,
@@ -199,26 +204,29 @@ impl SimulationEngine {
                 .players
                 .get(rank)
                 .map(|p| p.attributes.0);
-            let jitter_u = (((self.state.sim_tick.wrapping_mul(31) ^ u32::from(owner_r)) % 100)
-                as f64)
-                / 100.0;
             let owner_p = &mut self.state.players[owner_r as usize];
             owner_p.feet_set_ticks = owner_p.feet_set_ticks.saturating_add(1);
             if owner_p.action_timer_ds > 0 {
                 owner_p.action_timer_ds -= 1;
             }
             if let Some(attrs) = onball_attrs {
-                let cadence = owner_p.decision_clock.compute_cadence(
-                    &attrs,
-                    crate::decision::DecisionRoleContext::OnBall,
-                    owner_p.cumulative_stamina,
-                    owner_p.burst_energy,
-                    owner_p.contact_recovery_ticks,
-                    clutch_active,
-                    jitter_u,
-                );
-                owner_p.decision_clock.last_cadence_ticks = cadence;
-                if self.state.sim_tick >= owner_p.decision_clock.next_eval_tick {
+                // Latch per-ownership cadence at catch (feet_set_ticks == 1) and refresh on
+                // cadence boundaries with neutral 0.5 jitter so `first_eval_ticks` is monotonic
+                // and never skipped by per-tick +/-1 oscillation.
+                let refresh_cadence = owner_p.feet_set_ticks == 1
+                    || owner_p.decision_clock.last_cadence_ticks == 0
+                    || self.state.sim_tick >= owner_p.decision_clock.next_eval_tick;
+                if refresh_cadence {
+                    let cadence = owner_p.decision_clock.compute_cadence(
+                        &attrs,
+                        crate::decision::DecisionRoleContext::OnBall,
+                        owner_p.cumulative_stamina,
+                        owner_p.burst_energy,
+                        owner_p.contact_recovery_ticks,
+                        clutch_active,
+                        0.5,
+                    );
+                    owner_p.decision_clock.last_cadence_ticks = cadence;
                     owner_p.decision_clock.next_eval_tick =
                         self.state.sim_tick.saturating_add(u32::from(cadence));
                 }
@@ -491,6 +499,7 @@ impl SimulationEngine {
                     min_def_d,
                     second_def_d,
                     in_backcourt_phase,
+                    pre_catch_scanned: false,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -498,6 +507,7 @@ impl SimulationEngine {
                     window_state: "drive_continuation",
                     source: "engine_gate",
                     transition_reason: "active_drive_timer",
+                    intent_interrupt_reason: None,
                     applied_action: None,
                     veto_reason: Some("drive_continuation"),
                 });
@@ -526,27 +536,32 @@ impl SimulationEngine {
             .shot_clock_ds
             .unwrap_or(self.state.game_clock_ds.min(240));
         let is_buzzer_situation = self.state.game_clock_ds <= 25 || sc_ds <= 25;
-        let screener = self
-            .playbooks
-            .iter()
-            .find(|play| play.play_id == self.state.active_play_id[off_idx])
-            .and_then(|play| {
-                play.phases
-                    .get(usize::from(self.state.play_phase_idx[off_idx]))
-            })
-            .and_then(|phase| {
-                phase
-                    .actions
-                    .iter()
-                    .position(|action| action.0 == 2 || action.0 == 3)
-            })
-            .and_then(|role| {
-                self.state.slot_bindings[off_idx]
-                    .slot_for_role(role)
-                    .and_then(|pos| self.state.team_states[off_idx].active_lineup_slots.get(pos))
-            })
-            .copied()
-            .filter(|&r| r != ROSTER_IDX_NONE && r != owner_r);
+        let screener = if self.intent.play_status[off_idx].is_terminal() {
+            None
+        } else {
+            self.playbooks
+                .iter()
+                .find(|play| play.play_id == self.state.active_play_id[off_idx])
+                .and_then(|play| {
+                    play.phases
+                        .get(usize::from(self.state.play_phase_idx[off_idx]))
+                })
+                .and_then(|phase| {
+                    phase
+                        .actions
+                        .iter()
+                        .position(|action| action.0 == 2 || action.0 == 3)
+                })
+                .and_then(|role| {
+                    self.state.slot_bindings[off_idx]
+                        .slot_for_role(role)
+                        .and_then(|pos| {
+                            self.state.team_states[off_idx].active_lineup_slots.get(pos)
+                        })
+                })
+                .copied()
+                .filter(|&r| r != ROSTER_IDX_NONE && r != owner_r)
+        };
         let observed_coverage = if in_backcourt_phase {
             None
         } else {
@@ -590,8 +605,33 @@ impl SimulationEngine {
         // the same holder still controls the ball and nothing has invalidated the
         // commitment. Persisting is not standing still — the holder keeps its
         // ordinary movement and remains exposed to steals (ISS-040).
-        let hold_status =
-            self.hold_commitment_status(off_idx, owner_r, owner_slot, dist_rim, sc_ds);
+        // Pre-catch scan: receiver already perceived defender separation while the pass was in flight.
+        let matching_pre_catch = self.intent.pre_catch_scan[off_idx].filter(|scan| {
+            scan.possession_id == self.state.possession_id
+                && scan.receiver_roster == owner_r
+                && pass_age <= 2
+        });
+        let pre_catch_scanned = matching_pre_catch.is_some();
+        let pre_catch_open_read = matching_pre_catch.is_some_and(|scan| {
+            scan.open_read
+                && !in_backcourt_phase
+                && self.state.players[usize::from(owner_r)].contact_recovery_ticks == 0
+                && min_def_d >= 1.65
+                && dist_rim <= 9.2
+        });
+        if !pre_catch_scanned && self.intent.pre_catch_scan[off_idx].is_some() {
+            self.intent.pre_catch_scan[off_idx] = None;
+        }
+
+        let (hold_status, hold_interrupt_reason) = self.hold_commitment_interrupt_reason(
+            off_idx,
+            owner_r,
+            owner_slot,
+            dist_rim,
+            min_def_d,
+            in_backcourt_phase,
+            sc_ds,
+        );
         if hold_status == crate::engine::HoldCommitmentStatus::Active {
             #[cfg(test)]
             crate::engine::clutch_probe::no_request("hold_continuation");
@@ -611,6 +651,7 @@ impl SimulationEngine {
                     min_def_d,
                     second_def_d,
                     in_backcourt_phase,
+                    pre_catch_scanned,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -618,6 +659,7 @@ impl SimulationEngine {
                     window_state: "hold_continuation",
                     source: "engine_gate",
                     transition_reason: "hold_commitment_active",
+                    intent_interrupt_reason: None,
                     applied_action: None,
                     veto_reason: Some("hold_continuation"),
                 });
@@ -633,6 +675,7 @@ impl SimulationEngine {
             self.intent.follow_play_carry[off_idx].is_some_and(|(target, _accepted_tick)| {
                 Some(target) == follow_play_target
                     && !switch_iso_active
+                    && !self.intent.play_status[off_idx].is_terminal()
                     && self.follow_play_carry_is_active(off_idx, target)
             });
         let follow_play_interrupted =
@@ -648,9 +691,11 @@ impl SimulationEngine {
         let screen_onset_read = !in_backcourt_phase
             && handler_feet_ticks >= 2
             && (self.state.screen_ready_ticks[off_idx] == 1 || self.screen_used_this_tick);
+        let double_team_trap = !in_backcourt_phase && second_def_d <= Self::HOLD_TRAP_RADIUS_M;
         let base_urgent = dist_rim <= 2.45
             || sc_ds <= 45
             || self.state.game_clock_ds <= 35
+            || double_team_trap
             || handler.footwork.dribble_status == DribbleStatus::Gathered
             || handler.paint_timer_ds >= 16
             || (self.state.closely_guarded_timer_ds >= 25
@@ -675,6 +720,7 @@ impl SimulationEngine {
                     min_def_d,
                     second_def_d,
                     in_backcourt_phase,
+                    pre_catch_scanned,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -682,6 +728,7 @@ impl SimulationEngine {
                     window_state: "follow_play_continuation",
                     source: "engine_gate",
                     transition_reason: "follow_play_carry_active",
+                    intent_interrupt_reason: None,
                     applied_action: None,
                     veto_reason: Some("follow_play_continuation"),
                 });
@@ -693,17 +740,60 @@ impl SimulationEngine {
             self.clear_follow_play_carry(off_idx);
         }
 
-        // One window contract for ordinary and win-probability play. Urgency is an
-        // objective re-evaluation, so it opens the window immediately; otherwise the
-        // window policy decides. Win-probability play is asked more often by the
-        // legacy default, but it no longer skips the gate (ISS-041).
+        let interrupt_reason: Option<crate::intent_state::IntentInterruptReason> =
+            if let Some(reason) = hold_interrupt_reason {
+                Some(reason)
+            } else if pre_catch_open_read {
+                Some(crate::intent_state::IntentInterruptReason::PreCatchOpenRead)
+            } else if follow_play_interrupted {
+                match self.intent.play_status[off_idx] {
+                    crate::intent_state::PlayStatus::Completed => {
+                        Some(crate::intent_state::IntentInterruptReason::PlayCompleted)
+                    }
+                    crate::intent_state::PlayStatus::Broken => {
+                        Some(crate::intent_state::IntentInterruptReason::PlayBroken)
+                    }
+                    crate::intent_state::PlayStatus::Expired => {
+                        Some(crate::intent_state::IntentInterruptReason::PlayExpired)
+                    }
+                    _ => Some(crate::intent_state::IntentInterruptReason::OpenWindow),
+                }
+            } else if sc_ds <= 45 {
+                Some(crate::intent_state::IntentInterruptReason::ShotClockUrgency)
+            } else if self.state.game_clock_ds <= 35 {
+                Some(crate::intent_state::IntentInterruptReason::GameClockUrgency)
+            } else if double_team_trap {
+                Some(crate::intent_state::IntentInterruptReason::DoubleTeamTrap)
+            } else if screen_onset_read || (carry_broken_urgent && screen_active_read) {
+                Some(crate::intent_state::IntentInterruptReason::ScreenReadyOrContact)
+            } else if dist_rim <= 2.45 {
+                Some(crate::intent_state::IntentInterruptReason::OpenWindow)
+            } else if self.state.players[usize::from(owner_r)]
+                .footwork
+                .dribble_status
+                == DribbleStatus::Gathered
+                || self.state.players[usize::from(owner_r)].paint_timer_ds >= 16
+            {
+                Some(crate::intent_state::IntentInterruptReason::DribbleGatheredOrPaint)
+            } else {
+                None
+            };
+        let interrupt_reason_str =
+            interrupt_reason.map(crate::intent_state::IntentInterruptReason::as_str);
+
+        // One window contract for ordinary and win-probability play. Urgency or a clean
+        // pre-catch open read opens the window immediately; otherwise individual cognitive
+        // cadence (`decision_clock.last_cadence_ticks`) governs the default window policy.
         {
-            let urgent = base_urgent || screen_onset_read || carry_broken_urgent;
+            let urgent =
+                base_urgent || screen_onset_read || carry_broken_urgent || pre_catch_open_read;
             if !urgent
                 && hold_status != crate::engine::HoldCommitmentStatus::Reevaluate
                 && !follow_play_interrupted
             {
                 let handler = &self.state.players[usize::from(owner_r)];
+                let first_eval_ticks = u16::from(handler.decision_clock.last_cadence_ticks.max(2));
+                let reeval_period = (first_eval_ticks.saturating_mul(2)).clamp(6, 16);
                 let observation = execution_hooks::CadenceObservation {
                     player: self.player_policy_observation(off_idx, owner_r),
                     feet_set_ticks: handler_feet_ticks,
@@ -717,16 +807,17 @@ impl SimulationEngine {
                     ),
                     &observation,
                     &[false, true],
-                    &observation,
-                    |obs| {
+                    &(observation, first_eval_ticks, reeval_period),
+                    |&(obs, first_eval, period)| {
                         Some(if obs.endgame_wp {
                             // Late-game play re-reads the situation every tick unless
                             // the window policy closes it.
                             true
                         } else {
                             obs.recovering_from_fake
-                                || obs.feet_set_ticks == 7
-                                || (obs.feet_set_ticks > 7 && obs.feet_set_ticks.is_multiple_of(12))
+                                || obs.feet_set_ticks == first_eval
+                                || (obs.feet_set_ticks > first_eval
+                                    && (obs.feet_set_ticks - first_eval).is_multiple_of(period))
                         })
                     },
                     |_| true,
@@ -752,6 +843,7 @@ impl SimulationEngine {
                             min_def_d,
                             second_def_d,
                             in_backcourt_phase,
+                            pre_catch_scanned,
                             switch_iso_active,
                             mode: "skipped",
                             scored: &[],
@@ -759,6 +851,7 @@ impl SimulationEngine {
                             window_state: "window_closed",
                             source: "cadence_policy",
                             transition_reason: "cadence_wait",
+                            intent_interrupt_reason: None,
                             applied_action: None,
                             veto_reason: Some("window_closed"),
                         });
@@ -766,6 +859,9 @@ impl SimulationEngine {
                     return Ok(());
                 }
             }
+        }
+        if pre_catch_open_read {
+            self.intent.pre_catch_scan[off_idx] = None;
         }
         let shooter_snap = &self.teams[off_idx].players[rank];
 
@@ -816,9 +912,9 @@ impl SimulationEngine {
         let prepared_catch = has_unused_dribble
             && direct_catch
             && !in_backcourt_phase
-            && pass_age == 7
             && owner.action_state == PlayerActionState::Catch
-            && owner.action_timer_ds == 1
+            && ((pass_age == 7 && owner.action_timer_ds == 1)
+                || (pre_catch_open_read && pass_age <= 2))
             && owner.z_m <= 0.02
             && owner.vz_m_s <= 0.0
             && !owner.footwork.foot_touched_down_while_lifted
@@ -898,6 +994,7 @@ impl SimulationEngine {
                     min_def_d,
                     second_def_d,
                     in_backcourt_phase,
+                    pre_catch_scanned,
                     switch_iso_active,
                     mode: "skipped",
                     scored: &[],
@@ -905,6 +1002,7 @@ impl SimulationEngine {
                     window_state: "no_feasible_candidate",
                     source: "legal_mask",
                     transition_reason: "all_actions_filtered",
+                    intent_interrupt_reason: interrupt_reason_str,
                     applied_action: None,
                     veto_reason: Some("no_feasible_candidate"),
                 });
@@ -1230,6 +1328,7 @@ impl SimulationEngine {
                         min_def_d,
                         second_def_d,
                         in_backcourt_phase,
+                        pre_catch_scanned,
                         switch_iso_active,
                         mode: if endgame_wp { "endgame_wp" } else { "epv" },
                         scored,
@@ -1237,6 +1336,7 @@ impl SimulationEngine {
                         window_state: "policy_rejected",
                         source: "legacy_policy",
                         transition_reason: "policy_rejected_on_ball_action",
+                        intent_interrupt_reason: interrupt_reason_str,
                         applied_action: None,
                         veto_reason: Some("policy_rejected_on_ball_action"),
                     });
@@ -1432,6 +1532,7 @@ impl SimulationEngine {
                 min_def_d,
                 second_def_d,
                 in_backcourt_phase,
+                pre_catch_scanned,
                 switch_iso_active,
                 mode: if endgame_wp { "endgame_wp" } else { "epv" },
                 scored,
@@ -1443,6 +1544,7 @@ impl SimulationEngine {
                     "legacy_policy"
                 },
                 transition_reason,
+                intent_interrupt_reason: interrupt_reason_str,
                 applied_action: if exec_veto.is_none() {
                     Some(chosen_label)
                 } else {

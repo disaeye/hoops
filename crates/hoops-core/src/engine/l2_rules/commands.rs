@@ -1178,6 +1178,7 @@ impl SimulationEngine {
                     self.state.active_play_id[team_idx] = play_id;
                     self.state.play_phase_idx[team_idx] = 0;
                     self.state.play_phase_elapsed_ds[team_idx] = 0;
+                    self.reset_play_lifecycle(team_idx);
                 } else {
                     self.state.pending_next_play_id[team_idx] = Some(play_id);
                 }

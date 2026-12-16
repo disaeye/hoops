@@ -19,8 +19,10 @@ use crate::{
 };
 
 const MAGIC: &[u8; 4] = b"HSC3";
-/// v5: the intent block rides in the body with the single intent codec (`DEC-075`).
-const VERSION: u16 = 5;
+/// v6: adds Phase 1 `PlayStatus`, `PreCatchScan`, and Hold-acceptance baselines to the intent block.
+const VERSION: u16 = 6;
+/// v5: the pre-Phase-1 intent block rides in the body with the `INT1` intent codec (`DEC-075`).
+const V5: u16 = 5;
 /// v4 added the persistent Hold commitment and FollowPlay carry as scattered fields.
 const V4: u16 = 4;
 const LEGACY_VERSION: u16 = 3;
@@ -298,6 +300,12 @@ impl SliceCheckpointV3 {
                             .into_iter()
                             .any(|r| r >= 30 && r != crate::ROSTER_IDX_NONE)
                 })
+            || self
+                .intent
+                .pre_catch_scan
+                .iter()
+                .flatten()
+                .any(|scan| scan.receiver_roster >= 30)
         {
             return Err(SliceCheckpointError::Invalid("continuity slots"));
         }
@@ -352,6 +360,9 @@ impl SliceCheckpointV3 {
         if version >= VERSION {
             self.persistent_hold_semantics.write_canonical_le(&mut out);
             self.intent.write_canonical_le(&mut out);
+        } else if version == V5 {
+            self.persistent_hold_semantics.write_canonical_le(&mut out);
+            self.intent.write_v1_canonical_le(&mut out);
         } else {
             // Frozen v3/v4 body: the intent fields are scattered here.
             for iso in self.intent.switch_iso {
@@ -392,7 +403,7 @@ impl SliceCheckpointV3 {
                 RefereeOverride::MovingScreen => 3,
             })
             .write_canonical_le(&mut out);
-        if version < VERSION {
+        if version < V5 {
             if let Some(state) = &self.intent.strict_policy {
                 write_strict_policy(state, &mut out);
             }
@@ -411,6 +422,18 @@ impl SliceCheckpointV3 {
         Ok(bytes)
     }
 
+    /// Encode in the frozen `HSC3 v5` (`INT1`) format for backward-compatibility tests.
+    #[doc(hidden)]
+    pub fn encode_legacy_v5(&self) -> Result<Vec<u8>, SliceCheckpointError> {
+        self.validate()?;
+        let core_bytes = self.core.try_to_canonical_le_bytes()?;
+        let mut bytes = self.payload_version_with_core_bytes(V5, &core_bytes);
+        let checksum = sha256_bytes(&bytes);
+        bytes.extend_from_slice(&checksum);
+        check_size(bytes.len())?;
+        Ok(bytes)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, SliceCheckpointError> {
         check_size(bytes.len())?;
         let (payload, checksum) = bytes
@@ -421,7 +444,7 @@ impl SliceCheckpointV3 {
             return Err(DecodeError::InvalidMagic.into());
         }
         let version = u16::read_canonical_le(&mut r)?;
-        if version != VERSION && version != V4 && version != LEGACY_VERSION {
+        if version != VERSION && version != V5 && version != V4 && version != LEGACY_VERSION {
             return Err(DecodeError::UnsupportedVersion { version }.into());
         }
         if sha256_bytes(payload).as_slice() != checksum {
@@ -454,6 +477,10 @@ impl SliceCheckpointV3 {
         let (persistent_hold_semantics, intent) = if version >= VERSION {
             let persistent_hold_semantics = bool::read_canonical_le(&mut r)?;
             let intent = EngineIntentState::read_canonical_le(&mut r)?;
+            (persistent_hold_semantics, intent)
+        } else if version == V5 {
+            let persistent_hold_semantics = bool::read_canonical_le(&mut r)?;
+            let intent = EngineIntentState::read_v1_canonical_le(&mut r)?;
             (persistent_hold_semantics, intent)
         } else {
             // Frozen v3/v4 body: read the scattered fields, then normalise.
@@ -516,6 +543,10 @@ impl SliceCheckpointV3 {
                 observed_coverage,
                 inbound_roles,
                 strict_policy: None,
+                play_status: [crate::intent_state::PlayStatus::Forming; 2],
+                pre_catch_scan: [None; 2],
+                hold_accepted_min_def_cm: [0; 2],
+                hold_accepted_open_outlet: [false; 2],
             };
             (persistent_hold_semantics, pre_strict)
         };
@@ -530,7 +561,7 @@ impl SliceCheckpointV3 {
             _ => return Err(SliceCheckpointError::Invalid("referee tag")),
         };
         let mut intent = intent;
-        if version < VERSION {
+        if version < V5 {
             intent.strict_policy = read_strict_policy(&mut r)?;
         }
         r.ensure_eof()?;

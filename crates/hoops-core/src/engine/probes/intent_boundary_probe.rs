@@ -84,13 +84,24 @@ fn both_checkpoint_paths_carry_the_live_intent_and_the_next_step_is_identical() 
     );
     restored_wal.policies = hold_registry(Arc::new(AtomicUsize::new(0)), None);
 
-    // Path B: SliceCheckpointV3 v5 (slices).
+    // Path B: SliceCheckpointV3 v6 (slices) + legacy v5 backward compatibility.
     let checkpoint = engine
         .capture_slice_checkpoint(play_anchor(&engine))
         .expect("capture");
-    let encoded = checkpoint.encode().expect("encode v5");
-    assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 5);
-    let decoded_ck = SliceCheckpointV3::decode(&encoded).expect("decode v5");
+    let encoded = checkpoint.encode().expect("encode v6");
+    assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 6);
+    let decoded_ck = SliceCheckpointV3::decode(&encoded).expect("decode v6");
+    let encoded_v5 = checkpoint.encode_legacy_v5().expect("encode v5");
+    assert_eq!(u16::from_le_bytes([encoded_v5[4], encoded_v5[5]]), 5);
+    let decoded_v5 = SliceCheckpointV3::decode(&encoded_v5).expect("decode v5");
+    assert_eq!(
+        decoded_v5.intent().hold_commitments,
+        engine.intent.hold_commitments
+    );
+    assert_eq!(
+        decoded_v5.intent().play_status,
+        [crate::intent_state::PlayStatus::Forming; 2]
+    );
     assert_eq!(decoded_ck.intent(), &engine.intent);
     // `from_slice_checkpoint` replays the policy-control snapshot (bindings)
     // onto the registry it is given, so hand it the implementations unbound.

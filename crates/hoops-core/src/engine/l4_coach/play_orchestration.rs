@@ -2,7 +2,7 @@
 
 use crate::engine::{HoldCommitmentStatus, SimulationEngine};
 use crate::execution_hooks;
-use crate::intent_state::HoldCommitment;
+use crate::intent_state::{HoldCommitment, IntentInterruptReason, PlayStatus};
 use crate::model::FollowPlayTarget;
 #[cfg(test)]
 use crate::tactics::assign_playbook_roles;
@@ -61,42 +61,132 @@ impl SimulationEngine {
     /// interval elapses or when something the commitment cannot survive happens:
     /// the ball leaves this holder, the dribble is gathered, a real double-team
     /// arrives, or an outlet becomes genuinely open.
-    pub(in crate::engine) fn hold_commitment_status(
+    /// Legitimate late-game clock management: leading in Q4/OT with <= 2:00 left and comfortable shot clock.
+    pub(in crate::engine) fn is_late_game_clock_burn(
+        &self,
+        off_idx: usize,
+        shot_clock_ds: u16,
+    ) -> bool {
+        let def_idx = 1 - off_idx;
+        let score_diff = (self.state.team_states[off_idx].score_on_court as i32)
+            - (self.state.team_states[def_idx].score_on_court as i32);
+        self.state.quarter >= 4
+            && score_diff > 0
+            && self.state.game_clock_ds <= 1200
+            && shot_clock_ds > 65
+    }
+
+    /// True when the active play is forming/executing an on-ball screen for `owner_r` and the screener is approaching.
+    pub(in crate::engine) fn is_ball_screen_forming(&self, off_idx: usize, owner_r: u8) -> bool {
+        if self.intent.play_status[off_idx].is_terminal()
+            || !self.state.ball_in_frontcourt
+            || self.state.transition_window_ds[off_idx] > 0
+            || self.state.screen_ready_ticks[off_idx] > 0
+            || self.state.play_screen_contact_ds[off_idx] > 0
+        {
+            return false;
+        }
+        let Some(owner_slot) = self.state.ball.owner_slot else {
+            return false;
+        };
+        if usize::from(owner_slot) / 5 != off_idx {
+            return false;
+        }
+        let owner_pos = usize::from(owner_slot) % 5;
+        let handler_role = self.state.slot_bindings[off_idx].role_for_slot_or_default(owner_pos);
+        let Some(phase) = self.active_play_phase(off_idx) else {
+            return false;
+        };
+        let hp = &self.state.players[usize::from(owner_r)];
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        phase.actions.iter().enumerate().any(|(role, act)| {
+            if act.0 != 2 {
+                return false;
+            }
+            let tgt_role = usize::from(act.3).min(4);
+            if tgt_role != handler_role {
+                return false;
+            }
+            let Some(s_slot) = self.bound_role_slot(off_idx, role) else {
+                return false;
+            };
+            let s_r = self.state.team_states[off_idx].active_lineup_slots[usize::from(s_slot)];
+            if s_r == ROSTER_IDX_NONE || s_r == owner_r {
+                return false;
+            }
+            let sp = &self.state.players[usize::from(s_r)];
+            sp.x_m * attack_dir > 0.5 && libm::hypot(sp.x_m - hp.x_m, sp.y_m - hp.y_m) < 7.0
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine) fn hold_commitment_interrupt_reason(
         &self,
         off_idx: usize,
         owner_r: u8,
         owner_slot: u8,
         dist_rim: f64,
+        min_def_d: f64,
+        in_backcourt_phase: bool,
         shot_clock_ds: u16,
-    ) -> HoldCommitmentStatus {
+    ) -> (HoldCommitmentStatus, Option<IntentInterruptReason>) {
         if !self.persistent_hold_semantics {
-            return HoldCommitmentStatus::None;
+            return (HoldCommitmentStatus::None, None);
         }
         let Some(commitment) = self.intent.hold_commitments[off_idx] else {
-            return HoldCommitmentStatus::None;
+            return (HoldCommitmentStatus::None, None);
         };
         if commitment.possession_id != self.state.possession_id
             || commitment.owner_slot != owner_slot
             || commitment.holder_roster != owner_r
         {
-            // A different committed holder/possession is a new decision episode;
-            // do not let the prior owner's cadence suppress its first read.
-            return HoldCommitmentStatus::Reevaluate;
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::HolderChanged),
+            );
         }
-        if self.state.sim_tick.saturating_sub(commitment.accepted_tick)
-            >= u32::from(self.tunables.decision.hold_reeval_interval_ds)
-        {
-            return HoldCommitmentStatus::Reevaluate;
+        let clock_burn = self.is_late_game_clock_burn(off_idx, shot_clock_ds);
+        let screen_forming = matches!(
+            self.intent.play_status[off_idx],
+            PlayStatus::Forming | PlayStatus::Executing
+        ) && self.is_ball_screen_forming(off_idx, owner_r);
+        let effective_interval = if clock_burn {
+            u32::from(self.tunables.decision.hold_reeval_interval_ds).saturating_mul(2)
+        } else {
+            u32::from(self.tunables.decision.hold_reeval_interval_ds)
+        };
+        if self.state.sim_tick.saturating_sub(commitment.accepted_tick) >= effective_interval {
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::HoldIntervalElapsed),
+            );
         }
         // Objective opportunities, live ball screens, and clocks invalidate the commitment immediately.
-        if dist_rim <= 2.45
-            || shot_clock_ds <= 45
-            || self.state.game_clock_ds <= 35
-            || self.state.ball.live_ball_03s_restricted
-            || self.state.screen_ready_ticks[off_idx] == 1
+        if shot_clock_ds <= 45 || self.state.ball.live_ball_03s_restricted {
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::ShotClockUrgency),
+            );
+        }
+        if self.state.game_clock_ds <= 35 {
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::GameClockUrgency),
+            );
+        }
+        if self.state.screen_ready_ticks[off_idx] == 1
             || self.state.play_screen_contact_ds[off_idx] == 1
         {
-            return HoldCommitmentStatus::Reevaluate;
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::ScreenReadyOrContact),
+            );
+        }
+        if dist_rim <= 2.45 {
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::OpenWindow),
+            );
         }
         if self.state.ball.owner_slot != Some(owner_slot)
             || !matches!(
@@ -104,7 +194,10 @@ impl SimulationEngine {
                 BallState::Held | BallState::Dribble
             )
         {
-            return HoldCommitmentStatus::Reevaluate;
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::HolderChanged),
+            );
         }
         let holder = &self.state.players[usize::from(owner_r)];
         if !matches!(
@@ -113,7 +206,10 @@ impl SimulationEngine {
         ) || holder.action_state == PlayerActionState::PumpFake
             || holder.paint_timer_ds >= 16
         {
-            return HoldCommitmentStatus::Reevaluate;
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::DribbleGatheredOrPaint),
+            );
         }
         // A real double-team ends the hold: the holder must read it again.
         let trapped = self
@@ -131,11 +227,237 @@ impl SimulationEngine {
             .count()
             >= 2;
         if trapped {
-            return HoldCommitmentStatus::Reevaluate;
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::DoubleTeamTrap),
+            );
         }
-        // An outlet that is genuinely open is a reason to look again.
-        let open_outlet = self
+        // Play lifecycle terminal transition releases stale hold unless legitimately burning late-game clock.
+        if !clock_burn {
+            match self.intent.play_status[off_idx] {
+                PlayStatus::Completed => {
+                    return (
+                        HoldCommitmentStatus::Reevaluate,
+                        Some(IntentInterruptReason::PlayCompleted),
+                    );
+                }
+                PlayStatus::Broken => {
+                    return (
+                        HoldCommitmentStatus::Reevaluate,
+                        Some(IntentInterruptReason::PlayBroken),
+                    );
+                }
+                PlayStatus::Expired => {
+                    return (
+                        HoldCommitmentStatus::Reevaluate,
+                        Some(IntentInterruptReason::PlayExpired),
+                    );
+                }
+                _ => {}
+            }
+        }
+        // Wide-open perimeter/paint window opening for a previously guarded handler interrupts hold
+        // (unless burning clock or waiting for a forming screen).
+        if !clock_burn
+            && !screen_forming
+            && !in_backcourt_phase
+            && min_def_d >= 2.65
+            && dist_rim <= 8.2
+            && self.intent.hold_accepted_min_def_cm[off_idx] < 230
+        {
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::OpenWindow),
+            );
+        }
+        // A newly opened outlet (not already open when Hold was accepted) interrupts Hold
+        // (unless burning clock or waiting for a forming screen).
+        if !clock_burn
+            && !screen_forming
+            && !self.intent.hold_accepted_open_outlet[off_idx]
+            && self.has_open_hold_outlet(off_idx, owner_r)
+        {
+            return (
+                HoldCommitmentStatus::Reevaluate,
+                Some(IntentInterruptReason::OpenWindow),
+            );
+        }
+        (HoldCommitmentStatus::Active, None)
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn hold_commitment_status(
+        &self,
+        off_idx: usize,
+        owner_r: u8,
+        owner_slot: u8,
+        dist_rim: f64,
+        shot_clock_ds: u16,
+    ) -> HoldCommitmentStatus {
+        let holder = &self.state.players[usize::from(owner_r)];
+        let def_idx = 1 - off_idx;
+        let min_def_d = self.state.team_states[def_idx]
+            .active_lineup_slots
+            .iter()
+            .copied()
+            .filter(|&dr| dr != ROSTER_IDX_NONE)
+            .map(|dr| {
+                let dp = &self.state.players[usize::from(dr)];
+                libm::hypot(dp.x_m - holder.x_m, dp.y_m - holder.y_m)
+            })
+            .fold(9.0_f64, f64::min);
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let in_backcourt_phase = !self.state.ball_in_frontcourt || (holder.x_m * attack_dir) < 0.9;
+        self.hold_commitment_interrupt_reason(
+            off_idx,
+            owner_r,
+            owner_slot,
+            dist_rim,
+            min_def_d,
+            in_backcourt_phase,
+            shot_clock_ds,
+        )
+        .0
+    }
+
+    pub(in crate::engine) fn reset_play_lifecycle(&mut self, off_idx: usize) {
+        self.intent.play_status[off_idx] = PlayStatus::Forming;
+        self.intent.pre_catch_scan[off_idx] = None;
+    }
+
+    pub(in crate::engine) fn mark_play_broken(&mut self, off_idx: usize) {
+        self.intent.play_status[off_idx] = PlayStatus::Broken;
+        self.intent.follow_play_carry[off_idx] = None;
+        self.intent.pre_catch_scan[off_idx] = None;
+    }
+
+    /// Drive general `PlayStatus` lifecycle from objective basketball state.
+    pub(in crate::engine) fn update_play_status(
+        &mut self,
+        off_idx: usize,
+        def_idx: usize,
+        attack_dir: f64,
+    ) {
+        if self.state.game_phase != GamePhase::LiveBall {
+            return;
+        }
+        if self.state.ball.ball_state == BallState::Loose {
+            if matches!(
+                self.intent.play_status[off_idx],
+                PlayStatus::Executing | PlayStatus::AdvantageCreated
+            ) {
+                self.mark_play_broken(off_idx);
+            }
+            return;
+        }
+        if self.intent.play_status[off_idx].is_terminal() {
+            self.intent.follow_play_carry[off_idx] = None;
+            return;
+        }
+        if !self.state.ball_in_frontcourt || self.state.transition_window_ds[off_idx] > 0 {
+            self.intent.play_status[off_idx] = PlayStatus::Forming;
+            return;
+        }
+        let has_play_def = self.active_play_graph(off_idx).is_some()
+            || self
+                .playbooks
+                .iter()
+                .any(|p| p.play_id == self.state.active_play_id[off_idx]);
+        if !has_play_def {
+            self.mark_play_broken(off_idx);
+            return;
+        }
+        // Check objective basketball advantage creation: screen contact, switch mismatch, deep paint penetration, or defensive collapse.
+        let mut advantage = self.state.play_screen_contact_ds[off_idx] >= 1
+            || self.screen_used_this_tick
+            || self.intent.switch_iso[off_idx].ticks_left > 0;
+        let handler_roster = self
             .state
+            .ball
+            .owner_slot
+            .filter(|slot| usize::from(*slot) / 5 == off_idx)
+            .map(|slot| self.state.team_states[off_idx].active_lineup_slots[usize::from(slot) % 5])
+            .filter(|&r| r != ROSTER_IDX_NONE);
+        if !advantage {
+            if let Some(hr) = handler_roster {
+                let hp = &self.state.players[usize::from(hr)];
+                let dist_rim = self.geom.dist_to_rim(hp.x_m, hp.y_m, attack_dir);
+                if dist_rim <= 3.2 {
+                    advantage = true;
+                } else {
+                    let mut d1 = 9.0_f64;
+                    let mut d2 = 9.0_f64;
+                    for &dr in &self.state.team_states[def_idx].active_lineup_slots {
+                        if dr != ROSTER_IDX_NONE {
+                            let dp = &self.state.players[usize::from(dr)];
+                            let d = libm::hypot(dp.x_m - hp.x_m, dp.y_m - hp.y_m);
+                            if d < d1 {
+                                d2 = d1;
+                                d1 = d;
+                            } else if d < d2 {
+                                d2 = d;
+                            }
+                        }
+                    }
+                    if d2 <= 1.85 {
+                        advantage = true;
+                    }
+                }
+            }
+        }
+        if advantage {
+            self.intent.play_status[off_idx] = PlayStatus::AdvantageCreated;
+            return;
+        }
+        let initial_phase_idx = self
+            .active_play_graph(off_idx)
+            .map_or(0, |g| g.initial_node);
+        let in_initial_phase = self.state.play_phase_idx[off_idx] == initial_phase_idx;
+        let screen_forming =
+            handler_roster.is_some_and(|hr| self.is_ball_screen_forming(off_idx, hr));
+        if in_initial_phase && (self.state.play_phase_elapsed_ds[off_idx] < 6 || screen_forming) {
+            self.intent.play_status[off_idx] = PlayStatus::Forming;
+        } else if self.intent.play_status[off_idx] == PlayStatus::Forming {
+            self.intent.play_status[off_idx] = PlayStatus::Executing;
+        }
+    }
+
+    pub(in crate::engine) fn record_hold_commitment(
+        &mut self,
+        off_idx: usize,
+        owner_slot: u8,
+        holder_roster: u8,
+    ) {
+        if !self.persistent_hold_semantics {
+            return;
+        }
+        let holder = &self.state.players[usize::from(holder_roster)];
+        let def_idx = 1 - off_idx;
+        let min_def_d = self.state.team_states[def_idx]
+            .active_lineup_slots
+            .iter()
+            .copied()
+            .filter(|&dr| dr != ROSTER_IDX_NONE)
+            .map(|dr| {
+                let dp = &self.state.players[usize::from(dr)];
+                libm::hypot(dp.x_m - holder.x_m, dp.y_m - holder.y_m)
+            })
+            .fold(9.0_f64, f64::min);
+        self.intent.hold_accepted_min_def_cm[off_idx] =
+            (min_def_d * 100.0).round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        self.intent.hold_accepted_open_outlet[off_idx] =
+            self.has_open_hold_outlet(off_idx, holder_roster);
+        self.intent.hold_commitments[off_idx] = Some(HoldCommitment {
+            possession_id: self.state.possession_id,
+            owner_slot,
+            holder_roster,
+            accepted_tick: self.state.sim_tick,
+        });
+    }
+
+    fn has_open_hold_outlet(&self, off_idx: usize, owner_r: u8) -> bool {
+        let holder = &self.state.players[usize::from(owner_r)];
+        self.state
             .players
             .iter()
             .enumerate()
@@ -158,33 +480,13 @@ impl SimulationEngine {
                                     defender.y_m - teammate.y_m,
                                 ) < Self::HOLD_OUTLET_COVER_M
                         })
-            });
-        if open_outlet {
-            HoldCommitmentStatus::Reevaluate
-        } else {
-            HoldCommitmentStatus::Active
-        }
-    }
-
-    pub(in crate::engine) fn record_hold_commitment(
-        &mut self,
-        off_idx: usize,
-        owner_slot: u8,
-        holder_roster: u8,
-    ) {
-        if !self.persistent_hold_semantics {
-            return;
-        }
-        self.intent.hold_commitments[off_idx] = Some(HoldCommitment {
-            possession_id: self.state.possession_id,
-            owner_slot,
-            holder_roster,
-            accepted_tick: self.state.sim_tick,
-        });
+            })
     }
 
     pub(in crate::engine) fn clear_hold_commitment(&mut self, off_idx: usize) {
         self.intent.hold_commitments[off_idx] = None;
+        self.intent.hold_accepted_min_def_cm[off_idx] = 0;
+        self.intent.hold_accepted_open_outlet[off_idx] = false;
     }
 
     pub(in crate::engine) fn clear_follow_play_carry(&mut self, off_idx: usize) {
@@ -306,6 +608,9 @@ impl SimulationEngine {
         &self,
         off_idx: usize,
     ) -> Option<&CompiledPlayNodeV2> {
+        if self.intent.play_status[off_idx].is_terminal() {
+            return None;
+        }
         let node_id = self.state.play_phase_idx[off_idx];
         self.active_play_graph(off_idx)?
             .nodes
@@ -324,6 +629,9 @@ impl SimulationEngine {
     }
 
     pub(in crate::engine) fn active_play_phase(&self, off_idx: usize) -> Option<CompiledPlayPhase> {
+        if self.intent.play_status[off_idx].is_terminal() {
+            return None;
+        }
         if let Some(node) = self.active_play_graph_node(off_idx) {
             return Some(CompiledPlayPhase {
                 base_epv: 1.0,
@@ -546,6 +854,16 @@ impl SimulationEngine {
             candidates.extend(fallback);
         }
         let default_target = next.map(|(_, target)| target).or(fallback);
+        if default_target.is_none() && elapsed >= node.max_duration_ds {
+            let new_status = if self.intent.play_status[off_idx] == PlayStatus::AdvantageCreated {
+                PlayStatus::Completed
+            } else {
+                PlayStatus::Expired
+            };
+            self.intent.play_status[off_idx] = new_status;
+            self.intent.follow_play_carry[off_idx] = None;
+            return None;
+        }
         let has_custom_play_call = self
             .decision_router
             .has_custom_provider(observation.side, crate::decision::DecisionKind::PlayCall);
@@ -715,14 +1033,26 @@ impl SimulationEngine {
         if !should_advance {
             return None;
         }
-        let looping = phase_index + 1 >= phase_count;
-        let next = if !looping {
-            phase_index + 1
-        } else if phase_count >= 3 {
-            phase_count - 2
-        } else {
-            0
-        } as u8;
+        let is_final_phase = phase_index + 1 >= phase_count;
+        if is_final_phase {
+            let objective_completed = match phase.exit_trigger_kind {
+                PhaseExitTriggerKind::OnScreenContact => screen_done,
+                PhaseExitTriggerKind::OnPassCompleted => ball_entered_target,
+                PhaseExitTriggerKind::OnPlayerReachedAnchor => advantage_created,
+                PhaseExitTriggerKind::TimerFallbackOnly => false,
+            };
+            self.intent.play_status[off_idx] = if objective_completed
+                || self.intent.play_status[off_idx] == PlayStatus::AdvantageCreated
+            {
+                PlayStatus::Completed
+            } else {
+                PlayStatus::Expired
+            };
+            self.intent.follow_play_carry[off_idx] = None;
+            return None;
+        }
+        let looping = false;
+        let next = (phase_index + 1) as u8;
         let observation = self.team_policy_observation(off_idx);
         let proposed = execution_hooks::decide_without_rng(
             self.policies
@@ -833,103 +1163,99 @@ impl SimulationEngine {
             {
                 self.state.slot_bindings[off_idx] = RoleBindings::from_raw_slots(roles);
             }
-            if self.state.ball_in_frontcourt {
-                if self.state.transition_window_ds[off_idx] > 0
-                    && (self.state.ball.position_m[0] * attack_dir) > 4.0
-                {
-                    let front_count = (0..5)
-                        .filter(|&p_pos| {
-                            let r = self.state.team_states[off_idx].active_lineup_slots[p_pos];
-                            r != ROSTER_IDX_NONE
-                                && (self.state.players[r as usize].x_m * attack_dir) > 1.5
+        }
+        if active_playbook_idx.is_some()
+            && self.state.ball_in_frontcourt
+            && self.state.transition_window_ds[off_idx] > 0
+            && (self.state.ball.position_m[0] * attack_dir) > 4.0
+        {
+            let front_count = (0..5)
+                .filter(|&p_pos| {
+                    let r = self.state.team_states[off_idx].active_lineup_slots[p_pos];
+                    r != ROSTER_IDX_NONE && (self.state.players[r as usize].x_m * attack_dir) > 1.5
+                })
+                .count();
+            if self.state.ball.owner_slot.is_some() {
+                let observation = execution_hooks::TransitionObservation {
+                    team: self.team_policy_observation(off_idx),
+                    remaining_ds: self.state.transition_window_ds[off_idx],
+                    frontcourt_players: front_count as u8,
+                    defenders_ahead_of_ball: self.state.team_states[def_idx]
+                        .active_lineup_slots
+                        .iter()
+                        .filter(|&&roster| {
+                            roster != ROSTER_IDX_NONE
+                                && self.state.players[usize::from(roster)].x_m * attack_dir
+                                    > self.state.ball.position_m[0] * attack_dir + 0.25
                         })
-                        .count();
-                    if self.state.ball.owner_slot.is_some() {
-                        let observation = execution_hooks::TransitionObservation {
-                            team: self.team_policy_observation(off_idx),
-                            remaining_ds: self.state.transition_window_ds[off_idx],
-                            frontcourt_players: front_count as u8,
-                            defenders_ahead_of_ball: self.state.team_states[def_idx]
-                                .active_lineup_slots
-                                .iter()
-                                .filter(|&&roster| {
-                                    roster != ROSTER_IDX_NONE
-                                        && self.state.players[usize::from(roster)].x_m * attack_dir
-                                            > self.state.ball.position_m[0] * attack_dir + 0.25
-                                })
-                                .count() as u8,
-                            nearest_defender_m: self.state.team_states[def_idx]
-                                .active_lineup_slots
-                                .iter()
-                                .filter(|&&roster| roster != ROSTER_IDX_NONE)
-                                .map(|&roster| {
-                                    let handler = usize::from(
-                                        self.state.ball.owner_slot.unwrap_or((off_idx * 5) as u8),
-                                    );
-                                    let hp = &self.state.players[usize::from(
-                                        self.state.team_states[off_idx].active_lineup_slots
-                                            [handler % 5],
-                                    )];
-                                    let dp = &self.state.players[usize::from(roster)];
-                                    libm::hypot(hp.x_m - dp.x_m, hp.y_m - dp.y_m)
-                                })
-                                .fold(f64::INFINITY, f64::min),
-                        };
-                        let proposed = execution_hooks::decide_without_rng(
-                            self.policies
-                                .at::<execution_hooks::EndTransition>(observation.team.side),
-                            &observation,
-                            &[false, true],
-                            &front_count,
-                            |&count| Some(count >= 4),
-                            |_| true,
-                        );
-                        let mut decision = if execution_hooks::should_end_transition(&observation) {
-                            Some(true)
-                        } else {
-                            self.accept_policy::<execution_hooks::EndTransition>(off_idx, proposed)
-                        };
-                        let has_custom_play_call = self.decision_router.has_custom_provider(
-                            observation.team.side,
-                            crate::decision::DecisionKind::PlayCall,
-                        );
-                        if !execution_hooks::should_end_transition(&observation)
-                            && self.state.possession_tick.is_multiple_of(10)
-                            && self.decision_router.should_invoke(
-                                observation.team.side,
-                                crate::decision::DecisionKind::PlayCall,
-                            )
-                        {
-                            let mut tctx = std::collections::BTreeMap::new();
-                            tctx.insert("situation".to_string(), "transition_pace".to_string());
-                            tctx.insert(
-                                "frontcourt_defenders".to_string(),
-                                front_count.to_string(),
+                        .count() as u8,
+                    nearest_defender_m: self.state.team_states[def_idx]
+                        .active_lineup_slots
+                        .iter()
+                        .filter(|&&roster| roster != ROSTER_IDX_NONE)
+                        .map(|&roster| {
+                            let handler = usize::from(
+                                self.state.ball.owner_slot.unwrap_or((off_idx * 5) as u8),
                             );
-                            tctx.insert(
-                                "transition_window_ds".to_string(),
-                                self.state.transition_window_ds[off_idx].to_string(),
-                            );
-                            let default_end = decision == Some(true);
-                            let legal = vec![
-                                crate::decision::LegalAction {
-                                    id: "push_transition".to_string(),
-                                    label: "Push Transition".to_string(),
-                                    description: "Keep pushing fast-break pace before defense sets"
-                                        .to_string(),
-                                    code_score: Some(if default_end { 0.35 } else { 0.85 }),
-                                },
-                                crate::decision::LegalAction {
-                                    id: "set_halfcourt_offense".to_string(),
-                                    label: "Set Halfcourt Offense".to_string(),
-                                    description:
-                                        "Pull out of transition and organize a halfcourt set"
-                                            .to_string(),
-                                    code_score: Some(if default_end { 0.85 } else { 0.35 }),
-                                },
-                            ];
-                            let mut rng = || 0.5;
-                            if let Some(chosen_id) = self.invoke_decision(
+                            let hp = &self.state.players[usize::from(
+                                self.state.team_states[off_idx].active_lineup_slots[handler % 5],
+                            )];
+                            let dp = &self.state.players[usize::from(roster)];
+                            libm::hypot(hp.x_m - dp.x_m, hp.y_m - dp.y_m)
+                        })
+                        .fold(f64::INFINITY, f64::min),
+                };
+                let proposed = execution_hooks::decide_without_rng(
+                    self.policies
+                        .at::<execution_hooks::EndTransition>(observation.team.side),
+                    &observation,
+                    &[false, true],
+                    &front_count,
+                    |&count| Some(count >= 4),
+                    |_| true,
+                );
+                let mut decision = if execution_hooks::should_end_transition(&observation) {
+                    Some(true)
+                } else {
+                    self.accept_policy::<execution_hooks::EndTransition>(off_idx, proposed)
+                };
+                let has_custom_play_call = self.decision_router.has_custom_provider(
+                    observation.team.side,
+                    crate::decision::DecisionKind::PlayCall,
+                );
+                if !execution_hooks::should_end_transition(&observation)
+                    && self.state.possession_tick.is_multiple_of(10)
+                    && self.decision_router.should_invoke(
+                        observation.team.side,
+                        crate::decision::DecisionKind::PlayCall,
+                    )
+                {
+                    let mut tctx = std::collections::BTreeMap::new();
+                    tctx.insert("situation".to_string(), "transition_pace".to_string());
+                    tctx.insert("frontcourt_defenders".to_string(), front_count.to_string());
+                    tctx.insert(
+                        "transition_window_ds".to_string(),
+                        self.state.transition_window_ds[off_idx].to_string(),
+                    );
+                    let default_end = decision == Some(true);
+                    let legal = vec![
+                        crate::decision::LegalAction {
+                            id: "push_transition".to_string(),
+                            label: "Push Transition".to_string(),
+                            description: "Keep pushing fast-break pace before defense sets"
+                                .to_string(),
+                            code_score: Some(if default_end { 0.35 } else { 0.85 }),
+                        },
+                        crate::decision::LegalAction {
+                            id: "set_halfcourt_offense".to_string(),
+                            label: "Set Halfcourt Offense".to_string(),
+                            description: "Pull out of transition and organize a halfcourt set"
+                                .to_string(),
+                            code_score: Some(if default_end { 0.85 } else { 0.35 }),
+                        },
+                    ];
+                    let mut rng = || 0.5;
+                    if let Some(chosen_id) = self.invoke_decision(
                                 off_idx,
                                 crate::decision::DecisionKind::PlayCall,
                                 None,
@@ -942,42 +1268,43 @@ impl SimulationEngine {
                                     decision = Some(chosen_id == "set_halfcourt_offense");
                                 }
                             }
-                        }
-                        if decision == Some(true) {
-                            self.state.transition_window_ds[off_idx] = 0;
-                            self.release_transition_plan(off_idx);
-                        }
-                    }
                 }
-
-                if self.state.transition_window_ds[off_idx] == 0
-                    && self.state.ball.owner_slot.is_some_and(|slot| {
-                        let pos = usize::from(slot);
-                        pos / 5 == off_idx
-                            && self
-                                .state
-                                .players
-                                .get(usize::from(
-                                    self.state.team_states[off_idx].active_lineup_slots[pos % 5],
-                                ))
-                                .is_some_and(|p| p.x_m * attack_dir >= 2.2)
-                    })
-                {
-                    self.state.play_phase_elapsed_ds[off_idx] =
-                        self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
-                    let before = self.state.play_phase_idx[off_idx];
-                    let pending_phase = if self.active_play_graph(off_idx).is_some() {
-                        self.advance_playbook_graph(off_idx, def_idx)
-                    } else {
-                        self.advance_legacy_playbook_phase(off_idx, def_idx)
-                    };
-                    // Keep the old phase live through this tick's kinematics, CCD,
-                    // screen observation and strict-policy consumption. The new
-                    // node is committed only after those facts have been observed.
-                    if let Some((after, mirror)) = pending_phase {
-                        self.pending_play_phase[off_idx] = Some((after, mirror, before));
-                    }
+                if decision == Some(true) {
+                    self.state.transition_window_ds[off_idx] = 0;
+                    self.release_transition_plan(off_idx);
                 }
+            }
+        }
+        self.update_play_status(off_idx, def_idx, attack_dir);
+        if active_playbook_idx.is_some()
+            && self.state.ball_in_frontcourt
+            && !self.intent.play_status[off_idx].is_terminal()
+            && self.state.transition_window_ds[off_idx] == 0
+            && self.state.ball.owner_slot.is_some_and(|slot| {
+                let pos = usize::from(slot);
+                pos / 5 == off_idx
+                    && self
+                        .state
+                        .players
+                        .get(usize::from(
+                            self.state.team_states[off_idx].active_lineup_slots[pos % 5],
+                        ))
+                        .is_some_and(|p| p.x_m * attack_dir >= 2.2)
+            })
+        {
+            self.state.play_phase_elapsed_ds[off_idx] =
+                self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
+            let before = self.state.play_phase_idx[off_idx];
+            let pending_phase = if self.active_play_graph(off_idx).is_some() {
+                self.advance_playbook_graph(off_idx, def_idx)
+            } else {
+                self.advance_legacy_playbook_phase(off_idx, def_idx)
+            };
+            // Keep the old phase live through this tick's kinematics, CCD,
+            // screen observation and strict-policy consumption. The new
+            // node is committed only after those facts have been observed.
+            if let Some((after, mirror)) = pending_phase {
+                self.pending_play_phase[off_idx] = Some((after, mirror, before));
             }
         }
     }

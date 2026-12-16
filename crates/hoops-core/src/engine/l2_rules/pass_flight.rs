@@ -50,6 +50,61 @@ struct PassArrivalContext {
 }
 
 impl SimulationEngine {
+    /// Receiver pre-catch scan while a pass is in flight: measures nearest defender distance
+    /// and radial closing speed so a clean open read opens the decision window immediately on catch.
+    fn update_pre_catch_scan(
+        &mut self,
+        off_idx: usize,
+        def_idx: usize,
+        recv_r: RosterIdx,
+        pass: &PassFlightContext,
+        off_attack_dir: f64,
+    ) {
+        let rp = &self.state.players[usize::from(recv_r)];
+        let (rx, ry, rvx, rvy) = (rp.x_m, rp.y_m, rp.vx_m_s, rp.vy_m_s);
+        let mut min_def_d = 9.0_f64;
+        let mut closing_speed = 0.0_f64;
+        for &dr in &self.state.team_states[def_idx].active_lineup_slots {
+            if dr == ROSTER_IDX_NONE {
+                continue;
+            }
+            let dp = &self.state.players[usize::from(dr)];
+            let dx = rx - dp.x_m;
+            let dy = ry - dp.y_m;
+            let d = libm::hypot(dx, dy);
+            if d < min_def_d {
+                min_def_d = d;
+                closing_speed = if d > 1.0e-4 {
+                    ((dp.vx_m_s - rvx) * dx + (dp.vy_m_s - rvy) * dy) / d
+                } else {
+                    0.0
+                };
+            }
+        }
+        let rem_ticks = pass.total_flight_ticks.saturating_sub(pass.ticks_elapsed);
+        let rem_s = f64::from(rem_ticks) * 0.1;
+        let projected_sep = min_def_d - closing_speed.max(0.0) * rem_s;
+        let in_frontcourt =
+            rx * off_attack_dir > 0.9 || pass.target_pos_m[0] * off_attack_dir > 0.9;
+        let dist_rim = self.geom.dist_to_rim(rx, ry, off_attack_dir);
+        let open_read = in_frontcourt
+            && dist_rim <= 9.2
+            && (min_def_d >= 2.6 || (min_def_d >= 2.0 && projected_sep >= 1.65));
+        let nearest_def_cm = (min_def_d * 100.0).round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        let closing_speed_cm_s = (closing_speed * 100.0)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+            as i16;
+        self.intent.pre_catch_scan[off_idx] = Some(crate::intent_state::PreCatchScan {
+            possession_id: self.state.possession_id,
+            receiver_roster: recv_r,
+            scan_tick: self.state.sim_tick,
+            nearest_def_cm,
+            closing_speed_cm_s,
+            open_read,
+        });
+    }
+
     pub(in crate::engine) fn step_live_ball_pass_flight(
         &mut self,
         mut pass: PassFlightContext,
@@ -73,6 +128,9 @@ impl SimulationEngine {
         let off_attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         // A pass consumes time, but not an action/arrival gate until control exists.
         self.tick_transition_window(off_idx);
+        if recv_r != ROSTER_IDX_NONE && recv_team == off_idx {
+            self.update_pre_catch_scan(off_idx, def_idx, recv_r, &pass, off_attack_dir);
+        }
 
         let prev_pos = self.state.ball.position_m;
         // 落点跟随接球人的预测位置：接球人的速度在飞行期间会变化，出手瞬间锁定的落点
@@ -409,6 +467,7 @@ impl SimulationEngine {
                             stealer_roster_idx: dr,
                             is_deflection_loose: 1,
                         });
+                        self.intent.pre_catch_scan[pass_team] = None;
                         self.state.ball.ball_state = BallState::Loose;
                         self.state.ball.owner_slot = None;
                         self.state.ball.last_touched_by_slot = Some(d_slot);
@@ -426,6 +485,7 @@ impl SimulationEngine {
                         return Ok(true);
                     } else if can_kick && u_st < pt_clean + pt_defl + 0.045 {
                         // Kicked ball violation: defense intentionally kicks low pass
+                        self.intent.pre_catch_scan[pass_team] = None;
                         self.state.oob_spot_xy = [contact_point[0], contact_point[1]];
                         self.state.oob_is_endline = false;
                         self.push_event(GameRecordEventPayload::ViolationTriggered {
@@ -502,6 +562,7 @@ impl SimulationEngine {
             // 水平方向保留但大幅降速。
             // 依 NBA Rule 8 §II-3 / FIBA Art. 23.2.1，球最后触球人仍是传球者，
             // 故此球若出界，责任归传球方。
+            self.intent.pre_catch_scan[off_idx] = None;
             self.state.ball.ball_state = BallState::Loose;
             self.state.ball.owner_slot = None;
             self.state.ball.last_touched_by_slot = Some(pass.passer_slot.raw());
@@ -559,6 +620,7 @@ impl SimulationEngine {
             if u_bob < loss_prob {
                 #[cfg(test)]
                 clutch_probe::loose_pass("failed_catch_roll");
+                self.intent.pre_catch_scan[off_idx] = None;
                 self.state.ball.ball_state = BallState::Loose;
                 self.state.ball.owner_slot = None;
                 self.state.ball.last_touched_by_slot = Some(pass.passer_slot.raw());
@@ -593,6 +655,9 @@ impl SimulationEngine {
                     >= 0.85 * libm::hypot(toward.0, toward.1)
         };
 
+        if pass.will_bobble {
+            self.intent.pre_catch_scan[off_idx] = None;
+        }
         self.state.ball.ball_state = BallState::Held;
         self.state.ball.owner_slot = Some(pass.target_slot.raw());
         self.state.ball.last_touched_by_slot = Some(pass.target_slot.raw());

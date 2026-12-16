@@ -653,6 +653,8 @@ impl SimulationEngine {
         self.state.possession_tick = 0;
         self.state.play_phase_idx = [0, 0];
         self.state.play_phase_elapsed_ds = [0, 0];
+        self.reset_play_lifecycle(0);
+        self.reset_play_lifecycle(1);
         self.state.active_drive_corridor = 0;
         self.state.play_screen_contact_ds = [0, 0];
         self.state.transition_window_ds = [0, 0];
@@ -1749,6 +1751,8 @@ impl SimulationEngine {
 
     pub(in crate::engine) fn handle_period_expiration(&mut self) {
         self.reset_substage_counters();
+        self.reset_play_lifecycle(0);
+        self.reset_play_lifecycle(1);
         self.state.ball_fx_flags = 0;
         self.state.ball_fx_timer_ds = 0;
         self.state.slot_contact_timer_ds = [0; 10];

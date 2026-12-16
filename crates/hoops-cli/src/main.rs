@@ -632,10 +632,10 @@ fn main() {
                     };
                     println!(
                         "tick={:04} poss={:03} Q{} sc={:?} {} (r={}, side={})
-  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m
+  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m pre_catch_scan={}
   [2 Opportunity] mode={} legal={} top=[{}]
   [3 Decision   ] window={} src={} chosen={:?} feet={} cadence={} next={}
-  [4 Intent     ] play={}:p{} state={} timer={} hold={} follow={} iso={} reason={}
+  [4 Intent     ] play={}:p{}({}) state={} timer={} hold={} follow={} iso={} reason={} interrupt={:?}
   [5 Execution  ] applied={:?} veto={:?}",
                         rec.tick,
                         rec.possession_id,
@@ -652,6 +652,7 @@ fn main() {
                         rec.perception.nearest_def_dist_m,
                         rec.perception.nearest_def_roster_idx,
                         rec.perception.second_def_dist_m,
+                        rec.perception.pre_catch_scanned,
                         rec.opportunity.mode,
                         rec.opportunity.legal_count,
                         top_str,
@@ -663,12 +664,14 @@ fn main() {
                         rec.decision.next_eval_tick,
                         rec.intent.active_play_id,
                         rec.intent.play_phase_idx,
+                        rec.intent.play_status,
                         rec.intent.action_state,
                         rec.intent.action_timer_ds,
                         rec.intent.hold_active,
                         rec.intent.follow_play_active,
                         rec.intent.switch_iso_active,
                         rec.intent.transition_reason,
+                        rec.intent.intent_interrupt_reason,
                         rec.execution.applied_action,
                         rec.execution.veto_reason,
                     );

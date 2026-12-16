@@ -8,8 +8,8 @@ use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
 use crate::execution_hooks::SetPieceRoles;
 use crate::intent::{ActiveMoveIntent, MoveCommitment, OffBallRoute};
 use crate::intent_state::{
-    DecisionOwner, HoldCommitment, SelfCoachFrameSidecar, StrictActorState, StrictPolicyState,
-    SwitchIsoState,
+    DecisionOwner, HoldCommitment, PlayStatus, PreCatchScan, SelfCoachFrameSidecar,
+    StrictActorState, StrictPolicyState, SwitchIsoState,
 };
 use crate::model::FollowPlayTarget;
 use crate::perception::{
@@ -18,13 +18,16 @@ use crate::perception::{
 use crate::screen_intent::{ActiveScreen, ScreenProgress, ScreenStage};
 use crate::CommandSide;
 
-/// Tag of the intent block appended to a checkpoint snapshot.
-pub const INTENT_STATE_TAG: &[u8; 4] = b"INT1";
+/// Legacy pre-Phase-1 tag of the intent block appended to a checkpoint snapshot.
+pub const INTENT_STATE_V1_TAG: &[u8; 4] = b"INT1";
+/// Current tag of the intent block appended to a checkpoint snapshot (adds Phase 1 lifecycle/scan fields).
+pub const INTENT_STATE_TAG: &[u8; 4] = b"INT2";
 
 pub use crate::intent_state::EngineIntentState;
 
-impl CanonicalLeBytes for EngineIntentState {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+impl EngineIntentState {
+    /// Encode only the frozen `INT1` / `HSC3 v5` fields (pre-Phase-1 layout).
+    pub fn write_v1_canonical_le(&self, out: &mut Vec<u8>) {
         for iso in self.switch_iso {
             (
                 iso.possession,
@@ -51,7 +54,8 @@ impl CanonicalLeBytes for EngineIntentState {
         write_strict_policy_opt(&self.strict_policy, out);
     }
 
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+    /// Decode a frozen `INT1` / `HSC3 v5` intent block, populating Phase 1 fields with defaults.
+    pub fn read_v1_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         let mut switch_iso = [SwitchIsoState::default(); 2];
         for iso in &mut switch_iso {
             let (possession, handler, prev_guard, guard, ticks_left, flagged, small_vs_big) =
@@ -99,7 +103,70 @@ impl CanonicalLeBytes for EngineIntentState {
             observed_coverage,
             inbound_roles,
             strict_policy,
+            play_status: [PlayStatus::Forming; 2],
+            pre_catch_scan: [None; 2],
+            hold_accepted_min_def_cm: [0; 2],
+            hold_accepted_open_outlet: [false; 2],
         })
+    }
+}
+
+impl CanonicalLeBytes for EngineIntentState {
+    fn write_canonical_le(&self, out: &mut Vec<u8>) {
+        self.write_v1_canonical_le(out);
+        [self.play_status[0].to_u8(), self.play_status[1].to_u8()].write_canonical_le(out);
+        for scan in self.pre_catch_scan {
+            scan.map(|s| {
+                (
+                    s.possession_id,
+                    s.receiver_roster,
+                    s.scan_tick,
+                    s.nearest_def_cm,
+                    s.closing_speed_cm_s,
+                    s.open_read,
+                )
+            })
+            .write_canonical_le(out);
+        }
+        self.hold_accepted_min_def_cm.write_canonical_le(out);
+        self.hold_accepted_open_outlet.write_canonical_le(out);
+    }
+
+    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        let mut base = Self::read_v1_canonical_le(reader)?;
+        let raw_play_status = <[u8; 2]>::read_canonical_le(reader)?;
+        base.play_status = [
+            PlayStatus::from_u8(raw_play_status[0]).ok_or(DecodeError::InvalidEnumValue {
+                field: "EngineIntentState.play_status[0]",
+                value: u32::from(raw_play_status[0]),
+            })?,
+            PlayStatus::from_u8(raw_play_status[1]).ok_or(DecodeError::InvalidEnumValue {
+                field: "EngineIntentState.play_status[1]",
+                value: u32::from(raw_play_status[1]),
+            })?,
+        ];
+        for slot in &mut base.pre_catch_scan {
+            *slot = Option::<(u32, u8, u32, u16, i16, bool)>::read_canonical_le(reader)?.map(
+                |(
+                    possession_id,
+                    receiver_roster,
+                    scan_tick,
+                    nearest_def_cm,
+                    closing_speed_cm_s,
+                    open_read,
+                )| PreCatchScan {
+                    possession_id,
+                    receiver_roster,
+                    scan_tick,
+                    nearest_def_cm,
+                    closing_speed_cm_s,
+                    open_read,
+                },
+            );
+        }
+        base.hold_accepted_min_def_cm = <[u16; 2]>::read_canonical_le(reader)?;
+        base.hold_accepted_open_outlet = <[bool; 2]>::read_canonical_le(reader)?;
+        Ok(base)
     }
 }
 
