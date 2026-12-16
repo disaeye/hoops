@@ -14,7 +14,8 @@ use crate::rules::{compute_shot_clock_reset, is_team_in_bonus, ShotClockScenario
 use crate::tactics::{
     evaluate_drive_arrival_advantage, evaluate_wp_hold, evaluate_wp_pass, evaluate_wp_shoot,
     follow_play_late_penalty, CandidateAction, DuelPlayerKinematics, EndgameWpContext,
-    EpvEvaluator, EpvShotContext, PumpFakeDuelAssessment, ShotWindowAssessment, WpPassInput,
+    EpvEvaluator, EpvShotContext, Pnr2v2Read, PumpFakeDuelAssessment, ShotWindowAssessment,
+    WpPassInput,
 };
 use crate::{config_ir::*, enums::*, state::*};
 
@@ -90,6 +91,7 @@ pub(super) struct HandlerEpvScoreContext<'a> {
     pub(super) clutch: bool,
     pub(super) handler_feet_ticks: u16,
     pub(super) observed_coverage: Option<PnrCoverageKind>,
+    pub(super) pnr_read: Pnr2v2Read,
     pub(super) follow_play_target: Option<FollowPlayTarget>,
     pub(super) switch_iso_drive_bonus: f64,
     pub(super) switch_iso_shot_bonus: f64,
@@ -1056,7 +1058,7 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
-                    let screen_open_bonus = Self::screen_open_bonus(
+                    let base_screen_open = Self::screen_open_bonus(
                         shoot_c_geom < 0.28,
                         ctx.in_backcourt_phase,
                         has_screen_advantage,
@@ -1066,6 +1068,24 @@ impl SimulationEngine {
                         active_pnr_cov == PnrCoverageKind::Drop
                             && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 80,
                     );
+                    let screen_open_bonus = if !ctx.in_backcourt_phase && ctx.pnr_read.is_active() {
+                        if ctx.pnr_read.shoot_bonus < 0.0 {
+                            ctx.pnr_read.shoot_bonus
+                        } else {
+                            let non_pnr_quick = Self::screen_open_bonus(
+                                shoot_c_geom < 0.28,
+                                ctx.in_backcourt_phase,
+                                false,
+                                false,
+                                ctx.pass_age,
+                                ctx.is_catch_and_shoot,
+                                false,
+                            );
+                            non_pnr_quick.max(ctx.pnr_read.shoot_bonus)
+                        }
+                    } else {
+                        base_screen_open
+                    };
                     let paint_clock_bonus = if paint_urgent { 0.28 } else { 0.0 };
                     let midrange_discipline = if !ctx.in_backcourt_phase
                         && !ctx.is_three
@@ -1123,13 +1143,21 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
+                    let eff_switch_iso_shot = if ctx.pnr_read.observed_coverage
+                        == crate::tactics::ObservedPnrCoverage::Switch
+                        && ctx.pnr_read.shoot_bonus > 0.0
+                    {
+                        (ctx.switch_iso_shot_bonus - ctx.pnr_read.shoot_bonus).max(0.0)
+                    } else {
+                        ctx.switch_iso_shot_bonus
+                    };
                     base + urgent
                         + rim_bonus
                         + screen_open_bonus
                         + paint_clock_bonus
                         + early_discipline
                         + deep_three_discipline
-                        + ctx.switch_iso_shot_bonus
+                        + eff_switch_iso_shot
                 }
                 CandidateAction::Pass { target_slot, .. } => {
                     let t_idx = ctx
@@ -1225,25 +1253,31 @@ impl SimulationEngine {
                                     v += 0.48;
                                 }
                             }
-                            // Pocket/lob pass to active rim roller or backdoor cutter
-                            if target_act.is_some_and(|ta| ta.0 == 3 || ta.0 == 4)
+                            // Pocket/lob pass to active rim roller or backdoor cutter,
+                            // deduplicated via `.max()` against unified Phase 3 2v2 PnR pocket pass
+                            // (strictly driven by public `ctx.pnr_read`, zero reads of private defense plans).
+                            let legacy_roll_pass: f64 = if target_act
+                                .is_some_and(|ta| ta.0 == 3 || ta.0 == 4)
                                 && target_dist_rim < 4.5
                                 && target_c < 0.38
                             {
-                                v += 0.38;
-                            }
-                            // Blitz/Show short-roll outlet to screener/roll man
-                            if (screen_ready || has_screen_advantage)
-                                && matches!(
-                                    active_pnr_cov,
-                                    PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover
-                                )
-                                && (target_act.is_some_and(|ta| ta.0 == 3 || ta.0 == 2)
-                                    || (target_dist_rim < 5.8 && target_y.abs() < 3.4))
-                                && target_c < 0.42
+                                0.38
+                            } else {
+                                0.0
+                            };
+                            let pnr_pocket_pass = if ctx.pnr_read.is_active()
+                                && ctx.pnr_read.screener_roster == Some(target_r)
+                                && (target_c < 0.48
+                                    || matches!(
+                                        ctx.pnr_read.observed_coverage,
+                                        crate::tactics::ObservedPnrCoverage::HedgeOrBlitz
+                                    ))
                             {
-                                v += 0.42;
-                            }
+                                ctx.pnr_read.pocket_pass_bonus
+                            } else {
+                                0.0
+                            };
+                            v += legacy_roll_pass.max(pnr_pocket_pass);
                             // Open off-ball cutter read (Pass&Cut, Backdoor, Curl, Flare)
                             if target_r != ROSTER_IDX_NONE
                                 && matches!(
@@ -1401,7 +1435,9 @@ impl SimulationEngine {
                                 dv += 0.25;
                             }
                         }
-                        if screen_adv && corridor <= 2 {
+                        if ctx.pnr_read.is_active() && corridor <= 2 {
+                            dv += ctx.pnr_read.drive_bonus;
+                        } else if !ctx.pnr_read.is_active() && screen_adv && corridor <= 2 {
                             dv += if matches!(
                                 active_pnr_cov,
                                 PnrCoverageKind::Drop
@@ -1412,7 +1448,7 @@ impl SimulationEngine {
                             } else {
                                 0.26
                             };
-                        } else if screen_adv
+                        } else if (screen_adv || ctx.pnr_read.is_active())
                             && corridor == 3
                             && ctx.shooter_snap.attributes[AttrIdx::ThreePoint] >= 80
                         {
@@ -1443,6 +1479,7 @@ impl SimulationEngine {
                         0.0
                     };
                     let screen_drive_attack = if !ctx.in_backcourt_phase
+                        && !ctx.pnr_read.is_active()
                         && corridor <= 2
                         && (has_screen_advantage || screen_ready)
                         && ctx.c_geom < 0.35
@@ -1454,20 +1491,37 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
-                    let mismatch_screen_boost = if self.shot_kinematics.is_some()
+                    let mm_perimeter_edge = if self.shot_kinematics.is_some()
                         && !ctx.in_backcourt_phase
                         && corridor <= 2
                     {
-                        let mm = crate::tactics::assess_mismatch_advantage(
+                        crate::tactics::assess_mismatch_advantage(
                             ctx.shooter_snap,
                             ctx.def_snap,
                             ctx.dist_rim,
-                        );
-                        mm.perimeter_drive_edge + screen_drive_attack
+                        )
+                        .perimeter_drive_edge
                     } else {
-                        screen_drive_attack
+                        0.0
                     };
-                    dv + ctx.switch_iso_drive_bonus
+                    let is_switch_corridor = ctx.pnr_read.observed_coverage
+                        == crate::tactics::ObservedPnrCoverage::Switch
+                        && corridor <= 2;
+                    let mismatch_screen_boost = if is_switch_corridor {
+                        // Deduplicate same-source speed/size mismatch against `pnr_read.drive_bonus`.
+                        (mm_perimeter_edge - ctx.pnr_read.drive_bonus.max(0.0)).max(0.0)
+                            + screen_drive_attack
+                    } else {
+                        mm_perimeter_edge + screen_drive_attack
+                    };
+                    let eff_switch_iso_drive = if is_switch_corridor {
+                        let already_credited =
+                            ctx.pnr_read.drive_bonus.max(0.0).max(mm_perimeter_edge);
+                        (ctx.switch_iso_drive_bonus - already_credited).max(0.0)
+                    } else {
+                        ctx.switch_iso_drive_bonus
+                    };
+                    dv + eff_switch_iso_drive
                         + paint_drive_boost
                         + closeout_drive_boost
                         + mismatch_screen_boost

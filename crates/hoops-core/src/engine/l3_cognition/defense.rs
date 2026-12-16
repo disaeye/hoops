@@ -368,13 +368,13 @@ impl SimulationEngine {
             let batch_inputs: Vec<crate::decision::DecisionInput> =
                 indices.iter().map(|&i| pending[i].3.clone()).collect();
             let batch_res = provider.decide_batch(&batch_inputs, &mut rng);
-            for (idx, res) in indices.into_iter().zip(batch_res.into_iter()) {
+            for (idx, res) in indices.into_iter().zip(batch_res) {
                 raw_results[idx] = Some(res);
             }
         }
 
         for ((p_pos, r, has_custom, inp), res_opt) in
-            pending.into_iter().zip(raw_results.into_iter())
+            pending.into_iter().zip(raw_results)
         {
             let Some(res) = res_opt else {
                 continue;
@@ -1329,11 +1329,11 @@ impl SimulationEngine {
 
         let gp_base_scheme = gp_idx_opt.map_or(0, |i| self.defenses.0[i].base_scheme);
         let gp_switch_max_hdiff = gp_idx_opt.map(|i| self.defenses.0[i].switch_max_height_diff_cm);
-        let gp_pre_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].pre_switch_enabled);
+        let gp_pre_switch = gp_idx_opt.is_some_and(|i| self.defenses.0[i].pre_switch_enabled);
         let gp_pre_switch_radius =
             gp_idx_opt.map_or(0.0, |i| self.defenses.0[i].pre_switch_trigger_radius_m);
-        let gp_scram_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].scram_switch_enabled);
-        let gp_peel_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].peel_switch_enabled);
+        let gp_scram_switch = gp_idx_opt.is_some_and(|i| self.defenses.0[i].scram_switch_enabled);
+        let gp_peel_switch = gp_idx_opt.is_some_and(|i| self.defenses.0[i].peel_switch_enabled);
         let (legacy_coverage, mut local_rule_idx) = if gp_base_scheme == 3 {
             (PnrCoverageKind::Drop, 0xFFFF)
         } else if let Some(gp) = gp_idx_opt.map(|i| &self.defenses.0[i]) {
@@ -1581,16 +1581,17 @@ impl SimulationEngine {
                     if let (Some(dh), Some(ds)) = (dh_opt, ds_opt) {
                         let dhr = self.state.team_states[def_idx].active_lineup_slots[dh];
                         let dsr = self.state.team_states[def_idx].active_lineup_slots[ds];
-                        if dhr != ROSTER_IDX_NONE && dsr != ROSTER_IDX_NONE && dh != ds {
-                            let tr = self.state.team_states[off_idx].active_lineup_slots[tgt_pos];
-                            let sr = self.state.team_states[off_idx].active_lineup_slots[scr_pos];
+                        let tr = self.state.team_states[off_idx].active_lineup_slots[tgt_pos];
+                        let sr = self.state.team_states[off_idx].active_lineup_slots[scr_pos];
+                        if dhr != ROSTER_IDX_NONE
+                            && dsr != ROSTER_IDX_NONE
+                            && tr != ROSTER_IDX_NONE
+                            && sr != ROSTER_IDX_NONE
+                            && dh != ds
+                        {
                             let h_diff_ok = if gp_base_scheme == 1 {
                                 true
-                            } else if let (Some(max_hdiff), true, true) = (
-                                gp_switch_max_hdiff,
-                                tr != ROSTER_IDX_NONE,
-                                sr != ROSTER_IDX_NONE,
-                            ) {
+                            } else if let Some(max_hdiff) = gp_switch_max_hdiff {
                                 let t_snap = &self.teams[off_idx].players
                                     [(tr as usize).saturating_sub(off_idx * 15)];
                                 let dh_snap = &self.teams[def_idx].players
@@ -1605,7 +1606,13 @@ impl SimulationEngine {
                             } else {
                                 false
                             };
+                            let handoff_range_ok = {
+                                let p_ds = &self.state.players[usize::from(dsr)];
+                                let p_tr = &self.state.players[usize::from(tr)];
+                                libm::hypot(p_ds.x_m - p_tr.x_m, p_ds.y_m - p_tr.y_m) <= 4.5
+                            };
                             if h_diff_ok
+                                && handoff_range_ok
                                 && !protected_targets.as_slice().contains(&dhr)
                                 && !protected_targets.as_slice().contains(&dsr)
                                 && matchup_swap_allowed(
@@ -1625,6 +1632,29 @@ impl SimulationEngine {
                                 self.state.defense_plans[def_idx]
                                     .matchups_mut()
                                     .swap(dh, ds);
+                                // Brief single-shot communication/weight-transfer beat if switching
+                                // defenders must reverse momentum onto their new assignment.
+                                let tr_xy = (
+                                    self.state.players[usize::from(tr)].x_m,
+                                    self.state.players[usize::from(tr)].y_m,
+                                );
+                                let sr_xy = (
+                                    self.state.players[usize::from(sr)].x_m,
+                                    self.state.players[usize::from(sr)].y_m,
+                                );
+                                for (def_r, new_xy) in [(dsr, tr_xy), (dhr, sr_xy)] {
+                                    let dp = &mut self.state.players[usize::from(def_r)];
+                                    let spd = libm::hypot(dp.vx_m_s, dp.vy_m_s);
+                                    let dx = new_xy.0 - dp.x_m;
+                                    let dy = new_xy.1 - dp.y_m;
+                                    let dist = libm::hypot(dx, dy);
+                                    if dp.contact_recovery_ticks == 0 && spd > 1.2 && dist > 0.3 {
+                                        let cos = (dp.vx_m_s * dx + dp.vy_m_s * dy) / (spd * dist);
+                                        if cos < 0.35 {
+                                            dp.contact_recovery_ticks = 2;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1695,7 +1725,7 @@ impl SimulationEngine {
             && low_man_count > 1
             && (self.state.possession_tick <= 2
                 || self.state.screen_ready_ticks[off_idx] == 1
-                || self.state.sim_tick % 10 == 0)
+                || self.state.sim_tick.is_multiple_of(10))
         {
             let side = Self::policy_side(def_idx);
             let has_custom_lm = self
@@ -1749,8 +1779,7 @@ impl SimulationEngine {
             }
         }
         // Dynamic Pre-Switch, Scram-Switch, and Peel-Switch (§5.3)
-        if in_frontcourt && gp_base_scheme != 3 {
-            if gp_idx_opt.is_some() {
+        if in_frontcourt && gp_base_scheme != 3 && gp_idx_opt.is_some() {
                 if gp_pre_switch
                     && self.state.screen_ready_ticks[off_idx] == 0
                     && self.state.play_screen_contact_ds[off_idx] == 0
@@ -1959,7 +1988,6 @@ impl SimulationEngine {
                         }
                     }
                 }
-            }
         }
 
         let on_ball_def_pos = (0..5).find(|&dp| {
@@ -2424,10 +2452,9 @@ impl SimulationEngine {
                                     && dist / max_spd <= time_until + 0.08
                                     && crate::physics::pass::facing_cos((px, py), dp.facing_rad, pt)
                                         >= 0.20
+                                    && best_jump.is_none_or(|(bd, _)| dist < bd)
                                 {
-                                    if best_jump.is_none_or(|(bd, _)| dist < bd) {
-                                        best_jump = Some((dist, pt));
-                                    }
+                                    best_jump = Some((dist, pt));
                                 }
                             }
                             if let Some((_, jump_pt)) = best_jump {
@@ -2561,7 +2588,32 @@ impl SimulationEngine {
             let vx = rim_xy.0 - ball_xy.0;
             let vy = rim_xy.1 - ball_xy.1;
             let vn = libm::hypot(vx, vy).max(0.4);
-            let cushion = 1.08_f64.min(vn * 0.65);
+            let intent_under = matches!(
+                self.state.players[usize::from(r)].decision_clock.active_intent,
+                crate::decision::PlayerIntent::Defense(
+                    crate::decision::DefensiveIntent::GoUnderScreen
+                )
+            );
+            let handler_weak_3pt = {
+                let hr = self.state.team_states[off_idx].active_lineup_slots[handler_pos_idx];
+                if hr != ROSTER_IDX_NONE {
+                    let h_rank = (hr as usize).saturating_sub(off_idx * 15);
+                    self.teams[off_idx]
+                        .players
+                        .get(h_rank)
+                        .is_some_and(|pl| pl.attributes[AttrIdx::ThreePoint] < 72)
+                } else {
+                    false
+                }
+            };
+            let go_under_cushion =
+                intent_under || (active_pnr_cov == PnrCoverageKind::Drop && handler_weak_3pt);
+            let base_cushion: f64 = if screen_active && go_under_cushion {
+                2.15
+            } else {
+                1.08
+            };
+            let cushion = base_cushion.min(vn * 0.68);
             let bx = ball_xy.0 + (vx / vn) * cushion;
             let mut by = ball_xy.1 + (vy / vn) * cushion;
             if screen_active && active_pnr_cov == PnrCoverageKind::Ice {
@@ -2580,14 +2632,54 @@ impl SimulationEngine {
             } else {
                 ball_xy.1
             };
+            let screener_rolling_out = opp_r != ROSTER_IDX_NONE
+                && self.state.players[usize::from(opp_r)].action_state
+                    != PlayerActionState::SetScreen
+                && active_screen_xy.is_none_or(|s_xy| {
+                    let sp = &self.state.players[usize::from(opp_r)];
+                    libm::hypot(sp.x_m - s_xy.0, sp.y_m - s_xy.1) > 0.85
+                });
+            let handler_past_screen =
+                active_screen_xy.is_some_and(|s_xy| (ball_xy.0 - s_xy.0) * attack_dir > 0.75);
+            let ball_in_flight = self.state.ball.ball_state != BallState::Held;
+            let show_window_open = !screener_rolling_out
+                && !handler_past_screen
+                && !ball_in_flight
+                && self.state.play_screen_contact_ds[off_idx] <= 8;
             match active_pnr_cov {
-                PnrCoverageKind::HighShowAndRecover
-                    if self.state.play_screen_contact_ds[off_idx] <= 12 =>
-                {
+                PnrCoverageKind::HighShowAndRecover if show_window_open => {
+                    let show_side = if let Some(s_xy) = active_screen_xy {
+                        crate::tactics::choose_screen_rub_sign(
+                            ball_xy,
+                            s_xy,
+                            self.geom.half_width_m,
+                        )
+                    } else if ball_xy.1 >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                     (
-                        ball_xy.0 + attack_dir * 0.35,
-                        ball_xy.1 + ball_xy.1.signum() * 0.80,
+                        ball_xy.0 + attack_dir * 0.30,
+                        ball_xy.1 + show_side * 0.82,
                         0.95,
+                        false,
+                    )
+                }
+                PnrCoverageKind::HighShowAndRecover => {
+                    // Recover phase after show window: sprint back toward the rolling screener on rim line.
+                    let (sx, sy) = if opp_r != ROSTER_IDX_NONE {
+                        (
+                            self.state.players[opp_r as usize].x_m,
+                            self.state.players[opp_r as usize].y_m,
+                        )
+                    } else {
+                        (rim_xy.0 - attack_dir * 3.0, my * 0.55)
+                    };
+                    (
+                        sx * 0.65 + (rim_xy.0 - attack_dir * 1.8) * 0.35,
+                        sy * 0.70,
+                        0.96,
                         false,
                     )
                 }
@@ -2817,7 +2909,8 @@ impl SimulationEngine {
             (rim_xy.0 - attack_dir * 2.2, 0.0, 0.72, false)
         };
 
-        // Screen navigation drag & physical avoidance (`NavScreen`) when not switched onto screener
+        // Screen navigation drag & physical avoidance (`NavScreen`) when not switched onto screener.
+        // Explicitly separates Over (perimeter arc + angle-quality drag) vs Under (shorter rim-side path).
         let mut desired_action = None;
         if let Some((sx, sy)) = active_screen_xy {
             if !is_screener_def
@@ -2831,18 +2924,61 @@ impl SimulationEngine {
                 let dn = libm::hypot(dx, dy).max(0.1);
                 let rx = -dy / dn;
                 let ry = dx / dn;
-                let alt_a = (px + rx * 1.1, py + ry * 1.1);
-                let alt_b = (px - rx * 1.1, py - ry * 1.1);
-                let pick = if libm::hypot(alt_a.0 - tx, alt_a.1 - ty)
-                    <= libm::hypot(alt_b.0 - tx, alt_b.1 - ty)
-                {
-                    alt_a
+                let alt_a = (px + rx * 1.15, py + ry * 1.15);
+                let alt_b = (px - rx * 1.15, py - ry * 1.15);
+                let rim_da = libm::hypot(alt_a.0 - rim_xy.0, alt_a.1 - rim_xy.1);
+                let rim_db = libm::hypot(alt_b.0 - rim_xy.0, alt_b.1 - rim_xy.1);
+                let (alt_over, alt_under) = if rim_da >= rim_db {
+                    (alt_a, alt_b)
                 } else {
-                    alt_b
+                    (alt_b, alt_a)
                 };
-                tx = pick.0;
-                ty = pick.1;
-                spd_scale *= 0.62;
+                let intent_under = matches!(
+                    self.state.players[usize::from(r)].decision_clock.active_intent,
+                    crate::decision::PlayerIntent::Defense(
+                        crate::decision::DefensiveIntent::GoUnderScreen
+                    )
+                );
+                let handler_weak_3pt = {
+                    let hr = self.state.team_states[off_idx].active_lineup_slots[handler_pos_idx];
+                    if hr != ROSTER_IDX_NONE {
+                        let h_rank = (hr as usize).saturating_sub(off_idx * 15);
+                        self.teams[off_idx]
+                            .players
+                            .get(h_rank)
+                            .is_some_and(|pl| pl.attributes[AttrIdx::ThreePoint] < 72)
+                    } else {
+                        false
+                    }
+                };
+                let go_under =
+                    intent_under || (active_pnr_cov == PnrCoverageKind::Drop && handler_weak_3pt);
+                if go_under {
+                    tx = alt_under.0;
+                    ty = alt_under.1;
+                    spd_scale *= 0.86;
+                } else {
+                    let scr_facing = active_screener_pos
+                        .map(|sp| self.state.team_states[off_idx].active_lineup_slots[sp])
+                        .filter(|&sr| sr != ROSTER_IDX_NONE)
+                        .map_or(0.0, |sr| self.state.players[usize::from(sr)].facing_rad);
+                    let rub_sign = crate::tactics::choose_screen_rub_sign(
+                        ball_xy,
+                        (sx, sy),
+                        self.geom.half_width_m,
+                    );
+                    let scr_geom = crate::tactics::compute_ball_screen_geometry(
+                        ball_xy,
+                        (sx, sy),
+                        scr_facing,
+                        (px, py),
+                        rim_xy,
+                        rub_sign,
+                    );
+                    tx = alt_over.0;
+                    ty = alt_over.1;
+                    spd_scale *= (0.78 - 0.26 * scr_geom.angle_quality).clamp(0.48, 0.84);
+                }
                 desired_action = Some(PlayerActionState::NavScreen);
             }
         }

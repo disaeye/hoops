@@ -62,6 +62,9 @@ pub struct DiagnosticPerceptionStage {
     pub contest_at_release_cm: u16,
     pub shot_window_clear: bool,
     pub defender_closeout_overshoot: bool,
+    pub observed_pnr_coverage: String,
+    pub pnr_screen_angle_quality: f64,
+    pub pnr_roller_advantage_cm: i16,
 }
 
 /// One scored candidate action in Stage 2.

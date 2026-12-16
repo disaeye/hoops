@@ -929,6 +929,44 @@ impl SimulationEngine {
                 let pass_age = self.state.sim_tick.saturating_sub(last_pass_tick);
                 let has_last_passer = self.state.ball.last_passer_roster_idx.is_some();
                 let is_shot_ground_prep = self.is_player_in_shot_ground_prep(r);
+                let screen_face_target = if is_off
+                    && desired_action == Some(PlayerActionState::SetScreen)
+                {
+                    // Prefer facing the defender nearest to the ball handler (chase defender)
+                    // using only public court positions; fall back to screener position if no owner.
+                    let sp = &self.state.players[r as usize];
+                    let ref_xy = self
+                        .state
+                        .ball
+                        .owner_slot
+                        .and_then(|s| {
+                            self.state.team_states[off_idx]
+                                .active_lineup_slots
+                                .get(usize::from(s) % 5)
+                                .copied()
+                        })
+                        .filter(|&hr| hr != ROSTER_IDX_NONE)
+                        .map_or((sp.x_m, sp.y_m), |hr| {
+                            let hp = &self.state.players[usize::from(hr)];
+                            (hp.x_m, hp.y_m)
+                        });
+                    let mut best_d = f64::INFINITY;
+                    let mut best_xy: Option<(f64, f64)> = None;
+                    for &dr in &self.state.team_states[def_idx].active_lineup_slots {
+                        if dr == ROSTER_IDX_NONE {
+                            continue;
+                        }
+                        let dp = &self.state.players[usize::from(dr)];
+                        let d = libm::hypot(dp.x_m - ref_xy.0, dp.y_m - ref_xy.1);
+                        if d < best_d {
+                            best_d = d;
+                            best_xy = Some((dp.x_m, dp.y_m));
+                        }
+                    }
+                    best_xy
+                } else {
+                    None
+                };
                 let p = &mut self.state.players[r as usize];
                 let p_action = p.action_state;
                 let p_timer = p.action_timer_ds;
@@ -1086,7 +1124,11 @@ impl SimulationEngine {
                     ));
                 let facing_target = if desired_action == Some(PlayerActionState::SetScreen) {
                     if local_ball {
-                        libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
+                        if let Some((dx_f, dy_f)) = screen_face_target {
+                            libm::atan2(dy_f - p.y_m, dx_f - p.x_m)
+                        } else {
+                            libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
+                        }
                     } else {
                         p.facing_rad
                     }

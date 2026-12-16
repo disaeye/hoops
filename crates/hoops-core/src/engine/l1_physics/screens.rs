@@ -92,6 +92,9 @@ impl SimulationEngine {
         let mut ball_ready = false;
         let mut ball_contact = false;
         let mut ball_use = false;
+        let mut ball_contact_recovery: Option<(u8, u8)> = None;
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off);
+        let rim_xy = self.geom.rim_xy(attack_dir);
         let assignments = ball_screen.into_iter().map(|(s, b)| (s, b, true)).chain(
             offball
                 .iter()
@@ -156,6 +159,49 @@ impl SimulationEngine {
                 ball_ready = ready;
                 ball_contact = contact;
                 ball_use = used;
+                if contact
+                    && self.state.play_screen_contact_ds[off] == 0
+                    && defender.contact_recovery_ticks == 0
+                {
+                    let rub_sign = crate::tactics::choose_screen_rub_sign(
+                        (cutter.x_m, cutter.y_m),
+                        (setter.x_m, setter.y_m),
+                        self.geom.half_width_m,
+                    );
+                    let geom = crate::tactics::compute_ball_screen_geometry(
+                        (cutter.x_m, cutter.y_m),
+                        (setter.x_m, setter.y_m),
+                        setter.facing_rad,
+                        (defender.x_m, defender.y_m),
+                        rim_xy,
+                        rub_sign,
+                    );
+                    // Pure L1 geometry & kinematics: only penalize on rising-edge contact when
+                    // the defender is not already cleanly on the rim-side bypass zone and has
+                    // positive normal approach velocity into the screen body.
+                    let attack_dir = if rim_xy.0 >= 0.0 { 1.0 } else { -1.0 };
+                    let def_rim_side_bypass = (defender.x_m - setter.x_m) * attack_dir >= 0.35;
+                    let to_scr_x = setter.x_m - defender.x_m;
+                    let to_scr_y = setter.y_m - defender.y_m;
+                    let to_scr_d = libm::hypot(to_scr_x, to_scr_y).max(1.0e-4);
+                    let approach_speed =
+                        (defender.vx_m_s * to_scr_x + defender.vy_m_s * to_scr_y) / to_scr_d;
+                    if !def_rim_side_bypass
+                        && approach_speed > 0.15
+                        && geom.angle_quality >= 0.45
+                    {
+                        let rec = (2.0 + (2.0 * geom.angle_quality).round()).clamp(2.0, 4.0) as u8;
+                        ball_contact_recovery = Some((defense[d], rec));
+                    }
+                }
+            }
+        }
+        if let Some((def_r, rec)) = ball_contact_recovery {
+            if def_r != ROSTER_IDX_NONE {
+                let dp = &mut self.state.players[usize::from(def_r)];
+                if dp.contact_recovery_ticks == 0 {
+                    dp.contact_recovery_ticks = rec;
+                }
             }
         }
         self.state.screen_ready_ticks[off] = if ball_ready {

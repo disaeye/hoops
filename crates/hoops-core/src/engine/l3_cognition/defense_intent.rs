@@ -908,13 +908,37 @@ impl SimulationEngine {
                 push(DefensiveIntent::ChaseRebound, chase_score);
             }
             DefenseTacticalSituation::OnBallScreenEngaged { partner_slot } => {
+                let handler_3pt = self
+                    .offense_handler_slot(off_idx)
+                    .and_then(|hs| {
+                        let hr = self.state.team_states[off_idx].active_lineup_slots[hs];
+                        (hr != ROSTER_IDX_NONE).then(|| {
+                            let rank = (hr as usize).saturating_sub(off_idx * 15);
+                            self.teams[off_idx]
+                                .players
+                                .get(rank)
+                                .map_or(75.0, |pl| f64::from(pl.attributes[AttrIdx::ThreePoint]))
+                        })
+                    })
+                    .unwrap_or(75.0);
+                let shooter_threat = ((handler_3pt - 72.0) / 18.0).clamp(-1.0, 1.0);
+                let over_bias = if shooter_threat >= 0.0 {
+                    0.20 * shooter_threat
+                } else {
+                    0.16 * shooter_threat
+                };
+                let under_bias = if shooter_threat < 0.0 {
+                    -0.26 * shooter_threat
+                } else {
+                    -0.18 * shooter_threat
+                };
                 push(
                     DefensiveIntent::FightOverScreen,
-                    0.55 + 0.30 * screen_nav + 0.15 * perim,
+                    0.55 + 0.30 * screen_nav + 0.15 * perim + over_bias,
                 );
                 push(
                     DefensiveIntent::GoUnderScreen,
-                    0.50 + 0.20 * help_iq + 0.10 * inter,
+                    0.50 + 0.20 * help_iq + 0.10 * inter + under_bias,
                 );
                 push(
                     DefensiveIntent::CallSwitch { partner_slot },

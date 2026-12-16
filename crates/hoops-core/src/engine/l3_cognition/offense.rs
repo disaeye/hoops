@@ -14,7 +14,9 @@ use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::rules::{compute_shot_clock_reset, set_clocks_exact_ds, ShotClockScenario};
 use crate::tactics::{
     evaluate_drive_arrival_advantage, evaluate_pump_fake_duel, evaluate_shot_window_at_release,
-    legal_actions_for_holder, observe_pnr_coverage, pump_fake_is_legal,
+    choose_screen_rub_sign, compute_ball_screen_geometry, evaluate_pnr_2v2_read,
+    legal_actions_for_holder, observe_pnr_coverage, pump_fake_is_legal, ObservedPnrCoverage,
+    Pnr2v2Read, PublicPnrPlayer,
     DuelPlayerKinematics,
     CandidateAction, EpvEvaluator,
 };
@@ -84,6 +86,9 @@ struct HandlerDiagnosticSnapshot<'a> {
     contest_at_release_cm: u16,
     shot_window_clear: bool,
     defender_closeout_overshoot: bool,
+    observed_pnr_coverage: ObservedPnrCoverage,
+    pnr_screen_angle_quality: f64,
+    pnr_roller_advantage_cm: i16,
     pump_fake_active: bool,
     switch_iso_active: bool,
     mode: &'static str,
@@ -139,6 +144,9 @@ impl SimulationEngine {
                 contest_at_release_cm: snap.contest_at_release_cm,
                 shot_window_clear: snap.shot_window_clear,
                 defender_closeout_overshoot: snap.defender_closeout_overshoot,
+                observed_pnr_coverage: snap.observed_pnr_coverage.as_str().to_owned(),
+                pnr_screen_angle_quality: (snap.pnr_screen_angle_quality * 1000.0).round() / 1000.0,
+                pnr_roller_advantage_cm: snap.pnr_roller_advantage_cm,
             },
             opportunity: crate::engine::DiagnosticOpportunityStage {
                 mode: snap.mode.to_owned(),
@@ -444,6 +452,117 @@ impl SimulationEngine {
             shot_window.defender_closeout_overshoot || best_drive_adv.defender_overshoot_risk;
         let c_geom = (base_primary_c + rim_help).clamp(0.0, 1.0);
 
+        // Phase 3: Detect active ball screener & evaluate 2v2 PnR read strictly from public state.
+        let screener = if in_backcourt_phase {
+            None
+        } else {
+            let obs_screener = self.screen_observations.iter().find_map(|obs| {
+                obs.and_then(|o| (o.on_ball && o.beneficiary == owner_r).then_some(o.screener))
+            });
+            let play_screener = if self.intent.play_status[off_idx].is_terminal() {
+                None
+            } else {
+                self.playbooks
+                    .iter()
+                    .find(|play| play.play_id == self.state.active_play_id[off_idx])
+                    .and_then(|play| {
+                        play.phases
+                            .get(usize::from(self.state.play_phase_idx[off_idx]))
+                    })
+                    .and_then(|phase| {
+                        phase
+                            .actions
+                            .iter()
+                            .position(|action| action.0 == 2 || action.0 == 3)
+                    })
+                    .and_then(|role| {
+                        self.state.slot_bindings[off_idx]
+                            .slot_for_role(role)
+                            .and_then(|pos| {
+                                self.state.team_states[off_idx].active_lineup_slots.get(pos)
+                            })
+                    })
+                    .copied()
+                    .filter(|&r| r != ROSTER_IDX_NONE && r != owner_r)
+            };
+            let planted_screener = self.state.team_states[off_idx]
+                .active_lineup_slots
+                .iter()
+                .copied()
+                .filter(|&r| r != ROSTER_IDX_NONE && r != owner_r)
+                .filter(|&r| {
+                    let sp = &self.state.players[usize::from(r)];
+                    sp.action_state == PlayerActionState::SetScreen
+                        && libm::hypot(sp.x_m - ox, sp.y_m - oy) <= 4.2
+                })
+                .min_by(|&a, &b| {
+                    let pa = &self.state.players[usize::from(a)];
+                    let pb = &self.state.players[usize::from(b)];
+                    libm::hypot(pa.x_m - ox, pa.y_m - oy)
+                        .total_cmp(&libm::hypot(pb.x_m - ox, pb.y_m - oy))
+                });
+            obs_screener.or(planted_screener).or(play_screener)
+        };
+        let pnr_read: Pnr2v2Read = if in_backcourt_phase {
+            Pnr2v2Read::default()
+        } else if let Some(scr_r) = screener {
+            let scr_rank = (scr_r as usize).saturating_sub(off_idx * 15);
+            if let Some(scr_snap) = self.teams[off_idx].players.get(scr_rank) {
+                let handler_pub = PublicPnrPlayer::from_state(
+                    owner_r,
+                    &self.state.players[usize::from(owner_r)],
+                    &self.teams[off_idx].players[rank],
+                );
+                let screener_pub = PublicPnrPlayer::from_state(
+                    scr_r,
+                    &self.state.players[usize::from(scr_r)],
+                    scr_snap,
+                );
+                let mut def_pubs: [Option<PublicPnrPlayer>; 5] = [None; 5];
+                for (dr, slot_pub) in self.state.team_states[def_idx]
+                    .active_lineup_slots
+                    .iter()
+                    .copied()
+                    .zip(def_pubs.iter_mut())
+                {
+                    if dr != ROSTER_IDX_NONE {
+                        let d_rank = (dr as usize).saturating_sub(def_idx * 15);
+                        if let Some(dsnap) = self.teams[def_idx].players.get(d_rank) {
+                            *slot_pub = Some(PublicPnrPlayer::from_state(
+                                dr,
+                                &self.state.players[usize::from(dr)],
+                                dsnap,
+                            ));
+                        }
+                    }
+                }
+                let screen_engaged_or_ready = self.state.screen_ready_ticks[off_idx] >= 1
+                    || self.state.play_screen_contact_ds[off_idx] >= 1
+                    || self.screen_used_this_tick
+                    || self.state.players[usize::from(scr_r)].action_state
+                        == PlayerActionState::SetScreen;
+                evaluate_pnr_2v2_read(
+                    &handler_pub,
+                    Some(&screener_pub),
+                    &def_pubs,
+                    &self.geom,
+                    attack_dir,
+                    dist_rim,
+                    self.geom.is_three_pointer(ox, oy, attack_dir),
+                    shot_window_clear,
+                    (shot_window.projected_c_geom + rim_help).clamp(0.0, 1.0),
+                    screen_engaged_or_ready,
+                )
+            } else {
+                Pnr2v2Read::default()
+            }
+        } else {
+            Pnr2v2Read::default()
+        };
+        let observed_pnr_coverage = pnr_read.observed_coverage;
+        let pnr_screen_angle_quality = pnr_read.screen_angle_quality;
+        let pnr_roller_advantage_cm = pnr_read.roller_advantage_cm;
+
         if let Some(pending) = self.state.ball.pending_release {
             assert_eq!(pending.shooter_roster_idx, owner_r);
             if self.state.players[usize::from(owner_r)]
@@ -550,6 +669,9 @@ impl SimulationEngine {
                             contest_at_release_cm,
                             shot_window_clear,
                             defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                             pump_fake_active: true,
                             switch_iso_active,
                             mode: "skipped",
@@ -588,6 +710,9 @@ impl SimulationEngine {
                     contest_at_release_cm,
                     shot_window_clear,
                     defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                     pump_fake_active: true,
                     switch_iso_active,
                     mode: "skipped",
@@ -634,6 +759,9 @@ impl SimulationEngine {
                     contest_at_release_cm,
                     shot_window_clear,
                     defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -671,47 +799,31 @@ impl SimulationEngine {
             .shot_clock_ds
             .unwrap_or(self.state.game_clock_ds.min(240));
         let is_buzzer_situation = self.state.game_clock_ds <= 25 || sc_ds <= 25;
-        let screener = if self.intent.play_status[off_idx].is_terminal() {
-            None
-        } else {
-            self.playbooks
-                .iter()
-                .find(|play| play.play_id == self.state.active_play_id[off_idx])
-                .and_then(|play| {
-                    play.phases
-                        .get(usize::from(self.state.play_phase_idx[off_idx]))
-                })
-                .and_then(|phase| {
-                    phase
-                        .actions
-                        .iter()
-                        .position(|action| action.0 == 2 || action.0 == 3)
-                })
-                .and_then(|role| {
-                    self.state.slot_bindings[off_idx]
-                        .slot_for_role(role)
-                        .and_then(|pos| {
-                            self.state.team_states[off_idx].active_lineup_slots.get(pos)
-                        })
-                })
-                .copied()
-                .filter(|&r| r != ROSTER_IDX_NONE && r != owner_r)
-        };
         let observed_coverage = if in_backcourt_phase {
             None
         } else {
-            screener.and_then(|r| {
-                let screen = &self.state.players[usize::from(r)];
-                let defenders = self.state.team_states[def_idx]
-                    .active_lineup_slots
-                    .map(|d| {
-                        self.state
-                            .players
-                            .get(usize::from(d))
-                            .map(|p| (p.x_m, p.y_m))
-                    });
-                observe_pnr_coverage((ox, oy), (screen.x_m, screen.y_m), &defenders, attack_dir)
-            })
+            pnr_read
+                .observed_coverage
+                .to_legacy_pnr_coverage()
+                .or_else(|| {
+                    screener.and_then(|r| {
+                        let screen = &self.state.players[usize::from(r)];
+                        let defenders = self.state.team_states[def_idx]
+                            .active_lineup_slots
+                            .map(|d| {
+                                self.state
+                                    .players
+                                    .get(usize::from(d))
+                                    .map(|p| (p.x_m, p.y_m))
+                            });
+                        observe_pnr_coverage(
+                            (ox, oy),
+                            (screen.x_m, screen.y_m),
+                            &defenders,
+                            attack_dir,
+                        )
+                    })
+                })
         };
 
         let hazard_ctx = HandlerHazardContext {
@@ -791,6 +903,9 @@ impl SimulationEngine {
                     contest_at_release_cm,
                     shot_window_clear,
                     defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -865,6 +980,9 @@ impl SimulationEngine {
                     contest_at_release_cm,
                     shot_window_clear,
                     defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -999,6 +1117,9 @@ impl SimulationEngine {
                             contest_at_release_cm,
                             shot_window_clear,
                             defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                             pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                             switch_iso_active,
                             mode: "skipped",
@@ -1155,6 +1276,9 @@ impl SimulationEngine {
                     contest_at_release_cm,
                     shot_window_clear,
                     defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -1285,6 +1409,7 @@ impl SimulationEngine {
                 clutch: endgame_wp,
                 handler_feet_ticks,
                 observed_coverage,
+                pnr_read,
                 follow_play_target,
                 switch_iso_drive_bonus,
                 switch_iso_shot_bonus,
@@ -1500,6 +1625,9 @@ impl SimulationEngine {
                         contest_at_release_cm,
                         shot_window_clear,
                         defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                         pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                         switch_iso_active,
                         mode: if endgame_wp { "endgame_wp" } else { "epv" },
@@ -1717,6 +1845,9 @@ impl SimulationEngine {
                 contest_at_release_cm,
                 shot_window_clear,
                 defender_closeout_overshoot,
+                    observed_pnr_coverage,
+                    pnr_screen_angle_quality,
+                    pnr_roller_advantage_cm,
                 pump_fake_active: chosen == CandidateAction::PumpFake || self.state.players[usize::from(owner_r)].pump_fake_ticks > 0,
                 switch_iso_active,
                 mode: if endgame_wp { "endgame_wp" } else { "epv" },
@@ -1859,16 +1990,22 @@ impl SimulationEngine {
             let sx = self.state.players[valid_scr_r as usize].x_m;
             let sy = self.state.players[valid_scr_r as usize].y_m;
             let scr_dist = libm::hypot(sx - ctx.ox, sy - ctx.oy);
-            let mut rub_sign = if (sy - ctx.oy).abs() > 0.15 {
-                (sy - ctx.oy).signum()
-            } else if sy >= 0.0 {
-                1.0
+            let rub_sign =
+                choose_screen_rub_sign((ctx.ox, ctx.oy), (sx, sy), self.geom.half_width_m);
+            let chase_xy = if ctx.nearest_def_r != ROSTER_IDX_NONE {
+                let dp = &self.state.players[usize::from(ctx.nearest_def_r)];
+                (dp.x_m, dp.y_m)
             } else {
-                -1.0
+                (ctx.ox + ctx.attack_dir * 1.1, ctx.oy)
             };
-            if self.geom.half_width_m - sy.abs() < 2.2 {
-                rub_sign = if sy >= 0.0 { -1.0 } else { 1.0 };
-            }
+            let scr_geom = compute_ball_screen_geometry(
+                (ctx.ox, ctx.oy),
+                (sx, sy),
+                self.state.players[valid_scr_r as usize].facing_rad,
+                chase_xy,
+                rim_xy,
+                rub_sign,
+            );
             let corridor_matches_rub = corridor == 2
                 || (corridor == 0 && rub_sign > 0.0)
                 || (corridor == 1 && rub_sign < 0.0);
@@ -1882,7 +2019,7 @@ impl SimulationEngine {
                         self.state.pnr_read_branch[ctx.off_idx] = 5;
                     }
                     if need_shoulder_rub {
-                        (sx + ctx.attack_dir * 0.65, sy + rub_sign * 0.78)
+                        scr_geom.shoulder_rub_xy
                     } else {
                         (rim_xy.0 - ctx.attack_dir * 1.35, ctx.oy * 0.65)
                     }
@@ -1898,7 +2035,7 @@ impl SimulationEngine {
                         self.state.pnr_read_branch[ctx.off_idx] = 1;
                     }
                     if need_shoulder_rub {
-                        (sx + ctx.attack_dir * 0.65, sy + rub_sign * 0.78)
+                        scr_geom.shoulder_rub_xy
                     } else {
                         (rim_xy.0 - ctx.attack_dir * 2.1, ctx.oy * 0.42)
                     }

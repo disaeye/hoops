@@ -1047,22 +1047,32 @@ impl SimulationEngine {
                             return OffenseKinematicTarget::new(cx, cy, None, spd, None);
                         }
                     } else if (screen_ready || screen_contact) && dist_scr < 5.5 {
-                        let s_sign = if s_xy.1 >= 0.0 { 1.0 } else { -1.0 };
-                        let mut rub_sign = if (s_xy.1 - py).abs() > 0.15 {
-                            (s_xy.1 - py).signum()
+                        let rub_sign = crate::tactics::choose_screen_rub_sign(
+                            (px, py),
+                            s_xy,
+                            self.geom.half_width_m,
+                        );
+                        let scr_r = self.state.team_states[off_idx].active_lineup_slots[b_scr_p];
+                        let scr_facing = if scr_r != ROSTER_IDX_NONE {
+                            self.state.players[usize::from(scr_r)].facing_rad
                         } else {
-                            s_sign
+                            0.0
                         };
-                        if self.geom.half_width_m - s_xy.1.abs() < 2.2 {
-                            rub_sign = if s_xy.1 >= 0.0 { -1.0 } else { 1.0 };
-                        }
+                        let scr_geom = crate::tactics::compute_ball_screen_geometry(
+                            (px, py),
+                            s_xy,
+                            scr_facing,
+                            handler_def_xy,
+                            rim_xy,
+                            rub_sign,
+                        );
                         let (raw_hx, raw_hy, spd) =
                             if (handler_def_xy.1 - py) * rub_sign > 0.35 && !screen_contact {
                                 // Reject screen when on-ball defender overplays screen side
                                 (px + attack_dir * 1.25, py - rub_sign * 1.15, 0.80)
                             } else {
-                                // Tight shoulder-rub tangent ~1.02m outside screener center
-                                (s_xy.0 + attack_dir * 0.65, s_xy.1 + rub_sign * 0.78, 0.88)
+                                // Tight shoulder-rub tangent matched to blocking normal
+                                (scr_geom.shoulder_rub_xy.0, scr_geom.shoulder_rub_xy.1, 0.88)
                             };
                         let (mut cx, cy) = bounds.clamp(raw_hx, raw_hy);
                         cx = if attack_dir > 0.0 {
@@ -1212,12 +1222,26 @@ impl SimulationEngine {
                 } else {
                     -1.0
                 };
-                let mut sx = sdef_xy.0 - (dx_h / dn) * 0.18;
-                let mut sy = sdef_xy.1 + hip_side * 0.58;
-                if let Some(angle) = screen_angle_rad.filter(|angle| angle.abs() > 1.0e-9) {
-                    sx = sdef_xy.0 - (dx_h / dn) * 0.35 + 0.62 * libm::cos(angle);
-                    sy = sdef_xy.1 + 0.62 * libm::sin(angle);
-                }
+                let (mut sx, mut sy) = if let Some(angle) =
+                    screen_angle_rad.filter(|angle| angle.abs() > 1.0e-9)
+                {
+                    (
+                        sdef_xy.0 - (dx_h / dn) * 0.35 + 0.62 * libm::cos(angle),
+                        sdef_xy.1 + 0.62 * libm::sin(angle),
+                    )
+                } else if target_pos == handler_pos_idx {
+                    let g = crate::tactics::compute_ball_screen_geometry(
+                        target_xy,
+                        (px, py),
+                        pr.facing_rad,
+                        sdef_xy,
+                        rim_xy,
+                        hip_side,
+                    );
+                    g.anchor_xy
+                } else {
+                    (sdef_xy.0 - (dx_h / dn) * 0.18, sdef_xy.1 + hip_side * 0.58)
+                };
 
                 let is_second_stagger = (0..role_idx).any(|prev| {
                     graph_screen_roles[..graph_screen_role_count].iter().any(
@@ -1319,32 +1343,79 @@ impl SimulationEngine {
                         Self::push_outside_radius(cx, cy, handler_xy.0, handler_xy.1, 2.0);
                     return OffenseKinematicTarget::new(rx, ry, None, 0.80 * tempo, None);
                 }
-                // 顺下 / 短顺下 / 外弹落位均与持球人保持 2.0 m 以上
-                if matches!(
-                    observed_pnr_cov,
-                    Some(PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover)
-                ) {
-                    let (cx, cy) = bounds.clamp(rim_xy.0 - attack_dir * 4.4, 0.0);
-                    let (rx, ry) =
-                        Self::push_outside_radius(cx, cy, handler_xy.0, handler_xy.1, 2.0);
-                    OffenseKinematicTarget::new(rx, ry, None, 0.78 * tempo, None)
-                } else if snap.attributes[AttrIdx::ThreePoint] >= 80
-                    && snap.tendencies.pnr_roll_vs_pop < 0.45
-                    && (paint_occupied || observed_pnr_cov == Some(PnrCoverageKind::Drop))
-                {
-                    let pop_y = if py >= 0.0 { 3.4 } else { -3.4 };
-                    let (cx, cy) = bounds.clamp(rim_xy.0 - attack_dir * 7.5, pop_y);
-                    let (rx, ry) =
-                        Self::push_outside_radius(cx, cy, handler_xy.0, handler_xy.1, 2.0);
-                    OffenseKinematicTarget::new(rx, ry, None, 0.70 * tempo, None)
-                } else {
-                    // 顺下落在持球人驱动车道的另一侧
-                    let roll_y = if handler_xy.1 >= 0.0 { -2.05 } else { 2.05 };
-                    let (cx, cy) = bounds.clamp(rim_xy.0 - attack_dir * 1.65, roll_y);
-                    let (rx, ry) =
-                        Self::push_outside_radius(cx, cy, handler_xy.0, handler_xy.1, 2.0);
-                    OffenseKinematicTarget::new(rx, ry, None, 0.84 * tempo, None)
+                // 顺下 / 短顺下 / 外弹 / 换防卡位：完全基于公开球场观测与自身公开射程
+                let def_idx = 1 - off_idx;
+                let handler_r = self.state.team_states[off_idx].active_lineup_slots[handler_pos_idx];
+                let mut pub_defs: [Option<crate::tactics::PublicPnrPlayer>; 5] = [None; 5];
+                let mut nearest_def_h_cm = snap.physical.height_cm;
+                let mut nearest_def_d = f64::INFINITY;
+                for i in 0..5 {
+                    let dr = self.state.team_states[def_idx].active_lineup_slots[i];
+                    if dr != ROSTER_IDX_NONE && def_active[i] {
+                        let d_rank = (dr as usize).saturating_sub(def_idx * 15);
+                        if let Some(dsnap) = self.teams[def_idx].players.get(d_rank) {
+                            let dp = &self.state.players[usize::from(dr)];
+                            pub_defs[i] =
+                                Some(crate::tactics::PublicPnrPlayer::from_state(dr, dp, dsnap));
+                            let d = libm::hypot(dp.x_m - px, dp.y_m - py);
+                            if d < nearest_def_d {
+                                nearest_def_d = d;
+                                nearest_def_h_cm = dsnap.physical.height_cm;
+                            }
+                        }
+                    }
                 }
+                let pub_cov = if handler_r != ROSTER_IDX_NONE {
+                    let h_rank = (handler_r as usize).saturating_sub(off_idx * 15);
+                    if let Some(hsnap) = self.teams[off_idx].players.get(h_rank) {
+                        let hp = &self.state.players[usize::from(handler_r)];
+                        let pub_h =
+                            crate::tactics::PublicPnrPlayer::from_state(handler_r, hp, hsnap);
+                        let pub_s = crate::tactics::PublicPnrPlayer::from_state(
+                            self.state.team_states[off_idx].active_lineup_slots[p_pos],
+                            pr,
+                            snap,
+                        );
+                        let (cov, _, _) = crate::tactics::observe_pnr_coverage_public(
+                            &pub_h, &pub_s, &pub_defs, rim_xy, attack_dir,
+                        );
+                        cov
+                    } else {
+                        crate::tactics::ObservedPnrCoverage::None
+                    }
+                } else {
+                    crate::tactics::ObservedPnrCoverage::None
+                };
+                let eff_cov = if pub_cov.is_active() {
+                    pub_cov
+                } else {
+                    match observed_pnr_cov {
+                        Some(PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover) => {
+                            crate::tactics::ObservedPnrCoverage::HedgeOrBlitz
+                        }
+                        Some(PnrCoverageKind::Switch) => {
+                            crate::tactics::ObservedPnrCoverage::Switch
+                        }
+                        Some(PnrCoverageKind::Drop) => crate::tactics::ObservedPnrCoverage::Drop,
+                        _ => crate::tactics::ObservedPnrCoverage::None,
+                    }
+                };
+                let (_, (raw_rx, raw_ry), roll_spd) =
+                    crate::tactics::compute_screener_release_target(
+                        eff_cov,
+                        (px, py),
+                        handler_xy,
+                        rim_xy,
+                        attack_dir,
+                        snap.attributes[AttrIdx::ThreePoint],
+                        snap.tendencies.pnr_roll_vs_pop,
+                        paint_occupied,
+                        snap.physical.height_cm - nearest_def_h_cm,
+                    );
+                let (cx, cy) = bounds.clamp(raw_rx, raw_ry);
+                let (rx, ry) =
+                    Self::push_outside_radius(cx, cy, handler_xy.0, handler_xy.1, 2.0);
+                OffenseKinematicTarget::new(rx, ry, None, roll_spd * tempo, None)
             }
             // Off-ball Cut / Curl / Flare
             4 => {
