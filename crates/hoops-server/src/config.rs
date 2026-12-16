@@ -24,12 +24,12 @@ pub const LIVE_SYSTEM_CMD_RESERVE_BYTES: usize = 20 * 1024;
 pub const LIVE_EVENT_LOG_BUF_BYTES: usize = 320 * 1024;
 pub const LIVE_EVENT_LOG_MAX_COUNT: usize = 8_192;
 
-pub const WS_QUEUE_MAX_MSGS: usize = 80;
-pub const WS_QUEUE_MAX_BYTES: usize = 256 * 1024;
-pub const WS_HWM_MSGS: usize = 15;
-pub const WS_HWM_BYTES: usize = 128 * 1024;
-pub const WS_LWM_MSGS: usize = 4;
-pub const WS_LWM_BYTES: usize = 32 * 1024;
+pub const WS_QUEUE_MAX_MSGS: usize = 4_096;
+pub const WS_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const WS_HWM_MSGS: usize = 1_024;
+pub const WS_HWM_BYTES: usize = 1024 * 1024;
+pub const WS_LWM_MSGS: usize = 256;
+pub const WS_LWM_BYTES: usize = 256 * 1024;
 pub const WS_STALL_TIMEOUT_MS: u64 = 5_000;
 pub const CLOSE_FRAME_WRITE_TIMEOUT_MS: u64 = 500;
 

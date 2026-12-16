@@ -27,7 +27,7 @@ const DEFENSE_NAMES_ZH = {
 };
 const MODE_NAMES_ZH = { live: '实时直播', batch_full_trace: '完整录像', batch_fast: '极速统计' };
 const LIFECYCLE_ZH = { running: '进行中', finished: '已完成', aborted: '已中止' };
-const LIVE_FRAME_LIMIT = 6000;
+const LIVE_FRAME_LIMIT = 40000;
 const ARCHIVE_WINDOW = 1800;
 const ARCHIVE_PREFETCH_TICKS = 30;
 const playbackEffects = new PlaybackEffects();
@@ -148,8 +148,6 @@ async function refreshHealth() {
 
 function updateLaunchFields() {
   const live = $('cfg-mode').value === 'live';
-  $('cfg-pace-field').hidden = !live;
-  $('cfg-pace').disabled = !live;
   $('cfg-max-ticks-field').hidden = live;
   $('cfg-max-ticks').disabled = live;
   for (const id of ['cfg-home', 'cfg-away']) {
@@ -1195,14 +1193,12 @@ async function refreshSimDetails(selection, first = false) {
     }
     if (sim.lifecycle === 'finished' && sim.kind !== 'batch_fast' && sim.published_artifact_uri && !state.archived) {
       const tick = state.frames[Math.floor(state.playhead)]?.tick ?? 0;
-      const following = state.liveFollow;
+      const wasPaused = state.paused;
       closeWs();
       state.activeChallenge = null;
-      state.paused = true;
       state.archiveEnd = sim.last_tick;
-      let archiveTick = 0;
-      if (sim.kind === 'live' && !first) archiveTick = following ? sim.last_tick : tick;
-      const loaded = await seekArchive(archiveTick, true);
+      const archiveTick = (sim.kind === 'live' && !first) ? tick : 0;
+      const loaded = await seekArchive(archiveTick, wasPaused || first || archiveTick >= sim.last_tick);
       if (signal.aborted) return;
       if (loaded) setConnStatus('录像已载入');
       void refreshSimList();
@@ -1430,7 +1426,7 @@ $('launch-form').onsubmit = async (event) => {
   const body = {
     mode, rule_id: $('cfg-rule').value, home_team_id: $('cfg-home').value,
     away_team_id: $('cfg-away').value, seed: $('cfg-seed').valueAsNumber,
-    ...(mode === 'live' ? { pace_multiplier: Number($('cfg-pace').value) } : { max_ticks: $('cfg-max-ticks').valueAsNumber }),
+    ...(mode === 'live' ? { pace_multiplier: 1 } : { max_ticks: $('cfg-max-ticks').valueAsNumber }),
     ...(homeModelId ? { home_decision: { model_profile_id: homeModelId, kinds: teamKinds } } : {}),
     ...(awayModelId ? { away_decision: { model_profile_id: awayModelId, kinds: teamKinds } } : {}),
     ...(refereeModelId && refereeEnabled ? { referee_decision: { model_profile_id: refereeModelId } } : {}),
