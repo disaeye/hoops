@@ -826,6 +826,30 @@ impl SimulationEngine {
     ) -> usize {
         let lineup = &self.state.team_states[team].active_lineup_slots;
         let eligible = |slot: usize| Some(slot) != excluded && lineup[slot] != ROSTER_IDX_NONE;
+        let opp_idx = 1 - team;
+        let on_court_snaps: [Option<&CompiledPlayerSnapshot>; 5] = core::array::from_fn(|slot| {
+            let r = lineup[slot];
+            if r == ROSTER_IDX_NONE {
+                None
+            } else {
+                self.teams[team].players.get(usize::from(r) % 15)
+            }
+        });
+        let clutch_read = crate::tactics::evaluate_clutch_hierarchy(
+            self.state.quarter,
+            self.state.game_clock_ds,
+            self.state.team_states[team].score_on_court,
+            self.state.team_states[opp_idx].score_on_court,
+            &on_court_snaps,
+        );
+        if clutch_read.clutch_hierarchy_active {
+            if let Some(closer_slot) = clutch_read.primary_closer_slot {
+                let slot = usize::from(closer_slot);
+                if eligible(slot) {
+                    return slot;
+                }
+            }
+        }
         for &rank in self.teams[team].tactics.primary_handlers.as_slice() {
             let roster_idx = team * 15 + usize::from(rank);
             if let Some(slot) =

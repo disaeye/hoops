@@ -874,6 +874,19 @@ impl SimulationEngine {
         let off_idx = 1 - def_idx;
         let matchups = self.state.defense_plans[def_idx].matchups();
         let assigned_off_slot = matchups[def_slot].min(4);
+        let def_id = self
+            .defenses
+            .get(&self.state.defense_plans[def_idx].gameplan_id())
+            .map_or_else(
+                crate::tactics::DefensiveIdentityModulation::default,
+                |gp| {
+                    crate::tactics::evaluate_defensive_identity_modulation(
+                        gp.base_scheme,
+                        gp.help_shrink_level,
+                        gp.switch_max_height_diff_cm,
+                    )
+                },
+            );
 
         let perim = attr_norm(attrs, AttrIdx::PerimeterDefense);
         let inter = attr_norm(attrs, AttrIdx::InteriorDefense);
@@ -934,23 +947,43 @@ impl SimulationEngine {
                 };
                 push(
                     DefensiveIntent::FightOverScreen,
-                    0.55 + 0.30 * screen_nav + 0.15 * perim + over_bias,
+                    0.55
+                        + 0.30 * screen_nav
+                        + 0.15 * perim
+                        + over_bias
+                        + 0.40 * def_id.tight_perimeter_bias,
                 );
                 push(
                     DefensiveIntent::GoUnderScreen,
-                    0.50 + 0.20 * help_iq + 0.10 * inter + under_bias,
+                    0.50
+                        + 0.20 * help_iq
+                        + 0.10 * inter
+                        + under_bias
+                        + def_id.drop_contain_bias,
                 );
+                let partner_r =
+                    self.state.team_states[def_idx].active_lineup_slots[usize::from(partner_slot).min(4)];
+                let protect = self.state.defense_plans[def_idx].protect_targets();
+                let switch_protected = protect.as_slice().contains(&roster_idx)
+                    || (partner_r != ROSTER_IDX_NONE && protect.as_slice().contains(&partner_r));
+                let eff_switch_bias = if switch_protected {
+                    -0.12
+                } else if self.state.play_screen_contact_ds[off_idx] >= 2 {
+                    def_id.switch_bias
+                } else {
+                    0.35 * def_id.switch_bias
+                };
                 push(
                     DefensiveIntent::CallSwitch { partner_slot },
-                    0.52 + 0.25 * help_iq + 0.15 * perim,
+                    0.52 + 0.25 * help_iq + 0.15 * perim + eff_switch_bias,
                 );
                 push(
                     DefensiveIntent::HedgeAndRecover,
-                    0.48 + 0.25 * hustle + 0.15 * screen_nav,
+                    0.48 + 0.25 * hustle + 0.15 * screen_nav + 0.65 * def_id.blitz_hedge_bias,
                 );
                 push(
                     DefensiveIntent::BlitzTrap,
-                    0.40 + 0.25 * steal + 0.20 * hustle,
+                    0.40 + 0.25 * steal + 0.20 * hustle + def_id.blitz_hedge_bias,
                 );
             }
             DefenseTacticalSituation::OnBall {
@@ -962,11 +995,11 @@ impl SimulationEngine {
 
                 push(
                     DefensiveIntent::TightPressure,
-                    0.55 + 0.30 * perim + 0.15 * steal,
+                    0.55 + 0.30 * perim + 0.15 * steal + def_id.tight_perimeter_bias,
                 );
                 push(
                     DefensiveIntent::SagContain,
-                    0.52 + 0.25 * help_iq + 0.15 * inter,
+                    0.52 + 0.25 * help_iq + 0.15 * inter + 0.45 * def_id.drop_contain_bias,
                 );
                 if shooter_threatening {
                     push(
@@ -981,7 +1014,7 @@ impl SimulationEngine {
                 if near_sideline || late_clock {
                     push(
                         DefensiveIntent::BlitzTrap,
-                        0.50 + 0.25 * steal + 0.20 * hustle,
+                        0.50 + 0.25 * steal + 0.20 * hustle + 0.60 * def_id.blitz_hedge_bias,
                     );
                 }
             }
@@ -992,15 +1025,19 @@ impl SimulationEngine {
             } => {
                 push(
                     DefensiveIntent::StayHome,
-                    0.54 + 0.20 * perim + 0.15 * help_iq,
+                    0.54 + 0.20 * perim + 0.15 * help_iq + def_id.tight_perimeter_bias,
                 );
                 push(
                     DefensiveIntent::DenyPass,
-                    0.48 + 0.25 * steal + 0.20 * hustle + if weak_side { -0.08 } else { 0.10 },
+                    0.48
+                        + 0.25 * steal
+                        + 0.20 * hustle
+                        + if weak_side { -0.08 } else { 0.10 }
+                        + 0.60 * def_id.tight_perimeter_bias,
                 );
                 push(
                     DefensiveIntent::StuntAndRecover,
-                    0.50 + 0.25 * help_iq + 0.15 * hustle,
+                    0.50 + 0.25 * help_iq + 0.15 * hustle + 0.50 * def_id.help_rotate_bias,
                 );
                 if weak_side {
                     let target_slot = help_target_slot.unwrap_or_else(|| {
@@ -1032,7 +1069,11 @@ impl SimulationEngine {
                     let base = if handler_attacking { 0.62 } else { 0.48 };
                     push(
                         DefensiveIntent::HelpRotate { target_slot },
-                        base + 0.25 * help_iq + 0.15 * inter + paint_penalty,
+                        base
+                            + 0.25 * help_iq
+                            + 0.15 * inter
+                            + paint_penalty
+                            + def_id.help_rotate_bias,
                     );
                 }
                 if let Some(target_slot) = closeout_target_slot {

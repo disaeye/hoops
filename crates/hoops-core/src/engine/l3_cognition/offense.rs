@@ -14,10 +14,12 @@ use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::rules::{compute_shot_clock_reset, set_clocks_exact_ds, ShotClockScenario};
 use crate::tactics::{
     choose_screen_rub_sign, compute_ball_screen_geometry, evaluate_advantage_3v3_read,
-    evaluate_drive_arrival_advantage, evaluate_pnr_2v2_read, evaluate_pump_fake_duel,
-    evaluate_shot_window_at_release, legal_actions_for_holder, observe_pnr_coverage,
-    pump_fake_is_legal, Advantage3v3Read, CandidateAction, DuelPlayerKinematics, EpvEvaluator,
-    ObservedPnrCoverage, Pnr2v2Read, Public3v3Player, PublicPnrPlayer,
+    evaluate_clutch_hierarchy, evaluate_drive_arrival_advantage, evaluate_offensive_identity,
+    evaluate_pnr_2v2_read, evaluate_pump_fake_duel, evaluate_shot_window_at_release,
+    legal_actions_for_holder, observe_pnr_coverage, pump_fake_is_legal, Advantage3v3Read,
+    CandidateAction, ClutchHierarchyRead, DuelPlayerKinematics, EpvEvaluator,
+    ObservedPnrCoverage, OffensiveIdentityModulation, Pnr2v2Read, Public3v3Player, PublicPnrPlayer,
+    TeamIdentityProfile,
 };
 use crate::{config_ir::*, enums::*, events::*, state::*};
 
@@ -91,6 +93,8 @@ struct HandlerDiagnosticSnapshot<'a> {
     help_pull_count: u8,
     advantage_pass_target_open_cm: u16,
     extra_pass_window: bool,
+    team_identity_profile: TeamIdentityProfile,
+    clutch_hierarchy_active: bool,
     pump_fake_active: bool,
     switch_iso_active: bool,
     mode: &'static str,
@@ -105,6 +109,34 @@ struct HandlerDiagnosticSnapshot<'a> {
 }
 
 impl SimulationEngine {
+    pub(in crate::engine) fn evaluate_own_offensive_identity_and_clutch(
+        &self,
+        off_idx: usize,
+    ) -> (OffensiveIdentityModulation, ClutchHierarchyRead) {
+        let on_court: [Option<&CompiledPlayerSnapshot>; 5] = core::array::from_fn(|pos| {
+            let r = self.state.team_states[off_idx].active_lineup_slots[pos];
+            if r == ROSTER_IDX_NONE {
+                None
+            } else {
+                let rank = usize::from(r).saturating_sub(off_idx * 15);
+                self.teams[off_idx].players.get(rank)
+            }
+        });
+        let team_identity = evaluate_offensive_identity(
+            &self.teams[off_idx].tactics,
+            self.state.active_pace[off_idx],
+            &on_court,
+        );
+        let clutch_read = evaluate_clutch_hierarchy(
+            self.state.quarter,
+            self.state.game_clock_ds,
+            self.state.team_states[off_idx].score_on_court,
+            self.state.team_states[1 - off_idx].score_on_court,
+            &on_court,
+        );
+        (team_identity, clutch_read)
+    }
+
     fn record_handler_diagnostic(&mut self, snap: HandlerDiagnosticSnapshot<'_>) {
         let Some(max_candidates) = self
             .diagnostic_probe
@@ -152,6 +184,8 @@ impl SimulationEngine {
                 help_pull_count: snap.help_pull_count,
                 advantage_pass_target_open_cm: snap.advantage_pass_target_open_cm,
                 extra_pass_window: snap.extra_pass_window,
+                team_identity_profile: snap.team_identity_profile.as_str().to_owned(),
+                clutch_hierarchy_active: snap.clutch_hierarchy_active,
             },
             opportunity: crate::engine::DiagnosticOpportunityStage {
                 mode: snap.mode.to_owned(),
@@ -638,6 +672,9 @@ impl SimulationEngine {
         let help_pull_count = adv_3v3.help_pull_count;
         let advantage_pass_target_open_cm = adv_3v3.advantage_pass_target_open_cm;
         let extra_pass_window = adv_3v3.extra_pass_window;
+        let (team_identity, clutch_read) = self.evaluate_own_offensive_identity_and_clutch(off_idx);
+        let team_identity_profile = team_identity.profile;
+        let clutch_hierarchy_active = clutch_read.clutch_hierarchy_active;
 
         if let Some(pending) = self.state.ball.pending_release {
             assert_eq!(pending.shooter_roster_idx, owner_r);
@@ -750,7 +787,9 @@ impl SimulationEngine {
                     pnr_roller_advantage_cm,
                     help_pull_count,
                     advantage_pass_target_open_cm,
-                    extra_pass_window,
+                            extra_pass_window,
+                            team_identity_profile,
+                            clutch_hierarchy_active,
                             pump_fake_active: true,
                             switch_iso_active,
                             mode: "skipped",
@@ -795,6 +834,8 @@ impl SimulationEngine {
                     help_pull_count,
                     advantage_pass_target_open_cm,
                     extra_pass_window,
+                    team_identity_profile,
+                    clutch_hierarchy_active,
                     pump_fake_active: true,
                     switch_iso_active,
                     mode: "skipped",
@@ -849,6 +890,8 @@ impl SimulationEngine {
                     help_pull_count,
                     advantage_pass_target_open_cm,
                     extra_pass_window,
+                    team_identity_profile,
+                    clutch_hierarchy_active,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -996,6 +1039,8 @@ impl SimulationEngine {
                     help_pull_count,
                     advantage_pass_target_open_cm,
                     extra_pass_window,
+                    team_identity_profile,
+                    clutch_hierarchy_active,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -1082,6 +1127,8 @@ impl SimulationEngine {
                     help_pull_count,
                     advantage_pass_target_open_cm,
                     extra_pass_window,
+                    team_identity_profile,
+                    clutch_hierarchy_active,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -1221,7 +1268,9 @@ impl SimulationEngine {
                     pnr_roller_advantage_cm,
                     help_pull_count,
                     advantage_pass_target_open_cm,
-                    extra_pass_window,
+                            extra_pass_window,
+                            team_identity_profile,
+                            clutch_hierarchy_active,
                             pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                             switch_iso_active,
                             mode: "skipped",
@@ -1384,6 +1433,8 @@ impl SimulationEngine {
                     help_pull_count,
                     advantage_pass_target_open_cm,
                     extra_pass_window,
+                    team_identity_profile,
+                    clutch_hierarchy_active,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -1516,6 +1567,8 @@ impl SimulationEngine {
                 observed_coverage,
                 pnr_read,
                 adv_3v3,
+                team_identity,
+                clutch_read,
                 follow_play_target,
                 switch_iso_drive_bonus,
                 switch_iso_shot_bonus,
@@ -1735,7 +1788,9 @@ impl SimulationEngine {
                     pnr_roller_advantage_cm,
                     help_pull_count,
                     advantage_pass_target_open_cm,
-                    extra_pass_window,
+                        extra_pass_window,
+                        team_identity_profile,
+                        clutch_hierarchy_active,
                         pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                         switch_iso_active,
                         mode: if endgame_wp { "endgame_wp" } else { "epv" },
@@ -1958,7 +2013,9 @@ impl SimulationEngine {
                     pnr_roller_advantage_cm,
                     help_pull_count,
                     advantage_pass_target_open_cm,
-                    extra_pass_window,
+                extra_pass_window,
+                team_identity_profile,
+                clutch_hierarchy_active,
                 pump_fake_active: chosen == CandidateAction::PumpFake || self.state.players[usize::from(owner_r)].pump_fake_ticks > 0,
                 switch_iso_active,
                 mode: if endgame_wp { "endgame_wp" } else { "epv" },

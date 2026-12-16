@@ -3,6 +3,7 @@
 use crate::engine::SimulationEngine;
 use crate::execution_hooks;
 use crate::intent_state::SELF_COACH_NONE;
+use crate::{OffBallIntent, PlayerIntent};
 use crate::model::{FollowPlayTarget, SUB_DS_UNITS};
 use crate::physics::pass;
 use crate::resolve::{
@@ -13,8 +14,9 @@ use crate::rotation::player_fatigue;
 use crate::rules::{compute_shot_clock_reset, is_team_in_bonus, ShotClockScenario};
 use crate::tactics::{
     evaluate_drive_arrival_advantage, evaluate_wp_hold, evaluate_wp_pass, evaluate_wp_shoot,
-    follow_play_late_penalty, Advantage3v3Read, CandidateAction, DuelPlayerKinematics,
-    EndgameWpContext, EpvEvaluator, EpvShotContext, Pnr2v2Read, PumpFakeDuelAssessment,
+    follow_play_late_penalty, is_high_post_hub_player, is_interior_post_player, Advantage3v3Read,
+    CandidateAction, ClutchHierarchyRead, DuelPlayerKinematics, EndgameWpContext, EpvEvaluator,
+    EpvShotContext, OffensiveIdentityModulation, Pnr2v2Read, PumpFakeDuelAssessment,
     ShotWindowAssessment, WpPassInput,
 };
 use crate::{config_ir::*, enums::*, state::*};
@@ -93,6 +95,8 @@ pub(super) struct HandlerEpvScoreContext<'a> {
     pub(super) observed_coverage: Option<PnrCoverageKind>,
     pub(super) pnr_read: Pnr2v2Read,
     pub(super) adv_3v3: Advantage3v3Read,
+    pub(super) team_identity: OffensiveIdentityModulation,
+    pub(super) clutch_read: ClutchHierarchyRead,
     pub(super) follow_play_target: Option<FollowPlayTarget>,
     pub(super) switch_iso_drive_bonus: f64,
     pub(super) switch_iso_shot_bonus: f64,
@@ -943,7 +947,7 @@ impl SimulationEngine {
                 1.02
             }
         } else if ctx.sc_ds > 140 {
-            1.44 * pace_inv
+            1.44 * pace_inv * (1.0 + ctx.team_identity.early_clock_patience_delta).clamp(0.82, 1.18)
         } else if ctx.sc_ds > 85 {
             1.08 * pace_inv
         } else if ctx.sc_ds > 50 {
@@ -1151,6 +1155,33 @@ impl SimulationEngine {
                     } else {
                         ctx.switch_iso_shot_bonus
                     };
+                    let identity_shot_bias = if !ctx.in_backcourt_phase && !ctx.is_buzzer_situation {
+                        let three_mod = if ctx.is_three && shoot_c_geom < 0.30 {
+                            ctx.team_identity.perimeter_three_bias
+                        } else {
+                            0.0
+                        };
+                        let paint_mod = if !ctx.is_three && ctx.dist_rim <= 3.6 && shoot_c_geom < 0.42 {
+                            0.35 * ctx.team_identity.post_feed_bias
+                        } else {
+                            0.0
+                        };
+                        let clutch_mod = if ctx.clutch_read.clutch_hierarchy_active {
+                            let is_closer = ctx.clutch_read.primary_closer_slot == Some(ctx.owner_slot % 5);
+                            if is_closer && shoot_c_geom < 0.36 {
+                                (0.06 + 0.32 * ctx.clutch_read.closer_margin).clamp(0.06, 0.14)
+                            } else if !is_closer && ctx.sc_ds > 50 && shoot_c_geom >= 0.20 {
+                                -0.10
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        three_mod + paint_mod + clutch_mod
+                    } else {
+                        0.0
+                    };
                     base + urgent
                         + rim_bonus
                         + screen_open_bonus
@@ -1158,6 +1189,7 @@ impl SimulationEngine {
                         + early_discipline
                         + deep_three_discipline
                         + eff_switch_iso_shot
+                        + identity_shot_bias
                 }
                 CandidateAction::Pass { target_slot, .. } => {
                     let t_idx = ctx
@@ -1210,7 +1242,12 @@ impl SimulationEngine {
                             if (target_x - ctx.ox) * ctx.attack_dir > 3.0
                                 && ctx.handler_feet_ticks >= 4
                             {
-                                v += if in_transition { 0.12 } else { -0.05 };
+                                v += if in_transition {
+                                    (0.12 + 0.5 * ctx.team_identity.transition_push_bonus)
+                                        .clamp(0.02, 0.24)
+                                } else {
+                                    -0.05
+                                };
                             } else {
                                 v -= 0.85;
                             }
@@ -1226,7 +1263,8 @@ impl SimulationEngine {
                                 && (target_x - ctx.ox) * ctx.attack_dir > 3.5
                                 && target_c < 0.35
                             {
-                                v += 0.35;
+                                v += (0.35 + ctx.team_identity.transition_push_bonus)
+                                    .clamp(0.16, 0.56);
                             }
                             if let Some(ph) = active_phase {
                                 if ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted
@@ -1281,7 +1319,14 @@ impl SimulationEngine {
                                 0.0
                             };
                             v += legacy_roll_pass.max(pnr_pocket_pass);
-                            // Open off-ball cutter read (Pass&Cut, Backdoor, Curl, Flare)
+                            // Open off-ball cutter read (Pass&Cut, Backdoor, Curl, Flare) + Phase 5 motion/hub/post/clutch feeds
+                            let is_active_l3_cutter = target_r != ROSTER_IDX_NONE
+                                && matches!(
+                                    self.state.players[target_r as usize].decision_clock.active_intent,
+                                    PlayerIntent::OffBall(
+                                        OffBallIntent::CutToRim | OffBallIntent::BackdoorCut
+                                    )
+                                );
                             if target_r != ROSTER_IDX_NONE
                                 && matches!(
                                     self.state.players[target_r as usize].offball_cut_kind,
@@ -1289,7 +1334,34 @@ impl SimulationEngine {
                                 )
                                 && target_c < 0.34
                             {
-                                v += 0.36;
+                                v += 0.36 + ctx.team_identity.motion_cut_pass_bias;
+                            } else if !in_transition && is_active_l3_cutter && target_c < 0.34 {
+                                v += 0.12 + ctx.team_identity.motion_cut_pass_bias;
+                            }
+                            let is_clutch_closer_feed = ctx.clutch_read.clutch_hierarchy_active
+                                && ctx.sc_ds > 35
+                                && ctx.c_geom >= 0.18
+                                && ctx.clutch_read.primary_closer_slot == Some(target_pos as u8)
+                                && ctx.clutch_read.primary_closer_slot != Some(ctx.owner_slot % 5)
+                                && target_c < 0.36;
+                            if is_clutch_closer_feed {
+                                v += (0.14 + 0.40 * ctx.clutch_read.closer_margin)
+                                    .clamp(0.14, 0.28);
+                            }
+                            if !in_transition && target_r != ROSTER_IDX_NONE {
+                                let target_snap = ctx.off_team_eval[t_idx].1;
+                                if target_dist_rim <= 4.6
+                                    && target_c < 0.42
+                                    && is_interior_post_player(target_snap)
+                                {
+                                    v += ctx.team_identity.post_feed_bias;
+                                }
+                                if (3.2..=7.8).contains(&target_dist_rim)
+                                    && target_c < 0.38
+                                    && is_high_post_hub_player(target_snap)
+                                {
+                                    v += ctx.team_identity.hub_entry_bias;
+                                }
                             }
                             // Unproductive perimeter pass-chain damping: penalize lateral
                             // perimeter-to-perimeter passes that create neither an open look
@@ -1313,6 +1385,7 @@ impl SimulationEngine {
                             if !in_transition
                                 && !is_play_or_cut_pass
                                 && !is_advantage_3v3_pass
+                                && !is_clutch_closer_feed
                                 && ctx.dist_rim > 5.8
                                 && target_dist_rim > 5.8
                                 && target_c >= 0.22
@@ -1428,7 +1501,8 @@ impl SimulationEngine {
                                 dv += 0.22;
                             }
                             if in_transition && corridor <= 2 && ctx.dist_rim > 2.6 {
-                                dv += 0.26;
+                                dv += (0.26 + ctx.team_identity.transition_push_bonus)
+                                    .clamp(0.10, 0.48);
                             }
                             if is_post_handler && corridor <= 2 {
                                 dv += 0.25;
@@ -1520,10 +1594,21 @@ impl SimulationEngine {
                     } else {
                         ctx.switch_iso_drive_bonus
                     };
+                    let clutch_drive_boost = if ctx.clutch_read.clutch_hierarchy_active
+                        && !ctx.in_backcourt_phase
+                        && corridor <= 2
+                        && ctx.c_geom < 0.55
+                        && ctx.clutch_read.primary_closer_slot == Some(ctx.owner_slot % 5)
+                    {
+                        (0.08 + 0.30 * ctx.clutch_read.closer_margin).clamp(0.08, 0.18)
+                    } else {
+                        0.0
+                    };
                     dv + eff_switch_iso_drive
                         + paint_drive_boost
                         + closeout_drive_boost
                         + mismatch_screen_boost
+                        + clutch_drive_boost
                 }
                 CandidateAction::Pivot { .. } => {
                     ctx.epv_eval.epv_hold(0.004)

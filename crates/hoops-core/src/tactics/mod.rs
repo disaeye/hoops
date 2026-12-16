@@ -27,6 +27,14 @@ pub use advantage_3v3::{
     Public3v3Player, TeammateAdvantageRead,
 };
 
+pub mod team_identity_5v5;
+pub use team_identity_5v5::{
+    compute_closer_score, evaluate_clutch_hierarchy, evaluate_defensive_identity_modulation,
+    evaluate_offensive_identity, is_high_post_hub_player, is_interior_post_player,
+    ClutchHierarchyRead, DefensiveIdentityModulation, OffBallIdentityModulation,
+    OffensiveIdentityModulation, TeamIdentityProfile,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum CandidateAction {

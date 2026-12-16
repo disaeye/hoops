@@ -607,6 +607,37 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     }
 
     // P3: Stamina fatigue or garbage time
+    let is_clutch_close =
+        quarter >= 4 && game_clock_ds <= 3000 && score_diff.unsigned_abs() <= 8;
+    let derived_closing_ranks: Option<[u8; 5]> = defense_strategy
+        .and_then(|strategy| strategy.closing_lineup_ranks)
+        .or_else(|| {
+            if !is_clutch_close
+                || roster_len < 5
+                || defense_strategy.is_some_and(|s| !s.possession_platoons.is_empty())
+            {
+                return None;
+            }
+            // Default closing five: return the team's starting five (ranks 0..5)
+            // ordered by public clutch-closer score so top closers re-enter first.
+            let mut out = [0u8, 1, 2, 3, 4];
+            for i in 0..5 {
+                let mut best_j = i;
+                let mut best_score =
+                    crate::tactics::compute_closer_score(&team_snap.players[usize::from(out[i])]);
+                for (j, &rank_j) in out.iter().enumerate().skip(i + 1) {
+                    let sc = crate::tactics::compute_closer_score(
+                        &team_snap.players[usize::from(rank_j)],
+                    );
+                    if sc > best_score {
+                        best_score = sc;
+                        best_j = j;
+                    }
+                }
+                out.swap(i, best_j);
+            }
+            Some(out)
+        });
     let is_garbage = quarter >= 4
         && score_diff.unsigned_abs()
             >= (tunables.coach.garbage_time_abs_diff_and_clock_ds[0] as u32)
@@ -615,7 +646,15 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     let mut next_on_len = 0usize;
     for &r in &on_court_buf[..on_court_len] {
         let p = &players[r];
-        let fatigued = p.cumulative_stamina < tunables.coach.rotation_sub_out_stamina;
+        let rank = r.saturating_sub(team_offset);
+        let protect_clutch_closer = is_clutch_close
+            && derived_closing_ranks.is_some_and(|ranks| ranks.contains(&(rank as u8)));
+        let sub_out_floor = if protect_clutch_closer {
+            (tunables.coach.rotation_sub_out_stamina - 12.0).max(32.0)
+        } else {
+            tunables.coach.rotation_sub_out_stamina
+        };
+        let fatigued = p.cumulative_stamina < sub_out_floor;
         if (fatigued || is_garbage)
             && can_sub_out_voluntary(r, &used_in, &on_court_buf[..on_court_len], &used_out)
         {
@@ -643,23 +682,23 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     on_court_buf = next_on;
     on_court_len = next_on_len;
 
-    // P4: Rotation script window matching
-    let q_bit: u8 = if quarter <= 4 {
-        1u8 << (quarter - 1)
+    // P4: Late-game closing lineup takes sole precedence over `rotation_script`
+    // during the final 2 min (for configured closing five) or Q4/OT clutch close
+    // window (last 5 min, margin <= 8), preventing thrashing against bench stints.
+    let closing_window_active =
+        (quarter >= 4 && game_clock_ds <= 1200) || is_clutch_close;
+    let closing_stamina_floor = if is_clutch_close {
+        (tunables.coach.rotation_sub_in_stamina - 15.0).max(45.0)
     } else {
-        1u8 << 4
+        tunables.coach.rotation_sub_in_stamina
     };
-    let mut applied_stint_targets = [false; 15];
-    if let Some(stint) = team_snap.tactics.rotation_script.stints.iter().find(|s| {
-        (s.quarter_mask & q_bit) != 0
-            && game_clock_ds <= s.start_game_clock_ds
-            && game_clock_ds >= s.end_game_clock_ds
-    }) {
-        for &target_rank in &stint.target_lineup_ranks {
-            if (target_rank as usize) >= roster_len {
+    if let Some(closing_ranks) = derived_closing_ranks.filter(|_| closing_window_active) {
+        for target_rank in closing_ranks {
+            let rank = usize::from(target_rank);
+            if rank >= roster_len {
                 continue;
             }
-            let target_r = team_offset + (target_rank as usize);
+            let target_r = team_offset + rank;
             if players[target_r].on_court_slot.is_some()
                 || used_in[target_r]
                 || !is_player_eligible_for_sub_in(
@@ -668,39 +707,46 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
                     on_court_count,
                     false,
                 )
-                || players[target_r].cumulative_stamina < tunables.coach.rotation_sub_in_stamina
+                || players[target_r].cumulative_stamina < closing_stamina_floor
             {
                 continue;
             }
-            // Find a non-target voluntary player on court to sub out
             if let Some(out_pos) = on_court_buf[..on_court_len].iter().position(|&r| {
-                let rank = r - team_offset;
-                !stint.target_lineup_ranks.contains(&(rank as u8))
-                    && can_sub_out_voluntary(r, &used_in, &on_court_buf[..on_court_len], &used_out)
+                let out_rank = r.saturating_sub(team_offset);
+                !closing_ranks.contains(&(out_rank as u8))
+                    && can_sub_out_voluntary(
+                        r,
+                        &used_in,
+                        &on_court_buf[..on_court_len],
+                        &used_out,
+                    )
             }) {
                 let out_r = on_court_buf[out_pos];
                 on_court_buf[out_pos] = target_r;
                 used_in[target_r] = true;
                 used_out[out_r] = true;
-                subs.push(out_r as u8, target_r as u8, 4); // P4 = tier 4
-                applied_stint_targets[target_rank as usize] = true;
+                subs.push(out_r as u8, target_r as u8, 4);
             }
         }
-    }
-
-    // Late-game closing lineup: rank a configured closing five against the
-    // current lineup. This P4 block guarantees named closing players can enter
-    // before the P5 functional-quota repair.
-    if quarter >= 4 && game_clock_ds <= 1200 {
-        if let Some(closing_ranks) =
-            defense_strategy.and_then(|strategy| strategy.closing_lineup_ranks)
-        {
-            for target_rank in closing_ranks {
-                let rank = usize::from(target_rank);
-                let target_r = team_offset + rank;
+    } else {
+        // P4: Rotation script window matching (skipped when closing lineup owns P4)
+        let q_bit: u8 = if quarter <= 4 {
+            1u8 << (quarter - 1)
+        } else {
+            1u8 << 4
+        };
+        if let Some(stint) = team_snap.tactics.rotation_script.stints.iter().find(|s| {
+            (s.quarter_mask & q_bit) != 0
+                && game_clock_ds <= s.start_game_clock_ds
+                && game_clock_ds >= s.end_game_clock_ds
+        }) {
+            for &target_rank in &stint.target_lineup_ranks {
+                if (target_rank as usize) >= roster_len {
+                    continue;
+                }
+                let target_r = team_offset + (target_rank as usize);
                 if players[target_r].on_court_slot.is_some()
                     || used_in[target_r]
-                    || applied_stint_targets[rank]
                     || !is_player_eligible_for_sub_in(
                         &players[target_r],
                         ruleset,
@@ -711,9 +757,10 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
                 {
                     continue;
                 }
+                // Find a non-target voluntary player on court to sub out
                 if let Some(out_pos) = on_court_buf[..on_court_len].iter().position(|&r| {
-                    let out_rank = r.saturating_sub(team_offset);
-                    !closing_ranks.contains(&(out_rank as u8))
+                    let rank = r - team_offset;
+                    !stint.target_lineup_ranks.contains(&(rank as u8))
                         && can_sub_out_voluntary(
                             r,
                             &used_in,
@@ -725,7 +772,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
                     on_court_buf[out_pos] = target_r;
                     used_in[target_r] = true;
                     used_out[out_r] = true;
-                    subs.push(out_r as u8, target_r as u8, 4);
+                    subs.push(out_r as u8, target_r as u8, 4); // P4 = tier 4
                 }
             }
         }

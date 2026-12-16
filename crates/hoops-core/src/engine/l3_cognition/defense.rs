@@ -28,6 +28,10 @@ impl DefensePlaybooks {
             .iter()
             .position(|plan| plan.gameplan_id == *gameplan_id)
     }
+
+    pub(super) fn get(&self, gameplan_id: &GameplanId) -> Option<&CompiledDefenseGameplan> {
+        self.index_of(gameplan_id).map(|i| &self.0[i])
+    }
 }
 
 /// 单拍防守协调结果：字段只在防守模块内使用，对外只暴露场上可观测量

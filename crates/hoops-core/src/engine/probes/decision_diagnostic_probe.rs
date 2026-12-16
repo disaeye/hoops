@@ -68,6 +68,8 @@ pub struct DiagnosticPerceptionStage {
     pub help_pull_count: u8,
     pub advantage_pass_target_open_cm: u16,
     pub extra_pass_window: bool,
+    pub team_identity_profile: String,
+    pub clutch_hierarchy_active: bool,
 }
 
 /// One scored candidate action in Stage 2.

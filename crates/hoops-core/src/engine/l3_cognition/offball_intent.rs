@@ -352,6 +352,22 @@ impl SimulationEngine {
         };
         let attrs = &snap.attributes.0;
         let player = &self.state.players[r_usize];
+        let lineup = &self.state.team_states[off_idx].active_lineup_slots;
+        let on_court_snaps: [Option<&crate::config_ir::CompiledPlayerSnapshot>; 5] =
+            core::array::from_fn(|slot| {
+                let r = lineup[slot];
+                if r == ROSTER_IDX_NONE {
+                    None
+                } else {
+                    self.teams[off_idx].players.get(usize::from(r) % 15)
+                }
+            });
+        let team_identity = crate::tactics::evaluate_offensive_identity(
+            &self.teams[off_idx].tactics,
+            self.state.active_pace[off_idx],
+            &on_court_snaps,
+        );
+        let ob_id = team_identity.offball;
         let rim = self.geom.rim_xy(attack_dir);
         let dist_to_rim = libm::hypot(player.x_m - rim.0, player.y_m - rim.1);
 
@@ -382,12 +398,18 @@ impl SimulationEngine {
 
         if shot_in_flight {
             let prox_bonus = ((7.5 - dist_to_rim) / 7.5).clamp(0.0, 1.0) * 0.35;
-            let crash_score = 0.30 + 0.35 * oreb + 0.15 * hustle + 0.10 * strength + prox_bonus;
+            let crash_score = 0.30
+                + 0.35 * oreb
+                + 0.15 * hustle
+                + 0.10 * strength
+                + prox_bonus
+                + ob_id.crash_orb_delta;
             let back_score = 0.32
                 + 0.28 * top_speed
                 + 0.18 * perim_def
                 + 0.12 * hustle
-                + ((dist_to_rim - 4.0) / 6.0).clamp(0.0, 1.0) * 0.35;
+                + ((dist_to_rim - 4.0) / 6.0).clamp(0.0, 1.0) * 0.35
+                - ob_id.crash_orb_delta;
             push_action(OffBallIntent::CrashOffensiveGlass, crash_score);
             push_action(OffBallIntent::TransitionGetBack, back_score);
             return (buf, len);
@@ -407,10 +429,19 @@ impl SimulationEngine {
                 && dist_to_handler <= 3.2);
 
         if active_screen_for_actor {
-            let roll_score = 0.55 + 0.25 * dunk + 0.18 * layup + 0.12 * hands + 0.10 * top_speed;
+            let roll_score = 0.55
+                + 0.25 * dunk
+                + 0.18 * layup
+                + 0.12 * hands
+                + 0.10 * top_speed
+                + 0.5 * ob_id.dunker_space_delta;
             let short_roll_score =
                 0.48 + 0.25 * pass_vision + 0.18 * mid_range + 0.14 * close_touch + 0.10 * hands;
-            let pop_score = 0.50 + 0.35 * three_pt + 0.25 * catch_shoot + 0.08 * offball_mv;
+            let pop_score = 0.50
+                + 0.35 * three_pt
+                + 0.25 * catch_shoot
+                + 0.08 * offball_mv
+                + 0.5 * ob_id.perimeter_space_delta;
             push_action(OffBallIntent::RollToRim, roll_score);
             push_action(OffBallIntent::ShortRoll, short_roll_score);
             push_action(OffBallIntent::PopToPerimeter, pop_score);
@@ -434,7 +465,12 @@ impl SimulationEngine {
                         -0.06
                     }
                 });
-                let score = 0.42 + 0.34 * shooter_fit + 0.10 * offball_mv + prox + drive_bias;
+                let score = 0.42
+                    + 0.34 * shooter_fit
+                    + 0.10 * offball_mv
+                    + prox
+                    + drive_bias
+                    + ob_id.perimeter_space_delta;
                 push_action(OffBallIntent::SpaceToCorner { left }, score);
             }
         }
@@ -453,13 +489,23 @@ impl SimulationEngine {
                     -0.05
                 }
             });
-            let score = 0.40 + 0.30 * shooter_fit + 0.10 * offball_mv + prox + drive_bias;
+            let score = 0.40
+                + 0.30 * shooter_fit
+                + 0.10 * offball_mv
+                + prox
+                + drive_bias
+                + ob_id.perimeter_space_delta;
             push_action(OffBallIntent::SpaceToWing { left }, score);
         }
 
         let dunker_left = (player.y_m * attack_dir) >= 0.0;
-        let dunker_score =
-            0.36 + 0.25 * dunk + 0.20 * layup + 0.15 * close_touch + 0.12 * oreb - 0.22 * three_pt;
+        let dunker_score = 0.36
+            + 0.25 * dunk
+            + 0.20 * layup
+            + 0.15 * close_touch
+            + 0.12 * oreb
+            - 0.22 * three_pt
+            + ob_id.dunker_space_delta;
         push_action(
             OffBallIntent::SpaceToDunker { left: dunker_left },
             dunker_score,
@@ -494,8 +540,13 @@ impl SimulationEngine {
 
         if dist_to_rim > 2.4 && active_cutters < 2 {
             let open_paint = if paint_crowded { -0.15 } else { 0.14 };
-            let cut_score =
-                0.40 + 0.28 * offball_mv + 0.18 * layup + 0.14 * accel + 0.10 * dunk + open_paint;
+            let cut_score = 0.40
+                + 0.28 * offball_mv
+                + 0.18 * layup
+                + 0.14 * accel
+                + 0.10 * dunk
+                + open_paint
+                + ob_id.cut_activity_delta;
             push_action(OffBallIntent::CutToRim, cut_score);
         }
 
@@ -506,7 +557,8 @@ impl SimulationEngine {
                 + 0.18 * accel
                 + 0.12 * hands
                 + 0.10 * layup
-                + overplay_bonus;
+                + overplay_bonus
+                + ob_id.cut_activity_delta;
             push_action(OffBallIntent::BackdoorCut, backdoor_score);
         }
 

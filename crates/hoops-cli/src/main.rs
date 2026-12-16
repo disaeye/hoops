@@ -632,7 +632,7 @@ fn main() {
                     };
                     println!(
                         "tick={:04} poss={:03} Q{} sc={:?} {} (r={}, side={})
-  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m pre_catch_scan={} dt={}ms rel_def={}cm clear={} def_over={} pnr={} ang={:.2} roll={}cm help_pull={} adv_open={}cm extra_win={}
+  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m pre_catch_scan={} dt={}ms rel_def={}cm clear={} def_over={} pnr={} ang={:.2} roll={}cm help_pull={} adv_open={}cm extra_win={} team_prof={} clutch_hier={}
   [2 Opportunity] mode={} legal={} top=[{}]
   [3 Decision   ] window={} src={} chosen={:?} feet={} cadence={} next={}
   [4 Intent     ] play={}:p{}({}) state={} timer={} hold={} follow={} iso={} fake={} reason={} interrupt={:?}
@@ -663,6 +663,8 @@ fn main() {
                         rec.perception.help_pull_count,
                         rec.perception.advantage_pass_target_open_cm,
                         rec.perception.extra_pass_window,
+                        rec.perception.team_identity_profile,
+                        rec.perception.clutch_hierarchy_active,
                         rec.opportunity.mode,
                         rec.opportunity.legal_count,
                         top_str,
