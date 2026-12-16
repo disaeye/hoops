@@ -1,7 +1,8 @@
 use crate::model::SUB_DS_UNITS;
 use crate::physics::CourtGeometry;
 use crate::resolve::{
-    compute_pass_intercept_prob, compute_shot_probabilities, shot_form_at, weak_hand_finish,
+    compute_pass_intercept_prob, compute_shot_probabilities, shot_form_in_context,
+    weak_hand_finish,
     ShotEvalInputs, ShotOutcomeProbs,
 };
 use crate::{commands::*, config_ir::*, enums::*, state::*, tunables::*};
@@ -1449,7 +1450,9 @@ impl<'a> EpvEvaluator<'a> {
             .geom
             .is_three_pointer(ctx.x_m, ctx.y_m, self.attack_dir);
         let dist = self.geom.dist_to_rim(ctx.x_m, ctx.y_m, self.attack_dir);
-        let form = form_override.unwrap_or_else(|| shot_form_at(shooter, dist));
+        let form = form_override.unwrap_or_else(|| {
+            shot_form_in_context(shooter, dist, ctx.y_m, is_catch_and_shoot, false)
+        });
         ShotEvalInputs {
             form,
             weak_hand_finish: weak_hand_finish(
@@ -1475,6 +1478,7 @@ impl<'a> EpvEvaluator<'a> {
             fatigue_penalty: ctx.fatigue_pen,
             rhythm_score: ctx.rhythm,
             release_foul: false,
+            allow_release_block: true,
             imbalance_logit_pen,
         }
     }

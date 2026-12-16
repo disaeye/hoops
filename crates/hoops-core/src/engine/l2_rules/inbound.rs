@@ -528,7 +528,13 @@ impl SimulationEngine {
             let pg_inbounds = !self.geom.is_out_of_bounds(pg_x, pg_y);
             let pg_frontcourt_legal = !frontcourt_or_midcourt_inbound
                 || nba_l2m_frontcourt_inbound
-                || (pg_x * attack_dir > 0.35)
+                || (pg_x * attack_dir > 0.48
+                    && (pg_r == ROSTER_IDX_NONE
+                        || self.player_control_is_in_frontcourt(
+                            team_idx,
+                            pg_r,
+                            pg_x - attack_dir * 0.28,
+                        )))
                 || inb.inbound_5s_timer_ds >= 45;
             let ready_to_pass = if !inb.post_made_fg && !inb.post_made_last_ft {
                 inbounder_behind_line
@@ -611,14 +617,23 @@ impl SimulationEngine {
                     allow_rel
                 });
             if release {
+                let target_x = if frontcourt_or_midcourt_inbound && !nba_l2m_frontcourt_inbound {
+                    if attack_dir > 0.0 {
+                        pg_x.max(0.55)
+                    } else {
+                        pg_x.min(-0.55)
+                    }
+                } else {
+                    pg_x
+                };
                 if inb_r != ROSTER_IDX_NONE {
                     let ip = &mut self.state.players[inb_r as usize];
                     ip.action_state = PlayerActionState::Pass;
                     ip.action_timer_ds = 4;
-                    ip.facing_rad = libm::atan2(pg_y - inb_y, pg_x - inb_x);
+                    ip.facing_rad = libm::atan2(pg_y - inb_y, target_x - inb_x);
                 }
                 self.state.inbound_pass_start_m = [inb_x, inb_y, 1.45];
-                self.state.inbound_pass_target_m = [pg_x, pg_y, 1.25];
+                self.state.inbound_pass_target_m = [target_x, pg_y, 1.25];
                 self.state.ball.ball_state = BallState::PassFlight;
                 self.state.ball.owner_slot = None;
                 self.state.ball.last_touched_by_slot = Some(inbounder_slot);

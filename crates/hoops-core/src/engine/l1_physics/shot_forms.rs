@@ -2,7 +2,7 @@
 use crate::enums::PlayerActionState;
 use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2};
 use crate::physics::CourtGeometry;
-use crate::resolve::{shot_form_at, ShotForm};
+use crate::resolve::{shot_form_in_context, ShotForm};
 use crate::{CompiledPlayerSnapshot, PlayerRuntimeState};
 
 const DUNK_REACH_M: f64 = 0.90;
@@ -45,11 +45,13 @@ pub(in crate::engine) fn field_goal_form(
     geom: &CourtGeometry,
     dir: f64,
     lift_m: f64,
+    is_catch_and_shoot: bool,
 ) -> ShotForm {
     let rim = geom.rim_xy(dir);
     let (dx, dy) = (rim.0 - p.x_m, rim.1 - p.y_m);
     let distance = libm::hypot(dx, dy);
-    let candidate = shot_form_at(shooter, distance);
+    let is_post_up = p.action_state == PlayerActionState::PostBackdown;
+    let candidate = shot_form_in_context(shooter, distance, p.y_m, is_catch_and_shoot, is_post_up);
     if candidate != ShotForm::Dunk {
         return candidate;
     }
@@ -73,6 +75,7 @@ pub(in crate::engine) fn planned_field_goal_form(
     geom: &CourtGeometry,
     dir: f64,
     dunk_windup_ticks: f64,
+    is_catch_and_shoot: bool,
 ) -> ShotForm {
     let t = 0.1 * dunk_windup_ticks;
     let lift = if p.z_m <= 0.02 && p.vz_m_s <= 0.0 {
@@ -80,7 +83,7 @@ pub(in crate::engine) fn planned_field_goal_form(
     } else {
         p.z_m
     };
-    field_goal_form(shooter, p, geom, dir, lift)
+    field_goal_form(shooter, p, geom, dir, lift, is_catch_and_shoot)
 }
 
 pub(in crate::engine) fn field_goal_release(

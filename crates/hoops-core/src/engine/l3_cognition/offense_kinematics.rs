@@ -220,7 +220,7 @@ pub(in crate::engine) type OffensePlan = (f64, f64, Option<PlayerActionState>, f
 impl SimulationEngine {
     /// 把点 `(x, y)` 推到以 `(cx, cy)` 为圆心、半径 `radius` 的圆外，已在圆外时原样返回
     #[inline]
-    pub(super) fn push_outside_radius(x: f64, y: f64, cx: f64, cy: f64, radius: f64) -> (f64, f64) {
+    fn push_outside_radius(x: f64, y: f64, cx: f64, cy: f64, radius: f64) -> (f64, f64) {
         let dx = x - cx;
         let dy = y - cy;
         let d = libm::hypot(dx, dy);
@@ -677,7 +677,26 @@ impl SimulationEngine {
                 && !(pr.action_state == PlayerActionState::Drive && pr.action_timer_ds > 0))
         {
             if is_handler {
-                let (cx, cy) = nav.clamp(attack_dir * 4.5, py.clamp(-3.2, 3.2));
+                let target_y = match phase_opt.filter(|_| !in_frontcourt) {
+                    Some(phase) => {
+                        let act = action_v2_opt
+                            .map(CompiledActionV2::as_legacy_action)
+                            .unwrap_or(phase.actions[role_idx]);
+                        let mirrored = self.state.play_mirrored[off_idx];
+                        let (_, ay) = resolve_anchor_coord(
+                            &self.geom,
+                            act.1,
+                            act.2,
+                            act.4,
+                            act.5,
+                            attack_dir,
+                            mirrored,
+                        );
+                        ay.clamp(-3.2, 3.2)
+                    }
+                    None => py.clamp(-3.2, 3.2),
+                };
+                let (cx, cy) = nav.clamp(attack_dir * 4.5, target_y);
                 let speed = if in_trans {
                     0.88
                 } else {
@@ -686,14 +705,32 @@ impl SimulationEngine {
                 return OffenseKinematicTarget::new(cx, cy, None, speed, None);
             }
             if in_trans || (px * attack_dir) < 1.5 {
-                let (lx, ly) = self.transition_lane_target(
-                    off_idx,
-                    p_pos,
-                    handler_pos_idx,
-                    handler_xy.1,
-                    attack_dir,
-                    rim_xy,
-                );
+                let (lx, ly) = match phase_opt.filter(|_| !in_trans) {
+                    Some(phase) => {
+                        let act = action_v2_opt
+                            .map(CompiledActionV2::as_legacy_action)
+                            .unwrap_or(phase.actions[role_idx]);
+                        let mirrored = self.state.play_mirrored[off_idx];
+                        let (ax, ay) = resolve_anchor_coord(
+                            &self.geom,
+                            act.1,
+                            act.2,
+                            act.4,
+                            act.5,
+                            attack_dir,
+                            mirrored,
+                        );
+                        (ax, ay.clamp(-5.2, 5.2))
+                    }
+                    None => self.transition_lane_target(
+                        off_idx,
+                        p_pos,
+                        handler_pos_idx,
+                        handler_xy.1,
+                        attack_dir,
+                        rim_xy,
+                    ),
+                };
                 let (cx, cy) = nav.clamp(lx, ly);
                 return OffenseKinematicTarget::new(
                     cx,
@@ -972,7 +1009,14 @@ impl SimulationEngine {
                     let sc_ds = self.state.shot_clock_ds.unwrap_or(240);
                     let screen_ready = self.state.screen_ready_ticks[off_idx] >= 1;
                     let screen_contact = self.state.play_screen_contact_ds[off_idx] >= 1;
-                    if !screen_ready && !screen_contact && sc_ds > 70 {
+                    let can_stage = !screen_ready
+                        && !screen_contact
+                        && sc_ds > 70
+                        && self.state.transition_window_ds[off_idx] == 0
+                        && s_xy.0 * attack_dir > 0.5
+                        && dist_scr < 7.0
+                        && self.state.closely_guarded_timer_ds < 25;
+                    if can_stage {
                         // Staging: hold calmly near the high tactical anchor so the screener
                         // can sprint to a stationary hip target instead of chasing a moving ball handler.
                         if dist_scr > 1.4 {
@@ -1007,11 +1051,14 @@ impl SimulationEngine {
                         }
                     } else if (screen_ready || screen_contact) && dist_scr < 5.5 {
                         let s_sign = if s_xy.1 >= 0.0 { 1.0 } else { -1.0 };
-                        let rub_sign = if (s_xy.1 - py).abs() > 0.15 {
+                        let mut rub_sign = if (s_xy.1 - py).abs() > 0.15 {
                             (s_xy.1 - py).signum()
                         } else {
                             s_sign
                         };
+                        if self.geom.half_width_m - s_xy.1.abs() < 2.2 {
+                            rub_sign = if s_xy.1 >= 0.0 { -1.0 } else { 1.0 };
+                        }
                         let (raw_hx, raw_hy, spd) = if (handler_def_xy.1 - py) * rub_sign > 0.35
                             && !screen_contact
                         {
@@ -1021,8 +1068,6 @@ impl SimulationEngine {
                             // Tight shoulder-rub tangent ~1.02m outside screener center
                             (s_xy.0 + attack_dir * 0.65, s_xy.1 + rub_sign * 0.78, 0.88)
                         };
-                        let (raw_hx, raw_hy) =
-                            Self::push_outside_radius(raw_hx, raw_hy, s_xy.0, s_xy.1, 0.88);
                         let (mut cx, cy) = bounds.clamp(raw_hx, raw_hy);
                         cx = if attack_dir > 0.0 {
                             cx.max(1.35)
@@ -1158,7 +1203,15 @@ impl SimulationEngine {
                 let dx_h = sdef_xy.0 - target_xy.0;
                 let dy_h = sdef_xy.1 - target_xy.1;
                 let dn = libm::hypot(dx_h, dy_h).max(0.25);
-                let hip_side = if target_xy.1 >= 0.0 { 1.0 } else { -1.0 };
+                let hip_side = if target_pos == handler_pos_idx
+                    && self.geom.half_width_m - sdef_xy.1.abs() < 2.2
+                {
+                    if sdef_xy.1 >= 0.0 { -1.0 } else { 1.0 }
+                } else if target_xy.1 >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
                 let mut sx = sdef_xy.0 - (dx_h / dn) * 0.18;
                 let mut sy = sdef_xy.1 + hip_side * 0.58;
                 if let Some(angle) = screen_angle_rad.filter(|angle| angle.abs() > 1.0e-9) {
@@ -1202,7 +1255,9 @@ impl SimulationEngine {
                 }
                 let dist_spot = libm::hypot(cx - px, cy - py);
                 let already_planted = pr.action_state == PlayerActionState::SetScreen;
-                let plant_radius = if target_xy.0 * attack_dir > 0.5 {
+                let plant_radius = if target_pos == handler_pos_idx
+                    && target_xy.0 * attack_dir > 0.5
+                {
                     if already_planted { 1.65 } else { 1.15 }
                 } else {
                     0.90

@@ -306,6 +306,7 @@ impl SimulationEngine {
             &self.geom,
             attack_dir,
             owner.z_m,
+            is_catch_and_shoot,
         );
         let release =
             crate::engine::shot_forms::field_goal_release(shooter_snap, owner, rim_xy, form);
@@ -385,6 +386,7 @@ impl SimulationEngine {
             rhythm_score: owner.rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25,
             // 前摇期间已判定投篮犯规时，本次出手按犯规结算（Art. 15.1.5 / OBRI 15-7）。
             release_foul: windup_deferred_foul.is_some(),
+            allow_release_block: min_def_d <= 0.85 && c_geom >= 0.35,
             imbalance_logit_pen: match (takeoff_snapshot, self.shot_kinematics.as_ref()) {
                 (Some(snap), Some(skc)) => {
                     crate::resolve::compute_imbalance_logit_pen(snap, form, is_catch_and_shoot, skc)
@@ -392,18 +394,13 @@ impl SimulationEngine {
                 _ => 0.0,
             },
         };
-        let release_block = min_def_d <= 0.85 && c_geom >= 0.35;
         let shot_probs = compute_shot_probabilities(
             shooter_snap,
             &self.tunables,
             &self.badges,
             shot_inp,
             f64::from(def_snap.attributes[AttrIdx::InteriorDefense]),
-            if release_block {
-                f64::from(def_snap.attributes[AttrIdx::Block])
-            } else {
-                0.0
-            },
+            f64::from(def_snap.attributes[AttrIdx::Block]),
         );
         self.state.players[usize::from(owner_r)]
             .footwork
@@ -708,18 +705,21 @@ impl SimulationEngine {
                     dp.vz_m_s = 2.1 + (def_vert_attr / 99.0) * 1.3;
                 }
             }
-            if !in_backcourt_phase && is_three && self.state.play_screen_contact_ds[off_idx] >= 2 {
+            if !in_backcourt_phase
+                && (self.state.play_screen_contact_ds[off_idx] >= 1
+                    || self.state.screen_ready_ticks[off_idx] >= 1)
+            {
                 let cov = self.audit_defensive_coverage(def_idx);
                 self.pending_audit.pnr_events.push(PnrAuditEvent {
                     tick: self.state.sim_tick,
                     possession_id: self.state.possession_id,
                     offense_side: off_side,
                     coverage: cov,
-                    handler_pullup_3: !is_catch_and_shoot,
+                    handler_pullup_3: is_three && !is_catch_and_shoot,
                     passed_out_of_blitz: false,
                     roller_drew_help: false,
                     extra_pass_to_corner: false,
-                    open_corner_3_attempt: c_geom < 0.25 && oy.abs() > 5.5,
+                    open_corner_3_attempt: is_three && c_geom < 0.25 && oy.abs() > 5.5,
                     handler_tov: false,
                     pre_switch_triggered: cov == PnrCoverageKind::Switch,
                     big_forced_iso: false,

@@ -2668,7 +2668,7 @@ impl SimulationEngine {
 
                 let ball_dist_rim = libm::hypot(rim_xy.0 - ball_xy.0, rim_xy.1 - ball_xy.1);
                 let paint_rim_threat =
-                    ball_dist_rim <= 4.0 && (ball_xy.0 - rim_xy.0) * attack_dir <= 0.8;
+                    ball_dist_rim <= 4.25 && (ball_xy.0 - rim_xy.0) * attack_dir <= 0.8;
                 // Low-Man Tag roller & paint protection during active drive / Blitz / paint rim threat
                 if in_frontcourt
                     && low_man_def_pos == Some(p_pos)

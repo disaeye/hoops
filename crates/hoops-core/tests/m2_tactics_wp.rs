@@ -345,6 +345,7 @@ fn physics_attributes_badges_fatigue_and_rebound_tunables_change_outputs() {
         fatigue_penalty: 0.0,
         rhythm_score: 0.0,
         release_foul: false,
+        allow_release_block: true,
         imbalance_logit_pen: 0.0,
     };
     let clean = compute_shot_probabilities(&player, &tunables, &badges, input, 50.0, 0.0);

@@ -246,7 +246,15 @@ impl SimulationEngine {
                     &after,
                     {
                         let radius = self.geom.dist_to_rim(tx, ty, attack_dir);
-                        let form = crate::resolve::shot_form_at(receiver_snapshot, radius);
+                        let recv_is_cas = receiver.footwork.dribble_status
+                            == DribbleStatus::LiveTripleThreat;
+                        let form = crate::resolve::shot_form_in_context(
+                            receiver_snapshot,
+                            radius,
+                            ty,
+                            recv_is_cas,
+                            receiver.action_state == PlayerActionState::PostBackdown,
+                        );
                         compute_shot_probabilities(
                             receiver_snapshot,
                             &self.tunables,
@@ -263,8 +271,7 @@ impl SimulationEngine {
                                 zone: self.geom.shot_zone(tx, ty, attack_dir),
                                 is_three: self.geom.is_three_pointer(tx, ty, attack_dir),
                                 dist_to_rim_m: radius,
-                                is_catch_and_shoot: receiver.footwork.dribble_status
-                                    == DribbleStatus::LiveTripleThreat,
+                                is_catch_and_shoot: recv_is_cas,
                                 c_geom: (1.0 - nearest_defender / 2.6).clamp(0.0, 1.0),
                                 backboard_angle_factor: self.geom.backboard_angle_factor(
                                     tx,
@@ -275,6 +282,7 @@ impl SimulationEngine {
                                 fatigue_penalty: player_fatigue(receiver, &self.tunables),
                                 rhythm_score: receiver.rhythm_score,
                                 release_foul: false,
+                                allow_release_block: true,
                                 imbalance_logit_pen: 0.0,
                             },
                             nearest_defender * 12.0,
@@ -864,6 +872,7 @@ impl SimulationEngine {
             && !in_transition
             && !screen_ready
             && !has_screen_advantage
+            && self.state.closely_guarded_timer_ds < 25
             && self.state.play_phase_elapsed_ds[ctx.off_idx] >= 2
             && ctx.sc_ds > 80
             && ctx.dist_rim > 4.2
@@ -874,9 +883,7 @@ impl SimulationEngine {
                         return false;
                     }
                     let tgt_role = usize::from(act.3).min(4);
-                    let targets_handler =
-                        tgt_role == handler_role_idx || phase.actions[tgt_role].0 == 1;
-                    if !targets_handler {
+                    if tgt_role != handler_role_idx {
                         return false;
                     }
                     let Some(s_slot) = self.bound_role_slot(ctx.off_idx, role) else {
@@ -1035,12 +1042,6 @@ impl SimulationEngine {
                     });
                     let rim_bonus = if ctx.dist_rim <= 2.5 {
                         0.45
-                    } else if ctx.form == ShotForm::Floater
-                        && ctx.zone == 1
-                        && !ctx.in_backcourt_phase
-                        && ctx.c_geom < 0.48
-                    {
-                        0.18 * (1.0 - ctx.c_geom).max(0.40)
                     } else if ctx.c_geom < 0.25
                         && ctx.dist_rim <= 7.8
                         && !ctx.in_backcourt_phase
@@ -1432,8 +1433,13 @@ impl SimulationEngine {
                     let screen_drive_attack = if !ctx.in_backcourt_phase
                         && corridor <= 2
                         && (has_screen_advantage || screen_ready)
+                        && ctx.c_geom < 0.35
+                        && !matches!(
+                            active_pnr_cov,
+                            PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover
+                        )
                     {
-                        if ctx.c_geom < 0.35 { 0.24 } else { 0.14 }
+                        0.22
                     } else {
                         0.0
                     };

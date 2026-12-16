@@ -57,16 +57,31 @@ pub enum ShotForm {
     Floater,
 }
 
-pub fn shot_form_at(shooter: &CompiledPlayerSnapshot, distance: f64) -> ShotForm {
+pub fn shot_form_in_context(
+    shooter: &CompiledPlayerSnapshot,
+    distance: f64,
+    y_m: f64,
+    is_catch_and_shoot: bool,
+    is_post_up: bool,
+) -> ShotForm {
     if distance <= 1.3 && shooter.attributes[AttrIdx::Dunk] >= 75 {
         ShotForm::Dunk
-    } else if distance <= 2.3 {
+    } else if distance <= 2.44 {
         ShotForm::Layup
-    } else if distance <= 4.2 && shooter.attributes[AttrIdx::CloseTouch] >= 65 {
+    } else if distance <= 4.0
+        && y_m.abs() <= 2.85
+        && !is_catch_and_shoot
+        && !is_post_up
+        && shooter.attributes[AttrIdx::CloseTouch] >= 78
+    {
         ShotForm::Floater
     } else {
         ShotForm::Jumper
     }
+}
+
+pub fn shot_form_at(shooter: &CompiledPlayerSnapshot, distance: f64) -> ShotForm {
+    shot_form_in_context(shooter, distance, 0.0, false, false)
 }
 
 pub fn weak_hand_finish(dominant_hand: u8, y_m: f64, attack_dir: f64) -> bool {
@@ -89,6 +104,7 @@ pub struct ShotEvalInputs {
     pub fatigue_penalty: f64,
     pub rhythm_score: f64,
     pub release_foul: bool,
+    pub allow_release_block: bool,
     pub imbalance_logit_pen: f64,
 }
 
@@ -244,11 +260,19 @@ pub fn compute_shot_probabilities(
         1 | 2 => 1,
         _ => 2,
     };
-    let paint_zone_lift = if inp.zone == 1 { 0.36 } else { 0.0 };
+    let paint_zone_lift = if inp.zone == 1 {
+        if inp.form == ShotForm::Floater { 0.32 } else { 0.08 }
+    } else {
+        0.0
+    };
     let contest_form_scale = if inp.form == ShotForm::Floater { 0.52 } else { 1.0 };
-    let rim_protect_pen = if inp.zone == 0 && inp.c_geom > 0.25 {
+    let rim_protect_pen = if inp.zone == 0
+        && matches!(inp.form, ShotForm::Layup | ShotForm::Dunk)
+        && inp.c_geom > 0.30
+    {
         let prot = 0.55 * (def_interior_attr / 99.0) + 0.45 * (def_block_attr / 99.0);
-        (inp.c_geom - 0.25) * (0.24 + 0.48 * prot)
+        let prot_excess = (prot - 0.60).max(0.0);
+        (inp.c_geom - 0.30) * (1.80 * prot_excess)
     } else {
         0.0
     };
@@ -286,8 +310,13 @@ pub fn compute_shot_probabilities(
 
     let p_make_clean = sigmoid(eta_clean).clamp(0.03, 0.94);
 
-    // Immediate block/strip turnover probability
-    let p_blk_tov = ((0.008 + 0.075 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.22);
+    // Immediate block/strip turnover probability (gated by allow_release_block while
+    // rim_protect_pen always uses full def_interior_attr and def_block_attr)
+    let p_blk_tov = if inp.allow_release_block {
+        ((0.008 + 0.075 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.22)
+    } else {
+        0.0
+    };
 
     // Foul given not blocked
     let draw_foul = f64::from(attrs[AttrIdx::DrawFoul]) / 99.0;

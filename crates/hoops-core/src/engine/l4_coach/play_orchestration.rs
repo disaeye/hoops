@@ -674,6 +674,13 @@ impl SimulationEngine {
                     if act.0 != 2 {
                         return false;
                     }
+                    let tgt_role = usize::from(act.3).min(4);
+                    if self
+                        .bound_role_slot(off_idx, tgt_role)
+                        .is_none_or(|t_slot| usize::from(t_slot) != h_pos)
+                    {
+                        return false;
+                    }
                     let Some(s_slot) = self.bound_role_slot(off_idx, role) else {
                         return false;
                     };
