@@ -1437,11 +1437,11 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
     }
     const zlen = cr.readU32();
     const payload = cr.readBytes(zlen);
-    const needZstd = (f) => {
+    const needZstd = (buf, expectedLen) => {
       if (typeof decompressZstd !== 'function') {
         throw new DecodeError('ZstdUnavailable', 'decompressZstd function required for compressed HCK1');
       }
-      return toU8(decompressZstd(payload, f));
+      return toU8(decompressZstd(buf, expectedLen));
     };
     // Version 2: own-side coach sidecar section after the frame/event payload (ARCH §10.5).
     let chunkSidecars = [];
@@ -1454,7 +1454,7 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
       }
       const scZlen = cr.readU32();
       const scPayload = cr.readBytes(scZlen);
-      const scRaw = (flags & 1) !== 0 ? toU8(decompressZstd(scPayload, scRawLen)) : scPayload;
+      const scRaw = (flags & 1) !== 0 ? needZstd(scPayload, scRawLen) : scPayload;
       const expected = (homeCount + awayCount) * SELF_COACH_SIDECAR_BYTES;
       if (scRaw.length !== expected) {
         throw new DecodeError('UnexpectedEof', `sidecar section ${scRaw.length} bytes, expected ${expected}`);
@@ -1471,7 +1471,7 @@ export function decodeSoaZstdArchive(input, { decompressZstd } = {}) {
 
     let raw;
     if ((flags & 1) !== 0) {
-      raw = needZstd(rawLen);
+      raw = needZstd(payload, rawLen);
     } else {
       raw = payload;
     }

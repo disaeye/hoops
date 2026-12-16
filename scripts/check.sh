@@ -55,8 +55,12 @@ case "${1:-}" in
     cargo run --locked --release -p hoops-cli -- calibrate --rule nba \
       --home boston_five_out --away mile_high_hub --games 50 --exp-id 11 --seed 42
     ;;
+  calibration-strict)
+    cargo run --locked --release -p hoops-cli -- calibrate --rule nba \
+      --home boston_five_out --away mile_high_hub --games 50 --exp-id 11 --seed 42 --strict
+    ;;
   *)
-    echo "Usage: bash scripts/check.sh {lint|rust|wasm|browser|perf|calibration}" >&2
+    echo "Usage: bash scripts/check.sh {lint|rust|wasm|browser|perf|calibration|calibration-strict}" >&2
     exit 2
     ;;
 esac

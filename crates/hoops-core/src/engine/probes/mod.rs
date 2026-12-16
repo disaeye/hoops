@@ -6,6 +6,7 @@ pub(in crate::engine) mod attack_direction_probe;
 pub mod baseline_probe;
 #[cfg(test)]
 pub(in crate::engine) mod clutch_probe;
+pub mod decision_diagnostic_probe;
 #[cfg(test)]
 pub(in crate::engine) mod follow_play_probe;
 #[cfg(test)]

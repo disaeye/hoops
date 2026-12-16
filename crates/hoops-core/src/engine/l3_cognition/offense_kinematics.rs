@@ -625,7 +625,9 @@ impl SimulationEngine {
                             let step = 0.50_f64.min(vlen * 0.22);
                             let cand_x = land[0] + (vx / vlen) * step;
                             let cand_y = land[1] + (vy / vlen) * step;
-                            if !land_is_three || self.geom.is_three_pointer(cand_x, cand_y, attack_dir) {
+                            if !land_is_three
+                                || self.geom.is_three_pointer(cand_x, cand_y, attack_dir)
+                            {
                                 goal_x = cand_x;
                                 goal_y = cand_y;
                             }
@@ -684,13 +686,7 @@ impl SimulationEngine {
                             .unwrap_or(phase.actions[role_idx]);
                         let mirrored = self.state.play_mirrored[off_idx];
                         let (_, ay) = resolve_anchor_coord(
-                            &self.geom,
-                            act.1,
-                            act.2,
-                            act.4,
-                            act.5,
-                            attack_dir,
-                            mirrored,
+                            &self.geom, act.1, act.2, act.4, act.5, attack_dir, mirrored,
                         );
                         ay.clamp(-3.2, 3.2)
                     }
@@ -712,13 +708,7 @@ impl SimulationEngine {
                             .unwrap_or(phase.actions[role_idx]);
                         let mirrored = self.state.play_mirrored[off_idx];
                         let (ax, ay) = resolve_anchor_coord(
-                            &self.geom,
-                            act.1,
-                            act.2,
-                            act.4,
-                            act.5,
-                            attack_dir,
-                            mirrored,
+                            &self.geom, act.1, act.2, act.4, act.5, attack_dir, mirrored,
                         );
                         (ax, ay.clamp(-5.2, 5.2))
                     }
@@ -732,8 +722,7 @@ impl SimulationEngine {
                     ),
                 };
                 let (cx, cy) = nav.clamp(lx, ly);
-                let reversing = !in_trans
-                    && ((cx - px) * pr.vx_m_s + (cy - py) * pr.vy_m_s) < -0.5;
+                let reversing = !in_trans && ((cx - px) * pr.vx_m_s + (cy - py) * pr.vy_m_s) < -0.5;
                 return OffenseKinematicTarget::new(
                     cx,
                     cy,
@@ -1067,15 +1056,14 @@ impl SimulationEngine {
                         if self.geom.half_width_m - s_xy.1.abs() < 2.2 {
                             rub_sign = if s_xy.1 >= 0.0 { -1.0 } else { 1.0 };
                         }
-                        let (raw_hx, raw_hy, spd) = if (handler_def_xy.1 - py) * rub_sign > 0.35
-                            && !screen_contact
-                        {
-                            // Reject screen when on-ball defender overplays screen side
-                            (px + attack_dir * 1.25, py - rub_sign * 1.15, 0.80)
-                        } else {
-                            // Tight shoulder-rub tangent ~1.02m outside screener center
-                            (s_xy.0 + attack_dir * 0.65, s_xy.1 + rub_sign * 0.78, 0.88)
-                        };
+                        let (raw_hx, raw_hy, spd) =
+                            if (handler_def_xy.1 - py) * rub_sign > 0.35 && !screen_contact {
+                                // Reject screen when on-ball defender overplays screen side
+                                (px + attack_dir * 1.25, py - rub_sign * 1.15, 0.80)
+                            } else {
+                                // Tight shoulder-rub tangent ~1.02m outside screener center
+                                (s_xy.0 + attack_dir * 0.65, s_xy.1 + rub_sign * 0.78, 0.88)
+                            };
                         let (mut cx, cy) = bounds.clamp(raw_hx, raw_hy);
                         cx = if attack_dir > 0.0 {
                             cx.max(1.35)
@@ -1214,7 +1202,11 @@ impl SimulationEngine {
                 let hip_side = if target_pos == handler_pos_idx
                     && self.geom.half_width_m - sdef_xy.1.abs() < 2.2
                 {
-                    if sdef_xy.1 >= 0.0 { -1.0 } else { 1.0 }
+                    if sdef_xy.1 >= 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    }
                 } else if target_xy.1 >= 0.0 {
                     1.0
                 } else {
@@ -1263,13 +1255,16 @@ impl SimulationEngine {
                 }
                 let dist_spot = libm::hypot(cx - px, cy - py);
                 let already_planted = pr.action_state == PlayerActionState::SetScreen;
-                let plant_radius = if target_pos == handler_pos_idx
-                    && target_xy.0 * attack_dir > 0.5
-                {
-                    if already_planted { 1.65 } else { 1.15 }
-                } else {
-                    0.90
-                };
+                let plant_radius =
+                    if target_pos == handler_pos_idx && target_xy.0 * attack_dir > 0.5 {
+                        if already_planted {
+                            1.65
+                        } else {
+                            1.15
+                        }
+                    } else {
+                        0.90
+                    };
                 if dist_spot < plant_radius {
                     // Request the plant now. The physics observation still rejects
                     // a moving or airborne setter; attempted moving contact remains foulable.

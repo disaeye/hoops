@@ -63,7 +63,107 @@ struct HandlerExecutionContext {
     shooter_speed_attr: f64,
 }
 
+struct HandlerDiagnosticSnapshot<'a> {
+    off_idx: usize,
+    owner_slot: u8,
+    owner_r: u8,
+    rank: usize,
+    ox: f64,
+    oy: f64,
+    handler_speed_m_s: f64,
+    handler_yaw_rad: f64,
+    dist_rim: f64,
+    nearest_def_r: u8,
+    min_def_d: f64,
+    second_def_d: f64,
+    in_backcourt_phase: bool,
+    switch_iso_active: bool,
+    mode: &'static str,
+    scored: &'a [(CandidateAction, f64)],
+    chosen_action: Option<String>,
+    window_state: &'static str,
+    source: &'static str,
+    transition_reason: &'static str,
+    applied_action: Option<String>,
+    veto_reason: Option<&'static str>,
+}
+
 impl SimulationEngine {
+    fn record_handler_diagnostic(&mut self, snap: HandlerDiagnosticSnapshot<'_>) {
+        let Some(max_candidates) = self
+            .diagnostic_probe
+            .as_ref()
+            .filter(|p| p.config.matches(self.state.sim_tick, snap.owner_r))
+            .map(|p| p.config.max_candidates)
+        else {
+            return;
+        };
+
+        let p = &self.state.players[usize::from(snap.owner_r)];
+        let player_name = self.teams[snap.off_idx]
+            .players
+            .get(snap.rank)
+            .map(|pl| pl.display_name.clone())
+            .unwrap_or_else(|| format!("roster_{}", snap.owner_r));
+        let record = crate::engine::DecisionDiagnosticRecord {
+            tick: self.state.sim_tick,
+            possession_id: self.state.possession_id,
+            team_side: snap.off_idx as u8,
+            player_roster_idx: snap.owner_r,
+            player_name,
+            perception: crate::engine::DiagnosticPerceptionStage {
+                ball_holder_roster_idx: snap.owner_r,
+                ball_holder_slot: snap.owner_slot,
+                ball_pos_m: [snap.ox, snap.oy],
+                handler_speed_m_s: snap.handler_speed_m_s,
+                handler_yaw_rad: snap.handler_yaw_rad,
+                dist_to_rim_m: snap.dist_rim,
+                nearest_def_roster_idx: snap.nearest_def_r,
+                nearest_def_dist_m: snap.min_def_d,
+                second_def_dist_m: snap.second_def_d,
+                shot_clock_ds: self.state.shot_clock_ds,
+                game_clock_ds: self.state.game_clock_ds,
+                quarter: self.state.quarter,
+                in_backcourt_phase: snap.in_backcourt_phase,
+            },
+            opportunity: crate::engine::DiagnosticOpportunityStage {
+                mode: snap.mode.to_owned(),
+                legal_count: snap.scored.len(),
+                top_candidates:
+                    crate::engine::probes::decision_diagnostic_probe::top_candidate_scores(
+                        snap.scored,
+                        max_candidates,
+                    ),
+            },
+            decision: crate::engine::DiagnosticDecisionStage {
+                chosen_action: snap.chosen_action,
+                window_state: snap.window_state.to_owned(),
+                source: snap.source.to_owned(),
+                feet_set_ticks: p.feet_set_ticks,
+                cadence_ticks: p.decision_clock.last_cadence_ticks,
+                next_eval_tick: p.decision_clock.next_eval_tick,
+            },
+            intent: crate::engine::DiagnosticIntentStage {
+                active_play_id: self.state.active_play_id[snap.off_idx].as_str().to_owned(),
+                play_phase_idx: self.state.play_phase_idx[snap.off_idx],
+                action_state: format!("{:?}", p.action_state),
+                action_timer_ds: p.action_timer_ds,
+                hold_active: self.intent.hold_commitments[snap.off_idx].is_some(),
+                follow_play_active: self.intent.follow_play_carry[snap.off_idx].is_some(),
+                switch_iso_active: snap.switch_iso_active,
+                transition_reason: snap.transition_reason.to_owned(),
+            },
+            execution: crate::engine::DiagnosticExecutionStage {
+                applied_action: snap.applied_action,
+                veto_reason: snap.veto_reason.map(str::to_owned),
+            },
+        };
+
+        if let Some(probe) = self.diagnostic_probe.as_mut() {
+            probe.push(record);
+        }
+    }
+
     pub(in crate::engine) fn evaluate_ball_handler_decision(
         &mut self,
         off_idx: usize,
@@ -375,6 +475,33 @@ impl SimulationEngine {
             && !drive_collapsed
             && self.state.shot_clock_ds.is_none_or(|sc| sc > 18)
         {
+            if self.should_diagnose_player(owner_r) {
+                let p = &self.state.players[usize::from(owner_r)];
+                self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                    off_idx,
+                    owner_slot,
+                    owner_r,
+                    rank,
+                    ox,
+                    oy,
+                    handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                    handler_yaw_rad: p.facing_rad,
+                    dist_rim,
+                    nearest_def_r,
+                    min_def_d,
+                    second_def_d,
+                    in_backcourt_phase,
+                    switch_iso_active,
+                    mode: "skipped",
+                    scored: &[],
+                    chosen_action: None,
+                    window_state: "drive_continuation",
+                    source: "engine_gate",
+                    transition_reason: "active_drive_timer",
+                    applied_action: None,
+                    veto_reason: Some("drive_continuation"),
+                });
+            }
             return Ok(());
         }
 
@@ -468,6 +595,33 @@ impl SimulationEngine {
         if hold_status == crate::engine::HoldCommitmentStatus::Active {
             #[cfg(test)]
             crate::engine::clutch_probe::no_request("hold_continuation");
+            if self.should_diagnose_player(owner_r) {
+                let p = &self.state.players[usize::from(owner_r)];
+                self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                    off_idx,
+                    owner_slot,
+                    owner_r,
+                    rank,
+                    ox,
+                    oy,
+                    handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                    handler_yaw_rad: p.facing_rad,
+                    dist_rim,
+                    nearest_def_r,
+                    min_def_d,
+                    second_def_d,
+                    in_backcourt_phase,
+                    switch_iso_active,
+                    mode: "skipped",
+                    scored: &[],
+                    chosen_action: None,
+                    window_state: "hold_continuation",
+                    source: "engine_gate",
+                    transition_reason: "hold_commitment_active",
+                    applied_action: None,
+                    veto_reason: Some("hold_continuation"),
+                });
+            }
             return Ok(());
         }
         if hold_status == crate::engine::HoldCommitmentStatus::Reevaluate {
@@ -505,6 +659,33 @@ impl SimulationEngine {
         if follow_play_continuing && !urgent_for_carry {
             #[cfg(test)]
             crate::engine::clutch_probe::no_request("follow_play_continuation");
+            if self.should_diagnose_player(owner_r) {
+                let p = &self.state.players[usize::from(owner_r)];
+                self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                    off_idx,
+                    owner_slot,
+                    owner_r,
+                    rank,
+                    ox,
+                    oy,
+                    handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                    handler_yaw_rad: p.facing_rad,
+                    dist_rim,
+                    nearest_def_r,
+                    min_def_d,
+                    second_def_d,
+                    in_backcourt_phase,
+                    switch_iso_active,
+                    mode: "skipped",
+                    scored: &[],
+                    chosen_action: None,
+                    window_state: "follow_play_continuation",
+                    source: "engine_gate",
+                    transition_reason: "follow_play_carry_active",
+                    applied_action: None,
+                    veto_reason: Some("follow_play_continuation"),
+                });
+            }
             return Ok(());
         }
         let carry_broken_urgent = follow_play_continuing && urgent_for_carry;
@@ -555,6 +736,33 @@ impl SimulationEngine {
                 {
                     #[cfg(test)]
                     crate::engine::clutch_probe::no_request("window_closed");
+                    if self.should_diagnose_player(owner_r) {
+                        let p = &self.state.players[usize::from(owner_r)];
+                        self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                            off_idx,
+                            owner_slot,
+                            owner_r,
+                            rank,
+                            ox,
+                            oy,
+                            handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                            handler_yaw_rad: p.facing_rad,
+                            dist_rim,
+                            nearest_def_r,
+                            min_def_d,
+                            second_def_d,
+                            in_backcourt_phase,
+                            switch_iso_active,
+                            mode: "skipped",
+                            scored: &[],
+                            chosen_action: None,
+                            window_state: "window_closed",
+                            source: "cadence_policy",
+                            transition_reason: "cadence_wait",
+                            applied_action: None,
+                            veto_reason: Some("window_closed"),
+                        });
+                    }
                     return Ok(());
                 }
             }
@@ -674,6 +882,33 @@ impl SimulationEngine {
         if legal.is_empty() {
             #[cfg(test)]
             crate::engine::clutch_probe::no_request("no_feasible_candidate");
+            if self.should_diagnose_player(owner_r) {
+                let p = &self.state.players[usize::from(owner_r)];
+                self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                    off_idx,
+                    owner_slot,
+                    owner_r,
+                    rank,
+                    ox,
+                    oy,
+                    handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                    handler_yaw_rad: p.facing_rad,
+                    dist_rim,
+                    nearest_def_r,
+                    min_def_d,
+                    second_def_d,
+                    in_backcourt_phase,
+                    switch_iso_active,
+                    mode: "skipped",
+                    scored: &[],
+                    chosen_action: None,
+                    window_state: "no_feasible_candidate",
+                    source: "legal_mask",
+                    transition_reason: "all_actions_filtered",
+                    applied_action: None,
+                    veto_reason: Some("no_feasible_candidate"),
+                });
+            }
             return Ok(());
         }
 
@@ -979,6 +1214,33 @@ impl SimulationEngine {
             let Some(chosen) =
                 self.accept_policy::<execution_hooks::OnBallAction>(off_idx, proposed)
             else {
+                if self.should_diagnose_player(owner_r) {
+                    let p = &self.state.players[usize::from(owner_r)];
+                    self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                        off_idx,
+                        owner_slot,
+                        owner_r,
+                        rank,
+                        ox,
+                        oy,
+                        handler_speed_m_s: libm::hypot(p.vx_m_s, p.vy_m_s),
+                        handler_yaw_rad: p.facing_rad,
+                        dist_rim,
+                        nearest_def_r,
+                        min_def_d,
+                        second_def_d,
+                        in_backcourt_phase,
+                        switch_iso_active,
+                        mode: if endgame_wp { "endgame_wp" } else { "epv" },
+                        scored,
+                        chosen_action: None,
+                        window_state: "policy_rejected",
+                        source: "legacy_policy",
+                        transition_reason: "policy_rejected_on_ball_action",
+                        applied_action: None,
+                        veto_reason: Some("policy_rejected_on_ball_action"),
+                    });
+                }
                 if follow_play_target.is_some() {
                     self.clear_follow_play_carry(off_idx);
                 }
@@ -1052,7 +1314,13 @@ impl SimulationEngine {
         if self.shot_kinematics.is_some() && !matches!(chosen, CandidateAction::Hold) {
             self.state.screen_read_persistence = None;
         }
-        match chosen {
+        let pre_exec_kinematics = if self.should_diagnose_player(owner_r) {
+            let p = &self.state.players[usize::from(owner_r)];
+            Some((libm::hypot(p.vx_m_s, p.vy_m_s), p.facing_rad))
+        } else {
+            None
+        };
+        let exec_veto: Option<&'static str> = match chosen {
             CandidateAction::Hold => {
                 if self.shot_kinematics.is_some() {
                     if self.state.game_phase == GamePhase::LiveBall
@@ -1076,6 +1344,7 @@ impl SimulationEngine {
                 self.record_hold_commitment(off_idx, owner_slot, owner_r);
                 #[cfg(test)]
                 crate::engine::clutch_probe::accepted_without_action();
+                None
             }
             CandidateAction::FollowPlay => {
                 if let Some(target) = follow_play_target {
@@ -1083,6 +1352,9 @@ impl SimulationEngine {
                     self.pending_audit.follow_play_target = Some(target);
                     #[cfg(test)]
                     crate::engine::clutch_probe::follow_play_accepted(target);
+                    None
+                } else {
+                    Some("no_follow_play_target")
                 }
             }
             CandidateAction::Pivot { dir_idx } => {
@@ -1112,24 +1384,72 @@ impl SimulationEngine {
                 );
                 shooter.vx_m_s = 0.0;
                 shooter.vy_m_s = 0.0;
+                None
             }
             CandidateAction::PumpFake => {
                 let shooter = &mut self.state.players[usize::from(owner_r)];
                 shooter.pump_fake_ticks = fake_ticks;
                 shooter.action_state = PlayerActionState::PumpFake;
                 self.react_to_shot_motion(def_idx, nearest_def_r, ox, oy, min_def_d);
+                None
             }
             CandidateAction::Drive { corridor } => {
-                self.execute_handler_drive(&exec_ctx, corridor)?;
+                self.execute_handler_drive(&exec_ctx, corridor)?
             }
             CandidateAction::Pass { target_slot, .. } => {
                 let target_slot = CourtSlot::try_from_raw(target_slot)
                     .expect("pass target must be a court slot 0..10");
-                self.execute_handler_pass(&exec_ctx, target_slot)?;
+                self.execute_handler_pass(&exec_ctx, target_slot)?
             }
-            CandidateAction::Shoot => {
-                self.execute_handler_shoot(&exec_ctx)?;
-            }
+            CandidateAction::Shoot => self.execute_handler_shoot(&exec_ctx)?,
+        };
+
+        if let Some((handler_speed_m_s, handler_yaw_rad)) = pre_exec_kinematics {
+            let chosen_label =
+                crate::engine::probes::decision_diagnostic_probe::format_candidate_action(chosen);
+            let transition_reason = if switch_iso_active {
+                "switch_iso_active"
+            } else if follow_play_interrupted {
+                "follow_play_interrupted"
+            } else if carry_broken_urgent {
+                "carry_broken_urgent"
+            } else if hold_status == crate::engine::HoldCommitmentStatus::Reevaluate {
+                "hold_reevaluated"
+            } else {
+                "cadence_evaluated"
+            };
+            self.record_handler_diagnostic(HandlerDiagnosticSnapshot {
+                off_idx,
+                owner_slot,
+                owner_r,
+                rank,
+                ox,
+                oy,
+                handler_speed_m_s,
+                handler_yaw_rad,
+                dist_rim,
+                nearest_def_r,
+                min_def_d,
+                second_def_d,
+                in_backcourt_phase,
+                switch_iso_active,
+                mode: if endgame_wp { "endgame_wp" } else { "epv" },
+                scored,
+                chosen_action: Some(chosen_label.clone()),
+                window_state: "evaluated",
+                source: if unified_chosen.is_some() {
+                    "decision_router"
+                } else {
+                    "legacy_policy"
+                },
+                transition_reason,
+                applied_action: if exec_veto.is_none() {
+                    Some(chosen_label)
+                } else {
+                    None
+                },
+                veto_reason: exec_veto,
+            });
         }
 
         Ok(())
@@ -1139,13 +1459,13 @@ impl SimulationEngine {
         &mut self,
         ctx: &HandlerExecutionContext,
         corridor: u8,
-    ) -> Result<(), RngBudgetExceeded> {
+    ) -> Result<Option<&'static str>, RngBudgetExceeded> {
         if crate::tactics::violates_double_dribble(
             &self.state.players[usize::from(ctx.owner_r)].footwork,
             PlayerActionState::Drive,
         ) {
             self.trigger_turnover_stoppage(RuleCode::VIO_DOUBLE_DRIBBLE, ctx.off_side, ctx.owner_r);
-            return Ok(());
+            return Ok(Some("vio_double_dribble"));
         }
         // On-ball strip turnover or reach-in foul risk during frontcourt drive
         if !ctx.in_backcourt_phase && ctx.min_def_d < 1.5 {
@@ -1201,7 +1521,7 @@ impl SimulationEngine {
                     ctx.nearest_def_r,
                     ctx.nearest_def_slot,
                 );
-                return Ok(());
+                return Ok(Some("live_steal"));
             } else if u_strip < p_strip + p_reach {
                 let rid = self.state.next_ruling_id;
                 self.state.next_ruling_id += 1;
@@ -1225,7 +1545,7 @@ impl SimulationEngine {
                     ..RuleCallSnapshot::default()
                 };
                 self.open_pending_ruling(rid, self.state.sim_tick, call, false);
-                return Ok(());
+                return Ok(Some("foul_reach_common"));
             }
         }
 
@@ -1262,8 +1582,9 @@ impl SimulationEngine {
             if self.geom.half_width_m - sy.abs() < 2.2 {
                 rub_sign = if sy >= 0.0 { -1.0 } else { 1.0 };
             }
-            let corridor_matches_rub =
-                corridor == 2 || (corridor == 0 && rub_sign > 0.0) || (corridor == 1 && rub_sign < 0.0);
+            let corridor_matches_rub = corridor == 2
+                || (corridor == 0 && rub_sign > 0.0)
+                || (corridor == 1 && rub_sign < 0.0);
             let need_shoulder_rub = self.state.play_screen_contact_ds[ctx.off_idx] == 0
                 && (sx - ctx.ox) * ctx.attack_dir > -0.35
                 && scr_dist < 4.5
@@ -1360,14 +1681,14 @@ impl SimulationEngine {
                 big_forced_iso: handler_pos_idx >= 3 && ctx.min_def_d < 2.0,
             });
         }
-        Ok(())
+        Ok(None)
     }
 
     fn execute_handler_pass(
         &mut self,
         ctx: &HandlerExecutionContext,
         target_slot: CourtSlot,
-    ) -> Result<(), RngBudgetExceeded> {
+    ) -> Result<Option<&'static str>, RngBudgetExceeded> {
         let target_team = target_slot.team_index();
         let target_r =
             self.state.team_states[target_team].active_lineup_slots[target_slot.lineup_pos()];
@@ -1472,9 +1793,10 @@ impl SimulationEngine {
             },
             |kind| options.contains(kind),
         );
-        let Some(mut kind) = self.accept_policy::<execution_hooks::PassStyle>(ctx.off_idx, proposed)
+        let Some(mut kind) =
+            self.accept_policy::<execution_hooks::PassStyle>(ctx.off_idx, proposed)
         else {
-            return Ok(());
+            return Ok(Some("policy_rejected_pass_style"));
         };
         {
             let side = Self::policy_side(ctx.off_idx);
@@ -1494,16 +1816,27 @@ impl SimulationEngine {
                 dctx.insert("sub_decision".to_string(), "pass_style".to_string());
                 dctx.insert("pass_dist_m".to_string(), format!("{dist:.2}"));
                 dctx.insert("lane_clearance_m".to_string(), format!("{best_lane_d:.2}"));
-                dctx.insert("in_backcourt".to_string(), ctx.in_backcourt_phase.to_string());
+                dctx.insert(
+                    "in_backcourt".to_string(),
+                    ctx.in_backcourt_phase.to_string(),
+                );
                 let legal: Vec<crate::decision::LegalAction> = options
                     .iter()
                     .map(|&opt| {
                         let (id, label, desc) = match opt {
                             PassKind::Chest => ("chest", "Chest Pass", "Fast direct chest pass"),
-                            PassKind::Bounce => ("bounce", "Bounce Pass", "Low bounce pass under defender arms"),
-                            PassKind::Lob => ("lob", "Lob Pass", "High-arc lob pass over the defense"),
+                            PassKind::Bounce => (
+                                "bounce",
+                                "Bounce Pass",
+                                "Low bounce pass under defender arms",
+                            ),
+                            PassKind::Lob => {
+                                ("lob", "Lob Pass", "High-arc lob pass over the defense")
+                            }
                             PassKind::Handoff => ("handoff", "Handoff", "Close dribble handoff"),
-                            PassKind::Outlet => ("outlet", "Outlet Pass", "Long transition outlet pass"),
+                            PassKind::Outlet => {
+                                ("outlet", "Outlet Pass", "Long transition outlet pass")
+                            }
                             PassKind::Reserved => ("chest", "Chest Pass", "Fast direct chest pass"),
                         };
                         crate::decision::LegalAction {
@@ -1641,10 +1974,10 @@ impl SimulationEngine {
                         def_side,
                         crate::decision::DecisionKind::DefensiveDecision,
                     );
-                    if self.decision_router.should_invoke(
-                        def_side,
-                        crate::decision::DecisionKind::DefensiveDecision,
-                    ) {
+                    if self
+                        .decision_router
+                        .should_invoke(def_side, crate::decision::DecisionKind::DefensiveDecision)
+                    {
                         let mut dctx = std::collections::BTreeMap::new();
                         dctx.insert("sub_decision".to_string(), "xout_rotation".to_string());
                         let mut legal = Vec::with_capacity(eligible.len() + 1);
@@ -1652,8 +1985,9 @@ impl SimulationEngine {
                             legal.push(crate::decision::LegalAction {
                                 id: format!("rotate_slot_{dp}"),
                                 label: format!("X-Out Rotate Slot {dp}"),
-                                description: "Rotate weak-side defender to cover corner/wing shooter"
-                                    .to_string(),
+                                description:
+                                    "Rotate weak-side defender to cover corner/wing shooter"
+                                        .to_string(),
                                 code_score: Some(if Some(usize::from(dp)) == chosen_rot_dp {
                                     1.0
                                 } else {
@@ -1757,20 +2091,20 @@ impl SimulationEngine {
             is_extra_pass: if is_extra { 1 } else { 0 },
             flight_ticks: final_flight_ticks,
         });
-        Ok(())
+        Ok(None)
     }
 
     fn execute_handler_shoot(
         &mut self,
         ctx: &HandlerExecutionContext,
-    ) -> Result<(), RngBudgetExceeded> {
+    ) -> Result<Option<&'static str>, RngBudgetExceeded> {
         let shooter = &self.state.players[usize::from(ctx.owner_r)];
         let is_aerial_tap = crate::engine::is_aerial_rebound_tap(shooter.z_m, shooter.action_state);
         if self.state.ball.live_ball_03s_restricted
             && !crate::engine::live_ball_03s_allows_shot(ctx.form, is_aerial_tap)
         {
             self.trigger_turnover_stoppage(RuleCode::VIO_03S_EXPIRED, ctx.off_side, ctx.owner_r);
-            return Ok(());
+            return Ok(Some("vio_03s_expired"));
         }
         if ctx.windup_ticks == 0 {
             self.clear_pending_shot();
@@ -1798,7 +2132,7 @@ impl SimulationEngine {
             let initiated_off_screen = self.state.ball_in_frontcourt
                 && (self.state.play_screen_contact_ds[ctx.off_idx] >= 1
                     || self.state.screen_ready_ticks[ctx.off_idx] >= 1);
-            return self.release_field_goal(
+            self.release_field_goal(
                 ctx.off_idx,
                 ctx.owner_slot.raw(),
                 ctx.owner_r,
@@ -1809,7 +2143,8 @@ impl SimulationEngine {
                 None,
                 immediate_snapshot,
                 initiated_off_screen,
-            );
+            )?;
+            return Ok(None);
         }
         let start_tick = self.state.sim_tick;
         let release_at_tick = start_tick.saturating_add(u32::from(ctx.windup_ticks));
@@ -1915,7 +2250,7 @@ impl SimulationEngine {
             ctx.oy,
             ctx.min_def_d,
         );
-        Ok(())
+        Ok(None)
     }
 
     /// 活球抢断：球权交给防守方并以其抢断人位置建立新的进攻回合
@@ -1993,18 +2328,20 @@ impl SimulationEngine {
         crash: &mut [bool; 5],
     ) {
         let side = Self::policy_side(off_idx);
-        let has_custom_crash = self.decision_router.has_custom_provider(
-            side,
-            crate::decision::DecisionKind::OffBallDecision,
-        );
-        if !self.decision_router.should_invoke(
-            side,
-            crate::decision::DecisionKind::OffBallDecision,
-        ) {
+        let has_custom_crash = self
+            .decision_router
+            .has_custom_provider(side, crate::decision::DecisionKind::OffBallDecision);
+        if !self
+            .decision_router
+            .should_invoke(side, crate::decision::DecisionKind::OffBallDecision)
+        {
             return;
         }
         let mut dctx = std::collections::BTreeMap::new();
-        dctx.insert("sub_decision".to_string(), "crash_offensive_glass".to_string());
+        dctx.insert(
+            "sub_decision".to_string(),
+            "crash_offensive_glass".to_string(),
+        );
         let legal = vec![
             crate::decision::LegalAction {
                 id: "balanced_crash".to_string(),
@@ -2015,7 +2352,9 @@ impl SimulationEngine {
             crate::decision::LegalAction {
                 id: "crash_aggressive".to_string(),
                 label: "Crash Aggressively".to_string(),
-                description: "Send up to 3 players to crash the offensive glass (risks transition defense)".to_string(),
+                description:
+                    "Send up to 3 players to crash the offensive glass (risks transition defense)"
+                        .to_string(),
                 code_score: Some(0.5),
             },
             crate::decision::LegalAction {

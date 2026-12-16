@@ -401,6 +401,7 @@ impl SimulationEngine {
             decision_router: crate::decision::DecisionRouter::default(),
             referee_profile: crate::decision::RefereeProfile::default(),
             decision_tape: Vec::new(),
+            diagnostic_probe: None,
             state_hash_scratch: Vec::with_capacity(16_384),
             event_wire_scratch: Vec::with_capacity(4_096),
         };

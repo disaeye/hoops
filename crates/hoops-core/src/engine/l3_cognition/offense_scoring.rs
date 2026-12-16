@@ -246,8 +246,8 @@ impl SimulationEngine {
                     &after,
                     {
                         let radius = self.geom.dist_to_rim(tx, ty, attack_dir);
-                        let recv_is_cas = receiver.footwork.dribble_status
-                            == DribbleStatus::LiveTripleThreat;
+                        let recv_is_cas =
+                            receiver.footwork.dribble_status == DribbleStatus::LiveTripleThreat;
                         let form = crate::resolve::shot_form_in_context(
                             receiver_snapshot,
                             radius,
@@ -1369,11 +1369,7 @@ impl SimulationEngine {
                     if ctx.in_backcourt_phase {
                         dv -= 0.45;
                     } else {
-                        if ctx.sc_ds > 145
-                            && ctx.c_geom >= 0.12
-                            && !in_transition
-                            && !screen_adv
-                        {
+                        if ctx.sc_ds > 145 && ctx.c_geom >= 0.12 && !in_transition && !screen_adv {
                             dv -= 0.22;
                         } else {
                             if ctx.handler_feet_ticks < 5 && !screen_adv {
@@ -1437,8 +1433,7 @@ impl SimulationEngine {
                         && !matches!(
                             active_pnr_cov,
                             PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover
-                        )
-                    {
+                        ) {
                         0.22
                     } else {
                         0.0
@@ -1469,20 +1464,21 @@ impl SimulationEngine {
                 }
                 CandidateAction::FollowPlay => {
                     debug_assert!(ctx.follow_play_target.is_some());
-                    let base_follow = if !ctx.in_backcourt_phase && (screen_ready || has_screen_advantage) {
-                        set_play_rhythm - 0.45
-                    } else if ball_screen_forming {
-                        set_play_rhythm + 0.42
-                    } else if !ctx.in_backcourt_phase
-                        && active_phase.is_some_and(|ph| {
-                            ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted
-                                && handler_role_idx != (ph.exit_target_role as usize).min(4)
-                        })
-                    {
-                        set_play_rhythm - 0.18
-                    } else {
-                        set_play_rhythm
-                    };
+                    let base_follow =
+                        if !ctx.in_backcourt_phase && (screen_ready || has_screen_advantage) {
+                            set_play_rhythm - 0.45
+                        } else if ball_screen_forming {
+                            set_play_rhythm + 0.42
+                        } else if !ctx.in_backcourt_phase
+                            && active_phase.is_some_and(|ph| {
+                                ph.exit_trigger_kind == PhaseExitTriggerKind::OnPassCompleted
+                                    && handler_role_idx != (ph.exit_target_role as usize).min(4)
+                            })
+                        {
+                            set_play_rhythm - 0.18
+                        } else {
+                            set_play_rhythm
+                        };
                     let handoff_wait = if handoff
                         .is_some_and(|p| p.mode != crate::model::PlayHandoffMode::Continue)
                     {

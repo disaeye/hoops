@@ -707,3 +707,49 @@ val = 70.0
     let raw: hoops_config::loader::RawDefenseFile = toml::from_str(deep_def_toml).unwrap();
     assert!(compile_defense(raw).is_err());
 }
+
+#[test]
+fn build_production_match_init_spec_always_populates_default_shot_kinematics() {
+    let mut bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    bundle.shot_kinematics = None;
+
+    let legacy_spec = bundle
+        .build_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    assert!(
+        legacy_spec.shot_kinematics.is_none(),
+        "legacy build_match_init_spec must preserve None for wire-compat tests"
+    );
+
+    let prod_spec = bundle
+        .build_production_match_init_spec(
+            "nba",
+            "boston_five_out",
+            "mile_high_hub",
+            42,
+            StateHashMode::Disabled,
+        )
+        .unwrap();
+    assert_eq!(
+        prod_spec.shot_kinematics,
+        Some(ShotKinematicsConfigV1::default()),
+        "production spec must populate default ShotKinematicsConfigV1 when shot_kinematics.json is absent"
+    );
+    assert_ne!(
+        legacy_spec.config_hashes.tunables_sha256, prod_spec.config_hashes.tunables_sha256,
+        "production spec tunables hash must include the populated shot_kinematics extension"
+    );
+    assert!(prod_spec.to_canonical_le_bytes().len() <= MAX_INIT_SPEC_BYTES);
+
+    // Backfilling a legacy spec via ensure_production_shot_kinematics must match prod_spec hashes.
+    let mut backfilled = legacy_spec;
+    ensure_production_shot_kinematics(&mut backfilled).unwrap();
+    assert_eq!(backfilled.shot_kinematics, prod_spec.shot_kinematics);
+    assert_eq!(backfilled.config_hashes, prod_spec.config_hashes);
+}

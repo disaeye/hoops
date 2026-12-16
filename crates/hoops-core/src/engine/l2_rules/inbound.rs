@@ -588,13 +588,17 @@ impl SimulationEngine {
                                 crate::decision::LegalAction {
                                     id: "release_inbound".to_string(),
                                     label: "Release Inbound Pass".to_string(),
-                                    description: "Throw the inbound pass to the selected receiver now".to_string(),
+                                    description:
+                                        "Throw the inbound pass to the selected receiver now"
+                                            .to_string(),
                                     code_score: Some(1.0),
                                 },
                                 crate::decision::LegalAction {
                                     id: "hold_inbound".to_string(),
                                     label: "Hold Inbound".to_string(),
-                                    description: "Hold the ball briefly to wait for better separation".to_string(),
+                                    description:
+                                        "Hold the ball briefly to wait for better separation"
+                                            .to_string(),
                                     code_score: Some(0.3),
                                 },
                             ];

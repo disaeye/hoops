@@ -684,13 +684,13 @@ impl SimulationEngine {
                     let Some(s_slot) = self.bound_role_slot(off_idx, role) else {
                         return false;
                     };
-                    let s_r = self.state.team_states[off_idx].active_lineup_slots[usize::from(s_slot)];
+                    let s_r =
+                        self.state.team_states[off_idx].active_lineup_slots[usize::from(s_slot)];
                     if s_r == ROSTER_IDX_NONE || s_r == h_r {
                         return false;
                     }
                     let sp = &self.state.players[usize::from(s_r)];
-                    sp.x_m * attack_dir > 0.5
-                        && libm::hypot(sp.x_m - hp.x_m, sp.y_m - hp.y_m) < 7.0
+                    sp.x_m * attack_dir > 0.5 && libm::hypot(sp.x_m - hp.x_m, sp.y_m - hp.y_m) < 7.0
                 })
             });
         let effective_max_ds = if phase.exit_trigger_kind == PhaseExitTriggerKind::OnScreenContact

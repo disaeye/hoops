@@ -12,5 +12,7 @@ pub use compiler::{
 pub use error::ConfigError;
 pub use functional::{derive_functional_profile, natural_tier};
 pub use hasher::{compute_config_hashes, ConfigHashInputs};
-pub use loader::{ConfigBundle, RawFunctionalProfileOverride, RawMetricKey};
+pub use loader::{
+    ensure_production_shot_kinematics, ConfigBundle, RawFunctionalProfileOverride, RawMetricKey,
+};
 pub use policies::PolicyProfile;

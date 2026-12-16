@@ -581,4 +581,53 @@ impl ConfigBundle {
 
         Ok(spec)
     }
+
+    /// Canonical production match init spec builder.
+    ///
+    /// Wraps [`Self::build_match_init_spec`] and guarantees that `shot_kinematics`
+    /// is populated (defaulting to [`ShotKinematicsConfigV1::default`] when
+    /// `shot_kinematics.json` is absent) so CLI, server, calibration, and slice
+    /// export all share the exact same production physics and config hashes.
+    pub fn build_production_match_init_spec(
+        &self,
+        rule_id: &str,
+        home_team_id: &str,
+        away_team_id: &str,
+        seed: u64,
+        state_hash_mode: StateHashMode,
+    ) -> Result<MatchInitSpecV2, ConfigError> {
+        let mut spec =
+            self.build_match_init_spec(rule_id, home_team_id, away_team_id, seed, state_hash_mode)?;
+        ensure_production_shot_kinematics(&mut spec)?;
+        Ok(spec)
+    }
+}
+
+/// Ensures `spec.shot_kinematics` is populated for production simulation and keeps
+/// `spec.config_hashes` and `MAX_INIT_SPEC_BYTES` consistent with the populated extension.
+pub fn ensure_production_shot_kinematics(spec: &mut MatchInitSpecV2) -> Result<(), ConfigError> {
+    if spec.shot_kinematics.is_none() {
+        spec.shot_kinematics
+            .get_or_insert_with(ShotKinematicsConfigV1::default);
+        spec.config_hashes = compute_config_hashes(ConfigHashInputs {
+            ruleset: &spec.ruleset,
+            tunables: &spec.tunables,
+            playbooks: &spec.playbooks,
+            playbook_graphs: &spec.playbook_graphs,
+            defenses: &spec.defenses,
+            badges: &spec.badges,
+            home_team: &spec.home_team,
+            away_team: &spec.away_team,
+            defense_strategy: spec.defense_strategy.as_ref(),
+            shot_kinematics: spec.shot_kinematics.as_ref(),
+        });
+        let size = spec.to_canonical_le_bytes().len();
+        if size > MAX_INIT_SPEC_BYTES {
+            return Err(ConfigError::InitSpecTooLarge {
+                bytes: size,
+                limit: MAX_INIT_SPEC_BYTES,
+            });
+        }
+    }
+    Ok(())
 }

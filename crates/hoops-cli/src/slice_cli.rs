@@ -159,7 +159,7 @@ pub(super) fn export(args: ExportArgs, configs: &Path) -> Result<Value> {
     let archive = if let Some(input) = args.input {
         load(&input)?.standalone(args.possession.ok_or("missing slice index")?)?
     } else {
-        let spec = ConfigBundle::load_from_dir(configs)?.build_match_init_spec(
+        let spec = ConfigBundle::load_from_dir(configs)?.build_production_match_init_spec(
             &args.rule,
             &args.home,
             &args.away,

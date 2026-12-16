@@ -135,14 +135,13 @@ impl SimulationEngine {
         matchups: [u8; 5],
     ) -> bool {
         let side = Self::policy_side(def_idx);
-        let has_custom = self.decision_router.has_custom_provider(
-            side,
-            crate::decision::DecisionKind::DefensiveDecision,
-        );
-        if self.decision_router.should_invoke(
-            side,
-            crate::decision::DecisionKind::DefensiveDecision,
-        ) {
+        let has_custom = self
+            .decision_router
+            .has_custom_provider(side, crate::decision::DecisionKind::DefensiveDecision);
+        if self
+            .decision_router
+            .should_invoke(side, crate::decision::DecisionKind::DefensiveDecision)
+        {
             let mut ctx = std::collections::BTreeMap::new();
             ctx.insert("sub_decision".to_string(), "switch_assignment".to_string());
             ctx.insert("switch_cue".to_string(), format!("{cue:?}"));
@@ -231,9 +230,8 @@ impl SimulationEngine {
         }
         let side = Self::policy_side(def_idx);
         let duration_s = f64::from(pass.total_flight_ticks.max(1)) * 0.1;
-        let cur_frac = (f64::from(pass.ticks_elapsed)
-            / f64::from(pass.total_flight_ticks.max(1)))
-        .min(1.0);
+        let cur_frac =
+            (f64::from(pass.ticks_elapsed) / f64::from(pass.total_flight_ticks.max(1))).min(1.0);
         let rem_frac = (1.0 - cur_frac).max(0.0);
 
         // Pre-filter geometrically & tactically eligible defenders before building
@@ -264,8 +262,7 @@ impl SimulationEngine {
             let Some(def_snap) = self.teams[def_idx].players.get(d_rank) else {
                 continue;
             };
-            let max_spd =
-                4.6 + (f64::from(def_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 2.4;
+            let max_spd = 4.6 + (f64::from(def_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 2.4;
             let max_hand_z = def_snap.physical.standing_reach_cm * 0.01 + dp.z_m + 0.25;
             let mut reachable = false;
             for ratio in [0.35_f64, 0.58, 0.78] {
@@ -342,8 +339,9 @@ impl SimulationEngine {
 
         // Group eligible defenders by their resolved provider pointer so per-actor
         // providers are strictly respected while sharing a single concurrent decide_batch RTT.
-        let mut raw_results: Vec<Option<Result<crate::decision::DecisionOutput, crate::decision::DecisionProviderError>>> =
-            (0..pending.len()).map(|_| None).collect();
+        let mut raw_results: Vec<
+            Option<Result<crate::decision::DecisionOutput, crate::decision::DecisionProviderError>>,
+        > = (0..pending.len()).map(|_| None).collect();
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
         for (idx, (_, r, _, _)) in pending.iter().enumerate() {
             let provider = self.decision_router.provider_for_actor(
@@ -375,8 +373,12 @@ impl SimulationEngine {
             }
         }
 
-        for ((p_pos, r, has_custom, inp), res_opt) in pending.into_iter().zip(raw_results.into_iter()) {
-            let Some(res) = res_opt else { continue; };
+        for ((p_pos, r, has_custom, inp), res_opt) in
+            pending.into_iter().zip(raw_results.into_iter())
+        {
+            let Some(res) = res_opt else {
+                continue;
+            };
             if let Ok(out) = res {
                 if let Some(action) = inp.legal_actions.iter().find(|a| a.id == out.action_id) {
                     if self.decision_router.record_tape()
@@ -1328,7 +1330,8 @@ impl SimulationEngine {
         let gp_base_scheme = gp_idx_opt.map_or(0, |i| self.defenses.0[i].base_scheme);
         let gp_switch_max_hdiff = gp_idx_opt.map(|i| self.defenses.0[i].switch_max_height_diff_cm);
         let gp_pre_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].pre_switch_enabled);
-        let gp_pre_switch_radius = gp_idx_opt.map_or(0.0, |i| self.defenses.0[i].pre_switch_trigger_radius_m);
+        let gp_pre_switch_radius =
+            gp_idx_opt.map_or(0.0, |i| self.defenses.0[i].pre_switch_trigger_radius_m);
         let gp_scram_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].scram_switch_enabled);
         let gp_peel_switch = gp_idx_opt.map_or(false, |i| self.defenses.0[i].peel_switch_enabled);
         let (legacy_coverage, mut local_rule_idx) = if gp_base_scheme == 3 {
@@ -1443,15 +1446,14 @@ impl SimulationEngine {
             && self.state.screen_ready_ticks[off_idx] == 1
         {
             let side = Self::policy_side(def_idx);
-            let has_custom_cov = self.decision_router.has_custom_provider(
-                side,
-                crate::decision::DecisionKind::DefenseScheme,
-            );
+            let has_custom_cov = self
+                .decision_router
+                .has_custom_provider(side, crate::decision::DecisionKind::DefenseScheme);
             let mut coverage = active_pnr_cov;
-            if self.decision_router.should_invoke(
-                side,
-                crate::decision::DecisionKind::DefenseScheme,
-            ) {
+            if self
+                .decision_router
+                .should_invoke(side, crate::decision::DecisionKind::DefenseScheme)
+            {
                 let choices = [
                     PnrCoverageKind::Drop,
                     PnrCoverageKind::HighShowAndRecover,
@@ -1466,10 +1468,22 @@ impl SimulationEngine {
                     .map(|&cov| {
                         let (id, label, desc) = match cov {
                             PnrCoverageKind::Drop => ("drop", "Drop", "Big drops to protect paint"),
-                            PnrCoverageKind::HighShowAndRecover => ("high_show_and_recover", "Show & Recover", "Big hedges high then recovers"),
-                            PnrCoverageKind::Blitz => ("blitz", "Blitz", "Trap ball-handler aggressively"),
-                            PnrCoverageKind::Switch => ("switch", "Switch", "Switch screener and handler matchups"),
-                            PnrCoverageKind::Ice => ("ice", "Ice", "Force ball-handler away from screen toward sideline"),
+                            PnrCoverageKind::HighShowAndRecover => (
+                                "high_show_and_recover",
+                                "Show & Recover",
+                                "Big hedges high then recovers",
+                            ),
+                            PnrCoverageKind::Blitz => {
+                                ("blitz", "Blitz", "Trap ball-handler aggressively")
+                            }
+                            PnrCoverageKind::Switch => {
+                                ("switch", "Switch", "Switch screener and handler matchups")
+                            }
+                            PnrCoverageKind::Ice => (
+                                "ice",
+                                "Ice",
+                                "Force ball-handler away from screen toward sideline",
+                            ),
                         };
                         crate::decision::LegalAction {
                             id: id.to_string(),
@@ -1516,7 +1530,9 @@ impl SimulationEngine {
         }
 
         let protected_targets = self.state.defense_plans[def_idx].protect_targets();
-        let is_protected = |defenses: &[CompiledDefenseGameplan], roster_idx, snapshot: &CompiledPlayerSnapshot| {
+        let is_protected = |defenses: &[CompiledDefenseGameplan],
+                            roster_idx,
+                            snapshot: &CompiledPlayerSnapshot| {
             protected_targets.as_slice().contains(&roster_idx)
                 || gp_idx_opt.is_some_and(|i| is_protected_defender(&defenses[i], snapshot))
         };
@@ -1570,9 +1586,11 @@ impl SimulationEngine {
                             let sr = self.state.team_states[off_idx].active_lineup_slots[scr_pos];
                             let h_diff_ok = if gp_base_scheme == 1 {
                                 true
-                            } else if let (Some(max_hdiff), true, true) =
-                                (gp_switch_max_hdiff, tr != ROSTER_IDX_NONE, sr != ROSTER_IDX_NONE)
-                            {
+                            } else if let (Some(max_hdiff), true, true) = (
+                                gp_switch_max_hdiff,
+                                tr != ROSTER_IDX_NONE,
+                                sr != ROSTER_IDX_NONE,
+                            ) {
                                 let t_snap = &self.teams[off_idx].players
                                     [(tr as usize).saturating_sub(off_idx * 15)];
                                 let dh_snap = &self.teams[def_idx].players
@@ -1680,14 +1698,13 @@ impl SimulationEngine {
                 || self.state.sim_tick % 10 == 0)
         {
             let side = Self::policy_side(def_idx);
-            let has_custom_lm = self.decision_router.has_custom_provider(
-                side,
-                crate::decision::DecisionKind::DefensiveDecision,
-            );
-            if self.decision_router.should_invoke(
-                side,
-                crate::decision::DecisionKind::DefensiveDecision,
-            ) {
+            let has_custom_lm = self
+                .decision_router
+                .has_custom_provider(side, crate::decision::DecisionKind::DefensiveDecision);
+            if self
+                .decision_router
+                .should_invoke(side, crate::decision::DecisionKind::DefensiveDecision)
+            {
                 let mut dctx = std::collections::BTreeMap::new();
                 dctx.insert("sub_decision".to_string(), "low_man_assignment".to_string());
                 let mut legal = Vec::with_capacity(low_man_count);
@@ -1700,7 +1717,11 @@ impl SimulationEngine {
                         id,
                         label,
                         description: "Designate weak-side low-man help defender".to_string(),
-                        code_score: Some(if opt.map(usize::from) == low_man_def_pos { 1.0 } else { 0.4 }),
+                        code_score: Some(if opt.map(usize::from) == low_man_def_pos {
+                            1.0
+                        } else {
+                            0.4
+                        }),
                     });
                 }
                 let mut rng = || 0.5;
@@ -1754,7 +1775,9 @@ impl SimulationEngine {
                                         [(dhr as usize).saturating_sub(def_idx * 15)];
                                     let ds_snap = &self.teams[def_idx].players
                                         [(dsr as usize).saturating_sub(def_idx * 15)];
-                                    if is_protected(&self.defenses.0, dhr, dh_snap) || is_protected(&self.defenses.0, dsr, ds_snap) {
+                                    if is_protected(&self.defenses.0, dhr, dh_snap)
+                                        || is_protected(&self.defenses.0, dsr, ds_snap)
+                                    {
                                         let mut alt_dp = None;
                                         let mut alt_d = 99.0_f64;
                                         for cand_dp in 0..5 {
@@ -1793,7 +1816,8 @@ impl SimulationEngine {
                                         let ds_prot = is_protected(&self.defenses.0, dsr, ds_snap);
                                         let adp_allowed = if let Some(adp) = alt_dp {
                                             let from = if ds_prot { ds } else { dh };
-                                            let matchups_snap = self.state.defense_plans[def_idx].matchups();
+                                            let matchups_snap =
+                                                self.state.defense_plans[def_idx].matchups();
                                             self.decide_switch_assignment(
                                                 def_idx,
                                                 team,
@@ -2398,11 +2422,8 @@ impl SimulationEngine {
                                 let time_until = (cand_frac - cur_frac) * duration_s;
                                 if dist <= 2.15
                                     && dist / max_spd <= time_until + 0.08
-                                    && crate::physics::pass::facing_cos(
-                                        (px, py),
-                                        dp.facing_rad,
-                                        pt,
-                                    ) >= 0.20
+                                    && crate::physics::pass::facing_cos((px, py), dp.facing_rad, pt)
+                                        >= 0.20
                                 {
                                     if best_jump.is_none_or(|(bd, _)| dist < bd) {
                                         best_jump = Some((dist, pt));
@@ -2598,10 +2619,8 @@ impl SimulationEngine {
                             -self.geom.half_length_m + 1.5,
                             self.geom.half_length_m - 1.5,
                         ),
-                        (mid_y + (to_rim_y / to_rim_n) * 0.40).clamp(
-                            -self.geom.half_width_m + 0.8,
-                            self.geom.half_width_m - 0.8,
-                        ),
+                        (mid_y + (to_rim_y / to_rim_n) * 0.40)
+                            .clamp(-self.geom.half_width_m + 0.8, self.geom.half_width_m - 0.8),
                         0.92,
                         false,
                     )

@@ -49,6 +49,11 @@ pub use checkpoint::{SliceCheckpointError, SliceCheckpointV3};
 pub use ingress::{AcceptedSliceInput, SliceIngress, SliceIngressError, SliceInput};
 pub use offense::SwitchIsoState;
 pub use policy_control::{PendingPolicySwitchSnapshot, PolicyControlSnapshot};
+pub use probes::decision_diagnostic_probe::{
+    DecisionDiagnosticConfig, DecisionDiagnosticProbe, DecisionDiagnosticRecord,
+    DiagnosticCandidateScore, DiagnosticDecisionStage, DiagnosticExecutionStage,
+    DiagnosticIntentStage, DiagnosticOpportunityStage, DiagnosticPerceptionStage,
+};
 pub use screens::ScreenObservation;
 
 use defense::DefensePlaybooks;
@@ -227,6 +232,7 @@ pub struct SimulationEngine {
     decision_router: crate::decision::DecisionRouter,
     pub referee_profile: crate::decision::RefereeProfile,
     decision_tape: Vec<crate::decision::DecisionRecord>,
+    diagnostic_probe: Option<DecisionDiagnosticProbe>,
     state_hash_scratch: Vec<u8>,
     event_wire_scratch: Vec<u8>,
 }
@@ -239,6 +245,38 @@ impl SimulationEngine {
     const HOLD_OUTLET_RANGE_M: f64 = 9.0;
     /// A teammate with no defender closer than this is genuinely open.
     const HOLD_OUTLET_COVER_M: f64 = 2.4;
+
+    /// Enable the optional read-only 5-stage decision diagnostic probe.
+    /// Does not affect RNG, `GameState`, or `rolling_hash`.
+    pub fn enable_decision_diagnostic(&mut self, config: DecisionDiagnosticConfig) {
+        self.diagnostic_probe = Some(DecisionDiagnosticProbe::new(config));
+    }
+
+    /// Disable the read-only 5-stage decision diagnostic probe and clear buffered records.
+    pub fn disable_decision_diagnostic(&mut self) {
+        self.diagnostic_probe = None;
+    }
+
+    /// Borrow all diagnostic records captured so far.
+    pub fn diagnostic_records(&self) -> &[DecisionDiagnosticRecord] {
+        self.diagnostic_probe
+            .as_ref()
+            .map_or(&[], |probe| probe.records.as_slice())
+    }
+
+    /// Take all diagnostic records captured so far, leaving the probe enabled with an empty buffer.
+    pub fn take_diagnostic_records(&mut self) -> Vec<DecisionDiagnosticRecord> {
+        self.diagnostic_probe
+            .as_mut()
+            .map_or_else(Vec::new, |probe| core::mem::take(&mut probe.records))
+    }
+
+    #[inline]
+    pub(in crate::engine) fn should_diagnose_player(&self, roster_idx: u8) -> bool {
+        self.diagnostic_probe
+            .as_ref()
+            .is_some_and(|probe| probe.config.matches(self.state.sim_tick, roster_idx))
+    }
 
     pub fn first_policy_rejection(&self) -> Option<PolicyRejection> {
         self.first_policy_rejection

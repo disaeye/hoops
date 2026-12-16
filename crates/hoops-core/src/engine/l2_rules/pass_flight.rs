@@ -284,8 +284,7 @@ impl SimulationEngine {
                         &self.tunables,
                     );
                     let scale = 1.0 / (pass.total_flight_ticks.max(1) as f64);
-                    let (clean_mult, clean_cap, defl_mult, defl_cap) =
-                        (14.0, 0.42, 16.0, 0.44);
+                    let (clean_mult, clean_cap, defl_mult, defl_cap) = (14.0, 0.42, 16.0, 0.44);
                     let pt_clean = if can_reach {
                         (p_clean * scale * clean_mult).min(clean_cap)
                     } else {

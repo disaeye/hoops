@@ -573,7 +573,7 @@ async fn create_simulation_handler(
             .config_snapshot()
             .await
             .bundle
-            .build_match_init_spec(
+            .build_production_match_init_spec(
                 &req.rule_id,
                 &req.home_team_id,
                 &req.away_team_id,
@@ -582,9 +582,9 @@ async fn create_simulation_handler(
             )
             .map_err(|e| ApiError::bad_request("InvalidMatchConfig", e.to_string()))?
     };
-    if init_spec.shot_kinematics.is_none() {
-        init_spec.shot_kinematics = Some(hoops_core::ShotKinematicsConfigV1::default());
-    }
+    // Keep custom_init_spec_json callers aligned with production physics and config hashes.
+    hoops_config::ensure_production_shot_kinematics(&mut init_spec)
+        .map_err(|e| ApiError::bad_request("InvalidMatchConfig", e.to_string()))?;
 
     match req.mode.as_str() {
         "fast_batch" | "full_trace" => {

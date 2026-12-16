@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1017" />
+  <title>HOOPS A/B 盲测对比</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-meta">
+      <div class="brand">
+        <span class="badge-live">A/B 盲测</span>
+        <h1>HOOPS 双场同步盲测对比</h1>
+      </div>
+      <div class="server-pill">
+        <a href="./index.html" class="btn-link">返回主控制台</a>
+        <span id="bt-server-status" class="status-dot">检测服务器…</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="bt-main">
+    <p id="bt-notice" class="action-status" role="status" hidden></p>
+
+    <section id="bt-setup-card" class="card bt-setup-card">
+      <div class="panel-heading">
+        <h2>选择两场待对比录像</h2>
+        <div class="bt-mode-tabs" role="tablist" aria-label="输入源类型">
+          <button id="tab-mode-local" type="button" class="tab active" role="tab" aria-selected="true">本地文件 (.hframes.zst)</button>
+          <button id="tab-mode-server" type="button" class="tab" role="tab" aria-selected="false">服务器已完赛对局</button>
+        </div>
+      </div>
+
+      <div id="bt-local-pane" class="bt-source-pane">
+        <p class="panel-note">上传两份本地 <code>.hframes.zst</code> 归档或原始帧流文件。点击开始后将随机分配至左/右球场并完全隐藏文件名。</p>
+        <div class="bt-input-grid">
+          <label class="bt-file-box">
+            <span>候选录像 1</span>
+            <input id="file-1" type="file" accept=".zst,.hframes,.raw,application/octet-stream" />
+            <span id="file-1-info" class="bt-file-meta">未选择文件</span>
+          </label>
+          <label class="bt-file-box">
+            <span>候选录像 2</span>
+            <input id="file-2" type="file" accept=".zst,.hframes,.raw,application/octet-stream" />
+            <span id="file-2-info" class="bt-file-meta">未选择文件</span>
+          </label>
+        </div>
+      </div>
+
+      <div id="bt-server-pane" class="bt-source-pane" hidden>
+        <div class="bt-server-bar">
+          <p id="bt-server-hint" class="panel-note">正在连接 hoops-server 获取已完赛对局列表…</p>
+          <button id="btn-refresh-sims" type="button" class="btn-secondary">刷新对局列表</button>
+        </div>
+        <div class="bt-input-grid">
+          <label>
+            <span>候选对局 1</span>
+            <select id="sim-1" disabled>
+              <option value="">暂无可选对局</option>
+            </select>
+          </label>
+          <label>
+            <span>候选对局 2</span>
+            <select id="sim-2" disabled>
+              <option value="">暂无可选对局</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div class="bt-window-row">
+        <label>
+          <span>起始帧 start_tick（可选）</span>
+          <input id="cfg-start-tick" type="number" min="0" step="1" placeholder="默认从头播放" />
+        </label>
+        <label>
+          <span>结束帧 end_tick（可选）</span>
+          <input id="cfg-end-tick" type="number" min="0" step="1" placeholder="默认至末尾" />
+        </label>
+        <div class="bt-start-wrap">
+          <button id="btn-start-blind" type="button" class="btn-primary">开始盲测对比</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="bt-stage" class="bt-stage" hidden>
+      <div class="bt-courts-grid">
+        <div class="card bt-court-card">
+          <div class="bt-hud">
+            <div class="bt-hud-left">
+              <span class="bt-side-badge">比赛 A</span>
+              <span id="hud-a-score" class="bt-score">主 0 – 0 客</span>
+            </div>
+            <div class="bt-hud-right">
+              <span id="hud-a-quarter">第 1 节</span>
+              <span id="hud-a-clock" class="bt-mono">12:00.0</span>
+              <span id="hud-a-sc" class="sc-pill">24.0</span>
+              <span id="hud-a-phase" class="bt-phase">跳球准备</span>
+              <span id="hud-a-tick" class="bt-tick bt-mono">帧 0</span>
+            </div>
+          </div>
+          <canvas id="court-a" class="bt-canvas" aria-label="比赛 A 球场"></canvas>
+        </div>
+
+        <div class="card bt-court-card">
+          <div class="bt-hud">
+            <div class="bt-hud-left">
+              <span class="bt-side-badge">比赛 B</span>
+              <span id="hud-b-score" class="bt-score">主 0 – 0 客</span>
+            </div>
+            <div class="bt-hud-right">
+              <span id="hud-b-quarter">第 1 节</span>
+              <span id="hud-b-clock" class="bt-mono">12:00.0</span>
+              <span id="hud-b-sc" class="sc-pill">24.0</span>
+              <span id="hud-b-phase" class="bt-phase">跳球准备</span>
+              <span id="hud-b-tick" class="bt-tick bt-mono">帧 0</span>
+            </div>
+          </div>
+          <canvas id="court-b" class="bt-canvas" aria-label="比赛 B 球场"></canvas>
+        </div>
+      </div>
+
+      <div class="card bt-transport">
+        <div class="bt-transport-controls">
+          <div class="playback-left">
+            <button id="btn-play" type="button" class="btn-primary">播放</button>
+            <button id="btn-step-back" type="button" class="btn-secondary">-1帧</button>
+            <button id="btn-step-fwd" type="button" class="btn-secondary">+1帧</button>
+          </div>
+          <div class="bt-scrubber-wrap">
+            <input id="bt-slider" type="range" min="0" max="0" value="0" aria-label="同步时间轴" />
+            <span id="bt-slider-label" class="bt-tick bt-mono">0 / 0 帧</span>
+          </div>
+          <div class="playback-right">
+            <label class="inline-select">倍速
+              <select id="bt-speed">
+                <option value="0.25">0.25×</option>
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+              </select>
+            </label>
+            <label class="inline-check">
+              <input id="bt-loop" type="checkbox" checked /> 循环片段
+            </label>
+            <button id="btn-change-source" type="button" class="btn-secondary">更换输入源</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="bt-eval-card" class="card bt-eval-card">
+        <div class="panel-heading">
+          <h2>盲测主观评价</h2>
+          <span class="panel-note">提交前完全隐藏文件名、对局 ID 与版本标签（快捷键：空格播放/暂停，←/→ 逐帧）</span>
+        </div>
+
+        <fieldset class="bt-verdict-group" aria-label="整体自然度选择">
+          <label class="bt-radio-pill"><input type="radio" name="bt-verdict" value="a_better" /> A 更自然</label>
+          <label class="bt-radio-pill"><input type="radio" name="bt-verdict" value="b_better" /> B 更自然</label>
+          <label class="bt-radio-pill"><input type="radio" name="bt-verdict" value="no_diff" /> 没有差异</label>
+          <label class="bt-radio-pill"><input type="radio" name="bt-verdict" value="both_issues" /> 两个都有问题</label>
+        </fieldset>
+
+        <div class="bt-checks-group" role="group" aria-label="篮球观感快评项">
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="持球意图清晰" /> 持球意图清晰</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="掩护确实起效" /> 掩护确实起效</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="防守轮转合理" /> 防守轮转合理</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="无无意义折返" /> 无无意义折返</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="传球时机合理" /> 传球时机合理</label>
+        </div>
+
+        <label class="bt-notes-label">
+          <span>补充观察备注（可选）</span>
+          <textarea id="bt-notes" rows="3" placeholder="记录关键回合帧号、跑位/掩护/轮转观感或异常细节…"></textarea>
+        </label>
+
+        <div class="bt-eval-actions">
+          <button id="btn-submit-verdict" type="button" class="btn-accent">提交评价并揭晓版本及诊断数据</button>
+        </div>
+      </div>
+
+      <div id="bt-reveal-card" class="card bt-reveal-card" hidden>
+        <div class="panel-heading">
+          <h2>揭晓版本与诊断数据</h2>
+          <div class="btn-row">
+            <button id="btn-export-json" type="button" class="btn-primary">导出评价 JSON</button>
+            <button id="btn-new-round" type="button" class="btn-secondary">新一轮随机盲测</button>
+            <button id="btn-back-setup" type="button" class="btn-secondary">返回选择输入源</button>
+          </div>
+        </div>
+        <div id="bt-reveal-summary" class="bt-reveal-summary"></div>
+        <div class="box-table-scroll">
+          <table class="decisions-table bt-diag-table">
+            <thead>
+              <tr>
+                <th>诊断指标</th>
+                <th id="diag-col-a">比赛 A</th>
+                <th id="diag-col-b">比赛 B</th>
+              </tr>
+            </thead>
+            <tbody id="bt-diag-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./blind-test.js"></script>
+</body>
+</html>

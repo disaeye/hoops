@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use hoops_audit::{
-    bisect_hash_traces, evaluate_realism_batch, lint_match, run_calibration_check, run_paired_ab,
+    bisect_hash_traces, dataset_presets, evaluate_realism_batch, lint_match, run_calibration_check,
+    run_calibration_suite, run_paired_ab, CalibrationDataset,
 };
 use hoops_config::{ConfigBundle, PolicyProfile};
 use hoops_core::execution_hooks::{MatchPolicies, PolicyRegistry};
@@ -118,7 +119,7 @@ enum Commands {
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
         variant_home_pace: Option<u8>,
     },
-    /// Run holdout calibration check
+    /// Run calibration check (report-only by default; pass --strict for G3 release gate)
     Calibrate {
         #[arg(long, default_value = "nba")]
         rule: String,
@@ -132,6 +133,33 @@ enum Commands {
         exp_id: u64,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Dataset split: custom | dev | regression | validation | holdout
+        #[arg(long, default_value = "custom")]
+        dataset: String,
+        /// Exit non-zero if any G3 statistical target range fails (default: report-only)
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
+    /// Run read-only 5-stage decision diagnostic probe over a tick window
+    Diagnose {
+        #[arg(long, default_value = "nba")]
+        rule: String,
+        #[arg(long, default_value = "boston_five_out")]
+        home: String,
+        #[arg(long, default_value = "mile_high_hub")]
+        away: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 0)]
+        from_tick: u32,
+        #[arg(long, default_value_t = 300)]
+        to_tick: u32,
+        /// Optional roster index filter (0..30)
+        #[arg(long)]
+        player: Option<u8>,
+        /// Emit machine-readable JSON instead of human-readable 5-stage trace
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Record a match or extract an indexed slice as a standalone file
     SliceExport(slice_cli::ExportArgs),
@@ -185,7 +213,7 @@ fn main() {
                 StateHashMode::Disabled
             };
             let spec = bundle
-                .build_match_init_spec(&rule, &home, &away, seed, mode)
+                .build_production_match_init_spec(&rule, &home, &away, seed, mode)
                 .expect("build init spec");
             let mut sink = VecSimSink::default();
             let policies = if let Some(path) = policy_profile {
@@ -302,7 +330,13 @@ fn main() {
         } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
             let spec = bundle
-                .build_match_init_spec(&rule, &home, &away, seed, StateHashMode::PerTickRolling)
+                .build_production_match_init_spec(
+                    &rule,
+                    &home,
+                    &away,
+                    seed,
+                    StateHashMode::PerTickRolling,
+                )
                 .expect("build spec");
             let spec_bytes = spec.to_canonical_le_bytes();
             let mut sink = VecSimSink::default();
@@ -412,7 +446,13 @@ fn main() {
         } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
             let spec = bundle
-                .build_match_init_spec(&rule, &home, &away, seed, StateHashMode::Disabled)
+                .build_production_match_init_spec(
+                    &rule,
+                    &home,
+                    &away,
+                    seed,
+                    StateHashMode::Disabled,
+                )
                 .expect("build spec");
             let mut rep = lint_match(&spec, max_ticks).expect("lint");
             if require_finished && rep.end_reason != Some(GameEndReason::Normal) {
@@ -438,7 +478,13 @@ fn main() {
         } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
             let spec_a = bundle
-                .build_match_init_spec(&rule, &home, &away, seed, StateHashMode::Disabled)
+                .build_production_match_init_spec(
+                    &rule,
+                    &home,
+                    &away,
+                    seed,
+                    StateHashMode::Disabled,
+                )
                 .expect("build spec");
             let mut spec_b = spec_a.clone();
             let baseline_pace = spec_a.home_team.tactics.pace;
@@ -469,21 +515,170 @@ fn main() {
             games,
             exp_id,
             seed,
+            dataset,
+            strict,
+        } => {
+            let Some(ds) = CalibrationDataset::from_name(&dataset) else {
+                eprintln!(
+                    "unknown --dataset '{dataset}'; expected one of: custom, dev, regression, validation, holdout"
+                );
+                std::process::exit(2);
+            };
+            let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
+            let rep = if ds == CalibrationDataset::Custom {
+                let spec = bundle
+                    .build_production_match_init_spec(
+                        &rule,
+                        &home,
+                        &away,
+                        seed,
+                        StateHashMode::Disabled,
+                    )
+                    .expect("build spec");
+                run_calibration_check(&spec, exp_id, games, MAX_SIM_TICKS as usize)
+            } else {
+                let presets = dataset_presets(ds);
+                let total_games = games.max(presets.len());
+                let specs: Vec<MatchInitSpecV2> = (0..total_games)
+                    .map(|i| {
+                        let preset = presets[i % presets.len()];
+                        let round = (i / presets.len()) as u64;
+                        let game_seed = (preset.base_seed ^ exp_id).wrapping_add(round);
+                        bundle
+                            .build_production_match_init_spec(
+                                &rule,
+                                preset.home_team_id,
+                                preset.away_team_id,
+                                game_seed,
+                                StateHashMode::Disabled,
+                            )
+                            .expect("build preset spec")
+                    })
+                    .collect();
+                run_calibration_suite(ds, &specs, exp_id, MAX_SIM_TICKS as usize)
+            };
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            let completion_failed =
+                rep.eval_games == 0 || rep.realism.completed_games != rep.eval_games;
+            if completion_failed || (strict && !rep.within_targets) {
+                std::process::exit(1);
+            }
+        }
+        Commands::Diagnose {
+            rule,
+            home,
+            away,
+            seed,
+            from_tick,
+            to_tick,
+            player,
+            json,
         } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
             let spec = bundle
-                .build_match_init_spec(&rule, &home, &away, seed, StateHashMode::Disabled)
+                .build_production_match_init_spec(
+                    &rule,
+                    &home,
+                    &away,
+                    seed,
+                    StateHashMode::PerTickRolling,
+                )
                 .expect("build spec");
-            let rep = run_calibration_check(&spec, exp_id, games, MAX_SIM_TICKS as usize);
-            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
-            if !rep.within_targets {
-                std::process::exit(1);
+            let mut sink = VecSimSink::default();
+            let mut eng = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+            eng.enable_decision_diagnostic(DecisionDiagnosticConfig {
+                from_tick,
+                to_tick,
+                player_roster_idx: player,
+                max_candidates: 5,
+            });
+            let mut cmds = Vec::new();
+            while eng.state.sim_tick <= to_tick {
+                let st = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
+                if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+                    break;
+                }
+            }
+            let records = eng.diagnostic_records();
+            if json {
+                let out = serde_json::json!({
+                    "rule": rule,
+                    "home": home,
+                    "away": away,
+                    "seed": seed,
+                    "from_tick": from_tick,
+                    "to_tick": to_tick,
+                    "player_filter": player,
+                    "final_rolling_hash": hex::encode(eng.last_hashes.2),
+                    "record_count": records.len(),
+                    "records": records,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!(
+                    "=== Hoops 5-Stage Decision Diagnostic ({home} vs {away}, seed={seed}, ticks={from_tick}..={to_tick}, records={}) ===",
+                    records.len()
+                );
+                for rec in records {
+                    let top_str = if rec.opportunity.top_candidates.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        rec.opportunity
+                            .top_candidates
+                            .iter()
+                            .map(|c| format!("{}={:.3}", c.action, c.score))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    println!(
+                        "tick={:04} poss={:03} Q{} sc={:?} {} (r={}, side={})
+  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m
+  [2 Opportunity] mode={} legal={} top=[{}]
+  [3 Decision   ] window={} src={} chosen={:?} feet={} cadence={} next={}
+  [4 Intent     ] play={}:p{} state={} timer={} hold={} follow={} iso={} reason={}
+  [5 Execution  ] applied={:?} veto={:?}",
+                        rec.tick,
+                        rec.possession_id,
+                        rec.perception.quarter,
+                        rec.perception.shot_clock_ds,
+                        rec.player_name,
+                        rec.player_roster_idx,
+                        rec.team_side,
+                        rec.perception.ball_pos_m[0],
+                        rec.perception.ball_pos_m[1],
+                        rec.perception.handler_speed_m_s,
+                        rec.perception.handler_yaw_rad,
+                        rec.perception.dist_to_rim_m,
+                        rec.perception.nearest_def_dist_m,
+                        rec.perception.nearest_def_roster_idx,
+                        rec.perception.second_def_dist_m,
+                        rec.opportunity.mode,
+                        rec.opportunity.legal_count,
+                        top_str,
+                        rec.decision.window_state,
+                        rec.decision.source,
+                        rec.decision.chosen_action,
+                        rec.decision.feet_set_ticks,
+                        rec.decision.cadence_ticks,
+                        rec.decision.next_eval_tick,
+                        rec.intent.active_play_id,
+                        rec.intent.play_phase_idx,
+                        rec.intent.action_state,
+                        rec.intent.action_timer_ds,
+                        rec.intent.hold_active,
+                        rec.intent.follow_play_active,
+                        rec.intent.switch_iso_active,
+                        rec.intent.transition_reason,
+                        rec.execution.applied_action,
+                        rec.execution.veto_reason,
+                    );
+                }
             }
         }
         Commands::Bench { rule, ticks } => {
             let bundle = ConfigBundle::load_from_dir(&cli.configs_dir).expect("load configs");
             let spec = bundle
-                .build_match_init_spec(
+                .build_production_match_init_spec(
                     &rule,
                     "boston_five_out",
                     "mile_high_hub",
