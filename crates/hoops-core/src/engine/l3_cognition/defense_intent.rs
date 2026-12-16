@@ -1036,9 +1036,17 @@ impl SimulationEngine {
                     );
                 }
                 if let Some(target_slot) = closeout_target_slot {
+                    let xout_boost = if self.state.xout_timer_ds[def_idx] > 0
+                        && self.state.xout_rotator_slot[def_idx]
+                            == crate::state::CourtSlot::from_team_pos(def_idx, def_slot)
+                    {
+                        0.12
+                    } else {
+                        0.0
+                    };
                     push(
                         DefensiveIntent::Closeout { target_slot },
-                        0.58 + 0.25 * closeout + 0.15 * hustle,
+                        0.58 + 0.25 * closeout + 0.15 * hustle + xout_boost,
                     );
                 }
             }

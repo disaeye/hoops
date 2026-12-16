@@ -65,6 +65,9 @@ pub struct DiagnosticPerceptionStage {
     pub observed_pnr_coverage: String,
     pub pnr_screen_angle_quality: f64,
     pub pnr_roller_advantage_cm: i16,
+    pub help_pull_count: u8,
+    pub advantage_pass_target_open_cm: u16,
+    pub extra_pass_window: bool,
 }
 
 /// One scored candidate action in Stage 2.

@@ -1101,9 +1101,41 @@ impl SimulationEngine {
     ) {
         self.tick_transition_window(off_idx);
         if self.state.xout_timer_ds[def_idx] > 0 {
-            self.state.xout_timer_ds[def_idx] -= 1;
-            if self.state.xout_timer_ds[def_idx] == 0 {
+            let ball_exited_xout = matches!(
+                self.state.ball.ball_state,
+                BallState::ShotFlight | BallState::Loose | BallState::Dead
+            );
+            let pass_left_perimeter = self.state.ball.ball_state == BallState::PassFlight
+                && self.state.ball.pass_ctx.is_some_and(|pass| {
+                    let tgt_rim_d = self.geom.dist_to_rim(
+                        pass.target_pos_m[0],
+                        pass.target_pos_m[1],
+                        attack_dir,
+                    );
+                    tgt_rim_d <= 5.6 || pass.target_pos_m[1].abs() <= 3.0
+                });
+            let rotator_arrived = matches!(self.state.ball.ball_state, BallState::Held | BallState::Dribble)
+                && self.state.xout_rotator_slot[def_idx]
+                    .filter(|slot| slot.team_index() == def_idx)
+                    .and_then(|slot| {
+                        let r = self.state.team_states[def_idx].active_lineup_slots
+                            [slot.lineup_pos()];
+                        (r != ROSTER_IDX_NONE).then(|| &self.state.players[usize::from(r)])
+                    })
+                    .is_some_and(|rp| {
+                        libm::hypot(
+                            rp.x_m - self.state.ball.position_m[0],
+                            rp.y_m - self.state.ball.position_m[1],
+                        ) <= 1.15
+                    });
+            if ball_exited_xout || pass_left_perimeter || rotator_arrived {
+                self.state.xout_timer_ds[def_idx] = 0;
                 self.state.xout_rotator_slot[def_idx] = None;
+            } else {
+                self.state.xout_timer_ds[def_idx] -= 1;
+                if self.state.xout_timer_ds[def_idx] == 0 {
+                    self.state.xout_rotator_slot[def_idx] = None;
+                }
             }
         }
         for p_pos in 0..5 {

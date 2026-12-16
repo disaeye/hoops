@@ -13,12 +13,11 @@ use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
 use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::rules::{compute_shot_clock_reset, set_clocks_exact_ds, ShotClockScenario};
 use crate::tactics::{
-    evaluate_drive_arrival_advantage, evaluate_pump_fake_duel, evaluate_shot_window_at_release,
-    choose_screen_rub_sign, compute_ball_screen_geometry, evaluate_pnr_2v2_read,
-    legal_actions_for_holder, observe_pnr_coverage, pump_fake_is_legal, ObservedPnrCoverage,
-    Pnr2v2Read, PublicPnrPlayer,
-    DuelPlayerKinematics,
-    CandidateAction, EpvEvaluator,
+    choose_screen_rub_sign, compute_ball_screen_geometry, evaluate_advantage_3v3_read,
+    evaluate_drive_arrival_advantage, evaluate_pnr_2v2_read, evaluate_pump_fake_duel,
+    evaluate_shot_window_at_release, legal_actions_for_holder, observe_pnr_coverage,
+    pump_fake_is_legal, Advantage3v3Read, CandidateAction, DuelPlayerKinematics, EpvEvaluator,
+    ObservedPnrCoverage, Pnr2v2Read, Public3v3Player, PublicPnrPlayer,
 };
 use crate::{config_ir::*, enums::*, events::*, state::*};
 
@@ -89,6 +88,9 @@ struct HandlerDiagnosticSnapshot<'a> {
     observed_pnr_coverage: ObservedPnrCoverage,
     pnr_screen_angle_quality: f64,
     pnr_roller_advantage_cm: i16,
+    help_pull_count: u8,
+    advantage_pass_target_open_cm: u16,
+    extra_pass_window: bool,
     pump_fake_active: bool,
     switch_iso_active: bool,
     mode: &'static str,
@@ -147,6 +149,9 @@ impl SimulationEngine {
                 observed_pnr_coverage: snap.observed_pnr_coverage.as_str().to_owned(),
                 pnr_screen_angle_quality: (snap.pnr_screen_angle_quality * 1000.0).round() / 1000.0,
                 pnr_roller_advantage_cm: snap.pnr_roller_advantage_cm,
+                help_pull_count: snap.help_pull_count,
+                advantage_pass_target_open_cm: snap.advantage_pass_target_open_cm,
+                extra_pass_window: snap.extra_pass_window,
             },
             opportunity: crate::engine::DiagnosticOpportunityStage {
                 mode: snap.mode.to_owned(),
@@ -563,6 +568,77 @@ impl SimulationEngine {
         let pnr_screen_angle_quality = pnr_read.screen_angle_quality;
         let pnr_roller_advantage_cm = pnr_read.roller_advantage_cm;
 
+        // Phase 4: Public-only 3v3 advantage transfer read (help pull, drive-and-kick openness,
+        // and 0.5-second extra-pass window). Computed in Stage 1 before all early returns.
+        let adv_3v3: Advantage3v3Read = if in_backcourt_phase {
+            Advantage3v3Read::default()
+        } else {
+            let handler_pub3 = Public3v3Player::from_state(
+                owner_r,
+                owner_slot,
+                &self.state.players[usize::from(owner_r)],
+                &self.teams[off_idx].players[rank],
+            );
+            let mut off_pubs3: [Option<Public3v3Player>; 5] = [None; 5];
+            for (pos, &or) in self.state.team_states[off_idx]
+                .active_lineup_slots
+                .iter()
+                .enumerate()
+            {
+                if or == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let o_rank = (or as usize).saturating_sub(off_idx * 15);
+                if let Some(osnap) = self.teams[off_idx].players.get(o_rank) {
+                    off_pubs3[pos] = Some(Public3v3Player::from_state(
+                        or,
+                        (off_idx * 5 + pos) as u8,
+                        &self.state.players[usize::from(or)],
+                        osnap,
+                    ));
+                }
+            }
+            let mut def_pubs3: [Option<Public3v3Player>; 5] = [None; 5];
+            for (pos, &dr) in self.state.team_states[def_idx]
+                .active_lineup_slots
+                .iter()
+                .enumerate()
+            {
+                if dr == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let d_rank = (dr as usize).saturating_sub(def_idx * 15);
+                if let Some(dsnap) = self.teams[def_idx].players.get(d_rank) {
+                    def_pubs3[pos] = Some(Public3v3Player::from_state(
+                        dr,
+                        (def_idx * 5 + pos) as u8,
+                        &self.state.players[usize::from(dr)],
+                        dsnap,
+                    ));
+                }
+            }
+            let pass_age_s1 = self
+                .state
+                .sim_tick
+                .saturating_sub(self.state.ball.last_pass_completed_tick);
+            let feet_s1 = self.state.players[usize::from(owner_r)].feet_set_ticks;
+            evaluate_advantage_3v3_read(
+                &handler_pub3,
+                &off_pubs3,
+                &def_pubs3,
+                &self.geom,
+                attack_dir,
+                in_backcourt_phase,
+                pass_age_s1,
+                feet_s1,
+                self.state.ball.last_passer_roster_idx,
+                defender_closeout_overshoot,
+            )
+        };
+        let help_pull_count = adv_3v3.help_pull_count;
+        let advantage_pass_target_open_cm = adv_3v3.advantage_pass_target_open_cm;
+        let extra_pass_window = adv_3v3.extra_pass_window;
+
         if let Some(pending) = self.state.ball.pending_release {
             assert_eq!(pending.shooter_roster_idx, owner_r);
             if self.state.players[usize::from(owner_r)]
@@ -672,6 +748,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                             pump_fake_active: true,
                             switch_iso_active,
                             mode: "skipped",
@@ -713,6 +792,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                     pump_fake_active: true,
                     switch_iso_active,
                     mode: "skipped",
@@ -730,8 +812,10 @@ impl SimulationEngine {
         }
 
         // Continue an active physical drive smoothly to finish at rim/stepback, unless collapsed help forces kick-out read
-        let drive_collapsed =
-            self.state.active_drive_corridor <= 2 && dist_rim < 5.5 && second_def_d < 2.25;
+        let drive_collapsed = self.state.active_drive_corridor <= 2
+            && dist_rim < 5.5
+            && (second_def_d < 2.25
+                || (adv_3v3.help_pull_count > 0 && adv_3v3.advantage_pass_target_open_cm >= 120));
         if self.state.players[owner_r as usize].action_state == PlayerActionState::Drive
             && self.state.players[owner_r as usize].action_timer_ds > 0
             && dist_rim > 2.30
@@ -762,6 +846,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -906,6 +993,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -947,10 +1037,16 @@ impl SimulationEngine {
             && handler_feet_ticks >= 2
             && (self.state.screen_ready_ticks[off_idx] == 1 || self.screen_used_this_tick);
         let double_team_trap = !in_backcourt_phase && second_def_d <= Self::HOLD_TRAP_RADIUS_M;
+        let extra_pass_urgent = !in_backcourt_phase
+            && adv_3v3.extra_pass_window
+            && handler.contact_recovery_ticks == 0;
+        let drive_kick_urgent = !in_backcourt_phase && drive_collapsed && adv_3v3.advantage_pass_target_open_cm >= 140;
         let base_urgent = dist_rim <= 2.45
             || sc_ds <= 45
             || self.state.game_clock_ds <= 35
             || double_team_trap
+            || extra_pass_urgent
+            || drive_kick_urgent
             || handler.footwork.dribble_status == DribbleStatus::Gathered
             || handler.paint_timer_ds >= 16
             || (self.state.closely_guarded_timer_ds >= 25
@@ -983,6 +1079,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -1029,7 +1128,7 @@ impl SimulationEngine {
                 Some(crate::intent_state::IntentInterruptReason::DoubleTeamTrap)
             } else if screen_onset_read || (carry_broken_urgent && screen_active_read) {
                 Some(crate::intent_state::IntentInterruptReason::ScreenReadyOrContact)
-            } else if dist_rim <= 2.45 {
+            } else if dist_rim <= 2.45 || extra_pass_urgent || drive_kick_urgent {
                 Some(crate::intent_state::IntentInterruptReason::OpenWindow)
             } else if self.state.players[usize::from(owner_r)]
                 .footwork
@@ -1120,6 +1219,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                             pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                             switch_iso_active,
                             mode: "skipped",
@@ -1279,6 +1381,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                     pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                     switch_iso_active,
                     mode: "skipped",
@@ -1410,6 +1515,7 @@ impl SimulationEngine {
                 handler_feet_ticks,
                 observed_coverage,
                 pnr_read,
+                adv_3v3,
                 follow_play_target,
                 switch_iso_drive_bonus,
                 switch_iso_shot_bonus,
@@ -1417,7 +1523,6 @@ impl SimulationEngine {
                 def_duel,
                 shot_window,
                 pump_fake_duel,
-                second_def_d,
                 shooter_snap,
                 def_snap,
                 epv_eval: &epv_eval,
@@ -1628,6 +1733,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                         pump_fake_active: p.pump_fake_ticks > 0 || p.action_state == PlayerActionState::PumpFake,
                         switch_iso_active,
                         mode: if endgame_wp { "endgame_wp" } else { "epv" },
@@ -1848,6 +1956,9 @@ impl SimulationEngine {
                     observed_pnr_coverage,
                     pnr_screen_angle_quality,
                     pnr_roller_advantage_cm,
+                    help_pull_count,
+                    advantage_pass_target_open_cm,
+                    extra_pass_window,
                 pump_fake_active: chosen == CandidateAction::PumpFake || self.state.players[usize::from(owner_r)].pump_fake_ticks > 0,
                 switch_iso_active,
                 mode: if endgame_wp { "endgame_wp" } else { "epv" },
@@ -2344,14 +2455,34 @@ impl SimulationEngine {
             bounds.clamp(tx + receiver.vx_m_s * lead_s, ty + receiver.vy_m_s * lead_s);
         let target = [catch_x, catch_y, target_z];
         let is_extra = self.state.ball.last_passer_roster_idx.is_some() && ctx.pass_age <= 12;
+        let receiver_min_def_d = {
+            let mut dmin = f64::INFINITY;
+            for &dr in &self.state.team_states[ctx.def_idx].active_lineup_slots {
+                if dr == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let dp = &self.state.players[usize::from(dr)];
+                let d = libm::hypot(dp.x_m - tx, dp.y_m - ty);
+                if d < dmin {
+                    dmin = d;
+                }
+            }
+            dmin
+        };
+        let is_extra_rotation_chain =
+            is_extra && (self.state.xout_timer_ds[ctx.def_idx] > 0 || receiver_min_def_d >= 2.2);
 
-        // Activate weak-side X-Out rotation on penetration/PnR kickout to corner
+        // Activate weak-side X-Out rotation on penetration/PnR kickout or genuine rotation-chain extra pass
         if self.state.ball_in_frontcourt
             && (self.geom.dist_to_rim(ctx.ox, ctx.oy, ctx.attack_dir) < 5.8
-                || self.state.screen_ready_ticks[ctx.off_idx] >= 2)
+                || self.state.screen_ready_ticks[ctx.off_idx] >= 2
+                || is_extra_rotation_chain)
         {
             let tgt_rim_d = self.geom.dist_to_rim(tx, ty, ctx.attack_dir);
-            if tgt_rim_d > 5.8 && ty.abs() > 4.8 && (ty * ctx.oy < 0.0 || ctx.oy.abs() < 2.2) {
+            if tgt_rim_d > 5.6
+                && ty.abs() > 3.2
+                && (ty * ctx.oy < 0.0 || ctx.oy.abs() < 2.6 || is_extra_rotation_chain)
+            {
                 let on_ball_dp = (ctx.nearest_def_r != ROSTER_IDX_NONE)
                     .then_some(usize::from(ctx.nearest_def_slot) % 5);
                 let mut best_dp = None;

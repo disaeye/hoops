@@ -21,6 +21,12 @@ pub use pnr_2v2::{
     PnrScreenGeometry, PublicPnrPlayer, ScreenerReleaseKind,
 };
 
+pub mod advantage_3v3;
+pub use advantage_3v3::{
+    compute_offball_sightline_relocation, evaluate_advantage_3v3_read, Advantage3v3Read,
+    Public3v3Player, TeammateAdvantageRead,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum CandidateAction {

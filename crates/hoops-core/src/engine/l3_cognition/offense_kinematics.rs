@@ -1512,17 +1512,39 @@ impl SimulationEngine {
                     }
                     if handler_is_driving {
                         let d_my_rim = self.geom.dist_to_rim(my_def_xy.0, my_def_xy.1, attack_dir);
-                        let (rx, ry, rspd) = compute_drive_and_react_relocation(
+                        let drive_target_xy = (
+                            self.state.active_drive_target_xy[0],
+                            self.state.active_drive_target_xy[1],
+                        );
+                        let (base_rx, base_ry, base_rspd) = compute_drive_and_react_relocation(
                             px,
                             py,
                             handler_xy,
-                            (
-                                self.state.active_drive_target_xy[0],
-                                self.state.active_drive_target_xy[1],
-                            ),
+                            drive_target_xy,
                             attack_dir,
                             snap.attributes[AttrIdx::ThreePoint],
                             d_my_rim,
+                            &self.geom,
+                        );
+                        let mut defenders_xy: [Option<(f64, f64)>; 5] = [None; 5];
+                        let def_idx = 1 - off_idx;
+                        for (di, &dr) in self.state.team_states[def_idx]
+                            .active_lineup_slots
+                            .iter()
+                            .enumerate()
+                        {
+                            if dr != ROSTER_IDX_NONE {
+                                let dp = &self.state.players[usize::from(dr)];
+                                defenders_xy[di] = Some((dp.x_m, dp.y_m));
+                            }
+                        }
+                        let (rx, ry, rspd) = crate::tactics::compute_offball_sightline_relocation(
+                            (base_rx, base_ry),
+                            base_rspd,
+                            handler_xy,
+                            drive_target_xy,
+                            &defenders_xy,
+                            attack_dir,
                             &self.geom,
                         );
                         return OffenseKinematicTarget::new(rx, ry, None, rspd, None);

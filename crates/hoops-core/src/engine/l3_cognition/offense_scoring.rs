@@ -13,9 +13,9 @@ use crate::rotation::player_fatigue;
 use crate::rules::{compute_shot_clock_reset, is_team_in_bonus, ShotClockScenario};
 use crate::tactics::{
     evaluate_drive_arrival_advantage, evaluate_wp_hold, evaluate_wp_pass, evaluate_wp_shoot,
-    follow_play_late_penalty, CandidateAction, DuelPlayerKinematics, EndgameWpContext,
-    EpvEvaluator, EpvShotContext, Pnr2v2Read, PumpFakeDuelAssessment, ShotWindowAssessment,
-    WpPassInput,
+    follow_play_late_penalty, Advantage3v3Read, CandidateAction, DuelPlayerKinematics,
+    EndgameWpContext, EpvEvaluator, EpvShotContext, Pnr2v2Read, PumpFakeDuelAssessment,
+    ShotWindowAssessment, WpPassInput,
 };
 use crate::{config_ir::*, enums::*, state::*};
 
@@ -92,6 +92,7 @@ pub(super) struct HandlerEpvScoreContext<'a> {
     pub(super) handler_feet_ticks: u16,
     pub(super) observed_coverage: Option<PnrCoverageKind>,
     pub(super) pnr_read: Pnr2v2Read,
+    pub(super) adv_3v3: Advantage3v3Read,
     pub(super) follow_play_target: Option<FollowPlayTarget>,
     pub(super) switch_iso_drive_bonus: f64,
     pub(super) switch_iso_shot_bonus: f64,
@@ -99,7 +100,6 @@ pub(super) struct HandlerEpvScoreContext<'a> {
     pub(super) def_duel: Option<DuelPlayerKinematics>,
     pub(super) shot_window: ShotWindowAssessment,
     pub(super) pump_fake_duel: PumpFakeDuelAssessment,
-    pub(super) second_def_d: f64,
     pub(super) shooter_snap: &'a CompiledPlayerSnapshot,
     pub(super) def_snap: &'a CompiledPlayerSnapshot,
     pub(super) epv_eval: &'a EpvEvaluator<'a>,
@@ -1179,6 +1179,9 @@ impl SimulationEngine {
                         let target_role_idx = self.state.slot_bindings[ctx.off_idx]
                             .role_for_slot_or_default(target_pos);
                         let target_act = active_phase.map(|ph| ph.actions[target_role_idx]);
+                        let adv_tm = ctx.adv_3v3.for_slot(target_slot);
+                        let is_extra_pass_target =
+                            adv_tm.is_some_and(|t| t.is_extra_pass_target);
                         let mut v = pass_cache[t_idx];
                         if handoff.is_some_and(|plan| plan.outlet == Some(target_slot)) {
                             v += 0.25;
@@ -1192,7 +1195,7 @@ impl SimulationEngine {
                                 v -= 5.0;
                             }
                         }
-                        if ctx.handler_feet_ticks < 6 {
+                        if ctx.handler_feet_ticks < 6 && !is_extra_pass_target {
                             v -= 0.26;
                         }
                         if ctx.last_passer_opt == Some(target_r) {
@@ -1305,8 +1308,11 @@ impl SimulationEngine {
                                 || handler_act.is_some_and(|ha| {
                                     ha.0 == 5 && (ha.3 as usize).min(4) == target_role_idx
                                 });
+                            let is_advantage_3v3_pass = is_extra_pass_target
+                                || adv_tm.is_some_and(|t| t.kickout_pass_bonus >= 0.20);
                             if !in_transition
                                 && !is_play_or_cut_pass
+                                && !is_advantage_3v3_pass
                                 && ctx.dist_rim > 5.8
                                 && target_dist_rim > 5.8
                                 && target_c >= 0.22
@@ -1324,18 +1330,26 @@ impl SimulationEngine {
                                     };
                                 v += chain_pen;
                             }
-                            // Drive-and-kick / Post kick-out to open 3PT shooter
+                            // Phase 4: Unified 3v3 Drive-and-Kick & 0.5s Extra Pass scoring
+                            // (strictly public-information-only via `ctx.adv_3v3`, deduplicated
+                            // against legacy kickout via `.max()` with zero double counting).
                             let target_is_three =
                                 self.geom
                                     .is_three_pointer(target_x, target_y, ctx.attack_dir);
-                            if (is_active_drive || is_post_handler || paint_urgent)
-                                && target_c < 0.25
-                                && target_is_three
-                            {
-                                v += 0.35;
-                            } else if paint_urgent {
-                                v += 0.20;
-                            }
+                            let legacy_kickout: f64 =
+                                if (is_active_drive || is_post_handler || paint_urgent)
+                                    && target_c < 0.25
+                                    && target_is_three
+                                {
+                                    0.35
+                                } else if paint_urgent {
+                                    0.20
+                                } else {
+                                    0.0
+                                };
+                            let adv_kickout = adv_tm.map_or(0.0, |t| t.kickout_pass_bonus);
+                            let adv_extra = adv_tm.map_or(0.0, |t| t.extra_pass_bonus);
+                            v += legacy_kickout.max(adv_kickout).max(adv_extra);
                             if self.shot_kinematics.is_some() {
                                 // Phase J: Feed post/roll size-strength mismatch near the paint
                                 if target_r != ROSTER_IDX_NONE
@@ -1371,21 +1385,6 @@ impl SimulationEngine {
                                         }
                                     }
                                 }
-                                // Phase K: Finite-sight advantage-transfer ("one-more") pass on help collapse
-                                let help_collapsed = ctx.second_def_d < 2.7
-                                    || self.state.xout_timer_ds[ctx.def_idx] > 0
-                                    || (is_active_drive && ctx.dist_rim < 4.5);
-                                let handler_facing =
-                                    self.state.players[usize::from(ctx.owner_r)].facing_rad;
-                                v += crate::tactics::assess_advantage_transfer_pass(
-                                    (ctx.ox, ctx.oy),
-                                    handler_facing,
-                                    ctx.shooter_snap.attributes[AttrIdx::PassVision],
-                                    (target_x, target_y),
-                                    target_c,
-                                    target_is_three,
-                                    help_collapsed,
-                                );
                             }
                         }
                         v
@@ -1557,7 +1556,16 @@ impl SimulationEngine {
                         0.0
                     };
                     let late = follow_play_late_penalty(self.state.shot_clock_ds, &self.tunables);
-                    base_follow - paint_passive_penalty - handoff_wait - late
+                    let extra_pass_urgency = if !ctx.in_backcourt_phase
+                        && ctx.adv_3v3.extra_pass_window
+                        && ctx.adv_3v3.extra_pass_clean_window
+                        && !ctx.shot_window.shot_window_clear
+                    {
+                        0.12
+                    } else {
+                        0.0
+                    };
+                    base_follow - paint_passive_penalty - handoff_wait - late - extra_pass_urgency
                 }
                 CandidateAction::Hold => {
                     let screen_wait_bonus = if self.shot_kinematics.is_some()
@@ -1578,8 +1586,18 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
+                    let extra_pass_urgency = if !ctx.in_backcourt_phase
+                        && ctx.adv_3v3.extra_pass_window
+                        && ctx.adv_3v3.extra_pass_clean_window
+                        && !ctx.shot_window.shot_window_clear
+                    {
+                        0.12
+                    } else {
+                        0.0
+                    };
                     ctx.epv_eval.epv_hold(0.004).max(set_play_rhythm - 0.22) - paint_passive_penalty
                         + screen_wait_bonus
+                        - extra_pass_urgency
                 }
                 CandidateAction::PumpFake => {
                     ctx.epv_eval.epv_hold(0.004) - paint_passive_penalty

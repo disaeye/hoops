@@ -417,13 +417,24 @@ impl SimulationEngine {
         }
 
         // Spacing candidates (corner deconfliction prevents 2 teammates targeting same corner).
+        let handler_driving_xy = handler.and_then(|(hr, hx, hy)| {
+            (self.state.players[usize::from(hr)].action_state == PlayerActionState::Drive)
+                .then_some((hx, hy))
+        });
         let shooter_fit = 0.55 * three_pt + 0.45 * catch_shoot;
         for left in [true, false] {
             if !self.corner_occupied_by_other_teammate(off_idx, roster_idx, attack_dir, left) {
                 let target = self.corner_target_xy(attack_dir, left);
                 let d_corner = libm::hypot(player.x_m - target[0], player.y_m - target[1]);
                 let prox = (1.0 - (d_corner / 12.0).clamp(0.0, 1.0)) * 0.18;
-                let score = 0.42 + 0.34 * shooter_fit + 0.10 * offball_mv + prox;
+                let drive_bias = handler_driving_xy.map_or(0.0, |(hx, hy)| {
+                    if libm::hypot(target[0] - hx, target[1] - hy) >= 3.0 {
+                        0.08
+                    } else {
+                        -0.06
+                    }
+                });
+                let score = 0.42 + 0.34 * shooter_fit + 0.10 * offball_mv + prox + drive_bias;
                 push_action(OffBallIntent::SpaceToCorner { left }, score);
             }
         }
@@ -435,7 +446,14 @@ impl SimulationEngine {
                 self.clamp_court_xy(rim.0 - attack_dir * (r * 0.70), side_sign * (r * 0.74));
             let d_wing = libm::hypot(player.x_m - wing_xy[0], player.y_m - wing_xy[1]);
             let prox = (1.0 - (d_wing / 12.0).clamp(0.0, 1.0)) * 0.16;
-            let score = 0.40 + 0.30 * shooter_fit + 0.10 * offball_mv + prox;
+            let drive_bias = handler_driving_xy.map_or(0.0, |(hx, hy)| {
+                if libm::hypot(wing_xy[0] - hx, wing_xy[1] - hy) >= 3.2 {
+                    0.06
+                } else {
+                    -0.05
+                }
+            });
+            let score = 0.40 + 0.30 * shooter_fit + 0.10 * offball_mv + prox + drive_bias;
             push_action(OffBallIntent::SpaceToWing { left }, score);
         }
 

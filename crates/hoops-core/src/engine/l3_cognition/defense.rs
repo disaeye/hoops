@@ -1692,7 +1692,18 @@ impl SimulationEngine {
                 let max_spd = 4.6 + (f64::from(d_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 2.4;
                 let v_toward =
                     ((pr.vx_m_s * dx + pr.vy_m_s * dy) / dist_help.max(0.1)).clamp(-2.0, 2.5);
-                let tta = dist_help / (max_spd + 0.35 * v_toward).max(2.5);
+                let weak_side_credit = if opp < 5
+                    && self.state.ball.position_m[1].abs() >= 1.2
+                    && off_xy[opp].1 * self.state.ball.position_m[1] < 0.0
+                {
+                    0.55
+                } else if opp < 5 && self.state.ball.position_m[1].abs() < 1.2 {
+                    0.15
+                } else {
+                    0.0
+                };
+                let tta = (dist_help / (max_spd + 0.35 * v_toward).max(2.5) - weak_side_credit)
+                    .max(0.0);
                 if tta < best_tta {
                     second_tta = best_tta;
                     second_help_def_pos = low_man_def_pos;
@@ -2570,20 +2581,123 @@ impl SimulationEngine {
             && (active_pnr_cov == PnrCoverageKind::Blitz || base_scheme == 2)
             && is_screener_def;
 
+        let xout_ball_live = !matches!(
+            self.state.ball.ball_state,
+            BallState::ShotFlight | BallState::Loose | BallState::Dead
+        ) && !(self.state.ball.ball_state == BallState::PassFlight
+            && self.state.ball.pass_ctx.is_some_and(|pass| {
+                let tgt_rim_d = self.geom.dist_to_rim(
+                    pass.target_pos_m[0],
+                    pass.target_pos_m[1],
+                    attack_dir,
+                );
+                tgt_rim_d <= 5.6 || pass.target_pos_m[1].abs() <= 3.0
+            }));
+        let xout_rotator_arrived = matches!(self.state.ball.ball_state, BallState::Held | BallState::Dribble)
+            && libm::hypot(px - ball_xy.0, py - ball_xy.1) <= 1.15;
         let active_xout = in_frontcourt
+            && xout_ball_live
+            && !xout_rotator_arrived
             && self.state.xout_timer_ds[def_idx] > 0
             && self.state.xout_rotator_slot[def_idx] == CourtSlot::from_team_pos(def_idx, p_pos);
+        // Select the actual paint/help defender closest to the rotator's vacated matchup
+        // (never bind to dynamic `low_man_def_pos`, which flips across `y = 0`).
+        let xout_rot_pos = if in_frontcourt
+            && xout_ball_live
+            && self.state.xout_timer_ds[def_idx] > 0
+            && !active_xout
+            && !is_on_ball_def
+        {
+            self.state.xout_rotator_slot[def_idx]
+                .filter(|slot| slot.team_index() == def_idx)
+                .map(|slot| slot.lineup_pos())
+                .filter(|&rot_pos| {
+                    let rot_opp =
+                        (self.state.defense_plans[def_idx].matchups()[rot_pos] as usize).min(4);
+                    let rot_opp_r = self.state.team_states[off_idx].active_lineup_slots[rot_opp];
+                    if rot_opp_r == ROSTER_IDX_NONE {
+                        return false;
+                    }
+                    let rx_m = self.state.players[usize::from(rot_opp_r)].x_m;
+                    let ry_m = self.state.players[usize::from(rot_opp_r)].y_m;
+                    let mut best_dp: Option<usize> = None;
+                    let mut best_d = 9.5_f64;
+                    for dp in 0..5 {
+                        if dp == rot_pos {
+                            continue;
+                        }
+                        let dp_opp =
+                            (self.state.defense_plans[def_idx].matchups()[dp] as usize).min(4);
+                        if dp_opp == handler_pos_idx {
+                            continue;
+                        }
+                        let dr = self.state.team_states[def_idx].active_lineup_slots[dp];
+                        let dp_opp_r = self.state.team_states[off_idx].active_lineup_slots[dp_opp];
+                        if dr == ROSTER_IDX_NONE || dp_opp_r == ROSTER_IDX_NONE {
+                            continue;
+                        }
+                        let d_pl = &self.state.players[usize::from(dr)];
+                        let o_pl = &self.state.players[usize::from(dp_opp_r)];
+                        let d_rim = libm::hypot(d_pl.x_m - rim_xy.0, d_pl.y_m - rim_xy.1);
+                        let d_own = libm::hypot(d_pl.x_m - o_pl.x_m, d_pl.y_m - o_pl.y_m);
+                        if d_rim <= 4.8 && d_own >= 1.85 {
+                            let d_rot_opp = libm::hypot(d_pl.x_m - rx_m, d_pl.y_m - ry_m);
+                            if d_rot_opp < best_d {
+                                best_d = d_rot_opp;
+                                best_dp = Some(dp);
+                            }
+                        }
+                    }
+                    best_dp == Some(p_pos)
+                })
+        } else {
+            None
+        };
+
+        if active_xout {
+            debug_flags |= 1 << 4;
+            // Track live pass target during flight or current ball handler after catch (not hardcoded corner).
+            let closeout_anchor = if let Some(pass) = self.state.ball.pass_ctx {
+                (pass.target_pos_m[0], pass.target_pos_m[1])
+            } else {
+                ball_xy
+            };
+            let vx = rim_xy.0 - closeout_anchor.0;
+            let vy = rim_xy.1 - closeout_anchor.1;
+            let vn = libm::hypot(vx, vy).max(0.4);
+            let step = 0.90_f64.min(vn * 0.65);
+            let (cx, cy) = bounds.clamp(
+                closeout_anchor.0 + (vx / vn) * step,
+                closeout_anchor.1 + (vy / vn) * step,
+            );
+            return DefenseKinematicTarget::new(
+                cx,
+                cy,
+                Some(PlayerActionState::Closeout),
+                0.98,
+                false,
+                debug_flags,
+            );
+        }
 
         // Compute base man-to-man / PnR / X-Out coverage assignment target
-        let (mut tx, mut ty, mut spd_scale, on_ball_flag) = if active_xout {
+        let (mut tx, mut ty, mut spd_scale, on_ball_flag) = if let Some(rot_pos) = xout_rot_pos {
+            // Real X-Out cross-rotation: former Low-Man rotates out to cover the rotator's vacated wing matchup.
             debug_flags |= 1 << 4;
-            let b_side = if ball_xy.1 >= 0.0 { 1.0 } else { -1.0 };
-            (
-                rim_xy.0 - attack_dir * 1.35,
-                b_side * (self.geom.corner_three_dist_m - 0.3),
-                0.96,
-                false,
-            )
+            let rot_opp = (self.state.defense_plans[def_idx].matchups()[rot_pos] as usize).min(4);
+            let rot_opp_r = self.state.team_states[off_idx].active_lineup_slots[rot_opp];
+            if rot_opp_r != ROSTER_IDX_NONE {
+                let rx_m = self.state.players[usize::from(rot_opp_r)].x_m;
+                let ry_m = self.state.players[usize::from(rot_opp_r)].y_m;
+                let vx = rim_xy.0 - rx_m;
+                let vy = rim_xy.1 - ry_m;
+                let vn = libm::hypot(vx, vy).max(0.4);
+                let step = 1.05_f64.min(vn * 0.65);
+                let (cx, cy) = bounds.clamp(rx_m + (vx / vn) * step, ry_m + (vy / vn) * step);
+                (cx, cy, 0.94, false)
+            } else {
+                (rim_xy.0 - attack_dir * 3.0, ball_xy.1 * 0.5, 0.90, false)
+            }
         } else if is_on_ball_def {
             let vx = rim_xy.0 - ball_xy.0;
             let vy = rim_xy.1 - ball_xy.1;
@@ -2780,11 +2894,19 @@ impl SimulationEngine {
                 let ball_dist_rim = libm::hypot(rim_xy.0 - ball_xy.0, rim_xy.1 - ball_xy.1);
                 let paint_rim_threat =
                     ball_dist_rim <= 4.25 && (ball_xy.0 - rim_xy.0) * attack_dir <= 0.8;
-                // Low-Man Tag roller & paint protection during active drive / Blitz / paint rim threat
+                let roller_rim_threat = active_screener_pos.is_some_and(|sp| {
+                    let sr = self.state.team_states[off_idx].active_lineup_slots[sp];
+                    sr != ROSTER_IDX_NONE && {
+                        let rp = &self.state.players[usize::from(sr)];
+                        libm::hypot(rim_xy.0 - rp.x_m, rim_xy.1 - rp.y_m) <= 4.4
+                    }
+                });
+                // Low-Man Tag roller & paint protection during active drive / Blitz / paint rim threat / roller dive
                 if in_frontcourt
                     && low_man_def_pos == Some(p_pos)
                     && (handler_is_driving
                         || paint_rim_threat
+                        || roller_rim_threat
                         || (screen_active
                             && matches!(
                                 active_pnr_cov,
@@ -2872,9 +2994,38 @@ impl SimulationEngine {
                     help_shrink = help_shrink.max(82.0);
                 }
                 let is_second_help = coordination.second_help_def_pos == Some(p_pos)
-                    && (paint_rim_threat || handler_is_driving);
+                    && gp_shrink >= 35.0
+                    && (paint_rim_threat || handler_is_driving || roller_rim_threat);
+                // Layer-2 weak-side Sink / Split-Two: scaled by team `help_shrink_level` (`gp_shrink`)
+                // so stay-home teams (`gp_shrink < 35`) preserve tight shooter attachment.
                 if is_second_help {
-                    help_shrink = help_shrink.max(78.0);
+                    let sink_t = ((gp_shrink - 35.0) / 55.0).clamp(0.0, 1.0);
+                    if let Some(lm_pos) = low_man_def_pos {
+                        let lm_opp =
+                            (self.state.defense_plans[def_idx].matchups()[lm_pos] as usize).min(4);
+                        let lm_opp_r = self.state.team_states[off_idx].active_lineup_slots[lm_opp];
+                        if lm_opp_r != ROSTER_IDX_NONE && lm_opp != opp_pos {
+                            let vx_vac = self.state.players[usize::from(lm_opp_r)].x_m;
+                            let vy_vac = self.state.players[usize::from(lm_opp_r)].y_m;
+                            let mid_x = 0.52 * mx + 0.48 * vx_vac;
+                            let mid_y = 0.52 * my + 0.48 * vy_vac;
+                            let split_x = 0.86 * mid_x + 0.14 * rim_xy.0;
+                            let split_y = 0.86 * mid_y + 0.14 * rim_xy.1;
+                            let alpha = 0.25 + 0.75 * sink_t;
+                            let sink_x = mx + alpha * (split_x - mx);
+                            let sink_y = my + alpha * (split_y - my);
+                            let (cx, cy) = bounds.clamp(sink_x, sink_y);
+                            return DefenseKinematicTarget::new(
+                                cx,
+                                cy,
+                                None,
+                                0.88,
+                                false,
+                                debug_flags,
+                            );
+                        }
+                    }
+                    help_shrink = help_shrink.max(45.0 + 35.0 * sink_t);
                 }
                 let (_, _, help_xy) = compute_help_triangle(
                     HelpTriangleInput {

@@ -273,7 +273,7 @@ fn a_restored_transition_keeps_the_same_lanes_and_lane_spots() {
     let mut anchor = crate::slice::ReplayBoundary::opening(&engine.state).unwrap();
     let mut commands = Vec::new();
     let mut found = false;
-    for _ in 0..12000 {
+    for _ in 0..28800 {
         let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
         let (next, _) = anchor.observe_step(status, &engine.state).unwrap().unwrap();
         anchor = next;
