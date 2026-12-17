@@ -1,0 +1,426 @@
+//! L3 去中心化动态防守壳层（Decentralized Dynamic Defensive Shell）。
+//!
+//! 严格遵守 Emergence v2.3 边界与 0-alloc 确定性原则：
+//! - 每名防守球员仅基于自身 `WorldBelief`、`CourtGeometry`、己方 `matchups` 与己方 `CoachIntent`
+//!   独立推导出当前防守壳层角色（`OnBall` / `StrongSideDeny` / `NailHelper` / `LowMan` / `WeakSidePerimeter`）。
+//! - 绝不读取任何队友或对手的私有 `ActiveIntent`，绝不依赖中央调度状态机。
+//! - 全程纯栈标量与 `libm` 数学，100% Home/Away 180° 几何对称，动态适配 NBA/FIBA 场地尺寸。
+
+use crate::engine::l3_cognition::harness::WorldBelief;
+use crate::physics::CourtGeometry;
+
+/// 去中心化防守壳层角色（0-alloc, `Copy`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellRole {
+    /// 主防持球人
+    OnBall,
+    /// 强侧（球侧）一传位紧逼/拒传防守人：保持强侧纪律，不被打穿绝不盲目收缩篮下
+    StrongSideDeny,
+    /// 弱侧高位/罚球线钉子位（Nail）协防人：仅在持球人实际突破外线平面朝钉子位/油漆区攻击时触发假协防回撤
+    NailHelper,
+    /// 弱侧最深护框协防人（Low Man）：在突破深入（`handler_dist_rim < 6.2m`）或顺下切入时承担首要 `HelpRim` / 顶顺下职责
+    LowMan,
+    /// 弱侧非 LowMan 外线防守人：稳守射手，仅在 LowMan 已收缩护框（X-Out 轮转）或传球飞向己方防区无人看守队友时执行 `RotateCloseout`
+    WeakSidePerimeter,
+}
+
+/// 单名防守人从自身 `WorldBelief` 推导出的壳层态势上下文（0-alloc, `Copy`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellAssignment {
+    pub role: ShellRole,
+    /// 罚球线钉子位（Nail）坐标（动态适配 NBA/FIBA 与攻防方向）
+    pub nail_xy: [f64; 2],
+    /// 弱侧 LowMan 是否已收缩护框（距篮筐 < 2.85m），用于驱动弱侧外线 X-Out 轮转
+    pub low_man_collapsed: bool,
+    /// 持球人是否正在越过外线平面向钉子位/油漆区施压突破
+    pub handler_penetrating_perimeter: bool,
+    /// 是否达到 LowMan 护框/顶顺下触发条件（突破深入 < 6.2m 或可见顺下者）
+    pub rim_help_triggered: bool,
+    /// 若 LowMan 已收缩护框，记录其被放空的弱侧进攻人对位坐标（用于 X-Out 轮转参考）
+    pub vacated_low_man_off_xy: Option<[f64; 2]>,
+    /// 弱侧外线协防队友是否已就位可承担 X-Out 轮转（用于折扣 LowMan 放空射手的边际代价）
+    pub weak_side_xout_ready: bool,
+}
+
+/// 判断坐标 `y` 是否位于相对于持球人 `ball_y` 的弱侧（100% Home/Away 180° 旋转对称）。
+#[inline]
+pub fn is_weak_side_y(ball_y: f64, target_y: f64) -> bool {
+    if libm::fabs(ball_y) < 1.2 {
+        return false;
+    }
+    let ball_side_sign = if ball_y >= 0.0 { 1.0 } else { -1.0 };
+    target_y * ball_side_sign < -0.35
+}
+
+/// 判断坐标 `y` 是否位于相对于持球人 `ball_y` 的强侧（100% Home/Away 180° 旋转对称）。
+#[inline]
+pub fn is_strong_side_y(ball_y: f64, target_y: f64) -> bool {
+    if libm::fabs(ball_y) < 1.2 {
+        return false;
+    }
+    let ball_side_sign = if ball_y >= 0.0 { 1.0 } else { -1.0 };
+    target_y * ball_side_sign >= -0.35
+}
+
+/// 基于单名防守人自身的 `WorldBelief`、`CourtGeometry` 与己方 `matchups`，
+/// 去中心化计算其 `ShellAssignment`（0-alloc、Home/Away 严格对称）。
+#[allow(clippy::too_many_arguments)]
+pub fn classify_defensive_shell(
+    belief: &WorldBelief,
+    geom: &CourtGeometry,
+    slot: usize,
+    off_idx: usize,
+    def_idx: usize,
+    rim_xy: (f64, f64),
+    attack_dir: f64,
+    matchups: &[u8; 5],
+    handler_xy: [f64; 2],
+    has_handler: bool,
+    handler_slot: usize,
+    handler_is_driving: bool,
+    any_roller_visible: bool,
+) -> ShellAssignment {
+    let pos_idx = slot % 5;
+    let my_off_pos = usize::from(matchups[pos_idx]).min(4);
+    let my_off_slot = off_idx * 5 + my_off_pos;
+
+    // 罚球线中央钉子位（Nail）：距篮筐约为油漆区长度减篮筐内缩 + 0.35m，y = 0
+    let nail_dist = (geom.paint_length_m - geom.rim_offset_m + 0.35).max(3.8);
+    let nail_xy = [rim_xy.0 - attack_dir * nail_dist, 0.0];
+
+    let handler_dist_rim = libm::hypot(rim_xy.0 - handler_xy[0], rim_xy.1 - handler_xy[1]);
+    let perim_plane = (geom.three_arc_radius_m + 0.35).max(7.2);
+    let handler_penetrating_perimeter =
+        (handler_is_driving && handler_dist_rim < perim_plane) || handler_dist_rim < 5.6;
+    let rim_help_triggered =
+        (handler_dist_rim < 6.8 && handler_is_driving)
+            || handler_dist_rim < 5.2
+            || any_roller_visible;
+
+    if has_handler && handler_slot == my_off_slot {
+        return ShellAssignment {
+            role: ShellRole::OnBall,
+            nail_xy,
+            low_man_collapsed: false,
+            handler_penetrating_perimeter,
+            rim_help_triggered,
+            vacated_low_man_off_xy: None,
+            weak_side_xout_ready: false,
+        };
+    }
+
+    let ball_centered = libm::fabs(handler_xy[1]) < 1.2;
+
+    // 收集 5 名防守人的对位进攻坐标（纯从自身 WorldBelief 与己方 matchups 读取）
+    let mut off_xy_by_def = [[rim_xy.0 - attack_dir * 5.0, 0.0]; 5];
+    let mut def_active = [false; 5];
+    let mut is_on_ball_def = [false; 5];
+    let mut off_dist_rim = [99.0_f64; 5];
+    let mut off_weak = [false; 5];
+
+    for d_pos in 0..5 {
+        let d_slot = def_idx * 5 + d_pos;
+        if !belief.actors[d_slot].active {
+            continue;
+        }
+        def_active[d_pos] = true;
+        let o_pos = usize::from(matchups[d_pos]).min(4);
+        let o_slot = off_idx * 5 + o_pos;
+        if has_handler && handler_slot == o_slot {
+            is_on_ball_def[d_pos] = true;
+        }
+        let oxy = if belief.actors[o_slot].active {
+            belief.actors[o_slot].pos_xy
+        } else {
+            belief.actors[d_slot].pos_xy
+        };
+        off_xy_by_def[d_pos] = oxy;
+        off_dist_rim[d_pos] = libm::hypot(rim_xy.0 - oxy[0], rim_xy.1 - oxy[1]);
+        off_weak[d_pos] = is_weak_side_y(handler_xy[1], oxy[1]);
+    }
+
+    // 1. 选出唯一 LowMan（基于护框可达性）：
+    //    - 任何对位已处于油漆区协防半径内（off_dist_rim < 3.5m）的无球防守人始终具备 LowMan 资格（含强侧扣篮位）；
+    //    - 外线对位（>= 3.5m）之间优先弱侧最深者，弱侧偏好打破外线平局；
+    //    - 平局按 d_pos (0..5) 打破，确保 Home/Away 100% 几何对称。
+    let any_weak = (0..5).any(|p| def_active[p] && !is_on_ball_def[p] && off_weak[p]);
+    let mut low_man_pos: Option<usize> = None;
+    let mut low_man_score = f64::INFINITY;
+    for d_pos in 0..5 {
+        if !def_active[d_pos] || is_on_ball_def[d_pos] {
+            continue;
+        }
+        let d = off_dist_rim[d_pos];
+        let reach_score = if d < 3.5 {
+            // 油漆区/扣篮位对位天然最近护框，弱侧微小优先打破平局
+            d - if off_weak[d_pos] { 0.25 } else { 0.0 }
+        } else if any_weak && !off_weak[d_pos] {
+            // 外线强侧对位仅在无弱侧外线与油漆区护框者时才兜底
+            d + 4.5
+        } else {
+            d
+        };
+        if reach_score + 0.05 < low_man_score {
+            low_man_score = reach_score;
+            low_man_pos = Some(d_pos);
+        }
+    }
+
+    // 检查 LowMan 是否已经收缩护框（仅凭自身 WorldBelief 观测其物理位置）
+    let mut low_man_collapsed = false;
+    let mut vacated_low_man_off_xy = None;
+    if let Some(lm_pos) = low_man_pos {
+        if lm_pos != pos_idx {
+            let lm_slot = def_idx * 5 + lm_pos;
+            let lm_xy = belief.actors[lm_slot].pos_xy;
+            let lm_d_rim = libm::hypot(rim_xy.0 - lm_xy[0], rim_xy.1 - lm_xy[1]);
+            let lm_off_xy = off_xy_by_def[lm_pos];
+            let lm_off_gap = libm::hypot(lm_xy[0] - lm_off_xy[0], lm_xy[1] - lm_off_xy[1]);
+            if lm_d_rim < 2.85 && lm_off_gap > 2.4 {
+                low_man_collapsed = true;
+                vacated_low_man_off_xy = Some(lm_off_xy);
+            }
+        }
+    }
+
+    // 2. 选出唯一 NailHelper：在非 LowMan 的弱侧无球防守人中（或球居中时的高位槽位防守人中），
+    //    选出最靠近罚球线钉子位（nail_xy）且距钉子位 < 7.8m 的防守人。
+    let mut nail_pos: Option<usize> = None;
+    let mut best_nail_d = 7.8_f64;
+    for d_pos in 0..5 {
+        if !def_active[d_pos] || is_on_ball_def[d_pos] || Some(d_pos) == low_man_pos {
+            continue;
+        }
+        let eligible = if ball_centered {
+            off_dist_rim[d_pos] >= 4.0 && off_dist_rim[d_pos] <= 9.8
+        } else {
+            off_weak[d_pos]
+        };
+        if !eligible {
+            continue;
+        }
+        let oxy = off_xy_by_def[d_pos];
+        let d_nail = libm::hypot(oxy[0] - nail_xy[0], oxy[1] - nail_xy[1]);
+        if d_nail + 0.05 < best_nail_d {
+            best_nail_d = d_nail;
+            nail_pos = Some(d_pos);
+        }
+    }
+
+    let role = if Some(pos_idx) == low_man_pos {
+        ShellRole::LowMan
+    } else if Some(pos_idx) == nail_pos {
+        ShellRole::NailHelper
+    } else if !ball_centered && is_strong_side_y(handler_xy[1], off_xy_by_def[pos_idx][1]) {
+        ShellRole::StrongSideDeny
+    } else if ball_centered {
+        let d_ball = libm::hypot(
+            off_xy_by_def[pos_idx][0] - handler_xy[0],
+            off_xy_by_def[pos_idx][1] - handler_xy[1],
+        );
+        if d_ball < 6.8 {
+            ShellRole::StrongSideDeny
+        } else {
+            ShellRole::WeakSidePerimeter
+        }
+    } else {
+        ShellRole::WeakSidePerimeter
+    };
+
+    // 检测弱侧是否已有非 LowMan 无球防守人处于 X-Out 轮转就位区（用于边际 EPV 折扣 LowMan 放空代价）
+    let mut weak_side_xout_ready = false;
+    if let Some(lm_pos) = low_man_pos {
+        let lm_off_xy = off_xy_by_def[lm_pos];
+        for d_pos in 0..5 {
+            if !def_active[d_pos] || is_on_ball_def[d_pos] || d_pos == lm_pos {
+                continue;
+            }
+            let d_slot = def_idx * 5 + d_pos;
+            let d_xy = belief.actors[d_slot].pos_xy;
+            let dist_to_lm_off = libm::hypot(d_xy[0] - lm_off_xy[0], d_xy[1] - lm_off_xy[1]);
+            if (off_weak[d_pos] || ball_centered) && dist_to_lm_off < 6.2 {
+                weak_side_xout_ready = true;
+                break;
+            }
+        }
+    }
+
+    ShellAssignment {
+        role,
+        nail_xy,
+        low_man_collapsed,
+        handler_penetrating_perimeter,
+        rim_help_triggered,
+        vacated_low_man_off_xy,
+        weak_side_xout_ready,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_ir::RuleSet;
+    use crate::engine::l3_cognition::harness::BeliefSlot;
+
+    fn nba_geom() -> CourtGeometry {
+        CourtGeometry::from_rules(&RuleSet::nba_default().court)
+    }
+
+    fn make_slot(x: f64, y: f64) -> BeliefSlot {
+        BeliefSlot {
+            pos_xy: [x, y],
+            vel_xy: [0.0, 0.0],
+            facing_rad: 0.0,
+            staleness_ticks: 0,
+            visible: true,
+            active: true,
+            has_ball: false,
+            dribble_gathered: false,
+            action_cue: 0,
+            signal_cue: 0,
+            signal_target_slot: 0xFF,
+        }
+    }
+
+    #[test]
+    fn shell_assigns_all_five_roles_and_is_home_away_symmetric() {
+        let geom = nba_geom();
+        let home_rim = geom.rim_xy(1.0);
+        let away_rim = geom.rim_xy(-1.0);
+        let matchups = [0u8, 1, 2, 3, 4];
+
+        // Standard 5-out formation with handler on right wing (+y):
+        // 0: handler (6.5, 4.5) -> OnBall
+        // 1: strong-side corner (11.2, 6.4) -> StrongSideDeny
+        // 2: weak-side slot/top (5.8, -1.6) -> NailHelper
+        // 3: weak-side wing (7.5, -5.8) -> WeakSidePerimeter
+        // 4: weak-side corner (11.4, -6.2) -> LowMan (deepest on weak side)
+        let off_pts = [
+            (6.5, 4.5),
+            (11.2, 6.4),
+            (5.8, -1.6),
+            (7.5, -5.8),
+            (11.4, -6.2),
+        ];
+        let def_pts = [
+            (7.5, 3.8),
+            (11.4, 5.2),
+            (7.2, -1.0),
+            (8.6, -4.5),
+            (11.5, -4.2),
+        ];
+
+        // Home offense (slots 0..5), Away defense (slots 5..10)
+        let mut b_home_off = WorldBelief::default();
+        b_home_off.ball.owner_slot = 0;
+        for i in 0..5 {
+            b_home_off.actors[i] = make_slot(off_pts[i].0, off_pts[i].1);
+            b_home_off.actors[5 + i] = make_slot(def_pts[i].0, def_pts[i].1);
+        }
+        b_home_off.actors[0].has_ball = true;
+
+        // Away offense (slots 5..10) rotated 180°, Home defense (slots 0..5)
+        let mut b_away_off = WorldBelief::default();
+        b_away_off.ball.owner_slot = 5;
+        for i in 0..5 {
+            b_away_off.actors[5 + i] = make_slot(-off_pts[i].0, -off_pts[i].1);
+            b_away_off.actors[i] = make_slot(-def_pts[i].0, -def_pts[i].1);
+        }
+        b_away_off.actors[5].has_ball = true;
+
+        let expected = [
+            ShellRole::OnBall,
+            ShellRole::StrongSideDeny,
+            ShellRole::NailHelper,
+            ShellRole::WeakSidePerimeter,
+            ShellRole::LowMan,
+        ];
+
+        for (pos, &exp_role) in expected.iter().enumerate() {
+            let away_def = classify_defensive_shell(
+                &b_home_off,
+                &geom,
+                5 + pos,
+                0,
+                1,
+                home_rim,
+                1.0,
+                &matchups,
+                [off_pts[0].0, off_pts[0].1],
+                true,
+                0,
+                false,
+                false,
+            );
+            let home_def = classify_defensive_shell(
+                &b_away_off,
+                &geom,
+                pos,
+                1,
+                0,
+                away_rim,
+                -1.0,
+                &matchups,
+                [-off_pts[0].0, -off_pts[0].1],
+                true,
+                5,
+                false,
+                false,
+            );
+            assert_eq!(away_def.role, exp_role, "away defender pos {pos} mismatch");
+            assert_eq!(
+                home_def.role, away_def.role,
+                "Home/Away symmetry broken for defender pos {pos}"
+            );
+            assert!((home_def.nail_xy[0] + away_def.nail_xy[0]).abs() < 1e-6);
+            assert!((home_def.nail_xy[1] + away_def.nail_xy[1]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn low_man_reachability_keeps_strong_side_paint_matchup_eligible() {
+        let geom = nba_geom();
+        let home_rim = geom.rim_xy(1.0);
+        let away_rim = geom.rim_xy(-1.0);
+        let matchups = [0u8, 1, 2, 3, 4];
+
+        // 4-out-1-in: handler on right wing (+y), dunker-spot big (pos 4) inside paint on strong side (d_rim ~2.3m),
+        // weak-side corner (pos 3) at 6.4m. Pos 4 defender must win LowMan by reachability!
+        let off_pts = [
+            (6.5, 4.5),
+            (11.2, 6.4),
+            (5.8, -1.6),
+            (11.4, -6.2),
+            (10.6, 1.5), // strong-side dunker spot (< 3.5m from rim)
+        ];
+        let def_pts = [
+            (7.5, 3.8),
+            (11.4, 5.2),
+            (7.2, -1.0),
+            (11.4, -4.6),
+            (11.1, 1.0),
+        ];
+
+        let mut b_home = WorldBelief::default();
+        b_home.ball.owner_slot = 0;
+        let mut b_away = WorldBelief::default();
+        b_away.ball.owner_slot = 5;
+        for i in 0..5 {
+            b_home.actors[i] = make_slot(off_pts[i].0, off_pts[i].1);
+            b_home.actors[5 + i] = make_slot(def_pts[i].0, def_pts[i].1);
+            b_away.actors[5 + i] = make_slot(-off_pts[i].0, -off_pts[i].1);
+            b_away.actors[i] = make_slot(-def_pts[i].0, -def_pts[i].1);
+        }
+        b_home.actors[0].has_ball = true;
+        b_away.actors[5].has_ball = true;
+
+        let away_d4 = classify_defensive_shell(
+            &b_home, &geom, 9, 0, 1, home_rim, 1.0, &matchups, [6.5, 4.5], true, 0, true, false,
+        );
+        let home_d4 = classify_defensive_shell(
+            &b_away, &geom, 4, 1, 0, away_rim, -1.0, &matchups, [-6.5, -4.5], true, 5, true, false,
+        );
+        assert_eq!(away_d4.role, ShellRole::LowMan);
+        assert_eq!(home_d4.role, ShellRole::LowMan);
+    }
+}

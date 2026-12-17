@@ -48,7 +48,7 @@ pub use l3_cognition::{
     ActiveIntent, BallBelief, BeliefSlot, GameMemory, IntentKind, MotorCommand, PlayerHarness,
     PublicCue, SpeedMode, WorldBelief,
 };
-pub use l4_coach::coach_intent::{CoachIntent, DefensePlaybooks};
+pub use l4_coach::coach_intent::{CoachIntent, DefensePlaybooks, PlayConcept};
 pub use policy_control::{PendingPolicySwitchSnapshot, PolicyControlSnapshot};
 pub use probes::decision_diagnostic_probe::{
     DecisionDiagnosticConfig, DecisionDiagnosticProbe, DecisionDiagnosticRecord,

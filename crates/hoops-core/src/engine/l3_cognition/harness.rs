@@ -749,6 +749,9 @@ pub(crate) fn write_coi1_tlv(
         write_f32_le(ci.perimeter_pressure, out);
         write_f32_le(ci.help_aggressiveness, out);
     }
+    for ci in intents {
+        ci.play_concept.as_u8().write_canonical_le(out);
+    }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
@@ -784,6 +787,11 @@ pub(crate) fn read_coi1_tlv_opt(
         ci.pnr_blitz_bias = read_f32_le(&mut sub)?;
         ci.perimeter_pressure = read_f32_le(&mut sub)?;
         ci.help_aggressiveness = read_f32_le(&mut sub)?;
+    }
+    if sub.remaining() > 0 {
+        for ci in &mut intents {
+            ci.play_concept = crate::PlayConcept::try_from_u8(u8::read_canonical_le(&mut sub)?)?;
+        }
     }
     sub.ensure_eof()?;
     Ok(Some(intents))
@@ -849,5 +857,90 @@ mod tests {
         assert_eq!(decoded[0].belief.actors[2].signal_target_slot, 4);
         assert_eq!(decoded[5].belief.actors[1].signal_cue, PublicCue::SlipOrRoll as u8);
         assert_eq!(decoded[5].belief.actors[1].signal_target_slot, 0xFF);
+    }
+
+    #[test]
+    fn coi1_tlv_decodes_legacy_90_byte_payload_with_default_play_concept() {
+        let intents = [
+            crate::CoachIntent {
+                spacing_bias: 0.72,
+                screen_bias: 0.54,
+                preferred_handler_slot: 1,
+                ..crate::CoachIntent::default()
+            },
+            crate::CoachIntent {
+                rim_protect_priority: 0.81,
+                pnr_drop_bias: 0.63,
+                preferred_handler_slot: 2,
+                ..crate::CoachIntent::default()
+            },
+        ];
+        // Build legacy 90-byte COI1 payload (without trailing 2 play_concept bytes)
+        let mut full = Vec::new();
+        write_coi1_tlv(&intents, &mut full);
+        assert_eq!(full.len(), 8 + 92);
+        let mut legacy = Vec::with_capacity(8 + 90);
+        legacy.extend_from_slice(COACH_INTENT_TAG);
+        90u32.write_canonical_le(&mut legacy);
+        legacy.extend_from_slice(&full[8..8 + 90]);
+
+        let mut reader = CanonicalReader::new(&legacy);
+        let decoded = read_coi1_tlv_opt(&mut reader)
+            .expect("legacy 90-byte COI1 must decode")
+            .expect("present COI1");
+        reader.ensure_eof().expect("eof");
+        assert_eq!(decoded[0].play_concept, crate::PlayConcept::HighPnrSpread);
+        assert_eq!(decoded[1].play_concept, crate::PlayConcept::HighPnrSpread);
+        assert!((decoded[0].spacing_bias - 0.72).abs() < 1e-6);
+        assert!((decoded[1].rim_protect_priority - 0.81).abs() < 1e-6);
+    }
+
+    #[test]
+    fn coi1_tlv_roundtrips_all_four_play_concepts_and_rejects_invalid_tag() {
+        let all = [
+            crate::PlayConcept::FiveOutMotion,
+            crate::PlayConcept::HighPnrSpread,
+            crate::PlayConcept::HornsAction,
+            crate::PlayConcept::FourOutOneIn,
+        ];
+        for (i, &c0) in all.iter().enumerate() {
+            let c1 = all[(i + 1) % all.len()];
+            let intents = [
+                crate::CoachIntent {
+                    play_concept: c0,
+                    ..crate::CoachIntent::default()
+                },
+                crate::CoachIntent {
+                    play_concept: c1,
+                    ..crate::CoachIntent::default()
+                },
+            ];
+            let mut buf = Vec::new();
+            write_coi1_tlv(&intents, &mut buf);
+            assert_eq!(buf.len(), 8 + 92);
+            let mut reader = CanonicalReader::new(&buf);
+            let decoded = read_coi1_tlv_opt(&mut reader)
+                .expect("92-byte COI1 must decode")
+                .expect("present COI1");
+            reader.ensure_eof().expect("eof");
+            assert_eq!(decoded, intents);
+        }
+
+        // Corrupt play_concept bytes to invalid tags (4 and 255) -> Err(DecodeError::InvalidEnumValue)
+        for bad_tag in [4u8, 255u8] {
+            let mut buf = Vec::new();
+            write_coi1_tlv(&[crate::CoachIntent::default(); 2], &mut buf);
+            let last = buf.len() - 1;
+            buf[last] = bad_tag;
+            let mut reader = CanonicalReader::new(&buf);
+            let err = read_coi1_tlv_opt(&mut reader).expect_err("invalid PlayConcept tag must fail");
+            assert!(matches!(
+                err,
+                DecodeError::InvalidEnumValue {
+                    field: "PlayConcept",
+                    value
+                } if value == u32::from(bad_tag)
+            ));
+        }
     }
 }

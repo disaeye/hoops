@@ -30,6 +30,59 @@ impl DefensePlaybooks {
     }
 }
 
+/// L4 教练发给己方的共享进攻概念先验（0-alloc, `Copy`）。
+///
+/// 用于引导半场结构性落位与弧顶发起触发语法（随后自然流入 Read & React），
+/// 绝不作为硬编码逐拍脚本或固定拍数状态机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayConcept {
+    /// 5-Out 动态空间：五人拉开三分线外，重传切、突分与外线牵制
+    FiveOutMotion,
+    /// 高位挡拆拉开：持球人在弧顶发起高位挡拆，其余三人分占两底角与弱侧翼
+    #[default]
+    HighPnrSpread,
+    /// 双高位牛角（Horns）：两名大个子落位两肘区，两射手占两底角，持球人在弧顶选侧挡拆发起
+    HornsAction,
+    /// 4-Out 1-In：四外一内（弱侧扣篮位/低位轴心 + 外线四射手）
+    FourOutOneIn,
+}
+
+impl PlayConcept {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::FiveOutMotion => 0,
+            Self::HighPnrSpread => 1,
+            Self::HornsAction => 2,
+            Self::FourOutOneIn => 3,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::FiveOutMotion,
+            2 => Self::HornsAction,
+            3 => Self::FourOutOneIn,
+            _ => Self::HighPnrSpread,
+        }
+    }
+
+    #[inline]
+    pub fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::FiveOutMotion),
+            1 => Ok(Self::HighPnrSpread),
+            2 => Ok(Self::HornsAction),
+            3 => Ok(Self::FourOutOneIn),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "PlayConcept",
+                value: u32::from(v),
+            }),
+        }
+    }
+}
+
 /// L4 教练发给**己方球员**的共享战术意图先验（0-alloc, `Copy`）。
 ///
 /// 球员在 `l3_cognition::affordance` 与 `l3_cognition::policy` 中仅将己方 `CoachIntent`
@@ -37,6 +90,8 @@ impl DefensePlaybooks {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoachIntent {
     // --- 进攻共享原则 ---
+    /// 共享进攻起手与结构空间概念先验
+    pub play_concept: PlayConcept,
     /// 外线空间拉开倾向 `[0.0, 1.0]`（越高越倾向 4-out / 5-out 拉开三分线）
     pub spacing_bias: f32,
     /// 掩护/挡拆倾向 `[0.0, 1.0]`（越高越鼓励内线主动上前设障、持球人呼唤掩护）
@@ -68,6 +123,7 @@ pub struct CoachIntent {
 impl Default for CoachIntent {
     fn default() -> Self {
         Self {
+            play_concept: PlayConcept::HighPnrSpread,
             spacing_bias: 0.65,
             screen_bias: 0.60,
             pace_bias: 0.55,
@@ -105,14 +161,28 @@ impl SimulationEngine {
         let tactics = &self.teams[team_idx].tactics;
         let lineup = self.state.team_states[team_idx].active_lineup_slots;
 
-        // 统计己方场上外线射手与空间能力
+        // 统计己方场上外线射手、内线高度与空间能力（严格只读己方数据，0-alloc）
         let mut three_sum = 0.0_f64;
         let mut active_count = 0.0_f64;
+        let mut shooters_count = 0u8;
+        let mut bigs_count = 0u8;
+        let mut min_three = 99u8;
         for &r in &lineup {
             if r != ROSTER_IDX_NONE {
                 let snap = &self.teams[team_idx].players[usize::from(r) % 15];
-                three_sum += f64::from(snap.attributes[AttrIdx::ThreePoint]);
+                let tp = snap.attributes[AttrIdx::ThreePoint];
+                let st = snap.attributes[AttrIdx::Strength];
+                three_sum += f64::from(tp);
                 active_count += 1.0;
+                if tp >= 72 {
+                    shooters_count += 1;
+                }
+                if snap.physical.height_cm >= 203.0 || st >= 76 {
+                    bigs_count += 1;
+                }
+                if tp < min_three {
+                    min_three = tp;
+                }
             }
         }
         let avg_three = if active_count > 0.0 {
@@ -121,6 +191,52 @@ impl SimulationEngine {
             75.0
         };
         let spacing_bias = (0.40 + (avg_three - 60.0) / 80.0).clamp(0.30, 0.92) as f32;
+
+        // 从己方阵容属性、tactics.default_spacing 与 play_weights 确定性推导 PlayConcept（0-alloc）
+        let mut w_five_out = if min_three >= 68 && shooters_count >= 4 { 0.45 } else { 0.15 }
+            + if tactics.default_spacing >= 5 { 0.35 } else { 0.0 };
+        let mut w_high_pnr = 0.40
+            + if bigs_count >= 1 && shooters_count >= 3 { 0.25 } else { 0.0 }
+            + if tactics.default_spacing == 4 { 0.15 } else { 0.0 };
+        let mut w_horns = if bigs_count >= 2 { 0.48 } else { 0.12 };
+        let mut w_four_out_one_in = if min_three < 65 && bigs_count >= 1 { 0.50 } else { 0.15 }
+            + if tactics.default_spacing <= 3 { 0.30 } else { 0.0 };
+        for (play_id, weight) in &tactics.play_weights {
+            if *weight <= 0.0 {
+                continue;
+            }
+            let w = (*weight).min(1.0);
+            let bytes = play_id.as_bytes();
+            let contains_ci = |needle: &[u8]| -> bool {
+                bytes.windows(needle.len()).any(|win| {
+                    win.iter()
+                        .zip(needle.iter())
+                        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                })
+            };
+            if contains_ci(b"horns") {
+                w_horns += w * 0.65;
+            } else if contains_ci(b"five_out") || contains_ci(b"5out") || contains_ci(b"motion") {
+                w_five_out += w * 0.65;
+            } else if contains_ci(b"post") || contains_ci(b"4out") || contains_ci(b"dunker") {
+                w_four_out_one_in += w * 0.65;
+            } else if contains_ci(b"pnr") || contains_ci(b"spread") || contains_ci(b"pick") {
+                w_high_pnr += w * 0.65;
+            }
+        }
+        let mut play_concept = PlayConcept::HighPnrSpread;
+        let mut best_w = w_high_pnr;
+        if w_five_out > best_w {
+            best_w = w_five_out;
+            play_concept = PlayConcept::FiveOutMotion;
+        }
+        if w_horns > best_w {
+            best_w = w_horns;
+            play_concept = PlayConcept::HornsAction;
+        }
+        if w_four_out_one_in > best_w {
+            play_concept = PlayConcept::FourOutOneIn;
+        }
         let pace_bias = (f64::from(tactics.pace) / 100.0).clamp(0.25, 0.90) as f32;
         let preferred_handler_slot = self.preferred_handler_pos(team_idx, None) as u8;
 
@@ -147,6 +263,7 @@ impl SimulationEngine {
         let star_usage_bias = if is_clutch { 0.72 } else { 0.50 };
 
         CoachIntent {
+            play_concept,
             spacing_bias,
             screen_bias: 0.62,
             pace_bias,
@@ -469,9 +586,11 @@ impl SimulationEngine {
                 let ci = &mut self.coach_intents[off_idx];
                 match choice.as_str() {
                     "intent_pnr" => {
+                        ci.play_concept = PlayConcept::HighPnrSpread;
                         ci.screen_bias = (ci.screen_bias + 0.18).min(0.95);
                     }
                     "intent_space" => {
+                        ci.play_concept = PlayConcept::FiveOutMotion;
                         ci.spacing_bias = (ci.spacing_bias + 0.15).min(0.95);
                     }
                     _ => {}

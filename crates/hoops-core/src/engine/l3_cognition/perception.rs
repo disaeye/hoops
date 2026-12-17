@@ -68,7 +68,12 @@ pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize)
             return (PublicCue::CallScreen as u8, tgt);
         }
         if h.intent.kind == IntentKind::Drive || p.action_state == PlayerActionState::Drive {
-            return (PublicCue::AttackRim as u8, 0xFF);
+            let attack_dir = crate::rules::attack_direction(engine.state.quarter, team_idx);
+            let rim_xy = engine.geom.rim_xy(attack_dir);
+            let dist_rim = libm::hypot(rim_xy.0 - p.x_m, rim_xy.1 - p.y_m);
+            if dist_rim <= engine.geom.three_arc_radius_m + 1.5 {
+                return (PublicCue::AttackRim as u8, 0xFF);
+            }
         }
         return (PublicCue::None as u8, 0xFF);
     }

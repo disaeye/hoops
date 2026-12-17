@@ -958,9 +958,25 @@ impl SimulationEngine {
                 self.sync_ball_with_owner();
             }
             IntentKind::CallScreen | IntentKind::Hold => {
-                let p = &mut self.state.players[usize::from(owner_r)];
-                if p.action_state == PlayerActionState::Drive {
-                    p.action_state = PlayerActionState::Dribble;
+                let dist_to_tgt = libm::hypot(intent.target_xy[0] - ox, intent.target_xy[1] - oy);
+                let mut started_controlled_dribble = false;
+                {
+                    let p = &mut self.state.players[usize::from(owner_r)];
+                    if p.action_state == PlayerActionState::Drive {
+                        p.action_state = PlayerActionState::Dribble;
+                    }
+                    if intent.kind == IntentKind::Hold
+                        && p.footwork.dribble_status != DribbleStatus::Gathered
+                        && dist_to_tgt > 0.35
+                    {
+                        begin_live_dribble(p);
+                        p.action_state = PlayerActionState::Dribble;
+                        started_controlled_dribble = true;
+                    }
+                }
+                if started_controlled_dribble {
+                    self.state.ball.ball_state = BallState::Dribble;
+                    self.sync_ball_with_owner();
                 }
             }
             _ => {}

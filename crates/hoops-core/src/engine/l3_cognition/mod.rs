@@ -5,6 +5,7 @@
 
 pub mod advantage;
 pub mod affordance;
+pub mod defensive_shell;
 pub mod harness;
 pub mod motor;
 pub mod perception;
@@ -190,7 +191,7 @@ mod wave2_tests {
         engine.state.ball.ball_state = BallState::PassFlight;
         engine.state.ball.owner_slot = None;
         engine.state.ball.last_touched_by_slot = Some(0);
-        engine.state.ball.position_m = [7.5, 2.0, 1.4];
+        engine.state.ball.position_m = [6.42, 0.87, 1.4];
         engine.state.ball.velocity_m_s = [7.0, 6.4, 0.2];
         engine.state.ball.pass_ctx = Some(PassFlightContext {
             passer_slot: CourtSlot::from_team_pos(0, 0).unwrap(),
