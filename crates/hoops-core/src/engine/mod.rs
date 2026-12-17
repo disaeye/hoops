@@ -989,10 +989,11 @@ impl SimulationEngine {
         {
             let spd = libm::hypot(o_vx, o_vy);
             let owner_p = &mut self.state.players[owner_r as usize];
-            if Self::dribble_movement_counts(self.state.ball.ball_state, spd, owner_p.action_state)
-            {
-                owner_p.dribbles_since_catch = owner_p.dribbles_since_catch.saturating_add(1);
-            }
+            l1_physics::kinematics::advance_dribble_cadence(
+                owner_p,
+                self.state.ball.ball_state,
+                spd,
+            );
             if owner_p.footwork.foot_touched_down_while_lifted
                 && !crate::tactics::release_clears_pivot_lift(&owner_p.footwork)
             {

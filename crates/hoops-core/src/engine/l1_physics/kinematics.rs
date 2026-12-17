@@ -7,7 +7,7 @@
 use crate::config_ir::AttrIdx;
 #[cfg(any(test, feature = "baseline-probe"))]
 use crate::engine::baseline_probe;
-use crate::engine::l1_physics::physics;
+use crate::engine::l1_physics::{feasibility, physics};
 use crate::engine::{
     fiba_active_legal_guarding_position, is_legal_guarding_position, OffBallScreen,
     SimulationEngine, MAX_CONCURRENT_OFFBALL_SCREENS,
@@ -15,6 +15,53 @@ use crate::engine::{
 use crate::physics::{CcdActor, CourtGeometry, MAX_CCD_ACTORS};
 use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::enums::*;
+use crate::state::PlayerRuntimeState;
+
+/// Deciseconds per physical dribble bounce at 10Hz (0.5s per bounce).
+pub(in crate::engine) const DRIBBLE_BOUNCE_CADENCE_DS: u8 = 5;
+
+/// Transition a ball handler from `LiveTripleThreat` into active `Dribbling`,
+/// recording physical dribble bounce #1 and resetting the bounce phase counter.
+#[inline]
+pub(in crate::engine) fn begin_live_dribble(p: &mut PlayerRuntimeState) {
+    if p.footwork.dribble_status == DribbleStatus::LiveTripleThreat {
+        p.footwork.dribble_status = DribbleStatus::Dribbling;
+        p.dribbles_since_catch = p.dribbles_since_catch.saturating_add(1);
+        p.dribble_cycle_ds = 0;
+    }
+}
+
+/// Advance the ball handler's physical dribble bounce cadence (10Hz).
+/// Only increments `dribbles_since_catch` on completed physical bounces while
+/// `DribbleStatus::Dribbling` and moving; never increments while `Gathered`
+/// or `AirborneWithBall`.
+#[inline]
+pub(in crate::engine) fn advance_dribble_cadence(
+    p: &mut PlayerRuntimeState,
+    ball_state: BallState,
+    speed_m_s: f64,
+) {
+    if p.footwork.dribble_status != DribbleStatus::Dribbling {
+        p.dribble_cycle_ds = 0;
+        return;
+    }
+    let counts_active_dribble = ball_state == BallState::Dribble
+        && (SimulationEngine::dribble_movement_counts(ball_state, speed_m_s, p.action_state)
+            || p.action_state == PlayerActionState::Dribble);
+    if !counts_active_dribble {
+        return;
+    }
+    if p.dribbles_since_catch == 0 {
+        p.dribbles_since_catch = 1;
+        p.dribble_cycle_ds = 0;
+        return;
+    }
+    p.dribble_cycle_ds = p.dribble_cycle_ds.saturating_add(1);
+    if p.dribble_cycle_ds >= DRIBBLE_BOUNCE_CADENCE_DS {
+        p.dribbles_since_catch = p.dribbles_since_catch.saturating_add(1);
+        p.dribble_cycle_ds = 0;
+    }
+}
 
 
 /// L1 单球员运动学计划（具名结构体，严格区分冲刺标志与真实持球主防身份）。
@@ -212,7 +259,6 @@ impl SimulationEngine {
         let mut plans: [Option<KinematicTargetPlan>; 10] = [None; 10];
         let mut immediate_lane_exit = [false; 10];
         let mut must_exit_paint = [false; 5];
-        let bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
         // 严格识别真实持球主防者：优先对位持球人的防守者，若发生换防或联防则取物理最近防守者。
         let on_ball_def_pos: Option<usize> = owner_slot_opt
             .filter(|&slot| usize::from(slot) / 5 == off_idx)
@@ -262,8 +308,22 @@ impl SimulationEngine {
                 }
                 let motor = self.player_harnesses[slot_idx].motor;
                 let player_ref = &self.state.players[usize::from(r)];
+                let max_decel = {
+                    let rank = usize::from(r).saturating_sub(team_idx * 15);
+                    let snap = &self.teams[team_idx].players[rank];
+                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8
+                };
                 let (mut tx, mut ty) = if motor.active {
-                    bounds.clamp(motor.target_xy[0], motor.target_xy[1])
+                    let ([px, py], _) = feasibility::project_nav_target(
+                        &self.geom,
+                        [player_ref.x_m, player_ref.y_m],
+                        [player_ref.vx_m_s, player_ref.vy_m_s],
+                        motor.target_xy,
+                        max_decel,
+                        0.85,
+                        0.42,
+                    );
+                    (px, py)
                 } else {
                     (player_ref.x_m, player_ref.y_m)
                 };
@@ -276,7 +336,15 @@ impl SimulationEngine {
                     // 接球者内核接球点优先
                     if receiving {
                         if let Some(pass) = self.state.ball.pass_ctx {
-                            let (rx, ry) = bounds.clamp(pass.target_pos_m[0], pass.target_pos_m[1]);
+                            let ([rx, ry], _) = feasibility::project_nav_target(
+                                &self.geom,
+                                [player_ref.x_m, player_ref.y_m],
+                                [player_ref.vx_m_s, player_ref.vy_m_s],
+                                [pass.target_pos_m[0], pass.target_pos_m[1]],
+                                max_decel,
+                                feasibility::PASS_CATCH_MARGIN_X_M,
+                                feasibility::PASS_CATCH_MARGIN_Y_M,
+                            );
                             tx = rx;
                             ty = ry;
                             spd_scale = 0.96;
@@ -642,7 +710,17 @@ impl SimulationEngine {
                         } else {
                             (raw_ax, raw_ay)
                         };
-                        let (mut cx, cy) = self.geom.inbounds_nav_bounds_xy(0.85, 0.42).clamp(adj_x, adj_y);
+                        let avoid_decel =
+                            6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                        let ([mut cx, cy], _) = feasibility::project_nav_target(
+                            &self.geom,
+                            [px, py],
+                            [pvx, pvy],
+                            [adj_x, adj_y],
+                            avoid_decel,
+                            0.85,
+                            0.42,
+                        );
                         if in_frontcourt && (px * attack_dir) > 0.8 {
                             cx = if attack_dir > 0.0 {
                                 cx.max(1.0)
@@ -924,7 +1002,7 @@ impl SimulationEngine {
                     && !suppress_residual_dribble
                     && p.footwork.dribble_status == DribbleStatus::LiveTripleThreat
                 {
-                    p.footwork.dribble_status = DribbleStatus::Dribbling;
+                    begin_live_dribble(p);
                 }
                 let motor_cmd = self.player_harnesses[slot_idx].motor;
                 let facing_target = if desired_action == Some(PlayerActionState::SetScreen) {
@@ -1080,5 +1158,87 @@ impl SimulationEngine {
             off_holding_screen,
             off_navigation,
         }
+    }
+}
+
+#[cfg(test)]
+mod dribble_cadence_tests {
+    use super::*;
+
+    #[test]
+    fn one_dribble_then_gather_preserves_single_bounce_over_14_ticks() {
+        let mut p = PlayerRuntimeState::default();
+        p.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+        p.action_state = PlayerActionState::Drive;
+
+        // Tick 0: LiveTripleThreat -> Dribbling counts bounce #1.
+        begin_live_dribble(&mut p);
+        assert_eq!(p.dribbles_since_catch, 1);
+        assert_eq!(p.dribble_cycle_ds, 0);
+
+        // Ticks 0..3 (0.4s of live dribbling before gather): still 1 physical bounce.
+        for _ in 0..4 {
+            advance_dribble_cadence(&mut p, BallState::Dribble, 4.5);
+        }
+        assert_eq!(p.dribbles_since_catch, 1);
+
+        // Gather + 2 steps + layup windup for 10 more ticks (total 1.4s = 14 ticks):
+        // Gathered / AirborneWithBall must NEVER increment dribbles_since_catch.
+        p.footwork.dribble_status = DribbleStatus::Gathered;
+        for _ in 0..6 {
+            advance_dribble_cadence(&mut p, BallState::Held, 4.0);
+        }
+        p.footwork.dribble_status = DribbleStatus::AirborneWithBall;
+        for _ in 0..4 {
+            advance_dribble_cadence(&mut p, BallState::Held, 3.5);
+        }
+        assert_eq!(p.dribbles_since_catch, 1);
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), p.dribbles_since_catch, 14, 0),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn three_plus_dribbles_iso_exceeds_assist_limit() {
+        let mut p = PlayerRuntimeState::default();
+        p.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+        p.action_state = PlayerActionState::Dribble;
+
+        begin_live_dribble(&mut p);
+        assert_eq!(p.dribbles_since_catch, 1);
+
+        // 10 ticks of active moving dribble (1.0s) completes 2 additional bounces -> total 3.
+        for _ in 0..10 {
+            advance_dribble_cadence(&mut p, BallState::Dribble, 3.2);
+        }
+        assert_eq!(p.dribbles_since_catch, 3);
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), p.dribbles_since_catch, 12, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn stationary_live_dribbling_advances_bounce_cadence_while_idle_does_not() {
+        let mut p = PlayerRuntimeState::default();
+        p.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+        p.action_state = PlayerActionState::Dribble;
+
+        begin_live_dribble(&mut p);
+        assert_eq!(p.dribbles_since_catch, 1);
+
+        // Stationary live dribbling (speed = 0.2 <= 0.7) still completes physical bounces every 5 ds.
+        for _ in 0..10 {
+            advance_dribble_cadence(&mut p, BallState::Dribble, 0.2);
+        }
+        assert_eq!(p.dribbles_since_catch, 3);
+
+        // Idle pose at low speed does not count as an active dribble bounce.
+        p.action_state = PlayerActionState::Idle;
+        for _ in 0..10 {
+            advance_dribble_cadence(&mut p, BallState::Dribble, 0.1);
+        }
+        assert_eq!(p.dribbles_since_catch, 3);
     }
 }

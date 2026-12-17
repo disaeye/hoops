@@ -749,6 +749,9 @@ pub struct PlayerRuntimeState {
     pub vz_m_s: f64,
     pub oob_reentry_pending: bool,
     pub dribbles_since_catch: u8,
+    /// Deciseconds elapsed in the current physical dribble bounce cycle (0..5 at 10Hz).
+    #[serde(default)]
+    pub dribble_cycle_ds: u8,
     pub offball_cut_kind: u8,
     pub offball_cut_timer_ds: u8,
     pub offball_cut_side: i8,
@@ -812,6 +815,7 @@ impl Default for PlayerRuntimeState {
             vz_m_s: 0.0,
             oob_reentry_pending: false,
             dribbles_since_catch: 0,
+            dribble_cycle_ds: 0,
             offball_cut_kind: 0,
             offball_cut_timer_ds: 0,
             offball_cut_side: 1,

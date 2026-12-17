@@ -12,6 +12,7 @@ use crate::rng::RngBudgetExceeded;
 use crate::rotation::canonical_actor_id;
 use crate::{config_ir::*, enums::*, state::*, tunables::*};
 
+use crate::engine::l1_physics::feasibility;
 use crate::engine::SimulationEngine;
 
 /// 滞空动作：仅由物理着地结束
@@ -1413,14 +1414,49 @@ impl SimulationEngine {
                 } else {
                     (rim_xy.0 - attack_dir * 6.5, ((p_pos as f64) - 1.5) * 2.6)
                 };
-                let (tx, ty) = nav_b.clamp(raw_tx, raw_ty);
-
                 let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
                     + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
                         * (self.tunables.physics.max_offball_speed_min_max_m_s[1]
                             - self.tunables.physics.max_offball_speed_min_max_m_s[0]);
                 let max_acc =
                     6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                let (raw_tx, raw_ty) = if !during_shot_flight {
+                    let p_cur = &self.state.players[r as usize];
+                    let d_ball = libm::hypot(ball_xy.0 - p_cur.x_m, ball_xy.1 - p_cur.y_m);
+                    let est_intercept_s = (d_ball / max_spd.max(4.0)).clamp(0.15, 0.90);
+                    let opp_last_touch = self
+                        .state
+                        .ball
+                        .last_touched_by_slot
+                        .is_some_and(|s| usize::from(s) / 5 != team_idx);
+                    let playable = feasibility::is_loose_ball_playable_inbounds(
+                        &self.geom,
+                        [ball_pos[0], ball_pos[1]],
+                        [ball_velocity[0], ball_velocity[1]],
+                        est_intercept_s,
+                        0.25,
+                    );
+                    if !playable && opp_last_touch {
+                        // Let an unplayable loose ball last touched by the opponent go OOB.
+                        nav_b.clamp(p_cur.x_m, p_cur.y_m)
+                    } else {
+                        (raw_tx, raw_ty)
+                    }
+                } else {
+                    (raw_tx, raw_ty)
+                };
+                let ([tx, ty], _) = {
+                    let p_cur = &self.state.players[r as usize];
+                    feasibility::project_nav_target(
+                        &self.geom,
+                        [p_cur.x_m, p_cur.y_m],
+                        [p_cur.vx_m_s, p_cur.vy_m_s],
+                        [raw_tx, raw_ty],
+                        max_acc,
+                        0.45,
+                        0.45,
+                    )
+                };
                 let reb_spd_scale = if !during_shot_flight {
                     if !is_off {
                         0.92

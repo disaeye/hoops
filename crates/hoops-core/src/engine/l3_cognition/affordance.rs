@@ -6,6 +6,7 @@
 
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind};
 use crate::engine::l3_cognition::perception::wrap_angle;
+use crate::engine::l1_physics::feasibility;
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
@@ -577,12 +578,19 @@ impl SimulationEngine {
                 continue;
             }
             let t_snap = &self.teams[off_idx].players[usize::from(tr) % 15];
-            // 提前量预测（0.25s 提前点）
-            let (lx, ly) = nav_bounds.clamp(
-                ts.pos_xy[0] + ts.vel_xy[0] * 0.25,
-                ts.pos_xy[1] + ts.vel_xy[1] * 0.25,
-            );
-            let lead_xy = [lx, ly];
+            // 物理可行性传球落点校验（依距离缩放飞行时间并在边线/底线前平滑回缩；出界则跳过）
+            let raw_pass_dist = libm::hypot(ts.pos_xy[0] - my_xy[0], ts.pos_xy[1] - my_xy[1]);
+            let est_flight_s = (raw_pass_dist / 15.5).clamp(0.12, 0.85);
+            let Some(lead_xy) = feasibility::validate_pass_landing(
+                &self.geom,
+                my_xy,
+                ts.pos_xy,
+                ts.vel_xy,
+                est_flight_s,
+                0.55,
+            ) else {
+                continue;
+            };
             let pass_dist = libm::hypot(lead_xy[0] - my_xy[0], lead_xy[1] - my_xy[1]);
             let max_pass_dist = (self.geom.half_length_m * 1.45).max(16.5);
             if pass_dist < 1.6 || pass_dist > max_pass_dist {
@@ -961,7 +969,24 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let crash_ev = 0.42 + glass_skill * 0.68 + proximity_bonus - crowd_glass_pen;
+            let loose_going_oob_off_opp = is_rebound_scramble
+                && self
+                    .state
+                    .ball
+                    .last_touched_by_slot
+                    .is_some_and(|s| usize::from(s) / 5 != off_idx)
+                && !feasibility::is_loose_ball_playable_inbounds(
+                    &self.geom,
+                    belief.ball.pos_xy,
+                    belief.ball.vel_xy,
+                    0.45,
+                    0.25,
+                );
+            let crash_ev = if loose_going_oob_off_opp {
+                0.05
+            } else {
+                0.42 + glass_skill * 0.68 + proximity_bonus - crowd_glass_pen
+            };
             let back_ev = 0.54
                 + (1.0 - reb_attr) * 0.40
                 + ((dist_rim - 4.2).max(0.0) as f32 / 5.0).clamp(0.0, 0.36);

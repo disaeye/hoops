@@ -451,6 +451,7 @@ impl SimulationEngine {
         p.action_timer_ds = 4;
         p.feet_set_ticks = 0;
         p.dribbles_since_catch = 0;
+        p.dribble_cycle_ds = 0;
         p.caught_ball_inside_ldb = false;
         p.footwork = footwork_for_catch(
             p.z_m > 0.02 || p.vz_m_s > 0.0,

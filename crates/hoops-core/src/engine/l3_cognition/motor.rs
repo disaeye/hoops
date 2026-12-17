@@ -5,6 +5,7 @@
 //! 2. 提交持球动作（投篮起跳/释放、传球发起、突破/背打步法），调用既有 L2 规则接口闭环。
 //! 3. 绝不跨队写入防守状态，绝无 `sin(phase)` 伪摆动。
 
+use crate::engine::l1_physics::{feasibility, kinematics::begin_live_dribble};
 use crate::engine::l2_rules::shot_execution::{shot_action_for, shot_windup_for};
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, MotorCommand, SpeedMode};
 use crate::engine::SimulationEngine;
@@ -63,7 +64,21 @@ impl SimulationEngine {
             }
             let my_xy = h.belief.actors[slot].pos_xy;
             let ball_xy = h.belief.ball.pos_xy;
-            let (tx, ty) = nav_bounds.clamp(h.intent.target_xy[0], h.intent.target_xy[1]);
+            let ([tx, ty], _) = {
+                let p = &self.state.players[usize::from(roster)];
+                let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+                let max_decel =
+                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                feasibility::project_nav_target(
+                    &self.geom,
+                    [p.x_m, p.y_m],
+                    [p.vx_m_s, p.vy_m_s],
+                    h.intent.target_xy,
+                    max_decel,
+                    0.85,
+                    0.42,
+                )
+            };
             let dist_to_tgt = libm::hypot(tx - my_xy[0], ty - my_xy[1]);
 
             let is_unplanted_catch_handler = team_idx == off_idx
@@ -694,9 +709,7 @@ impl SimulationEngine {
                 }
                 shooter.action_state = PlayerActionState::Drive;
                 shooter.action_timer_ds = shooter.action_timer_ds.max(4);
-                if shooter.footwork.dribble_status == DribbleStatus::LiveTripleThreat {
-                    shooter.footwork.dribble_status = DribbleStatus::Dribbling;
-                }
+                begin_live_dribble(shooter);
                 self.state.ball.ball_state = BallState::Dribble;
                 self.sync_ball_with_owner();
                 if used_screen_recently && self.pending_audit.pnr_events.is_empty() {
@@ -724,9 +737,7 @@ impl SimulationEngine {
                 }
                 p.action_state = PlayerActionState::PostBackdown;
                 p.action_timer_ds = p.action_timer_ds.max(4);
-                if p.footwork.dribble_status == DribbleStatus::LiveTripleThreat {
-                    p.footwork.dribble_status = DribbleStatus::Dribbling;
-                }
+                begin_live_dribble(p);
                 self.state.ball.ball_state = BallState::Dribble;
                 self.sync_ball_with_owner();
             }
@@ -758,6 +769,28 @@ impl SimulationEngine {
             let p = &self.state.players[usize::from(passer_r)];
             (p.x_m, p.y_m)
         };
+        let (rx, ry, rvx, rvy) = {
+            let rp = &self.state.players[usize::from(target_r)];
+            (rp.x_m, rp.y_m, rp.vx_m_s, rp.vy_m_s)
+        };
+        let raw_dist = libm::hypot(rx - px, ry - py).max(0.5);
+        let est_flight_s = (raw_dist / 15.5).clamp(0.12, 0.85);
+        let Some(validated_lead) = feasibility::validate_pass_landing(
+            &self.geom,
+            [px, py],
+            [rx, ry],
+            [rvx, rvy],
+            est_flight_s,
+            0.55,
+        ) else {
+            // Receiver is out of bounds or sprinting OOB: abort pass and re-evaluate.
+            let h = &mut self.player_harnesses[usize::from(passer_slot_u8)];
+            h.next_decision_tick = self.state.sim_tick;
+            h.intent.commit_ticks = 0;
+            return;
+        };
+        let _ = lead_xy;
+        let lead_xy = validated_lead;
         let dist = libm::hypot(lead_xy[0] - px, lead_xy[1] - py).max(0.5);
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);

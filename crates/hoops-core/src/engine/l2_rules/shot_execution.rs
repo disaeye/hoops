@@ -36,10 +36,10 @@ fn borderline_three_call_error_probability(
 
 impl SimulationEngine {
     /// Assist crediting windows (NBA Rule 13 §V-a: a pass that leads directly
-    /// to a field goal; the scorer may take several dribbles). The receiver may
-    /// dribble up to this many movement ticks after the catch, and must release
-    /// within this many ticks of the catch, for the last passer to be credited.
-    pub(in crate::engine) const ASSIST_MAX_DRIBBLE_TICKS: u8 = 8;
+    /// to a field goal; the scorer may take up to 2 physical dribbles). The receiver
+    /// may take up to `ASSIST_MAX_DRIBBLES` physical dribble bounces after the catch,
+    /// and must release within `ASSIST_MAX_PASS_AGE_TICKS` (2.5s at 10Hz) of the catch.
+    pub(in crate::engine) const ASSIST_MAX_DRIBBLES: u8 = 2;
     pub(in crate::engine) const ASSIST_MAX_PASS_AGE_TICKS: u32 = 25;
 
     /// The passer to credit for an assist on a released shot, if any.
@@ -54,7 +54,7 @@ impl SimulationEngine {
             Some(pr)
                 if pr != owner_r
                     && ((pr as usize) / 15) == off_idx
-                    && dribbles_since_catch <= Self::ASSIST_MAX_DRIBBLE_TICKS
+                    && dribbles_since_catch <= Self::ASSIST_MAX_DRIBBLES
                     && pass_age_ticks <= Self::ASSIST_MAX_PASS_AGE_TICKS =>
             {
                 Some(pr)
@@ -472,11 +472,7 @@ impl SimulationEngine {
                 dribbles_since_catch,
                 pass_age_ticks,
                 off_idx,
-            )
-            .filter(|_| {
-                self.shot_kinematics.is_none()
-                    || (dribbles_since_catch <= 2 && pass_age_ticks <= 14)
-            });
+            );
 
             self.push_event(GameRecordEventPayload::ShotReleased {
                 shot_id,
@@ -807,7 +803,7 @@ mod assist_candidate_tests {
 
     #[test]
     fn assist_windows_credit_a_teammate_passer_within_both_limits() {
-        let d = SimulationEngine::ASSIST_MAX_DRIBBLE_TICKS;
+        let d = SimulationEngine::ASSIST_MAX_DRIBBLES;
         let a = SimulationEngine::ASSIST_MAX_PASS_AGE_TICKS;
         // Home offense (off_idx 0): passer 3, shooter 7, exactly on both limits.
         assert_eq!(
@@ -842,10 +838,29 @@ mod assist_candidate_tests {
             SimulationEngine::assist_candidate(22, Some(4), 1, 1, 1),
             None
         );
-        // The windows stay NBA-plausible: a couple of dribbles and a release
+        // The windows stay NBA-plausible: up to 2 physical dribbles and a release
         // within a few seconds of the catch.
-        assert!((6..=20).contains(&d), "dribble window {d} ticks");
+        assert!((1..=3).contains(&d), "dribble window {d} physical dribbles");
         assert!((15..=50).contains(&a), "pass-age window {a} ticks");
+    }
+
+    #[test]
+    fn one_dribble_gather_finish_at_14_ticks_is_assisted_while_three_dribble_iso_is_not() {
+        // 1 physical dribble + gather + 2 steps + finish over 1.4s (14 ticks) -> assisted.
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), 1, 14, 0),
+            Some(3)
+        );
+        // 2 physical dribbles within 2.5s -> assisted.
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), 2, 18, 0),
+            Some(3)
+        );
+        // 3+ physical dribbles isolation -> NOT assisted.
+        assert_eq!(
+            SimulationEngine::assist_candidate(7, Some(3), 3, 18, 0),
+            None
+        );
     }
 }
 
@@ -1079,6 +1094,8 @@ impl SimulationEngine {
             dp.action_state = PlayerActionState::Catch;
             dp.action_timer_ds = 4;
             dp.feet_set_ticks = 0;
+            dp.dribbles_since_catch = 0;
+            dp.dribble_cycle_ds = 0;
             dp.footwork = crate::engine::frames::footwork_for_catch(
                 dp.z_m > 0.02 || dp.vz_m_s > 0.0,
                 gather_tick,

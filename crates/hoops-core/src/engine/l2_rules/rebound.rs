@@ -1,5 +1,6 @@
 //! L2 篮板争抢、界外违例（OOB）、0.3 秒规则与误哨裁决。
 
+use crate::engine::l1_physics::feasibility;
 use crate::engine::{
     frames::footwork_for_catch, RefereeOverride, SimulationEngine,
     INADVERTENT_WHISTLE_PROB_PER_LIVE_TICK,
@@ -342,6 +343,31 @@ impl SimulationEngine {
                 let d3 = libm::sqrt(d2 * d2 + (bz - 1.5) * (bz - 1.5));
                 let cid = canonical_actor_id(self.canonical_team_ids[team_idx], rank);
 
+                // A grounded player already out of bounds will not intentionally reach out
+                // to touch a loose ball heading OOB off the opposing team (excluded from
+                // both primary `cands` and `best_fallback`).
+                let grounded_oob = p.z_m <= 0.02
+                    && (self.geom.is_out_of_bounds(p.x_m, p.y_m) || p.oob_reentry_pending);
+                if grounded_oob
+                    && self
+                        .state
+                        .ball
+                        .last_touched_by_slot
+                        .is_some_and(|s| usize::from(s) / 5 != team_idx)
+                    && !feasibility::is_loose_ball_playable_inbounds(
+                        &self.geom,
+                        [bx, by],
+                        [
+                            self.state.ball.velocity_m_s[0],
+                            self.state.ball.velocity_m_s[1],
+                        ],
+                        0.30,
+                        0.15,
+                    )
+                {
+                    continue;
+                }
+
                 if d2 <= 2.25 && bz <= hand_reach_z + 0.25 && best_fallback.is_none_or(|b| d2 < b.3)
                 {
                     best_fallback = Some((slot, cid, 1.0, d2));
@@ -681,6 +707,7 @@ impl SimulationEngine {
                 wp.action_timer_ds = 5;
                 wp.feet_set_ticks = 0;
                 wp.dribbles_since_catch = 0;
+                wp.dribble_cycle_ds = 0;
                 wp.caught_ball_inside_ldb = self.geom.is_in_ldb(wx, wy, win_attack_dir);
                 wp.footwork = footwork_for_catch(
                     wp.z_m > 0.02 || wp.vz_m_s > 0.0,
