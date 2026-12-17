@@ -41,15 +41,12 @@ impl SimulationEngine {
                 }
             }
         }
-        let active_handler_slot = if self.state.ball_in_frontcourt {
-            self.state
-                .ball
-                .owner_slot
-                .map(usize::from)
-                .filter(|&s| s < 10 && s / 5 == off_idx)
-        } else {
-            None
-        };
+        let active_handler_slot = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&s| s < 10 && s / 5 == off_idx);
         for slot in 0..10 {
             if Some(slot) != active_handler_slot {
                 self.player_harnesses[slot].lane_was_open = true;
@@ -538,5 +535,410 @@ mod wave2_tests {
             Some(PlayerActionState::ContestJump),
             "ContestJump must not be overwritten by Closeout action_override"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave3_tests {
+    use super::*;
+    use crate::config_ir::{AttrIdx, RuleSet};
+    use crate::enums::{BallState, CommandSide, GamePhase, PlayerActionState};
+    use crate::model::NullSimSink;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.game_clock_running = true;
+        engine.state.shot_clock_running = true;
+        engine
+    }
+
+    #[test]
+    fn test_wave3_offball_teammates_in_backcourt_advance_when_handler_crosses_midcourt() {
+        let mut engine = make_live_engine(101);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+
+        // 持球人 slot 0 已先过中线进入前场，但 3 名无球队友（slot 2, 3, 4）仍在后场
+        let off_coords = [
+            (attack_dir * 3.8, 0.2),   // handler in frontcourt
+            (attack_dir * 7.5, 4.5),   // teammate already in frontcourt
+            (-attack_dir * 3.5, -3.2), // off-ball still in backcourt
+            (-attack_dir * 5.2, 1.0),  // off-ball still in backcourt
+            (-attack_dir * 4.4, 4.2),  // off-ball still in backcourt
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+        let def_coords = [
+            (attack_dir * 5.5, 0.3),
+            (attack_dir * 8.8, 4.2),
+            (attack_dir * 2.0, -2.5),
+            (attack_dir * 4.5, 1.0),
+            (attack_dir * 3.0, 3.8),
+        ];
+        for (i, &(x, y)) in def_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [off_coords[0].0, off_coords[0].1, 1.1];
+        engine.state.ball_in_frontcourt = true;
+        engine.state.sim_tick = 15;
+
+        engine.update_all_player_beliefs();
+        for slot in [2usize, 3, 4] {
+            engine.player_harnesses[slot].next_decision_tick = 0;
+            engine.decide_player_intent(slot, 0, 1);
+            let intent = engine.player_harnesses[slot].intent;
+            assert_eq!(
+                intent.kind,
+                IntentKind::Relocate,
+                "backcourt off-ball slot {slot} must Relocate to frontcourt instead of freezing in backcourt"
+            );
+            assert!(
+                intent.target_xy[0] * attack_dir >= 1.0,
+                "backcourt off-ball slot {slot} target_x={:.2} must advance into frontcourt (attack_dir={attack_dir})",
+                intent.target_xy[0]
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave3_shooter_gravity_decays_in_backcourt_no_fullcourt_tight_press() {
+        let mut engine = make_live_engine(102);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+
+        // 将进攻方 slot 1 设为顶级 99 三分射手，防守方 slot 6（away pos 1）对位他
+        let shooter_r = usize::from(h[1]) % 15;
+        engine.teams[0].players[shooter_r].attributes[AttrIdx::ThreePoint] = 99;
+        engine.state.defense_plans[1].matchups_mut()[1] = 1;
+
+        // 持球人 slot 0 在中线附近，避免近筐突破协防干扰
+        engine.state.players[usize::from(h[0])].x_m = attack_dir * 2.5;
+        engine.state.players[usize::from(h[0])].y_m = 0.0;
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [attack_dir * 2.5, 0.0, 1.1];
+        engine.state.sim_tick = 20;
+
+        // 场景 A：射手在前场有效三分射程内（距篮筐 ~7.4m）
+        let fc_x = rim_xy.0 - attack_dir * 7.2;
+        let fc_y = 1.6;
+        engine.state.players[usize::from(h[1])].x_m = fc_x;
+        engine.state.players[usize::from(h[1])].y_m = fc_y;
+        engine.state.players[usize::from(a[1])].x_m = fc_x + attack_dir * 1.2;
+        engine.state.players[usize::from(a[1])].y_m = fc_y - 0.3;
+        engine.player_harnesses[6].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+        let aff_fc = engine.extract_affordances(6, 0, 1);
+        let deny_fc = aff_fc
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::DenyPass)
+            .expect("frontcourt DenyPass must exist");
+        let fc_gap = libm::hypot(deny_fc.target_xy[0] - fc_x, deny_fc.target_xy[1] - fc_y);
+
+        // 场景 B：同一名 99 三分射手退到后场油漆区附近（距进攻篮筐 > 18m）
+        let bc_x = -attack_dir * 8.0;
+        let bc_y = 1.6;
+        engine.state.players[usize::from(h[1])].x_m = bc_x;
+        engine.state.players[usize::from(h[1])].y_m = bc_y;
+        engine.state.players[usize::from(a[1])].x_m = bc_x + attack_dir * 2.5;
+        engine.state.players[usize::from(a[1])].y_m = bc_y - 0.3;
+        engine.player_harnesses[6].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+        let aff_bc = engine.extract_affordances(6, 0, 1);
+        let deny_bc = aff_bc
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::DenyPass)
+            .expect("backcourt DenyPass must exist");
+        let bc_gap = libm::hypot(deny_bc.target_xy[0] - bc_x, deny_bc.target_xy[1] - bc_y);
+
+        assert!(
+            bc_gap > fc_gap + 0.65,
+            "backcourt shooter_gravity must decay so defender gives cushion instead of fullcourt tight press: bc_gap={bc_gap:.2}, fc_gap={fc_gap:.2}"
+        );
+        assert!(
+            deny_fc.expected_value > deny_bc.expected_value + 0.30,
+            "frontcourt stay_value ({:.3}) must exceed backcourt stay_value ({:.3})",
+            deny_fc.expected_value,
+            deny_bc.expected_value
+        );
+    }
+
+    #[test]
+    fn test_wave3_help_rim_decentralized_deduplication_prevents_paint_pileup() {
+        let mut engine = make_live_engine(103);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+
+        // 持球人 slot 0 正在向篮筐突破
+        let handler_x = rim_xy.0 - attack_dir * 4.5;
+        engine.state.players[usize::from(h[0])].x_m = handler_x;
+        engine.state.players[usize::from(h[0])].y_m = 2.0;
+        engine.state.players[usize::from(h[0])].action_state = PlayerActionState::Drive;
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [handler_x, 2.0, 1.1];
+
+        // 弱侧进攻人 slot 2 与弱侧防守人 slot 7（away pos 2）在弱侧翼
+        engine.state.players[usize::from(h[2])].x_m = rim_xy.0 - attack_dir * 4.8;
+        engine.state.players[usize::from(h[2])].y_m = -5.2;
+        engine.state.players[usize::from(a[2])].x_m = rim_xy.0 - attack_dir * 4.0;
+        engine.state.players[usize::from(a[2])].y_m = -3.8;
+        engine.state.defense_plans[1].matchups_mut()[2] = 2;
+
+        // 其余防守队友先放在远离篮筐的位置（无护框者）
+        for pos in [0usize, 1, 3, 4] {
+            engine.state.players[usize::from(a[pos])].x_m = rim_xy.0 - attack_dir * 7.5;
+            engine.state.players[usize::from(a[pos])].y_m = 3.0 + pos as f64 * 0.5;
+            engine.state.players[usize::from(a[pos])].vx_m_s = 0.0;
+            engine.state.players[usize::from(a[pos])].vy_m_s = 0.0;
+        }
+        engine.state.sim_tick = 25;
+        engine.player_harnesses[7].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+        let aff_alone = engine.extract_affordances(7, 0, 1);
+        let help_alone = aff_alone
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::HelpRim)
+            .expect("HelpRim affordance must exist when rim is unguarded");
+        let util_alone = policy::affordance_utility(help_alone);
+
+        // 场景 B：已有另一名防守队友（away pos 4, slot 9）位于篮下护框（距篮筐 1.6m）
+        engine.state.players[usize::from(a[4])].x_m = rim_xy.0 - attack_dir * 1.6;
+        engine.state.players[usize::from(a[4])].y_m = 0.2;
+        engine.player_harnesses[7].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+        let aff_covered = engine.extract_affordances(7, 0, 1);
+        let help_covered = aff_covered
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::HelpRim)
+            .expect("HelpRim affordance must still be evaluated");
+        let util_covered = policy::affordance_utility(help_covered);
+
+        assert!(
+            help_covered.risk_cost >= help_alone.risk_cost + 0.50,
+            "HelpRim risk_cost must rise when a closer teammate already protects the rim: covered={:.3}, alone={:.3}",
+            help_covered.risk_cost,
+            help_alone.risk_cost
+        );
+        assert!(
+            util_covered + 0.50 <= util_alone,
+            "HelpRim net utility must decay significantly when rim is already covered: covered={util_covered:.3}, alone={util_alone:.3}"
+        );
+    }
+
+    #[test]
+    fn test_wave3_motor_facing_rad_consumed_by_l1_kinematics() {
+        let mut engine = make_live_engine(104);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let target_slot = 2usize; // off-ball home player
+        let roster = usize::from(h[target_slot]);
+
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.players[usize::from(h[0])].x_m = 5.0;
+        engine.state.players[usize::from(h[0])].y_m = 0.0;
+        engine.state.ball.position_m = [5.0, 0.0, 1.1];
+
+        // 球员站在 (6.0, 4.0)，初始朝向 0.0；L3 下发明确期望朝向 1.9 rad（与朝向球的方向明显不同）
+        let p = &mut engine.state.players[roster];
+        p.x_m = 6.0;
+        p.y_m = 4.0;
+        p.vx_m_s = 0.0;
+        p.vy_m_s = 0.0;
+        p.facing_rad = 0.0;
+
+        let desired_facing = 1.9_f64;
+        engine.player_harnesses[target_slot].motor = MotorCommand {
+            target_xy: [6.0, 4.0],
+            speed_mode: SpeedMode::HoldGround,
+            facing_rad: desired_facing,
+            active: true,
+            action_override: None,
+            holding_screen: false,
+            crash_board: false,
+            avoidance_exempt: false,
+        };
+
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+        let mut off_xy = [(0.0, 0.0); 5];
+        let mut off_active = [false; 5];
+        for i in 0..5 {
+            let r = h[i];
+            if r != crate::enums::ROSTER_IDX_NONE {
+                off_xy[i] = (engine.state.players[usize::from(r)].x_m, engine.state.players[usize::from(r)].y_m);
+                off_active[i] = true;
+            }
+        }
+        let kin_plans = engine.compute_kinematic_plans(
+            crate::engine::l1_physics::kinematics::KinematicPlanContext {
+                off_idx: 0,
+                def_idx: 1,
+                in_frontcourt: true,
+                owner_slot_opt: Some(0),
+                receiver_pos: None,
+                attack_dir,
+                rim_xy,
+            },
+        );
+        let _ = engine.build_ccd_actors(
+            crate::engine::l1_physics::kinematics::CcdBuildContext {
+                off_idx: 0,
+                def_idx: 1,
+                in_frontcourt: true,
+                handler_is_driving: false,
+                owner_slot_opt: Some(0),
+                receiver_pos: None,
+                ball_xy: (5.0, 0.0),
+                attack_dir,
+                rim_xy,
+                is_man_to_man: true,
+                off_xy: &off_xy,
+                off_active: &off_active,
+                plans: &kin_plans.plans,
+                immediate_lane_exit: &kin_plans.immediate_lane_exit,
+                must_exit_paint: &kin_plans.must_exit_paint,
+                is_screen_or_dho: &[false; 5],
+            },
+        );
+
+        let new_facing = engine.state.players[roster].facing_rad;
+        assert!(
+            new_facing > 0.25 && new_facing <= desired_facing + 1.0e-6,
+            "L1 kinematics must consume MotorCommand.facing_rad ({desired_facing}) under angular rate limit; got {new_facing}"
+        );
+    }
+
+    fn strip_rust_comments(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        let mut block_depth = 0usize;
+        let mut in_line_comment = false;
+        while i < bytes.len() {
+            if in_line_comment {
+                if bytes[i] == b'\n' {
+                    in_line_comment = false;
+                    out.push('\n');
+                }
+                i += 1;
+                continue;
+            }
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+            } else {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_wave3_zero_hardcoding_source_scan() {
+        let aff_src = strip_rust_comments(include_str!("affordance.rs"));
+        let perc_src = strip_rust_comments(include_str!("perception.rs"));
+        let motor_src = strip_rust_comments(include_str!("motor.rs"));
+        let policy_src = strip_rust_comments(include_str!("policy.rs"));
+
+        for forbidden in [
+            "match slot % 5",
+            "slot % 5 >= 3",
+            "!self.state.ball_in_frontcourt",
+            "!in_frontcourt",
+            "&& self.state.ball_in_frontcourt",
+            "elapsed_ticks >= 6",
+            "elapsed_ticks >= 10",
+        ] {
+            assert!(
+                !aff_src.contains(forbidden),
+                "affordance.rs must not contain hardcoded pattern: {forbidden}"
+            );
+        }
+
+        for forbidden in ["d_pos in 3..5", "clamp(-14.5, 14.5)", "clamp(-7.8, 7.8)"] {
+            assert!(
+                !perc_src.contains(forbidden),
+                "perception.rs must not contain hardcoded pattern: {forbidden}"
+            );
+        }
+
+        for forbidden in [
+            "match slot % 5",
+            "slot % 5 >= 3",
+            "!self.state.ball_in_frontcourt",
+            "&& self.state.ball_in_frontcourt",
+        ] {
+            assert!(
+                !motor_src.contains(forbidden),
+                "motor.rs must not contain hardcoded pattern: {forbidden}"
+            );
+        }
+
+        for forbidden in [
+            "match slot % 5",
+            "slot % 5 >= 3",
+            "if !self.state.ball_in_frontcourt",
+            "|| !self.state.ball_in_frontcourt",
+            "&& !self.state.ball_in_frontcourt",
+            "&& self.state.ball_in_frontcourt",
+        ] {
+            assert!(
+                !policy_src.contains(forbidden),
+                "policy.rs must not contain hardcoded pattern: {forbidden}"
+            );
+        }
     }
 }

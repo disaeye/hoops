@@ -89,6 +89,20 @@ impl NavigationVelocity {
         max: (f64::INFINITY, f64::INFINITY),
     };
 
+    #[inline]
+    pub(in crate::engine) fn is_near_boundary(
+        &self,
+        x_m: f64,
+        y_m: f64,
+        margin_x: f64,
+        margin_y: f64,
+    ) -> bool {
+        (self.min.0.is_finite() && x_m <= self.min.0 + margin_x)
+            || (self.max.0.is_finite() && x_m >= self.max.0 - margin_x)
+            || (self.min.1.is_finite() && y_m <= self.min.1 + margin_y)
+            || (self.max.1.is_finite() && y_m >= self.max.1 - margin_y)
+    }
+
     pub(in crate::engine) fn for_player(
         p: &PlayerRuntimeState,
         court: PlayableBounds,
@@ -438,7 +452,7 @@ impl SimulationEngine {
         } else {
             1.0
         };
-        let near_boundary = p.x_m.abs() > 12.6 || p.y_m.abs() > 6.3;
+        let near_boundary = navigation.is_near_boundary(p.x_m, p.y_m, 0.90, 0.90);
         let hard_reversal =
             !near_boundary && cur_spd > 3.2 && desired_spd > 0.5 && vel_align < 0.20;
         let dv_lim = if hard_reversal && p.contact_recovery_ticks == 0 {
@@ -773,10 +787,15 @@ impl SimulationEngine {
                             self.state.players[ride_r].hip_ride_ticks = ride.saturating_add(1);
                         }
                     }
-                    actors[ib].vx += nx * bump;
-                    actors[ib].vy += ny * bump;
-                    actors[ia].vx -= nx * bump;
-                    actors[ia].vy -= ny * bump;
+                    let inv_a = actors[ia].inv_mass;
+                    let inv_b = actors[ib].inv_mass;
+                    let inv_sum = (inv_a + inv_b).max(1.0e-6);
+                    let dv_a = bump * (2.0 * inv_a / inv_sum);
+                    let dv_b = bump * (2.0 * inv_b / inv_sum);
+                    actors[ib].vx += nx * dv_b;
+                    actors[ib].vy += ny * dv_b;
+                    actors[ia].vx -= nx * dv_a;
+                    actors[ia].vy -= ny * dv_a;
                     self.state.players[ride_r].contact_recovery_ticks =
                         self.state.players[ride_r].contact_recovery_ticks.max(rec);
                     let (h_ia, h_adv_now) = if handler_is_a {
@@ -852,9 +871,12 @@ impl SimulationEngine {
                     let facing = self.state.players[box_r].facing_rad;
                     let cos_ang = libm::cos(facing) * (ox / on) + libm::sin(facing) * (oy / on);
                     if cos_ang >= libm::cos(box_half_angle) {
-                        let seal = 0.35 + 0.30 * box_attr;
-                        actors[opp_i].vx = actors[opp_i].vx * (1.0 - seal) + nx * seal * sign;
-                        actors[opp_i].vy = actors[opp_i].vy * (1.0 - seal) + ny * seal * sign;
+                        let seal_damp = (0.35 + 0.30 * box_attr).clamp(0.0, 0.85);
+                        let seal_push_m_s = 0.45 + 0.40 * box_attr;
+                        actors[opp_i].vx =
+                            actors[opp_i].vx * (1.0 - seal_damp) + nx * seal_push_m_s * sign;
+                        actors[opp_i].vy =
+                            actors[opp_i].vy * (1.0 - seal_damp) + ny * seal_push_m_s * sign;
                     }
                 }
 

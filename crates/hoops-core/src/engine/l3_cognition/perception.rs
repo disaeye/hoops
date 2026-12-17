@@ -68,6 +68,7 @@ impl SimulationEngine {
         );
         let ball_is_shot = self.state.ball.ball_state == BallState::ShotFlight;
         let foul_limit = self.ruleset.fouls.foul_out_limit.max(1) as f32;
+        let belief_bounds = self.geom.playable_bounds(0.0);
 
         // 2. 逐个球员按有限视野锥更新 WorldBelief
         for slot in 0..10 {
@@ -190,8 +191,12 @@ impl SimulationEngine {
                 } else {
                     // 视野外：按速度外推，并递增 staleness_ticks
                     let prev = &mut harness.belief.actors[target];
-                    prev.pos_xy[0] = (prev.pos_xy[0] + prev.vel_xy[0] * DT_S).clamp(-14.5, 14.5);
-                    prev.pos_xy[1] = (prev.pos_xy[1] + prev.vel_xy[1] * DT_S).clamp(-7.8, 7.8);
+                    let (cx, cy) = belief_bounds.clamp(
+                        prev.pos_xy[0] + prev.vel_xy[0] * DT_S,
+                        prev.pos_xy[1] + prev.vel_xy[1] * DT_S,
+                    );
+                    prev.pos_xy[0] = cx;
+                    prev.pos_xy[1] = cy;
                     prev.vel_xy[0] *= extrap_decay;
                     prev.vel_xy[1] *= extrap_decay;
                     prev.staleness_ticks = prev.staleness_ticks.saturating_add(1);
@@ -220,8 +225,12 @@ impl SimulationEngine {
                 };
             } else {
                 let bb = &mut harness.belief.ball;
-                bb.pos_xy[0] = (bb.pos_xy[0] + bb.vel_xy[0] * DT_S).clamp(-14.5, 14.5);
-                bb.pos_xy[1] = (bb.pos_xy[1] + bb.vel_xy[1] * DT_S).clamp(-7.8, 7.8);
+                let (bx, by) = belief_bounds.clamp(
+                    bb.pos_xy[0] + bb.vel_xy[0] * DT_S,
+                    bb.pos_xy[1] + bb.vel_xy[1] * DT_S,
+                );
+                bb.pos_xy[0] = bx;
+                bb.pos_xy[1] = by;
                 bb.staleness_ticks = bb.staleness_ticks.saturating_add(1);
                 bb.visible = false;
             }
@@ -283,20 +292,38 @@ impl SimulationEngine {
                                 let d_rim_scr =
                                     libm::hypot(s_xy[0] - rim_xy.0, s_xy[1] - rim_xy.1);
                                 let went_under = d_rim_def + 0.35 < d_rim_scr && nearest_d > 1.75;
-                                // 公开检测换防：大个子防守人（槽位 3/4）紧贴外线持球人（< 1.75m）且非原始对位
-                                let mut big_switched = false;
-                                for d_pos in 3..5 {
+                                // 公开检测换防/错位：遍历全部实际防守人，基于真实体型/速度与能力差异识别错位贴防（零位置号假定）
+                                let my_h = snap.physical.height_cm as f32;
+                                let my_w = snap.physical.weight_kg as f32;
+                                let my_spd = f32::from(snap.attributes[AttrIdx::TopSpeed]);
+                                let mut mismatch_switched = false;
+                                for d_pos in 0..5 {
                                     let d_slot = opp_team * 5 + d_pos;
-                                    if d_pos != slot % 5 && harness.belief.actors[d_slot].active {
-                                        let dxy = harness.belief.actors[d_slot].pos_xy;
-                                        if libm::hypot(dxy[0] - my_pos[0], dxy[1] - my_pos[1]) < 1.75 {
-                                            big_switched = true;
+                                    if !harness.belief.actors[d_slot].active {
+                                        continue;
+                                    }
+                                    let d_roster = pub_roster[d_slot];
+                                    if d_roster == ROSTER_IDX_NONE {
+                                        continue;
+                                    }
+                                    let dxy = harness.belief.actors[d_slot].pos_xy;
+                                    if libm::hypot(dxy[0] - my_pos[0], dxy[1] - my_pos[1]) < 1.75 {
+                                        let d_snap = &self.teams[opp_team].players[usize::from(d_roster) % 15];
+                                        let dh = d_snap.physical.height_cm as f32 - my_h;
+                                        let dw = d_snap.physical.weight_kg as f32 - my_w;
+                                        let d_lat = f32::from(d_snap.attributes[AttrIdx::LateralAgility]);
+                                        let d_spd = f32::from(d_snap.attributes[AttrIdx::TopSpeed]);
+                                        let big_on_small = (dh >= 8.0 || dw >= 10.0)
+                                            && (my_spd - d_spd >= 6.0 || my_spd - d_lat >= 8.0);
+                                        let small_on_big = dh <= -8.0 || dw <= -10.0;
+                                        if big_on_small || small_on_big {
+                                            mismatch_switched = true;
                                             break;
                                         }
                                     }
                                 }
                                 let under_val = if went_under { 1.0f32 } else { 0.0f32 };
-                                let switch_val = if big_switched { 1.0f32 } else { 0.0f32 };
+                                let switch_val = if mismatch_switched { 1.0f32 } else { 0.0f32 };
                                 harness.memory.opp_pnr_under_ema =
                                     harness.memory.opp_pnr_under_ema * 0.78 + under_val * 0.22;
                                 harness.memory.opp_pnr_switch_ema =
@@ -332,11 +359,10 @@ impl SimulationEngine {
         let shooter_slot = off_idx * 5 + shooter_pos;
         let sample = if made { 1.0f32 } else { 0.0f32 };
 
-        // 1. 射手自身节奏 EMA
-        if is_three {
-            let own = &mut self.player_harnesses[shooter_slot].memory.own_shot_rhythm_ema;
-            *own = *own * 0.72 + sample * 0.28;
-        }
+        // 1. 射手自身节奏 EMA（覆盖全部运动战出手：篮下/中投/三分）
+        let own = &mut self.player_harnesses[shooter_slot].memory.own_shot_rhythm_ema;
+        let own_alpha = if is_three { 0.28f32 } else { 0.20f32 };
+        *own = *own * (1.0 - own_alpha) + sample * own_alpha;
 
         // 2. 防守方全部 5 名球员公开目睹了这次投篮结果，更新对应槽位的外线热度记忆
         let def_idx = 1 - off_idx;

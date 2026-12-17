@@ -138,18 +138,21 @@ impl SimulationEngine {
                     false,
                     [tx, ty],
                 ),
-                IntentKind::PopOut | IntentKind::Relocate => (
-                    if dist_to_tgt > 1.8 {
-                        SpeedMode::Sprint
-                    } else if dist_to_tgt > 0.40 {
-                        SpeedMode::Jog
-                    } else {
-                        SpeedMode::HoldGround
-                    },
-                    None,
-                    false,
-                    ball_xy,
-                ),
+                IntentKind::PopOut | IntentKind::Relocate => {
+                    let use_sprint = dist_to_tgt > 1.8;
+                    (
+                        if use_sprint {
+                            SpeedMode::Sprint
+                        } else if dist_to_tgt > 0.40 {
+                            SpeedMode::Jog
+                        } else {
+                            SpeedMode::HoldGround
+                        },
+                        None,
+                        false,
+                        if use_sprint { [tx, ty] } else { ball_xy },
+                    )
+                }
                 IntentKind::SetScreen => {
                     if dist_to_tgt <= 0.85 {
                         (
@@ -186,7 +189,8 @@ impl SimulationEngine {
 
                 // --- 防守 ---
                 IntentKind::GuardBall | IntentKind::DenyPass => {
-                    let use_sprint = !self.state.ball_in_frontcourt || dist_to_tgt > 1.15;
+                    let ball_dist_rim = libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
+                    let use_sprint = dist_to_tgt > 1.15 || ball_dist_rim > self.geom.half_length_m;
                     (
                         if use_sprint {
                             SpeedMode::Sprint
@@ -201,7 +205,11 @@ impl SimulationEngine {
                             PlayerActionState::DefSlide
                         }),
                         false,
-                        ball_xy,
+                        if use_sprint && dist_to_tgt > 1.5 {
+                            [tx, ty]
+                        } else {
+                            ball_xy
+                        },
                     )
                 }
                 IntentKind::ContestShot | IntentKind::RotateCloseout => (
@@ -242,12 +250,21 @@ impl SimulationEngine {
                     false,
                     [tx, ty],
                 ),
-                IntentKind::BoxOut => (
-                    SpeedMode::DefSlide,
-                    Some(PlayerActionState::BoxOut),
-                    false,
-                    [rim_xy.0, rim_xy.1],
-                ),
+                IntentKind::BoxOut => {
+                    let opp_xy = if usize::from(h.intent.target_slot) < 10
+                        && h.belief.actors[usize::from(h.intent.target_slot)].active
+                    {
+                        h.belief.actors[usize::from(h.intent.target_slot)].pos_xy
+                    } else {
+                        [rim_xy.0, rim_xy.1]
+                    };
+                    (
+                        SpeedMode::DefSlide,
+                        Some(PlayerActionState::BoxOut),
+                        false,
+                        opp_xy,
+                    )
+                }
                     }
                 };
 
@@ -770,7 +787,7 @@ impl SimulationEngine {
         }
         let lane_risk = ((1.85 - min_lane_d) / 1.85).clamp(0.0, 1.0);
         let is_dho = used_screen_recently && dist <= 2.4;
-        let is_outlet = !self.state.ball_in_frontcourt && dist >= 9.0;
+        let is_outlet = passer_rim_dist_m > self.geom.half_length_m && dist >= 9.0;
         let pass_kind = crate::engine::select_pass_kind(
             is_dho,
             false,

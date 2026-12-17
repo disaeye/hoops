@@ -111,13 +111,20 @@ impl SimulationEngine {
             });
         let def_3s_urgent = !is_offense
             && self.ruleset.clocks.defensive_3sec_enabled
-            && self.state.ball_in_frontcourt
             && self.state.players[usize::from(roster)].paint_timer_ds >= 12;
+        let ball_transition_urgent = {
+            let b = &self.player_harnesses[slot].belief.ball;
+            let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+            let rim_xy = self.geom.rim_xy(attack_dir);
+            let ball_dist_rim = libm::hypot(rim_xy.0 - b.pos_xy[0], rim_xy.1 - b.pos_xy[1]);
+            let ball_spd = libm::hypot(b.vel_xy[0], b.vel_xy[1]);
+            ball_dist_rim > self.geom.half_length_m || ball_spd > 3.5
+        };
         let def_urgent = !is_offense
             && (is_on_ball_def
                 || def_3s_urgent
                 || self.player_harnesses[slot].belief.ball.in_flight
-                || !self.state.ball_in_frontcourt);
+                || ball_transition_urgent);
 
         let my_xy_now = self.player_harnesses[slot].belief.actors[slot].pos_xy;
         let txy_now = self.player_harnesses[slot].intent.target_xy;

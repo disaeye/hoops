@@ -16,7 +16,6 @@ use crate::physics::{CcdActor, CourtGeometry, MAX_CCD_ACTORS};
 use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::enums::*;
 
-pub(in crate::engine) const OFF_SCREEN_PAIR_MIN_SEP_M: f64 = 1.95;
 
 /// L1 单球员运动学计划（具名结构体，严格区分冲刺标志与真实持球主防身份）。
 #[derive(Clone, Copy, Debug)]
@@ -566,25 +565,28 @@ impl SimulationEngine {
                         if d_m < min_mate_d {
                             min_mate_d = d_m;
                         }
+                        // 纯物理个人空间/防贴死尺度（<= 1.45m）；球场 Spacing 100% 由 L3 连续空间效用决定
                         let screen_pair = is_screen_or_dho[p_pos] && is_screen_or_dho[k];
                         let sep_r = if screen_pair {
-                            OFF_SCREEN_PAIR_MIN_SEP_M + 0.1
+                            0.95
                         } else if is_handler {
-                            2.80
-                        } else if owner_slot_opt == Some((off_idx * 5 + k) as u8) {
-                            4.55
+                            1.25
                         } else {
-                            4.30
+                            1.45
                         };
+                        let sideline_thresh = (self.geom.half_width_m - 2.6).max(1.5);
+                        let baseline_thresh = (self.geom.half_length_m - 2.5).max(3.0);
                         if d_m < sep_r {
                             let (mut ux, mut uy) = if d_m > 0.05 {
                                 (dx_m / d_m, dy_m / d_m)
                             } else {
                                 (0.0, if p_pos > k { 1.0 } else { -1.0 })
                             };
-                            // 边线/底线/底角防卡墙：若同时靠近边线与底线，沿 45° 对角线朝场内滑出，避免双分支顺序覆写
-                            let near_sideline = (py > 5.0 && uy > 0.15) || (py < -5.0 && uy < -0.15);
-                            let near_baseline = (px > 11.8 && ux > 0.15) || (px < -11.8 && ux < -0.15);
+                            // 边线/底线/底角防卡墙：阈值由 self.geom 动态派生，兼容 NBA/FIBA
+                            let near_sideline = (py > sideline_thresh && uy > 0.15)
+                                || (py < -sideline_thresh && uy < -0.15);
+                            let near_baseline = (px > baseline_thresh && ux > 0.15)
+                                || (px < -baseline_thresh && ux < -0.15);
                             if near_sideline && near_baseline {
                                 ux = if px > 0.0 { -0.707 } else { 0.707 };
                                 uy = if py > 0.0 { -0.707 } else { 0.707 };
@@ -597,7 +599,7 @@ impl SimulationEngine {
                                 } else {
                                     -1.0
                                 };
-                                if px.abs() > 11.8 && px * tang_x > 0.0 {
+                                if px.abs() > baseline_thresh && px * tang_x > 0.0 {
                                     ux = if px > 0.0 { -0.707 } else { 0.707 };
                                     uy = if py > 0.0 { -0.707 } else { 0.707 };
                                 } else {
@@ -613,7 +615,7 @@ impl SimulationEngine {
                                 } else {
                                     -1.0
                                 };
-                                if py.abs() > 5.0 && py * tang_y > 0.0 {
+                                if py.abs() > sideline_thresh && py * tang_y > 0.0 {
                                     ux = if px > 0.0 { -0.707 } else { 0.707 };
                                     uy = if py > 0.0 { -0.707 } else { 0.707 };
                                 } else {
@@ -622,7 +624,7 @@ impl SimulationEngine {
                                 }
                             }
                             let w = (sep_r - d_m) / sep_r;
-                            let gain = if is_handler { 2.60 } else { 5.50 };
+                            let gain = if is_handler { 1.35 } else { 1.65 };
                             let push = gain * w;
                             avoid_x += ux * push;
                             avoid_y += uy * push;
@@ -632,20 +634,20 @@ impl SimulationEngine {
                     if avoid_mag > 0.05 {
                         let raw_ax = eff_tx + avoid_x;
                         let raw_ay = eff_ty + avoid_y;
-                        let (adj_x, adj_y) = if !is_handler && min_mate_d < 2.75 {
+                        let (adj_x, adj_y) = if !is_handler && min_mate_d < 1.15 {
                             (
-                                px + (raw_ax - px) * 0.16 + avoid_x * 1.45,
-                                py + (raw_ay - py) * 0.16 + avoid_y * 1.45,
+                                px + (raw_ax - px) * 0.35 + avoid_x * 0.85,
+                                py + (raw_ay - py) * 0.35 + avoid_y * 0.85,
                             )
                         } else {
                             (raw_ax, raw_ay)
                         };
                         let (mut cx, cy) = self.geom.inbounds_nav_bounds_xy(0.85, 0.42).clamp(adj_x, adj_y);
-                        if in_frontcourt {
+                        if in_frontcourt && (px * attack_dir) > 0.8 {
                             cx = if attack_dir > 0.0 {
-                                cx.max(1.35)
+                                cx.max(1.0)
                             } else {
-                                cx.min(-1.35)
+                                cx.min(-1.0)
                             };
                         }
                         if !must_exit_paint[p_pos]
@@ -656,9 +658,9 @@ impl SimulationEngine {
                             eff_tx = cx;
                             eff_ty = cy;
                         }
-                        let pen = ((3.40 - min_mate_d) / 1.25).clamp(0.0, 1.0);
+                        let pen = ((1.45 - min_mate_d) / 0.65).clamp(0.0, 1.0);
                         if pen > 0.0 {
-                            eff_speed_scale = eff_speed_scale.max(0.66 + 0.32 * pen);
+                            eff_speed_scale = eff_speed_scale.max(0.60 + 0.25 * pen);
                         }
                     }
                 }
@@ -914,6 +916,17 @@ impl SimulationEngine {
                         p.facing_rad,
                         [ball_xy.0, ball_xy.1],
                     ));
+                if is_handler
+                    && cur_spd > 0.75
+                    && !faking
+                    && !hold_plant
+                    && !is_grounded_shot_prep
+                    && !suppress_residual_dribble
+                    && p.footwork.dribble_status == DribbleStatus::LiveTripleThreat
+                {
+                    p.footwork.dribble_status = DribbleStatus::Dribbling;
+                }
+                let motor_cmd = self.player_harnesses[slot_idx].motor;
                 let facing_target = if desired_action == Some(PlayerActionState::SetScreen) {
                     if local_ball {
                         if let Some((dx_f, dy_f)) = screen_face_target {
@@ -924,18 +937,17 @@ impl SimulationEngine {
                     } else {
                         p.facing_rad
                     }
+                } else if is_handler
+                    && (p_action == PlayerActionState::PostBackdown
+                        || desired_action == Some(PlayerActionState::PostBackdown))
+                {
+                    // 背身单打时背对篮筐
+                    libm::atan2(p.y_m - rim_xy.1, p.x_m - rim_xy.0)
+                } else if motor_cmd.active && motor_cmd.facing_rad.is_finite() {
+                    // 优先消费 L3 下发的 MotorCommand.facing_rad，在物理转向角速度限制下平滑转向
+                    motor_cmd.facing_rad
                 } else if is_handler {
-                    if p_action == PlayerActionState::PostBackdown
-                        || desired_action == Some(PlayerActionState::PostBackdown)
-                    {
-                        // 背身单打时背对篮筐
-                        libm::atan2(p.y_m - rim_xy.1, p.x_m - rim_xy.0)
-                    } else if cur_spd > 0.75 && !faking && !hold_plant && !is_grounded_shot_prep {
-                        if !suppress_residual_dribble
-                            && p.footwork.dribble_status == DribbleStatus::LiveTripleThreat
-                        {
-                            p.footwork.dribble_status = DribbleStatus::Dribbling;
-                        }
+                    if cur_spd > 0.75 && !faking && !hold_plant && !is_grounded_shot_prep {
                         libm::atan2(p.vy_m_s, p.vx_m_s)
                     } else {
                         libm::atan2(rim_xy.1 - p.y_m, rim_xy.0 - p.x_m)
