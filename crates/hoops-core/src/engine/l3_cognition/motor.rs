@@ -49,6 +49,8 @@ impl SimulationEngine {
                     active: true,
                     action_override: None,
                     holding_screen: false,
+                    crash_board: false,
+                    avoidance_exempt: false,
                 };
                 continue;
             }
@@ -102,7 +104,7 @@ impl SimulationEngine {
                     [tx, ty],
                 ),
                 IntentKind::PopOut | IntentKind::Relocate => (
-                    if dist_to_tgt > 2.0 {
+                    if dist_to_tgt > 1.8 {
                         SpeedMode::Sprint
                     } else if dist_to_tgt > 0.40 {
                         SpeedMode::Jog
@@ -114,7 +116,7 @@ impl SimulationEngine {
                     ball_xy,
                 ),
                 IntentKind::SetScreen => {
-                    if dist_to_tgt <= 0.95 {
+                    if dist_to_tgt <= 1.25 {
                         (
                             SpeedMode::HoldGround,
                             Some(PlayerActionState::SetScreen),
@@ -230,6 +232,8 @@ impl SimulationEngine {
                 active: true,
                 action_override,
                 holding_screen,
+                crash_board: h.intent.kind == IntentKind::CrashBoard,
+                avoidance_exempt: h.intent.kind == IntentKind::SetScreen,
             };
 
             // 若防守人自主选择了 SwitchAssign，则在本方 defense_plans 内完成对位交换（严禁跨队读写）
@@ -386,15 +390,21 @@ impl SimulationEngine {
                     return Ok(());
                 }
                 let dist_rim = libm::hypot(rim_xy.0 - ox, rim_xy.1 - oy);
-                let form = if dist_rim < 2.1 {
+                let form = if dist_rim < 2.25 {
                     let dunk_attr =
                         self.teams[off_idx].players[usize::from(owner_r) % 15].attributes
                             [AttrIdx::Dunk];
-                    if dunk_attr >= 80 && dist_rim < 1.35 {
+                    if dunk_attr >= 80 && dist_rim < 1.45 {
                         ShotForm::Dunk
                     } else {
                         ShotForm::Layup
                     }
+                } else if dist_rim < 3.85
+                    && !self.geom.is_three_pointer(ox, oy, attack_dir)
+                    && self.state.players[usize::from(owner_r)].action_state
+                        == PlayerActionState::Drive
+                {
+                    ShotForm::Floater
                 } else {
                     ShotForm::Jumper
                 };

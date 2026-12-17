@@ -332,6 +332,10 @@ pub struct MotorCommand {
     pub action_override: Option<PlayerActionState>,
     /// 是否正在稳步设掩护（供 L1 `screens.rs` 与 CCD 物理阻挡识别）
     pub holding_screen: bool,
+    /// 是否正在冲抢前场篮板（供 L1 投篮飞行期运动学消费，零直读 L3 `intent`）
+    pub crash_board: bool,
+    /// 是否豁免 L1 队友避让（例如掩护人跑位设掩护阶段，供 L1 消费，零直读 L3 `intent`）
+    pub avoidance_exempt: bool,
 }
 
 impl Default for MotorCommand {
@@ -343,6 +347,8 @@ impl Default for MotorCommand {
             active: false,
             action_override: None,
             holding_screen: false,
+            crash_board: false,
+            avoidance_exempt: false,
         }
     }
 }
@@ -489,7 +495,10 @@ fn write_player_harness(h: &PlayerHarness, out: &mut Vec<u8>) {
     h.motor.target_xy.write_canonical_le(out);
     (h.motor.speed_mode as u8).write_canonical_le(out);
     h.motor.facing_rad.write_canonical_le(out);
-    let motor_flags = u8::from(h.motor.active) | (u8::from(h.motor.holding_screen) << 1);
+    let motor_flags = u8::from(h.motor.active)
+        | (u8::from(h.motor.holding_screen) << 1)
+        | (u8::from(h.motor.crash_board) << 2)
+        | (u8::from(h.motor.avoidance_exempt) << 3);
     motor_flags.write_canonical_le(out);
     h.motor
         .action_override
@@ -600,6 +609,8 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
             active: (motor_flags & 1) != 0,
             action_override,
             holding_screen: (motor_flags & 2) != 0,
+            crash_board: (motor_flags & 4) != 0,
+            avoidance_exempt: (motor_flags & 8) != 0,
         },
         next_decision_tick,
         last_possession_id,

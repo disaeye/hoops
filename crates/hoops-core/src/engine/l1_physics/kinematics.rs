@@ -164,7 +164,7 @@ impl SimulationEngine {
                 let h = &self.player_harnesses[slot];
                 if h.motor.holding_screen
                     || h.motor.action_override == Some(PlayerActionState::SetScreen)
-                    || h.intent.kind == crate::engine::l3_cognition::IntentKind::SetScreen
+                    || h.motor.avoidance_exempt
                 {
                     active_ball_screen = Some((pos, handler_pos_idx));
                     break;
@@ -448,12 +448,16 @@ impl SimulationEngine {
                 }
 
                 if is_off
-                    && !is_handler
+                    && (!is_handler || !in_frontcourt)
                     && receiver_pos != Some(p_pos)
                     && desired_action != Some(PlayerActionState::SetScreen)
+                    && !self.player_harnesses[slot_idx].motor.avoidance_exempt
                 {
-                    let px = self.state.players[r as usize].x_m;
-                    let py = self.state.players[r as usize].y_m;
+                    let me_p = &self.state.players[r as usize];
+                    let px = me_p.x_m;
+                    let py = me_p.y_m;
+                    let pvx = me_p.vx_m_s;
+                    let pvy = me_p.vy_m_s;
                     let mut avoid_x = 0.0_f64;
                     let mut avoid_y = 0.0_f64;
                     let mut min_mate_d = 99.0_f64;
@@ -461,28 +465,91 @@ impl SimulationEngine {
                         if k == p_pos || !off_active[k] {
                             continue;
                         }
-                        let dx_m = px - off_xy[k].0;
-                        let dy_m = py - off_xy[k].1;
-                        let d_m = libm::hypot(dx_m, dy_m);
+                        let kr = self.state.team_states[off_idx].active_lineup_slots[k];
+                        let (kvx, kvy) = if kr != ROSTER_IDX_NONE {
+                            let kp = &self.state.players[usize::from(kr)];
+                            (kp.vx_m_s, kp.vy_m_s)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let dx_now = px - off_xy[k].0;
+                        let dy_now = py - off_xy[k].1;
+                        let d_now = libm::hypot(dx_now, dy_now);
+                        // 0.25s + 0.50s 双窗口运动前瞻：提前预判并平滑绕开即将交汇的队友
+                        let dx_f1 = (px + pvx * 0.25) - (off_xy[k].0 + kvx * 0.25);
+                        let dy_f1 = (py + pvy * 0.25) - (off_xy[k].1 + kvy * 0.25);
+                        let d_f1 = libm::hypot(dx_f1, dy_f1);
+                        let dx_f2 = (px + pvx * 0.50) - (off_xy[k].0 + kvx * 0.50);
+                        let dy_f2 = (py + pvy * 0.50) - (off_xy[k].1 + kvy * 0.50);
+                        let d_f2 = libm::hypot(dx_f2, dy_f2);
+                        let (dx_m, dy_m, d_m) = if d_f1 <= d_now && d_f1 <= d_f2 {
+                            (dx_f1, dy_f1, d_f1)
+                        } else if d_f2 < d_now {
+                            (dx_f2, dy_f2, d_f2)
+                        } else {
+                            (dx_now, dy_now, d_now)
+                        };
                         if d_m < min_mate_d {
                             min_mate_d = d_m;
                         }
                         let screen_pair = is_screen_or_dho[p_pos] && is_screen_or_dho[k];
                         let sep_r = if screen_pair {
                             OFF_SCREEN_PAIR_MIN_SEP_M + 0.1
+                        } else if is_handler {
+                            2.80
                         } else if owner_slot_opt == Some((off_idx * 5 + k) as u8) {
-                            2.75
+                            4.55
                         } else {
-                            2.65
+                            4.30
                         };
                         if d_m < sep_r {
-                            let (ux, uy) = if d_m > 0.05 {
+                            let (mut ux, mut uy) = if d_m > 0.05 {
                                 (dx_m / d_m, dy_m / d_m)
                             } else {
                                 (0.0, if p_pos > k { 1.0 } else { -1.0 })
                             };
+                            // 边线/底线/底角防卡墙：若同时靠近边线与底线，沿 45° 对角线朝场内滑出，避免双分支顺序覆写
+                            let near_sideline = (py > 5.0 && uy > 0.15) || (py < -5.0 && uy < -0.15);
+                            let near_baseline = (px > 11.8 && ux > 0.15) || (px < -11.8 && ux < -0.15);
+                            if near_sideline && near_baseline {
+                                ux = if px > 0.0 { -0.707 } else { 0.707 };
+                                uy = if py > 0.0 { -0.707 } else { 0.707 };
+                            } else if near_sideline {
+                                let inward_y = if py > 0.0 { -0.48 } else { 0.48 };
+                                let tang_x = if dx_m.abs() > 0.12 {
+                                    dx_m.signum()
+                                } else if p_pos > k {
+                                    1.0
+                                } else {
+                                    -1.0
+                                };
+                                if px.abs() > 11.8 && px * tang_x > 0.0 {
+                                    ux = if px > 0.0 { -0.707 } else { 0.707 };
+                                    uy = if py > 0.0 { -0.707 } else { 0.707 };
+                                } else {
+                                    ux = tang_x * 0.90;
+                                    uy = inward_y;
+                                }
+                            } else if near_baseline {
+                                let inward_x = if px > 0.0 { -0.48 } else { 0.48 };
+                                let tang_y = if dy_m.abs() > 0.12 {
+                                    dy_m.signum()
+                                } else if p_pos > k {
+                                    1.0
+                                } else {
+                                    -1.0
+                                };
+                                if py.abs() > 5.0 && py * tang_y > 0.0 {
+                                    ux = if px > 0.0 { -0.707 } else { 0.707 };
+                                    uy = if py > 0.0 { -0.707 } else { 0.707 };
+                                } else {
+                                    ux = inward_x;
+                                    uy = tang_y * 0.90;
+                                }
+                            }
                             let w = (sep_r - d_m) / sep_r;
-                            let push = 2.85 * w;
+                            let gain = if is_handler { 2.60 } else { 5.50 };
+                            let push = gain * w;
                             avoid_x += ux * push;
                             avoid_y += uy * push;
                         }
@@ -491,10 +558,10 @@ impl SimulationEngine {
                     if avoid_mag > 0.05 {
                         let raw_ax = eff_tx + avoid_x;
                         let raw_ay = eff_ty + avoid_y;
-                        let (adj_x, adj_y) = if min_mate_d < 1.75 {
+                        let (adj_x, adj_y) = if !is_handler && min_mate_d < 2.75 {
                             (
-                                px + (raw_ax - px) * 0.45 + avoid_x * 0.85,
-                                py + (raw_ay - py) * 0.45 + avoid_y * 0.85,
+                                px + (raw_ax - px) * 0.16 + avoid_x * 1.45,
+                                py + (raw_ay - py) * 0.16 + avoid_y * 1.45,
                             )
                         } else {
                             (raw_ax, raw_ay)
@@ -515,9 +582,9 @@ impl SimulationEngine {
                             eff_tx = cx;
                             eff_ty = cy;
                         }
-                        let pen = ((2.70 - min_mate_d) / 1.00).clamp(0.0, 1.0);
+                        let pen = ((3.40 - min_mate_d) / 1.25).clamp(0.0, 1.0);
                         if pen > 0.0 {
-                            eff_speed_scale = eff_speed_scale.max(0.38 + 0.36 * pen);
+                            eff_speed_scale = eff_speed_scale.max(0.66 + 0.32 * pen);
                         }
                     }
                 }

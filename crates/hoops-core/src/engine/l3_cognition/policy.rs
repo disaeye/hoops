@@ -56,7 +56,7 @@ impl SimulationEngine {
             || (is_offense && !is_handler && !prev_kind.is_off_ball())
             || (!is_offense && !prev_kind.is_defense());
 
-        let offball_crowded = if is_offense && !is_handler {
+        let offball_crowded = if is_offense && !is_handler && prev_kind != IntentKind::SetScreen {
             let b = &self.player_harnesses[slot].belief;
             let my_xy = b.actors[slot].pos_xy;
             let mut min_m = 99.0_f64;
@@ -107,7 +107,10 @@ impl SimulationEngine {
         }
 
         let in_commit = !domain_changed
-            && !(offball_crowded && prev_kind == IntentKind::HoldSpace)
+            && !(offball_crowded
+                && (prev_kind == IntentKind::HoldSpace
+                    || (prev_kind == IntentKind::Relocate
+                        && self.player_harnesses[slot].intent.elapsed_ticks >= 2)))
             && self.player_harnesses[slot].intent.elapsed_ticks
                 < self.player_harnesses[slot].intent.commit_ticks;
 

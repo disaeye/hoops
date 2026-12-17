@@ -119,6 +119,14 @@ impl SimulationEngine {
                 ));
             }
         }
+        if self.state.shot_stage_ticks == 0 && elapsed_ticks <= 1 {
+            self.update_all_player_beliefs();
+            for p_pos in 0..5 {
+                let slot = shooter_team_idx * 5 + p_pos;
+                self.decide_player_intent(slot, shooter_team_idx, def_idx);
+            }
+            self.translate_all_intents_to_motor(shooter_team_idx, def_idx);
+        }
         self.step_player_vertical_kinematics();
         self.step_shot_or_rebound_kinematics(shooter_team_idx, def_idx, true)?;
         let mut hand_tracks: [Option<ShotHandTrack>; 5] = [None; 5];

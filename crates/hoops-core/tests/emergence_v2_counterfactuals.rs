@@ -569,3 +569,137 @@ fn g2_6_game_memory_in_game_adaptation_counterfactual() {
         "GameMemory must record missed shots so own_shot_rhythm_ema can drop below 0.50"
     );
 }
+
+/// 7. 冲板拼抢属性/距离分化反事实：
+///    当持球队友进入公开投篮起势（`ShootJumper` / `shot_windup_ticks > 0`）时，
+///    高 `OffensiveRebound` 且靠近弱侧近框的内线大个自然选择 `CrashBoard`（目标落在距篮筐 1.0–3.2m 篮板区），
+///    而低 `OffensiveRebound` 的高位外线后卫自然选择 `TransitionBack` 退防防快攻。
+#[test]
+fn g2_7_offensive_rebound_differentiates_crash_vs_transition_back() {
+    let mut spec = common::make_init_spec(707);
+    // 高冲板内线（slot 4）vs 低冲板外线后卫（slot 1）
+    spec.home_team.players[4].attributes[AttrIdx::OffensiveRebound] = 96;
+    spec.home_team.players[4].attributes[AttrIdx::Hustle] = 92;
+    spec.home_team.players[4].attributes[AttrIdx::Vertical] = 88;
+    spec.home_team.players[1].attributes[AttrIdx::OffensiveRebound] = 28;
+    spec.home_team.players[1].attributes[AttrIdx::Hustle] = 42;
+    spec.home_team.players[1].attributes[AttrIdx::Vertical] = 58;
+
+    let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+    let off_pos = [
+        (6.4, 4.4),   // 0: 翼侧持球起跳出手人
+        (4.6, 0.2),   // 1: 弧顶外线后卫（应退防 TransitionBack）
+        (11.6, 6.2),  // 2: 强侧底角
+        (7.8, -5.0),  // 3: 弱侧翼
+        (10.4, -2.6), // 4: 弱侧近框高冲板内线（应冲板 CrashBoard）
+    ];
+    let def_pos = [
+        (7.9, 3.8),
+        (6.6, 0.4),
+        (11.4, 5.2),
+        (9.0, -4.1),
+        (11.2, -1.8),
+    ];
+    setup_halfcourt_live(&mut engine, off_pos, def_pos, 0);
+
+    // 令持球人（slot 0）处于公开可见的投篮起势风摆态
+    let shooter_r = engine.state.team_states[0].active_lineup_slots[0] as usize;
+    engine.state.players[shooter_r].action_state = hoops_core::PlayerActionState::ShootJumper;
+    engine.state.players[shooter_r].shot_windup_ticks = 3;
+
+    let _ = engine.step(&mut NullSimSink);
+
+    let big_intent = engine.player_harnesses[4].intent;
+    let guard_intent = engine.player_harnesses[1].intent;
+    let rim_xy = engine.geom.rim_xy(1.0);
+    let big_tgt_rim_d = libm::hypot(
+        big_intent.target_xy[0] - rim_xy.0,
+        big_intent.target_xy[1] - rim_xy.1,
+    );
+
+    assert_eq!(
+        big_intent.kind,
+        IntentKind::CrashBoard,
+        "high-OffReb weakside big must naturally choose CrashBoard on teammate shot windup (got {:?})",
+        big_intent.kind
+    );
+    assert!(
+        (1.0..=3.2).contains(&big_tgt_rim_d),
+        "CrashBoard target must attack near-rim weakside rebounding pocket 1.0..=3.2m (got {big_tgt_rim_d:.2}m)"
+    );
+    assert_eq!(
+        guard_intent.kind,
+        IntentKind::TransitionBack,
+        "low-OffReb perimeter safety guard must naturally choose TransitionBack on teammate shot windup (got {:?})",
+        guard_intent.kind
+    );
+}
+
+/// 8. 攻扑防（Attack the Closeout）单因素因果反事实：
+///    1) 实验组：防守人在 `(8.2, 3.2)` 高速扑防（高 `def_closing_v` + `Closeout` 姿态）-> 接球人自然选择 `Drive` 一步过人攻筐；
+///    2) 严格同距对照组：防守人在完全相同位置 `(8.2, 3.2)` 静态落位（零速度 + `Idle`）-> 决策翻转离开 `Drive`（转为外线出手/传球）；
+///    3) 沉退放投对照组：防守人在 `(9.6, 2.4)` 深度沉退 -> 接球人果断选择 `Shoot` 外线干拔惩罚。
+#[test]
+fn g2_8_attack_closeout_differentiates_drive_vs_perimeter_shot() {
+    let run_closeout_cf = |def_xy: (f64, f64), is_closing_out: bool| -> IntentKind {
+        let mut spec = common::make_init_spec(808);
+        spec.home_team.players[0].attributes[AttrIdx::ThreePoint] = 88;
+        spec.home_team.players[0].attributes[AttrIdx::TopSpeed] = 88;
+        spec.home_team.players[0].attributes[AttrIdx::BallHandle] = 86;
+        spec.home_team.players[0].attributes[AttrIdx::Layup] = 88;
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let off_pos = [
+            (6.2, 4.2),   // 0: 翼侧三分线外接球人
+            (11.8, -6.2), // 1: 弱侧底角拉开
+            (11.8, 6.3),  // 2: 强侧底角拉开
+            (5.2, -2.5),  // 3: 弱侧弧顶拉开
+            (8.2, -5.2),  // 4: 弱侧翼拉开
+        ];
+        let def_pos = [
+            def_xy, // 0 的主防人（严格单因素控制距离或沉退对照）
+            (11.4, -5.2),
+            (11.4, 5.2),
+            (6.8, -2.0),
+            (9.2, -4.2),
+        ];
+        setup_halfcourt_live(&mut engine, off_pos, def_pos, 0);
+        engine.state.shot_clock_ds = Some(95);
+        let handler_r = engine.state.team_states[0].active_lineup_slots[0] as usize;
+        engine.state.players[handler_r].dribbles_since_catch = 0;
+        engine.state.ball.last_pass_completed_tick = engine.state.sim_tick;
+
+        let def_r = engine.state.team_states[1].active_lineup_slots[0] as usize;
+        if is_closing_out {
+            // 高速朝持球人扑防（closing_v ≈ 5.6 m/s）
+            engine.state.players[def_r].vx_m_s = -5.0;
+            engine.state.players[def_r].vy_m_s = 2.5;
+            engine.state.players[def_r].action_state = hoops_core::PlayerActionState::Closeout;
+        } else {
+            engine.state.players[def_r].vx_m_s = 0.0;
+            engine.state.players[def_r].vy_m_s = 0.0;
+            engine.state.players[def_r].action_state = hoops_core::PlayerActionState::Idle;
+        }
+
+        let _ = engine.step(&mut NullSimSink);
+        engine.player_harnesses[0].intent.kind
+    };
+
+    let closeout_intent = run_closeout_cf((8.2, 3.2), true);
+    let same_pos_static_intent = run_closeout_cf((8.2, 3.2), false);
+    let sagged_intent = run_closeout_cf((9.6, 2.4), false);
+
+    assert_eq!(
+        closeout_intent,
+        IntentKind::Drive,
+        "perimeter receiver facing a high-speed closeout at (8.2, 3.2) must naturally attack with Drive (got {closeout_intent:?})"
+    );
+    assert!(
+        matches!(same_pos_static_intent, IntentKind::Shoot | IntentKind::Pass),
+        "at the exact same defender position (8.2, 3.2) with zero closing speed, receiver must flip away from Drive to Shoot/Pass (got {same_pos_static_intent:?})"
+    );
+    assert_eq!(
+        sagged_intent,
+        IntentKind::Shoot,
+        "same receiver facing a sagging stationary defender must naturally punish with Shoot (got {sagged_intent:?})"
+    );
+}

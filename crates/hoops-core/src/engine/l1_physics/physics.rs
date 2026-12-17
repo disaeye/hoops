@@ -1267,9 +1267,22 @@ impl SimulationEngine {
         }
         ranked_crashers.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut default_crash = [false; 5];
-        for &(slot, _) in &ranked_crashers[..crash_cnt] {
-            if slot != usize::MAX {
-                default_crash[slot] = true;
+        let mut l3_crash_count = 0usize;
+        for &(p_pos, _) in &ranked_crashers {
+            if p_pos == usize::MAX || l3_crash_count >= crash_cnt {
+                continue;
+            }
+            let h_slot = off_idx * 5 + p_pos;
+            if self.player_harnesses[h_slot].motor.crash_board {
+                default_crash[p_pos] = true;
+                l3_crash_count += 1;
+            }
+        }
+        if l3_crash_count == 0 {
+            for &(slot, _) in &ranked_crashers[..crash_cnt] {
+                if slot != usize::MAX {
+                    default_crash[slot] = true;
+                }
             }
         }
         let team = self.team_policy_observation(off_idx);
@@ -1320,8 +1333,13 @@ impl SimulationEngine {
                 let (raw_tx, raw_ty) = if during_shot_flight {
                     if is_off {
                         if is_crashing {
-                            let side_off = if p_pos % 2 == 1 { -1.6 } else { 1.6 };
-                            (rim_xy.0 - attack_dir * 2.1, side_off)
+                            let m = self.player_harnesses[slot].motor;
+                            if m.crash_board {
+                                (m.target_xy[0], m.target_xy[1])
+                            } else {
+                                let side_off = if p_pos % 2 == 1 { -1.55 } else { 1.55 };
+                                (rim_xy.0 - attack_dir * 1.65, side_off)
+                            }
                         } else {
                             // Perimeter safety balance prevents unrealistic 5-man glass crashes
                             (rim_xy.0 - attack_dir * 7.2, ((p_pos as f64) - 1.0) * 2.8)
@@ -1347,9 +1365,10 @@ impl SimulationEngine {
                         let vx = rim_xy.0 - mx;
                         let vy = rim_xy.1 - my;
                         let vn = libm::hypot(vx, vy).max(0.4);
+                        let (m_wt, r_wt) = if vn > 5.0 { (0.34, 0.66) } else { (0.25, 0.75) };
                         let box_x =
-                            (mx + (vx / vn) * 0.75) * 0.25 + (rim_xy.0 - attack_dir * 0.90) * 0.75;
-                        let box_y = (my + (vy / vn) * 0.75) * 0.25;
+                            (mx + (vx / vn) * 0.80) * m_wt + (rim_xy.0 - attack_dir * 0.92) * r_wt;
+                        let box_y = (my + (vy / vn) * 0.85) * m_wt;
                         (box_x, box_y)
                     }
                 } else if is_off && crash[p_pos] {
@@ -1371,10 +1390,16 @@ impl SimulationEngine {
                     6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
                 let reb_spd_scale = if !during_shot_flight {
                     if !is_off {
+                        0.92
+                    } else if is_crashing {
                         0.90
                     } else {
-                        0.78
+                        0.80
                     }
+                } else if is_off && is_crashing {
+                    0.88
+                } else if !is_off {
+                    0.90
                 } else {
                     0.82
                 };
