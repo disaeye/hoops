@@ -2,7 +2,6 @@
 
 use super::l4_coach::coach_intent::{CoachIntent, DefensePlaybooks, TeamDefensePlan};
 use super::l3_cognition::PlayerHarness;
-use super::l4_coach::play_orchestration::RoleBindingMemo;
 use super::{
     EngineInitError, OffBallScreen, OffenseInspection, SimulationEngine,
     MAX_CONCURRENT_OFFBALL_SCREENS,
@@ -375,7 +374,6 @@ impl SimulationEngine {
             last_hashes: ([0u8; 32], [0u8; 32], [0u8; 32]),
             last_public_frame: PublicFrameV1::default(),
             last_debug_frame: DebugOverlayFrameV1::default(),
-            role_binding_memo: RoleBindingMemo::default(),
             pending_audit: AuditGroundTruthRecord {
                 // A single offensive decision can emit at most one shot and one PnR
                 // audit sample in a tick. Warm these hot-path channels before stepping.
@@ -398,7 +396,6 @@ impl SimulationEngine {
             player_harnesses: [PlayerHarness::default(); 10],
             coach_intents: [CoachIntent::default(); 2],
             persistent_hold_semantics: true,
-            pending_play_phase: [None; 2],
             decision_router: crate::decision::DecisionRouter::default(),
             referee_profile: crate::decision::RefereeProfile::default(),
             decision_tape: Vec::new(),
@@ -535,19 +532,19 @@ impl SimulationEngine {
         })
     }
 
-    /// Read-only inspection of the live offense: the active play graph node and
-    /// the publicly observable screens that are currently set.
-    ///
-    /// This exposes only public court information (positions and the compiled
-    /// play graph), never the opponent's private defensive plan.
+    /// Compatibility read of transition lane targets (L3 cognition drives emergent transition lanes).
+    pub fn transition_lane_targets(&self, _off_idx: usize) -> [(f64, f64); 5] {
+        [(0.0, 0.0); 5]
+    }
+
+    /// Read-only inspection of the live offense: publicly observable screens
+    /// currently being set via L3 cognition.
     pub fn offense_inspection(&self) -> OffenseInspection {
         let off_idx = self
             .state
             .possession_side
             .and_then(|side| side.team_index())
             .unwrap_or(0);
-        let graph = self.active_play_graph(off_idx);
-        let node_id = self.state.play_phase_idx[off_idx];
         let mut screens = [OffBallScreen {
             screener_pos: 0,
             cutter_pos: 0,
@@ -555,68 +552,40 @@ impl SimulationEngine {
         }; MAX_CONCURRENT_OFFBALL_SCREENS];
         let mut screen_count = 0usize;
         let mut ball_screen = None;
-        if let Some(node) =
-            graph.and_then(|graph| graph.nodes.iter().find(|node| node.node_id == node_id))
-        {
-            let handler_role = self.state.slot_bindings[off_idx].role_for_slot(
-                self.state
-                    .ball
-                    .owner_slot
-                    .map_or(usize::MAX, |slot| usize::from(slot) % 5),
-            );
-            for (role, action) in node.actions.iter().enumerate() {
-                let is_screen = matches!(
-                    action.action_kind,
-                    PlayActionKindV2::SetScreen | PlayActionKindV2::GhostScreen
-                );
-                if !is_screen {
-                    continue;
+        let handler_slot = self.state.ball.owner_slot;
+        for screener_pos in 0..5 {
+            let roster = self.state.team_states[off_idx].active_lineup_slots[screener_pos];
+            if roster == ROSTER_IDX_NONE {
+                continue;
+            }
+            let global_slot = off_idx * 5 + screener_pos;
+            let intent = self.player_harnesses[global_slot].intent;
+            if intent.kind != crate::engine::l3_cognition::harness::IntentKind::SetScreen {
+                continue;
+            }
+            let p = &self.state.players[usize::from(roster)];
+            let xy = (p.x_m, p.y_m);
+            let target_slot = intent.target_slot;
+            if target_slot >= 10 {
+                continue;
+            }
+            let cutter_pos = usize::from(target_slot) % 5;
+            if handler_slot == Some(target_slot) {
+                if ball_screen.is_none() {
+                    ball_screen = Some((screener_pos, cutter_pos, xy));
                 }
-                let Some(screener_pos) = self.state.slot_bindings[off_idx].slot_for_role(role)
-                else {
-                    continue;
+            } else if screen_count < MAX_CONCURRENT_OFFBALL_SCREENS {
+                screens[screen_count] = OffBallScreen {
+                    screener_pos,
+                    cutter_pos,
+                    screener_xy: xy,
                 };
-                let target_role = usize::from(action.target_role).min(4);
-                let Some(cutter_pos) = self.state.slot_bindings[off_idx].slot_for_role(target_role)
-                else {
-                    continue;
-                };
-                if handler_role == Some(target_role) {
-                    if ball_screen.is_none() {
-                        let roster =
-                            self.state.team_states[off_idx].active_lineup_slots[screener_pos];
-                        let xy = if roster != ROSTER_IDX_NONE {
-                            {
-                                let screener = &self.state.players[usize::from(roster)];
-                                (screener.x_m, screener.y_m)
-                            }
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        ball_screen = Some((screener_pos, cutter_pos, xy));
-                    }
-                } else if screen_count < MAX_CONCURRENT_OFFBALL_SCREENS {
-                    let roster = self.state.team_states[off_idx].active_lineup_slots[screener_pos];
-                    let xy = if roster != ROSTER_IDX_NONE {
-                        {
-                            let screener = &self.state.players[usize::from(roster)];
-                            (screener.x_m, screener.y_m)
-                        }
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    screens[screen_count] = OffBallScreen {
-                        screener_pos,
-                        cutter_pos,
-                        screener_xy: xy,
-                    };
-                    screen_count += 1;
-                }
+                screen_count += 1;
             }
         }
         OffenseInspection {
-            has_graph: graph.is_some(),
-            node_id,
+            has_graph: false,
+            node_id: 0,
             ball_screen,
             offball_screens: screens,
             offball_screen_count: screen_count,

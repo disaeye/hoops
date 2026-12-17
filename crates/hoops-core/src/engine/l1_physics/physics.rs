@@ -129,7 +129,10 @@ impl NavigationVelocity {
         geom: &crate::physics::CourtGeometry,
         p: &PlayerRuntimeState,
     ) -> Option<(f64, f64)> {
-        if p.z_m > 0.0 || p.vz_m_s > 0.0 || !geom.is_out_of_bounds(p.x_m, p.y_m) {
+        if p.z_m > 0.0
+            || p.vz_m_s > 0.0
+            || (!geom.is_out_of_bounds(p.x_m, p.y_m) && !p.oob_reentry_pending)
+        {
             return None;
         }
         Some(
@@ -1447,8 +1450,16 @@ impl SimulationEngine {
                     action: None,
                     cut: None,
                 });
-                let [tx, ty] = movement.target_m;
-                let reb_spd_scale = movement.tempo;
+                let [mut tx, mut ty] = movement.target_m;
+                let mut reb_spd_scale = movement.tempo;
+                if let Some((rx, ry)) = NavigationVelocity::reentry_target(
+                    &self.geom,
+                    &self.state.players[r as usize],
+                ) {
+                    tx = rx;
+                    ty = ry;
+                    reb_spd_scale = reb_spd_scale.max(0.98);
+                }
                 self.transient_target_xy[slot] = (tx, ty);
                 let (rec_ticks, box_xy, px, py) = {
                     let p = &self.state.players[r as usize];
@@ -1506,6 +1517,8 @@ impl SimulationEngine {
                     let vert = f64::from(snap.attributes[AttrIdx::Vertical]);
                     let jump_vz = 2.1 + (vert / 99.0) * 1.1;
                     let reachable = can_jump_for_rebound
+                        && !p.oob_reentry_pending
+                        && !self.geom.is_out_of_bounds(p.x_m, p.y_m)
                         && rebound_jump_can_reach(
                             p,
                             ball_pos,
@@ -1537,6 +1550,7 @@ impl SimulationEngine {
                     };
                     p.action_state = if jump {
                         p.vz_m_s = jump_vz;
+                        NavigationVelocity::clamp_takeoff(p, stop_bounds);
                         PlayerActionState::ReboundJump
                     } else if !is_off && dist_to_nav_target < 2.2 {
                         PlayerActionState::BoxOut
@@ -1642,6 +1656,16 @@ mod footwork_landing_tests {
             Some((2.0, geom.half_width_m - 0.55))
         );
         p.z_m = 0.2;
+        assert_eq!(NavigationVelocity::reentry_target(&geom, &p), None);
+        // Inside the 5cm hysteresis band with oob_reentry_pending=true: must still guide back inbounds.
+        p.z_m = 0.0;
+        p.y_m = geom.half_width_m - 0.02;
+        p.oob_reentry_pending = true;
+        assert_eq!(
+            NavigationVelocity::reentry_target(&geom, &p),
+            Some((2.0, geom.half_width_m - 0.55))
+        );
+        p.oob_reentry_pending = false;
         assert_eq!(NavigationVelocity::reentry_target(&geom, &p), None);
     }
 

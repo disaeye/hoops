@@ -650,10 +650,12 @@ impl SimulationEngine {
                 self.state.play_phase_idx[win_team_idx] = 0;
                 self.state.play_phase_elapsed_ds[win_team_idx] = 0;
                 if from_loose_pass {
-                    self.mark_play_broken(win_team_idx);
+                    self.intent.play_status[win_team_idx] = crate::intent_state::PlayStatus::Broken;
+                    self.intent.follow_play_carry[win_team_idx] = None;
                 } else {
-                    self.reset_play_lifecycle(win_team_idx);
+                    self.intent.play_status[win_team_idx] = crate::intent_state::PlayStatus::Forming;
                 }
+                self.intent.pre_catch_scan[win_team_idx] = None;
                 self.state.play_screen_contact_ds[win_team_idx] = 0;
                 self.state.transition_window_ds[win_team_idx] = 0;
                 self.state.ball.last_passer_roster_idx = None;

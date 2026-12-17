@@ -109,7 +109,7 @@ impl SimulationEngine {
         } else {
             self.extract_defense_affordances(slot, roster, off_idx, def_idx, attack_dir, rim_xy, &mut set);
         }
-        let safe_bounds = self.geom.inbounds_nav_bounds(1.25);
+        let safe_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
         for item in &mut set.items[..set.len] {
             let (cx, cy) = safe_bounds.clamp(item.target_xy[0], item.target_xy[1]);
             item.target_xy = [cx, cy];
@@ -137,7 +137,7 @@ impl SimulationEngine {
         let dist_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
         let in_frontcourt = self.state.ball_in_frontcourt;
         let sc_ds = self.state.shot_clock_ds.unwrap_or(240);
-        let is_three = self.geom.is_three_pointer(my_xy[0], my_xy[1], attack_dir);
+        let is_three = self.geom.is_in_frontcourt_three_range(my_xy[0], my_xy[1], attack_dir, 9.2);
         let urgency = if sc_ds <= 35 {
             1.0_f32
         } else if sc_ds <= 70 {
@@ -531,7 +531,7 @@ impl SimulationEngine {
                     continue;
                 }
                 let txy = belief.actors[t_slot].pos_xy;
-                if self.geom.is_three_pointer(txy[0], txy[1], attack_dir)
+                if self.geom.is_in_frontcourt_three_range(txy[0], txy[1], attack_dir, 8.8)
                     && libm::hypot(txy[0] - my_xy[0], txy[1] - my_xy[1]) > 3.5
                 {
                     spaced_shooters += 1;
@@ -664,7 +664,7 @@ impl SimulationEngine {
                 }
             }
             let t_dist_rim = libm::hypot(rim_xy.0 - lead_xy[0], rim_xy.1 - lead_xy[1]);
-            let t_is_three = self.geom.is_three_pointer(lead_xy[0], lead_xy[1], attack_dir);
+            let t_is_three = self.geom.is_in_frontcourt_three_range(lead_xy[0], lead_xy[1], attack_dir, 8.5);
             // 扣除传球飞行耗时内防守人扑防缩距后的预期接球干扰（不按静态瞬间距离虚高估值）
             let pass_flight_t = (pass_dist / 15.5).clamp(0.12, 0.85);
             let expected_catch_def_d = (target_nearest_def - pass_flight_t * 3.4).max(0.65);
@@ -1378,8 +1378,7 @@ impl SimulationEngine {
             let open_bonus = (((min_def_at_spot - 1.1) / 2.2).clamp(0.0, 1.0) as f32) * 0.22;
 
             let c_dist_rim = libm::hypot(rim_xy.0 - cand_xy[0], rim_xy.1 - cand_xy[1]);
-            let c_is_three = self.geom.is_three_pointer(cand_xy[0], cand_xy[1], attack_dir)
-                && c_dist_rim <= 8.6;
+            let c_is_three = self.geom.is_in_frontcourt_three_range(cand_xy[0], cand_xy[1], attack_dir, 8.6);
             let role_fit = if c_is_three {
                 0.24 + three_attr * 0.28 + coach.spacing_bias * 0.08
             } else if c_dist_rim < 2.7 && three_attr < 0.64 {
@@ -1518,7 +1517,7 @@ impl SimulationEngine {
         let good_spot = !need_separate
             && !cur_in_drive_lane
             && !in_bad_midrange
-            && (self.geom.is_three_pointer(my_xy[0], my_xy[1], attack_dir) || dist_rim < 2.8);
+            && (self.geom.is_in_frontcourt_three_range(my_xy[0], my_xy[1], attack_dir, 8.8) || dist_rim < 2.8);
         let severe_crowd_pen = if cur_min_mate < 2.25 {
             1.65_f32
         } else if cur_min_mate < 2.75 || cur_in_drive_lane {

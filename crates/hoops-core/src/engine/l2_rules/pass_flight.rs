@@ -1,8 +1,7 @@
 //! L2 传球飞行、传球路线抢断/拨球干扰与接球/散球结算。
 
-use crate::config_ir::{AttrIdx, PlayActionKindV2};
+use crate::config_ir::AttrIdx;
 use crate::engine::{frames::footwork_for_catch, SimulationEngine};
-use crate::execution_hooks;
 use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
 use crate::rotation::canonical_actor_id;
 use crate::rules::{compute_shot_clock_reset, set_clocks_exact_ds, ShotClockScenario};
@@ -125,7 +124,7 @@ impl SimulationEngine {
         let def_side = off_side.opponent();
         let off_attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         // A pass consumes time, but not an action/arrival gate until control exists.
-        self.tick_transition_window(off_idx);
+        self.tick_live_transition_window(off_idx);
         if recv_r != ROSTER_IDX_NONE && recv_team == off_idx {
             self.update_pre_catch_scan(off_idx, def_idx, recv_r, &pass, off_attack_dir);
         }
@@ -727,81 +726,6 @@ impl SimulationEngine {
         if recv_r != ROSTER_IDX_NONE && self.state.ball_in_frontcourt {
             let _new_handler_pos = pass.target_slot.lineup_pos();
             // Emergence v2: defenders react autonomously via WorldBelief & ActiveIntent (no central domino write)
-        }
-        // Trigger Flow Pass & Cut on perimeter frontcourt pass
-        if self.state.ball_in_frontcourt
-            && pass_r != ROSTER_IDX_NONE
-            && ((pass_r as usize) / 15) == off_idx
-        {
-            let pr_rank = (pass_r as usize).saturating_sub(off_idx * 15);
-            let obm = self.teams[off_idx]
-                .players
-                .get(pr_rank)
-                .map_or(0, |pl| pl.attributes[AttrIdx::OffBallMovement]);
-            let pass_pos = pass.passer_slot.lineup_pos();
-            let is_setting_screen = self
-                .active_play_graph_action(off_idx, pass_pos)
-                .map(|action| {
-                    matches!(
-                        action.action_kind,
-                        PlayActionKindV2::SetScreen
-                            | PlayActionKindV2::GhostScreen
-                            | PlayActionKindV2::GortatSeal
-                    )
-                })
-                .unwrap_or_else(|| {
-                    let pass_role =
-                        self.state.slot_bindings[off_idx].role_for_slot_or_default(pass_pos);
-                    self.active_play_phase(off_idx).is_some_and(|phase| {
-                        phase.actions[pass_role].0 == PlayActionKindV2::SetScreen as u8
-                    })
-                });
-            if !is_setting_screen {
-                let rim_pt = self.geom.rim_xy(off_attack_dir);
-                let mut active_cutters = 0usize;
-                let mut paint_clear = true;
-                for op_pos in 0..5 {
-                    let or_s = self.state.team_states[off_idx].active_lineup_slots[op_pos];
-                    if or_s != ROSTER_IDX_NONE {
-                        let tp = &self.state.players[or_s as usize];
-                        if tp.offball_cut_timer_ds > 0
-                            && matches!(tp.offball_cut_kind, 1 | 2 | 4 | 5)
-                        {
-                            active_cutters += 1;
-                        }
-                        if or_s != pass_r && libm::hypot(tp.x_m - rim_pt.0, tp.y_m - rim_pt.1) < 2.6
-                        {
-                            paint_clear = false;
-                        }
-                    }
-                }
-                let pp = &self.state.players[pass_r as usize];
-                let d_rim = libm::hypot(pp.x_m - rim_pt.0, pp.y_m - rim_pt.1);
-                if active_cutters == 0 && paint_clear && d_rim > 4.8 && pp.offball_cut_timer_ds == 0
-                {
-                    use execution_hooks::PassCutChoice::{Cut, Stay};
-                    let observation = self.player_policy_observation(off_idx, pass_r);
-                    let proposed = execution_hooks::decide_without_rng(
-                        self.policies.at_player::<execution_hooks::PassAndCut>(
-                            observation,
-                            self.player_policy_slot(observation.roster),
-                        ),
-                        &observation,
-                        &[Stay, Cut],
-                        &obm,
-                        |&attribute| Some(if attribute >= 68 { Cut } else { Stay }),
-                        |_| true,
-                    );
-                    if self.accept_policy::<execution_hooks::PassAndCut>(off_idx, proposed)
-                        == Some(Cut)
-                    {
-                        let pp = &mut self.state.players[usize::from(pass_r)];
-                        pp.offball_cut_kind = 1;
-                        pp.offball_cut_timer_ds = 16;
-                        pp.offball_cut_side = if pp.y_m >= 0.0 { 1 } else { -1 };
-                    }
-                }
-            }
         }
         Ok(false)
     }

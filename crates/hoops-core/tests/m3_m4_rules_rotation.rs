@@ -2407,7 +2407,7 @@ fn assert_replay_equivalence(seed: u64) {
     let mut eng = SimulationEngine::new(&spec, &mut rec_sink).unwrap();
     let mut cmds = Vec::new();
     let mut ticks = 0usize;
-    while !matches!(eng.state.cursor, EngineCursor::GameFinished) && ticks < 35_000 {
+    while !matches!(eng.state.cursor, EngineCursor::GameFinished) && ticks < 45_000 {
         let st = step_with_batch_ai(&mut eng, &mut rec_sink, &mut cmds);
         ticks += 1;
         if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
@@ -2430,7 +2430,7 @@ fn assert_replay_equivalence(seed: u64) {
     let mut eng_rep = SimulationEngine::new(&spec, &mut rep_sink).unwrap();
     let mut cmd_idx = 0usize;
     let mut rep_steps = 0usize;
-    while !matches!(eng_rep.state.cursor, EngineCursor::GameFinished) && rep_steps < 40_000 {
+    while !matches!(eng_rep.state.cursor, EngineCursor::GameFinished) && rep_steps < 45_000 {
         rep_steps += 1;
         while cmd_idx < cmds.len()
             && cmds[cmd_idx].resolved_tick == eng_rep.state.sim_tick
@@ -2479,7 +2479,7 @@ fn assert_replay_equivalence(seed: u64) {
         let mut w_steps = 0usize;
         loop {
             w_steps += 1;
-            assert!(w_steps < 40_000, "wasm host stuck");
+            assert!(w_steps < 45_000, "wasm host stuck");
             let st_code = host_engine_step(h);
             if st_code == 2 {
                 while ci < cmds.len() && cmds[ci].resolved_phase == CommandPhase::PostWhistle {

@@ -14,13 +14,20 @@ use crate::engine::{
 };
 use crate::physics::{CcdActor, CourtGeometry, MAX_CCD_ACTORS};
 use crate::rotation::{canonical_actor_id, player_fatigue};
-use crate::{enums::*, state::*};
+use crate::enums::*;
 
 pub(in crate::engine) const OFF_SCREEN_PAIR_MIN_SEP_M: f64 = 1.95;
 
-/// L1 单球员运动学计划：`(target_x_m, target_y_m, action_override, speed_scale, sprint_flag)`。
-pub(in crate::engine) type KinematicTargetPlan =
-    (f64, f64, Option<PlayerActionState>, f64, bool);
+/// L1 单球员运动学计划（具名结构体，严格区分冲刺标志与真实持球主防身份）。
+#[derive(Clone, Copy, Debug)]
+pub(in crate::engine) struct KinematicTargetPlan {
+    pub(in crate::engine) target_x_m: f64,
+    pub(in crate::engine) target_y_m: f64,
+    pub(in crate::engine) action_override: Option<PlayerActionState>,
+    pub(in crate::engine) speed_scale: f64,
+    pub(in crate::engine) sprint_flag: bool,
+    pub(in crate::engine) is_on_ball_def_slot: bool,
+}
 
 pub(in crate::engine) struct KinematicScreenContext<'a> {
     pub(in crate::engine) off_idx: usize,
@@ -130,7 +137,17 @@ impl SimulationEngine {
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let (ex, ey) = Self::nearest_paint_exit_target(&self.geom, p.x_m, p.y_m, attack_dir, rim_xy.0);
-        ((ex, ey, Some(PlayerActionState::Sprint), 0.95, true), true)
+        (
+            KinematicTargetPlan {
+                target_x_m: ex,
+                target_y_m: ey,
+                action_override: Some(PlayerActionState::Sprint),
+                speed_scale: 0.95,
+                sprint_flag: true,
+                is_on_ball_def_slot: plan.is_on_ball_def_slot,
+            },
+            true,
+        )
     }
 
     /// 从球员真实的 `MotorCommand.holding_screen` 识别本拍物理掩护（无剧本硬绑定）。
@@ -196,7 +213,44 @@ impl SimulationEngine {
         let mut plans: [Option<KinematicTargetPlan>; 10] = [None; 10];
         let mut immediate_lane_exit = [false; 10];
         let mut must_exit_paint = [false; 5];
-        let bounds = self.geom.inbounds_nav_bounds(0.85);
+        let bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        // 严格识别真实持球主防者：优先对位持球人的防守者，若发生换防或联防则取物理最近防守者。
+        let on_ball_def_pos: Option<usize> = owner_slot_opt
+            .filter(|&slot| usize::from(slot) / 5 == off_idx)
+            .and_then(|slot| {
+                let h_pos = usize::from(slot) % 5;
+                let h_roster = self.state.team_states[off_idx].active_lineup_slots[h_pos];
+                if h_roster == ROSTER_IDX_NONE {
+                    return None;
+                }
+                let hp = &self.state.players[usize::from(h_roster)];
+                let matchups = self.state.defense_plans[def_idx].matchups();
+                let mut matched_pos = None;
+                let mut matched_d = f64::INFINITY;
+                let mut nearest_pos = None;
+                let mut nearest_d = f64::INFINITY;
+                for (dp, &matched_off) in matchups.iter().enumerate() {
+                    let dr = self.state.team_states[def_idx].active_lineup_slots[dp];
+                    if dr == ROSTER_IDX_NONE {
+                        continue;
+                    }
+                    let dp_ref = &self.state.players[usize::from(dr)];
+                    let d = libm::hypot(dp_ref.x_m - hp.x_m, dp_ref.y_m - hp.y_m);
+                    if d < nearest_d {
+                        nearest_d = d;
+                        nearest_pos = Some(dp);
+                    }
+                    if usize::from(matched_off) == h_pos && d < matched_d {
+                        matched_d = d;
+                        matched_pos = Some(dp);
+                    }
+                }
+                match (matched_pos, nearest_pos) {
+                    (Some(mp), Some(np)) if np != mp && nearest_d + 1.0 < matched_d => Some(np),
+                    (Some(mp), _) => Some(mp),
+                    (None, np) => np,
+                }
+            });
 
         for team_idx in 0..2 {
             let is_off = team_idx == off_idx;
@@ -291,14 +345,28 @@ impl SimulationEngine {
                     {
                         self.transient_target_xy[slot_idx] = (tx, ty);
                     }
-                    plans[slot_idx] = Some((tx, ty, act_ov, spd_scale, false));
+                    plans[slot_idx] = Some(KinematicTargetPlan {
+                        target_x_m: tx,
+                        target_y_m: ty,
+                        action_override: act_ov,
+                        speed_scale: spd_scale,
+                        sprint_flag: spd_scale >= 0.92,
+                        is_on_ball_def_slot: false,
+                    });
                 } else {
-                    let base_plan = (tx, ty, act_ov, spd_scale, spd_scale >= 0.92);
+                    let base_plan = KinematicTargetPlan {
+                        target_x_m: tx,
+                        target_y_m: ty,
+                        action_override: act_ov,
+                        speed_scale: spd_scale,
+                        sprint_flag: spd_scale >= 0.92,
+                        is_on_ball_def_slot: on_ball_def_pos == Some(p_pos),
+                    };
                     let (plan, exit) =
                         self.paint_tap_out_override(def_idx, r, in_frontcourt, base_plan);
                     #[cfg(test)]
                     {
-                        self.transient_target_xy[slot_idx] = (plan.0, plan.1);
+                        self.transient_target_xy[slot_idx] = (plan.target_x_m, plan.target_y_m);
                     }
                     plans[slot_idx] = Some(plan);
                     immediate_lane_exit[slot_idx] = exit;
@@ -351,8 +419,14 @@ impl SimulationEngine {
             #[allow(clippy::needless_range_loop)]
             for p_pos in 0..5 {
                 let slot_idx = team_idx * 5 + p_pos;
-                let Some((tx, ty, desired_action, speed_scale, is_on_ball_def_slot)) =
-                    plans[slot_idx]
+                let Some(KinematicTargetPlan {
+                    target_x_m: tx,
+                    target_y_m: ty,
+                    action_override: mut desired_action,
+                    speed_scale,
+                    sprint_flag,
+                    is_on_ball_def_slot,
+                }) = plans[slot_idx]
                 else {
                     continue;
                 };
@@ -370,22 +444,26 @@ impl SimulationEngine {
                 let mut eff_speed_scale = speed_scale;
                 let mut lane_exit_override = immediate_lane_exit[slot_idx];
                 // Final defensive 3-second lane tap-out safety barrier right before steering.
+                let mut eff_sprint_flag = sprint_flag;
                 if !is_off && in_frontcourt && r != crate::ROSTER_IDX_NONE {
-                    let ((ox, oy, _, ospd, _), exit) = self.paint_tap_out_override(
+                    let (overridden, exit) = self.paint_tap_out_override(
                         def_idx,
                         r,
                         in_frontcourt,
-                        (
-                            eff_tx,
-                            eff_ty,
-                            desired_action,
-                            eff_speed_scale,
+                        KinematicTargetPlan {
+                            target_x_m: eff_tx,
+                            target_y_m: eff_ty,
+                            action_override: desired_action,
+                            speed_scale: eff_speed_scale,
+                            sprint_flag: eff_sprint_flag,
                             is_on_ball_def_slot,
-                        ),
+                        },
                     );
-                    eff_tx = ox;
-                    eff_ty = oy;
-                    eff_speed_scale = ospd;
+                    eff_tx = overridden.target_x_m;
+                    eff_ty = overridden.target_y_m;
+                    desired_action = overridden.action_override;
+                    eff_speed_scale = overridden.speed_scale;
+                    eff_sprint_flag = overridden.sprint_flag;
                     lane_exit_override = lane_exit_override || exit;
                 }
                 let base_tx = eff_tx;
@@ -397,13 +475,9 @@ impl SimulationEngine {
                         && !is_on_ball_def_slot
                         && is_man_to_man
                     {
-                        let is_xout = self.state.xout_rotator_slot[def_idx]
-                            == CourtSlot::try_from_raw(slot_idx as u8)
-                            && self.state.xout_timer_ds[def_idx] > 0;
                         let urgent_lane_exit = self.ruleset.clocks.defensive_3sec_enabled
                             && p.paint_timer_ds >= 23u16;
-                        if is_xout
-                            || lane_exit_override
+                        if lane_exit_override
                             || urgent_lane_exit
                             || desired_action == Some(PlayerActionState::NavScreen)
                             || !p.help_target_valid
@@ -566,7 +640,7 @@ impl SimulationEngine {
                         } else {
                             (raw_ax, raw_ay)
                         };
-                        let (mut cx, cy) = self.geom.inbounds_nav_bounds(0.95).clamp(adj_x, adj_y);
+                        let (mut cx, cy) = self.geom.inbounds_nav_bounds_xy(0.85, 0.42).clamp(adj_x, adj_y);
                         if in_frontcourt {
                             cx = if attack_dir > 0.0 {
                                 cx.max(1.35)
@@ -601,7 +675,7 @@ impl SimulationEngine {
                         cur.vy_m_s,
                     );
                 }
-                let reentry = if !is_handler && !(is_off && receiver_pos == Some(p_pos)) {
+                let reentry = if !is_handler {
                     physics::NavigationVelocity::reentry_target(
                         &self.geom,
                         &self.state.players[r as usize],
@@ -612,6 +686,7 @@ impl SimulationEngine {
                 if let Some(target) = reentry {
                     (eff_tx, eff_ty) = target;
                     eff_speed_scale = eff_speed_scale.max(0.98);
+                    eff_sprint_flag = true;
                 }
                 self.transient_target_xy[slot_idx] = (eff_tx, eff_ty);
 
@@ -734,7 +809,7 @@ impl SimulationEngine {
                     max_spd * eff_speed_scale
                 };
                 let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
-                let max_acc = if is_on_ball_def_slot {
+                let max_acc = if is_on_ball_def_slot || eff_sprint_flag {
                     8.5 + acceleration * 3.0
                 } else {
                     6.4 + acceleration * 3.0
@@ -929,7 +1004,9 @@ impl SimulationEngine {
                         }
                     } else if is_on_ball_def_slot && dist > 1.35 && cur_spd > 2.2 {
                         PlayerActionState::Closeout
-                    } else if cur_spd > max_spd * 0.80 {
+                    } else if (eff_sprint_flag && cur_spd > max_spd * 0.72)
+                        || cur_spd > max_spd * 0.80
+                    {
                         PlayerActionState::Sprint
                     } else if cur_spd > 0.55 {
                         if is_off {

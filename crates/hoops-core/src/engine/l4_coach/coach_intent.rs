@@ -5,7 +5,6 @@
 //! - 防守方与进攻方各自拥有独立的 `CoachIntent`，互不读取对方配置。
 
 use crate::engine::SimulationEngine;
-use crate::execution_hooks::transition_window_ticks;
 use crate::tactics::assign_initial_defensive_matchups;
 use crate::{commands::*, config_ir::*, enums::*, state::*};
 
@@ -403,27 +402,7 @@ impl SimulationEngine {
         self.state.screen_ready_ticks[off_idx] = 0;
         self.state.transition_lanes = None;
         self.state.transition_window_ds[off_idx] = if live_transition {
-            let obs = crate::execution_hooks::TransitionWindowObservation {
-                team: crate::execution_hooks::TeamDecision {
-                    side: if off_idx == 0 {
-                        crate::execution_hooks::TeamSide::Home
-                    } else {
-                        crate::execution_hooks::TeamSide::Away
-                    },
-                    game_clock_ds: self.state.game_clock_ds,
-                    shot_clock_ds: self.state.shot_clock_ds,
-                    quarter: self.state.quarter,
-                    score: [self.state.team_states[0].score_on_court, self.state.team_states[1].score_on_court],
-                    lineup: [None; 5],
-                },
-                handler_slot: self.preferred_handler_pos(off_idx, None) as u8,
-                ball_position_m: self.state.ball.position_m,
-                attack_direction: crate::rules::attack_direction(self.state.quarter, off_idx),
-                attackers_ahead_of_ball: 2,
-                defenders_ahead_of_ball: 2,
-                nearest_defender_m: 4.0,
-            };
-            transition_window_ticks(&obs, self.teams[off_idx].tactics.transition_push)
+            crate::engine::LIVE_TRANSITION_WINDOW_DS
         } else {
             0
         };

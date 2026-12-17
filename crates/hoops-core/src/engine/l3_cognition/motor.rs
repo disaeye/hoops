@@ -27,7 +27,7 @@ impl SimulationEngine {
     ) {
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
-        let nav_bounds = self.geom.inbounds_nav_bounds(1.15);
+        let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
 
         for slot in 0..10 {
             let team_idx = slot / 5;

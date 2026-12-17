@@ -65,7 +65,6 @@ pub(in crate::engine) use l2_rules::contact_rules::{
     player_has_foot_in_restricted_area, shooting_motion_foul_probability,
     tracks_held_ball_footfalls, ChargeAttacker, ChargeDefender,
 };
-use l4_coach::play_orchestration::RoleBindingMemo;
 
 pub const MAX_SIM_TICKS: u32 = 200_000;
 
@@ -111,6 +110,8 @@ pub struct OffBallScreen {
 /// Maximum number of off-ball screens that can be active on the same tick.
 /// Together with the single on-ball screen this caps concurrent screens at four.
 pub(super) const MAX_CONCURRENT_OFFBALL_SCREENS: usize = 3;
+/// L2 规则层活球转换时间窗口（7.0 秒 = 70 ds），用于 Clear Path 与 Transition Take Foul 判定。
+pub(in crate::engine) const LIVE_TRANSITION_WINDOW_DS: u8 = 70;
 
 /// Read-only snapshot of the live offense's public play state.
 #[derive(Debug, Clone, Copy)]
@@ -201,8 +202,6 @@ pub struct SimulationEngine {
     pub debug_ccd_hooks: CcdDebugHooks,
     pub debug_referee_override: Option<RefereeOverride>,
     transient_target_xy: [(f64, f64); 10],
-    // Memo of the pure legacy AssignRoles binding (see `RoleBindingMemo`).
-    role_binding_memo: RoleBindingMemo,
     transient_epv_centi: [i16; 10],
     transient_debug_flags: [u8; 10],
     /// 散球起源于传球时的接球目标（ISS-013）：同一回合内由目标球员救回时记为
@@ -229,7 +228,6 @@ pub struct SimulationEngine {
     persistent_hold_semantics: bool,
     /// A phase chosen before movement is committed after this tick's old-phase
     /// CCD/screen observations. It is empty at every checkpoint boundary.
-    pending_play_phase: [Option<(u8, bool, u8)>; 2],
     decision_router: crate::decision::DecisionRouter,
     pub referee_profile: crate::decision::RefereeProfile,
     decision_tape: Vec<crate::decision::DecisionRecord>,
@@ -802,8 +800,8 @@ impl SimulationEngine {
         let def_idx = 1 - off_idx;
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
 
-        // Step 3: Tactical Coordinator (transition window + cut/xout timers + role assignment + synchronized phase advancement)
-        self.step_live_tactical_coordinator(off_idx, def_idx, attack_dir);
+        // L2 规则层活球转换时间窗口递减（Clear Path / Transition Take Foul）
+        self.tick_live_transition_window(off_idx);
         // Emergence v2: 全队 10 人统一 L3 认知流水线 (Perception -> Affordance -> Policy -> Motor)
         self.step_l3_cognition(off_idx, def_idx);
 
@@ -846,6 +844,29 @@ impl SimulationEngine {
         }
 
         Ok(())
+    }
+
+    /// L2 规则层活球转换时间窗口递减（每 live tick 含 PassFlight 调用）。
+    pub(in crate::engine) fn tick_live_transition_window(&mut self, off_idx: usize) {
+        let timer = &mut self.state.transition_window_ds[off_idx];
+        if *timer == 0 {
+            return;
+        }
+        *timer -= 1;
+        if self.state.ball_in_frontcourt && *timer <= 20 {
+            let settled = self.state.ball.owner_slot.is_some_and(|slot| {
+                let team = usize::from(slot) / 5;
+                let pos = usize::from(slot) % 5;
+                let r = self.state.team_states[team].active_lineup_slots[pos];
+                r != ROSTER_IDX_NONE && {
+                    let p = &self.state.players[usize::from(r)];
+                    libm::hypot(p.vx_m_s, p.vy_m_s) < 2.0
+                }
+            });
+            if settled {
+                *timer = 0;
+            }
+        }
     }
 
     fn update_grounded_oob_tracking(&mut self) {
@@ -1333,5 +1354,61 @@ mod dribble_movement_counts_tests {
             0.1,
             PlayerActionState::Idle
         ));
+    }
+}
+
+#[cfg(test)]
+mod transition_window_l2_tests {
+    use super::*;
+    use crate::model::VecSimSink;
+    use crate::test_common as common;
+
+    #[test]
+    fn live_transition_sets_l2_rule_window_and_decrements_each_live_tick() {
+        let spec = common::make_init_spec(42);
+        let mut sink = VecSimSink::default();
+        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+
+        // Dead-ball possession does not open live transition window
+        engine.start_offensive_possession(0, false, false);
+        assert_eq!(engine.state.transition_window_ds[0], 0);
+
+        // Live-ball turnover/rebound transition opens L2 rule window
+        engine.start_offensive_possession(0, false, true);
+        assert_eq!(
+            engine.state.transition_window_ds[0],
+            LIVE_TRANSITION_WINDOW_DS
+        );
+        assert!(engine.state.transition_window_ds[0] > 0);
+
+        // Put game into LiveBall backcourt possession and step 2 ticks
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.q1_game_clock_ever_started = true;
+        engine.state.game_clock_running = true;
+        engine.state.shot_clock_running = true;
+        set_clocks_exact_ds(&mut engine.state, 4000, Some(240));
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = false;
+        let handler = engine.state.team_states[0].active_lineup_slots[0];
+        engine.state.players[usize::from(handler)].x_m = -8.0;
+        engine.state.players[usize::from(handler)].y_m = 0.0;
+        engine.state.ball.position_m = [-8.0, 0.0, 1.1];
+
+        let before = engine.state.transition_window_ds[0];
+        engine.step(&mut sink);
+        assert_eq!(
+            engine.state.transition_window_ds[0],
+            before - 1,
+            "live tick must decrement L2 transition_window_ds by 1"
+        );
+        engine.step(&mut sink);
+        assert_eq!(
+            engine.state.transition_window_ds[0],
+            before - 2,
+            "subsequent live tick must continue decrementing transition_window_ds"
+        );
     }
 }

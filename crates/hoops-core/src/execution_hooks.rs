@@ -10,7 +10,7 @@ use std::{any::Any, collections::BTreeMap, marker::PhantomData};
 
 use crate::{
     commands::PlayId,
-    enums::{DribbleStatus, PassKind, PlayerActionState, PnrCoverageKind, ROSTER_IDX_NONE},
+    enums::{DribbleStatus, PassKind, PlayerActionState, PnrCoverageKind},
     model::{ChallengeWindowSnapshotV1, PlayHandoffMode},
     rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose},
     state::AdaptiveCoverageState,
@@ -1224,29 +1224,6 @@ impl MatchPolicies {
             .map(String::as_str)
             .unwrap_or_else(|| self.binding_id(side, point, actor))
     }
-}
-
-pub(crate) fn valid_role_assignment(
-    roles: &[u8; 5],
-    lineup: &[Option<u8>; 5],
-    priority: &[u8; 5],
-) -> bool {
-    let active = lineup.iter().flatten().count();
-    let mut seen = [false; 5];
-    for (role, &slot) in roles.iter().enumerate() {
-        if !priority[..active].contains(&(role as u8)) {
-            if slot != ROSTER_IDX_NONE {
-                return false;
-            }
-        } else {
-            let slot = usize::from(slot);
-            if slot >= lineup.len() || lineup[slot].is_none() || seen[slot] {
-                return false;
-            }
-            seen[slot] = true;
-        }
-    }
-    seen.into_iter().filter(|&assigned| assigned).count() == active
 }
 
 fn check_id(id: &str) -> Result<(), PolicyReferenceError> {

@@ -44,33 +44,29 @@ impl SimulationEngine {
         self.state.screen_ready_ticks[off] = 0;
         self.state.play_screen_contact_ds[off] = 0;
         self.screen_used_this_tick = false;
-        for obs in &mut self.screen_observations {
+        let mut observed_onball_screeners = [false; 5];
+        for (slot, obs) in self.screen_observations.iter_mut().enumerate() {
             if obs.is_some_and(|v| v.on_ball) {
+                observed_onball_screeners[slot] = true;
                 *obs = None;
             }
         }
-        if let Some(phase) = self.active_play_phase(off) {
-            let play = self
-                .playbooks
-                .iter()
-                .find(|p| p.play_id == self.state.active_play_id[off]);
-            let binding = self.state.slot_bindings[off];
-            for (role, action) in phase.actions.into_iter().enumerate() {
-                let target_role = usize::from(action.3).min(4);
-                let onball = binding.slot_for_role(target_role) == Some(former_handler)
-                    || phase.actions[target_role].0 == 1
-                    || play
-                        .is_some_and(|pb| usize::from(pb.role_priority[0]).min(4) == target_role);
-                let Some(slot) = binding.slot_for_role(role) else {
-                    continue;
-                };
-                let r = self.state.team_states[off].active_lineup_slots[slot];
-                if action.0 == 2 && onball && r != ROSTER_IDX_NONE {
-                    let p = &mut self.state.players[usize::from(r)];
-                    if p.action_state == PlayerActionState::SetScreen {
-                        p.action_state = PlayerActionState::Idle;
-                        self.transient_target_xy[5 * off + slot] = (p.x_m, p.y_m);
-                    }
+        let former_global = (5 * off + former_handler) as u8;
+        for (slot, &observed_onball) in observed_onball_screeners.iter().enumerate() {
+            let r = self.state.team_states[off].active_lineup_slots[slot];
+            if r == ROSTER_IDX_NONE {
+                continue;
+            }
+            let global_slot = 5 * off + slot;
+            let intent = self.player_harnesses[global_slot].intent;
+            let targeting_former_handler =
+                intent.kind == crate::engine::l3_cognition::harness::IntentKind::SetScreen
+                    && intent.target_slot == former_global;
+            if observed_onball || targeting_former_handler {
+                let p = &mut self.state.players[usize::from(r)];
+                if p.action_state == PlayerActionState::SetScreen {
+                    p.action_state = PlayerActionState::Idle;
+                    self.transient_target_xy[global_slot] = (p.x_m, p.y_m);
                 }
             }
         }
@@ -227,7 +223,6 @@ mod tests {
     use crate::config_ir::RuleSet;
     use crate::enums::{CommandSide, RuleCode};
     use crate::physics::CcdActor;
-    use crate::state::RoleBindings;
 
     fn scene(moving: bool) -> (SimulationEngine, [CcdActor; 2]) {
         let spec =
@@ -312,15 +307,12 @@ mod tests {
         for transfer in [false, true] {
             let (mut e, _) = scene(false);
             let line = e.state.team_states[0].active_lineup_slots;
-            e.state.active_play_id[0] = e.playbooks[0].play_id;
-            e.state.slot_bindings[0] = RoleBindings::identity();
-            let phase = &mut e.playbooks[0].phases[0];
-            phase.actions[0].0 = 1;
-            phase.actions[1].0 = 2;
-            phase.actions[1].3 = 0;
-            phase.actions[2].0 = 2;
-            phase.actions[2].3 = 4;
-            phase.actions[4].0 = 0;
+            e.player_harnesses[1].intent.kind =
+                crate::engine::l3_cognition::harness::IntentKind::SetScreen;
+            e.player_harnesses[1].intent.target_slot = 0;
+            e.player_harnesses[2].intent.kind =
+                crate::engine::l3_cognition::harness::IntentKind::SetScreen;
+            e.player_harnesses[2].intent.target_slot = 4;
             e.state.players[line[2] as usize].action_state = PlayerActionState::SetScreen;
             e.state.screen_ready_ticks[0] = 4;
             e.state.play_screen_contact_ds[0] = 1;

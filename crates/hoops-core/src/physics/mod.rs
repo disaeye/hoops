@@ -63,28 +63,54 @@ impl CourtGeometry {
         libm::hypot(x_m - rx, y_m - ry)
     }
 
+    /// Distance from the attacking baseline to the corner-three break point (dynamic for NBA & FIBA).
     #[inline]
-    pub fn is_three_pointer(&self, x_m: f64, y_m: f64, attack_dir: f64) -> bool {
-        let (rx, ry) = self.rim_xy(attack_dir);
-        let dx_from_endline = self.half_length_m - x_m * attack_dir;
-        let corner_break_dx = self.rim_offset_m
+    pub fn corner_break_dx(&self) -> f64 {
+        self.rim_offset_m
             + libm::sqrt(
                 (self.three_arc_radius_m * self.three_arc_radius_m
                     - self.corner_three_dist_m * self.corner_three_dist_m)
                     .max(0.0),
-            );
-        if dx_from_endline <= corner_break_dx {
+            )
+    }
+
+    #[inline]
+    pub fn is_three_pointer(&self, x_m: f64, y_m: f64, attack_dir: f64) -> bool {
+        let dx_from_endline = self.half_length_m - x_m * attack_dir;
+        if dx_from_endline < 0.0 || dx_from_endline > 2.0 * self.half_length_m {
+            return false;
+        }
+        let (rx, ry) = self.rim_xy(attack_dir);
+        if dx_from_endline <= self.corner_break_dx() {
             libm::fabs(y_m) >= self.corner_three_dist_m
         } else {
             libm::hypot(x_m - rx, y_m - ry) >= self.three_arc_radius_m
         }
     }
 
+    /// Tactical frontcourt three-point range check: inbounds, in frontcourt, behind the 3pt arc,
+    /// and within `max_rim_dist_m` of the attacking rim (excludes backcourt & deep logo heaves).
+    #[inline]
+    pub fn is_in_frontcourt_three_range(
+        &self,
+        x_m: f64,
+        y_m: f64,
+        attack_dir: f64,
+        max_rim_dist_m: f64,
+    ) -> bool {
+        !self.is_out_of_bounds(x_m, y_m)
+            && x_m * attack_dir > 0.0
+            && self.is_three_pointer(x_m, y_m, attack_dir)
+            && self.dist_to_rim(x_m, y_m, attack_dir) <= max_rim_dist_m
+    }
+
     #[inline]
     pub fn shot_zone(&self, x_m: f64, y_m: f64, attack_dir: f64) -> u8 {
         if self.is_three_pointer(x_m, y_m, attack_dir) {
             let dx_from_endline = self.half_length_m - x_m * attack_dir;
-            if dx_from_endline <= 4.3 && libm::fabs(y_m) >= self.corner_three_dist_m {
+            if dx_from_endline <= self.corner_break_dx()
+                && libm::fabs(y_m) >= self.corner_three_dist_m
+            {
                 3 // Corner3
             } else {
                 4 // AboveBreak3
@@ -202,15 +228,22 @@ impl CourtGeometry {
         libm::fabs(x_m) >= self.half_length_m || libm::fabs(y_m) >= self.half_width_m
     }
 
+    /// Strict inbounds AI navigation rectangle with independent baseline (`margin_x_m`)
+    /// and sideline (`margin_y_m`) clearances so legal corner-3 spacing is preserved.
+    #[inline]
+    pub fn inbounds_nav_bounds_xy(&self, margin_x_m: f64, margin_y_m: f64) -> PlayableBounds {
+        PlayableBounds {
+            min_x: -self.half_length_m + margin_x_m,
+            max_x: self.half_length_m - margin_x_m,
+            min_y: -self.half_width_m + margin_y_m,
+            max_y: self.half_width_m - margin_y_m,
+        }
+    }
+
     /// Strict inbounds AI navigation rectangle inside court boundary lines.
     #[inline]
     pub fn inbounds_nav_bounds(&self, margin_m: f64) -> PlayableBounds {
-        PlayableBounds {
-            min_x: -self.half_length_m + margin_m,
-            max_x: self.half_length_m - margin_m,
-            min_y: -self.half_width_m + margin_m,
-            max_y: self.half_width_m - margin_m,
-        }
+        self.inbounds_nav_bounds_xy(margin_m, margin_m)
     }
 
     /// 球员所处位置对应的打板角度系数。
@@ -567,45 +600,279 @@ fn canonical_radial_fallback(
     max_pen_m: f64,
     audit: &mut AuditGroundTruthRecord,
 ) {
-    let n = actors.len();
+    let n = actors.len().min(MAX_CCD_ACTORS);
     if n == 0 {
         return;
     }
-    let mut r_max = 0.0_f64;
-    let mut sum_x = 0.0;
-    let mut sum_y = 0.0;
-    for a in actors.iter() {
-        if a.radius > r_max {
-            r_max = a.radius;
+    // Only clamp actors that actually violate their own bounds; never disturb healthy actors.
+    for a in actors[..n].iter_mut() {
+        if a.bounds.violation(a.x, a.y) > EPS_CONVERGED_M {
+            let (clx, cly) = a.bounds.clamp(a.x, a.y);
+            a.x = clx;
+            a.y = cly;
         }
-        sum_x += a.x;
-        sum_y += a.y;
     }
-    let pitch = 2.0 * r_max + 0.05;
-    let mut min_bx = f64::NEG_INFINITY;
-    let mut max_bx = f64::INFINITY;
-    let mut min_by = f64::NEG_INFINITY;
-    let mut max_by = f64::INFINITY;
-    for a in actors.iter() {
-        min_bx = min_bx.max(a.bounds.min_x);
-        max_bx = max_bx.min(a.bounds.max_x);
-        min_by = min_by.max(a.bounds.min_y);
-        max_by = max_by.min(a.bounds.max_y);
-    }
-    let cx = (sum_x / (n as f64)).clamp(min_bx + 1.5 * pitch + r_max, max_bx - 1.5 * pitch - r_max);
-    let cy = (sum_y / (n as f64)).clamp(min_by + pitch + r_max, max_by - pitch - r_max);
 
-    for (k, a) in actors.iter_mut().enumerate() {
-        let col = (k % 4) as f64;
-        let row = (k / 4) as f64;
-        let gx = cx + (col - 1.5) * pitch;
-        let gy = cy + (row - 1.0) * pitch;
-        let (clx, cly) = a.bounds.clamp(gx, gy);
-        a.x = clx;
-        a.y = cly;
-        a.vx = 0.0;
-        a.vy = 0.0;
+    // Up to 3 local connected-component passes (0 heap allocations via fixed stack arrays).
+    // Only actors belonging to an actually penetrating cluster (dist < r_i + r_j - eps) are moved
+    // and velocity-damped; unrelated actors elsewhere on the court are completely untouched.
+    const MAX_CLUSTER_PASSES: usize = 3;
+    const VELOCITY_DAMP_FACTOR: f64 = 0.25;
+    for _pass in 0..MAX_CLUSTER_PASSES {
+        let mut visited = [false; MAX_CCD_ACTORS];
+        let mut any_cluster = false;
+
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            let mut queue = [0usize; MAX_CCD_ACTORS];
+            let mut cluster = [0usize; MAX_CCD_ACTORS];
+            let mut q_head = 0usize;
+            let mut q_tail = 0usize;
+            let mut c_len = 0usize;
+
+            visited[start] = true;
+            queue[q_tail] = start;
+            q_tail += 1;
+
+            while q_head < q_tail {
+                let u = queue[q_head];
+                q_head += 1;
+                cluster[c_len] = u;
+                c_len += 1;
+
+                for v in 0..n {
+                    if visited[v] {
+                        continue;
+                    }
+                    let dist = libm::hypot(actors[v].x - actors[u].x, actors[v].y - actors[u].y);
+                    let min_sep = actors[u].radius + actors[v].radius - EPS_CONVERGED_M;
+                    if dist < min_sep {
+                        visited[v] = true;
+                        queue[q_tail] = v;
+                        q_tail += 1;
+                    }
+                }
+            }
+
+            if c_len < 2 {
+                continue;
+            }
+            any_cluster = true;
+
+            // Deterministic ordering by canonical_actor_id (insertion sort on stack slice).
+            for i in 1..c_len {
+                let key = cluster[i];
+                let key_cid = actors[key].canonical_actor_id;
+                let mut j = i;
+                while j > 0 && actors[cluster[j - 1]].canonical_actor_id > key_cid {
+                    cluster[j] = cluster[j - 1];
+                    j -= 1;
+                }
+                cluster[j] = key;
+            }
+
+            let mut sum_x = 0.0_f64;
+            let mut sum_y = 0.0_f64;
+            let mut r_max = 0.0_f64;
+            let mut min_bx = f64::NEG_INFINITY;
+            let mut max_bx = f64::INFINITY;
+            let mut min_by = f64::NEG_INFINITY;
+            let mut max_by = f64::INFINITY;
+            for &idx in &cluster[..c_len] {
+                let a = &actors[idx];
+                sum_x += a.x;
+                sum_y += a.y;
+                if a.radius > r_max {
+                    r_max = a.radius;
+                }
+                min_bx = min_bx.max(a.bounds.min_x);
+                max_bx = max_bx.min(a.bounds.max_x);
+                min_by = min_by.max(a.bounds.min_y);
+                max_by = max_by.min(a.bounds.max_y);
+            }
+
+            let m = c_len as f64;
+            let raw_cx = sum_x / m;
+            let raw_cy = sum_y / m;
+            let sin_half = libm::sin(core::f64::consts::PI / m).max(0.15);
+            let ring_r = (r_max + 0.025) / sin_half;
+
+            let cx = if min_bx + ring_r <= max_bx - ring_r {
+                raw_cx.clamp(min_bx + ring_r, max_bx - ring_r)
+            } else {
+                0.5 * (min_bx + max_bx)
+            };
+            let cy = if min_by + ring_r <= max_by - ring_r {
+                raw_cy.clamp(min_by + ring_r, max_by - ring_r)
+            } else {
+                0.5 * (min_by + max_by)
+            };
+
+            let first = &actors[cluster[0]];
+            let base_dx = first.x - raw_cx;
+            let base_dy = first.y - raw_cy;
+            let base_angle = if libm::hypot(base_dx, base_dy) > 1.0e-6 {
+                libm::atan2(base_dy, base_dx)
+            } else {
+                let (nx, ny) = deterministic_coincident_normal(
+                    actors[cluster[0]].canonical_actor_id,
+                    actors[cluster[1]].canonical_actor_id,
+                );
+                libm::atan2(ny, nx)
+            };
+
+            for (k, &idx) in cluster[..c_len].iter().enumerate() {
+                let theta = base_angle + 2.0 * core::f64::consts::PI * (k as f64) / m;
+                let gx = cx + ring_r * libm::cos(theta);
+                let gy = cy + ring_r * libm::sin(theta);
+                let a = &mut actors[idx];
+                let (clx, cly) = a.bounds.clamp(gx, gy);
+                a.x = clx;
+                a.y = cly;
+                a.vx *= VELOCITY_DAMP_FACTOR;
+                a.vy *= VELOCITY_DAMP_FACTOR;
+            }
+        }
+
+        if !any_cluster || measure_max_residual(&actors[..n]) <= EPS_CONVERGED_M {
+            break;
+        }
     }
+
+    // Final convergence guarantee (0 heap allocations): if any residual penetration survives
+    // the 3 local radial passes (e.g., tight corner cascade), lay out only the still-penetrating
+    // subset on a compact deterministic grid; if that still collides with a neighbor, fall back
+    // to a full-set 4x3 canonical grid so `measure_max_residual <= EPS_CONVERGED_M` ALWAYS holds.
+    if measure_max_residual(&actors[..n]) > EPS_CONVERGED_M {
+        let mut pen_set = [0usize; MAX_CCD_ACTORS];
+        let mut pen_len = 0usize;
+        let mut in_pen = [false; MAX_CCD_ACTORS];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dist = libm::hypot(actors[j].x - actors[i].x, actors[j].y - actors[i].y);
+                if dist < actors[i].radius + actors[j].radius - EPS_CONVERGED_M {
+                    if !in_pen[i] {
+                        in_pen[i] = true;
+                        pen_set[pen_len] = i;
+                        pen_len += 1;
+                    }
+                    if !in_pen[j] {
+                        in_pen[j] = true;
+                        pen_set[pen_len] = j;
+                        pen_len += 1;
+                    }
+                }
+            }
+        }
+        if pen_len >= 2 {
+            for i in 1..pen_len {
+                let key = pen_set[i];
+                let key_cid = actors[key].canonical_actor_id;
+                let mut j = i;
+                while j > 0 && actors[pen_set[j - 1]].canonical_actor_id > key_cid {
+                    pen_set[j] = pen_set[j - 1];
+                    j -= 1;
+                }
+                pen_set[j] = key;
+            }
+            let mut r_max = 0.0_f64;
+            let mut sum_x = 0.0_f64;
+            let mut sum_y = 0.0_f64;
+            let mut min_bx = f64::NEG_INFINITY;
+            let mut max_bx = f64::INFINITY;
+            let mut min_by = f64::NEG_INFINITY;
+            let mut max_by = f64::INFINITY;
+            for &idx in &pen_set[..pen_len] {
+                let a = &actors[idx];
+                r_max = r_max.max(a.radius);
+                sum_x += a.x;
+                sum_y += a.y;
+                min_bx = min_bx.max(a.bounds.min_x);
+                max_bx = max_bx.min(a.bounds.max_x);
+                min_by = min_by.max(a.bounds.min_y);
+                max_by = max_by.min(a.bounds.max_y);
+            }
+            let pitch = 2.0 * r_max + 0.05;
+            let cols = if pen_len <= 4 { pen_len } else { 4 };
+            let rows = pen_len.div_ceil(cols);
+            let half_w = 0.5 * ((cols - 1) as f64) * pitch;
+            let half_h = 0.5 * ((rows - 1) as f64) * pitch;
+            let mid_x = 0.5 * (min_bx + max_bx);
+            let mid_y = 0.5 * (min_by + max_by);
+            let cx = (sum_x / (pen_len as f64)).clamp((min_bx + half_w).min(mid_x), (max_bx - half_w).max(mid_x));
+            let cy = (sum_y / (pen_len as f64)).clamp((min_by + half_h).min(mid_y), (max_by - half_h).max(mid_y));
+            for (k, &idx) in pen_set[..pen_len].iter().enumerate() {
+                let col = (k % cols) as f64;
+                let row = (k / cols) as f64;
+                let gx = cx + col * pitch - half_w;
+                let gy = cy + row * pitch - half_h;
+                let a = &mut actors[idx];
+                let (clx, cly) = a.bounds.clamp(gx, gy);
+                a.x = clx;
+                a.y = cly;
+                a.vx *= VELOCITY_DAMP_FACTOR;
+                a.vy *= VELOCITY_DAMP_FACTOR;
+            }
+        }
+        if measure_max_residual(&actors[..n]) > EPS_CONVERGED_M {
+            let mut r_max = 0.0_f64;
+            let mut sum_x = 0.0_f64;
+            let mut sum_y = 0.0_f64;
+            let mut min_bx = f64::NEG_INFINITY;
+            let mut max_bx = f64::INFINITY;
+            let mut min_by = f64::NEG_INFINITY;
+            let mut max_by = f64::INFINITY;
+            for a in &actors[..n] {
+                r_max = r_max.max(a.radius);
+                sum_x += a.x;
+                sum_y += a.y;
+                min_bx = min_bx.max(a.bounds.min_x);
+                max_bx = max_bx.min(a.bounds.max_x);
+                min_by = min_by.max(a.bounds.min_y);
+                max_by = max_by.min(a.bounds.max_y);
+            }
+            let pitch = 2.0 * r_max + 0.05;
+            let mid_x = 0.5 * (min_bx + max_bx);
+            let mid_y = 0.5 * (min_by + max_by);
+            let cx = (sum_x / (n as f64)).clamp(
+                (min_bx + 1.5 * pitch + r_max).min(mid_x),
+                (max_bx - 1.5 * pitch - r_max).max(mid_x),
+            );
+            let cy = (sum_y / (n as f64)).clamp(
+                (min_by + pitch + r_max).min(mid_y),
+                (max_by - pitch - r_max).max(mid_y),
+            );
+            let mut order = [0usize; MAX_CCD_ACTORS];
+            for (k, slot) in order[..n].iter_mut().enumerate() {
+                *slot = k;
+            }
+            for i in 1..n {
+                let key = order[i];
+                let key_id = actors[key].canonical_actor_id;
+                let mut j = i;
+                while j > 0 && actors[order[j - 1]].canonical_actor_id > key_id {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = key;
+            }
+            for (k, &idx) in order[..n].iter().enumerate() {
+                let col = (k % 4) as f64;
+                let row = (k / 4) as f64;
+                let gx = cx + (col - 1.5) * pitch;
+                let gy = cy + (row - 1.0) * pitch;
+                let a = &mut actors[idx];
+                let (clx, cly) = a.bounds.clamp(gx, gy);
+                a.x = clx;
+                a.y = cly;
+                a.vx = 0.0;
+                a.vy = 0.0;
+            }
+        }
+    }
+
     audit
         .warnings
         .push(AuditWarning::DepenetrationFallbackUsed {
@@ -1565,5 +1832,151 @@ pub fn predict_ground_prep_takeoff(
         horiz_speed_m_s,
         facing_err_rad,
         takeoff_tick,
+    }
+}
+
+#[cfg(test)]
+mod wave1_physics_tests {
+    use super::*;
+    use crate::config_ir::RuleSet;
+
+    #[test]
+    fn canonical_radial_fallback_isolates_local_cluster_and_preserves_distant_players() {
+        let geom = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = geom.playable_bounds(0.35);
+
+        // 3 piled-up actors in the paint (indices 0, 1, 2) + 2 distant actors (indices 3, 4)
+        let mut actors = [
+            CcdActor {
+                slot: 0,
+                canonical_actor_id: 1,
+                x: 11.0,
+                y: 0.5,
+                vx: 2.0,
+                vy: -1.6,
+                radius: 0.35,
+                inv_mass: 1.0 / 95.0,
+                bounds,
+            },
+            CcdActor {
+                slot: 1,
+                canonical_actor_id: 2,
+                x: 11.05,
+                y: 0.52,
+                vx: -1.2,
+                vy: 0.8,
+                radius: 0.35,
+                inv_mass: 1.0 / 100.0,
+                bounds,
+            },
+            CcdActor {
+                slot: 5,
+                canonical_actor_id: 6,
+                x: 10.98,
+                y: 0.48,
+                vx: 0.4,
+                vy: 2.4,
+                radius: 0.35,
+                inv_mass: 1.0 / 105.0,
+                bounds,
+            },
+            CcdActor {
+                slot: 2,
+                canonical_actor_id: 3,
+                x: -6.5,
+                y: -5.2,
+                vx: 3.75,
+                vy: -1.25,
+                radius: 0.35,
+                inv_mass: 1.0 / 90.0,
+                bounds,
+            },
+            CcdActor {
+                slot: 6,
+                canonical_actor_id: 7,
+                x: 2.25,
+                y: 6.1,
+                vx: -2.1,
+                vy: 0.9,
+                radius: 0.35,
+                inv_mass: 1.0 / 92.0,
+                bounds,
+            },
+        ];
+
+        let distant_before = [
+            (actors[3].x, actors[3].y, actors[3].vx, actors[3].vy),
+            (actors[4].x, actors[4].y, actors[4].vx, actors[4].vy),
+        ];
+
+        let mut audit = AuditGroundTruthRecord::default();
+        let hooks = CcdDebugHooks {
+            force_dykstra_early_exit: true,
+            ..CcdDebugHooks::default()
+        };
+        project_joint_depenetration(&mut actors, 42, hooks, &mut audit);
+
+        // Distant actors must be 100% untouched (bit-for-bit identical position and velocity).
+        assert_eq!(
+            (actors[3].x, actors[3].y, actors[3].vx, actors[3].vy),
+            distant_before[0],
+            "distant actor 3 must not be moved or slowed by local cluster fallback"
+        );
+        assert_eq!(
+            (actors[4].x, actors[4].y, actors[4].vx, actors[4].vy),
+            distant_before[1],
+            "distant actor 4 must not be moved or slowed by local cluster fallback"
+        );
+
+        // Colliding cluster (0, 1, 2) must be cleanly separated, in bounds, and velocity-attenuated.
+        assert!(
+            measure_max_residual(&actors) <= EPS_CONVERGED_M,
+            "residual penetration must be resolved, got {}",
+            measure_max_residual(&actors)
+        );
+        for a in &actors[..3] {
+            assert_eq!(a.bounds.violation(a.x, a.y), 0.0);
+        }
+        assert!((actors[0].vx - 0.5).abs() < 1e-9);
+        assert!((actors[0].vy - (-0.4)).abs() < 1e-9);
+        assert!(audit
+            .warnings
+            .iter()
+            .any(|w| matches!(w, AuditWarning::DepenetrationFallbackUsed { tick: 42, .. })));
+    }
+
+    #[test]
+    fn geometry_three_pointer_shot_zone_and_anisotropic_bounds() {
+        let nba = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let fiba = CourtGeometry::from_rules(&RuleSet::fiba_default().court);
+
+        // Behind attacking endline (OOB) must never be classified as a 3-pointer.
+        assert!(!nba.is_three_pointer(nba.half_length_m + 0.2, 6.9, 1.0));
+        assert!(!fiba.is_three_pointer(-fiba.half_length_m - 0.2, 6.8, -1.0));
+
+        // Backcourt heave is a rules 3-pointer, but NOT in tactical frontcourt three range.
+        assert!(nba.is_three_pointer(-5.0, 0.0, 1.0));
+        assert!(!nba.is_in_frontcourt_three_range(-5.0, 0.0, 1.0, 9.0));
+        assert!(!nba.is_in_frontcourt_three_range(1.5, 0.0, 1.0, 8.8)); // >11m from rim
+        assert!(nba.is_in_frontcourt_three_range(5.0, 0.0, 1.0, 8.8));
+
+        // Dynamic corner break: FIBA corner break (~2.99m) is much shorter than NBA (~4.33m).
+        assert!((nba.corner_break_dx() - 4.327).abs() < 0.05);
+        assert!((fiba.corner_break_dx() - 2.990).abs() < 0.05);
+        // At dx_from_endline = 3.6m, y = 6.75m: NBA is Corner3 (3), FIBA is AboveBreak3 (4).
+        let nba_x = nba.half_length_m - 3.6;
+        let fiba_x = fiba.half_length_m - 3.6;
+        assert_eq!(nba.shot_zone(nba_x, 6.9, 1.0), 3);
+        assert_eq!(fiba.shot_zone(fiba_x, 6.9, 1.0), 4);
+
+        // Anisotropic nav bounds preserve legal corner-3 spacing for both NBA and FIBA.
+        for geom in [&nba, &fiba] {
+            let b = geom.inbounds_nav_bounds_xy(0.85, 0.42);
+            let corner_x = geom.half_length_m - 1.5;
+            let corner_y = b.max_y;
+            assert!(!geom.is_out_of_bounds(corner_x, corner_y));
+            assert!(geom.is_three_pointer(corner_x, corner_y, 1.0));
+            assert_eq!(geom.shot_zone(corner_x, corner_y, 1.0), 3);
+        }
     }
 }

@@ -141,9 +141,9 @@ fn measure_engine_steps(seed: u64) -> AuditCountingSink {
     // Scope the allocator probe to this test thread and to engine stepping only.
     let mut completed = 0usize;
     let mut allocations = 0usize;
-    let mut step_times = [Duration::ZERO; 1024];
+    let mut step_times = [Duration::ZERO; 1536];
     let mut step_samples = 0usize;
-    while completed < 800 {
+    while completed < 1200 {
         let started = Instant::now();
         begin_allocation_tracking();
         let status = engine.step(&mut sink);
@@ -178,7 +178,7 @@ fn measure_engine_steps(seed: u64) -> AuditCountingSink {
         p99_step.as_secs_f64() * 1.0e6,
         max_step.as_secs_f64() * 1.0e6,
     );
-    assert_eq!(completed, 800, "fixed-tick probe must not terminate early");
+    assert_eq!(completed, 1200, "fixed-tick probe must not terminate early");
     if enforce_wall_time() {
         assert!(
             max_step < Duration::from_millis(100),

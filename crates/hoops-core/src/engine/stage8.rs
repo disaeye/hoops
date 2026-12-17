@@ -140,13 +140,9 @@ impl SimulationEngine {
         let mut audit = core::mem::take(&mut self.pending_audit);
         audit.tick = t;
         for side in 0..2 {
-            if let Some((target, _accepted_tick)) = self.intent.follow_play_carry[side] {
-                if self.follow_play_carry_is_active(side, target) {
-                    audit.follow_play_target = Some(target);
-                } else {
-                    audit.follow_play_target = None;
-                    self.intent.follow_play_carry[side] = None;
-                }
+            if self.intent.follow_play_carry[side].is_some() {
+                audit.follow_play_target = None;
+                self.intent.follow_play_carry[side] = None;
             }
         }
 
@@ -180,7 +176,9 @@ impl SimulationEngine {
             });
             if identity.is_none() || self.intent.decision_owner[side] != identity {
                 self.intent.decision_owner[side] = None;
-                self.clear_hold_commitment(side);
+                self.intent.hold_commitments[side] = None;
+                self.intent.hold_accepted_min_def_cm[side] = 0;
+                self.intent.hold_accepted_open_outlet[side] = false;
                 self.intent.follow_play_carry[side] = None;
                 self.intent.self_coach[side].clear_decision();
             }
