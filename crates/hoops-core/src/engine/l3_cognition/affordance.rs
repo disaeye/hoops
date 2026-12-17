@@ -299,19 +299,22 @@ impl SimulationEngine {
             let rhythm = (mem.own_shot_rhythm_ema - 0.5) * 0.14;
             // 早攻期（剩余进攻时间充裕）放弃回合去早投存在真实继续回合机会成本；篮下强起无早攻惩罚
             let open_rim_layup = is_rim_finish && rim_protectors <= 1;
-            let wide_open_cs_three = is_cs_rhythm && eff_def_d > 2.35;
+            let wide_open_cs_three = is_cs_rhythm && eff_def_d > 2.20;
+            let wide_open_three = is_three && eff_def_d > 2.35 && three_attr >= 0.72;
             let clock_frac = ((f32::from(sc_ds) - 65.0) / 175.0).clamp(0.0, 1.0);
-            let clock_option_cost = if is_airborne_ball || open_rim_layup || (is_planted_catch && wide_open_cs_three) {
+            let clock_option_cost = if is_airborne_ball || open_rim_layup || wide_open_cs_three {
                 0.0
+            } else if is_cs_rhythm {
+                clock_frac * (0.06 + contest * 0.28)
+            } else if wide_open_three {
+                clock_frac * 0.12
             } else if is_paint_floater && harness.intent.kind == IntentKind::Drive {
                 clock_frac * 0.14
-            } else if wide_open_cs_three {
-                clock_frac * 0.24
             } else {
                 clock_frac
-                    * (0.38
-                        + contest * 0.42
-                        + if is_three && !is_cs_rhythm { 0.22 } else { 0.0 }
+                    * (0.30
+                        + contest * 0.44
+                        + if is_three && !is_cs_rhythm { 0.20 } else { 0.0 }
                         + if !is_three && dist_rim >= 3.85 { 0.22 } else { 0.0 })
             };
             let closeout_shoot_pen = if is_three { closeout_blowby * 0.32 } else { 0.0 };
@@ -620,9 +623,10 @@ impl SimulationEngine {
                 attack_dir,
                 pass_three_max,
             );
-            // 扣除传球飞行耗时内防守人扑防缩距后的预期接球干扰（不按静态瞬间距离虚高估值）
+            // 扣除传球飞行耗时（含防守人 ~0.12s 反应延迟）内扑防缩距后的预期接球干扰
             let pass_flight_t = (pass_dist / 15.5).clamp(0.12, 0.85);
-            let expected_catch_def_d = (target_nearest_def - pass_flight_t * 3.4).max(0.65);
+            let expected_catch_def_d =
+                (target_nearest_def - (pass_flight_t - 0.10).max(0.0) * 2.8).max(0.65);
             let t_contest = ((2.25 - expected_catch_def_d) / 1.65).clamp(0.0, 1.0) as f32;
             let t_open = ((expected_catch_def_d - 0.85) / 1.9).clamp(0.0, 1.0) as f32;
             let t_three = f32::from(t_snap.attributes[AttrIdx::ThreePoint]) / 99.0;
@@ -632,9 +636,9 @@ impl SimulationEngine {
             } else if t_is_three && t_dist_rim <= pass_three_max {
                 (0.21 + t_three * 0.23) * (1.0 - t_contest * 0.48) * 3.0
             } else if t_dist_rim > pass_three_max {
-                0.68 + 0.16 * t_open
+                0.76 + 0.18 * t_open
             } else {
-                0.76 * (1.0 - t_contest * 0.35)
+                0.80 * (1.0 - t_contest * 0.35)
             };
             let discount = if (t_is_three
                 && t_dist_rim <= pass_three_max
@@ -665,6 +669,12 @@ impl SimulationEngine {
             };
             let cutter_or_open_bonus = if t_dist_rim < 3.0 && expected_catch_def_d > 1.35 {
                 0.18_f32
+            } else if t_is_three
+                && t_dist_rim <= pass_three_max
+                && expected_catch_def_d > 1.85
+                && t_three >= 0.68
+            {
+                0.08_f32
             } else {
                 0.0
             };
@@ -780,21 +790,36 @@ impl SimulationEngine {
                 let t_snap = &self.teams[off_idx].players[usize::from(tr) % 15];
                 let t_str = f32::from(t_snap.attributes[AttrIdx::Strength]) / 99.0;
                 let t_h = t_snap.physical.height_cm as f32;
-                let td = libm::hypot(
-                    belief.actors[t_slot].pos_xy[0] - my_xy[0],
-                    belief.actors[t_slot].pos_xy[1] - my_xy[1],
-                );
+                let s_pos = belief.actors[t_slot].pos_xy;
+                let s_vel = belief.actors[t_slot].vel_xy;
+                let td = libm::hypot(s_pos[0] - my_xy[0], s_pos[1] - my_xy[1]);
                 if td < 7.5 && (t_h >= 200.0 || t_str >= 0.72) {
-                    let s_score = t_str * 0.4 + ((t_h - 190.0) / 30.0).clamp(0.0, 0.5)
+                    let approach_v = if td > 0.25 {
+                        (((my_xy[0] - s_pos[0]) * s_vel[0] + (my_xy[1] - s_pos[1]) * s_vel[1]) / td)
+                            .clamp(-1.0, 4.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let approach_bonus = (approach_v / 4.0).clamp(0.0, 1.0) * 0.22
+                        + ((5.0 - td).max(0.0) as f32 / 5.0) * 0.12;
+                    let s_score = t_str * 0.35
+                        + ((t_h - 190.0) / 30.0).clamp(0.0, 0.45)
+                        + approach_bonus
                         - (td as f32 * 0.04);
                     if best_screener.is_none_or(|b| s_score > b.2) {
-                        best_screener = Some((t_slot as u8, belief.actors[t_slot].pos_xy, s_score));
+                        best_screener = Some((t_slot as u8, s_pos, s_score));
                     }
                 }
             }
             if let Some((s_slot, s_xy, s_score)) = best_screener {
-                // 等待/引导到掩护侧，绝不靠 set_play_rhythm 人为拖延
+                // 真实挡拆发起 EPV（~0.92–1.04）：低于空位投篮/大空位传球/直杀篮下，等待超 1.2s 平滑衰减
                 let pressure_need = ((1.75 - nearest_def_d) / 1.2).clamp(0.0, 1.0) as f32;
+                let screen_wait_s = if harness.intent.kind == IntentKind::CallScreen {
+                    f32::from(harness.intent.elapsed_ticks) * 0.1
+                } else {
+                    0.0
+                };
+                let screen_wait_cost = ((screen_wait_s - 1.2).max(0.0) * 0.22).min(0.55);
                 out.push(Affordance {
                     kind: IntentKind::CallScreen,
                     target_slot: s_slot,
@@ -805,11 +830,11 @@ impl SimulationEngine {
                         );
                         [cx, cy]
                     },
-                    expected_value: 0.88 + pressure_need * 0.20 + s_score * 0.14,
-                    spacing_value: 0.08,
-                    coach_alignment: coach.screen_bias * 0.14,
-                    risk_cost: 0.06 + bc_urgency * 0.90,
-                    commit_ticks: 5,
+                    expected_value: 0.80 + pressure_need * 0.13 + s_score.clamp(0.0, 0.9) * 0.10,
+                    spacing_value: 0.04,
+                    coach_alignment: coach.screen_bias * 0.08,
+                    risk_cost: 0.06 + screen_wait_cost + bc_urgency * 0.90,
+                    commit_ticks: 4,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
                         | abort_flags::SCREEN_CONTACT,
@@ -817,18 +842,28 @@ impl SimulationEngine {
             }
         }
 
-        // 6. Hold 机会：耐心阅读/等待无球拉开与掩护落位（进攻时间充裕时保留回合继续 EPV，临近24秒自然衰减）
-        let clock_patience = ((f32::from(sc_ds) - 55.0) / 185.0).clamp(0.0, 1.0);
-        let hold_ev = 0.86 + clock_patience * 0.24 - urgency * 0.65;
+        // 6. Hold 机会：静止持球延续 EPV（~0.88–0.97，随进攻时钟递减，持续停滞平滑衰减防原地僵直）
+        let clock_patience = ((f32::from(sc_ds) - 50.0) / 190.0).clamp(0.0, 1.0);
+        let hold_ev = 0.80 + clock_patience * 0.12 - urgency * 0.55;
+        let hold_elapsed_s = if harness.intent.kind == IntentKind::Hold {
+            f32::from(harness.intent.elapsed_ticks) * 0.1
+        } else {
+            0.0
+        };
+        let hold_stagnation_cost = ((hold_elapsed_s - 0.5).max(0.0) * 0.14).min(0.55);
         out.push(Affordance {
             kind: IntentKind::Hold,
             target_slot: 0xFF,
             target_xy: my_xy,
             expected_value: hold_ev,
-            spacing_value: 0.10,
-            coach_alignment: (1.0 - coach.pace_bias) * 0.06,
-            risk_cost: 0.04 + f32::from(close_def_count.saturating_sub(1)) * 0.26 + bc_urgency * 0.95,
-            commit_ticks: 8,
+            spacing_value: 0.04,
+            coach_alignment: (1.0 - coach.pace_bias) * 0.04,
+            risk_cost: 0.04
+                + hold_stagnation_cost
+                + if is_gathered { 0.18 } else { 0.0 }
+                + f32::from(close_def_count.saturating_sub(1)) * 0.26
+                + bc_urgency * 0.95,
+            commit_ticks: 4,
             abort_mask: abort_flags::ALL_LIVE_EVENTS,
         });
     }

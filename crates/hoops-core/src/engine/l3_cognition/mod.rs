@@ -941,4 +941,161 @@ mod wave3_tests {
             );
         }
     }
+
+    #[test]
+    fn test_wave4a_epv_alignment_open_shot_pass_beat_hold_and_call_screen_with_decay() {
+        let mut engine = make_live_engine(140);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+
+        // 进攻时间充裕 sc_ds = 200 (20.0s)
+        engine.state.shot_clock_ds = Some(200);
+        engine.state.backcourt_8s_timer_ds = 0;
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+
+        // 场景 A：持球人 slot 0 在弧顶面对贴防，大个子 slot 4 在附近可设掩护，
+        // 但队友 slot 1 在侧翼三分线外大空位（距最近防守人 > 3.5m）
+        let handler_x = rim_xy.0 - attack_dir * 7.8;
+        let handler_y = 0.0;
+        engine.state.players[usize::from(h[0])].x_m = handler_x;
+        engine.state.players[usize::from(h[0])].y_m = handler_y;
+        engine.state.players[usize::from(h[0])].vx_m_s = 0.0;
+        engine.state.players[usize::from(h[0])].vy_m_s = 0.0;
+        engine.state.ball.position_m = [handler_x, handler_y, 1.1];
+
+        // 队友 slot 1 在右翼大空位三分（确保三分属性良好）
+        let shooter_x = rim_xy.0 - attack_dir * 5.6;
+        let shooter_y = 5.4;
+        engine.state.players[usize::from(h[1])].x_m = shooter_x;
+        engine.state.players[usize::from(h[1])].y_m = shooter_y;
+        engine.state.players[usize::from(h[1])].vx_m_s = 0.0;
+        engine.state.players[usize::from(h[1])].vy_m_s = 0.0;
+        engine.teams[0].players[usize::from(h[1]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] = 85;
+
+        // 队友 slot 4（大个子）在持球人附近 3.5m，可触发 CallScreen
+        engine.state.players[usize::from(h[4])].x_m = handler_x + attack_dir * 2.0;
+        engine.state.players[usize::from(h[4])].y_m = -2.5;
+        engine.teams[0].players[usize::from(h[4]) % 15].physical.height_cm = 210.0;
+        engine.teams[0].players[usize::from(h[4]) % 15].attributes[hoops_spec::AttrIdx::Strength] = 86;
+
+        // 其余进攻队友拉开
+        engine.state.players[usize::from(h[2])].x_m = rim_xy.0 - attack_dir * 6.0;
+        engine.state.players[usize::from(h[2])].y_m = -5.5;
+        engine.state.players[usize::from(h[3])].x_m = rim_xy.0 - attack_dir * 1.5;
+        engine.state.players[usize::from(h[3])].y_m = -6.2;
+
+        // 防守人：slot 5 紧贴持球人（1.2m），其余防守人远离右翼大空位射手
+        engine.state.players[usize::from(a[0])].x_m = handler_x + attack_dir * 1.2;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        for (pos, &def_r) in a.iter().enumerate().skip(1) {
+            engine.state.players[usize::from(def_r)].x_m = rim_xy.0 - attack_dir * 2.5;
+            engine.state.players[usize::from(def_r)].y_m = -1.5 - pos as f64 * 0.8;
+            engine.state.players[usize::from(def_r)].vx_m_s = 0.0;
+            engine.state.players[usize::from(def_r)].vy_m_s = 0.0;
+        }
+
+        engine.state.sim_tick = 30;
+        engine.state.ball.last_pass_completed_tick = 0;
+        engine.player_harnesses[0].intent.kind = IntentKind::Hold;
+        engine.player_harnesses[0].intent.elapsed_ticks = 0;
+        engine.player_harnesses[0].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+
+        let aff_a = engine.extract_affordances(0, 0, 1);
+        let pass_open = aff_a
+            .as_slice()
+            .iter()
+            .filter(|c| c.kind == IntentKind::Pass && c.target_slot == 1)
+            .map(policy::affordance_utility)
+            .next()
+            .expect("Pass to wide-open shooter slot 1 must exist");
+        let hold_fresh = aff_a
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Hold)
+            .map(policy::affordance_utility)
+            .expect("Hold affordance must exist");
+        let call_screen_fresh = aff_a
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::CallScreen)
+            .map(policy::affordance_utility)
+            .expect("CallScreen affordance must exist under pressure with big nearby");
+
+        assert!(
+            pass_open > hold_fresh,
+            "At sc_ds=200, pass to wide-open 3PT teammate ({pass_open:.3}) must beat fresh Hold ({hold_fresh:.3})"
+        );
+        assert!(
+            pass_open > call_screen_fresh,
+            "At sc_ds=200, pass to wide-open 3PT teammate ({pass_open:.3}) must beat fresh CallScreen ({call_screen_fresh:.3})"
+        );
+
+        // 场景 B：持球人自身处于大空位三分（距最近防守人 > 3.2m），sc_ds = 200
+        engine.teams[0].players[usize::from(h[0]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] = 85;
+        engine.state.players[usize::from(a[0])].x_m = rim_xy.0 - attack_dir * 3.5;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        engine.state.ball.last_pass_completed_tick = 28;
+        engine.state.ball.last_passer_roster_idx = Some(h[1]);
+        engine.state.players[usize::from(h[0])].dribbles_since_catch = 0;
+        engine.player_harnesses[0].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+
+        let aff_b = engine.extract_affordances(0, 0, 1);
+        let shoot_open = aff_b
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Shoot)
+            .map(policy::affordance_utility)
+            .expect("Shoot affordance must exist");
+        let hold_b = aff_b
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Hold)
+            .map(policy::affordance_utility)
+            .expect("Hold affordance must exist");
+
+        assert!(
+            shoot_open > hold_b,
+            "At sc_ds=200, wide-open 3PT shoot ({shoot_open:.3}) must beat Hold ({hold_b:.3})"
+        );
+
+        // 场景 C：持续 Hold 超过 2 秒（elapsed_ticks = 22, 2.2s）后 Hold 效用平滑衰减；
+        // 且持续 CallScreen 超过 2 秒（elapsed_ticks = 22, 2.2s）后 CallScreen 效用同样平滑衰减
+        engine.state.players[usize::from(a[0])].x_m = handler_x + attack_dir * 1.2;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        engine.player_harnesses[0].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+
+        engine.player_harnesses[0].intent.kind = IntentKind::Hold;
+        engine.player_harnesses[0].intent.elapsed_ticks = 22;
+        let hold_stale = engine
+            .extract_affordances(0, 0, 1)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Hold)
+            .map(policy::affordance_utility)
+            .expect("Hold affordance must exist");
+        assert!(
+            hold_stale + 0.15 < hold_fresh,
+            "Hold utility must decay smoothly after >2s stagnation: fresh={hold_fresh:.3}, stale(2.2s)={hold_stale:.3}"
+        );
+
+        engine.player_harnesses[0].intent.kind = IntentKind::CallScreen;
+        engine.player_harnesses[0].intent.elapsed_ticks = 22;
+        let call_screen_stale = engine
+            .extract_affordances(0, 0, 1)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::CallScreen)
+            .map(policy::affordance_utility)
+            .expect("CallScreen affordance must exist");
+        assert!(
+            call_screen_stale + 0.15 < call_screen_fresh,
+            "CallScreen utility must decay smoothly after >2s waiting: fresh={call_screen_fresh:.3}, stale(2.2s)={call_screen_stale:.3}"
+        );
+    }
 }
