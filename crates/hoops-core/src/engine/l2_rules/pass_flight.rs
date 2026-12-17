@@ -234,6 +234,10 @@ impl SimulationEngine {
         } else {
             self.state.ball.pass_ctx = Some(pass);
         }
+        // 仅当传球仍在飞行时执行 L3 认知；若本拍已完成接球（owner_slot.is_some()），本拍不再二次覆写接球人的 Catch 状态
+        if self.state.ball.pass_ctx.is_some() && self.state.ball.owner_slot.is_none() {
+            self.step_l3_cognition(off_idx, def_idx);
+        }
         let _ = self.step_player_kinematics_and_ccd(off_idx, def_idx)?;
         if let Some(new_os) = self.state.ball.owner_slot {
             let no_idx = (new_os as usize) / 5;
@@ -415,6 +419,11 @@ impl SimulationEngine {
                         // StartPlay reads the catch and the new clock before the
                         // ensuing movement and its out-of-bounds check.
                         self.start_offensive_possession(def_idx, false, true);
+                        self.interrupt_harnesses_on_world_event(
+                            crate::engine::l3_cognition::harness::abort_flags::POSSESSION_CHANGED
+                                | crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+                        );
+                        self.step_l3_cognition(def_idx, 1 - def_idx);
                         let _ = self.step_player_kinematics_and_ccd(def_idx, 1 - def_idx)?;
                         let (ix2, iy2, iz2, ioob) = {
                             let ip = &self.state.players[dr as usize];
@@ -479,6 +488,10 @@ impl SimulationEngine {
                             Some(recv_r).filter(|r| *r != ROSTER_IDX_NONE);
                         self.state.game_phase = GamePhase::ReboundScramble;
                         self.state.scramble_ticks = 0;
+                        self.interrupt_harnesses_on_world_event(
+                            crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+                                | crate::engine::l3_cognition::harness::abort_flags::PASS_IN_FLIGHT,
+                        );
                         return Ok(true);
                     } else if can_kick && u_st < pt_clean + pt_defl + 0.045 {
                         // Kicked ball violation: defense intentionally kicks low pass
@@ -570,6 +583,10 @@ impl SimulationEngine {
             self.intent.loose_pass_target = Some(recv_r).filter(|r| *r != ROSTER_IDX_NONE);
             self.state.game_phase = GamePhase::ReboundScramble;
             self.state.scramble_ticks = 0;
+            self.interrupt_harnesses_on_world_event(
+                crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+                    | crate::engine::l3_cognition::harness::abort_flags::PASS_IN_FLIGHT,
+            );
             return Ok(true);
         }
         let planted_receive = {
@@ -630,6 +647,10 @@ impl SimulationEngine {
                 self.intent.loose_pass_target = Some(recv_r).filter(|r| *r != ROSTER_IDX_NONE);
                 self.state.game_phase = GamePhase::ReboundScramble;
                 self.state.scramble_ticks = 0;
+                self.interrupt_harnesses_on_world_event(
+                    crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+                        | crate::engine::l3_cognition::harness::abort_flags::PASS_IN_FLIGHT,
+                );
                 return Ok(true);
             }
             let rim = self.geom.rim_xy(off_attack_dir);
@@ -709,8 +730,14 @@ impl SimulationEngine {
                 return Ok(true);
             }
             if control_frontcourt {
+                let crossed_frontcourt = !self.state.ball_in_frontcourt;
                 self.state.ball_in_frontcourt = true;
                 self.state.backcourt_8s_timer_ds = 0;
+                if crossed_frontcourt {
+                    self.interrupt_harnesses_on_world_event(
+                        crate::engine::l3_cognition::harness::abort_flags::ALL_LIVE_EVENTS,
+                    );
+                }
             } else if counting_backcourt && self.advance_backcourt_count(off_side, pass_r) {
                 return Ok(true);
             }
@@ -720,6 +747,9 @@ impl SimulationEngine {
             catcher_roster_idx: recv_r,
             bobbled_recovered: if pass.will_bobble { 1 } else { 0 },
         });
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+        );
         // Domino rotation: when the ball changes hands, the defense
         // shifts one link along the configured rotation chain so the
         // new ball handler is picked up by the next defender.

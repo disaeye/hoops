@@ -158,6 +158,9 @@ impl SimulationEngine {
                     tapper_roster_idx: r,
                     ball_tapped: 1,
                 });
+                self.interrupt_harnesses_on_world_event(
+                    crate::engine::l3_cognition::harness::abort_flags::ALL_LIVE_EVENTS,
+                );
                 // Touch is at the end of this discrete segment. No game time before it.
                 return Ok(());
             }
@@ -467,6 +470,10 @@ impl SimulationEngine {
             trigger_kind: 0,
             new_shot_clock_ds: encode_shot_clock_opt(sc),
         });
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::harness::abort_flags::POSSESSION_CHANGED
+                | crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+        );
     }
 
     fn out_after_jump_touch(&mut self, to: [f64; 3], jb: Option<JumpBallContext>) {

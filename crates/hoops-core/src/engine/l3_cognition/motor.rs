@@ -28,6 +28,10 @@ impl SimulationEngine {
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        // 防守方本拍已参与换防的位掩码，防止两名防守人在同一拍来回重复交换；
+        // passive_synced_def_mask 记录已被对位队友原子同步 motor 的被动换防方，避免 pos_idx < other_def 时被后续迭代覆写
+        let mut switched_def_mask: u8 = 0;
+        let mut passive_synced_def_mask: u8 = 0;
 
         for slot in 0..10 {
             let team_idx = slot / 5;
@@ -35,6 +39,9 @@ impl SimulationEngine {
             let roster = self.state.team_states[team_idx].active_lineup_slots[pos_idx];
             if roster == ROSTER_IDX_NONE {
                 self.player_harnesses[slot].motor = MotorCommand::default();
+                continue;
+            }
+            if team_idx != off_idx && (passive_synced_def_mask & (1u8 << pos_idx)) != 0 {
                 continue;
             }
             let h = self.player_harnesses[slot];
@@ -59,7 +66,35 @@ impl SimulationEngine {
             let (tx, ty) = nav_bounds.clamp(h.intent.target_xy[0], h.intent.target_xy[1]);
             let dist_to_tgt = libm::hypot(tx - my_xy[0], ty - my_xy[1]);
 
-            let (speed_mode, action_override, holding_screen, facing_target) = match h.intent.kind {
+            let is_unplanted_catch_handler = team_idx == off_idx
+                && self.state.ball.owner_slot == Some(slot as u8)
+                && {
+                    let hp = &self.state.players[usize::from(roster)];
+                    if hp.action_state == PlayerActionState::Catch && hp.action_timer_ds > 0 {
+                        let pass_age = self
+                            .state
+                            .sim_tick
+                            .saturating_sub(self.state.ball.last_pass_completed_tick);
+                        let is_planted = self.state.ball.last_passer_roster_idx.is_some()
+                            && hp.footwork.gather_tick
+                                == Some(self.state.ball.last_pass_completed_tick)
+                            && u32::from(hp.action_timer_ds).saturating_add(pass_age) >= 8;
+                        !is_planted
+                    } else {
+                        false
+                    }
+                };
+            let (tx, ty) = if is_unplanted_catch_handler {
+                let hp = &self.state.players[usize::from(roster)];
+                nav_bounds.clamp(my_xy[0] + hp.vx_m_s * 0.25, my_xy[1] + hp.vy_m_s * 0.25)
+            } else {
+                (tx, ty)
+            };
+            let (speed_mode, action_override, holding_screen, facing_target) =
+                if is_unplanted_catch_handler {
+                    (SpeedMode::Jog, None, false, [rim_xy.0, rim_xy.1])
+                } else {
+                    match h.intent.kind {
                 // --- 持球 ---
                 IntentKind::Shoot => (
                     SpeedMode::HoldGround,
@@ -116,7 +151,7 @@ impl SimulationEngine {
                     ball_xy,
                 ),
                 IntentKind::SetScreen => {
-                    if dist_to_tgt <= 1.25 {
+                    if dist_to_tgt <= 0.85 {
                         (
                             SpeedMode::HoldGround,
                             Some(PlayerActionState::SetScreen),
@@ -213,7 +248,8 @@ impl SimulationEngine {
                     false,
                     [rim_xy.0, rim_xy.1],
                 ),
-            };
+                    }
+                };
 
             let facing_rad = {
                 let fx = facing_target[0] - my_xy[0];
@@ -236,24 +272,70 @@ impl SimulationEngine {
                 avoidance_exempt: h.intent.kind == IntentKind::SetScreen,
             };
 
-            // 若防守人自主选择了 SwitchAssign，则在本方 defense_plans 内完成对位交换（严禁跨队读写）
+            // 若防守人自主选择了 SwitchAssign，则在本方 defense_plans 内完成原子双向对位同步并即时唤醒 other_def（严禁跨队读写）
             if h.intent.kind == IntentKind::SwitchAssign
                 && team_idx != off_idx
                 && h.intent.target_slot < 10
                 && usize::from(h.intent.target_slot) / 5 == off_idx
+                && (switched_def_mask & (1u8 << pos_idx)) == 0
             {
                 let target_off_pos = usize::from(h.intent.target_slot) % 5;
-                let matchups = self.state.defense_plans[team_idx].matchups_mut();
-                if matchups[pos_idx] as usize != target_off_pos {
-                    if let Some(other_def) =
-                        matchups.iter().position(|&m| usize::from(m) == target_off_pos)
-                    {
-                        matchups.swap(pos_idx, other_def);
+                let swap_info = {
+                    let matchups = self.state.defense_plans[team_idx].matchups_mut();
+                    if matchups[pos_idx] as usize != target_off_pos {
+                        matchups
+                            .iter()
+                            .position(|&m| usize::from(m) == target_off_pos)
+                            .and_then(|other_def| {
+                                if (switched_def_mask & (1u8 << other_def)) != 0 {
+                                    None
+                                } else {
+                                    matchups.swap(pos_idx, other_def);
+                                    Some((other_def, usize::from(matchups[other_def])))
+                                }
+                            })
+                    } else {
+                        None
+                    }
+                };
+                if let Some((other_def, other_new_off_pos)) = swap_info {
+                    switched_def_mask |= (1u8 << pos_idx) | (1u8 << other_def);
+                    let other_slot = team_idx * 5 + other_def;
+                    let other_new_off_slot = (off_idx * 5 + other_new_off_pos) as u8;
+                    let other_h = &mut self.player_harnesses[other_slot];
+                    other_h.next_decision_tick = self.state.sim_tick;
+                    other_h.intent.commit_ticks = 0;
+                    other_h.intent.target_slot = other_new_off_slot;
+                    other_h.intent.arrived_signaled = false;
+                    // 原子更新 other_def 本拍完整 motor 状态，彻底消除 1-tick 对位撕裂与槽位顺序不对称
+                    let new_off_b = other_h.belief.actors[usize::from(other_new_off_slot)];
+                    if new_off_b.active {
+                        let (new_tx, new_ty) =
+                            nav_bounds.clamp(new_off_b.pos_xy[0], new_off_b.pos_xy[1]);
+                        let other_xy = other_h.belief.actors[other_slot].pos_xy;
+                        let dist_new = libm::hypot(new_tx - other_xy[0], new_ty - other_xy[1]);
+                        let new_facing = libm::atan2(new_ty - other_xy[1], new_tx - other_xy[0]);
+                        other_h.intent.target_xy = [new_tx, new_ty];
+                        other_h.motor = MotorCommand {
+                            target_xy: [new_tx, new_ty],
+                            speed_mode: if dist_new > 1.8 {
+                                SpeedMode::Sprint
+                            } else {
+                                SpeedMode::DefSlide
+                            },
+                            facing_rad: new_facing,
+                            active: true,
+                            action_override: None,
+                            holding_screen: false,
+                            crash_board: false,
+                            avoidance_exempt: false,
+                        };
+                        passive_synced_def_mask |= 1u8 << other_def;
                     }
                 }
             }
 
-            // 防守人处于自身 ContestShot 意图且在自身 WorldBelief 中观测到对手公开投篮起势时，自主起跳封盖（零跨队越权读写）
+            // 防守人处于自身 ContestShot 意图且在自身 WorldBelief 中观测到对手公开投篮起势时，自主起跳封盖（允许贴身 <= 2.2m 起跳，消除与 Closeout 覆写冲突）
             if h.intent.kind == IntentKind::ContestShot
                 && team_idx != off_idx
                 && h.intent.target_slot < 10
@@ -268,18 +350,30 @@ impl SimulationEngine {
                                 | PlayerActionState::Dunk
                         )
                     );
+                let mut contesting_in_air = {
+                    let dp = &self.state.players[usize::from(roster)];
+                    dp.action_state == PlayerActionState::ContestJump
+                        && (dp.z_m > 0.02 || dp.vz_m_s > 0.0)
+                };
                 if shooter_windup {
                     let d_to_shooter =
                         libm::hypot(target_b.pos_xy[0] - my_xy[0], target_b.pos_xy[1] - my_xy[1]);
-                    if (0.95..2.2).contains(&d_to_shooter) {
+                    if d_to_shooter <= 2.2 {
                         let d_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
                         let dp = &mut self.state.players[usize::from(roster)];
                         if dp.z_m <= 0.02 && dp.vz_m_s <= 0.0 {
                             dp.action_state = PlayerActionState::ContestJump;
+                            dp.action_timer_ds = dp.action_timer_ds.max(5);
                             dp.vz_m_s =
                                 2.4 + 0.9 * f64::from(d_snap.attributes[AttrIdx::Vertical]) / 99.0;
+                            contesting_in_air = true;
                         }
                     }
+                }
+                if contesting_in_air {
+                    self.player_harnesses[slot].motor.action_override =
+                        Some(PlayerActionState::ContestJump);
+                    self.player_harnesses[slot].motor.speed_mode = SpeedMode::HoldGround;
                 }
             }
         }
@@ -346,21 +440,7 @@ impl SimulationEngine {
             }
         }
 
-        // 若处于投篮后摇/接球硬直期间，先不重复发起新动作
-        let intent = self.player_harnesses[slot].intent;
-        // 同步本队自教练观测帧（仅本方公开意图遥测，0 堆分配）
-        self.intent.decision_owner[off_idx] = Some((self.state.possession_id, owner_slot, owner_r));
-        self.intent.self_coach[off_idx].decision_action = match intent.kind {
-            IntentKind::Shoot => 0,
-            IntentKind::Pass => 1,
-            IntentKind::Drive => 2,
-            IntentKind::PostUp => 3,
-            IntentKind::CallScreen => 4,
-            _ => 5,
-        };
-        let rim_xy = self.geom.rim_xy(attack_dir);
-
-        // 若有活球挡拆掩护接触，记录 PnR 审计（保证 physics_budget PnR audit 与统计完整）
+        // 若有活球挡拆掩护接触，先记录 PnR 审计（避免持球人擦碰掩护处于 contact_recovery 时漏记）
         let used_screen_recently = self.state.play_screen_contact_ds[off_idx] > 0
             || self.state.screen_ready_ticks[off_idx] > 0
             || self.screen_used_this_tick;
@@ -382,6 +462,51 @@ impl SimulationEngine {
                 big_forced_iso: false,
             });
         }
+
+        let intent = self.player_harnesses[slot].intent;
+        // 若处于动作后摇/碰撞硬直或非站稳接球（脱手/移动/受压）稳定期，不发起冲突动作；
+        // 站稳空位接球（planted_receive: action_timer_ds + pass_age >= 8）允许立即 CatchAndShoot 或 Pass，但禁止在稳定期直接 Drive/PostUp
+        {
+            let p = &self.state.players[usize::from(owner_r)];
+            let in_action_recovery = p.contact_recovery_ticks >= 4
+                || (p.action_timer_ds > 0
+                    && matches!(
+                        p.action_state,
+                        PlayerActionState::Pass
+                            | PlayerActionState::ShootJumper
+                            | PlayerActionState::Layup
+                            | PlayerActionState::Dunk
+                    ));
+            if in_action_recovery {
+                return Ok(());
+            }
+            if p.action_state == PlayerActionState::Catch && p.action_timer_ds > 0 {
+                let pass_age = self
+                    .state
+                    .sim_tick
+                    .saturating_sub(self.state.ball.last_pass_completed_tick);
+                let is_planted_catch = self.state.ball.last_passer_roster_idx.is_some()
+                    && p.footwork.gather_tick == Some(self.state.ball.last_pass_completed_tick)
+                    && u32::from(p.action_timer_ds).saturating_add(pass_age) >= 8;
+                if !is_planted_catch {
+                    return Ok(());
+                }
+                if !matches!(intent.kind, IntentKind::Shoot | IntentKind::Pass) {
+                    return Ok(());
+                }
+            }
+        }
+        // 同步本队自教练观测帧（仅本方公开意图遥测，0 堆分配）
+        self.intent.decision_owner[off_idx] = Some((self.state.possession_id, owner_slot, owner_r));
+        self.intent.self_coach[off_idx].decision_action = match intent.kind {
+            IntentKind::Shoot => 0,
+            IntentKind::Pass => 1,
+            IntentKind::Drive => 2,
+            IntentKind::PostUp => 3,
+            IntentKind::CallScreen => 4,
+            _ => 5,
+        };
+        let rim_xy = self.geom.rim_xy(attack_dir);
 
         match intent.kind {
             IntentKind::Shoot => {
@@ -523,7 +648,8 @@ impl SimulationEngine {
                             });
                         }
                     }
-                    self.interrupt_harnesses_on_world_event(abort_flags::SHOT_RELEASED);
+                    // 起势阶段使用 SHOT_WINDUP 唤醒 GuardBall 防守人扑防，避免提前打断已在 ContestShot 中的封盖意图
+                    self.interrupt_harnesses_on_world_event(abort_flags::SHOT_WINDUP);
                 }
             }
             IntentKind::Pass => {
@@ -616,10 +742,62 @@ impl SimulationEngine {
             (p.x_m, p.y_m)
         };
         let dist = libm::hypot(lead_xy[0] - px, lead_xy[1] - py).max(0.5);
-        let pass_speed = 13.5_f64;
-        let flight_ticks = ((dist / pass_speed) * 10.0).ceil().clamp(2.0, 12.0) as u16;
-        let vx = (lead_xy[0] - px) / (f64::from(flight_ticks) * 0.1);
-        let vy = (lead_xy[1] - py) / (f64::from(flight_ticks) * 0.1);
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let target_rim_dist_m = libm::hypot(lead_xy[0] - rim_xy.0, lead_xy[1] - rim_xy.1);
+        let passer_rim_dist_m = libm::hypot(px - rim_xy.0, py - rim_xy.1);
+
+        // 基于传球人局部 WorldBelief 评估传球通道拥挤度（0.0 = 空旷，1.0 = 防守人紧贴传球路线）
+        let mut min_lane_d = 99.0_f64;
+        let seg_dx = lead_xy[0] - px;
+        let seg_dy = lead_xy[1] - py;
+        let seg_len_sq = (seg_dx * seg_dx + seg_dy * seg_dy).max(1.0e-6);
+        let belief = self.player_harnesses[usize::from(passer_slot_u8)].belief;
+        for d_pos in 0..5 {
+            let d_slot = def_idx * 5 + d_pos;
+            if !belief.actors[d_slot].active {
+                continue;
+            }
+            let dxy = belief.actors[d_slot].pos_xy;
+            let t = (((dxy[0] - px) * seg_dx + (dxy[1] - py) * seg_dy) / seg_len_sq)
+                .clamp(0.08, 0.92);
+            let proj_x = px + seg_dx * t;
+            let proj_y = py + seg_dy * t;
+            let d_lane = libm::hypot(dxy[0] - proj_x, dxy[1] - proj_y);
+            if d_lane < min_lane_d {
+                min_lane_d = d_lane;
+            }
+        }
+        let lane_risk = ((1.85 - min_lane_d) / 1.85).clamp(0.0, 1.0);
+        let is_dho = used_screen_recently && dist <= 2.4;
+        let is_outlet = !self.state.ball_in_frontcourt && dist >= 9.0;
+        let pass_kind = crate::engine::select_pass_kind(
+            is_dho,
+            false,
+            lane_risk,
+            dist,
+            target_rim_dist_m,
+            is_outlet,
+            passer_rim_dist_m,
+        );
+
+        let start_pos_m = [px, py, 1.35];
+        let target_pos_m = [lead_xy[0], lead_xy[1], 1.30];
+        let passer_snap = &self.teams[off_idx].players[usize::from(passer_r) % 15];
+        let pass_skill = (0.65 * f64::from(passer_snap.attributes[AttrIdx::PassAccuracy])
+            + 0.35 * f64::from(passer_snap.attributes[AttrIdx::Strength]))
+            / 99.0;
+        let speed_mult = 0.88 + 0.24 * pass_skill;
+        let flight_ticks = if pass_kind == crate::physics::pass::LOB {
+            crate::physics::pass::lob_flight_ticks(start_pos_m, target_pos_m)
+        } else {
+            let base_dur =
+                crate::physics::pass::default_duration_s(pass_kind, start_pos_m, target_pos_m);
+            ((base_dur / speed_mult) * 10.0).ceil().clamp(2.0, 18.0) as u16
+        };
+        let dur_s = f64::from(flight_ticks) * 0.1;
+        let init_vel =
+            crate::physics::pass::velocity(pass_kind, start_pos_m, target_pos_m, 0.0, dur_s);
 
         let is_extra_pass = self
             .state
@@ -636,16 +814,16 @@ impl SimulationEngine {
         self.state.ball.owner_slot = None;
         self.state.ball.last_touched_by_slot = Some(passer_slot_u8);
         self.state.ball.position_m = [px, py, 1.35 + BALL_RADIUS_M];
-        self.state.ball.velocity_m_s = [vx, vy, 0.35];
+        self.state.ball.velocity_m_s = init_vel;
         self.state.ball.pass_ctx = Some(PassFlightContext {
             passer_slot: passer_court,
             target_slot: target_court,
-            pass_kind: 0,
+            pass_kind,
             is_extra_pass,
             ticks_elapsed: 0,
             total_flight_ticks: flight_ticks,
-            start_pos_m: [px, py, 1.35],
-            target_pos_m: [lead_xy[0], lead_xy[1], 1.30],
+            start_pos_m,
+            target_pos_m,
             intercepted_by: None,
             will_bobble: false,
         });
@@ -661,7 +839,7 @@ impl SimulationEngine {
         self.push_event(GameRecordEventPayload::PassReleased {
             passer_roster_idx: passer_r,
             target_roster_idx: target_r,
-            pass_kind: 0,
+            pass_kind,
             is_extra_pass: u8::from(is_extra_pass),
             flight_ticks,
         });

@@ -227,6 +227,8 @@ impl SimulationEngine {
             self.trigger_shot_clock_violation();
             return Ok(());
         }
+        // 自由球/篮板争抢每拍更新全员 WorldBelief 并运行 L3 认知闭环（不破坏现有抢板物理与裁决）
+        self.step_l3_cognition(prior_off_idx, 1 - prior_off_idx);
 
         self.advance_ball_with_floor();
 
@@ -706,6 +708,13 @@ impl SimulationEngine {
             if !is_off && !from_loose_pass {
                 self.start_offensive_possession(win_team_idx, false, true);
             }
+            // 前场篮板（OREB）与进攻方捡回失误球不走 reset_harnesses_for_new_possession，必须显式唤醒全员重评
+            self.interrupt_harnesses_on_world_event(if is_off {
+                crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+            } else {
+                crate::engine::l3_cognition::harness::abort_flags::POSSESSION_CHANGED
+                    | crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+            });
 
             let sc_wire = match (is_off, origin) {
                 (true, ScrambleOrigin::FromNoRimMissOrBlock { .. })

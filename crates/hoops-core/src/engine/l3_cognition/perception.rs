@@ -109,6 +109,16 @@ impl SimulationEngine {
             };
             harness.memory.foul_trouble_caution = caution.clamp(0.0, 0.95);
 
+            // 先判定球体是否可见（供视野外槽位消除双持球人矛盾，同时仍绝不偷读不可见球的 owner_slot_u8）
+            let bdx = ball_pos[0] - my_pos[0];
+            let bdy = ball_pos[1] - my_pos[1];
+            let bdist = libm::hypot(bdx, bdy);
+            let bang = libm::fabs(wrap_angle(libm::atan2(bdy, bdx) - my_facing));
+            let ball_visible = owner_slot_u8 == slot as u8
+                || bdist <= 3.0
+                || bang <= (half_fov_rad + 0.45)
+                || ball_in_flight;
+
             // 更新对 10 名球员的感知槽位
             for target in 0..10 {
                 if pub_roster[target] == ROSTER_IDX_NONE {
@@ -187,19 +197,16 @@ impl SimulationEngine {
                     prev.staleness_ticks = prev.staleness_ticks.saturating_add(1);
                     prev.visible = false;
                     prev.active = true;
-                    prev.has_ball = owner_slot_u8 == target as u8 && prev.staleness_ticks <= 2;
+                    // 严格局部观测：若球可见且明确在他人手中则直接清零旧持球信念，避免双持球人矛盾；否则仅保留 2 拍自然衰减
+                    if ball_visible && owner_slot_u8 != target as u8 {
+                        prev.has_ball = false;
+                    } else {
+                        prev.has_ball = prev.has_ball && prev.staleness_ticks <= 2;
+                    }
                 }
             }
 
             // 更新球体感知信念（球几乎总是被场上球员通过视觉或声音追踪，但在完全背对远距离时仍有轻微延迟）
-            let bdx = ball_pos[0] - my_pos[0];
-            let bdy = ball_pos[1] - my_pos[1];
-            let bdist = libm::hypot(bdx, bdy);
-            let bang = libm::fabs(wrap_angle(libm::atan2(bdy, bdx) - my_facing));
-            let ball_visible = owner_slot_u8 == slot as u8
-                || bdist <= 3.0
-                || bang <= (half_fov_rad + 0.45)
-                || ball_in_flight;
 
             if ball_visible || is_fresh_belief {
                 harness.belief.ball = BallBelief {
@@ -347,6 +354,20 @@ impl SimulationEngine {
         for h in &mut self.player_harnesses {
             if (h.intent.abort_mask & event_mask) != 0 {
                 h.next_decision_tick = tick;
+                h.intent.commit_ticks = 0;
+            }
+        }
+    }
+
+    /// 定向唤醒单个槽位（如抵达目标点、主防人失位让出通道、局部掩护接触）。
+    pub(in crate::engine) fn interrupt_harness_slot_on_world_event(
+        &mut self,
+        slot: usize,
+        event_mask: u16,
+    ) {
+        if let Some(h) = self.player_harnesses.get_mut(slot) {
+            if (h.intent.abort_mask & event_mask) != 0 {
+                h.next_decision_tick = self.state.sim_tick;
                 h.intent.commit_ticks = 0;
             }
         }

@@ -1281,10 +1281,14 @@ impl SimulationEngine {
                 l3_crash_count += 1;
             }
         }
-        if l3_crash_count == 0 {
-            for &(slot, _) in &ranked_crashers[..crash_cnt] {
-                if slot != usize::MAX {
+        if l3_crash_count < crash_cnt {
+            for &(slot, _) in &ranked_crashers {
+                if l3_crash_count >= crash_cnt {
+                    break;
+                }
+                if slot != usize::MAX && !default_crash[slot] {
                     default_crash[slot] = true;
+                    l3_crash_count += 1;
                 }
             }
         }
@@ -1309,14 +1313,9 @@ impl SimulationEngine {
                         .all(|(&assigned, r)| !assigned || r.is_some())
             },
         );
-        let mut crash = self
+        let crash = self
             .accept_policy::<execution_hooks::CrashAssignments>(off_idx, proposed)
             .unwrap_or(default_crash);
-        if (during_shot_flight && self.state.shot_stage_ticks <= 1)
-            || (!during_shot_flight && self.state.scramble_ticks <= 1)
-        {
-            self.decide_crash_offensive_glass(off_idx, &mut crash);
-        }
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
@@ -1347,6 +1346,15 @@ impl SimulationEngine {
                             // Perimeter safety balance prevents unrealistic 5-man glass crashes
                             (rim_xy.0 - attack_dir * 7.2, ((p_pos as f64) - 1.0) * 2.8)
                         }
+                    } else if self.ruleset.clocks.defensive_3sec_enabled
+                        && self.state.players[r as usize].paint_timer_ds >= 18
+                        && self.player_harnesses[slot].motor.active
+                        && self.player_harnesses[slot].intent.kind
+                            == crate::engine::l3_cognition::IntentKind::StuntRecover
+                    {
+                        // 投篮飞行期也遵守防守三秒计时器，尊重 L3 认知层的 tap-out 清退指令
+                        let m = self.player_harnesses[slot].motor;
+                        (m.target_xy[0], m.target_xy[1])
                     } else {
                         // Defenders box out matchups between opponent and rim
                         let opp_pos =

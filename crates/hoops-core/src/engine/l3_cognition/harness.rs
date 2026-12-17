@@ -21,7 +21,8 @@ pub mod abort_flags {
     pub const SCREEN_CONTACT: u16 = 1 << 5;
     pub const DEFENDER_OPENED_LANE: u16 = 1 << 6;
     pub const ARRIVED_TARGET: u16 = 1 << 7;
-    pub const ALL_LIVE_EVENTS: u16 = 0x00FF;
+    pub const SHOT_WINDUP: u16 = 1 << 8;
+    pub const ALL_LIVE_EVENTS: u16 = 0x01FF;
 }
 
 /// 单个场上槽位的感知信念（公开物理观测 + 视野新鲜度）。
@@ -237,6 +238,23 @@ impl IntentKind {
     pub const fn is_defense(self) -> bool {
         (self as u8) >= 13
     }
+
+    /// 是否为非驻守型移动目标意图（提前抵达目标点后允许提前解锁重评，避免原地锁死）。
+    pub const fn is_movement_target_intent(self) -> bool {
+        matches!(
+            self,
+            Self::Drive
+                | Self::Cut
+                | Self::PopOut
+                | Self::Relocate
+                | Self::TransitionBack
+                | Self::RotateCloseout
+                | Self::FightOverScreen
+                | Self::GoUnderScreen
+                | Self::StuntRecover
+                | Self::HelpRim
+        )
+    }
 }
 
 /// 单个球员当前锁定的持续意图（含承诺拍数、已执行拍数与前提中止掩码）。
@@ -257,6 +275,8 @@ pub struct ActiveIntent {
     pub start_tick: u32,
     /// 中断事件位掩码（`abort_flags::*`）
     pub abort_mask: u16,
+    /// 当前意图是否已触发过一次 ARRIVED_TARGET 上升沿信号（防每拍重复清零 commit_ticks）
+    pub arrived_signaled: bool,
 }
 
 impl Default for ActiveIntent {
@@ -270,6 +290,7 @@ impl Default for ActiveIntent {
             utility: 0.0,
             start_tick: 0,
             abort_mask: abort_flags::ALL_LIVE_EVENTS,
+            arrived_signaled: false,
         }
     }
 }
@@ -366,6 +387,8 @@ pub struct PlayerHarness {
     pub next_decision_tick: u32,
     /// 记录上次所属回合，用于回合切换清理瞬态意图
     pub last_possession_id: u32,
+    /// 上一拍突破通道是否已打开（用于 DEFENDER_OPENED_LANE 上升沿门控，避免常规放投时每拍触发）
+    pub lane_was_open: bool,
 }
 
 impl Default for PlayerHarness {
@@ -378,6 +401,7 @@ impl Default for PlayerHarness {
             motor: MotorCommand::default(),
             next_decision_tick: 0,
             last_possession_id: 0,
+            lane_was_open: true,
         }
     }
 }
@@ -392,8 +416,9 @@ impl PlayerHarness {
         };
     }
 
-    /// 新回合开始时清空瞬态意图与运动指令，保留跨回合 `GameMemory` 与已建立的 `WorldBelief`。
+    /// 新回合开始时清空瞬态意图、运动指令与过期 `WorldBelief`（避免发球瞬移后视野外槽位沿用旧回合坐标外推），保留跨回合 `GameMemory`。
     pub fn reset_for_new_possession(&mut self, possession_id: u32, current_tick: u32) {
+        self.belief = WorldBelief::default();
         self.intent = ActiveIntent {
             start_tick: current_tick,
             ..ActiveIntent::default()
@@ -401,6 +426,7 @@ impl PlayerHarness {
         self.motor = MotorCommand::default();
         self.next_decision_tick = current_tick;
         self.last_possession_id = possession_id;
+        self.lane_was_open = true;
     }
 }
 
@@ -498,7 +524,9 @@ fn write_player_harness(h: &PlayerHarness, out: &mut Vec<u8>) {
     let motor_flags = u8::from(h.motor.active)
         | (u8::from(h.motor.holding_screen) << 1)
         | (u8::from(h.motor.crash_board) << 2)
-        | (u8::from(h.motor.avoidance_exempt) << 3);
+        | (u8::from(h.motor.avoidance_exempt) << 3)
+        | (u8::from(h.intent.arrived_signaled) << 4)
+        | (u8::from(h.lane_was_open) << 5);
     motor_flags.write_canonical_le(out);
     h.motor
         .action_override
@@ -601,6 +629,7 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
             utility,
             start_tick,
             abort_mask,
+            arrived_signaled: (motor_flags & 16) != 0,
         },
         motor: MotorCommand {
             target_xy: motor_target_xy,
@@ -614,6 +643,7 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
         },
         next_decision_tick,
         last_possession_id,
+        lane_was_open: (motor_flags & 32) != 0,
     })
 }
 

@@ -232,7 +232,7 @@ impl SimulationEngine {
                     coach_alignment: coach.pace_bias * 0.12,
                     risk_cost: 0.05,
                     commit_ticks: 4,
-                    abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+                    abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED | abort_flags::ARRIVED_TARGET,
                 });
             }
             // 快攻前传机会
@@ -351,21 +351,37 @@ impl SimulationEngine {
             } else {
                 0.02
             };
-            let is_cs_rhythm = self.state.players[usize::from(roster)].dribbles_since_catch == 0
-                && self.state.sim_tick.saturating_sub(self.state.ball.last_pass_completed_tick) <= 10
-                && is_three
+            let p_self = &self.state.players[usize::from(roster)];
+            let pass_age = self
+                .state
+                .sim_tick
+                .saturating_sub(self.state.ball.last_pass_completed_tick);
+            let is_planted_catch = p_self.action_state == PlayerActionState::Catch
+                && p_self.action_timer_ds > 0
+                && self.state.ball.last_passer_roster_idx.is_some()
+                && p_self.footwork.gather_tick == Some(self.state.ball.last_pass_completed_tick)
+                && u32::from(p_self.action_timer_ds).saturating_add(pass_age) >= 8;
+            let is_cs_rhythm = p_self.dribbles_since_catch == 0
+                && pass_age <= 10
                 && eff_def_d > 1.95
                 && def_closing_v < 2.2
-                && three_attr >= 0.66;
-            let cs_bonus = if is_cs_rhythm { 0.06_f32 } else { 0.0 };
-            let is_airborne_ball = self.state.players[usize::from(roster)]
-                .footwork
-                .dribble_status
+                && ((is_three && three_attr >= 0.66) || (is_planted_catch && dist_rim <= 8.0));
+            let pullup_tendency_bias = (0.50 - snap.tendencies.drive_vs_pullup as f32) * 0.24
+                + (0.50 - snap.tendencies.pass_vs_shoot as f32) * 0.16;
+            let cs_bonus = if is_planted_catch && is_cs_rhythm {
+                0.22_f32
+            } else if is_cs_rhythm {
+                0.06_f32
+            } else {
+                0.0
+            };
+            let is_airborne_ball = p_self.footwork.dribble_status
                 == crate::enums::DribbleStatus::AirborneWithBall;
             let airborne_must_shoot = if is_airborne_ball { 2.5_f32 } else { 0.0 };
             let ev = (1.0 - shot_foul_p) * eff_make * pts
                 + shot_foul_p * pts * ft_pct
                 + cs_bonus
+                + pullup_tendency_bias
                 + airborne_must_shoot;
             // 局内记忆适应：若对手防挡拆频繁绕下（opp_pnr_under_ema 高或连被绕下），且自己在外线空位，干拔收益上扬
             let under_adapt = if is_three && eff_def_d > 1.65 {
@@ -378,7 +394,7 @@ impl SimulationEngine {
             let open_rim_layup = is_rim_finish && rim_protectors <= 1;
             let wide_open_cs_three = is_cs_rhythm && eff_def_d > 2.35;
             let clock_frac = ((f32::from(sc_ds) - 65.0) / 175.0).clamp(0.0, 1.0);
-            let clock_option_cost = if is_airborne_ball || open_rim_layup {
+            let clock_option_cost = if is_airborne_ball || open_rim_layup || (is_planted_catch && wide_open_cs_three) {
                 0.0
             } else if is_paint_floater && harness.intent.kind == IntentKind::Drive {
                 clock_frac * 0.14
@@ -554,8 +570,10 @@ impl SimulationEngine {
                 + draw_foul_attr * 0.05
                 + (strength_attr - 0.65).max(0.0) * 0.05)
                 .clamp(0.08, 0.26);
+            let drive_tendency_bias = (snap.tendencies.drive_vs_pullup as f32 - 0.50) * 0.26;
             let finish_and_ft_ev =
-                dist_factor * ((1.0 - p_foul) * p_finish_make * 2.0 + p_foul * 2.0 * ft_pct);
+                dist_factor * ((1.0 - p_foul) * p_finish_make * 2.0 + p_foul * 2.0 * ft_pct)
+                    + drive_tendency_bias;
             let kickout_creation_ev = if spaced_shooters >= 1 && dist_rim < 5.5 {
                 if rim_protectors >= 1 { 0.10_f32 } else { 0.04_f32 }
             } else {
@@ -611,7 +629,8 @@ impl SimulationEngine {
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::DEFENDER_OPENED_LANE,
+                    | abort_flags::DEFENDER_OPENED_LANE
+                    | abort_flags::ARRIVED_TARGET,
             });
         }
 
@@ -898,7 +917,9 @@ impl SimulationEngine {
                 break;
             }
         }
-        if belief.ball.is_shot || shooter_slot_opt.is_some() {
+        let is_rebound_scramble =
+            self.state.game_phase == crate::enums::GamePhase::ReboundScramble;
+        if belief.ball.is_shot || is_rebound_scramble || shooter_slot_opt.is_some() {
             let shooter_y = shooter_slot_opt
                 .map(|s| belief.actors[s].pos_xy[1])
                 .unwrap_or(belief.ball.pos_xy[1]);
@@ -973,7 +994,7 @@ impl SimulationEngine {
                 coach_alignment: (1.0 - coach.paint_attack_bias) * 0.12,
                 risk_cost: 0.04,
                 commit_ticks: 6,
-                abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+                abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED | abort_flags::ARRIVED_TARGET,
             });
             return;
         }
@@ -1069,7 +1090,7 @@ impl SimulationEngine {
                 coach_alignment: coach.pace_bias * 0.14,
                 risk_cost: 0.04,
                 commit_ticks: 3,
-                abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+                abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED | abort_flags::ARRIVED_TARGET,
             });
             return;
         }
@@ -1118,7 +1139,8 @@ impl SimulationEngine {
                 commit_ticks: 6,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::SHOT_RELEASED,
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
             });
         }
 
@@ -1152,7 +1174,8 @@ impl SimulationEngine {
                     commit_ticks: 7,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
-                        | abort_flags::SHOT_RELEASED,
+                        | abort_flags::SHOT_RELEASED
+                        | abort_flags::ARRIVED_TARGET,
                 });
             }
             let pop_x = (rim_xy.0 - attack_dir * 7.65).clamp(-12.9, 12.9);
@@ -1186,7 +1209,8 @@ impl SimulationEngine {
                 commit_ticks: 6,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::SHOT_RELEASED,
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
             });
         } else if has_handler && !handler_is_driving {
             let h_dist_rim = libm::hypot(rim_xy.0 - handler_xy[0], rim_xy.1 - handler_xy[1]);
@@ -1218,7 +1242,7 @@ impl SimulationEngine {
             });
             let is_good_screener = height_cm >= 203.0 || str_attr >= 0.78 || slot % 5 >= 3;
             if h_dist_rim >= 4.8
-                && h_def_d < 1.38
+                && h_def_d < 1.75
                 && self.state.play_screen_contact_ds[off_idx] == 0
                 && dist_to_handler > 1.40
                 && dist_to_handler < 7.8
@@ -1235,7 +1259,7 @@ impl SimulationEngine {
                     screen_x = (handler_xy[0] + (screen_x - handler_xy[0]) * scale).clamp(-13.0, 13.0);
                     screen_y = (handler_xy[1] + (screen_y - handler_xy[1]) * scale).clamp(-6.6, 6.6);
                 }
-                let pressure_factor = ((1.38 - h_def_d) / 0.70).clamp(0.0, 1.0) as f32;
+                let pressure_factor = ((1.75 - h_def_d) / 0.90).clamp(0.0, 1.0) as f32;
                 let big_factor = ((height_cm - 192.0) / 30.0).clamp(0.0, 0.35) + str_attr * 0.20;
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
@@ -1288,7 +1312,8 @@ impl SimulationEngine {
                     commit_ticks: 6,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
-                        | abort_flags::SHOT_RELEASED,
+                        | abort_flags::SHOT_RELEASED
+                        | abort_flags::ARRIVED_TARGET,
                 });
             }
         }
@@ -1565,8 +1590,11 @@ impl SimulationEngine {
         let snap = &self.teams[def_idx].players[usize::from(roster) % 15];
         let my_xy = belief.actors[slot].pos_xy;
 
-        // 投篮在空中：卡位 BoxOut
-        if belief.ball.is_shot {
+        let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        // 投篮在空中或篮板/自由球争抢期：卡位 BoxOut（兼顾 NBA 防守三秒 tap-out）
+        if belief.ball.is_shot
+            || self.state.game_phase == crate::enums::GamePhase::ReboundScramble
+        {
             let my_off_pos =
                 usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
             let my_off_slot = off_idx * 5 + my_off_pos;
@@ -1578,10 +1606,12 @@ impl SimulationEngine {
             let to_rim_x = rim_xy.0 - off_xy[0];
             let to_rim_y = rim_xy.1 - off_xy[1];
             let len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
-            let box_xy = [
-                (off_xy[0] + (to_rim_x / len) * 0.75).clamp(-13.4, 13.4),
-                (off_xy[1] + (to_rim_y / len) * 0.75).clamp(-7.0, 7.0),
-            ];
+            let (bx, by) = nav_bounds.clamp(
+                off_xy[0] + (to_rim_x / len) * 0.75,
+                off_xy[1] + (to_rim_y / len) * 0.75,
+            );
+            let box_xy = [bx, by];
+            let own_paint_ds_box = self.state.players[usize::from(roster)].paint_timer_ds;
             out.push(Affordance {
                 kind: IntentKind::BoxOut,
                 target_slot: my_off_slot as u8,
@@ -1589,11 +1619,74 @@ impl SimulationEngine {
                 expected_value: 1.05,
                 spacing_value: 0.10,
                 coach_alignment: coach.rim_protect_priority * 0.12,
-                risk_cost: 0.04,
+                risk_cost: if self.ruleset.clocks.defensive_3sec_enabled
+                    && belief.ball.is_shot
+                    && own_paint_ds_box >= 18
+                {
+                    0.85
+                } else {
+                    0.04
+                },
                 commit_ticks: 6,
                 abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
             });
+            if self.ruleset.clocks.defensive_3sec_enabled
+                && belief.ball.is_shot
+                && self.state.ball_in_frontcourt
+                && own_paint_ds_box >= 18
+            {
+                let clear_y = self.geom.paint_width_m * 0.5 + 1.25 + 0.70;
+                let side_y = if my_xy[1] >= 0.0 { clear_y } else { -clear_y };
+                let out_x = attack_dir * (self.geom.half_length_m - self.geom.paint_length_m - 2.00);
+                let (tx, ty) = if libm::fabs(side_y - my_xy[1]) <= libm::fabs(out_x - my_xy[0]) {
+                    nav_bounds.clamp(my_xy[0], side_y)
+                } else {
+                    nav_bounds.clamp(out_x, my_xy[1])
+                };
+                let tap_xy = [tx, ty];
+                out.push(Affordance {
+                    kind: IntentKind::StuntRecover,
+                    target_slot: 0xFF,
+                    target_xy: tap_xy,
+                    expected_value: 1.45,
+                    spacing_value: 0.10,
+                    coach_alignment: 0.08,
+                    risk_cost: 0.02,
+                    commit_ticks: 2,
+                    abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED | abort_flags::ARRIVED_TARGET,
+                });
+            }
             return;
+        }
+
+        // 自身 NBA 防守三秒退防意识：油漆区计时 >= 1.2s 时主动提出最近点 tap-out 选项重置计时
+        let own_paint_ds_early = self.state.players[usize::from(roster)].paint_timer_ds;
+        if self.ruleset.clocks.defensive_3sec_enabled
+            && self.state.ball_in_frontcourt
+            && own_paint_ds_early >= 12
+        {
+            let clear_y = self.geom.paint_width_m * 0.5 + 1.25 + 0.70;
+            let side_y = if my_xy[1] >= 0.0 { clear_y } else { -clear_y };
+            let out_x = attack_dir * (self.geom.half_length_m - self.geom.paint_length_m - 2.00);
+            let d_side = libm::fabs(side_y - my_xy[1]);
+            let d_front = libm::fabs(out_x - my_xy[0]);
+            let (tx, ty) = if d_side <= d_front {
+                nav_bounds.clamp(my_xy[0], side_y)
+            } else {
+                nav_bounds.clamp(out_x, my_xy[1])
+            };
+            let tap_xy = [tx, ty];
+            out.push(Affordance {
+                kind: IntentKind::StuntRecover,
+                target_slot: 0xFF,
+                target_xy: tap_xy,
+                expected_value: 1.38 + (f32::from(own_paint_ds_early) - 12.0) * 0.10,
+                spacing_value: 0.10,
+                coach_alignment: 0.08,
+                risk_cost: 0.02,
+                commit_ticks: 2,
+                abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED | abort_flags::ARRIVED_TARGET,
+            });
         }
 
         // 读取己方基础对位槽位（仅读己方 defense_plans[def_idx]，绝不读对手）
@@ -1704,7 +1797,10 @@ impl SimulationEngine {
                         coach_alignment: coach.perimeter_pressure * 0.12,
                         risk_cost: 0.08,
                         commit_ticks: 4,
-                        abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::SHOT_RELEASED
+                            | abort_flags::ARRIVED_TARGET,
                     });
                 }
             }
@@ -1768,6 +1864,7 @@ impl SimulationEngine {
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::SHOT_WINDUP
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::SCREEN_CONTACT,
             });
@@ -1792,7 +1889,11 @@ impl SimulationEngine {
                     coach_alignment: coach.perimeter_pressure * 0.25 + coach.pnr_blitz_bias * 0.15,
                     risk_cost: 0.12,
                     commit_ticks: 4,
-                    abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+                    abort_mask: abort_flags::POSSESSION_CHANGED
+                        | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::SHOT_WINDUP
+                        | abort_flags::SHOT_RELEASED
+                        | abort_flags::ARRIVED_TARGET,
                 });
                 out.push(Affordance {
                     kind: IntentKind::GoUnderScreen,
@@ -1803,7 +1904,11 @@ impl SimulationEngine {
                     coach_alignment: coach.pnr_drop_bias * 0.34,
                     risk_cost: shooter_gravity * 0.24,
                     commit_ticks: 4,
-                    abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+                    abort_mask: abort_flags::POSSESSION_CHANGED
+                        | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::SHOT_WINDUP
+                        | abort_flags::SHOT_RELEASED
+                        | abort_flags::ARRIVED_TARGET,
                 });
                 out.push(Affordance {
                     kind: IntentKind::SwitchAssign,
@@ -1817,7 +1922,10 @@ impl SimulationEngine {
                     coach_alignment: coach.pnr_switch_bias * 0.40,
                     risk_cost: 0.10,
                     commit_ticks: 5,
-                    abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+                    abort_mask: abort_flags::POSSESSION_CHANGED
+                        | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::SHOT_WINDUP
+                        | abort_flags::SHOT_RELEASED,
                 });
             }
             return;
@@ -1881,7 +1989,8 @@ impl SimulationEngine {
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::HANDLER_DRIVING
-                | abort_flags::PASS_IN_FLIGHT,
+                | abort_flags::PASS_IN_FLIGHT
+                | abort_flags::SHOT_RELEASED,
         });
 
         // 面对突破/内线威胁的弱侧协防三选一博弈！
@@ -1927,7 +2036,8 @@ impl SimulationEngine {
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT
-                    | abort_flags::SHOT_RELEASED,
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
             });
 
             // B. StuntRecover（假协防回撤）：站在人球中间点威慑突破，放空代价仅为深度协防的一半
@@ -1947,7 +2057,9 @@ impl SimulationEngine {
                 commit_ticks: 3,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::PASS_IN_FLIGHT,
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
             });
         }
     }

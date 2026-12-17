@@ -802,6 +802,12 @@ impl SimulationEngine {
 
         // L2 规则层活球转换时间窗口递减（Clear Path / Transition Take Foul）
         self.tick_live_transition_window(off_idx);
+        // 若投篮人已腾空且贴地防守人已侵入其落地点圆柱体，先于本拍起跳动作裁决着陆区侵犯
+        if let Some(pending) = self.state.ball.pending_release {
+            if self.landing_zone_foul_during_windup(off_idx, pending.shooter_roster_idx)? {
+                return Ok(());
+            }
+        }
         // Emergence v2: 全队 10 人统一 L3 认知流水线 (Perception -> Affordance -> Policy -> Motor)
         self.step_l3_cognition(off_idx, def_idx);
 
@@ -939,6 +945,9 @@ impl SimulationEngine {
         {
             self.state.ball_in_frontcourt = true;
             self.state.backcourt_8s_timer_ds = 0;
+            self.interrupt_harnesses_on_world_event(
+                crate::engine::l3_cognition::harness::abort_flags::ALL_LIVE_EVENTS,
+            );
         } else if !self.state.ball_in_frontcourt && self.advance_backcourt_count(off_side, owner_r)
         {
             return Ok(());
@@ -946,6 +955,10 @@ impl SimulationEngine {
 
         // 3. Physical contact fouls (Charge / Blocking / Illegal Screen)
         if self.evaluate_live_contact_fouls(off_idx, def_idx, contact_pairs)? {
+            return Ok(());
+        }
+        // 3a. 活球持球紧逼对抗切球抢断与下手犯规（FOUL_REACH_COMMON）博弈裁决
+        if self.evaluate_live_onball_steal_and_reach(off_idx, def_idx, owner_r, ox, oy)? {
             return Ok(());
         }
         // 3b. Official error and flopping: independent referee-noise slots

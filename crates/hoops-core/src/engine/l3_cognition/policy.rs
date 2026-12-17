@@ -75,30 +75,64 @@ impl SimulationEngine {
         };
         let is_on_ball_def = !is_offense
             && self.state.ball.owner_slot.is_some_and(|os| {
-                usize::from(os) / 5 == off_idx
-                    && usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx])
-                        == usize::from(os) % 5
+                let os_usize = usize::from(os);
+                if os_usize / 5 != off_idx {
+                    return false;
+                }
+                if usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx])
+                    == os_usize % 5
+                {
+                    return true;
+                }
+                // 结合自身 WorldBelief 判定物理最近主防人（与 kinematics.rs 口径一致，换防/错位瞬间不丢高响应频率）
+                let b = &self.player_harnesses[slot].belief;
+                if !b.actors[os_usize].active {
+                    return false;
+                }
+                let h_xy = b.actors[os_usize].pos_xy;
+                let my_xy = b.actors[slot].pos_xy;
+                let my_d = libm::hypot(h_xy[0] - my_xy[0], h_xy[1] - my_xy[1]);
+                if my_d > 4.0 {
+                    return false;
+                }
+                for d_pos in 0..5 {
+                    let ds = def_idx * 5 + d_pos;
+                    if ds != slot && b.actors[ds].active {
+                        let d = libm::hypot(
+                            h_xy[0] - b.actors[ds].pos_xy[0],
+                            h_xy[1] - b.actors[ds].pos_xy[1],
+                        );
+                        if d + 0.05 < my_d {
+                            return false;
+                        }
+                    }
+                }
+                true
             });
+        let def_3s_urgent = !is_offense
+            && self.ruleset.clocks.defensive_3sec_enabled
+            && self.state.ball_in_frontcourt
+            && self.state.players[usize::from(roster)].paint_timer_ds >= 12;
         let def_urgent = !is_offense
             && (is_on_ball_def
+                || def_3s_urgent
                 || self.player_harnesses[slot].belief.ball.in_flight
                 || !self.state.ball_in_frontcourt);
+
+        let my_xy_now = self.player_harnesses[slot].belief.actors[slot].pos_xy;
+        let txy_now = self.player_harnesses[slot].intent.target_xy;
+        let dist_tgt_now = libm::hypot(txy_now[0] - my_xy_now[0], txy_now[1] - my_xy_now[1]);
 
         if !is_handler
             && !domain_changed
             && !offball_crowded
             && !def_urgent
             && sim_tick < self.player_harnesses[slot].next_decision_tick
-        {
-            let my_xy = self.player_harnesses[slot].belief.actors[slot].pos_xy;
-            let txy = self.player_harnesses[slot].intent.target_xy;
-            let dist_tgt = libm::hypot(txy[0] - my_xy[0], txy[1] - my_xy[1]);
-            if dist_tgt > 0.45
+            && (dist_tgt_now > 0.45
                 || self.player_harnesses[slot].intent.elapsed_ticks
-                    < self.player_harnesses[slot].intent.commit_ticks
-            {
-                return;
-            }
+                    < self.player_harnesses[slot].intent.commit_ticks)
+        {
+            return;
         }
 
         let affordances = self.extract_affordances(slot, off_idx, def_idx);
@@ -107,6 +141,7 @@ impl SimulationEngine {
         }
 
         let in_commit = !domain_changed
+            && !def_3s_urgent
             && !(offball_crowded
                 && (prev_kind == IntentKind::HoldSpace
                     || (prev_kind == IntentKind::Relocate
@@ -267,6 +302,15 @@ impl SimulationEngine {
 
         let h = &mut self.player_harnesses[slot];
         let same_kind = !domain_changed && chosen.kind == prev_intent.kind;
+        let target_shifted = libm::hypot(
+            final_target[0] - prev_intent.target_xy[0],
+            final_target[1] - prev_intent.target_xy[1],
+        ) > 0.60;
+        let arrived_signaled = if same_kind && !target_shifted {
+            prev_intent.arrived_signaled
+        } else {
+            false
+        };
         h.intent = ActiveIntent {
             kind: chosen.kind,
             target_slot: chosen.target_slot,
@@ -284,6 +328,7 @@ impl SimulationEngine {
                 sim_tick
             },
             abort_mask: chosen.abort_mask,
+            arrived_signaled,
         };
         h.next_decision_tick = sim_tick.saturating_add(cadence_ticks);
 

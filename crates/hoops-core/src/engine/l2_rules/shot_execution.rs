@@ -86,8 +86,7 @@ impl SimulationEngine {
         dimer * self.state.team_states[off_idx].on_court_chemistry
     }
 
-    /// Rip-Through 判罚：假动作期间防守人伸手接触，按普通防守犯规停表，进攻方保留球权
-#[allow(dead_code)]
+    /// Rip-Through / 活球下手抢断打手判罚：按普通防守犯规（FOUL_REACH_COMMON）停表，进攻方保留球权
     pub(in crate::engine) fn open_rip_through_foul(
         &mut self,
         off_idx: usize,
@@ -543,12 +542,17 @@ impl SimulationEngine {
                 });
                 self.state.game_phase = GamePhase::ReboundScramble;
                 self.state.scramble_ticks = 0;
+                self.interrupt_harnesses_on_world_event(
+                    crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+                        | crate::engine::l3_cognition::harness::abort_flags::SHOT_RELEASED,
+                );
                 return Ok(());
             }
 
-            // Wake off-ball attackers & defenders on shot release (respecting individual t_min_ticks)
+            // Wake off-ball attackers & defenders on actual shot release
             self.interrupt_harnesses_on_world_event(
-                crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+                crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+                    | crate::engine::l3_cognition::harness::abort_flags::SHOT_RELEASED,
             );
 
             let has_custom_ref = self.decision_router.has_custom_referee_provider();
@@ -911,8 +915,119 @@ impl SimulationEngine {
         self.accept_policy::<execution_hooks::Contest>(def_idx, proposed) == Some(Jump)
     }
 
+    /// 活球持球紧逼对抗切球抢断与下手犯规（FOUL_REACH_COMMON）裁决：
+    /// 基于真实几何距离、护球/抢断属性、动作暴露与犯规谨慎度博弈，零堆分配、确定性。
+    /// 返回 `Ok(true)` 表示触发了抢断或下手犯规（本拍持球流程结束）。
+    pub(in crate::engine) fn evaluate_live_onball_steal_and_reach(
+        &mut self,
+        off_idx: usize,
+        def_idx: usize,
+        owner_r: u8,
+        ox: f64,
+        oy: f64,
+    ) -> Result<bool, RngBudgetExceeded> {
+        if !matches!(self.state.ball.ball_state, BallState::Held | BallState::Dribble) {
+            return Ok(false);
+        }
+        if self.state.ball.pending_release.is_some() {
+            return Ok(false);
+        }
+        let (is_gathered, is_driving_or_post) = {
+            let hp = &self.state.players[usize::from(owner_r)];
+            if hp.shot_windup_ticks > 0
+                || hp.z_m > 0.05
+                || (hp.action_state == PlayerActionState::Catch && hp.action_timer_ds >= 6)
+            {
+                return Ok(false);
+            }
+            (
+                hp.footwork.dribble_status == crate::enums::DribbleStatus::Gathered,
+                matches!(
+                    hp.action_state,
+                    PlayerActionState::Drive | PlayerActionState::PostBackdown
+                ),
+            )
+        };
+
+        let mut best_def: Option<(u8, u8, f64, f64)> = None;
+        let mut close_defs: u8 = 0;
+        for d_pos in 0..5 {
+            let dr = self.state.team_states[def_idx].active_lineup_slots[d_pos];
+            if dr == ROSTER_IDX_NONE {
+                continue;
+            }
+            let dp = &self.state.players[usize::from(dr)];
+            if dp.z_m > 0.05 || dp.contact_recovery_ticks > 0 {
+                continue;
+            }
+            let d = libm::hypot(dp.x_m - ox, dp.y_m - oy);
+            if d < 1.65 {
+                close_defs = close_defs.saturating_add(1);
+            }
+            let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
+            let reach_m = (1.10 + 0.30 * (d_snap.physical.wingspan_cm - 195.0) / 35.0).clamp(1.00, 1.45);
+            if d > reach_m {
+                continue;
+            }
+            // 防守人必须基本面向持球人才能切球
+            let to_hx = ox - dp.x_m;
+            let to_hy = oy - dp.y_m;
+            let cos_f = if d > 1.0e-4 {
+                (to_hx * libm::cos(dp.facing_rad) + to_hy * libm::sin(dp.facing_rad)) / d
+            } else {
+                1.0
+            };
+            if cos_f < 0.25 {
+                continue;
+            }
+            let d_slot = (def_idx * 5 + d_pos) as u8;
+            if best_def.is_none_or(|(_, _, bd, _)| d < bd) {
+                best_def = Some((d_slot, dr, d, reach_m));
+            }
+        }
+        let Some((d_slot, dr, d, reach_m)) = best_def else {
+            return Ok(false);
+        };
+
+        let h_snap = &self.teams[off_idx].players[usize::from(owner_r) % 15];
+        let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
+        let caution = f64::from(self.player_harnesses[usize::from(d_slot)].memory.foul_trouble_caution);
+        let (p_steal, p_foul) = crate::resolve::compute_live_onball_steal_and_foul_prob(
+            h_snap,
+            d_snap,
+            d,
+            reach_m,
+            is_gathered,
+            is_driving_or_post,
+            close_defs >= 2,
+            caution,
+            &self.tunables,
+        );
+        if p_steal + p_foul <= 1.0e-9 {
+            return Ok(false);
+        }
+
+        let d_cid = canonical_actor_id(self.canonical_team_ids[def_idx], usize::from(dr) % 15);
+        let u = sample_u53_checked(
+            self.philox_key,
+            self.state.possession_id,
+            self.state.possession_tick,
+            &mut self.state.rng_sample_counters.0,
+            d_cid,
+            RngPurpose::StealRoll,
+        )?;
+        if u < p_steal {
+            self.award_live_steal(off_idx, owner_r, dr, d_slot);
+            return Ok(true);
+        }
+        if u < p_steal + p_foul {
+            self.open_rip_through_foul(off_idx, owner_r, dr, ox, oy);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// 活球抢断：球权交给防守方并以其抢断人位置建立新的进攻回合
-#[allow(dead_code)]
     pub(in crate::engine) fn award_live_steal(
         &mut self,
         off_idx: usize,
@@ -983,5 +1098,9 @@ impl SimulationEngine {
             trigger_kind: 3,
             new_shot_clock_ds: crate::engine::encode_shot_clock_opt(self.state.shot_clock_ds),
         });
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::harness::abort_flags::POSSESSION_CHANGED
+                | crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+        );
     }
 }

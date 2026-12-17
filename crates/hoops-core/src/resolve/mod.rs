@@ -545,3 +545,57 @@ pub fn compute_pass_intercept_prob(
     let p_deflect = (base * 0.55).clamp(0.0, 0.22);
     (p_clean, p_deflect)
 }
+
+/// 活球持球切球抢断与下手犯规风险博弈概率（每 0.1s 拍）。
+/// 基于真实几何距离、护球/抢断属性、动作暴露度（收球/突破/背打/夹击）与犯规谨慎度计算。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_live_onball_steal_and_foul_prob(
+    handler: &CompiledPlayerSnapshot,
+    defender: &CompiledPlayerSnapshot,
+    dist_m: f64,
+    reach_m: f64,
+    is_gathered: bool,
+    is_driving_or_post: bool,
+    is_double_teamed: bool,
+    foul_trouble_caution: f64,
+    tunables: &EngineTunables,
+) -> (f64, f64) {
+    if dist_m > reach_m {
+        return (0.0, 0.0);
+    }
+    let prox = (1.0 - dist_m / reach_m.max(0.25)).clamp(0.0, 1.0);
+    let def_steal = f64::from(defender.attributes[AttrIdx::Steal]) / 99.0;
+    let def_perim = f64::from(defender.attributes[AttrIdx::PerimeterDefense]) / 99.0;
+    let handle = f64::from(handler.attributes[AttrIdx::BallHandle]) / 99.0;
+    let strength = f64::from(handler.attributes[AttrIdx::Strength]) / 99.0;
+    let gamble = defender.tendencies.gamble_steal.clamp(0.0, 1.0);
+    let caution_scale = (1.0 - 0.55 * foul_trouble_caution.clamp(0.0, 1.0)).clamp(0.35, 1.0);
+
+    let mut exposure = 1.0;
+    if is_gathered {
+        exposure *= tunables.resolution.gathered_steal_hazard_mult;
+    }
+    if is_driving_or_post {
+        exposure *= 1.35;
+    }
+    if is_double_teamed {
+        exposure *= 1.45;
+    }
+
+    let skill_ratio =
+        (0.55 + 0.85 * def_steal + 0.35 * def_perim - 0.65 * handle - 0.25 * strength)
+            .clamp(0.20, 1.60);
+    let attempt_rate = tunables.resolution.steal_hazard_base
+        * 0.75
+        * prox
+        * (0.65 + 0.70 * gamble)
+        * caution_scale
+        * exposure;
+
+    let p_steal = (attempt_rate * skill_ratio).clamp(0.0, 0.05);
+    let foul_ratio =
+        (0.35 + 0.50 * gamble + 0.40 * handle - 0.35 * def_perim - 0.25 * def_steal)
+            .clamp(0.15, 1.10);
+    let p_foul = (attempt_rate * 0.42 * foul_ratio).clamp(0.0, 0.025);
+    (p_steal, p_foul)
+}

@@ -340,6 +340,9 @@ impl SimulationEngine {
         self.state.ball.shot_ctx = None;
         self.state.ball.owner_slot = None;
         self.state.ball.ball_state = BallState::Dead;
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::harness::abort_flags::ALL_LIVE_EVENTS,
+        );
         self.state.dead_time_pending = Some(DeadTimeRecord {
             duration_ds,
             reason_tag,
@@ -649,6 +652,7 @@ impl SimulationEngine {
 
     pub(in crate::engine) fn reset_possession_epoch(&mut self) {
         self.clear_pending_shot();
+        self.state.deferred_def_3s_violation = None;
         self.state.possession_id = self.state.possession_id.saturating_add(1);
         self.state.possession_tick = 0;
         self.state.play_phase_idx = [0, 0];
@@ -798,10 +802,14 @@ impl SimulationEngine {
         self.state.offball_spacing_hysteresis = None;
         self.state.screen_read_persistence = None;
         self.clear_pending_shot();
+        self.state.deferred_def_3s_violation = None;
         self.state.ball.pass_ctx = None;
         self.state.ball.shot_ctx = None;
         self.state.ball.owner_slot = None;
         self.state.ball.ball_state = BallState::Dead;
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::harness::abort_flags::ALL_LIVE_EVENTS,
+        );
         let eligible = eligible_challenge_sides_for_ruling(
             &call,
             self.state.quarter,
@@ -1751,6 +1759,7 @@ impl SimulationEngine {
     }
 
     pub(in crate::engine) fn handle_period_expiration(&mut self) {
+        self.state.deferred_def_3s_violation = None;
         self.reset_substage_counters();
         self.intent.play_status[0] = crate::intent_state::PlayStatus::Forming;
         self.intent.play_status[1] = crate::intent_state::PlayStatus::Forming;

@@ -155,10 +155,9 @@ impl SimulationEngine {
                 ball_ready = ready;
                 ball_contact = contact;
                 ball_use = used;
-                if contact
-                    && self.state.play_screen_contact_ds[off] == 0
-                    && defender.contact_recovery_ticks == 0
-                {
+                // 移除 defender.contact_recovery_ticks == 0 守卫：run_ccd_on_actors 已在同拍先置 >= 2，
+                // 仅用上升沿 play_screen_contact_ds[off] == 0 保证基于 angle_quality 的掩护恢复惩罚不被遮蔽。
+                if contact && self.state.play_screen_contact_ds[off] == 0 {
                     let rub_sign = crate::tactics::choose_screen_rub_sign(
                         (cutter.x_m, cutter.y_m),
                         (setter.x_m, setter.y_m),
@@ -192,14 +191,14 @@ impl SimulationEngine {
                 }
             }
         }
+        let had_ball_contact_recovery = ball_contact_recovery.is_some();
         if let Some((def_r, rec)) = ball_contact_recovery {
             if def_r != ROSTER_IDX_NONE {
                 let dp = &mut self.state.players[usize::from(def_r)];
-                if dp.contact_recovery_ticks == 0 {
-                    dp.contact_recovery_ticks = rec;
-                }
+                dp.contact_recovery_ticks = dp.contact_recovery_ticks.max(rec);
             }
         }
+        let rising_screen_contact = ball_contact && self.state.play_screen_contact_ds[off] == 0;
         self.state.screen_ready_ticks[off] = if ball_ready {
             self.state.screen_ready_ticks[off].saturating_add(1)
         } else {
@@ -210,7 +209,19 @@ impl SimulationEngine {
         } else {
             0
         };
+        let prev_screen_used = self.screen_used_this_tick;
         self.screen_used_this_tick = ball_use;
+        if rising_screen_contact {
+            let mut wake_mask = crate::engine::l3_cognition::harness::abort_flags::SCREEN_CONTACT;
+            if ball_use || had_ball_contact_recovery {
+                wake_mask |= crate::engine::l3_cognition::harness::abort_flags::DEFENDER_OPENED_LANE;
+            }
+            self.interrupt_harnesses_on_world_event(wake_mask);
+        } else if ball_use && !prev_screen_used {
+            self.interrupt_harnesses_on_world_event(
+                crate::engine::l3_cognition::harness::abort_flags::DEFENDER_OPENED_LANE,
+            );
+        }
     }
 }
 

@@ -643,6 +643,10 @@ impl SimulationEngine {
                 self.state.ball.last_touched_by_slot = Some(inbounder_slot);
                 self.state.inbound_sub_stage = 2;
                 self.state.inbound_stage_ticks = 0;
+                self.interrupt_harnesses_on_world_event(
+                    crate::engine::l3_cognition::harness::abort_flags::PASS_IN_FLIGHT
+                        | crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+                );
             }
             self.state.inbound_context = Some(inb);
             return Ok(());

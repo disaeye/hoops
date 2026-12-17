@@ -741,6 +741,12 @@ impl SimulationEngine {
                 if p.contact_recovery_ticks > 0 {
                     p.contact_recovery_ticks -= 1;
                 }
+                if p.action_timer_ds > 0
+                    && !(p_action == PlayerActionState::Catch
+                        && p.footwork.gather_tick == Some(self.state.sim_tick))
+                {
+                    p.action_timer_ds -= 1;
+                }
                 let faking = p.pump_fake_ticks > 0;
                 p.pump_fake_ticks = p.pump_fake_ticks.saturating_sub(1);
                 let airborne = p.z_m > 0.0 || p.vz_m_s > 0.0;

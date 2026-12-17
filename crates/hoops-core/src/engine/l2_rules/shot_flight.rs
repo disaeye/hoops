@@ -36,6 +36,7 @@ impl SimulationEngine {
                 return Ok(());
             }
         };
+        self.state.shot_stage_ticks = self.state.shot_stage_ticks.saturating_add(1);
 
         let shooter_team_idx = if (sctx.shooter_roster_idx as usize) < 15 {
             0
@@ -119,14 +120,8 @@ impl SimulationEngine {
                 ));
             }
         }
-        if self.state.shot_stage_ticks == 0 && elapsed_ticks <= 1 {
-            self.update_all_player_beliefs();
-            for p_pos in 0..5 {
-                let slot = shooter_team_idx * 5 + p_pos;
-                self.decide_player_intent(slot, shooter_team_idx, def_idx);
-            }
-            self.translate_all_intents_to_motor(shooter_team_idx, def_idx);
-        }
+        // 投篮飞行期每拍驱动攻防全部 10 名球员运行 L3 认知闭环（更新 WorldBelief、重评冲板/卡位/退防并转译 MotorCommand）
+        self.step_l3_cognition(shooter_team_idx, def_idx);
         self.step_player_vertical_kinematics();
         self.step_shot_or_rebound_kinematics(shooter_team_idx, def_idx, true)?;
         let mut hand_tracks: [Option<ShotHandTrack>; 5] = [None; 5];
@@ -306,7 +301,16 @@ impl SimulationEngine {
                             .clocks
                             .shot_clock_airball_defense_control_continues
                     {
+                        self.state.deferred_def_3s_violation = None;
                         self.trigger_shot_clock_violation();
+                        return Ok(());
+                    }
+                    if let Some((defender, _)) = self.state.deferred_def_3s_violation.take() {
+                        self.open_defensive_three_seconds(
+                            shooter_side,
+                            defender,
+                            Some(sctx.shooter_roster_idx),
+                        );
                         return Ok(());
                     }
                     self.state.ball.ball_state = BallState::Loose;
@@ -327,10 +331,15 @@ impl SimulationEngine {
                     });
                     self.state.game_phase = GamePhase::ReboundScramble;
                     self.state.scramble_ticks = 0;
+                    self.interrupt_harnesses_on_world_event(
+                        crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+                            | crate::engine::l3_cognition::harness::abort_flags::SHOT_RELEASED,
+                    );
                     return Ok(());
                 }
                 FlightTouchOutcome::Goaltending
                 | FlightTouchOutcome::BasketInterferenceDefenseScore { .. } => {
+                    self.state.deferred_def_3s_violation = None;
                     let rule_code = if matches!(ft, FlightTouchOutcome::Goaltending) {
                         RuleCode::VIO_GOALTEND
                     } else {
@@ -452,7 +461,16 @@ impl SimulationEngine {
                         sctx.rim_touched,
                         true,
                     ) {
+                        self.state.deferred_def_3s_violation = None;
                         self.trigger_shot_clock_violation();
+                        return Ok(());
+                    }
+                    if let Some((defender, _)) = self.state.deferred_def_3s_violation.take() {
+                        self.open_defensive_three_seconds(
+                            shooter_side,
+                            defender,
+                            Some(sctx.shooter_roster_idx),
+                        );
                         return Ok(());
                     }
                     self.state.ball.ball_state = BallState::Held;
@@ -582,6 +600,7 @@ impl SimulationEngine {
                     official_not_reasonably_certain: false,
                 });
                 if let Some(df) = sctx.deferred_foul_call {
+                    self.state.deferred_def_3s_violation = None;
                     let mut call = df.call;
                     call.basket_made_on_play = false;
                     call.ft_count = sctx.shot_value;
@@ -593,6 +612,7 @@ impl SimulationEngine {
                     return Ok(());
                 }
                 if combined_gc_exp || self.state.game_clock_rem_10us == 0 {
+                    self.state.deferred_def_3s_violation = None;
                     self.handle_period_expiration();
                     return Ok(());
                 }
@@ -602,7 +622,16 @@ impl SimulationEngine {
                     sctx.rim_touched,
                     false,
                 ) {
+                    self.state.deferred_def_3s_violation = None;
                     self.trigger_shot_clock_violation();
+                    return Ok(());
+                }
+                if let Some((defender, _)) = self.state.deferred_def_3s_violation.take() {
+                    self.open_defensive_three_seconds(
+                        shooter_side,
+                        defender,
+                        Some(sctx.shooter_roster_idx),
+                    );
                     return Ok(());
                 }
                 self.trigger_oob_violation(bx, by, Some(shooter_slot), shooter_side, false, true);
@@ -610,6 +639,8 @@ impl SimulationEngine {
             }
 
             self.state.ball.shot_ctx = Some(sctx);
+            // 投篮飞行期持续推进三秒区计时器，使 rules_commit.rs 的投篮飞行期防守 3 秒延后吹罚真正可达
+            self.check_paint_clocks(shooter_side);
             return Ok(());
         }
 
@@ -752,28 +783,16 @@ impl SimulationEngine {
             return Ok(());
         }
 
-        if made {
-            self.state.deferred_def_3s_violation = None;
-        } else if let Some((defender, _)) = self.state.deferred_def_3s_violation.take() {
-            self.open_defensive_three_seconds(
-                shooter_side,
-                defender,
-                Some(sctx.shooter_roster_idx),
-            );
-            return Ok(());
-        }
-
         // Priority 2: Period expired
         if combined_gc_exp || self.state.game_clock_rem_10us == 0 {
-            if made {
-                self.state.deferred_def_3s_violation = None;
-            }
+            self.state.deferred_def_3s_violation = None;
             self.handle_period_expiration();
             return Ok(());
         }
 
-        // Priority 3: Normal make -> InboundSetup, Miss -> ReboundScramble
+        // Priority 3: Normal make -> InboundSetup, Miss -> shot_clock_violation -> deferred_def_3s -> ReboundScramble
         if made {
+            self.state.deferred_def_3s_violation = None;
             let opp = shooter_side.opponent();
             let stop_last_sec = if self.state.quarter >= 4 {
                 self.ruleset.clocks.stop_on_made_final_ot_sec
@@ -839,7 +858,30 @@ impl SimulationEngine {
             return Ok(());
         }
 
-        // Missed shot -> check if shot clock expired during NoScoreNoRim flight
+        // Missed shot -> resolve violations BEFORE mutating shot_clock_ds / scramble_origin
+        // FIBA Art. 29.1.2 allows the miss to continue only if the opponents gain
+        // immediate, clear control; ReboundScramble enforces that by rejecting an
+        // offensive recovery or a non-controlling tip when the clock is already zero.
+        // NBA Rule 7 §II requires ring contact for any legal attempt on both misses/makes.
+        if !sctx.rim_touched
+            && shot_clock_expired_during_flight
+            && !self
+                .ruleset
+                .clocks
+                .shot_clock_airball_defense_control_continues
+        {
+            self.state.deferred_def_3s_violation = None;
+            self.trigger_shot_clock_violation();
+            return Ok(());
+        }
+        if let Some((defender, _)) = self.state.deferred_def_3s_violation.take() {
+            self.open_defensive_three_seconds(
+                shooter_side,
+                defender,
+                Some(sctx.shooter_roster_idx),
+            );
+            return Ok(());
+        }
         if sctx.rim_touched {
             self.state.scramble_origin = Some(ScrambleOrigin::FromRimContact {
                 prior_offense: shooter_side,
@@ -851,23 +893,14 @@ impl SimulationEngine {
             self.state.scramble_origin = Some(ScrambleOrigin::FromNoRimMissOrBlock {
                 prior_offense: shooter_side,
             });
-            // FIBA Art. 29.1.2 allows the miss to continue only if the opponents gain
-            // immediate, clear control; ReboundScramble enforces that by rejecting an
-            // offensive recovery or a non-controlling tip when the clock is already zero.
-            // NBA Rule 7 §II requires ring contact for any legal attempt on both misses/makes.
-            if shot_clock_expired_during_flight
-                && !self
-                    .ruleset
-                    .clocks
-                    .shot_clock_airball_defense_control_continues
-            {
-                self.trigger_shot_clock_violation();
-                return Ok(());
-            }
         }
         self.state.game_phase = GamePhase::ReboundScramble;
         self.state.scramble_ticks = 0;
         self.state.ball.ball_state = BallState::Loose;
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED
+                | crate::engine::l3_cognition::harness::abort_flags::SHOT_RELEASED,
+        );
         Ok(())
     }
 }
