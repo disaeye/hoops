@@ -225,7 +225,7 @@ fn switch_after_net_drop_preserves_the_pair() {
 
     // The next naturally reached award for this team must use the now-bound policy.
     let mut subsequent = VecSimSink::default();
-    for _ in 0..6000 {
+    for _ in 0..12000 {
         if engine.state.game_phase == GamePhase::InboundSetup
             && engine
                 .state

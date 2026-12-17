@@ -25,6 +25,35 @@ pub mod abort_flags {
     pub const ALL_LIVE_EVENTS: u16 = 0x01FF;
 }
 
+/// 场上公开可见的极简协同身体语言信号（仅在视野锥内刷新，视野外随 `staleness_ticks` 衰减清零）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PublicCue {
+    #[default]
+    None = 0,
+    /// 持球人招手呼唤有球掩护
+    CallScreen = 1,
+    /// 空位切入者/顺下者/射手举手要球
+    CallForBall = 2,
+    /// 持球人压低重心突破冲击篮筐
+    AttackRim = 3,
+    /// 掩护人拆出顺下/假掩护切向篮筐
+    SlipOrRoll = 4,
+}
+
+impl PublicCue {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CallScreen,
+            2 => Self::CallForBall,
+            3 => Self::AttackRim,
+            4 => Self::SlipOrRoll,
+            _ => Self::None,
+        }
+    }
+}
+
 /// 单个场上槽位的感知信念（公开物理观测 + 视野新鲜度）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeliefSlot {
@@ -39,6 +68,10 @@ pub struct BeliefSlot {
     pub dribble_gathered: bool,
     /// 公开可见的动作提示码（对应 `PlayerActionState as u8`）。
     pub action_cue: u8,
+    /// 公开可见的极简协同身体语言信号（对应 `PublicCue as u8`，仅视野内刷新、视野外衰减清零）。
+    pub signal_cue: u8,
+    /// 公开协同信号指向的目标槽位（`0..10`；无特定目标时为 `0xFF`）。
+    pub signal_target_slot: u8,
 }
 
 impl Default for BeliefSlot {
@@ -53,6 +86,8 @@ impl Default for BeliefSlot {
             has_ball: false,
             dribble_gathered: false,
             action_cue: 0,
+            signal_cue: PublicCue::None as u8,
+            signal_target_slot: 0xFF,
         }
     }
 }
@@ -459,6 +494,8 @@ fn write_belief_slot(s: &BeliefSlot, out: &mut Vec<u8>) {
         | (u8::from(s.dribble_gathered) << 3);
     flags.write_canonical_le(out);
     s.action_cue.write_canonical_le(out);
+    s.signal_cue.write_canonical_le(out);
+    s.signal_target_slot.write_canonical_le(out);
 }
 
 fn read_belief_slot(r: &mut CanonicalReader<'_>) -> Result<BeliefSlot, DecodeError> {
@@ -468,6 +505,8 @@ fn read_belief_slot(r: &mut CanonicalReader<'_>) -> Result<BeliefSlot, DecodeErr
     let staleness_ticks = u16::read_canonical_le(r)?;
     let flags = u8::read_canonical_le(r)?;
     let action_cue = u8::read_canonical_le(r)?;
+    let signal_cue = u8::read_canonical_le(r)?;
+    let signal_target_slot = u8::read_canonical_le(r)?;
     Ok(BeliefSlot {
         pos_xy,
         vel_xy,
@@ -478,6 +517,8 @@ fn read_belief_slot(r: &mut CanonicalReader<'_>) -> Result<BeliefSlot, DecodeErr
         has_ball: (flags & 4) != 0,
         dribble_gathered: (flags & 8) != 0,
         action_cue,
+        signal_cue,
+        signal_target_slot,
     })
 }
 
@@ -746,4 +787,67 @@ pub(crate) fn read_coi1_tlv_opt(
     }
     sub.ensure_eof()?;
     Ok(Some(intents))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_cue_from_u8_roundtrips_and_defaults_to_none() {
+        assert_eq!(PublicCue::from_u8(0), PublicCue::None);
+        assert_eq!(PublicCue::from_u8(1), PublicCue::CallScreen);
+        assert_eq!(PublicCue::from_u8(2), PublicCue::CallForBall);
+        assert_eq!(PublicCue::from_u8(3), PublicCue::AttackRim);
+        assert_eq!(PublicCue::from_u8(4), PublicCue::SlipOrRoll);
+        assert_eq!(PublicCue::from_u8(5), PublicCue::None);
+        assert_eq!(PublicCue::from_u8(0xFF), PublicCue::None);
+    }
+
+    #[test]
+    fn plh1_tlv_roundtrip_preserves_signal_cue_and_target_slot() {
+        let mut harnesses = [PlayerHarness::default(); 10];
+        harnesses[0].roster_idx = 3;
+        harnesses[0].belief.actors[2] = BeliefSlot {
+            pos_xy: [6.5, -2.25],
+            vel_xy: [1.5, 0.75],
+            facing_rad: 0.42,
+            staleness_ticks: 2,
+            visible: true,
+            active: true,
+            has_ball: true,
+            dribble_gathered: true,
+            action_cue: PlayerActionState::Dribble as u8,
+            signal_cue: PublicCue::CallScreen as u8,
+            signal_target_slot: 4,
+        };
+        harnesses[5].belief.actors[1] = BeliefSlot {
+            pos_xy: [10.0, 1.0],
+            vel_xy: [4.0, -0.5],
+            facing_rad: -0.2,
+            staleness_ticks: 1,
+            visible: true,
+            active: true,
+            has_ball: false,
+            dribble_gathered: false,
+            action_cue: PlayerActionState::Sprint as u8,
+            signal_cue: PublicCue::SlipOrRoll as u8,
+            signal_target_slot: 0xFF,
+        };
+
+        let mut buf = Vec::new();
+        write_plh1_tlv(&harnesses, &mut buf);
+        assert_eq!(&buf[..4], PLAYER_HARNESS_TAG);
+
+        let mut reader = CanonicalReader::new(&buf);
+        let decoded = read_plh1_tlv_opt(&mut reader)
+            .expect("decode plh1")
+            .expect("present plh1");
+        reader.ensure_eof().expect("eof");
+        assert_eq!(decoded, harnesses);
+        assert_eq!(decoded[0].belief.actors[2].signal_cue, PublicCue::CallScreen as u8);
+        assert_eq!(decoded[0].belief.actors[2].signal_target_slot, 4);
+        assert_eq!(decoded[5].belief.actors[1].signal_cue, PublicCue::SlipOrRoll as u8);
+        assert_eq!(decoded[5].belief.actors[1].signal_target_slot, 0xFF);
+    }
 }

@@ -13,7 +13,7 @@ use crate::engine::SimulationEngine;
 
 pub use harness::{
     abort_flags, ActiveIntent, BallBelief, BeliefSlot, GameMemory, IntentKind, MotorCommand,
-    PlayerHarness, SpeedMode, WorldBelief, PLAYER_HARNESS_TAG,
+    PlayerHarness, PublicCue, SpeedMode, WorldBelief, PLAYER_HARNESS_TAG,
 };
 
 impl SimulationEngine {

@@ -5,9 +5,9 @@
 //! - 仅从公开可见的场上物理位置、速度、朝向、动作态与球体状态更新个体 `WorldBelief`。
 //! - 视野锥内刷新真值（`staleness_ticks = 0`）；视野锥外按速度外推并递增 `staleness_ticks`。
 
-use crate::engine::l3_cognition::harness::{BallBelief, BeliefSlot};
+use crate::engine::l3_cognition::harness::{BallBelief, BeliefSlot, IntentKind, PublicCue};
 use crate::engine::SimulationEngine;
-use crate::enums::{BallState, DribbleStatus, PlayerActionState, ROSTER_IDX_NONE};
+use crate::enums::{BallState, CommandSide, DribbleStatus, PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
 
 const DT_S: f64 = 0.1;
@@ -26,6 +26,105 @@ pub(super) fn wrap_angle(mut a: f64) -> f64 {
     a
 }
 
+/// 从公开可见的场上物理/动作表现投影单个球员的极简协同身体语言信号 `(signal_cue, signal_target_slot)`。
+///
+/// 仅在 `perception.rs`（世界到感官的投影层）调用，且严格只在观察者视野锥 `visible == true` 时刷新进入 `BeliefSlot`。
+pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize) -> (u8, u8) {
+    if actor_slot >= 10 {
+        return (PublicCue::None as u8, 0xFF);
+    }
+    let team_idx = actor_slot / 5;
+    let pos = actor_slot % 5;
+    let roster = engine.state.team_states[team_idx].active_lineup_slots[pos];
+    if roster == ROSTER_IDX_NONE {
+        return (PublicCue::None as u8, 0xFF);
+    }
+    let off_idx = match engine.state.possession_side {
+        Some(CommandSide::Home) => 0,
+        Some(CommandSide::Away) => 1,
+        _ => return (PublicCue::None as u8, 0xFF),
+    };
+    if team_idx != off_idx {
+        return (PublicCue::None as u8, 0xFF);
+    }
+
+    let h = &engine.player_harnesses[actor_slot];
+    let p = &engine.state.players[usize::from(roster)];
+    let has_ball = engine.state.ball.owner_slot == Some(actor_slot as u8);
+
+    if has_ball {
+        if h.intent.kind == IntentKind::CallScreen {
+            let tgt = if h.intent.target_slot < 10
+                && usize::from(h.intent.target_slot) / 5 == team_idx
+                && usize::from(h.intent.target_slot) != actor_slot
+                && engine.state.team_states[team_idx].active_lineup_slots
+                    [usize::from(h.intent.target_slot) % 5]
+                    != ROSTER_IDX_NONE
+            {
+                h.intent.target_slot
+            } else {
+                0xFF
+            };
+            return (PublicCue::CallScreen as u8, tgt);
+        }
+        if h.intent.kind == IntentKind::Drive || p.action_state == PlayerActionState::Drive {
+            return (PublicCue::AttackRim as u8, 0xFF);
+        }
+        return (PublicCue::None as u8, 0xFF);
+    }
+
+    let attack_dir = crate::rules::attack_direction(engine.state.quarter, team_idx);
+    let rim_xy = engine.geom.rim_xy(attack_dir);
+
+    if h.intent.kind == IntentKind::Cut {
+        // 掩护后顺下/拆出（target_slot == 0xFF 或掩护接触余温期内冲筐）-> SlipOrRoll；常规空切要球 -> CallForBall
+        let to_rim_x = rim_xy.0 - p.x_m;
+        let to_rim_y = rim_xy.1 - p.y_m;
+        let d_rim = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+        let vel_to_rim = (p.vx_m_s * to_rim_x + p.vy_m_s * to_rim_y) / d_rim;
+        if h.intent.target_slot == 0xFF
+            || (engine.state.play_screen_contact_ds[team_idx] > 0 && vel_to_rim > 1.0)
+        {
+            return (PublicCue::SlipOrRoll as u8, 0xFF);
+        }
+        return (PublicCue::CallForBall as u8, 0xFF);
+    }
+
+    // 静止站位空位三分射手举手要球（公开身体姿态：前场三分射程内、低速站稳、具备外线投射能力、周边无紧贴防守人）
+    let speed = libm::hypot(p.vx_m_s, p.vy_m_s);
+    if matches!(h.intent.kind, IntentKind::HoldSpace | IntentKind::PopOut)
+        && speed < 1.2
+        && engine.geom.is_in_frontcourt_three_range(
+            p.x_m,
+            p.y_m,
+            attack_dir,
+            engine.geom.three_arc_radius_m + 1.25,
+        )
+    {
+        let snap = &engine.teams[team_idx].players[usize::from(roster) % 15];
+        if snap.attributes[AttrIdx::ThreePoint] >= 66 {
+            let def_idx = 1 - team_idx;
+            let mut min_def_d = f64::INFINITY;
+            for d_pos in 0..5 {
+                let dr = engine.state.team_states[def_idx].active_lineup_slots[d_pos];
+                if dr == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let dp = &engine.state.players[usize::from(dr)];
+                let d = libm::hypot(dp.x_m - p.x_m, dp.y_m - p.y_m);
+                if d < min_def_d {
+                    min_def_d = d;
+                }
+            }
+            if min_def_d > 1.95 {
+                return (PublicCue::CallForBall as u8, 0xFF);
+            }
+        }
+    }
+
+    (PublicCue::None as u8, 0xFF)
+}
+
 impl SimulationEngine {
     /// 每个 live tick 更新全部 10 名场上球员的 `WorldBelief` 与公开可见的 `GameMemory`。
     /// 全程固定槽位顺序 `0..10`，0 堆分配、完全确定性。
@@ -41,6 +140,8 @@ impl SimulationEngine {
         let mut pub_action = [0u8; 10];
         let mut pub_fouls = [0u8; 10];
         let mut pub_gathered = [false; 10];
+        let mut pub_signal_cue = [PublicCue::None as u8; 10];
+        let mut pub_signal_target = [0xFFu8; 10];
         let owner_slot_u8 = self.state.ball.owner_slot.unwrap_or(0xFF);
 
         for team_idx in 0..2 {
@@ -56,6 +157,9 @@ impl SimulationEngine {
                     pub_action[slot] = p.action_state as u8;
                     pub_fouls[slot] = p.personal_fouls;
                     pub_gathered[slot] = p.footwork.dribble_status == DribbleStatus::Gathered;
+                    let (cue, cue_tgt) = public_cue_for_actor(self, slot);
+                    pub_signal_cue[slot] = cue;
+                    pub_signal_target[slot] = cue_tgt;
                 }
             }
         }
@@ -125,6 +229,8 @@ impl SimulationEngine {
                 if pub_roster[target] == ROSTER_IDX_NONE {
                     harness.belief.actors[target].active = false;
                     harness.belief.actors[target].visible = false;
+                    harness.belief.actors[target].signal_cue = PublicCue::None as u8;
+                    harness.belief.actors[target].signal_target_slot = 0xFF;
                     continue;
                 }
                 if target == slot {
@@ -139,6 +245,8 @@ impl SimulationEngine {
                         has_ball: owner_slot_u8 == target as u8,
                         dribble_gathered: pub_gathered[target],
                         action_cue: pub_action[target],
+                        signal_cue: pub_signal_cue[target],
+                        signal_target_slot: pub_signal_target[target],
                     };
                     continue;
                 }
@@ -187,6 +295,17 @@ impl SimulationEngine {
                         has_ball: owner_slot_u8 == target as u8,
                         dribble_gathered: pub_gathered[target],
                         action_cue: pub_action[target],
+                        // 公开协同身体语言信号严格仅在视野锥内刷新，视野外即使首拍也不偷读
+                        signal_cue: if in_vision {
+                            pub_signal_cue[target]
+                        } else {
+                            PublicCue::None as u8
+                        },
+                        signal_target_slot: if in_vision {
+                            pub_signal_target[target]
+                        } else {
+                            0xFF
+                        },
                     };
                 } else {
                     // 视野外：按速度外推，并递增 staleness_ticks
@@ -207,6 +326,11 @@ impl SimulationEngine {
                         prev.has_ball = false;
                     } else {
                         prev.has_ball = prev.has_ball && prev.staleness_ticks <= 2;
+                    }
+                    // 视野外公开身体语言手势在 0.4s（4 拍）后自然衰减清零，避免过期手势残留
+                    if prev.staleness_ticks >= 4 {
+                        prev.signal_cue = PublicCue::None as u8;
+                        prev.signal_target_slot = 0xFF;
                     }
                 }
             }
@@ -397,5 +521,136 @@ impl SimulationEngine {
                 h.intent.commit_ticks = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_ir::RuleSet;
+    use crate::engine::l3_cognition::harness::ActiveIntent;
+    use crate::enums::GamePhase;
+    use crate::model::NullSimSink;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine
+    }
+
+    #[test]
+    fn public_cue_refreshes_in_fov_and_decays_after_4_stale_ticks_out_of_fov() {
+        let mut engine = make_live_engine(42);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Place ball handler (slot 0) at (5.0, 0.0) calling for screen from slot 4.
+        // Place observer teammate (slot 4) at (9.0, 0.0) facing directly toward slot 0 (PI rad).
+        // Move all other players out of the line of sight so there is no occlusion.
+        let coords_h = [
+            (5.0, 0.0, 0.0),
+            (6.0, 5.5, 0.0),
+            (6.0, -5.5, 0.0),
+            (11.0, 5.0, 0.0),
+            (9.0, 0.0, core::f64::consts::PI),
+        ];
+        for (i, &(x, y, f)) in coords_h.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.facing_rad = f;
+        }
+        for (i, &r) in a.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(r)];
+            p.x_m = 12.0;
+            p.y_m = -5.5 + (i as f64) * 2.5;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.facing_rad = core::f64::consts::PI;
+        }
+
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [5.0, 0.0, 1.0];
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::CallScreen,
+            target_slot: 4,
+            ..ActiveIntent::default()
+        };
+
+        // Tick 1: slot 4 faces slot 0 -> in FOV -> signal_cue & signal_target_slot refreshed.
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let b_in = engine.player_harnesses[4].belief.actors[0];
+        assert!(b_in.visible, "handler must be visible when observer faces them");
+        assert_eq!(b_in.signal_cue, PublicCue::CallScreen as u8);
+        assert_eq!(b_in.signal_target_slot, 4);
+        assert_eq!(b_in.staleness_ticks, 0);
+
+        // Turn observer (slot 4) 180 degrees away (facing 0.0 rad, away from slot 0 at x=5.0).
+        engine.state.players[usize::from(h[4])].facing_rad = 0.0;
+
+        // Ticks 2, 3, 4 -> staleness_ticks = 1, 2, 3 (< 4): cue still retained briefly.
+        for t in 2..=4u32 {
+            engine.state.sim_tick = t;
+            engine.update_all_player_beliefs();
+            let b = engine.player_harnesses[4].belief.actors[0];
+            assert!(!b.visible, "handler must be out of FOV when observer turns away");
+            assert_eq!(b.staleness_ticks, (t - 1) as u16);
+            assert_eq!(b.signal_cue, PublicCue::CallScreen as u8);
+            assert_eq!(b.signal_target_slot, 4);
+        }
+
+        // Tick 5 -> staleness_ticks = 4 (0.4s): cue must decay/clear to None / 0xFF.
+        engine.state.sim_tick = 5;
+        engine.update_all_player_beliefs();
+        let b_decayed = engine.player_harnesses[4].belief.actors[0];
+        assert!(!b_decayed.visible);
+        assert_eq!(b_decayed.staleness_ticks, 4);
+        assert_eq!(b_decayed.signal_cue, PublicCue::None as u8);
+        assert_eq!(b_decayed.signal_target_slot, 0xFF);
+    }
+
+    #[test]
+    fn public_cue_not_leaked_on_fresh_belief_when_outside_fov() {
+        let mut engine = make_live_engine(43);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Observer (slot 4) starts facing AWAY (0.0 rad) from handler (slot 0 at x=5.0).
+        engine.state.players[usize::from(h[0])].x_m = 5.0;
+        engine.state.players[usize::from(h[0])].y_m = 0.0;
+        engine.state.players[usize::from(h[4])].x_m = 9.0;
+        engine.state.players[usize::from(h[4])].y_m = 0.0;
+        engine.state.players[usize::from(h[4])].facing_rad = 0.0;
+        for &r in &a {
+            engine.state.players[usize::from(r)].x_m = 12.0;
+            engine.state.players[usize::from(r)].y_m = 5.0;
+        }
+        engine.state.ball.owner_slot = Some(0);
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::CallScreen,
+            target_slot: 4,
+            ..ActiveIntent::default()
+        };
+        engine.player_harnesses[4].belief.last_update_tick = 0;
+
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let b = engine.player_harnesses[4].belief.actors[0];
+        assert!(!b.visible);
+        assert_eq!(b.signal_cue, PublicCue::None as u8);
+        assert_eq!(b.signal_target_slot, 0xFF);
     }
 }

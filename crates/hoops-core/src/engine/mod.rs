@@ -46,7 +46,7 @@ pub use crate::intent_state::SwitchIsoState;
 pub use ingress::{AcceptedSliceInput, SliceIngress, SliceIngressError, SliceInput};
 pub use l3_cognition::{
     ActiveIntent, BallBelief, BeliefSlot, GameMemory, IntentKind, MotorCommand, PlayerHarness,
-    SpeedMode, WorldBelief,
+    PublicCue, SpeedMode, WorldBelief,
 };
 pub use l4_coach::coach_intent::{CoachIntent, DefensePlaybooks};
 pub use policy_control::{PendingPolicySwitchSnapshot, PolicyControlSnapshot};

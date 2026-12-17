@@ -773,15 +773,31 @@ impl SimulationEngine {
             let rp = &self.state.players[usize::from(target_r)];
             (rp.x_m, rp.y_m, rp.vx_m_s, rp.vy_m_s)
         };
-        let raw_dist = libm::hypot(rx - px, ry - py).max(0.5);
-        let est_flight_s = (raw_dist / 15.5).clamp(0.12, 0.85);
-        let Some(validated_lead) = feasibility::validate_pass_landing(
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let passer_snap = &self.teams[off_idx].players[usize::from(passer_r) % 15];
+        let pass_skill = (0.65 * f64::from(passer_snap.attributes[AttrIdx::PassAccuracy])
+            + 0.35 * f64::from(passer_snap.attributes[AttrIdx::Strength]))
+            / 99.0;
+        let speed_mult = 0.88 + 0.24 * pass_skill;
+        let pass_speed_mps = 14.0 * speed_mult;
+        let target_cue = self.player_harnesses[usize::from(passer_slot_u8)]
+            .belief
+            .actors[usize::from(target_slot_u8)]
+            .signal_cue;
+        let lead_factor = crate::engine::l3_cognition::affordance::pass_lead_factor(
+            [rx, ry],
+            [rvx, rvy],
+            rim_xy,
+            target_cue,
+        );
+        let Some(validated_lead) = feasibility::solve_intercept_xy(
             &self.geom,
             [px, py],
             [rx, ry],
             [rvx, rvy],
-            est_flight_s,
-            0.55,
+            pass_speed_mps,
+            lead_factor,
         ) else {
             // Receiver is out of bounds or sprinting OOB: abort pass and re-evaluate.
             let h = &mut self.player_harnesses[usize::from(passer_slot_u8)];
@@ -792,8 +808,6 @@ impl SimulationEngine {
         let _ = lead_xy;
         let lead_xy = validated_lead;
         let dist = libm::hypot(lead_xy[0] - px, lead_xy[1] - py).max(0.5);
-        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
-        let rim_xy = self.geom.rim_xy(attack_dir);
         let target_rim_dist_m = libm::hypot(lead_xy[0] - rim_xy.0, lead_xy[1] - rim_xy.1);
         let passer_rim_dist_m = libm::hypot(px - rim_xy.0, py - rim_xy.1);
 
@@ -833,11 +847,6 @@ impl SimulationEngine {
 
         let start_pos_m = [px, py, 1.35];
         let target_pos_m = [lead_xy[0], lead_xy[1], 1.30];
-        let passer_snap = &self.teams[off_idx].players[usize::from(passer_r) % 15];
-        let pass_skill = (0.65 * f64::from(passer_snap.attributes[AttrIdx::PassAccuracy])
-            + 0.35 * f64::from(passer_snap.attributes[AttrIdx::Strength]))
-            / 99.0;
-        let speed_mult = 0.88 + 0.24 * pass_skill;
         let flight_ticks = if pass_kind == crate::physics::pass::LOB {
             crate::physics::pass::lob_flight_ticks(start_pos_m, target_pos_m)
         } else {

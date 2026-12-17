@@ -4,7 +4,39 @@
 //! - 只读自身 `PlayerHarness.belief`、`PlayerHarness.memory`、公开球员静态能力与**己方** `CoachIntent`。
 //! - 绝不读取对手私有防守方案、对手 `CoachIntent`、或他人的内部 `ActiveIntent`。
 
-use crate::engine::l3_cognition::harness::{abort_flags, IntentKind};
+use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
+
+/// 根据接球人速度、切向篮筐分量与公开协同手势，计算物理拦截提前量系数（0-alloc、确定性）。
+/// - 静止定点射手（speed < 1.0 m/s）：返回 `0.0`（零过冲，直入投篮口袋）。
+/// - 顺下/空切冲筐（`SlipOrRoll` / `CallForBall` / 高速冲筐）：返回 `0.75..=0.82`（行进间喂球）。
+/// - 常规横移落位：返回 `0.55`。
+#[inline]
+pub(in crate::engine::l3_cognition) fn pass_lead_factor(
+    receiver_xy: [f64; 2],
+    receiver_vel: [f64; 2],
+    rim_xy: (f64, f64),
+    signal_cue: u8,
+) -> f64 {
+    let speed = libm::hypot(receiver_vel[0], receiver_vel[1]);
+    if speed < 1.0 {
+        return 0.0;
+    }
+    let to_rim_x = rim_xy.0 - receiver_xy[0];
+    let to_rim_y = rim_xy.1 - receiver_xy[1];
+    let d_rim = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+    let vel_to_rim = (receiver_vel[0] * to_rim_x + receiver_vel[1] * to_rim_y) / d_rim;
+    let cue = PublicCue::from_u8(signal_cue);
+    if cue == PublicCue::SlipOrRoll
+        || (cue == PublicCue::CallForBall && vel_to_rim > 1.5)
+        || vel_to_rim > 2.4
+    {
+        0.82
+    } else if cue == PublicCue::CallForBall || vel_to_rim > 1.2 {
+        0.75
+    } else {
+        0.55
+    }
+}
 use crate::engine::l3_cognition::perception::wrap_angle;
 use crate::engine::l1_physics::feasibility;
 use crate::engine::SimulationEngine;
@@ -565,7 +597,11 @@ impl SimulationEngine {
             });
         }
 
-        // 3. Pass 机会：遍历己方队友（基于 WorldBelief，考虑传球走廊截断风险与接球后投篮/切入收益）
+        // 3. Pass 机会：遍历己方队友（基于 WorldBelief，使用物理拦截求解器 + 公开要球/顺下手势评估）
+        let pass_skill_f64 = (0.65 * f64::from(snap.attributes[AttrIdx::PassAccuracy])
+            + 0.35 * f64::from(snap.attributes[AttrIdx::Strength]))
+            / 99.0;
+        let pass_speed_mps = 14.0 * (0.88 + 0.24 * pass_skill_f64);
         let mut best_passes: [Option<Affordance>; 2] = [None, None];
         for t_pos in 0..5 {
             let t_slot = off_idx * 5 + t_pos;
@@ -578,16 +614,15 @@ impl SimulationEngine {
                 continue;
             }
             let t_snap = &self.teams[off_idx].players[usize::from(tr) % 15];
-            // 物理可行性传球落点校验（依距离缩放飞行时间并在边线/底线前平滑回缩；出界则跳过）
-            let raw_pass_dist = libm::hypot(ts.pos_xy[0] - my_xy[0], ts.pos_xy[1] - my_xy[1]);
-            let est_flight_s = (raw_pass_dist / 15.5).clamp(0.12, 0.85);
-            let Some(lead_xy) = feasibility::validate_pass_landing(
+            // 物理拦截提前量求解（静止定点射手零过冲；空切/顺下行进间喂球；出界则平滑回缩或跳过）
+            let lead_factor = pass_lead_factor(ts.pos_xy, ts.vel_xy, rim_xy, ts.signal_cue);
+            let Some(lead_xy) = feasibility::solve_intercept_xy(
                 &self.geom,
                 my_xy,
                 ts.pos_xy,
                 ts.vel_xy,
-                est_flight_s,
-                0.55,
+                pass_speed_mps,
+                lead_factor,
             ) else {
                 continue;
             };
@@ -675,6 +710,24 @@ impl SimulationEngine {
             } else {
                 0.0
             };
+            let ts_cue = PublicCue::from_u8(ts.signal_cue);
+            let t_now_dist_rim = libm::hypot(rim_xy.0 - ts.pos_xy[0], rim_xy.1 - ts.pos_xy[1]);
+            let diving_into_open_paint = t_dist_rim + 0.25 < t_now_dist_rim
+                && t_dist_rim < 3.4
+                && expected_catch_def_d > 1.30;
+            let cue_stride_bonus = if ts_cue == PublicCue::SlipOrRoll
+                && t_dist_rim < 3.5
+                && expected_catch_def_d > 1.30
+            {
+                0.12_f32
+            } else if ts_cue == PublicCue::CallForBall
+                && (diving_into_open_paint
+                    || (t_is_three && t_dist_rim <= pass_three_max && expected_catch_def_d > 1.85))
+            {
+                0.08_f32
+            } else {
+                0.0
+            };
             let cutter_or_open_bonus = if t_dist_rim < 3.0 && expected_catch_def_d > 1.35 {
                 0.18_f32
             } else if t_is_three
@@ -685,7 +738,7 @@ impl SimulationEngine {
                 0.08_f32
             } else {
                 0.0
-            };
+            } + cue_stride_bonus;
             let t_shoot_ev = (raw_t_ev * discount + cutter_or_open_bonus - recent_return_pen - hot_potato_pen).max(0.05);
             // 若持球人突入禁区吸引护框协防，分球给空位外线射手（突分）收益提高，同时保留单打空篮强起终结
             let kickout_bonus = if dist_rim < 4.5 && rim_protectors >= 2 && t_is_three && target_nearest_def > 1.45 {
@@ -1049,7 +1102,8 @@ impl SimulationEngine {
             belief.ball.pos_xy
         };
         let handler_is_driving = has_handler
-            && belief.actors[handler_slot].action_cue == PlayerActionState::Drive as u8;
+            && (belief.actors[handler_slot].action_cue == PlayerActionState::Drive as u8
+                || belief.actors[handler_slot].signal_cue == PublicCue::AttackRim as u8);
 
         let mut my_def_d = 99.0_f64;
         let mut my_def_slot = 0xFF_u8;
@@ -1246,6 +1300,14 @@ impl SimulationEngine {
                     | abort_flags::ARRIVED_TARGET,
             });
         } else if has_handler && (!handler_is_driving || h_dist_rim > 7.8) {
+            // 仅从自身 FOV 有限 WorldBelief 读取持球人公开掩护手势（视野外不泄漏）
+            let handler_belief = &belief.actors[handler_slot];
+            let handler_calling_screen =
+                handler_belief.signal_cue == PublicCue::CallScreen as u8;
+            let called_me_for_screen =
+                handler_calling_screen && handler_belief.signal_target_slot == slot as u8;
+            let observer_in_frontcourt = my_xy[0] * attack_dir > 0.0;
+
             // 纯身体与能力属性评估掩护资格与竞争（彻底废除位置编号特判）
             let screener_quality = |s: &crate::config_ir::CompiledPlayerSnapshot| -> f32 {
                 let h_term = ((s.physical.height_cm as f32 - 190.0) / 30.0).clamp(0.0, 1.0);
@@ -1256,7 +1318,12 @@ impl SimulationEngine {
             let my_scr_q = screener_quality(snap);
             let is_good_screener = my_scr_q >= 0.44 || height_cm >= 201.0 || str_attr >= 0.72;
             let my_eta = dist_to_handler / (4.5 + f64::from(speed_attr) * 3.5);
-            // 检查是否已有队友正在设掩护，或有具备掩护能力的队友到达持球人时间更短
+            let max_screen_dist = if handler_calling_screen && observer_in_frontcourt {
+                8.8
+            } else {
+                7.8
+            };
+            // 去中心化去重：若已有可见队友正在设掩护、正紧贴持球人上提掩护，或更优掩护人到达更快，则抑制重复第二掩护人
             let another_screener = (0..5).any(|p| {
                 let s = off_idx * 5 + p;
                 if s == slot || s == handler_slot || !belief.actors[s].active {
@@ -1264,6 +1331,28 @@ impl SimulationEngine {
                 }
                 let ts = &belief.actors[s];
                 if ts.action_cue == PlayerActionState::SetScreen as u8 {
+                    return true;
+                }
+                let td_h = libm::hypot(ts.pos_xy[0] - handler_xy[0], ts.pos_xy[1] - handler_xy[1]);
+                let approach_v = if td_h > 0.25 {
+                    ((handler_xy[0] - ts.pos_xy[0]) * ts.vel_xy[0]
+                        + (handler_xy[1] - ts.pos_xy[1]) * ts.vel_xy[1])
+                        / td_h
+                } else {
+                    0.0
+                };
+                if td_h < 2.6 && approach_v > 1.2 && td_h + 0.4 < dist_to_handler {
+                    return true;
+                }
+                // 若持球人明确点名自己设掩护，不被其他未设掩护的队友仅凭轻微距离优势压制
+                if called_me_for_screen {
+                    return false;
+                }
+                // 若持球人明确点名了另一名可见且在合理距离内的队友，优先让被点名者上提设掩护
+                if handler_calling_screen
+                    && handler_belief.signal_target_slot == s as u8
+                    && td_h < max_screen_dist
+                {
                     return true;
                 }
                 let tr = self.state.team_states[off_idx].active_lineup_slots[p];
@@ -1278,20 +1367,25 @@ impl SimulationEngine {
                 if !t_is_good {
                     return false;
                 }
-                let td_h = libm::hypot(ts.pos_xy[0] - handler_xy[0], ts.pos_xy[1] - handler_xy[1]);
                 let t_spd = f32::from(t_snap.attributes[AttrIdx::TopSpeed]) / 99.0;
                 let t_eta = td_h / (4.5 + f64::from(t_spd) * 3.5);
                 t_eta + 0.08 < my_eta
                     || (libm::fabs(t_eta - my_eta) <= 0.08
                         && (t_scr_q > my_scr_q + 0.04 || (libm::fabs(f64::from(t_scr_q - my_scr_q)) <= 0.04 && s < slot)))
             });
+            let max_h_def_d = if handler_calling_screen && observer_in_frontcourt {
+                2.65
+            } else {
+                2.25
+            };
+            let eligible_screener = is_good_screener || (called_me_for_screen && observer_in_frontcourt);
             if (4.8..=11.5).contains(&h_dist_rim)
-                && h_def_d < 2.25
+                && h_def_d < max_h_def_d
                 && self.state.play_screen_contact_ds[off_idx] == 0
                 && dist_to_handler > 1.40
-                && dist_to_handler < 7.8
+                && dist_to_handler < max_screen_dist
                 && !another_screener
-                && is_good_screener
+                && eligible_screener
             {
                 // 掩护位置：贴近持球人防守者侧翼卡位（确保真实身体掩护接触，同时避免与持球人身体重叠）
                 let side_y = if handler_xy[1] >= 0.0 { -1.0 } else { 1.0 };
@@ -1305,15 +1399,27 @@ impl SimulationEngine {
                         handler_xy[1] + (screen_y - handler_xy[1]) * scale,
                     );
                 }
-                let pressure_factor = ((2.25 - h_def_d) / 1.35).clamp(0.0, 1.0) as f32;
+                let pressure_factor = ((max_h_def_d - h_def_d) / 1.35).clamp(0.0, 1.0) as f32;
                 let big_factor = my_scr_q * 0.45;
+                let call_screen_ev_boost = if observer_in_frontcourt && called_me_for_screen {
+                    0.36_f32
+                } else if observer_in_frontcourt && handler_calling_screen {
+                    0.22_f32
+                } else {
+                    0.0
+                };
+                let call_screen_align_boost = if observer_in_frontcourt && handler_calling_screen {
+                    0.08_f32
+                } else {
+                    0.0
+                };
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
                     target_xy: [screen_x, screen_y],
-                    expected_value: 0.92 + pressure_factor * 0.48 + big_factor,
+                    expected_value: 0.92 + pressure_factor * 0.48 + big_factor + call_screen_ev_boost,
                     spacing_value: 0.12,
-                    coach_alignment: coach.screen_bias * 0.22,
+                    coach_alignment: coach.screen_bias * 0.22 + call_screen_align_boost,
                     risk_cost: 0.08 + (dist_to_handler as f32 * 0.024),
                     commit_ticks: 7,
                     abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1836,7 +1942,22 @@ impl SimulationEngine {
             belief.ball.pos_xy
         };
         let handler_is_driving = has_handler
-            && belief.actors[handler_slot].action_cue == PlayerActionState::Drive as u8;
+            && (belief.actors[handler_slot].action_cue == PlayerActionState::Drive as u8
+                || belief.actors[handler_slot].signal_cue == PublicCue::AttackRim as u8);
+        let handler_calling_screen = has_handler
+            && belief.actors[handler_slot].signal_cue == PublicCue::CallScreen as u8;
+        let handler_screen_target = if handler_calling_screen {
+            belief.actors[handler_slot].signal_target_slot
+        } else {
+            0xFF
+        };
+        let my_off_slip_or_roll = my_off_belief.active
+            && my_off_belief.signal_cue == PublicCue::SlipOrRoll as u8;
+        let any_roller_visible = (0..5).any(|o_pos| {
+            let o_slot = off_idx * 5 + o_pos;
+            belief.actors[o_slot].active
+                && belief.actors[o_slot].signal_cue == PublicCue::SlipOrRoll as u8
+        });
         let handler_is_shooting = has_handler
             && matches!(
                 PlayerActionState::from_u8(belief.actors[handler_slot].action_cue),
@@ -1982,9 +2103,13 @@ impl SimulationEngine {
                 let d_to_h = libm::hypot(os.pos_xy[0] - my_off_xy[0], os.pos_xy[1] - my_off_xy[1]);
                 let d_to_me = libm::hypot(os.pos_xy[0] - my_xy[0], os.pos_xy[1] - my_xy[1]);
                 let o_spd = libm::hypot(os.vel_xy[0], os.vel_xy[1]);
+                let called_screener_approaching = handler_calling_screen
+                    && handler_screen_target == o_slot as u8
+                    && d_to_h < 3.4;
                 let setting_screen = os.action_cue == PlayerActionState::SetScreen as u8
-                    || (d_to_h < 2.1 && d_to_me < 1.35 && o_spd < 2.2);
-                if d_to_h < 3.0 && setting_screen {
+                    || (d_to_h < 2.1 && d_to_me < 1.35 && o_spd < 2.2)
+                    || called_screener_approaching;
+                if d_to_h < 3.4 && setting_screen {
                     screen_xy_opt = Some((o_slot as u8, os.pos_xy));
                     break;
                 }
@@ -2014,12 +2139,13 @@ impl SimulationEngine {
                 let over_xy = [ox, oy];
                 let (ux_p, uy_p) = nav_bounds.clamp(scr_xy[0] + ux * 1.15, scr_xy[1] + uy * 1.15);
                 let under_xy = [ux_p, uy_p];
+                let screen_cue_readiness = if handler_calling_screen { 0.08_f32 } else { 0.0 };
                 // 射手重力高 -> 挤过或换防；弱射手 -> 绕下更优
                 out.push(Affordance {
                     kind: IntentKind::FightOverScreen,
                     target_slot: my_off_slot as u8,
                     target_xy: over_xy,
-                    expected_value: 0.84 + shooter_gravity * 0.45,
+                    expected_value: 0.84 + shooter_gravity * 0.45 + screen_cue_readiness,
                     spacing_value: 0.08,
                     coach_alignment: coach.perimeter_pressure * 0.25 + coach.pnr_blitz_bias * 0.15,
                     risk_cost: 0.12,
@@ -2034,7 +2160,7 @@ impl SimulationEngine {
                     kind: IntentKind::GoUnderScreen,
                     target_slot: my_off_slot as u8,
                     target_xy: under_xy,
-                    expected_value: 0.82 + (1.0 - shooter_gravity) * 0.50,
+                    expected_value: 0.82 + (1.0 - shooter_gravity) * 0.50 + screen_cue_readiness,
                     spacing_value: 0.10,
                     coach_alignment: coach.pnr_drop_bias * 0.34,
                     risk_cost: shooter_gravity * 0.24,
@@ -2052,7 +2178,7 @@ impl SimulationEngine {
                         let (sx, sy) = nav_bounds.clamp(scr_xy[0] + ux * 0.95, scr_xy[1] + uy * 0.95);
                         [sx, sy]
                     },
-                    expected_value: 0.86 + shooter_gravity * 0.22,
+                    expected_value: 0.86 + shooter_gravity * 0.22 + screen_cue_readiness,
                     spacing_value: 0.14,
                     coach_alignment: coach.pnr_switch_bias * 0.40,
                     risk_cost: 0.10,
@@ -2129,9 +2255,45 @@ impl SimulationEngine {
                 | abort_flags::SHOT_RELEASED,
         });
 
-        // 面对突破/内线威胁的弱侧协防三选一博弈！
+        // 对称防守感知：掩护人防守者观测到公开 CallScreen / SlipOrRoll 信号，提前进入延误/沉退/换防/协防博弈
+        let guarding_called_screener = handler_calling_screen
+            && my_off_belief.active
+            && (handler_screen_target == my_off_slot as u8 || dist_off_to_ball < 3.5);
+        if guarding_called_screener
+            && has_handler
+            && my_off_belief.action_cue == PlayerActionState::SetScreen as u8
+            && libm::hypot(my_xy[0] - handler_xy[0], my_xy[1] - handler_xy[1]) < 3.2
+        {
+            let h_to_rim_x = rim_xy.0 - handler_xy[0];
+            let h_to_rim_y = rim_xy.1 - handler_xy[1];
+            let h_to_rim_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
+            let (swx, swy) = nav_bounds.clamp(
+                handler_xy[0] + (h_to_rim_x / h_to_rim_len) * 0.95,
+                handler_xy[1] + (h_to_rim_y / h_to_rim_len) * 0.95,
+            );
+            out.push(Affordance {
+                kind: IntentKind::SwitchAssign,
+                target_slot: handler_slot as u8,
+                target_xy: [swx, swy],
+                expected_value: 0.84 + coach.pnr_switch_bias * 0.22,
+                spacing_value: 0.12,
+                coach_alignment: coach.pnr_switch_bias * 0.36,
+                risk_cost: 0.12,
+                commit_ticks: 5,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::SHOT_WINDUP
+                    | abort_flags::SHOT_RELEASED,
+            });
+        }
+
+        // 面对突破/内线威胁/公开挡拆与顺下信号的弱侧协防与延误博弈！
         let handler_dist_rim = libm::hypot(rim_xy.0 - handler_xy[0], rim_xy.1 - handler_xy[1]);
-        let drive_threat = handler_is_driving || handler_dist_rim < 5.2;
+        let drive_threat = handler_is_driving
+            || handler_dist_rim < 5.2
+            || guarding_called_screener
+            || my_off_slip_or_roll
+            || any_roller_visible;
         if drive_threat {
             let help_iq = f32::from(snap.attributes[AttrIdx::HelpDefenseIq]) / 99.0;
             let blk = f32::from(snap.attributes[AttrIdx::Block]) / 99.0;
@@ -2186,8 +2348,25 @@ impl SimulationEngine {
                 (handler_xy[1] * 0.35).clamp(-2.2, 2.2),
             );
             let help_rim_xy = [hrx, hry];
-            let help_rim_benefit =
-                0.55 + threat_intensity * 0.52 + rim_reachability * 0.25 + blk * 0.16 + help_iq * 0.12;
+            let pnr_drop_awareness = if guarding_called_screener {
+                0.08 + coach.pnr_drop_bias * 0.14
+            } else {
+                0.0
+            };
+            let roller_tag_awareness = if my_off_slip_or_roll {
+                0.16_f32
+            } else if any_roller_visible {
+                0.10_f32 * rim_reachability
+            } else {
+                0.0
+            };
+            let help_rim_benefit = 0.55
+                + threat_intensity * 0.52
+                + rim_reachability * 0.25
+                + blk * 0.16
+                + help_iq * 0.12
+                + pnr_drop_awareness
+                + roller_tag_awareness;
             out.push(Affordance {
                 kind: IntentKind::HelpRim,
                 target_slot: handler_slot as u8,
@@ -2204,13 +2383,21 @@ impl SimulationEngine {
                     | abort_flags::ARRIVED_TARGET,
             });
 
-            // B. StuntRecover（假协防回撤）：站在人球中间点威慑突破，放空代价仅为深度协防的一半
+            // B. StuntRecover（假协防/延误回撤）：站在人球中间点威慑突破或延误挡拆，放空代价仅为深度协防的一半
             let (stx, sty) = nav_bounds.clamp(
                 my_off_xy[0] * 0.55 + handler_xy[0] * 0.45,
                 my_off_xy[1] * 0.55 + handler_xy[1] * 0.45,
             );
             let stunt_xy = [stx, sty];
-            let stunt_benefit = 0.62 + threat_intensity * 0.34 + help_iq * 0.14;
+            let pnr_hedge_awareness = if guarding_called_screener {
+                0.10 + coach.pnr_blitz_bias * 0.14
+            } else if any_roller_visible {
+                0.06_f32
+            } else {
+                0.0
+            };
+            let stunt_benefit =
+                0.62 + threat_intensity * 0.34 + help_iq * 0.14 + pnr_hedge_awareness;
             out.push(Affordance {
                 kind: IntentKind::StuntRecover,
                 target_slot: handler_slot as u8,
@@ -2227,5 +2414,223 @@ impl SimulationEngine {
                     | abort_flags::ARRIVED_TARGET,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod wave4b2_tests {
+    use super::*;
+    use crate::config_ir::RuleSet;
+    use crate::engine::l3_cognition::harness::ActiveIntent;
+    use crate::enums::{CommandSide, GamePhase};
+    use crate::model::NullSimSink;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.play_screen_contact_ds = [0, 0];
+        engine
+    }
+
+    #[test]
+    fn call_screen_cue_boosts_set_screen_in_fov_and_not_outside_fov() {
+        let mut engine = make_live_engine(101);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Handler (slot 0) at (5.5, 0.0), defender (slot 5) tight at (6.7, 0.0).
+        // Teammate big (slot 4) at (9.5, 1.5), other teammates spaced far on wings/corners.
+        let off_coords = [
+            (5.5, 0.0),
+            (6.0, 6.2),
+            (6.0, -6.2),
+            (11.8, -5.8),
+            (9.5, 1.5),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.action_state = PlayerActionState::Idle;
+        }
+        let def_coords = [
+            (6.7, 0.0),
+            (7.5, 5.5),
+            (7.5, -5.5),
+            (11.2, -5.0),
+            (10.5, 1.5),
+        ];
+        for (i, &(x, y)) in def_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.facing_rad = core::f64::consts::PI;
+        }
+        // Make slot 4 a capable big screener.
+        let big_rank = usize::from(h[4]) % 15;
+        engine.teams[0].players[big_rank].physical.height_cm = 211.0;
+        engine.teams[0].players[big_rank].physical.weight_kg = 112.0;
+        engine.teams[0].players[big_rank].attributes[AttrIdx::Strength] = 88;
+
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [5.5, 0.0, 1.0];
+
+        // Baseline: handler holds (no CallScreen), slot 4 faces handler -> observe baseline SetScreen EV.
+        engine.state.players[usize::from(h[4])].facing_rad = core::f64::consts::PI;
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::Hold,
+            target_slot: 0xFF,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let base_set = engine.extract_affordances(4, 0, 1);
+        let base_screen = base_set
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::SetScreen)
+            .expect("baseline SetScreen affordance should exist");
+        let base_ev = base_screen.expected_value;
+
+        // Case A: Handler broadcasts CallScreen targeting slot 4, slot 4 faces handler (IN FOV).
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::CallScreen,
+            target_slot: 4,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+        assert_eq!(
+            engine.player_harnesses[4].belief.actors[0].signal_cue,
+            PublicCue::CallScreen as u8
+        );
+        let in_fov_set = engine.extract_affordances(4, 0, 1);
+        let in_fov_screen = in_fov_set
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::SetScreen)
+            .expect("in-FOV SetScreen affordance should exist");
+        assert!(
+            in_fov_screen.expected_value > base_ev + 0.25,
+            "CallScreen inside FOV must boost SetScreen EV: in_fov={} vs base={}",
+            in_fov_screen.expected_value,
+            base_ev
+        );
+
+        // Case B: Reset fresh belief and turn slot 4 AWAY from handler (OUTSIDE FOV).
+        // Handler is still calling CallScreen, but slot 4 cannot see the gesture -> NO boost!
+        engine.player_harnesses[4].belief.last_update_tick = 0;
+        engine.state.players[usize::from(h[4])].facing_rad = 0.0; // facing away (+x)
+        engine.state.sim_tick = 3;
+        engine.update_all_player_beliefs();
+        assert!(!engine.player_harnesses[4].belief.actors[0].visible);
+        assert_eq!(
+            engine.player_harnesses[4].belief.actors[0].signal_cue,
+            PublicCue::None as u8
+        );
+        let out_fov_set = engine.extract_affordances(4, 0, 1);
+        let out_fov_screen = out_fov_set
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::SetScreen)
+            .expect("out-of-FOV baseline SetScreen should still exist without boost");
+        assert!(
+            (out_fov_screen.expected_value - base_ev).abs() < 1.0e-5,
+            "CallScreen outside FOV must NOT boost SetScreen EV: out_fov={} vs base={}",
+            out_fov_screen.expected_value,
+            base_ev
+        );
+    }
+
+    #[test]
+    fn defender_reacts_symmetrically_to_observed_call_screen_and_slip_or_roll() {
+        let mut engine = make_live_engine(102);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Place handler (slot 0) at (5.5, 0.0), screener (slot 4) at (8.5, 1.0),
+        // screener's defender (slot 9, matchup -> pos 4) at (10.2, 1.0) facing toward ball (-x = PI).
+        let off_coords = [
+            (5.5, 0.0),
+            (6.0, 6.2),
+            (6.0, -6.2),
+            (11.8, -5.8),
+            (8.5, 1.0),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+        let def_coords = [
+            (6.7, 0.0),
+            (7.5, 5.5),
+            (7.5, -5.5),
+            (11.2, -5.0),
+            (10.2, 2.2),
+        ];
+        for (i, &(x, y)) in def_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.facing_rad = core::f64::consts::PI;
+        }
+        engine.state.defense_plans[1].matchups_mut()[4] = 4;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [5.5, 0.0, 1.0];
+
+        // Baseline: handler holds (no CallScreen, handler dist rim > 5.2m) -> defender 9 has no HelpRim/StuntRecover.
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::Hold,
+            target_slot: 0xFF,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let base_def = engine.extract_affordances(9, 0, 1);
+        assert!(
+            !base_def.as_slice().iter().any(|a| a.kind == IntentKind::HelpRim),
+            "baseline perimeter hold should not trigger HelpRim for screener defender"
+        );
+
+        // Handler visibly signals CallScreen targeting slot 4 -> defender 9 sees it in FOV and elevates HelpRim/StuntRecover readiness.
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::CallScreen,
+            target_slot: 4,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+        assert_eq!(
+            engine.player_harnesses[9].belief.actors[0].signal_cue,
+            PublicCue::CallScreen as u8
+        );
+        let cue_def = engine.extract_affordances(9, 0, 1);
+        assert!(
+            cue_def.as_slice().iter().any(|a| a.kind == IntentKind::HelpRim),
+            "screener defender observing CallScreen must evaluate HelpRim/Drop readiness"
+        );
+        assert!(
+            cue_def.as_slice().iter().any(|a| a.kind == IntentKind::StuntRecover),
+            "screener defender observing CallScreen must evaluate StuntRecover/Hedge readiness"
+        );
     }
 }

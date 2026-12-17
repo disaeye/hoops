@@ -181,6 +181,55 @@ pub(in crate::engine) fn validate_pass_landing(
     Some([cx, cy])
 }
 
+/// Solves a 1-2 iteration fixed-point physical pass intercept point ahead of a moving receiver,
+/// clamping pass flight time to realistic bounds `[0.12, 1.10]`s and validating inbounds landing
+/// via [`validate_pass_landing`].
+///
+/// Pure 0-alloc, deterministic (`libm`), and NaN-safe.
+#[inline]
+pub(in crate::engine) fn solve_intercept_xy(
+    geom: &CourtGeometry,
+    passer_xy: [f64; 2],
+    receiver_xy: [f64; 2],
+    receiver_vel: [f64; 2],
+    pass_speed_mps: f64,
+    lead_factor: f64,
+) -> Option<[f64; 2]> {
+    if !passer_xy[0].is_finite()
+        || !passer_xy[1].is_finite()
+        || !receiver_xy[0].is_finite()
+        || !receiver_xy[1].is_finite()
+        || !receiver_vel[0].is_finite()
+        || !receiver_vel[1].is_finite()
+        || !pass_speed_mps.is_finite()
+        || !lead_factor.is_finite()
+        || pass_speed_mps <= 1.0e-3
+    {
+        return None;
+    }
+
+    let lead = lead_factor.clamp(0.0, 1.0);
+    let r_speed = libm::hypot(receiver_vel[0], receiver_vel[1]);
+    let d0 = libm::hypot(receiver_xy[0] - passer_xy[0], receiver_xy[1] - passer_xy[1]);
+    let mut t_f = (d0 / pass_speed_mps).clamp(0.12, 1.10);
+
+    if r_speed < 1.0e-6 || lead <= 1.0e-9 {
+        return validate_pass_landing(geom, passer_xy, receiver_xy, receiver_vel, t_f, 0.0);
+    }
+
+    let mut lead_xy = validate_pass_landing(geom, passer_xy, receiver_xy, receiver_vel, t_f, lead)?;
+    for _ in 0..2 {
+        let d = libm::hypot(lead_xy[0] - passer_xy[0], lead_xy[1] - passer_xy[1]);
+        let next_t = (d / pass_speed_mps).clamp(0.12, 1.10);
+        if libm::fabs(next_t - t_f) < 1.0e-4 {
+            break;
+        }
+        t_f = next_t;
+        lead_xy = validate_pass_landing(geom, passer_xy, receiver_xy, receiver_vel, t_f, lead)?;
+    }
+    Some(lead_xy)
+}
+
 /// Projects the loose ball's planar position over `intercept_time_s` (accounting for
 /// simple planar deceleration) and checks whether the ball remains playable inside
 /// the court with `margin_m` clearance.
@@ -424,5 +473,90 @@ mod tests {
         assert!(clamped_m);
         assert!(proj_m[0].is_finite() && proj_m[1].is_finite());
         assert!(proj_m[0].abs() <= 0.05 + 1.0e-9 && proj_m[1].abs() <= 0.05 + 1.0e-9);
+    }
+
+    #[test]
+    fn solve_intercept_xy_leads_moving_cutter_ahead_of_receiver() {
+        let geom = nba_geom();
+        // Passer at [4.0, 0.0], cutter at [7.0, 2.0] running toward rim [+5.0, -1.5] m/s.
+        let passer = [4.0, 0.0];
+        let receiver = [7.0, 2.0];
+        let vel = [5.0, -1.5];
+        let lead = solve_intercept_xy(&geom, passer, receiver, vel, 15.0, 0.80)
+            .expect("moving inbounds cutter must have valid intercept");
+        // Intercept must be strictly ahead of receiver along velocity vector.
+        assert!(lead[0] > receiver[0] + 0.6, "expected x lead > 0.6m, got {:?}", lead);
+        assert!(lead[1] < receiver[1] - 0.15, "expected y lead < -0.15m, got {:?}", lead);
+        // Fixed-point consistency: lead ≈ receiver + vel * t_f * 0.80 with t_f = dist(passer, lead) / 15.0
+        let dist = libm::hypot(lead[0] - passer[0], lead[1] - passer[1]);
+        let t_f = (dist / 15.0).clamp(0.12, 1.10);
+        let expected_x = receiver[0] + vel[0] * t_f * 0.80;
+        let expected_y = receiver[1] + vel[1] * t_f * 0.80;
+        assert!((lead[0] - expected_x).abs() < 0.02, "x mismatch: {} vs {}", lead[0], expected_x);
+        assert!((lead[1] - expected_y).abs() < 0.02, "y mismatch: {} vs {}", lead[1], expected_y);
+    }
+
+    #[test]
+    fn solve_intercept_xy_stationary_shooter_has_zero_lead() {
+        let geom = nba_geom();
+        let receiver = [11.0, 4.5];
+        let lead = solve_intercept_xy(&geom, [5.0, 0.0], receiver, [0.0, 0.0], 15.0, 0.80)
+            .expect("stationary shooter must have valid catch point");
+        assert!((lead[0] - receiver[0]).abs() < 1.0e-9);
+        assert!((lead[1] - receiver[1]).abs() < 1.0e-9);
+
+        // Even with non-zero velocity, lead_factor=0.0 produces zero overshoot.
+        let zero_lead = solve_intercept_xy(&geom, [5.0, 0.0], receiver, [0.8, 0.4], 15.0, 0.0)
+            .expect("zero lead_factor must return receiver pocket");
+        assert!((zero_lead[0] - receiver[0]).abs() < 1.0e-9);
+        assert!((zero_lead[1] - receiver[1]).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn solve_intercept_xy_retracts_oob_and_rejects_invalid_inputs() {
+        let geom = nba_geom();
+        let bounds = geom.inbounds_nav_bounds_xy(PASS_CATCH_MARGIN_X_M, PASS_CATCH_MARGIN_Y_M);
+
+        // Inbounds cutter sprinting toward sideline -> smoothly retracted onto safe sideline bound.
+        let retracted = solve_intercept_xy(
+            &geom,
+            [5.0, 0.0],
+            [8.0, bounds.max_y - 0.3],
+            [0.0, 6.0],
+            14.0,
+            0.80,
+        )
+        .expect("inbounds cutter should retract smoothly");
+        assert!((retracted[0] - 8.0).abs() < 1.0e-9);
+        assert!((retracted[1] - bounds.max_y).abs() < 1.0e-9);
+
+        // Receiver already OOB -> None.
+        assert!(solve_intercept_xy(
+            &geom,
+            [5.0, 0.0],
+            [8.0, geom.half_width_m + 0.1],
+            [0.0, 0.0],
+            14.0,
+            0.80,
+        )
+        .is_none());
+
+        // Receiver hugging sideline and sprinting OOB -> None.
+        assert!(solve_intercept_xy(
+            &geom,
+            [5.0, 0.0],
+            [8.0, geom.half_width_m - 0.12],
+            [0.0, 4.5],
+            14.0,
+            0.80,
+        )
+        .is_none());
+
+        // NaN / Inf / non-positive pass speed -> None.
+        assert!(solve_intercept_xy(&geom, [f64::NAN, 0.0], [8.0, 0.0], [1.0, 0.0], 14.0, 0.8).is_none());
+        assert!(solve_intercept_xy(&geom, [5.0, 0.0], [8.0, 0.0], [f64::INFINITY, 0.0], 14.0, 0.8).is_none());
+        assert!(solve_intercept_xy(&geom, [5.0, 0.0], [8.0, 0.0], [1.0, 0.0], 0.0, 0.8).is_none());
+        assert!(solve_intercept_xy(&geom, [5.0, 0.0], [8.0, 0.0], [1.0, 0.0], -5.0, 0.8).is_none());
+        assert!(solve_intercept_xy(&geom, [5.0, 0.0], [8.0, 0.0], [1.0, 0.0], 14.0, f64::NAN).is_none());
     }
 }
