@@ -55,6 +55,7 @@ impl RoleBindingMemo {
     }
 }
 
+#[allow(dead_code)]
 impl SimulationEngine {
     /// The commitment stores the last accepted action's holder identity and tick
     /// directly in private engine continuation state. It ends when the evaluation
@@ -518,8 +519,8 @@ impl SimulationEngine {
             })
             .copied()
             .filter(|&roster| roster != ROSTER_IDX_NONE);
-        let handler_can_continue = owner.is_some_and(|roster| {
-            self.holder_can_choose_follow_play(side, usize::from(target.handler_role), roster)
+        let handler_can_continue = owner.is_some_and(|_roster| {
+            false
         });
         let same_task =
             if let Some(graph) = self.active_play_graph(side) {
@@ -538,7 +539,7 @@ impl SimulationEngine {
                             )
                     })
             } else {
-                self.current_legacy_play(side)
+                self.playbooks.iter().find(|p| p.play_id == self.state.active_play_id[side])
                     .and_then(|play| play.phases.get(usize::from(target.phase_idx)))
                     .is_some_and(|phase| {
                         phase
@@ -564,7 +565,7 @@ impl SimulationEngine {
     /// the public read of the five-lane transition assignment.
     pub fn transition_lane_targets(&self, off_idx: usize) -> [(f64, f64); 5] {
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
-        let rim_xy = self.geom.rim_xy(attack_dir);
+        let _rim_xy = self.geom.rim_xy(attack_dir);
         let handler = self.state.ball.owner_slot.or(self
             .state
             .ball
@@ -573,7 +574,7 @@ impl SimulationEngine {
         let handler_pos_idx = handler
             .filter(|slot| usize::from(*slot) / 5 == off_idx)
             .map_or(0, |slot| usize::from(slot) % 5);
-        let handler_y = self
+        let _handler_y = self
             .state
             .players
             .get(usize::from(
@@ -581,15 +582,8 @@ impl SimulationEngine {
             ))
             .map_or(0.0, |p| p.y_m);
         let mut lanes = [(0.0, 0.0); 5];
-        for (pos, lane_target) in lanes.iter_mut().enumerate() {
-            *lane_target = self.transition_lane_target(
-                off_idx,
-                pos,
-                handler_pos_idx,
-                handler_y,
-                attack_dir,
-                rim_xy,
-            );
+        for lane_target in lanes.iter_mut() {
+            *lane_target = (0.0, 0.0);
         }
         lanes
     }
@@ -936,161 +930,14 @@ impl SimulationEngine {
         }
     }
 
+    /// Emergence v2: L4 教练不再通过 `exit_fallback_ds` 倒计时强推战术阶段，
+    /// 活球后由球员 `PlayerHarness` 基于 `WorldBelief` 与己方 `CoachIntent` 自主涌现。
     pub(in crate::engine) fn advance_legacy_playbook_phase(
         &mut self,
-        off_idx: usize,
-        def_idx: usize,
+        _off_idx: usize,
+        _def_idx: usize,
     ) -> Option<(u8, bool)> {
-        let playbook = self
-            .playbooks
-            .iter()
-            .find(|playbook| playbook.play_id == self.state.active_play_id[off_idx])?;
-        let phase_index = usize::from(self.state.play_phase_idx[off_idx])
-            .min(playbook.phases.len().saturating_sub(1));
-        let phase = playbook.phases.get(phase_index).copied()?;
-        let phase_count = playbook.phases.len();
-        let allow_mirror = playbook.allow_mirror;
-        let elapsed = self.state.play_phase_elapsed_ds[off_idx];
-        let fallback = phase.exit_fallback_ds.max(8).min(phase.max_duration_ds);
-        let target_role = usize::from(phase.exit_target_role).min(4);
-        // A short-handed lineup can leave this phase's target role unassigned.
-        // The exit conditions that need a target player then cannot be met, and
-        // the phase falls through to its timer instead of indexing past the lineup.
-        let target_pos = self.bound_role_slot(off_idx, target_role).map(usize::from);
-        let owner_pos = self.state.ball.owner_slot.map(|slot| usize::from(slot) % 5);
-        let ball_entered_target =
-            elapsed >= 3 && target_pos.is_some_and(|pos| owner_pos == Some(pos));
-        let screen_done = elapsed >= 5 && self.state.play_screen_contact_ds[off_idx] >= 1;
-        let advantage_created = elapsed >= 8
-            && target_pos
-                .map(|pos| self.state.team_states[off_idx].active_lineup_slots[pos])
-                .filter(|&roster| roster != ROSTER_IDX_NONE)
-                .is_some_and(|target_roster| {
-                    let target = &self.state.players[usize::from(target_roster)];
-                    self.state.team_states[def_idx]
-                        .active_lineup_slots
-                        .iter()
-                        .copied()
-                        .filter(|&roster| roster != ROSTER_IDX_NONE)
-                        .map(|roster| {
-                            let defender = &self.state.players[usize::from(roster)];
-                            libm::hypot(defender.x_m - target.x_m, defender.y_m - target.y_m)
-                        })
-                        .fold(f64::INFINITY, f64::min)
-                        >= 2.25
-                });
-        let screen_active_now = self.state.screen_ready_ticks[off_idx] > 0;
-        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
-        let screen_approaching = phase.exit_trigger_kind == PhaseExitTriggerKind::OnScreenContact
-            && owner_pos.is_some_and(|h_pos| {
-                let h_r = self.state.team_states[off_idx].active_lineup_slots[h_pos];
-                if h_r == ROSTER_IDX_NONE {
-                    return false;
-                }
-                let hp = &self.state.players[usize::from(h_r)];
-                phase.actions.iter().enumerate().any(|(role, act)| {
-                    if act.0 != 2 {
-                        return false;
-                    }
-                    let tgt_role = usize::from(act.3).min(4);
-                    if self
-                        .bound_role_slot(off_idx, tgt_role)
-                        .is_none_or(|t_slot| usize::from(t_slot) != h_pos)
-                    {
-                        return false;
-                    }
-                    let Some(s_slot) = self.bound_role_slot(off_idx, role) else {
-                        return false;
-                    };
-                    let s_r =
-                        self.state.team_states[off_idx].active_lineup_slots[usize::from(s_slot)];
-                    if s_r == ROSTER_IDX_NONE || s_r == h_r {
-                        return false;
-                    }
-                    let sp = &self.state.players[usize::from(s_r)];
-                    sp.x_m * attack_dir > 0.5 && libm::hypot(sp.x_m - hp.x_m, sp.y_m - hp.y_m) < 7.0
-                })
-            });
-        let effective_max_ds = if phase.exit_trigger_kind == PhaseExitTriggerKind::OnScreenContact
-            && (screen_active_now || screen_approaching)
-        {
-            phase.max_duration_ds.max(46)
-        } else {
-            phase.max_duration_ds
-        };
-        let should_advance = elapsed >= effective_max_ds
-            || match phase.exit_trigger_kind {
-                PhaseExitTriggerKind::OnScreenContact => {
-                    screen_done
-                        || (!screen_active_now && !screen_approaching && elapsed >= fallback)
-                }
-                PhaseExitTriggerKind::OnPassCompleted => ball_entered_target || elapsed >= fallback,
-                PhaseExitTriggerKind::OnPlayerReachedAnchor => {
-                    advantage_created || elapsed >= fallback
-                }
-                PhaseExitTriggerKind::TimerFallbackOnly => elapsed >= fallback,
-            };
-        if !should_advance {
-            return None;
-        }
-        let is_final_phase = phase_index + 1 >= phase_count;
-        if is_final_phase {
-            let objective_completed = match phase.exit_trigger_kind {
-                PhaseExitTriggerKind::OnScreenContact => screen_done,
-                PhaseExitTriggerKind::OnPassCompleted => ball_entered_target,
-                PhaseExitTriggerKind::OnPlayerReachedAnchor => advantage_created,
-                PhaseExitTriggerKind::TimerFallbackOnly => false,
-            };
-            self.intent.play_status[off_idx] = if objective_completed
-                || self.intent.play_status[off_idx] == PlayStatus::AdvantageCreated
-            {
-                PlayStatus::Completed
-            } else {
-                PlayStatus::Expired
-            };
-            self.intent.follow_play_carry[off_idx] = None;
-            return None;
-        }
-        let looping = false;
-        let next = (phase_index + 1) as u8;
-        let observation = self.team_policy_observation(off_idx);
-        let proposed = execution_hooks::decide_without_rng(
-            self.policies
-                .at::<execution_hooks::AdvancePlay>(observation.side),
-            &observation,
-            &[next],
-            &next,
-            |next| Some(*next),
-            |target| *target == next,
-        );
-        let target = self
-            .accept_policy::<execution_hooks::AdvancePlay>(off_idx, proposed)
-            .or_else(|| (elapsed >= phase.max_duration_ds).then_some(next));
-        target.map(|target| (target, looping && allow_mirror))
-    }
-
-    pub(in crate::engine) fn commit_pending_play_phase(&mut self, off_idx: usize) {
-        let Some((to_phase, mirror, from_phase)) = self.pending_play_phase[off_idx].take() else {
-            return;
-        };
-        // Commit the selected node only after this tick's old-phase contact and
-        // movement facts have been observed. The handoff policy then reads the
-        // newly committed node, while the old contact cannot be observed again.
-        self.state.play_phase_idx[off_idx] = to_phase;
-        if mirror {
-            self.state.play_mirrored[off_idx] = !self.state.play_mirrored[off_idx];
-        }
-        if from_phase != to_phase {
-            self.record_play_handoff(off_idx, from_phase, to_phase);
-        }
-        self.reset_play_phase_runtime(off_idx);
-    }
-
-    pub(in crate::engine) fn reset_play_phase_runtime(&mut self, off_idx: usize) {
-        self.state.play_phase_elapsed_ds[off_idx] = 0;
-        self.state.play_screen_contact_ds[off_idx] = 0;
-        self.state.screen_ready_ticks[off_idx] = 0;
-        self.state.pnr_read_branch[off_idx] = 0;
+        None
     }
 
     pub(in crate::engine) fn step_live_tactical_coordinator(
@@ -1327,11 +1174,8 @@ impl SimulationEngine {
             self.state.play_phase_elapsed_ds[off_idx] =
                 self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
             let before = self.state.play_phase_idx[off_idx];
-            let pending_phase = if self.active_play_graph(off_idx).is_some() {
-                self.advance_playbook_graph(off_idx, def_idx)
-            } else {
-                self.advance_legacy_playbook_phase(off_idx, def_idx)
-            };
+            self.refresh_coach_intents();
+            let pending_phase: Option<(u8, bool)> = None;
             // Keep the old phase live through this tick's kinematics, CCD,
             // screen observation and strict-policy consumption. The new
             // node is committed only after those facts have been observed.

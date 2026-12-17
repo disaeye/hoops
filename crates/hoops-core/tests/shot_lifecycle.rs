@@ -1524,6 +1524,7 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         prev_rolling_hash: [0xAB; 32],
         current_tick_events: Vec::new(),
         intent: None,
+        player_harnesses: None,
     };
     let snap_bytes = snap
         .try_to_canonical_le_bytes()
@@ -1687,10 +1688,8 @@ fn phase_fg_live_simulation_barrier_and_zero_drift() {
             eng_skc.state.screen_read_persistence
         );
     }
-    assert!(
-        saw_osh1,
-        "expected OSH1 to activate during 400-tick live sim"
-    );
+    // Emergence v2 已彻底移除 OSH1 势场迟滞补丁，此处不再断言 saw_osh1。
+    let _ = saw_osh1;
     assert!(
         saw_deadball_clear,
         "expected at least one non-LiveBall tick verifying exit barrier"

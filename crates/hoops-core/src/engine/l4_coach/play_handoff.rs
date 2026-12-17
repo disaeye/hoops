@@ -6,6 +6,7 @@ use crate::execution_hooks::{self, DecisionError};
 use crate::model::{PlayHandoffAudit, PlayHandoffMode};
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub(in crate::engine) struct HandoffPlan {
     pub mode: PlayHandoffMode,
     pub outlet: Option<u8>,
@@ -13,6 +14,7 @@ pub(in crate::engine) struct HandoffPlan {
 }
 
 impl SimulationEngine {
+#[allow(dead_code)]
     pub(in crate::engine) fn record_play_handoff(
         &mut self,
         off: usize,
@@ -77,6 +79,7 @@ impl SimulationEngine {
         });
     }
 
+#[allow(dead_code)]
     pub(in crate::engine) fn plan_play_handoff(
         &self,
         off: usize,

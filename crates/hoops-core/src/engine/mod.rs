@@ -3,25 +3,25 @@ use crate::canonical_le_bytes::quantize_mm;
 use crate::canonical_le_bytes::CanonicalLeBytes;
 use crate::decision;
 use crate::execution_hooks::{self, MatchPolicies, PolicyRejection};
-use crate::intent_state::{EngineIntentState, SELF_COACH_NONE};
+use crate::intent_state::EngineIntentState;
 use crate::model::{
     AuditGroundTruthRecord, BoundedTickEventBuf, DebugOverlayFrameV1, PublicFrameV1, SimSink,
 };
 #[cfg(test)]
-use crate::model::{EngineCheckpointSnapshotV2, NullSimSink, SUB_DS_UNITS};
+use crate::model::{EngineCheckpointSnapshotV2, NullSimSink};
 use crate::physics::{CcdDebugHooks, ContactPairs, CourtGeometry};
 use crate::rng::RngBudgetExceeded;
 use crate::rules::advance_clocks_sub_ds;
 #[cfg(test)]
 use crate::rules::set_clocks_exact_ds;
-use crate::tactics::observe_pnr_coverage;
 use crate::{commands::*, config_ir::*, enums::*, events::*, state::*, tunables::*};
 use thiserror::Error;
 // --- 四层架构显式物理分目录（L4 -> L3 -> L2 -> L1） ---
 mod l1_physics;
 mod l2_rules;
-mod l3_cognition;
-mod l4_coach;
+pub mod l3_cognition;
+pub mod l4_coach;
+pub use l4_coach::{ATO_SELECTION_MAX_SHOT_CLOCK_DS, ato_window_is_open, select_offensive_play, select_pass_kind};
 mod probes;
 
 // 运行时基础设施（不归属单一决策层）
@@ -30,24 +30,25 @@ mod checkpoint;
 mod frames;
 mod init;
 pub(crate) mod slice_runner;
+mod policy_control;
 mod stage8;
 
 // 公开与引擎内模块路径桥接
 #[cfg(any(test, feature = "baseline-probe"))]
 pub use probes::baseline_probe;
-#[cfg(test)]
-use probes::{clutch_probe, hold_probe, start_play_probe};
 
 use l1_physics::kinematics::{CcdBuildContext, KinematicPlanContext, KinematicScreenContext};
 use l1_physics::{physics, screens, shot_forms};
 use l2_rules::{ingress, referee_decision};
-use l3_cognition::policy_control;
-pub use l3_cognition::{defense, offense, strict_policy};
-
 pub use batch_driver::step_with_batch_ai;
 pub use checkpoint::{SliceCheckpointError, SliceCheckpointV3};
+pub use crate::intent_state::SwitchIsoState;
 pub use ingress::{AcceptedSliceInput, SliceIngress, SliceIngressError, SliceInput};
-pub use offense::SwitchIsoState;
+pub use l3_cognition::{
+    ActiveIntent, BallBelief, BeliefSlot, GameMemory, IntentKind, MotorCommand, PlayerHarness,
+    SpeedMode, WorldBelief,
+};
+pub use l4_coach::coach_intent::{CoachIntent, DefensePlaybooks};
 pub use policy_control::{PendingPolicySwitchSnapshot, PolicyControlSnapshot};
 pub use probes::decision_diagnostic_probe::{
     DecisionDiagnosticConfig, DecisionDiagnosticProbe, DecisionDiagnosticRecord,
@@ -56,16 +57,14 @@ pub use probes::decision_diagnostic_probe::{
 };
 pub use screens::ScreenObservation;
 
-use defense::DefensePlaybooks;
 pub(in crate::engine) use l2_rules::contact_rules::{
     advance_fiba_closely_guarded_timer, attacker_path_direct_to_rim, charge_contact_candidate,
     charge_contact_is_legal, defender_is_vertical_shot_contest, dribble_carry_violation,
     fiba_active_legal_guarding_position, fiba_closely_guarded, fiba_ncsc_suppresses_charge,
     is_legal_guarding_position, nba_restricted_area_forbids_charge,
-    player_has_foot_in_restricted_area, rip_through_foul_window, shooting_motion_foul_probability,
+    player_has_foot_in_restricted_area, shooting_motion_foul_probability,
     tracks_held_ball_footfalls, ChargeAttacker, ChargeDefender,
 };
-pub(in crate::engine) use l2_rules::rebound::{is_aerial_rebound_tap, live_ball_03s_allows_shot};
 use l4_coach::play_orchestration::RoleBindingMemo;
 
 pub const MAX_SIM_TICKS: u32 = 200_000;
@@ -154,6 +153,7 @@ pub const FLOPPING_PROB_PER_UNCALLED_CONTACT: f64 = 3.0e-5;
 pub use crate::intent_state::HoldCommitment;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(super) enum HoldCommitmentStatus {
     None,
     Active,
@@ -218,9 +218,10 @@ pub struct SimulationEngine {
     /// shot began off a live ball screen (captured before windup revokes screen counters).
     pending_shot_off_screen: Option<(u32, u8)>,
     pub screen_observations: [Option<ScreenObservation>; 5],
-    #[cfg(test)]
-    pub(crate) defense_responsibility_probe:
-        [Option<crate::engine::defense::DefenseResponsibilityProbe>; 2],
+    /// Emergence v2: 10 名场上球员的统一认知与执行外壳（Copy, 0-alloc, PLH1 TLV 持久化）。
+    pub player_harnesses: [l3_cognition::PlayerHarness; 10],
+    /// Emergence v2: 双方教练发给己方球员的共享战术意图先验（0-alloc）。
+    pub coach_intents: [l4_coach::coach_intent::CoachIntent; 2],
     /// Public-observation on-ball switch tracker per team (ARCH §5.2 `SwitchIso`).
     /// Own-side coach sidecars (ARCH §10.5); engine-local, never part of `GameState`.
     /// Last decision's possession, global ball slot and roster identity. Cleared
@@ -240,10 +241,13 @@ pub struct SimulationEngine {
 impl SimulationEngine {
     /// Two defenders closer than this to the holder constitute a real double-team
     /// that ends a Hold commitment.
+#[allow(dead_code)]
     const HOLD_TRAP_RADIUS_M: f64 = 1.6;
     /// An outlet is worth looking at only within comfortable passing range.
+#[allow(dead_code)]
     const HOLD_OUTLET_RANGE_M: f64 = 9.0;
     /// A teammate with no defender closer than this is genuinely open.
+#[allow(dead_code)]
     const HOLD_OUTLET_COVER_M: f64 = 2.4;
 
     /// Enable the optional read-only 5-stage decision diagnostic probe.
@@ -320,6 +324,7 @@ impl SimulationEngine {
     /// control, its teammates' positions and how closely they are guarded, the two
     /// clocks, the score, the rule-authoritative attack direction and the action it
     /// is already executing. No opponent plan, tendency or assignment is copied in.
+#[allow(dead_code)]
     fn on_ball_observation(
         &self,
         off_idx: usize,
@@ -521,7 +526,7 @@ impl SimulationEngine {
         }
 
         // A committed stoppage ends off-ball routes before any policy is asked.
-        self.release_routes_on_committed_stoppage();
+        
         // Stage 1: policy controls run before the original PreTick command queue.
         self.apply_ready_policy_switches();
         let cur_tick = self.state.sim_tick;
@@ -678,7 +683,7 @@ impl SimulationEngine {
     /// is reached, immediately before vertical kinematics integrate upward flight.
     /// Legacy mid-windup states (`pending_release.is_some()` with `ShotPhase::None`)
     /// are intentionally skipped so pre-SHL1 V2 checkpoints retain legacy behavior.
-    fn advance_shot_phase_before_vertical(&mut self) {
+    pub(in crate::engine) fn advance_shot_phase_before_vertical(&mut self) {
         if self.state.shot_lifecycle.phase != ShotPhase::GroundPrep {
             return;
         }
@@ -799,12 +804,13 @@ impl SimulationEngine {
 
         // Step 3: Tactical Coordinator (transition window + cut/xout timers + role assignment + synchronized phase advancement)
         self.step_live_tactical_coordinator(off_idx, def_idx, attack_dir);
+        // Emergence v2: 全队 10 人统一 L3 认知流水线 (Perception -> Affordance -> Policy -> Motor)
+        self.step_l3_cognition(off_idx, def_idx);
 
         // Update player positions with Swept CCD. The old play phase remains
         // active through this call so a contact on the handoff tick is consumed
         // by its existing screen assignment before the new node is committed.
         let contact_pairs = self.step_player_kinematics_and_ccd(off_idx, def_idx)?;
-        self.commit_pending_play_phase(off_idx);
         self.update_grounded_oob_tracking();
 
         if let Some(owner_slot) = self.state.ball.owner_slot {
@@ -1069,31 +1075,8 @@ impl SimulationEngine {
             self.state.closely_guarded_timer_ds = 0;
         }
 
-        // Stage 3.5: Asynchronous L3 off-ball (4 attackers) & defense (5 defenders) intent decisions.
-        // Only run when a custom provider is registered for that side/kind so default native
-        // playbook spacing and defensive shell physics remain unaltered.
-        if self.decision_router.has_custom_provider(
-            Self::policy_side(off_idx),
-            crate::decision::DecisionKind::OffBallDecision,
-        ) {
-            self.step_offball_decisions(off_idx);
-        }
-        if self.decision_router.has_custom_provider(
-            Self::policy_side(def_idx),
-            crate::decision::DecisionKind::DefensiveDecision,
-        ) {
-            self.step_defense_decisions(def_idx);
-        }
-
-        // Stage 4: Ball-handler EPV / Endgame WP decision!
-        self.evaluate_ball_handler_decision(
-            off_idx,
-            def_idx,
-            owner_slot,
-            owner_r,
-            (ox, oy),
-            attack_dir,
-        )?;
+        // Stage 4: L3 Motor 持球动作提交（投篮起跳/释放、传球发起、突破/背打步法，与 L2 规则闭环）
+        self.commit_ball_handler_action(off_idx, def_idx, owner_slot, owner_r, attack_dir)?;
         if !self.screen_has_live_handler(off_idx, usize::from(owner_slot) % 5) {
             self.revoke_onball_screen(off_idx, usize::from(owner_slot) % 5);
         }
@@ -1135,10 +1118,6 @@ impl SimulationEngine {
         let rim_xy = self.geom.rim_xy(attack_dir);
         let owner_slot_opt = self.state.ball.owner_slot;
         let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
-        let ball_vel = (
-            self.state.ball.velocity_m_s[0],
-            self.state.ball.velocity_m_s[1],
-        );
         let receiver_pos = self
             .state
             .ball
@@ -1148,97 +1127,8 @@ impl SimulationEngine {
             })
             .map(|pass| pass.target_slot.lineup_pos());
         let handler_pos_opt = owner_slot_opt.map(|slot| usize::from(slot) % 5);
-        let passer_pos = self
-            .state
-            .ball
-            .pass_ctx
-            .filter(|pass| pass.passer_slot.team_index() == off_idx)
-            .map(|pass| pass.passer_slot.lineup_pos());
-        let handler_pos_idx = if self.state.transition_window_ds[off_idx] > 0 {
-            handler_pos_opt.or(passer_pos).or(receiver_pos)
-        } else {
-            handler_pos_opt.or(receiver_pos)
-        }
-        .unwrap_or(0);
-        if let Some(handler) = handler_pos_opt.or(passer_pos) {
-            self.lock_transition_lanes(off_idx, handler);
-        }
+        let handler_pos_idx = handler_pos_opt.or(receiver_pos).unwrap_or(0);
         let in_frontcourt = self.state.ball_in_frontcourt;
-        let score_deficit = i32::from(self.state.team_states[off_idx].score_on_court)
-            - i32::from(self.state.team_states[def_idx].score_on_court);
-        let full_press = if self.state.full_court_press[def_idx] {
-            true
-        } else {
-            let observation = self.team_policy_observation(def_idx);
-            let proposed = execution_hooks::decide_without_rng(
-                self.policies
-                    .at::<execution_hooks::FullCourtPress>(observation.side),
-                &observation,
-                &[false, true],
-                &self.teams[def_idx].tactics.full_court_press_clutch,
-                |&clutch| {
-                    Some(
-                        clutch
-                            && observation.quarter >= 4
-                            && observation.game_clock_ds <= 1200
-                            && (1..=12).contains(&score_deficit),
-                    )
-                },
-                |_| true,
-            );
-            let mut use_press = self
-                .accept_policy::<execution_hooks::FullCourtPress>(def_idx, proposed)
-                .unwrap_or(false);
-            let has_custom_press_scheme = self.decision_router.has_custom_provider(
-                observation.side,
-                crate::decision::DecisionKind::DefenseScheme,
-            );
-            if !in_frontcourt
-                && self.state.possession_tick == 1
-                && self.decision_router.should_invoke(
-                    observation.side,
-                    crate::decision::DecisionKind::DefenseScheme,
-                )
-            {
-                let mut pctx = std::collections::BTreeMap::new();
-                pctx.insert(
-                    "situation".to_string(),
-                    "full_court_press_check".to_string(),
-                );
-                pctx.insert("score_deficit".to_string(), score_deficit.to_string());
-                let legal = vec![
-                    crate::decision::LegalAction {
-                        id: "halfcourt_defense".to_string(),
-                        label: "Halfcourt Defense".to_string(),
-                        description: "Drop back into standard halfcourt defensive shell"
-                            .to_string(),
-                        code_score: Some(if use_press { 0.35 } else { 0.85 }),
-                    },
-                    crate::decision::LegalAction {
-                        id: "enable_full_court_press".to_string(),
-                        label: "Enable Full Court Press".to_string(),
-                        description: "Apply full-court pressure on backcourt ball advance"
-                            .to_string(),
-                        code_score: Some(if use_press { 0.85 } else { 0.25 }),
-                    },
-                ];
-                let mut rng = || 0.5;
-                if let Some(chosen_id) = self.invoke_decision(
-                    def_idx,
-                    crate::decision::DecisionKind::DefenseScheme,
-                    None,
-                    "Decide whether to apply a full-court press or drop into halfcourt defense.",
-                    legal,
-                    pctx,
-                    &mut rng,
-                ) {
-                    if has_custom_press_scheme {
-                        use_press = chosen_id == "enable_full_court_press";
-                    }
-                }
-            }
-            use_press
-        };
 
         let handler_r = self.state.team_states[off_idx].active_lineup_slots[handler_pos_idx];
         let (handler_xy, handler_is_driving) = if handler_r != ROSTER_IDX_NONE {
@@ -1253,15 +1143,9 @@ impl SimulationEngine {
             (ball_xy, false)
         };
 
-        let pb_index = self
-            .playbooks
-            .iter()
-            .position(|p| p.play_id == self.state.active_play_id[off_idx]);
-
         let mut off_xy = [(0.0_f64, 0.0_f64); 5];
         let mut off_active = [false; 5];
         let mut def_xy = [(0.0_f64, 0.0_f64); 5];
-        let mut def_active = [false; 5];
         for i in 0..5 {
             let or = self.state.team_states[off_idx].active_lineup_slots[i];
             if or != ROSTER_IDX_NONE {
@@ -1273,7 +1157,6 @@ impl SimulationEngine {
             }
             let dr = self.state.team_states[def_idx].active_lineup_slots[i];
             if dr != ROSTER_IDX_NONE {
-                def_active[i] = true;
                 def_xy[i] = (
                     self.state.players[dr as usize].x_m,
                     self.state.players[dr as usize].y_m,
@@ -1290,330 +1173,28 @@ impl SimulationEngine {
             in_frontcourt,
             handler_pos_opt,
             handler_pos_idx,
-            passer_pos,
             handler_perim_ok,
-            handler_xy,
-            pb_index,
-            off_xy: &off_xy,
             off_active: &off_active,
         });
         let active_ball_screen = screens.active_ball_screen;
         let offball_screens_buf = screens.offball_screens_buf;
         let offball_screen_count = screens.offball_screen_count;
-        let active_screener_pos = screens.nearby_screen.map(|(s, _)| s);
-        let active_screen_target_pos = screens.nearby_screen.map(|(_, t)| t);
-        let active_screen_xy = active_screener_pos.map(|s| off_xy[s]);
 
-        // 防守协调在防守模块内完成，这里只接收可观测结果
-        let coordination = self.coordinate_defense(
-            def_idx,
-            off_idx,
-            handler_pos_idx,
-            handler_r,
-            handler_xy,
-            handler_is_driving,
-            in_frontcourt,
-            active_ball_screen,
-            active_screener_pos,
-            active_screen_target_pos,
-            active_screen_xy,
-            full_press,
-            &off_xy,
-            &def_xy,
-            &def_active,
-            attack_dir,
-        );
-        #[cfg(test)]
-        {
-            self.defense_responsibility_probe[def_idx] = Some(coordination.probe);
-        }
-        // Paint occupancy by non-screener offensive players (public court observation)
-        let paint_occupied = (0..5)
-            .filter(|&p_pos| {
-                if active_screener_pos == Some(p_pos) {
-                    return false;
-                }
-                let r = self.state.team_states[off_idx].active_lineup_slots[p_pos];
-                r != ROSTER_IDX_NONE
-                    && self.geom.dist_to_rim(
-                        self.state.players[r as usize].x_m,
-                        self.state.players[r as usize].y_m,
-                        attack_dir,
-                    ) < 3.8
-            })
-            .count()
-            >= 1;
-        let visible_defenders = core::array::from_fn(|i| def_active[i].then_some(def_xy[i]));
-        let observed_pnr_cov = active_screen_xy.and_then(|screen| {
-            observe_pnr_coverage(handler_xy, screen, &visible_defenders, attack_dir)
-        });
-        self.intent.observed_coverage[off_idx] =
-            observed_pnr_cov.map_or(SELF_COACH_NONE, |kind| kind as u8);
-        let visible_handler_def_xy =
-            nearest_visible_defender(&visible_defenders, handler_xy, attack_dir);
-        let initial_active_cutter_count: usize = (0..5)
-            .filter(|&p_pos| {
-                let rr = self.state.team_states[off_idx].active_lineup_slots[p_pos];
-                rr != ROSTER_IDX_NONE
-                    && self.state.players[rr as usize].offball_cut_timer_ds > 0
-                    && matches!(
-                        self.state.players[rr as usize].offball_cut_kind,
-                        1 | 2 | 4 | 5
-                    )
-            })
-            .count();
-        let strict_offball = self.strict_offball_slots(
-            off_idx,
-            self.state
-                .ball
-                .owner_slot
-                .filter(|slot| usize::from(*slot) / 5 == off_idx)
-                .map(|slot| usize::from(slot) % 5)
-                .or(handler_pos_opt),
-        );
-        // Re-check committed control from the authoritative owner slot at the
-        // same boundary that builds off-ball plans; slot metadata can lag it.
-        let committed_owner_pos = self
-            .state
-            .ball
-            .owner_slot
-            .filter(|slot| usize::from(*slot) / 5 == off_idx)
-            .map(|slot| usize::from(slot) % 5);
-        // The in-flight receiver's catch target is kernel-owned. They are still
-        // asked, but the accepted route never replaces that execution target.
-        let engine_owned_slots: [bool; 5] = core::array::from_fn(|slot| receiver_pos == Some(slot));
-
-        let mut kinematic_plans = self.compute_kinematic_plans(KinematicPlanContext {
+        // 单一通道运动学计划：直接消费 PlayerHarness.motor（零双轨混合、零 OSH1）
+        let kinematic_plans = self.compute_kinematic_plans(KinematicPlanContext {
             off_idx,
             def_idx,
             in_frontcourt,
-            full_press,
             owner_slot_opt,
-            handler_pos_idx,
-            handler_xy,
-            handler_is_driving,
             receiver_pos,
-            ball_xy,
-            ball_vel,
             attack_dir,
             rim_xy,
-            pb_index,
-            paint_occupied,
-            observed_pnr_cov,
-            active_ball_screen,
-            offball_screens: &offball_screens_buf[..offball_screen_count],
-            off_xy: &off_xy,
-            off_active: &off_active,
-            def_xy: &def_xy,
-            def_active: &def_active,
-            visible_handler_def_xy,
-            coordination: &coordination,
-            strict_offball,
-            initial_active_cutter_count,
         });
-        let phase_storage = self.active_play_phase(off_idx);
-        let phase_opt = phase_storage.as_ref();
+
         let mut is_screen_or_dho = [false; 5];
         if let Some((sp, tp)) = active_ball_screen {
             is_screen_or_dho[sp.min(4)] = true;
             is_screen_or_dho[tp.min(4)] = true;
-        }
-        for screen in &offball_screens_buf[..offball_screen_count] {
-            is_screen_or_dho[screen.screener_pos.min(4)] = true;
-            is_screen_or_dho[screen.cutter_pos.min(4)] = true;
-        }
-        if let Some(ph) = phase_opt {
-            for r_i in 0..5 {
-                let Some(pos_i) = self.state.slot_bindings[off_idx].slot_for_role(r_i) else {
-                    continue;
-                };
-                let act_i = ph.actions[r_i];
-                if act_i.0 == 5 {
-                    is_screen_or_dho[pos_i] = true;
-                    if let Some(tgt_i) =
-                        self.state.slot_bindings[off_idx].slot_for_role(act_i.3 as usize)
-                    {
-                        is_screen_or_dho[tgt_i] = true;
-                    }
-                }
-            }
-        }
-        if strict_offball.contains(&true) {
-            self.apply_strict_offball(
-                strict_policy::StrictOffballSlots {
-                    off: off_idx,
-                    enabled: strict_offball,
-                    engine_owned: engine_owned_slots,
-                    must_exit: &kinematic_plans.must_exit_paint,
-                },
-                active_ball_screen,
-                &offball_screens_buf[..offball_screen_count],
-                &mut kinematic_plans.plans,
-            );
-            if let Some(owner_pos) = committed_owner_pos {
-                let owner_r = self.state.team_states[off_idx].active_lineup_slots[owner_pos];
-                if owner_r != ROSTER_IDX_NONE {
-                    if let Some(actor) = self
-                        .intent
-                        .strict_policy
-                        .as_mut()
-                        .and_then(|state| state.actors[usize::from(owner_r)].as_mut())
-                    {
-                        actor.movement = crate::intent::MoveCommitment::default();
-                    }
-                }
-            }
-        }
-        // 进攻目标分离在前后场均生效：普通队友 2.5 m，掩护 / 递手参与者 1.95 m
-        #[cfg(any(test, feature = "baseline-probe"))]
-        for p_pos in 0..5 {
-            if let Some((x, y, _, _, _)) = kinematic_plans.plans[p_pos] {
-                baseline_probe::record_pipeline(
-                    self.state.sim_tick,
-                    (off_idx * 5 + p_pos) as u8,
-                    0,
-                    x,
-                    y,
-                    0.0,
-                    0.0,
-                );
-            }
-        }
-        // L1 movement consumes committed L3 off-ball intent targets for free off-ball attackers
-        for p_pos in 0..5 {
-            if handler_pos_opt == Some(p_pos)
-                || engine_owned_slots[p_pos]
-                || is_screen_or_dho[p_pos]
-                || kinematic_plans.must_exit_paint[p_pos]
-            {
-                continue;
-            }
-            let rr = self.state.team_states[off_idx].active_lineup_slots[p_pos];
-            if rr == ROSTER_IDX_NONE {
-                continue;
-            }
-            if let (Some([ix, iy]), Some((ref mut tx, ref mut ty, _, ref mut spd, _))) = (
-                self.offball_intent_target_xy(off_idx, rr),
-                kinematic_plans.plans[off_idx * 5 + p_pos].as_mut(),
-            ) {
-                let (bx, by) = self
-                    .geom
-                    .inbounds_nav_bounds(0.85)
-                    .clamp(*tx * 0.35 + ix * 0.65, *ty * 0.35 + iy * 0.65);
-                *tx = bx;
-                *ty = by;
-                let pr = &self.state.players[usize::from(rr)];
-                if *spd < 0.45 && libm::hypot(*tx - pr.x_m, *ty - pr.y_m) > 0.35 {
-                    *spd = 0.52;
-                }
-            }
-        }
-        self.separate_offensive_targets(
-            offense::TargetSeparationContext {
-                off_idx,
-                handler_pos: handler_pos_opt,
-                receiver_pos,
-                is_screen_or_dho: &is_screen_or_dho,
-                must_exit_paint: &kinematic_plans.must_exit_paint,
-                off_xy: &off_xy,
-                off_active: &off_active,
-                attack_dir,
-                in_frontcourt,
-            },
-            &mut kinematic_plans.plans,
-        );
-        #[cfg(any(test, feature = "baseline-probe"))]
-        for p_pos in 0..5 {
-            if let Some((x, y, _, _, _)) = kinematic_plans.plans[p_pos] {
-                baseline_probe::record_pipeline(
-                    self.state.sim_tick,
-                    (off_idx * 5 + p_pos) as u8,
-                    1,
-                    x,
-                    y,
-                    0.0,
-                    0.0,
-                );
-            }
-        }
-        if self.shot_kinematics.is_some() {
-            let prev_osh = self
-                .state
-                .offball_spacing_hysteresis
-                .as_deref()
-                .copied()
-                .filter(|o| o.possession_id == self.state.possession_id);
-            let mut next_osh = crate::state::OffballSpacingHysteresis {
-                possession_id: self.state.possession_id,
-                active_mask: 0,
-                target_xy_m: [[0.0; 2]; 5],
-                hold_ticks: [0; 5],
-            };
-            for p_pos in 0..5 {
-                let slot_u8 = (off_idx * 5 + p_pos) as u8;
-                let exempt = owner_slot_opt == Some(slot_u8)
-                    || receiver_pos == Some(p_pos)
-                    || is_screen_or_dho[p_pos]
-                    || kinematic_plans.cut_triggers[p_pos].is_some()
-                    || kinematic_plans.immediate_lane_exit[p_pos]
-                    || kinematic_plans.must_exit_paint[p_pos];
-                if exempt {
-                    continue;
-                }
-                if let Some((nx, ny, spd, urgency, reason)) = kinematic_plans.plans[p_pos] {
-                    if !nx.is_finite() || !ny.is_finite() || nx.abs() > 20.0 || ny.abs() > 15.0 {
-                        continue;
-                    }
-                    let crowded_with_teammate = (0..5).any(|other| {
-                        other != p_pos
-                            && off_active[other]
-                            && libm::hypot(
-                                off_xy[p_pos].0 - off_xy[other].0,
-                                off_xy[p_pos].1 - off_xy[other].1,
-                            ) < 2.40
-                    });
-                    if crowded_with_teammate {
-                        continue;
-                    }
-                    let bit = 1u8 << p_pos;
-                    if let Some(prev) = prev_osh {
-                        let max_hold = if handler_is_driving { 4 } else { 8 };
-                        if (prev.active_mask & bit) != 0 && prev.hold_ticks[p_pos] < max_hold {
-                            let [lx, ly] = prev.target_xy_m[p_pos];
-                            if libm::hypot(nx - lx, ny - ly) < 0.55 {
-                                kinematic_plans.plans[p_pos] = Some((lx, ly, spd, urgency, reason));
-                                next_osh.active_mask |= bit;
-                                next_osh.target_xy_m[p_pos] = [lx, ly];
-                                next_osh.hold_ticks[p_pos] =
-                                    prev.hold_ticks[p_pos].saturating_add(1);
-                                continue;
-                            }
-                        }
-                    }
-                    next_osh.active_mask |= bit;
-                    next_osh.target_xy_m[p_pos] = [nx, ny];
-                    next_osh.hold_ticks[p_pos] = 1;
-                }
-            }
-            self.state.offball_spacing_hysteresis = if next_osh.active_mask == 0 {
-                None
-            } else {
-                Some(Box::new(next_osh))
-            };
-        }
-
-        for (p_pos, &trigger) in kinematic_plans.cut_triggers.iter().enumerate() {
-            if let Some((ck, ct, cs)) = trigger {
-                let r = self.state.team_states[off_idx].active_lineup_slots[p_pos];
-                if r != ROSTER_IDX_NONE {
-                    let op = &mut self.state.players[r as usize];
-                    if op.offball_cut_timer_ds == 0 {
-                        op.offball_cut_kind = ck;
-                        op.offball_cut_timer_ds = ct;
-                        op.offball_cut_side = cs;
-                    }
-                }
-            }
         }
 
         let mut batch = self.build_ccd_actors(CcdBuildContext {
@@ -1626,7 +1207,7 @@ impl SimulationEngine {
             ball_xy,
             attack_dir,
             rim_xy,
-            coordination: &coordination,
+            is_man_to_man: true,
             off_xy: &off_xy,
             off_active: &off_active,
             plans: &kinematic_plans.plans,
@@ -1635,86 +1216,7 @@ impl SimulationEngine {
             is_screen_or_dho: &is_screen_or_dho,
         });
 
-        // 进攻球员速度级分离在 CCD 之前施加，保证队友之间保持 2.0 m 的预测间距
-        #[cfg(any(test, feature = "baseline-probe"))]
-        let before_sep: [(f64, f64); 5] = core::array::from_fn(|p| {
-            let i = batch.off_actor_idx[p];
-            if i == usize::MAX {
-                (0.0, 0.0)
-            } else {
-                (batch.actors[i].vx, batch.actors[i].vy)
-            }
-        });
-        let mut exempt_pairs = offense::ActiveTeammatePairs::EMPTY;
-        if self.shot_kinematics.is_some() {
-            let can_exempt = |a: usize, b: usize| -> bool {
-                if a >= 5 || b >= 5 || a == b || !off_active[a] || !off_active[b] {
-                    return false;
-                }
-                let d = libm::hypot(off_xy[a].0 - off_xy[b].0, off_xy[a].1 - off_xy[b].1);
-                // Preserve tight screen/DHO rubs (1.85..=2.20 m) while still letting
-                // soft separation prevent crowding (< 1.85 m).
-                (1.95..=2.20).contains(&d)
-            };
-            if let Some((scr, usr)) = active_ball_screen {
-                if can_exempt(scr, usr) {
-                    exempt_pairs.insert(scr, usr);
-                }
-            }
-            for obs in &offball_screens_buf[..offball_screen_count] {
-                if can_exempt(obs.screener_pos, obs.cutter_pos) {
-                    exempt_pairs.insert(obs.screener_pos, obs.cutter_pos);
-                }
-            }
-            if let Some(hp) = handler_pos_opt {
-                for (p_pos, &is_dho) in is_screen_or_dho.iter().enumerate() {
-                    if is_dho && p_pos != hp && can_exempt(hp, p_pos) {
-                        exempt_pairs.insert(hp, p_pos);
-                    }
-                }
-            }
-        }
-        self.enforce_offensive_separation(
-            off_idx,
-            handler_pos_opt,
-            receiver_pos,
-            &batch.off_holding_screen,
-            &kinematic_plans.must_exit_paint,
-            exempt_pairs,
-            &batch.off_caps,
-            &batch.off_navigation,
-            &mut batch.actors[..batch.actor_count],
-            &batch.off_actor_idx,
-        );
-        #[cfg(any(test, feature = "baseline-probe"))]
-        for (p_pos, &(prev_vx, prev_vy)) in before_sep.iter().enumerate() {
-            let i = batch.off_actor_idx[p_pos];
-            if i != usize::MAX {
-                let a = batch.actors[i];
-                baseline_probe::record_pipeline(
-                    self.state.sim_tick,
-                    (off_idx * 5 + p_pos) as u8,
-                    baseline_probe::stage::POST_STEERING,
-                    a.x,
-                    a.y,
-                    a.vx,
-                    a.vy,
-                );
-                baseline_probe::record_pipeline(
-                    self.state.sim_tick,
-                    (off_idx * 5 + p_pos) as u8,
-                    baseline_probe::stage::VEL_SEP_DELTA,
-                    a.x,
-                    a.y,
-                    a.vx - prev_vx,
-                    a.vy - prev_vy,
-                );
-            }
-        }
         let contact_pairs = self.run_ccd_on_actors(&mut batch.actors[..batch.actor_count]);
-        if strict_offball.contains(&true) {
-            self.record_strict_screen_contacts(off_idx, strict_offball, contact_pairs.as_slice());
-        }
         self.observe_screen_tick(
             off_idx,
             active_ball_screen,
@@ -1724,28 +1226,12 @@ impl SimulationEngine {
             &def_xy,
         );
         self.sync_ball_with_owner();
-        #[cfg(any(test, feature = "baseline-probe"))]
-        for p_pos in 0..5 {
-            let roster = self.state.team_states[off_idx].active_lineup_slots[p_pos];
-            if roster != ROSTER_IDX_NONE {
-                let player = self.state.players[usize::from(roster)];
-                baseline_probe::record_pipeline(
-                    self.state.sim_tick,
-                    (off_idx * 5 + p_pos) as u8,
-                    7,
-                    player.x_m,
-                    player.y_m,
-                    player.vx_m_s,
-                    player.vy_m_s,
-                );
-            }
-        }
 
         Ok(contact_pairs)
     }
 
     // Sync ball with owner if held/dribbled with natural dribble bounce
-    fn sync_ball_with_owner(&mut self) {
+    pub(in crate::engine) fn sync_ball_with_owner(&mut self) {
         if let Some(os) = self.state.ball.owner_slot {
             let team_idx = (os as usize) / 5;
             let r = self.state.team_states[team_idx].active_lineup_slots[(os as usize) % 5];
@@ -1796,6 +1282,7 @@ struct LiveOwnerStepContext {
     previous_ball_z_m: f64,
 }
 
+#[allow(dead_code)]
 pub(in crate::engine) fn nearest_visible_defender(
     visible_defenders: &[Option<(f64, f64)>; 5],
     target: (f64, f64),

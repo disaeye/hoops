@@ -157,6 +157,7 @@ impl DecisionDiagnosticProbe {
 }
 
 /// Formats a [`CandidateAction`] into a concise human-readable label.
+#[allow(dead_code)]
 pub fn format_candidate_action(action: CandidateAction) -> String {
     match action {
         CandidateAction::Shoot => "Shoot".to_owned(),
@@ -170,6 +171,7 @@ pub fn format_candidate_action(action: CandidateAction) -> String {
 }
 
 /// Extracts up to `limit` highest-scoring candidates in descending score order.
+#[allow(dead_code)]
 pub fn top_candidate_scores(
     scored: &[(CandidateAction, f64)],
     limit: usize,

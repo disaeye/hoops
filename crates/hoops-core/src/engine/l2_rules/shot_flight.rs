@@ -336,6 +336,12 @@ impl SimulationEngine {
                         self.state.scoring_run_pts[shooter_team_idx].saturating_add(points);
                     self.state.scoring_run_pts[def_idx] = 0;
                     self.record_defense_possession_outcome(def_idx, shooter_team_idx, points);
+                    self.record_shot_outcome_in_memory(
+                        shooter_team_idx,
+                        sctx.shooter_roster_idx,
+                        sctx.shot_value >= 3,
+                        true,
+                    );
                     self.state.ball.position_m =
                         [rim_xy.0, rim_xy.1, self.geom.rim_height_m - 0.12];
                     self.state.ball.velocity_m_s = [0.0, 0.0, -2.35];
@@ -449,6 +455,12 @@ impl SimulationEngine {
                     self.reset_possession_epoch();
                     self.reset_substage_counters();
                     self.record_defense_possession_outcome(def_idx, shooter_team_idx, 0);
+                    self.record_shot_outcome_in_memory(
+                        shooter_team_idx,
+                        sctx.shooter_roster_idx,
+                        sctx.shot_value >= 3,
+                        false,
+                    );
                     self.state.game_phase = GamePhase::LiveBall;
                     self.state.ball.last_team_control_side = self.state.possession_side;
                     let dr_p = &self.state.players[dr as usize];
@@ -635,6 +647,12 @@ impl SimulationEngine {
             self.state.ball_fx_flags |= 0x10;
             self.state.ball_fx_timer_ds = 6;
         }
+        self.record_shot_outcome_in_memory(
+            shooter_team_idx,
+            sctx.shooter_roster_idx,
+            sctx.shot_value >= 3,
+            made,
+        );
 
         let shot_event_seq = self.state.next_event_seq;
         self.push_event(GameRecordEventPayload::ShotResolved {

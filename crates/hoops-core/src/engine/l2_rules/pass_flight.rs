@@ -1,8 +1,6 @@
 //! L2 传球飞行、传球路线抢断/拨球干扰与接球/散球结算。
 
 use crate::config_ir::{AttrIdx, PlayActionKindV2};
-#[cfg(test)]
-use crate::engine::probes::clutch_probe;
 use crate::engine::{frames::footwork_for_catch, SimulationEngine};
 use crate::execution_hooks;
 use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
@@ -555,9 +553,7 @@ impl SimulationEngine {
                 || new_pos[2] > snap.physical.standing_reach_cm * 0.01 + receiver.z_m + 0.14
         };
         if cannot_reach {
-            #[cfg(test)]
-            clutch_probe::loose_pass("unreachable_endpoint");
-            // 传球落空：球变为无归属的散球，但不得保留传球速度——否则它会在两拍内
+                        // 传球落空：球变为无归属的散球，但不得保留传球速度——否则它会在两拍内
             // 飞出边线并被误记为界外失误（实测每场 132 次）。散球速度按地面物理接管，
             // 水平方向保留但大幅降速。
             // 依 NBA Rule 8 §II-3 / FIBA Art. 23.2.1，球最后触球人仍是传球者，
@@ -618,9 +614,7 @@ impl SimulationEngine {
                 base_loss_prob
             };
             if u_bob < loss_prob {
-                #[cfg(test)]
-                clutch_probe::loose_pass("failed_catch_roll");
-                self.intent.pre_catch_scan[off_idx] = None;
+                                self.intent.pre_catch_scan[off_idx] = None;
                 self.state.ball.ball_state = BallState::Loose;
                 self.state.ball.owner_slot = None;
                 self.state.ball.last_touched_by_slot = Some(pass.passer_slot.raw());
@@ -663,10 +657,10 @@ impl SimulationEngine {
         self.state.ball.last_touched_by_slot = Some(pass.target_slot.raw());
         self.state.ball.last_passer_roster_idx = Some(pass_r);
         self.state.ball.last_pass_completed_tick = self.state.sim_tick;
-        self.wake_offball_actors_on_event(0, true);
-        self.wake_offball_actors_on_event(1, true);
-        self.wake_defense_actors_on_event(0, true);
-        self.wake_defense_actors_on_event(1, true);
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::abort_flags::BALL_OWNER_CHANGED
+                | crate::engine::l3_cognition::abort_flags::PASS_IN_FLIGHT,
+        );
         if recv_r != ROSTER_IDX_NONE {
             let (rx, ry, rz, r_oob) = {
                 let rp = &mut self.state.players[recv_r as usize];
@@ -731,8 +725,8 @@ impl SimulationEngine {
         // shifts one link along the configured rotation chain so the
         // new ball handler is picked up by the next defender.
         if recv_r != ROSTER_IDX_NONE && self.state.ball_in_frontcourt {
-            let new_handler_pos = pass.target_slot.lineup_pos();
-            let _moved = self.apply_domino_rotation(def_idx, new_handler_pos);
+            let _new_handler_pos = pass.target_slot.lineup_pos();
+            // Emergence v2: defenders react autonomously via WorldBelief & ActiveIntent (no central domino write)
         }
         // Trigger Flow Pass & Cut on perimeter frontcourt pass
         if self.state.ball_in_frontcourt
@@ -762,7 +756,7 @@ impl SimulationEngine {
                         phase.actions[pass_role].0 == PlayActionKindV2::SetScreen as u8
                     })
                 });
-            if !is_setting_screen && !self.uses_strict_offball(off_idx, pass_r) {
+            if !is_setting_screen {
                 let rim_pt = self.geom.rim_xy(off_attack_dir);
                 let mut active_cutters = 0usize;
                 let mut paint_clear = true;

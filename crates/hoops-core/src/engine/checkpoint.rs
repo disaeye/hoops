@@ -1,5 +1,10 @@
 //! Native, phase-boundary checkpoint; independent of the legacy checkpoint and wire hash.
 
+use super::l3_cognition::{
+    harness::{read_coi1_tlv_opt, read_plh1_tlv_opt, write_coi1_tlv, write_plh1_tlv},
+    PlayerHarness,
+};
+use super::l4_coach::coach_intent::CoachIntent;
 use super::{RefereeOverride, SimulationEngine, SwitchIsoState};
 use crate::execution_hooks::{
     DecisionPointId, MatchPolicies, PersonalScope, PolicyBindingSnapshot, PolicySwitchError,
@@ -70,6 +75,8 @@ pub struct SliceCheckpointV3 {
     policies: PolicyControlSnapshot,
     ccd_hooks: (bool, bool),
     referee: Option<RefereeOverride>,
+    player_harnesses: [PlayerHarness; 10],
+    coach_intents: Option<[CoachIntent; 2]>,
 }
 
 impl SliceCheckpointV3 {
@@ -98,6 +105,7 @@ impl SimulationEngine {
             // snapshot must not repeat it.
             core: EngineCheckpointSnapshotV2 {
                 intent: None,
+                player_harnesses: None,
                 ..self.capture_checkpoint_snapshot()
             },
             last_hashes: self.last_hashes,
@@ -117,6 +125,8 @@ impl SimulationEngine {
                 self.debug_ccd_hooks.capture_sub_segments,
             ),
             referee: self.debug_referee_override,
+            player_harnesses: self.player_harnesses,
+            coach_intents: Some(self.coach_intents),
         };
         c.validate()?;
         Ok(c)
@@ -159,6 +169,12 @@ impl SimulationEngine {
         engine.debug_ccd_hooks.force_dykstra_early_exit = checkpoint.ccd_hooks.0;
         engine.debug_ccd_hooks.capture_sub_segments = checkpoint.ccd_hooks.1;
         engine.debug_referee_override = checkpoint.referee;
+        engine.player_harnesses = checkpoint.player_harnesses;
+        if let Some(ci) = checkpoint.coach_intents {
+            engine.coach_intents = ci;
+        } else {
+            engine.refresh_coach_intents();
+        }
         engine.policies = policies;
         engine.restore_policy_control(&checkpoint.policies)?;
         Ok(engine)
@@ -177,11 +193,13 @@ impl SliceCheckpointV3 {
     }
 
     #[cfg(test)]
+#[allow(dead_code)]
     pub(super) fn hold_commitments_for_test(&self) -> [Option<super::HoldCommitment>; 2] {
         self.intent.hold_commitments
     }
 
     #[cfg(test)]
+#[allow(dead_code)]
     pub(super) fn persistent_hold_semantics_for_test(&self) -> bool {
         self.persistent_hold_semantics
     }
@@ -408,10 +426,17 @@ impl SliceCheckpointV3 {
                 write_strict_policy(state, &mut out);
             }
         }
+        if version >= VERSION {
+            write_plh1_tlv(&self.player_harnesses, &mut out);
+            if let Some(ci) = &self.coach_intents {
+                write_coi1_tlv(ci, &mut out);
+            }
+        }
         out
     }
 
     #[cfg(test)]
+#[allow(dead_code)]
     pub(super) fn encode_legacy_v3(&self) -> Result<Vec<u8>, SliceCheckpointError> {
         self.validate()?;
         let core_bytes = self.core.try_to_canonical_le_bytes()?;
@@ -564,6 +589,13 @@ impl SliceCheckpointV3 {
         if version < V5 {
             intent.strict_policy = read_strict_policy(&mut r)?;
         }
+        let (player_harnesses, coach_intents) = if version >= VERSION {
+            let ph = read_plh1_tlv_opt(&mut r)?.unwrap_or([PlayerHarness::default(); 10]);
+            let ci = read_coi1_tlv_opt(&mut r)?;
+            (ph, ci)
+        } else {
+            ([PlayerHarness::default(); 10], None)
+        };
         r.ensure_eof()?;
         let checkpoint = Self {
             anchor,
@@ -581,6 +613,8 @@ impl SliceCheckpointV3 {
             policies,
             ccd_hooks,
             referee,
+            player_harnesses,
+            coach_intents,
         };
         checkpoint.validate()?;
         if version == VERSION && checkpoint.try_payload()? != payload {

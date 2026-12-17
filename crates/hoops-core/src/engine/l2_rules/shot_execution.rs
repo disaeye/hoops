@@ -63,7 +63,7 @@ impl SimulationEngine {
         }
     }
 
-    pub(super) fn shot_assist_quality(&self, off_idx: usize, catch_and_shoot: bool) -> f64 {
+    pub(in crate::engine) fn shot_assist_quality(&self, off_idx: usize, catch_and_shoot: bool) -> f64 {
         if !catch_and_shoot
             || self
                 .state
@@ -87,7 +87,8 @@ impl SimulationEngine {
     }
 
     /// Rip-Through 判罚：假动作期间防守人伸手接触，按普通防守犯规停表，进攻方保留球权
-    pub(super) fn open_rip_through_foul(
+#[allow(dead_code)]
+    pub(in crate::engine) fn open_rip_through_foul(
         &mut self,
         off_idx: usize,
         owner_r: u8,
@@ -133,7 +134,7 @@ impl SimulationEngine {
 
     /// 前摇期间投篮人腾空后，贴地防守人进入其解析落地点圆柱体即构成着陆区侵犯（NBA Rule 12B §VI / FIBA Art. 33.7）
     /// 返回 `true` 表示已开启判罚窗口，本拍决策终止
-    pub(super) fn landing_zone_foul_during_windup(
+    pub(in crate::engine) fn landing_zone_foul_during_windup(
         &mut self,
         off_idx: usize,
         shooter_r: u8,
@@ -223,71 +224,8 @@ impl SimulationEngine {
         Ok(true)
     }
 
-    pub(super) fn react_to_shot_motion(
-        &mut self,
-        def_idx: usize,
-        defender: u8,
-        x: f64,
-        y: f64,
-        distance: f64,
-    ) {
-        if defender == ROSTER_IDX_NONE {
-            return;
-        }
-        // Strict defenders get their own locally derived offer, not the result
-        // of the legacy geometry/eligibility checks below.
-        let base_reach = self.tunables.physics.shot_windup_params[3];
-        let (closing_spd, alignment, grounded) = {
-            let player = &self.state.players[usize::from(defender)];
-            let dx = x - player.x_m;
-            let dy = y - player.y_m;
-            let closing = if distance > 1.0e-5 {
-                (player.vx_m_s * dx + player.vy_m_s * dy) / distance
-            } else {
-                0.0
-            };
-            let align = dx * libm::cos(player.facing_rad) + dy * libm::sin(player.facing_rad);
-            (closing, align, player.z_m <= 0.0 && player.vz_m_s == 0.0)
-        };
-        let is_fast_closeout = closing_spd >= 1.6;
-        let eff_reach = if is_fast_closeout {
-            base_reach + ((closing_spd - 1.2) * 0.42).clamp(0.25, 1.50)
-        } else {
-            base_reach
-        };
-        if distance > eff_reach || !grounded || alignment < 0.35 * distance {
-            return;
-        }
-        let jump_reach = if is_fast_closeout {
-            base_reach + 0.35
-        } else {
-            base_reach
-        };
-        if distance <= jump_reach {
-            let strict = self.strict_shot_motion(def_idx, defender);
-            if strict == Some(false) {
-                return;
-            }
-            if strict.is_none()
-                && !self.choose_contest(def_idx, defender, execution_hooks::ShotCue::MotionObserved)
-            {
-                return;
-            }
-            let snap = &self.teams[def_idx].players[usize::from(defender) % 15];
-            let player = &mut self.state.players[usize::from(defender)];
-            player.action_state = PlayerActionState::ContestJump;
-            player.vz_m_s = 2.5 + 0.9 * f64::from(snap.attributes[AttrIdx::Vertical]) / 99.0;
-        } else if is_fast_closeout {
-            // Mid-range aggressive closeout bites on the motion: one-shot hard brake & overshoot recovery.
-            let player = &mut self.state.players[usize::from(defender)];
-            if player.contact_recovery_ticks == 0 {
-                player.contact_recovery_ticks = 4;
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn release_field_goal(
+    pub(in crate::engine) fn release_field_goal(
         &mut self,
         off_idx: usize,
         owner_slot: u8,
@@ -609,8 +547,9 @@ impl SimulationEngine {
             }
 
             // Wake off-ball attackers & defenders on shot release (respecting individual t_min_ticks)
-            self.wake_offball_actors_on_event(off_idx, true);
-            self.wake_defense_actors_on_event(def_idx, true);
+            self.interrupt_harnesses_on_world_event(
+                crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+            );
 
             let has_custom_ref = self.decision_router.has_custom_referee_provider();
             let ref_release_foul = if windup_deferred_foul.is_none()
@@ -649,6 +588,8 @@ impl SimulationEngine {
                 windup_foul.call.ft_count = shot_val;
                 Some(windup_foul)
             } else if ref_release_foul {
+                self.state.game_clock_running = false;
+                self.state.shot_clock_running = false;
                 Some(DeferredShotFoul {
                     call: RuleCallSnapshot {
                         rule_code: RuleCode::FOUL_SHOOTING,
@@ -761,7 +702,7 @@ impl SimulationEngine {
     }
 }
 
-pub(super) fn shot_action_for(form: ShotForm) -> PlayerActionState {
+pub(in crate::engine) fn shot_action_for(form: ShotForm) -> PlayerActionState {
     match form {
         ShotForm::Dunk => PlayerActionState::Dunk,
         ShotForm::Layup => PlayerActionState::Layup,
@@ -769,7 +710,7 @@ pub(super) fn shot_action_for(form: ShotForm) -> PlayerActionState {
     }
 }
 
-pub(super) fn shot_contest_3d(delta: (f64, f64), release_z: f64, hand_z: f64, facing: f64) -> f64 {
+pub(in crate::engine) fn shot_contest_3d(delta: (f64, f64), release_z: f64, hand_z: f64, facing: f64) -> f64 {
     let horizontal = libm::hypot(delta.0, delta.1);
     let distance = libm::hypot(horizontal, (release_z + BALL_RADIUS_M - hand_z).max(0.0));
     let alignment = if horizontal > 1.0e-6 {
@@ -780,7 +721,7 @@ pub(super) fn shot_contest_3d(delta: (f64, f64), release_z: f64, hand_z: f64, fa
     (1.0 - distance / 2.6).max(0.0) * (0.35 + 0.65 * alignment.clamp(0.0, 1.0))
 }
 
-pub(super) fn shot_windup_for(
+pub(in crate::engine) fn shot_windup_for(
     tunables: &EngineTunables,
     action: PlayerActionState,
     catch_and_shoot: bool,
@@ -901,5 +842,146 @@ mod assist_candidate_tests {
         // within a few seconds of the catch.
         assert!((6..=20).contains(&d), "dribble window {d} ticks");
         assert!((15..=50).contains(&a), "pass-age window {a} ticks");
+    }
+}
+
+impl SimulationEngine {
+    /// L2 飞行中干扰判定：当球已离手处于飞行阶段，决定防守人是否起跳封盖/干扰
+    pub(in crate::engine) fn choose_contest(
+        &mut self,
+        def_idx: usize,
+        roster: u8,
+        cue: execution_hooks::ShotCue,
+    ) -> bool {
+        use execution_hooks::Reaction::{Jump, StayDown};
+        let side = Self::policy_side(def_idx);
+        let has_custom_def = self.decision_router.has_custom_provider_for_actor(
+            side,
+            Some(roster),
+            crate::decision::DecisionKind::DefensiveDecision,
+        );
+        if self.decision_router.should_invoke_for_actor(
+            side,
+            Some(roster),
+            crate::decision::DecisionKind::DefensiveDecision,
+        ) {
+            let mut ctx = std::collections::BTreeMap::new();
+            ctx.insert("shot_cue".to_string(), format!("{cue:?}"));
+            let legal = vec![
+                crate::decision::LegalAction {
+                    id: "jump_contest".to_string(),
+                    label: "Jump Contest".to_string(),
+                    description: "Jump to challenge the shot attempt".to_string(),
+                    code_score: Some(1.0),
+                },
+                crate::decision::LegalAction {
+                    id: "stay_down".to_string(),
+                    label: "Stay Down".to_string(),
+                    description: "Stay grounded to avoid pump-fake fouls and box out".to_string(),
+                    code_score: Some(0.3),
+                },
+            ];
+            let mut rng = || 0.5;
+            if let Some(chosen_id) = self.invoke_decision(
+                def_idx,
+                crate::decision::DecisionKind::DefensiveDecision,
+                Some(roster),
+                "Decide whether to jump to contest the shot or stay grounded.",
+                legal,
+                ctx,
+                &mut rng,
+            ) {
+                if has_custom_def {
+                    return chosen_id == "jump_contest";
+                }
+            }
+        }
+        let player = self.player_policy_observation(def_idx, roster);
+        let proposed = execution_hooks::decide_without_rng(
+            self.policies.at_player::<execution_hooks::Contest>(
+                player,
+                self.player_policy_slot(player.roster),
+            ),
+            &(player, cue),
+            &[StayDown, Jump],
+            &(),
+            |_| Some(Jump),
+            |_| true,
+        );
+        self.accept_policy::<execution_hooks::Contest>(def_idx, proposed) == Some(Jump)
+    }
+
+    /// 活球抢断：球权交给防守方并以其抢断人位置建立新的进攻回合
+#[allow(dead_code)]
+    pub(in crate::engine) fn award_live_steal(
+        &mut self,
+        off_idx: usize,
+        victim_r: u8,
+        stealer_r: u8,
+        stealer_slot: u8,
+    ) {
+        let def_idx = 1 - off_idx;
+        let off_side = if off_idx == 0 {
+            CommandSide::Home
+        } else {
+            CommandSide::Away
+        };
+        let def_side = off_side.opponent();
+        self.push_event(GameRecordEventPayload::TurnoverCommitted {
+            offender_roster_idx: victim_r,
+            team_side: off_idx as u8,
+            turnover_rule_code: RuleCode::NONE as u16,
+            stealer_roster_idx: stealer_r,
+            is_live_steal: 1,
+        });
+        self.state.possession_side = Some(def_side);
+        self.reset_possession_epoch();
+        self.record_defense_possession_outcome(def_idx, off_idx, 0);
+        let sc = compute_shot_clock_reset(
+            ShotClockScenario::LiveStealOrDefRebound,
+            self.state.shot_clock_ds,
+            self.state.game_clock_ds,
+            &self.ruleset,
+        );
+        let gc_ds = self.state.game_clock_ds;
+        crate::rules::set_clocks_exact_ds(&mut self.state, gc_ds, sc);
+        self.state.shot_clock_running = sc.is_some();
+        self.state.ball.ball_state = BallState::Held;
+        self.state.ball.owner_slot = Some(stealer_slot);
+        self.state.ball.last_touched_by_slot = Some(stealer_slot);
+        self.state.ball.last_team_control_side = Some(def_side);
+        let gather_tick = self.state.sim_tick;
+        let gather_game_clock_ds = self.state.game_clock_ds;
+        {
+            let victim = &mut self.state.players[usize::from(victim_r)];
+            victim.pump_fake_ticks = 0;
+            if victim.action_state == PlayerActionState::PumpFake {
+                victim.action_state = PlayerActionState::Idle;
+            }
+        }
+        let (dx, dy) = {
+            let dp = &mut self.state.players[usize::from(stealer_r)];
+            dp.action_state = PlayerActionState::Catch;
+            dp.action_timer_ds = 4;
+            dp.feet_set_ticks = 0;
+            dp.footwork = crate::engine::frames::footwork_for_catch(
+                dp.z_m > 0.02 || dp.vz_m_s > 0.0,
+                gather_tick,
+                gather_game_clock_ds,
+            );
+            (dp.x_m, dp.y_m)
+        };
+        self.state.ball.position_m = [dx, dy, 1.25];
+        self.state.ball_in_frontcourt =
+            self.player_control_is_in_frontcourt(def_idx, stealer_r, dx);
+        self.state.backcourt_8s_timer_ds = 0;
+        self.start_offensive_possession(def_idx, false, true);
+        self.push_event(GameRecordEventPayload::PossessionEstablished {
+            possession_id: self.state.possession_id,
+            side: def_idx as u8,
+            handler_roster_idx: stealer_r,
+            trigger_kind: 3,
+            new_shot_clock_ds: crate::engine::encode_shot_clock_opt(self.state.shot_clock_ds),
+        });
     }
 }

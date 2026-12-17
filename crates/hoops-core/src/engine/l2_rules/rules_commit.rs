@@ -672,10 +672,10 @@ impl SimulationEngine {
             p.help_target_valid = false;
             p.help_reaction_timer_ds = 0;
         }
-        self.wake_offball_actors_on_event(0, true);
-        self.wake_offball_actors_on_event(1, true);
-        self.wake_defense_actors_on_event(0, true);
-        self.wake_defense_actors_on_event(1, true);
+        self.interrupt_harnesses_on_world_event(
+            crate::engine::l3_cognition::abort_flags::POSSESSION_CHANGED
+                | crate::engine::l3_cognition::abort_flags::BALL_OWNER_CHANGED,
+        );
     }
 
     pub(in crate::engine) fn trigger_turnover_stoppage(

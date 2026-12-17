@@ -1,0 +1,708 @@
+//! L3 统一球员认知外壳（PlayerHarness）：定长、Copy、0 堆分配、确定性。
+//!
+//! 引擎内持有 `[PlayerHarness; 10]`，经由 `PLH1` TLV 纳入 `HSC3` 检查点序列化，
+//! 确保任意拍中断恢复与连续仿真 100% 位级一致。
+
+use crate::canonical_le_bytes::{CanonicalLeBytes, CanonicalReader, DecodeError};
+use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
+
+/// `HSC3` 检查点中的 PlayerHarness TLV 魔数。
+pub const PLAYER_HARNESS_TAG: &[u8; 4] = b"PLH1";
+/// `HSC3` 检查点中的 CoachIntent TLV 魔数。
+pub const COACH_INTENT_TAG: &[u8; 4] = b"COI1";
+
+/// 意图中断事件位掩码。
+pub mod abort_flags {
+    pub const POSSESSION_CHANGED: u16 = 1 << 0;
+    pub const BALL_OWNER_CHANGED: u16 = 1 << 1;
+    pub const SHOT_RELEASED: u16 = 1 << 2;
+    pub const PASS_IN_FLIGHT: u16 = 1 << 3;
+    pub const HANDLER_DRIVING: u16 = 1 << 4;
+    pub const SCREEN_CONTACT: u16 = 1 << 5;
+    pub const DEFENDER_OPENED_LANE: u16 = 1 << 6;
+    pub const ARRIVED_TARGET: u16 = 1 << 7;
+    pub const ALL_LIVE_EVENTS: u16 = 0x00FF;
+}
+
+/// 单个场上槽位的感知信念（公开物理观测 + 视野新鲜度）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeliefSlot {
+    pub pos_xy: [f64; 2],
+    pub vel_xy: [f64; 2],
+    pub facing_rad: f64,
+    pub staleness_ticks: u16,
+    pub visible: bool,
+    pub active: bool,
+    pub has_ball: bool,
+    /// 公开可见的收球态（仅在视野锥内刷新，绝不绕过 WorldBelief 直读对手底层状态）。
+    pub dribble_gathered: bool,
+    /// 公开可见的动作提示码（对应 `PlayerActionState as u8`）。
+    pub action_cue: u8,
+}
+
+impl Default for BeliefSlot {
+    fn default() -> Self {
+        Self {
+            pos_xy: [0.0, 0.0],
+            vel_xy: [0.0, 0.0],
+            facing_rad: 0.0,
+            staleness_ticks: 0,
+            visible: false,
+            active: false,
+            has_ball: false,
+            dribble_gathered: false,
+            action_cue: 0,
+        }
+    }
+}
+
+/// 球体感知信念。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallBelief {
+    pub pos_xy: [f64; 2],
+    pub vel_xy: [f64; 2],
+    /// 持球人槽位（`0..10`，无持球人时为 `0xFF`）。
+    pub owner_slot: u8,
+    pub in_flight: bool,
+    pub is_shot: bool,
+    pub staleness_ticks: u16,
+    pub visible: bool,
+}
+
+impl Default for BallBelief {
+    fn default() -> Self {
+        Self {
+            pos_xy: [0.0, 0.0],
+            vel_xy: [0.0, 0.0],
+            owner_slot: 0xFF,
+            in_flight: false,
+            is_shot: false,
+            staleness_ticks: 0,
+            visible: false,
+        }
+    }
+}
+
+/// 单个球员的局部世界信念（基于视野锥更新，视野外按速度外推并递增 `staleness_ticks`）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WorldBelief {
+    pub actors: [BeliefSlot; 10],
+    pub ball: BallBelief,
+    pub last_update_tick: u32,
+}
+
+
+
+/// 轻量级跨回合 EMA 经验记忆（严格仅由公开可见的场上事件更新）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GameMemory {
+    /// 对手防挡拆绕下倾向 EMA `[0.0, 1.0]`
+    pub opp_pnr_under_ema: f32,
+    /// 对手防挡拆换防倾向 EMA `[0.0, 1.0]`
+    pub opp_pnr_switch_ema: f32,
+    /// 自身持球遭遇夹击频率 EMA `[0.0, 1.0]`
+    pub double_team_freq_ema: f32,
+    /// 对手 5 个场上槽位的外线投篮热度 EMA `[0.0, 1.0]`（0.5 为中性）
+    pub shooter_hot_ema: [f32; 5],
+    /// 犯规麻烦谨慎度 `[0.0, 1.0]`
+    pub foul_trouble_caution: f32,
+    /// 自身外线手感 EMA `[0.0, 1.0]`（0.5 为中性）
+    pub own_shot_rhythm_ema: f32,
+    /// 连续遭遇防挡拆绕下次数（按挡拆事件/回合去重）
+    pub pnr_under_streak: u8,
+    /// 上次记录挡拆防守观察的回合 ID（用于事件级去重，防止 10Hz 逐拍重复累加）
+    pub last_pnr_obs_possession_id: u32,
+    /// 上次记录挡拆防守观察的拍号
+    pub last_pnr_obs_tick: u32,
+}
+
+impl Default for GameMemory {
+    fn default() -> Self {
+        Self {
+            opp_pnr_under_ema: 0.25,
+            opp_pnr_switch_ema: 0.20,
+            double_team_freq_ema: 0.10,
+            shooter_hot_ema: [0.50; 5],
+            foul_trouble_caution: 0.0,
+            own_shot_rhythm_ema: 0.50,
+            pnr_under_streak: 0,
+            last_pnr_obs_possession_id: u32::MAX,
+            last_pnr_obs_tick: 0,
+        }
+    }
+}
+
+/// 全队 10 人统一的持续意图枚举（覆盖持球、无球与防守）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum IntentKind {
+    // --- 持球意图 (0..=5) ---
+    Shoot = 0,
+    Drive = 1,
+    Pass = 2,
+    PostUp = 3,
+    CallScreen = 4,
+    #[default]
+    Hold = 5,
+
+    // --- 无球意图 (6..=12) ---
+    Cut = 6,
+    PopOut = 7,
+    SetScreen = 8,
+    Relocate = 9,
+    CrashBoard = 10,
+    TransitionBack = 11,
+    HoldSpace = 12,
+
+    // --- 防守意图 (13..=22) ---
+    GuardBall = 13,
+    ContestShot = 14,
+    HelpRim = 15,
+    StuntRecover = 16,
+    RotateCloseout = 17,
+    SwitchAssign = 18,
+    FightOverScreen = 19,
+    GoUnderScreen = 20,
+    BoxOut = 21,
+    DenyPass = 22,
+}
+
+impl IntentKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Shoot),
+            1 => Some(Self::Drive),
+            2 => Some(Self::Pass),
+            3 => Some(Self::PostUp),
+            4 => Some(Self::CallScreen),
+            5 => Some(Self::Hold),
+            6 => Some(Self::Cut),
+            7 => Some(Self::PopOut),
+            8 => Some(Self::SetScreen),
+            9 => Some(Self::Relocate),
+            10 => Some(Self::CrashBoard),
+            11 => Some(Self::TransitionBack),
+            12 => Some(Self::HoldSpace),
+            13 => Some(Self::GuardBall),
+            14 => Some(Self::ContestShot),
+            15 => Some(Self::HelpRim),
+            16 => Some(Self::StuntRecover),
+            17 => Some(Self::RotateCloseout),
+            18 => Some(Self::SwitchAssign),
+            19 => Some(Self::FightOverScreen),
+            20 => Some(Self::GoUnderScreen),
+            21 => Some(Self::BoxOut),
+            22 => Some(Self::DenyPass),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shoot => "shoot",
+            Self::Drive => "drive",
+            Self::Pass => "pass",
+            Self::PostUp => "post_up",
+            Self::CallScreen => "call_screen",
+            Self::Hold => "hold",
+            Self::Cut => "cut",
+            Self::PopOut => "pop_out",
+            Self::SetScreen => "set_screen",
+            Self::Relocate => "relocate",
+            Self::CrashBoard => "crash_board",
+            Self::TransitionBack => "transition_back",
+            Self::HoldSpace => "hold_space",
+            Self::GuardBall => "guard_ball",
+            Self::ContestShot => "contest_shot",
+            Self::HelpRim => "help_rim",
+            Self::StuntRecover => "stunt_recover",
+            Self::RotateCloseout => "rotate_closeout",
+            Self::SwitchAssign => "switch_assign",
+            Self::FightOverScreen => "fight_over_screen",
+            Self::GoUnderScreen => "go_under_screen",
+            Self::BoxOut => "box_out",
+            Self::DenyPass => "deny_pass",
+        }
+    }
+
+    pub const fn is_on_ball(self) -> bool {
+        (self as u8) <= 5
+    }
+
+    pub const fn is_off_ball(self) -> bool {
+        let v = self as u8;
+        v >= 6 && v <= 12
+    }
+
+    pub const fn is_defense(self) -> bool {
+        (self as u8) >= 13
+    }
+}
+
+/// 单个球员当前锁定的持续意图（含承诺拍数、已执行拍数与前提中止掩码）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveIntent {
+    pub kind: IntentKind,
+    /// 目标槽位（`0..10`；无特定目标时为 `0xFF`）
+    pub target_slot: u8,
+    /// 锚定的空间目标坐标（米）
+    pub target_xy: [f64; 2],
+    /// 承诺维持拍数（用于切换迟滞）
+    pub commit_ticks: u8,
+    /// 当前意图已持续拍数
+    pub elapsed_ticks: u8,
+    /// 选定时的综合效用分
+    pub utility: f32,
+    /// 启动拍号
+    pub start_tick: u32,
+    /// 中断事件位掩码（`abort_flags::*`）
+    pub abort_mask: u16,
+}
+
+impl Default for ActiveIntent {
+    fn default() -> Self {
+        Self {
+            kind: IntentKind::HoldSpace,
+            target_slot: 0xFF,
+            target_xy: [0.0, 0.0],
+            commit_ticks: 0,
+            elapsed_ticks: 0,
+            utility: 0.0,
+            start_tick: 0,
+            abort_mask: abort_flags::ALL_LIVE_EVENTS,
+        }
+    }
+}
+
+/// L1 运动学消费的统一速度模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum SpeedMode {
+    #[default]
+    Idle = 0,
+    HoldGround = 1,
+    Jog = 2,
+    DefSlide = 3,
+    Closeout = 4,
+    Sprint = 5,
+}
+
+impl SpeedMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Idle),
+            1 => Some(Self::HoldGround),
+            2 => Some(Self::Jog),
+            3 => Some(Self::DefSlide),
+            4 => Some(Self::Closeout),
+            5 => Some(Self::Sprint),
+            _ => None,
+        }
+    }
+
+    pub const fn tempo_scale(self) -> f64 {
+        match self {
+            Self::Idle | Self::HoldGround => 0.0,
+            Self::Jog => 0.68,
+            Self::DefSlide => 0.80,
+            Self::Closeout => 0.94,
+            Self::Sprint => 1.0,
+        }
+    }
+
+    pub const fn default_action(self) -> PlayerActionState {
+        match self {
+            Self::Idle | Self::HoldGround => PlayerActionState::Idle,
+            Self::Jog => PlayerActionState::Jog,
+            Self::DefSlide => PlayerActionState::DefSlide,
+            Self::Closeout => PlayerActionState::Closeout,
+            Self::Sprint => PlayerActionState::Sprint,
+        }
+    }
+}
+
+/// 统一输出给 L1 运动学的单一控制指令（彻底取代双轨混合）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorCommand {
+    pub target_xy: [f64; 2],
+    pub speed_mode: SpeedMode,
+    pub facing_rad: f64,
+    pub active: bool,
+    /// 可选覆盖动作态（例如 `SetScreen`、`Drive`、`PostBackdown`、`NavScreen`）
+    pub action_override: Option<PlayerActionState>,
+    /// 是否正在稳步设掩护（供 L1 `screens.rs` 与 CCD 物理阻挡识别）
+    pub holding_screen: bool,
+}
+
+impl Default for MotorCommand {
+    fn default() -> Self {
+        Self {
+            target_xy: [0.0, 0.0],
+            speed_mode: SpeedMode::Idle,
+            facing_rad: 0.0,
+            active: false,
+            action_override: None,
+            holding_screen: false,
+        }
+    }
+}
+
+/// 单个场上球员的统一认知与执行外壳（`Copy`、定长、0 堆分配）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerHarness {
+    /// 当前槽位绑定的花名册索引（换人时检测变化并重置槽位瞬态）
+    pub roster_idx: u8,
+    pub belief: WorldBelief,
+    pub memory: GameMemory,
+    pub intent: ActiveIntent,
+    pub motor: MotorCommand,
+    /// 下次常规认知评估拍号（遵循 `CognitiveBounds` 异步节拍）
+    pub next_decision_tick: u32,
+    /// 记录上次所属回合，用于回合切换清理瞬态意图
+    pub last_possession_id: u32,
+}
+
+impl Default for PlayerHarness {
+    fn default() -> Self {
+        Self {
+            roster_idx: ROSTER_IDX_NONE,
+            belief: WorldBelief::default(),
+            memory: GameMemory::default(),
+            intent: ActiveIntent::default(),
+            motor: MotorCommand::default(),
+            next_decision_tick: 0,
+            last_possession_id: 0,
+        }
+    }
+}
+
+impl PlayerHarness {
+    /// 换人或开局时重置该槽位。
+    pub fn reset_for_roster(&mut self, roster_idx: u8, possession_id: u32) {
+        *self = Self {
+            roster_idx,
+            last_possession_id: possession_id,
+            ..Self::default()
+        };
+    }
+
+    /// 新回合开始时清空瞬态意图与运动指令，保留跨回合 `GameMemory` 与已建立的 `WorldBelief`。
+    pub fn reset_for_new_possession(&mut self, possession_id: u32, current_tick: u32) {
+        self.intent = ActiveIntent {
+            start_tick: current_tick,
+            ..ActiveIntent::default()
+        };
+        self.motor = MotorCommand::default();
+        self.next_decision_tick = current_tick;
+        self.last_possession_id = possession_id;
+    }
+}
+
+// ============================================================================
+// `PLH1` TLV 紧凑确定性编解码（用于 `HSC3` 检查点位级一致）
+// ============================================================================
+
+fn write_f32_le(v: f32, out: &mut Vec<u8>) {
+    let bits = if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+    out.extend_from_slice(&bits.to_le_bytes());
+}
+
+fn read_f32_le(r: &mut CanonicalReader<'_>) -> Result<f32, DecodeError> {
+    let b = r.read_bytes(4)?;
+    let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if !v.is_finite() {
+        return Err(DecodeError::NonFiniteValue);
+    }
+    Ok(v)
+}
+
+fn write_belief_slot(s: &BeliefSlot, out: &mut Vec<u8>) {
+    s.pos_xy.write_canonical_le(out);
+    s.vel_xy.write_canonical_le(out);
+    s.facing_rad.write_canonical_le(out);
+    s.staleness_ticks.write_canonical_le(out);
+    let flags = u8::from(s.visible)
+        | (u8::from(s.active) << 1)
+        | (u8::from(s.has_ball) << 2)
+        | (u8::from(s.dribble_gathered) << 3);
+    flags.write_canonical_le(out);
+    s.action_cue.write_canonical_le(out);
+}
+
+fn read_belief_slot(r: &mut CanonicalReader<'_>) -> Result<BeliefSlot, DecodeError> {
+    let pos_xy = <[f64; 2]>::read_canonical_le(r)?;
+    let vel_xy = <[f64; 2]>::read_canonical_le(r)?;
+    let facing_rad = f64::read_canonical_le(r)?;
+    let staleness_ticks = u16::read_canonical_le(r)?;
+    let flags = u8::read_canonical_le(r)?;
+    let action_cue = u8::read_canonical_le(r)?;
+    Ok(BeliefSlot {
+        pos_xy,
+        vel_xy,
+        facing_rad,
+        staleness_ticks,
+        visible: (flags & 1) != 0,
+        active: (flags & 2) != 0,
+        has_ball: (flags & 4) != 0,
+        dribble_gathered: (flags & 8) != 0,
+        action_cue,
+    })
+}
+
+fn write_player_harness(h: &PlayerHarness, out: &mut Vec<u8>) {
+    h.roster_idx.write_canonical_le(out);
+    // WorldBelief
+    for slot in &h.belief.actors {
+        write_belief_slot(slot, out);
+    }
+    h.belief.ball.pos_xy.write_canonical_le(out);
+    h.belief.ball.vel_xy.write_canonical_le(out);
+    h.belief.ball.owner_slot.write_canonical_le(out);
+    let ball_flags = u8::from(h.belief.ball.in_flight)
+        | (u8::from(h.belief.ball.is_shot) << 1)
+        | (u8::from(h.belief.ball.visible) << 2);
+    ball_flags.write_canonical_le(out);
+    h.belief.ball.staleness_ticks.write_canonical_le(out);
+    h.belief.last_update_tick.write_canonical_le(out);
+    // GameMemory
+    write_f32_le(h.memory.opp_pnr_under_ema, out);
+    write_f32_le(h.memory.opp_pnr_switch_ema, out);
+    write_f32_le(h.memory.double_team_freq_ema, out);
+    for &hot in &h.memory.shooter_hot_ema {
+        write_f32_le(hot, out);
+    }
+    write_f32_le(h.memory.foul_trouble_caution, out);
+    write_f32_le(h.memory.own_shot_rhythm_ema, out);
+    h.memory.pnr_under_streak.write_canonical_le(out);
+    h.memory.last_pnr_obs_possession_id.write_canonical_le(out);
+    h.memory.last_pnr_obs_tick.write_canonical_le(out);
+    // ActiveIntent
+    (h.intent.kind as u8).write_canonical_le(out);
+    h.intent.target_slot.write_canonical_le(out);
+    h.intent.target_xy.write_canonical_le(out);
+    h.intent.commit_ticks.write_canonical_le(out);
+    h.intent.elapsed_ticks.write_canonical_le(out);
+    write_f32_le(h.intent.utility, out);
+    h.intent.start_tick.write_canonical_le(out);
+    h.intent.abort_mask.write_canonical_le(out);
+    // MotorCommand
+    h.motor.target_xy.write_canonical_le(out);
+    (h.motor.speed_mode as u8).write_canonical_le(out);
+    h.motor.facing_rad.write_canonical_le(out);
+    let motor_flags = u8::from(h.motor.active) | (u8::from(h.motor.holding_screen) << 1);
+    motor_flags.write_canonical_le(out);
+    h.motor
+        .action_override
+        .map(|a| a as u8)
+        .write_canonical_le(out);
+    // Clocks
+    h.next_decision_tick.write_canonical_le(out);
+    h.last_possession_id.write_canonical_le(out);
+}
+
+fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, DecodeError> {
+    let roster_idx = u8::read_canonical_le(r)?;
+    let mut actors = [BeliefSlot::default(); 10];
+    for slot in &mut actors {
+        *slot = read_belief_slot(r)?;
+    }
+    let ball_pos_xy = <[f64; 2]>::read_canonical_le(r)?;
+    let ball_vel_xy = <[f64; 2]>::read_canonical_le(r)?;
+    let ball_owner_slot = u8::read_canonical_le(r)?;
+    let ball_flags = u8::read_canonical_le(r)?;
+    let ball_staleness = u16::read_canonical_le(r)?;
+    let last_update_tick = u32::read_canonical_le(r)?;
+
+    let opp_pnr_under_ema = read_f32_le(r)?;
+    let opp_pnr_switch_ema = read_f32_le(r)?;
+    let double_team_freq_ema = read_f32_le(r)?;
+    let mut shooter_hot_ema = [0.5f32; 5];
+    for hot in &mut shooter_hot_ema {
+        *hot = read_f32_le(r)?;
+    }
+    let foul_trouble_caution = read_f32_le(r)?;
+    let own_shot_rhythm_ema = read_f32_le(r)?;
+    let pnr_under_streak = u8::read_canonical_le(r)?;
+    let last_pnr_obs_possession_id = u32::read_canonical_le(r)?;
+    let last_pnr_obs_tick = u32::read_canonical_le(r)?;
+
+    let kind_raw = u8::read_canonical_le(r)?;
+    let kind = IntentKind::from_u8(kind_raw).ok_or(DecodeError::InvalidFieldValue {
+        field: "plh1.intent.kind",
+    })?;
+    let target_slot = u8::read_canonical_le(r)?;
+    let intent_target_xy = <[f64; 2]>::read_canonical_le(r)?;
+    let commit_ticks = u8::read_canonical_le(r)?;
+    let elapsed_ticks = u8::read_canonical_le(r)?;
+    let utility = read_f32_le(r)?;
+    let start_tick = u32::read_canonical_le(r)?;
+    let abort_mask = u16::read_canonical_le(r)?;
+
+    let motor_target_xy = <[f64; 2]>::read_canonical_le(r)?;
+    let speed_raw = u8::read_canonical_le(r)?;
+    let speed_mode = SpeedMode::from_u8(speed_raw).ok_or(DecodeError::InvalidFieldValue {
+        field: "plh1.motor.speed_mode",
+    })?;
+    let facing_rad = f64::read_canonical_le(r)?;
+    let motor_flags = u8::read_canonical_le(r)?;
+    let action_override = match Option::<u8>::read_canonical_le(r)? {
+        None => None,
+        Some(raw) => {
+            let act = PlayerActionState::from_u8(raw).ok_or(DecodeError::InvalidFieldValue {
+                field: "plh1.motor.action_override",
+            })?;
+            Some(act)
+        }
+    };
+    let next_decision_tick = u32::read_canonical_le(r)?;
+    let last_possession_id = u32::read_canonical_le(r)?;
+
+    Ok(PlayerHarness {
+        roster_idx,
+        belief: WorldBelief {
+            actors,
+            ball: BallBelief {
+                pos_xy: ball_pos_xy,
+                vel_xy: ball_vel_xy,
+                owner_slot: ball_owner_slot,
+                in_flight: (ball_flags & 1) != 0,
+                is_shot: (ball_flags & 2) != 0,
+                staleness_ticks: ball_staleness,
+                visible: (ball_flags & 4) != 0,
+            },
+            last_update_tick,
+        },
+        memory: GameMemory {
+            opp_pnr_under_ema,
+            opp_pnr_switch_ema,
+            double_team_freq_ema,
+            shooter_hot_ema,
+            foul_trouble_caution,
+            own_shot_rhythm_ema,
+            pnr_under_streak,
+            last_pnr_obs_possession_id,
+            last_pnr_obs_tick,
+        },
+        intent: ActiveIntent {
+            kind,
+            target_slot,
+            target_xy: intent_target_xy,
+            commit_ticks,
+            elapsed_ticks,
+            utility,
+            start_tick,
+            abort_mask,
+        },
+        motor: MotorCommand {
+            target_xy: motor_target_xy,
+            speed_mode,
+            facing_rad,
+            active: (motor_flags & 1) != 0,
+            action_override,
+            holding_screen: (motor_flags & 2) != 0,
+        },
+        next_decision_tick,
+        last_possession_id,
+    })
+}
+
+/// 将 `[PlayerHarness; 10]` 编码为 `PLH1` TLV（Tag 4B + Len 4B + Payload）。
+pub(crate) fn write_plh1_tlv(harnesses: &[PlayerHarness; 10], out: &mut Vec<u8>) {
+    out.extend_from_slice(PLAYER_HARNESS_TAG);
+    let len_pos = out.len();
+    0u32.write_canonical_le(out);
+    let payload_start = out.len();
+    for h in harnesses {
+        write_player_harness(h, out);
+    }
+    let payload_len = (out.len() - payload_start) as u32;
+    out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+}
+
+/// 若流中存在 `PLH1` TLV，则解码并返回 `[PlayerHarness; 10]`；缺失时返回 `Ok(None)` 以兼容历史快照。
+pub(crate) fn read_plh1_tlv_opt(
+    r: &mut CanonicalReader<'_>,
+) -> Result<Option<[PlayerHarness; 10]>, DecodeError> {
+    if r.remaining() < 4 {
+        return Ok(None);
+    }
+    let Some(peek) = r.peek_bytes(4) else {
+        return Ok(None);
+    };
+    if peek != PLAYER_HARNESS_TAG {
+        return Ok(None);
+    }
+    let _ = r.read_bytes(4)?;
+    let len = u32::read_canonical_le(r)? as usize;
+    let payload = r.read_bytes(len)?;
+    let mut sub = CanonicalReader::new(payload);
+    let mut harnesses = [PlayerHarness::default(); 10];
+    for h in &mut harnesses {
+        *h = read_player_harness(&mut sub)?;
+    }
+    sub.ensure_eof()?;
+    Ok(Some(harnesses))
+}
+
+/// 将 `[CoachIntent; 2]` 编码为 `COI1` TLV（确保检查点恢复时保留外部/回合 CoachIntent 覆盖）。
+pub(crate) fn write_coi1_tlv(
+    intents: &[crate::CoachIntent; 2],
+    out: &mut Vec<u8>,
+) {
+    out.extend_from_slice(COACH_INTENT_TAG);
+    let len_pos = out.len();
+    0u32.write_canonical_le(out);
+    let payload_start = out.len();
+    for ci in intents {
+        write_f32_le(ci.spacing_bias, out);
+        write_f32_le(ci.screen_bias, out);
+        write_f32_le(ci.pace_bias, out);
+        write_f32_le(ci.star_usage_bias, out);
+        write_f32_le(ci.paint_attack_bias, out);
+        ci.preferred_handler_slot.write_canonical_le(out);
+        write_f32_le(ci.rim_protect_priority, out);
+        write_f32_le(ci.pnr_drop_bias, out);
+        write_f32_le(ci.pnr_switch_bias, out);
+        write_f32_le(ci.pnr_blitz_bias, out);
+        write_f32_le(ci.perimeter_pressure, out);
+        write_f32_le(ci.help_aggressiveness, out);
+    }
+    let payload_len = (out.len() - payload_start) as u32;
+    out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+}
+
+/// 若流中存在 `COI1` TLV，则解码并返回 `[CoachIntent; 2]`；缺失时返回 `Ok(None)` 兼容历史快照。
+pub(crate) fn read_coi1_tlv_opt(
+    r: &mut CanonicalReader<'_>,
+) -> Result<Option<[crate::CoachIntent; 2]>, DecodeError> {
+    if r.remaining() < 4 {
+        return Ok(None);
+    }
+    let Some(peek) = r.peek_bytes(4) else {
+        return Ok(None);
+    };
+    if peek != COACH_INTENT_TAG {
+        return Ok(None);
+    }
+    let _ = r.read_bytes(4)?;
+    let len = u32::read_canonical_le(r)? as usize;
+    let payload = r.read_bytes(len)?;
+    let mut sub = CanonicalReader::new(payload);
+    let mut intents = [crate::CoachIntent::default(); 2];
+    for ci in &mut intents {
+        ci.spacing_bias = read_f32_le(&mut sub)?;
+        ci.screen_bias = read_f32_le(&mut sub)?;
+        ci.pace_bias = read_f32_le(&mut sub)?;
+        ci.star_usage_bias = read_f32_le(&mut sub)?;
+        ci.paint_attack_bias = read_f32_le(&mut sub)?;
+        ci.preferred_handler_slot = u8::read_canonical_le(&mut sub)?;
+        ci.rim_protect_priority = read_f32_le(&mut sub)?;
+        ci.pnr_drop_bias = read_f32_le(&mut sub)?;
+        ci.pnr_switch_bias = read_f32_le(&mut sub)?;
+        ci.pnr_blitz_bias = read_f32_le(&mut sub)?;
+        ci.perimeter_pressure = read_f32_le(&mut sub)?;
+        ci.help_aggressiveness = read_f32_le(&mut sub)?;
+    }
+    sub.ensure_eof()?;
+    Ok(Some(intents))
+}

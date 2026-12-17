@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 
 use hoops_config::ConfigBundle;
-use hoops_core::engine::offense::select_offensive_play;
+use hoops_core::engine::select_offensive_play;
 use hoops_core::{PlayId, StateHashMode};
 
 #[test]

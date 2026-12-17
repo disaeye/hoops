@@ -4,9 +4,10 @@
 
 ## 1. 核心目标与工程原则
 
+- **世界构建而非比赛导演**：**Hoops 不负责导演一场篮球比赛，而是负责构建一个能够自然产生篮球比赛的世界。**引擎硬编码物理规律与篮球规则，教练提供共享战术意图，球员依据有限认知、自身能力与持续变化的环境自主决策；所有具体攻防行为、战术配合、比赛过程与最终结果均由交互自然涌现。
 - **确定性仿真内核**：`hoops-core` 是纯确定性内核，相同配置、随机种子与输入指令必须产生逐位一致的轨迹、状态哈希与结果；内核严禁访问系统时钟或隐式 I/O。
 - **单一事实源**：可机械验证的不变量一律沉淀为 Rust 类型、编译期穷举检查或 `architecture_boundaries.rs` 门禁测试，避免文档与代码漂移。
-- **零旧路径债**：决策系统、协议层与前后端数据契约均维持单一主路径，不保留向后兼容的废弃分支或影子类。
+- **零旧路径债**：决策系统、协议层与前后端数据契约均维持单一主路径，不保留向后兼容的废弃分支或影子类；去编排演进遵循渐进式 Strangler 替换，每引入涌现行为必须同步删除旧脚本。
 
 ## 2. 四层约束分层（L4 → L1）
 
@@ -19,8 +20,8 @@
 
 ## 3. 统一决策层与多协议模型接入
 
-### 单一 `DecisionProvider` 接口
-所有篮球决策统一收口到 `crates/hoops-core/src/decision.rs`（底层确定性执行钩子隔离在 `execution_hooks.rs`）的 `DecisionProvider` trait 与 `DecisionRouter`：
+### `PlayerHarness + DecisionPolicy` 与单一 `DecisionProvider` 接口
+所有篮球决策统一收口到 `crates/hoops-core/src/decision.rs`（底层确定性执行钩子隔离在 `execution_hooks.rs`）的 `DecisionProvider` trait 与 `DecisionRouter`，不另造平行概念；球员侧统一建模为 **`PlayerHarness`（有限感知 / 信念与局内记忆 / 机会识别 / 意图维持 / 运动控制）+ `DecisionPolicy`（默认内置 0-alloc 确定性效用计算快路径，可选经 `DecisionRouter` 挂载外部模型或回放磁带）**：
 
 - **内置启发式**（`CodeDecisionProvider`）、**外部 AI/LLM 模型**（`hoops-server` 中的 `ModelDecisionProvider`）与**确定性回放磁带**（`ReplayTapeDecisionProvider`）实现完全相同的 `DecisionInput` → `DecisionOutput` 契约，可按球队（主/客）和决策域细粒度路由。
 - 当前覆盖 8 个全主体决策域：球员层（`OnBallDecision`、`OffBallDecision`、`DefensiveDecision`）、教练层（`PlayCall`、`DefenseScheme`、`Substitution`、`GameManagement`）与裁判层（`RefereeCall`）。
@@ -54,11 +55,11 @@
 
 ## 6. 当前演进主线（未完成项）
 
-围绕 **v29 优势因果闭环**（优势创造 → 识别 → 扩大 → 传导 → 兑现），后续架构重点集中在六个结构性方向：
+围绕 **Emergence v2 去编排演进**（详审计与 4 切片 Strangler 路线图见 [Emergence v2 架构审计](mechanisms/emergence_v2_audit.md)）与 **v29 优势因果闭环**（优势创造 → 识别 → 扩大 → 传导 → 兑现），后续架构重点集中在六个结构性方向：
 
 1. 将物理间距（`physical_clearance`）、导航间距（`navigation_clearance`）与战术间距（`tactical_spacing`）彻底解耦；
 2. 对齐决策期 EPV/WP 预期估值与执行期真实结算语义；
 3. 补全投篮完整动力链（`GroundPrep` → `AirRise` → `Release`）及出手前减速约束；
 4. 将掩护建模为攻防双方的优势博弈而非静态触发器；
-5. 将无球空间滞后绑定到持续性的篮球任务状态；
+5. 通过 `PlayerHarness`（有限视野信念、局内记忆与统一 `ActiveIntent`）逐步替换伪运动、剧本强阶段驱动与弱侧协防硬阈值；
 6. 完善真实防守运动学限制与球员有限认知建模。

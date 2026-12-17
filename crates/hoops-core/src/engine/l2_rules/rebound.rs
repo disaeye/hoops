@@ -23,6 +23,7 @@ pub(in crate::engine) fn live_ball_03s_restriction_applies(
     min_ds > 0 && applies && residual_ds < min_ds
 }
 
+#[allow(dead_code)]
 pub(in crate::engine) fn is_aerial_rebound_tap(
     player_z_m: f64,
     action_state: PlayerActionState,
@@ -30,6 +31,7 @@ pub(in crate::engine) fn is_aerial_rebound_tap(
     player_z_m > 0.02 && action_state == PlayerActionState::ReboundJump
 }
 
+#[allow(dead_code)]
 pub(in crate::engine) fn live_ball_03s_allows_shot(
     form: crate::resolve::ShotForm,
     is_aerial_tap: bool,

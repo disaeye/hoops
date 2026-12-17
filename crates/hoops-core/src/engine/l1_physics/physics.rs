@@ -159,6 +159,7 @@ impl NavigationVelocity {
 
     /// Don't let spacing corrections add outward speed beyond the safe
     /// envelope; if already sliding, they can help brake but cannot worsen it.
+#[allow(dead_code)]
     pub(in crate::engine) fn spacing_delta(
         self,
         base: (f64, f64),
@@ -492,6 +493,7 @@ impl SimulationEngine {
     }
 
     #[inline]
+#[allow(dead_code)]
     pub(in crate::engine) fn point_to_segment_dist(
         px: f64,
         py: f64,
@@ -594,6 +596,16 @@ impl SimulationEngine {
                 self.state.players[r as usize].vx_m_s = a.vx;
                 self.state.players[r as usize].vy_m_s = a.vy;
             }
+            #[cfg(any(test, feature = "baseline-probe"))]
+            crate::engine::baseline_probe::record_pipeline(
+                self.state.sim_tick,
+                a.slot as u8,
+                7,
+                a.x,
+                a.y,
+                a.vx,
+                a.vy,
+            );
         }
         contact_pairs
     }
@@ -1064,12 +1076,9 @@ impl SimulationEngine {
         let stop_bounds = self
             .geom
             .inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
-        let mut off_navigation = [NavigationVelocity::UNRESTRICTED; 5];
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
-        let mut off_actor_idx = [usize::MAX; 5];
-        let mut off_caps = [0.0_f64; 5];
 
         // 发球阵型落位按当前纵向位置排序分配，避免队友跑向阵型时交叉
         let lineup = self.state.team_states[off_idx].active_lineup_slots;
@@ -1104,6 +1113,7 @@ impl SimulationEngine {
 
         for team_idx in 0..2 {
             let is_off = team_idx == off_idx;
+            #[allow(clippy::needless_range_loop)]
             for p_pos in 0..5 {
                 let slot = team_idx * 5 + p_pos;
                 let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
@@ -1193,11 +1203,6 @@ impl SimulationEngine {
                     };
                 }
                 let rad = snap.physical.collision_radius_m();
-                if is_off && p_pos != inbounder_pos && !airborne {
-                    off_actor_idx[p_pos] = actor_count;
-                    off_caps[p_pos] = cap_spd;
-                    off_navigation[p_pos] = navigation;
-                }
                 actors[actor_count] = CcdActor {
                     slot,
                     canonical_actor_id: canonical_actor_id(self.canonical_team_ids[team_idx], rank),
@@ -1212,19 +1217,7 @@ impl SimulationEngine {
                 actor_count += 1;
             }
         }
-        // 发球推进阶段同样施加进攻速度级分离，避免队友跑向阵型时挤在一起
-        self.enforce_offensive_separation(
-            off_idx,
-            None,
-            None,
-            &[false; 5],
-            &[false; 5],
-            crate::engine::offense::ActiveTeammatePairs::EMPTY,
-            &off_caps,
-            &off_navigation,
-            &mut actors[..actor_count],
-            &off_actor_idx,
-        );
+
         Ok(self.run_ccd_on_actors(&mut actors[..actor_count]))
     }
 

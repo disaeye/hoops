@@ -1876,6 +1876,9 @@ pub struct EngineCheckpointSnapshotV2 {
     /// Not part of the serde projection; the canonical codec carries it.
     #[serde(skip, default)]
     pub intent: Option<EngineIntentState>,
+    /// Emergence v2 L3 球员认知外壳快照（可选 `PLH1` TLV 尾部，向下兼容旧快照）。
+    #[serde(skip, default)]
+    pub player_harnesses: Option<[crate::engine::l3_cognition::PlayerHarness; 10]>,
 }
 
 // Guard 1 (Plan A): EngineCheckpointSnapshotV2 does NOT implement public CanonicalLeBytes.
@@ -1890,6 +1893,9 @@ impl EngineCheckpointSnapshotV2 {
         if let Some(intent) = &self.intent {
             out.extend_from_slice(INTENT_STATE_TAG);
             intent.write_canonical_le(out);
+        }
+        if let Some(harnesses) = &self.player_harnesses {
+            crate::engine::l3_cognition::harness::write_plh1_tlv(harnesses, out);
         }
         Ok(())
     }
@@ -1911,6 +1917,9 @@ impl EngineCheckpointSnapshotV2 {
         if let Some(intent) = &self.intent {
             out.extend_from_slice(INTENT_STATE_TAG);
             intent.write_canonical_le(&mut out);
+        }
+        if let Some(harnesses) = &self.player_harnesses {
+            crate::engine::l3_cognition::harness::write_plh1_tlv(harnesses, &mut out);
         }
         out
     }
@@ -1955,6 +1964,16 @@ impl EngineCheckpointSnapshotV2 {
         } else {
             None
         };
+        let player_harnesses =
+            match crate::engine::l3_cognition::harness::read_plh1_tlv_opt(&mut reader) {
+                Ok(h) => {
+                    if h.is_some() {
+                        ev.matched_any_v2_tag = true;
+                    }
+                    h
+                }
+                Err(e) => return Err((e, ev)),
+            };
         ev.record_partial_known_tag_prefix(&reader);
         if let Err(e) = reader.ensure_eof() {
             return Err((e, ev));
@@ -1968,6 +1987,7 @@ impl EngineCheckpointSnapshotV2 {
             prev_rolling_hash,
             current_tick_events,
             intent,
+            player_harnesses,
         })
     }
 
@@ -2006,6 +2026,7 @@ impl EngineCheckpointSnapshotV2 {
                         prev_rolling_hash: legacy.prev_rolling_hash,
                         current_tick_events: legacy.current_tick_events,
                         intent: None,
+                        player_harnesses: None,
                     }),
                     Err(_) => Err(v2_err),
                 }

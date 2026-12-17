@@ -1,9 +1,10 @@
 //! 引擎初始化、球队与球员初始状态构建、检查点快照恢复及只读战术观测。
 
-use super::defense::{DefensePlaybooks, TeamDefensePlan};
+use super::l4_coach::coach_intent::{CoachIntent, DefensePlaybooks, TeamDefensePlan};
+use super::l3_cognition::PlayerHarness;
 use super::l4_coach::play_orchestration::RoleBindingMemo;
 use super::{
-    offense, EngineInitError, OffBallScreen, OffenseInspection, SimulationEngine,
+    EngineInitError, OffBallScreen, OffenseInspection, SimulationEngine,
     MAX_CONCURRENT_OFFBALL_SCREENS,
 };
 use crate::canonical_le_bytes::CanonicalLeBytes;
@@ -125,7 +126,7 @@ impl SimulationEngine {
                 &candidates,
                 &team.tactics.play_weights,
                 |weights| {
-                    Some(offense::select_initial_play(
+                    Some(super::l4_coach::coach_intent::select_initial_play(
                         &init_spec.playbooks,
                         weights,
                         default_play,
@@ -394,8 +395,8 @@ impl SimulationEngine {
             screen_used_this_tick: false,
             pending_shot_off_screen: None,
             screen_observations: [None; 5],
-            #[cfg(test)]
-            defense_responsibility_probe: [None; 2],
+            player_harnesses: [PlayerHarness::default(); 10],
+            coach_intents: [CoachIntent::default(); 2],
             persistent_hold_semantics: true,
             pending_play_phase: [None; 2],
             decision_router: crate::decision::DecisionRouter::default(),
@@ -420,6 +421,7 @@ impl SimulationEngine {
             inbound_spot: InboundSpot::BackcourtEndline as u8,
             arrow_side: 0xFF,
         });
+        engine.refresh_coach_intents();
         engine.finalize_stage8_tick0(sink);
         Ok(engine)
     }
@@ -483,6 +485,7 @@ impl SimulationEngine {
             prev_rolling_hash: self.prev_rolling_hash,
             current_tick_events: self.current_tick_events.to_vec(),
             intent: Some(self.intent.clone()),
+            player_harnesses: Some(self.player_harnesses),
         }
     }
 
@@ -504,6 +507,10 @@ impl SimulationEngine {
         // Historical snapshots carry no `INT1` tail: continue with the same
         // commitments a fresh engine starts from, exactly as before.
         engine.intent = snapshot.intent.unwrap_or_else(EngineIntentState::initial);
+        if let Some(harnesses) = snapshot.player_harnesses {
+            engine.player_harnesses = harnesses;
+        }
+        engine.refresh_coach_intents();
         // Zero re-emission of [..emitted_tick_event_cursor]
         let (pub_frame, dbg_frame) = engine.build_frames(engine.state.sim_tick);
         engine.last_public_frame = pub_frame;

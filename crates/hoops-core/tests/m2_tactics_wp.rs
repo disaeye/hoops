@@ -1,7 +1,7 @@
 mod common;
 
 use common::{make_badges, make_defense, make_init_spec_with_ruleset, make_playbook, make_player};
-use hoops_core::engine::offense::{ato_window_is_open, select_offensive_play, select_pass_kind};
+use hoops_core::engine::{ato_window_is_open, select_offensive_play, select_pass_kind};
 use hoops_core::physics::CourtGeometry;
 use hoops_core::resolve::{
     apply_badges_for_hook, compute_rebound_weight, compute_shot_probabilities, shot_form_at,
@@ -1112,7 +1112,7 @@ fn ato_window_shifts_play_selection_toward_the_quick_three() {
     );
 
     // The ATO window is entered either by a short shot clock or an ATO inbound.
-    let max_ds = hoops_core::engine::offense::ATO_SELECTION_MAX_SHOT_CLOCK_DS;
+    let max_ds = hoops_core::engine::ATO_SELECTION_MAX_SHOT_CLOCK_DS;
     assert!(
         ato_window_is_open(max_ds, false),
         "a shot clock at the ATO boundary must open the window"

@@ -201,10 +201,6 @@ fn domain_state_does_not_depend_on_engine() {
 
 #[test]
 fn engine_intent_type_paths_remain_compatible() {
-    let _: hoops_core::engine::offense::SwitchIsoState =
-        hoops_core::intent_state::SwitchIsoState::default();
-    let _: hoops_core::engine::strict_policy::StrictPolicyState =
-        hoops_core::intent_state::StrictPolicyState::default();
     let _: Option<hoops_core::engine::HoldCommitment> =
         None::<hoops_core::intent_state::HoldCommitment>;
 }
@@ -216,7 +212,7 @@ fn offense_does_not_read_private_defense_plan_fields() {
     for entry in fs::read_dir(&l3_dir).unwrap() {
         let path = entry.unwrap().path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with("offense") && name.ends_with(".rs") {
+            if name.ends_with(".rs") {
                 offense_files.push(path);
             }
         }
@@ -224,7 +220,7 @@ fn offense_does_not_read_private_defense_plan_fields() {
     offense_files.sort();
     assert!(
         !offense_files.is_empty(),
-        "expected offense*.rs files under engine/l3_cognition/"
+        "expected *.rs files under engine/l3_cognition/"
     );
     let forbidden = [
         "gameplan_id(",
@@ -293,7 +289,7 @@ fn guard1_game_state_and_checkpoint_do_not_implement_public_canonical_le_bytes()
 fn guard2_shot_lifecycle_and_pending_release_writes_stay_in_allowlist() {
     const WRITE_ALLOWLIST: &[&str] = &[
         "engine/mod.rs",
-        "engine/l3_cognition/offense.rs",
+        "engine/l3_cognition/motor.rs",
         "engine/l2_rules/contact_adjudication.rs",
         "engine/l2_rules/rules_commit.rs",
         "wire_schema_v1/state.rs",

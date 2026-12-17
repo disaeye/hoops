@@ -694,6 +694,7 @@ impl<'a> DecisionRng<'a> {
 
 /// The compatibility selector consumes the legacy scores in their original
 /// order. Registered policies do not receive these omniscient scores.
+#[allow(dead_code)]
 pub(crate) fn select_scored_on_ball(
     scored: &[(CandidateAction, f64)],
     use_argmax: bool,
@@ -765,6 +766,7 @@ pub(crate) fn select_scored_on_ball(
 }
 
 /// Called by the engine adapter, not an API for reading RNG state from a policy.
+#[allow(dead_code)]
 pub(crate) fn sample_legacy_on_ball(
     key: [u32; 2],
     possession_id: u32,
@@ -1187,6 +1189,7 @@ impl MatchPolicies {
             .expect("binding was checked on insertion")
     }
 
+#[allow(dead_code)]
     pub(crate) fn at_actor<P: DecisionPoint>(
         &self,
         side: TeamSide,

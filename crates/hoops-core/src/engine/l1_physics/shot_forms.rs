@@ -69,6 +69,7 @@ pub(in crate::engine) fn field_goal_form(
     }
 }
 
+#[allow(dead_code)]
 pub(in crate::engine) fn planned_field_goal_form(
     shooter: &CompiledPlayerSnapshot,
     p: &PlayerRuntimeState,

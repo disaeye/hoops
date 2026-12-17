@@ -247,6 +247,7 @@ pub(in crate::engine) fn advance_fiba_closely_guarded_timer(
     (next, next >= 50)
 }
 
+#[allow(dead_code)]
 pub(in crate::engine) fn rip_through_foul_window(
     in_backcourt_phase: bool,
     defender_distance_m: f64,
