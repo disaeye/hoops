@@ -3,6 +3,7 @@
 //! 架构范式：`球员 = PlayerHarness（有状态外壳）+ DecisionPolicy（默认 0-alloc 效用快路径，可选 DecisionRouter 外部钩子）`。
 //! 每拍驱动全部 10 名球员运行单一流水线：`Perception → Affordance → Policy → Motor`。
 
+pub mod advantage;
 pub mod affordance;
 pub mod harness;
 pub mod motor;

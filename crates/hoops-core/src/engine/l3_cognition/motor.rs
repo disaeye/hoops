@@ -7,17 +7,198 @@
 
 use crate::engine::l1_physics::{feasibility, kinematics::begin_live_dribble};
 use crate::engine::l2_rules::shot_execution::{shot_action_for, shot_windup_for};
-use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, MotorCommand, SpeedMode};
+use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, MotorCommand, PublicCue, SpeedMode, WorldBelief};
 use crate::engine::SimulationEngine;
 use hoops_spec::AttrIdx;
 use crate::enums::{
-    BallState, CommandSide, DribbleStatus, PlayerActionState, ROSTER_IDX_NONE,
+    BallState, CommandSide, DribbleStatus, GamePhase, PlayerActionState, ROSTER_IDX_NONE,
 };
 use crate::events::GameRecordEventPayload;
 use crate::model::{PnrAuditEvent, BALL_RADIUS_M};
 use crate::resolve::ShotForm;
 use crate::rng::RngBudgetExceeded;
 use crate::state::{CourtSlot, PassFlightContext, PendingShotRelease, ShotLifecycleState, ShotPhase};
+
+/// 连续短程局部势场（L3 运动目标平滑修正，0-alloc、确定性、仅消费个体 `WorldBelief`）。
+///
+/// 作用：
+/// 1. 同队个人空间柔排斥（`d < 2.25 m`，`< 1.65 m` 最强，全场一致无后场/前场硬编码分叉），
+///    并带确定性平行推进横向分流打破对称；
+/// 2. 无球进攻球员主动让出持球人高速突破走廊（`along in [0.0, 4.2] m`, `|perp| < 1.85 m`）；
+/// 3. 对 `avoidance_exempt`（掩护人）、`holding_screen`、篮板争抢期 `CrashBoard`/`BoxOut` 以及
+///    已充分拉开的静止射手完全零扰动；总偏移幅度限幅 `<= 1.6 m`，随后交由 `feasibility::project_nav_target` 兜底界内。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
+    belief: &WorldBelief,
+    slot: usize,
+    team_idx: usize,
+    off_idx: usize,
+    intent_kind: IntentKind,
+    intent_target_slot: u8,
+    team_attack_dir: f64,
+    is_ball_handler: bool,
+    avoidance_exempt: bool,
+    holding_screen: bool,
+    is_rebound_scramble: bool,
+    raw_target_xy: [f64; 2],
+) -> ([f64; 2], bool) {
+    const PERSONAL_SPACE_RADIUS_M: f64 = 2.25;
+    const STRONG_REPULSION_M: f64 = 1.65;
+    const DRIVE_CORRIDOR_LEN_M: f64 = 4.2;
+    const DRIVE_CORRIDOR_HALF_W_M: f64 = 1.85;
+    const MAX_OFFSET_M: f64 = 1.60;
+    const LOCAL_HORIZON_M: f64 = 2.80;
+
+    if slot >= 10
+        || !belief.actors[slot].active
+        || avoidance_exempt
+        || holding_screen
+        || intent_kind == IntentKind::Shoot
+        || (is_rebound_scramble
+            && matches!(intent_kind, IntentKind::CrashBoard | IntentKind::BoxOut))
+    {
+        return (raw_target_xy, false);
+    }
+
+    let my_b = &belief.actors[slot];
+    let my_xy = my_b.pos_xy;
+    let my_vel = my_b.vel_xy;
+    let my_spd = libm::hypot(my_vel[0], my_vel[1]);
+    let my_pos = slot % 5;
+
+    let mut off_x = 0.0_f64;
+    let mut off_y = 0.0_f64;
+
+    // Force 1: 同队个人空间柔排斥（全场一致，含平行跑动横向分流）
+    for t_pos in 0..5 {
+        let t_slot = team_idx * 5 + t_pos;
+        if t_slot == slot {
+            continue;
+        }
+        let tb = &belief.actors[t_slot];
+        if !tb.active || (!tb.visible && tb.staleness_ticks > 8) {
+            continue;
+        }
+        // 持球人擦掩护肩部绕过或呼唤指定队友上提掩护时，绝不排斥正在设掩护或赶来设掩护的队友
+        if is_ball_handler
+            && (tb.action_cue == PlayerActionState::SetScreen as u8
+                || (intent_kind == IntentKind::CallScreen
+                    && t_slot == usize::from(intent_target_slot)))
+        {
+            continue;
+        }
+        let dx = my_xy[0] - tb.pos_xy[0];
+        let dy = my_xy[1] - tb.pos_xy[1];
+        let d = libm::hypot(dx, dy);
+        if d < PERSONAL_SPACE_RADIUS_M {
+            let norm = ((PERSONAL_SPACE_RADIUS_M - d) / PERSONAL_SPACE_RADIUS_M).clamp(0.0, 1.0);
+            let close_boost = ((STRONG_REPULSION_M - d).max(0.0) / STRONG_REPULSION_M) * 1.15;
+            let (rx, ry) = if d > 1.0e-4 {
+                (dx / d, dy / d)
+            } else {
+                (0.0, team_attack_dir * if my_pos > t_pos { 1.0 } else { -1.0 })
+            };
+            // 若两名队友正在相对靠近，提前施加预见性排斥以防进入 1.35m 拥挤区
+            let rel_vx = tb.vel_xy[0] - my_vel[0];
+            let rel_vy = tb.vel_xy[1] - my_vel[1];
+            let closing_v = (rel_vx * rx + rel_vy * ry).max(0.0);
+            let closing_boost = (closing_v / 4.0).clamp(0.0, 1.0) * norm * 0.65;
+            let strength = norm * norm * 1.85 + close_boost + closing_boost;
+            off_x += rx * strength;
+            off_y += ry * strength;
+
+            // 平行推进时的确定性横向分流（Home/Away 对称，自然扇形拉开快攻通道）
+            let t_spd = libm::hypot(tb.vel_xy[0], tb.vel_xy[1]);
+            if my_spd > 1.0 && t_spd > 1.0 {
+                let align =
+                    (my_vel[0] * tb.vel_xy[0] + my_vel[1] * tb.vel_xy[1]) / (my_spd * t_spd);
+                if align > 0.55 {
+                    let vx_u = my_vel[0] / my_spd;
+                    let vy_u = my_vel[1] / my_spd;
+                    let px_u = -vy_u;
+                    let py_u = vx_u;
+                    let lat_proj = dx * px_u + dy * py_u;
+                    let lat_sign = if lat_proj > 0.05 {
+                        1.0
+                    } else if lat_proj < -0.05 {
+                        -1.0
+                    } else if my_pos > t_pos {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let lat_mag = norm * 0.95;
+                    off_x += lat_sign * px_u * lat_mag;
+                    off_y += lat_sign * py_u * lat_mag;
+                }
+            }
+        }
+    }
+
+    // Force 2: 无球进攻队友主动让出持球人突破走廊
+    if team_idx == off_idx && !is_ball_handler {
+        let h_slot = usize::from(belief.ball.owner_slot);
+        if h_slot < 10 && h_slot / 5 == off_idx && h_slot != slot && belief.actors[h_slot].active {
+            let hb = &belief.actors[h_slot];
+            let h_spd = libm::hypot(hb.vel_xy[0], hb.vel_xy[1]);
+            if h_spd > 2.2 || hb.signal_cue == PublicCue::AttackRim as u8 {
+                let (vh_x, vh_y) = if h_spd > 0.5 {
+                    (hb.vel_xy[0] / h_spd, hb.vel_xy[1] / h_spd)
+                } else {
+                    (libm::cos(hb.facing_rad), libm::sin(hb.facing_rad))
+                };
+                let ox = my_xy[0] - hb.pos_xy[0];
+                let oy = my_xy[1] - hb.pos_xy[1];
+                let along = ox * vh_x + oy * vh_y;
+                let perp = ox * (-vh_y) + oy * vh_x;
+                if (0.0..=DRIVE_CORRIDOR_LEN_M).contains(&along)
+                    && libm::fabs(perp) < DRIVE_CORRIDOR_HALF_W_M
+                {
+                    let c_norm = ((DRIVE_CORRIDOR_HALF_W_M - libm::fabs(perp))
+                        / DRIVE_CORRIDOR_HALF_W_M)
+                        .clamp(0.0, 1.0);
+                    let along_w = (1.0 - (along / DRIVE_CORRIDOR_LEN_M) * 0.35).clamp(0.5, 1.0);
+                    let normal_side = my_xy[0] * (-vh_y) + my_xy[1] * vh_x;
+                    let clear_sign = if perp > 0.05 {
+                        1.0
+                    } else if perp < -0.05 {
+                        -1.0
+                    } else if normal_side >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let clear_mag = (0.50 + c_norm * 1.10) * along_w;
+                    off_x += clear_sign * (-vh_y) * clear_mag;
+                    off_y += clear_sign * vh_x * clear_mag;
+                }
+            }
+        }
+    }
+
+    let off_mag = libm::hypot(off_x, off_y);
+    if off_mag < 1.0e-4 {
+        return (raw_target_xy, false);
+    }
+    if off_mag > MAX_OFFSET_M {
+        let scale = MAX_OFFSET_M / off_mag;
+        off_x *= scale;
+        off_y *= scale;
+    }
+
+    let raw_dx = raw_target_xy[0] - my_xy[0];
+    let raw_dy = raw_target_xy[1] - my_xy[1];
+    let d_raw = libm::hypot(raw_dx, raw_dy);
+    let eff_horizon = if off_mag > 0.65 { 2.0 } else { LOCAL_HORIZON_M };
+    if d_raw > eff_horizon {
+        let base_x = my_xy[0] + (raw_dx / d_raw) * eff_horizon;
+        let base_y = my_xy[1] + (raw_dy / d_raw) * eff_horizon;
+        ([base_x + off_x, base_y + off_y], true)
+    } else {
+        ([raw_target_xy[0] + off_x, raw_target_xy[1] + off_y], true)
+    }
+}
 
 impl SimulationEngine {
     /// 将全部 10 名球员的 `ActiveIntent` 转译为单一 `MotorCommand`（供 L1 kinematics 直接消费）。
@@ -64,6 +245,35 @@ impl SimulationEngine {
             }
             let my_xy = h.belief.actors[slot].pos_xy;
             let ball_xy = h.belief.ball.pos_xy;
+            let is_ball_handler =
+                team_idx == off_idx && self.state.ball.owner_slot == Some(slot as u8);
+            let avoidance_exempt = h.intent.kind == IntentKind::SetScreen;
+            let raw_dist_to_tgt = libm::hypot(
+                h.intent.target_xy[0] - my_xy[0],
+                h.intent.target_xy[1] - my_xy[1],
+            );
+            let holding_screen_pre =
+                h.intent.kind == IntentKind::SetScreen && raw_dist_to_tgt <= 0.85;
+            let is_rebound_scramble = self.state.game_phase == GamePhase::ReboundScramble;
+            let team_attack_dir = if team_idx == off_idx {
+                attack_dir
+            } else {
+                -attack_dir
+            };
+            let (pot_target_xy, pot_perturbed) = apply_local_potential_field(
+                &h.belief,
+                slot,
+                team_idx,
+                off_idx,
+                h.intent.kind,
+                h.intent.target_slot,
+                team_attack_dir,
+                is_ball_handler,
+                avoidance_exempt,
+                holding_screen_pre,
+                is_rebound_scramble,
+                h.intent.target_xy,
+            );
             let ([tx, ty], _) = {
                 let p = &self.state.players[usize::from(roster)];
                 let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
@@ -73,7 +283,7 @@ impl SimulationEngine {
                     &self.geom,
                     [p.x_m, p.y_m],
                     [p.vx_m_s, p.vy_m_s],
-                    h.intent.target_xy,
+                    pot_target_xy,
                     max_decel,
                     0.85,
                     0.42,
@@ -198,8 +408,14 @@ impl SimulationEngine {
                     [tx, ty],
                 ),
                 IntentKind::HoldSpace => {
-                    // 稳脚待投：零伪摆动！
-                    (SpeedMode::HoldGround, Some(PlayerActionState::Idle), false, ball_xy)
+                    if pot_perturbed && dist_to_tgt > 0.70 {
+                        (SpeedMode::Sprint, None, false, ball_xy)
+                    } else if pot_perturbed && dist_to_tgt > 0.20 {
+                        (SpeedMode::Jog, None, false, ball_xy)
+                    } else {
+                        // 稳脚待投：零伪摆动！
+                        (SpeedMode::HoldGround, Some(PlayerActionState::Idle), false, ball_xy)
+                    }
                 }
 
                 // --- 防守 ---
@@ -944,5 +1160,338 @@ impl SimulationEngine {
             }
         }
         (best_slot, best_r, best_d)
+    }
+}
+
+#[cfg(test)]
+mod potential_field_tests {
+    use super::*;
+    use crate::config_ir::RuleSet;
+    use crate::engine::l3_cognition::harness::BeliefSlot;
+    use crate::physics::CourtGeometry;
+
+    fn make_actor(x: f64, y: f64, vx: f64, vy: f64) -> BeliefSlot {
+        BeliefSlot {
+            pos_xy: [x, y],
+            vel_xy: [vx, vy],
+            facing_rad: 0.0,
+            staleness_ticks: 0,
+            visible: true,
+            active: true,
+            has_ball: false,
+            dribble_gathered: false,
+            action_cue: PlayerActionState::Idle as u8,
+            signal_cue: PublicCue::None as u8,
+            signal_target_slot: 0xFF,
+        }
+    }
+
+    #[test]
+    fn test_potential_field_separates_two_offball_teammates_within_1_2m() {
+        let mut belief = WorldBelief::default();
+        belief.ball.owner_slot = 0;
+        belief.actors[0] = make_actor(-2.0, -4.0, 0.0, 0.0);
+        belief.actors[0].has_ball = true;
+        // Two off-ball teammates running parallel in backcourt transition 1.2m apart
+        belief.actors[1] = make_actor(-4.0, 0.6, 5.0, 0.0);
+        belief.actors[2] = make_actor(-4.0, -0.6, 5.0, 0.0);
+
+        let (t1, p1) = apply_local_potential_field(
+            &belief,
+            1,
+            0,
+            0,
+            IntentKind::Relocate,
+            0xFF,
+            1.0,
+            false,
+            false,
+            false,
+            false,
+            [6.0, 0.6],
+        );
+        let (t2, p2) = apply_local_potential_field(
+            &belief,
+            2,
+            0,
+            0,
+            IntentKind::Relocate,
+            0xFF,
+            1.0,
+            false,
+            false,
+            false,
+            false,
+            [6.0, -0.6],
+        );
+        assert!(p1 && p2, "both crowded teammates must receive repulsive perturbation");
+        assert!(
+            t1[1] > 0.9 && t2[1] < -0.9,
+            "teammates must fan out away from each other: t1={t1:?}, t2={t2:?}"
+        );
+    }
+
+    #[test]
+    fn test_potential_field_clears_offball_from_attack_rim_corridor() {
+        let mut belief = WorldBelief::default();
+        belief.ball.owner_slot = 0;
+        belief.actors[0] = make_actor(5.0, 0.0, 4.5, 0.0);
+        belief.actors[0].has_ball = true;
+        belief.actors[0].signal_cue = PublicCue::AttackRim as u8;
+        // Off-ball teammate standing 2.5m directly in front of handler (0.4m off centerline)
+        belief.actors[1] = make_actor(7.5, 0.4, 0.0, 0.0);
+
+        let (adj, perturbed) = apply_local_potential_field(
+            &belief,
+            1,
+            0,
+            0,
+            IntentKind::HoldSpace,
+            0xFF,
+            1.0,
+            false,
+            false,
+            false,
+            false,
+            [7.5, 0.4],
+        );
+        assert!(perturbed, "teammate in drive corridor must be cleared laterally");
+        assert!(
+            adj[1] > 1.2,
+            "teammate at y=+0.4 in +x drive corridor must clear toward +y, got {adj:?}"
+        );
+    }
+
+    #[test]
+    fn test_potential_field_exempts_screener_from_repulsion() {
+        let mut belief = WorldBelief::default();
+        belief.ball.owner_slot = 0;
+        belief.actors[0] = make_actor(6.0, 0.0, 0.0, 0.0);
+        belief.actors[0].has_ball = true;
+        // Screener approaching within 1.1m of handler
+        belief.actors[4] = make_actor(6.9, 0.6, -2.0, -1.0);
+        let raw = [6.6, 0.5];
+
+        let (adj, perturbed) = apply_local_potential_field(
+            &belief,
+            4,
+            0,
+            0,
+            IntentKind::SetScreen,
+            0,
+            1.0,
+            false,
+            true,
+            false,
+            false,
+            raw,
+        );
+        assert!(!perturbed, "avoidance_exempt screener must NOT be perturbed");
+        assert_eq!(adj, raw);
+    }
+
+    #[test]
+    fn test_potential_field_call_screen_handler_not_repelled_by_incoming_screener() {
+        let mut belief = WorldBelief::default();
+        belief.ball.owner_slot = 0;
+        belief.actors[0] = make_actor(6.0, 0.0, 0.0, 0.0);
+        belief.actors[0].has_ball = true;
+        // Called screener (slot 4) sprinting toward handler at 0.94m (not yet holding SetScreen)
+        belief.actors[4] = make_actor(6.8, 0.5, -3.5, -2.0);
+        belief.actors[4].action_cue = PlayerActionState::Sprint as u8;
+        let raw = [6.1, 0.1];
+
+        let (adj, perturbed) = apply_local_potential_field(
+            &belief,
+            0,
+            0,
+            0,
+            IntentKind::CallScreen,
+            4,
+            1.0,
+            true,
+            false,
+            false,
+            false,
+            raw,
+        );
+        assert!(
+            !perturbed,
+            "CallScreen handler must NOT be repelled by their incoming target_slot screener"
+        );
+        assert_eq!(adj, raw);
+    }
+
+    #[test]
+    fn test_potential_field_home_away_180_rotation_symmetry() {
+        // Case A: perp == 0 off-center drive corridor clearing
+        let mut b_home = WorldBelief::default();
+        b_home.ball.owner_slot = 0;
+        b_home.actors[0] = make_actor(4.0, 2.0, 4.5, 0.0);
+        b_home.actors[0].has_ball = true;
+        b_home.actors[0].signal_cue = PublicCue::AttackRim as u8;
+        b_home.actors[1] = make_actor(6.5, 2.0, 0.0, 0.0);
+
+        let mut b_away = WorldBelief::default();
+        b_away.ball.owner_slot = 5;
+        b_away.actors[5] = make_actor(-4.0, -2.0, -4.5, 0.0);
+        b_away.actors[5].has_ball = true;
+        b_away.actors[5].signal_cue = PublicCue::AttackRim as u8;
+        b_away.actors[6] = make_actor(-6.5, -2.0, 0.0, 0.0);
+
+        let (adj_h, ph) = apply_local_potential_field(
+            &b_home,
+            1,
+            0,
+            0,
+            IntentKind::HoldSpace,
+            0xFF,
+            1.0,
+            false,
+            false,
+            false,
+            false,
+            [6.5, 2.0],
+        );
+        let (adj_a, pa) = apply_local_potential_field(
+            &b_away,
+            6,
+            1,
+            1,
+            IntentKind::HoldSpace,
+            0xFF,
+            -1.0,
+            false,
+            false,
+            false,
+            false,
+            [-6.5, -2.0],
+        );
+        assert!(ph && pa, "both Home and Away off-ball players must clear corridor");
+        assert!(
+            (adj_a[0] + adj_h[0]).abs() < 1e-9 && (adj_a[1] + adj_h[1]).abs() < 1e-9,
+            "perp==0 drive corridor clearing must be 180-deg symmetric: home={adj_h:?}, away={adj_a:?}"
+        );
+
+        // Case B: identical-coordinate overlap (d == 0)
+        let mut o_home = WorldBelief::default();
+        o_home.ball.owner_slot = 0;
+        o_home.actors[0] = make_actor(-2.0, -4.0, 0.0, 0.0);
+        o_home.actors[0].has_ball = true;
+        o_home.actors[1] = make_actor(3.0, 1.5, 0.0, 0.0);
+        o_home.actors[2] = make_actor(3.0, 1.5, 0.0, 0.0);
+
+        let mut o_away = WorldBelief::default();
+        o_away.ball.owner_slot = 5;
+        o_away.actors[5] = make_actor(2.0, 4.0, 0.0, 0.0);
+        o_away.actors[5].has_ball = true;
+        o_away.actors[6] = make_actor(-3.0, -1.5, 0.0, 0.0);
+        o_away.actors[7] = make_actor(-3.0, -1.5, 0.0, 0.0);
+
+        let (ov_h, oph) = apply_local_potential_field(
+            &o_home,
+            2,
+            0,
+            0,
+            IntentKind::HoldSpace,
+            0xFF,
+            1.0,
+            false,
+            false,
+            false,
+            false,
+            [3.0, 1.5],
+        );
+        let (ov_a, opa) = apply_local_potential_field(
+            &o_away,
+            7,
+            1,
+            1,
+            IntentKind::HoldSpace,
+            0xFF,
+            -1.0,
+            false,
+            false,
+            false,
+            false,
+            [-3.0, -1.5],
+        );
+        assert!(oph && opa, "both overlapping teammates must separate");
+        assert!(
+            (ov_a[0] + ov_h[0]).abs() < 1e-9 && (ov_a[1] + ov_h[1]).abs() < 1e-9,
+            "identical-coordinate overlap tie-breaker must be 180-deg symmetric: home={ov_h:?}, away={ov_a:?}"
+        );
+    }
+
+    #[test]
+    fn test_potential_field_zero_perturbation_for_well_spaced_shooter() {
+        let mut belief = WorldBelief::default();
+        belief.ball.owner_slot = 0;
+        belief.actors[0] = make_actor(5.5, 0.0, 0.5, 0.0);
+        belief.actors[0].has_ball = true;
+        // Stationary corner shooter > 5m from all teammates and outside drive corridor
+        belief.actors[1] = make_actor(11.5, 6.2, 0.0, 0.0);
+        let raw = [11.5, 6.2];
+
+        let (adj, perturbed) = apply_local_potential_field(
+            &belief,
+            1,
+            0,
+            0,
+            IntentKind::HoldSpace,
+            0xFF,
+            1.0,
+            false,
+            false,
+            false,
+            false,
+            raw,
+        );
+        assert!(!perturbed, "well-spaced shooter must receive zero perturbation");
+        assert_eq!(adj, raw);
+    }
+
+    #[test]
+    fn test_potential_field_stays_inbounds_after_feasibility_projection() {
+        let geom = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let mut belief = WorldBelief::default();
+        belief.ball.owner_slot = 0;
+        belief.actors[0] = make_actor(11.5, bounds.max_y - 1.0, 0.0, 0.0);
+        belief.actors[0].has_ball = true;
+        // Off-ball teammate right next to sideline being pushed outward by nearby teammate
+        belief.actors[1] = make_actor(11.5, bounds.max_y - 0.1, 0.0, 0.0);
+
+        let (pot_xy, perturbed) = apply_local_potential_field(
+            &belief,
+            1,
+            0,
+            0,
+            IntentKind::HoldSpace,
+            0xFF,
+            1.0,
+            false,
+            false,
+            false,
+            false,
+            [11.5, bounds.max_y - 0.1],
+        );
+        assert!(perturbed);
+        let (proj_xy, _) = feasibility::project_nav_target(
+            &geom,
+            [11.5, bounds.max_y - 0.1],
+            [0.0, 0.0],
+            pot_xy,
+            8.0,
+            0.85,
+            0.42,
+        );
+        assert!(
+            proj_xy[0] >= bounds.min_x
+                && proj_xy[0] <= bounds.max_x
+                && proj_xy[1] >= bounds.min_y
+                && proj_xy[1] <= bounds.max_y,
+            "projected target must stay strictly inbounds: {proj_xy:?} vs {bounds:?}"
+        );
     }
 }

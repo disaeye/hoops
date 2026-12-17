@@ -4,6 +4,7 @@
 //! - 只读自身 `PlayerHarness.belief`、`PlayerHarness.memory`、公开球员静态能力与**己方** `CoachIntent`。
 //! - 绝不读取对手私有防守方案、对手 `CoachIntent`、或他人的内部 `ActiveIntent`。
 
+use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 
 /// 根据接球人速度、切向篮筐分量与公开协同手势，计算物理拦截提前量系数（0-alloc、确定性）。
@@ -184,13 +185,12 @@ impl SimulationEngine {
             attack_dir,
             max_shoot_range,
         );
-        let urgency = if sc_ds <= 35 {
-            1.0_f32
-        } else if sc_ds <= 70 {
-            0.45_f32
-        } else {
-            0.0_f32
-        };
+        let adv = AdvantageState::compute(belief, &self.geom, off_idx, def_idx, rim_xy, sc_ds);
+        let urgency = adv.clock_urgency;
+        let set_halfcourt = adv.def_set_index * (1.0 - adv.clock_urgency);
+        let no_adv_against_wall = set_halfcourt
+            * (1.0 - adv.on_ball_advantage)
+            * (0.45 + 0.55 * adv.rim_protection_index);
 
         // 仅通过 WorldBelief 寻找最近防守人与协防纵深
         let mut nearest_def_d = 99.0_f64;
@@ -345,13 +345,20 @@ impl SimulationEngine {
                 clock_frac * 0.14
             } else {
                 clock_frac
+                    * (0.55 + 0.45 * adv.def_set_index)
                     * (0.30
                         + contest * 0.44
                         + if is_three && !is_cs_rhythm { 0.20 } else { 0.0 }
                         + if !is_three && dist_rim >= 3.85 { 0.22 } else { 0.0 })
             };
             let closeout_shoot_pen = if is_three { closeout_blowby * 0.32 } else { 0.0 };
+            let wall_contested_shoot_cost = if is_airborne_ball || open_rim_layup || wide_open_cs_three {
+                0.0
+            } else {
+                no_adv_against_wall * contest * 0.16
+            };
             let shoot_risk = contest * if is_rim_finish { 0.12 } else { 0.30 }
+                + wall_contested_shoot_cost
                 + closeout_shoot_pen
                 + clock_option_cost
                 + if dist_rim > self.geom.three_arc_radius_m + 0.96 {
@@ -363,7 +370,7 @@ impl SimulationEngine {
                 kind: IntentKind::Shoot,
                 target_slot: nearest_def_slot,
                 target_xy: [rim_xy.0, rim_xy.1],
-                expected_value: ev + under_adapt + rhythm + urgency * 0.65,
+                expected_value: ev + under_adapt + rhythm + urgency * 0.65 + if sc_ds <= 35 { 0.20 } else { 0.0 },
                 spacing_value: 0.0,
                 coach_alignment: if is_three {
                     coach.spacing_bias * 0.08
@@ -551,13 +558,17 @@ impl SimulationEngine {
             // 8 秒过半场规则紧迫度与转换推进价值（连续平滑，无状态分叉）
             let advance_drive_ev = bc_urgency * 0.85
                 + if my_in_backcourt { coach.pace_bias * 0.16 } else { 0.0 };
+            let adv_drive_lift = adv.on_ball_advantage * 0.14
+                + (1.0 - adv.def_set_index) * 0.14
+                + if nearby_screener_xy.is_some() { 0.08 } else { 0.0 };
             let drive_ev = finish_and_ft_ev
                 + kickout_creation_ev
                 + screen_bonus
                 + closeout_attack_bonus
                 + open_runway_bonus
                 + momentum_keep_bonus
-                + advance_drive_ev;
+                + advance_drive_ev
+                + adv_drive_lift;
             // 单一口径失误/遏制代价：外线面对落位站稳单防人（无扑防失衡、无掩护）难以一步过人
             let set_perimeter_contain = !my_in_backcourt
                 && (4.0..=11.5).contains(&dist_rim)
@@ -580,7 +591,15 @@ impl SimulationEngine {
                 + if squared_up_wall { 0.16 } else { 0.0 }
                 + f32::from(close_def_count.saturating_sub(1)) * 0.14)
                 .clamp(0.04, 0.46);
-            let drive_risk = p_tov * 1.20 + contain_pen;
+            let adv_drive_wall_cost = if !my_in_backcourt
+                && nearby_screener_xy.is_none()
+                && dist_rim >= 3.2
+            {
+                no_adv_against_wall * 0.50
+            } else {
+                0.0
+            };
+            let drive_risk = p_tov * 1.20 + contain_pen + adv_drive_wall_cost;
             out.push(Affordance {
                 kind: IntentKind::Drive,
                 target_slot: nearest_def_slot,
@@ -759,9 +778,30 @@ impl SimulationEngine {
             } else {
                 0.0
             };
+            let help_gap_bonus = if adv.help_rotation_gap > 0.15
+                && ((t_is_three && t_dist_rim <= pass_three_max && expected_catch_def_d > 1.75)
+                    || (t_dist_rim < 3.5 && expected_catch_def_d > 1.30))
+            {
+                adv.help_rotation_gap * (0.16 + t_open * 0.24)
+            } else {
+                0.0
+            };
+            let lateral_swing = libm::fabs(lead_xy[1] - my_xy[1]) > 2.4;
+            let reversal_adv_bonus = if no_adv_against_wall > 0.12
+                && lead_xy[0] * attack_dir > 0.5
+                && min_lane_def > 1.45
+                && recent_return_pen == 0.0
+                && (t_open > 0.20 || lateral_swing)
+            {
+                no_adv_against_wall * (0.14 + t_open * 0.18 + if lateral_swing { 0.08 } else { 0.0 })
+            } else {
+                0.0
+            };
             let escape_bonus = if close_def_count >= 2 { 0.38 } else { 0.0 }
                 + kickout_bonus
                 + advance_pass_bonus
+                + help_gap_bonus
+                + reversal_adv_bonus
                 + mem.double_team_freq_ema * 0.08;
             let staleness_pen = (f32::from(ts.staleness_ticks) * 0.03).min(0.30);
             // 如实计入传球被截断引发对手转换快攻的期望失分代价（epv_opp_transition）
@@ -891,10 +931,16 @@ impl SimulationEngine {
                         );
                         [cx, cy]
                     },
-                    expected_value: 0.80 + pressure_need * 0.13 + s_score.clamp(0.0, 0.9) * 0.10,
+                    expected_value: 0.80
+                        + pressure_need * 0.13
+                        + s_score.clamp(0.0, 0.9) * 0.10
+                        + no_adv_against_wall * 0.30,
                     spacing_value: 0.04,
                     coach_alignment: coach.screen_bias * 0.08,
-                    risk_cost: 0.06 + screen_wait_cost + bc_urgency * 0.90,
+                    risk_cost: 0.06
+                        + screen_wait_cost
+                        + bc_urgency * 0.90
+                        + (adv.clock_urgency - 0.35).max(0.0) * 0.55,
                     commit_ticks: 4,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
@@ -905,7 +951,10 @@ impl SimulationEngine {
 
         // 6. Hold 机会：静止持球延续 EPV（~0.88–0.97，随进攻时钟递减，持续停滞平滑衰减防原地僵直）
         let clock_patience = ((f32::from(sc_ds) - 50.0) / 190.0).clamp(0.0, 1.0);
-        let hold_ev = 0.80 + clock_patience * 0.12 - urgency * 0.55;
+        let hold_ev = 0.80
+            + clock_patience * 0.12
+            + no_adv_against_wall * 0.16
+            - (adv.clock_urgency - 0.20).max(0.0) * 0.72;
         let hold_elapsed_s = if harness.intent.kind == IntentKind::Hold {
             f32::from(harness.intent.elapsed_ticks) * 0.1
         } else {
@@ -956,6 +1005,12 @@ impl SimulationEngine {
         let str_attr = f32::from(snap.attributes[AttrIdx::Strength]) / 99.0;
         let speed_attr = f32::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0;
         let height_cm = snap.physical.height_cm as f32;
+        let sc_ds = self.state.shot_clock_ds.unwrap_or(240);
+        let adv = AdvantageState::compute(belief, &self.geom, off_idx, def_idx, rim_xy, sc_ds);
+        let set_halfcourt = adv.def_set_index * (1.0 - adv.clock_urgency);
+        let no_adv_against_wall = set_halfcourt
+            * (1.0 - adv.on_ball_advantage)
+            * (0.45 + 0.55 * adv.rim_protection_index);
 
         // 投篮前摇（GroundPrep/AirRise 公开投篮动作）或球已在投篮飞行中：即刻在 CrashBoard 与 TransitionBack 间博弈
         let mut shooter_slot_opt: Option<usize> = None;
@@ -1188,7 +1243,7 @@ impl SimulationEngine {
                 kind: IntentKind::Cut,
                 target_slot: my_def_slot,
                 target_xy: cut_target,
-                expected_value: 0.68 + fin_attr * 0.26 + speed_attr * 0.14 + head_bonus + backdoor_bonus,
+                expected_value: 0.68 + fin_attr * 0.26 + speed_attr * 0.14 + head_bonus + backdoor_bonus + (1.0 - adv.rim_protection_index) * 0.16,
                 spacing_value: 0.10,
                 coach_alignment: coach.paint_attack_bias * 0.10,
                 risk_cost: 0.12,
@@ -1417,10 +1472,16 @@ impl SimulationEngine {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
                     target_xy: [screen_x, screen_y],
-                    expected_value: 0.92 + pressure_factor * 0.48 + big_factor + call_screen_ev_boost,
+                    expected_value: 0.92
+                        + pressure_factor * 0.48
+                        + big_factor
+                        + call_screen_ev_boost
+                        + no_adv_against_wall * 0.18,
                     spacing_value: 0.12,
                     coach_alignment: coach.screen_bias * 0.22 + call_screen_align_boost,
-                    risk_cost: 0.08 + (dist_to_handler as f32 * 0.024),
+                    risk_cost: 0.08
+                        + (dist_to_handler as f32 * 0.024)
+                        + (adv.clock_urgency - 0.45).max(0.0) * 0.40,
                     commit_ticks: 7,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
