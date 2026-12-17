@@ -16,6 +16,10 @@ const FIBA = Object.freeze({
   three: 6.75, corner: 6.6, restricted: 1.30,
 });
 
+const LINE_COLOR = '#F3F5F8';
+const KEY_PAINT = 'rgba(35, 48, 68, 0.88)';
+const RESTRICTED_TINT = 'rgba(243, 245, 248, 0.05)';
+
 export function courtGeometry(ruleId, header) {
   const standard = ruleId?.startsWith('fiba') || (!ruleId && header?.court_length_mm === 28000) ? FIBA : NBA;
   if (!header || (Math.round(standard.length * 1000) === header.court_length_mm &&
@@ -50,7 +54,7 @@ function drawLaneMarks(ctx, court, lane) {
     const marks = nba ? [7, 8, 11, 14].map((distance) => distance * FT) : [1.75, 2.60, 3.00, 3.85, 4.70];
     for (const x of marks) line(ctx, x, y, x, y + depth);
     if (nba) {
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
       ctx.fillRect(7 * FT, Math.min(y, y + depth), FT, Math.abs(depth));
       line(ctx, 0, y + side * 3 * FT, 6 * IN, y + side * 3 * FT);
       line(ctx, 13 * FT, y + side * 3 * FT, 13 * FT, y + side * 3 * FT + depth);
@@ -62,23 +66,23 @@ function drawLaneMarks(ctx, court, lane) {
   }
 }
 
-function drawEnd(ctx, court, paintColor, accentStroke) {
+function drawEnd(ctx, court) {
   const lane = court.lane / 2 - court.line / 2;
   const ft = court.freeThrow - court.line / 2;
 
-  // Painted key with subtle inner sheen
-  ctx.fillStyle = paintColor;
+  // Matte desaturated slate/midnight painted key (#233044)
+  ctx.fillStyle = KEY_PAINT;
   ctx.fillRect(0, -lane, ft, lane * 2);
   const keyGrad = ctx.createLinearGradient(0, -lane, ft, lane);
-  keyGrad.addColorStop(0, 'rgba(255,255,255,0.08)');
-  keyGrad.addColorStop(0.5, 'rgba(255,255,255,0)');
-  keyGrad.addColorStop(1, 'rgba(0,0,0,0.12)');
+  keyGrad.addColorStop(0, 'rgba(255, 255, 255, 0.04)');
+  keyGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0)');
+  keyGrad.addColorStop(1, 'rgba(7, 11, 18, 0.14)');
   ctx.fillStyle = keyGrad;
   ctx.fillRect(0, -lane, ft, lane * 2);
 
   // Subtle restricted-area tint
   const restricted = court.restricted - court.line / 2;
-  ctx.fillStyle = accentStroke;
+  ctx.fillStyle = RESTRICTED_TINT;
   ctx.beginPath();
   ctx.moveTo(court.board, -restricted);
   ctx.lineTo(court.rim, -restricted);
@@ -87,13 +91,14 @@ function drawEnd(ctx, court, paintColor, accentStroke) {
   ctx.closePath();
   ctx.fill();
 
-  ctx.strokeStyle = '#f8f4ea';
+  // Crisp #F3F5F8 court markings
+  ctx.strokeStyle = LINE_COLOR;
   ctx.lineWidth = court.line;
   for (const side of [-1, 1]) line(ctx, 0, side * lane, ft, side * lane);
   const freeThrowHalf = court.freeThrowWidth / 2 - court.line / 2;
   if (court.name === 'FIBA') {
     ctx.save();
-    ctx.globalAlpha = 0.62;
+    ctx.globalAlpha = 0.58;
     for (const side of [-1, 1]) line(ctx, ft, side * freeThrowHalf, ft, side * lane);
     ctx.restore();
   }
@@ -106,6 +111,7 @@ function drawEnd(ctx, court, paintColor, accentStroke) {
   }
   drawLaneMarks(ctx, court, lane);
 
+  // Three-point arc
   const { radius, offset, angle, join } = threePointLine(court);
   ctx.beginPath();
   ctx.moveTo(0, -offset);
@@ -114,6 +120,7 @@ function drawEnd(ctx, court, paintColor, accentStroke) {
   ctx.lineTo(0, offset);
   ctx.stroke();
 
+  // Restricted-area arc
   ctx.beginPath();
   ctx.moveTo(court.board, -restricted);
   ctx.lineTo(court.rim, -restricted);
@@ -121,34 +128,46 @@ function drawEnd(ctx, court, paintColor, accentStroke) {
   ctx.lineTo(court.board, restricted);
   ctx.stroke();
 
-  // Backboard support stanchion shadow & crisp glass board
-  ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
+  // Stanchion shadow & translucent glass backboard bar
+  ctx.strokeStyle = 'rgba(11, 14, 20, 0.42)';
   ctx.lineWidth = 0.14;
-  line(ctx, court.board - 0.08, -court.boardWidth / 2, court.board - 0.08, court.boardWidth / 2);
-  ctx.strokeStyle = 'rgba(226, 232, 240, 0.95)';
-  ctx.lineWidth = 0.095;
+  line(ctx, court.board - 0.07, -court.boardWidth / 2, court.board - 0.07, court.boardWidth / 2);
+
+  ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+  ctx.lineWidth = 0.11;
   line(ctx, court.board, -court.boardWidth / 2, court.board, court.boardWidth / 2);
-  // Stanchion connector to rim
+
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.92)';
+  ctx.lineWidth = 0.032;
+  line(ctx, court.board + 0.035, -court.boardWidth / 2, court.board + 0.035, court.boardWidth / 2);
+
+  // Stanchion bracket to rim
   ctx.strokeStyle = '#64748b';
-  ctx.lineWidth = 0.06;
+  ctx.lineWidth = 0.055;
   line(ctx, court.board, 0, court.rim - court.rimRadius, 0);
 
-  // Subtle net mesh inside rim + metallic orange NBA rim
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-  ctx.lineWidth = 0.025;
+  // Subtle net ring & spokes inside breakaway rim
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.36)';
+  ctx.lineWidth = 0.022;
+  arc(ctx, court.rim, 0, court.rimRadius * 0.58);
   for (let k = 0; k < 6; k += 1) {
     const a = (k * Math.PI) / 3;
     line(
       ctx,
-      court.rim + Math.cos(a) * court.rimRadius * 0.35,
-      Math.sin(a) * court.rimRadius * 0.35,
-      court.rim + Math.cos(a) * court.rimRadius * 0.92,
-      Math.sin(a) * court.rimRadius * 0.92,
+      court.rim + Math.cos(a) * court.rimRadius * 0.42,
+      Math.sin(a) * court.rimRadius * 0.42,
+      court.rim + Math.cos(a) * court.rimRadius * 0.94,
+      Math.sin(a) * court.rimRadius * 0.94,
     );
   }
-  ctx.strokeStyle = '#ea580c';
-  ctx.lineWidth = 0.045;
+
+  // High-contrast orange breakaway rim
+  ctx.strokeStyle = '#EA580C';
+  ctx.lineWidth = 0.052;
   arc(ctx, court.rim, 0, court.rimRadius + 0.01);
+  ctx.strokeStyle = 'rgba(251, 146, 60, 0.65)';
+  ctx.lineWidth = 0.018;
+  arc(ctx, court.rim, 0, court.rimRadius - 0.012);
 }
 
 export function drawCourt(ctx, court, ox, oy, scale) {
@@ -158,47 +177,70 @@ export function drawCourt(ctx, court, ox, oy, scale) {
   ctx.translate(ox, oy);
   ctx.scale(scale, scale);
 
-  // Deep NBA arena apron (makes hardwood & player silhouettes pop like FM 2D)
-  const apronGrad = ctx.createRadialGradient(0, 0, hy * 0.4, 0, 0, hx + court.apronX * 1.3);
-  apronGrad.addColorStop(0, '#1c2432');
-  apronGrad.addColorStop(1, '#0e131b');
+  // Dark studio charcoal broadcast arena apron (#0B0E14 / #10151E)
+  const apronGrad = ctx.createRadialGradient(0, 0, hy * 0.35, 0, 0, hx + court.apronX * 1.35);
+  apronGrad.addColorStop(0, '#141A24');
+  apronGrad.addColorStop(0.65, '#0F141C');
+  apronGrad.addColorStop(1, '#0B0E14');
   ctx.fillStyle = apronGrad;
   ctx.fillRect(-hx - court.apronX, -hy - court.apronY, court.length + 2 * court.apronX, court.width + 2 * court.apronY);
 
-  // Subtle arena border shadow around hardwood
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
-  ctx.fillRect(-hx - 0.18, -hy - 0.18, court.length + 0.36, court.width + 0.36);
+  // Crisp subtle broadcast floor drop shadow & hairline outer bevel
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.fillRect(-hx - 0.22, -hy - 0.22, court.length + 0.44, court.width + 0.44);
 
-  // Polished maple hardwood planks
-  const plankColors = ['#d2a168', '#ca965c', '#d7a870', '#ce9a60'];
-  for (let y = -hy, i = 0; y < hy; y += 0.44, i += 1) {
-    ctx.fillStyle = plankColors[i % plankColors.length];
-    ctx.fillRect(-hx, y, court.length, Math.min(0.44, hy - y) + 0.01);
+  // Matte dual-tone warm maple hardwood planks (#C9A472 / #C19965 family)
+  const plankColors = ['#C9A472', '#C39C69', '#CCA877', '#C19965', '#C7A16F'];
+  const plankH = 0.42;
+  for (let y = -hy, row = 0; y < hy; y += plankH, row += 1) {
+    const h = Math.min(plankH, hy - y) + 0.012;
+    ctx.fillStyle = plankColors[row % plankColors.length];
+    ctx.fillRect(-hx, y, court.length, h);
+
+    // Subtle deterministic staggered wood-plank tone variation along court length
+    const segStep = 3.2;
+    const offset = ((row * 1.37) % segStep);
+    for (let x = -hx - offset, seg = 0; x < hx; x += segStep, seg += 1) {
+      const hash = ((row * 31 + seg * 17) & 7);
+      if (hash === 0 || hash === 3) {
+        const sx = Math.max(-hx, x);
+        const ex = Math.min(hx, x + segStep);
+        if (ex > sx) {
+          ctx.fillStyle = hash === 0 ? 'rgba(255, 245, 225, 0.032)' : 'rgba(72, 42, 16, 0.035)';
+          ctx.fillRect(sx, y, ex - sx, h);
+        }
+      }
+    }
   }
 
-  // Subtle plank seam hairlines
-  ctx.strokeStyle = 'rgba(92, 54, 24, 0.08)';
-  ctx.lineWidth = 0.018;
-  for (let y = -hy + 0.44; y < hy; y += 0.44) {
+  // Ultra-subtle plank seam hairlines
+  ctx.strokeStyle = 'rgba(72, 42, 18, 0.055)';
+  ctx.lineWidth = 0.015;
+  for (let y = -hy + plankH; y < hy; y += plankH) {
     line(ctx, -hx, y, hx, y);
   }
 
-  // Overhead NBA arena spotlight sheen (warm center, gentle corner vignette)
-  const spot = ctx.createRadialGradient(0, 0, hy * 0.25, 0, 0, hx * 1.15);
-  spot.addColorStop(0, 'rgba(255, 248, 232, 0.14)');
-  spot.addColorStop(0.65, 'rgba(255, 244, 218, 0.02)');
-  spot.addColorStop(1, 'rgba(20, 14, 10, 0.16)');
+  // Soft overhead arena radial spotlight vignette
+  const spot = ctx.createRadialGradient(0, 0, hy * 0.2, 0, 0, hx * 1.18);
+  spot.addColorStop(0, 'rgba(255, 250, 240, 0.08)');
+  spot.addColorStop(0.62, 'rgba(255, 248, 232, 0.0)');
+  spot.addColorStop(1, 'rgba(11, 14, 20, 0.22)');
   ctx.fillStyle = spot;
   ctx.fillRect(-hx, -hy, court.length, court.width);
 
-  // Center court emblem tint
-  ctx.fillStyle = 'rgba(30, 41, 59, 0.14)';
+  // Subtle matte center-court circle emblem
+  ctx.fillStyle = 'rgba(35, 48, 68, 0.22)';
   ctx.beginPath();
   ctx.arc(0, 0, court.circle - court.line / 2, 0, Math.PI * 2);
   ctx.fill();
 
-  // Court markings
-  ctx.strokeStyle = '#f8f4ea';
+  ctx.fillStyle = 'rgba(35, 48, 68, 0.28)';
+  ctx.beginPath();
+  ctx.arc(0, 0, (court.innerCircle ?? court.circle * 0.34), 0, Math.PI * 2);
+  ctx.fill();
+
+  // Outer boundary, half-court line, and center circles
+  ctx.strokeStyle = LINE_COLOR;
   ctx.lineWidth = court.line;
   const halfLine = court.line / 2;
   ctx.strokeRect(-hx - halfLine, -hy - halfLine, court.length + court.line, court.width + court.line);
@@ -216,17 +258,12 @@ export function drawCourt(ctx, court, ox, oy, scale) {
     }
   }
 
-  // Distinct team-key tones (desaturated navy on left, desaturated crimson on right)
+  // Both ends (symmetrical matte slate keys + crisp lines + glass backboards + rims)
   for (const side of [-1, 1]) {
     ctx.save();
     ctx.translate(side * hx, 0);
     ctx.scale(-side, 1);
-    drawEnd(
-      ctx,
-      court,
-      side < 0 ? 'rgba(38, 63, 104, 0.78)' : 'rgba(118, 43, 52, 0.78)',
-      side < 0 ? 'rgba(96, 165, 250, 0.12)' : 'rgba(248, 113, 113, 0.12)',
-    );
+    drawEnd(ctx, court);
     ctx.restore();
   }
   ctx.restore();

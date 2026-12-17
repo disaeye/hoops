@@ -1,7 +1,7 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
 import { CourtRenderer, PHASE_NAMES } from './renderer.js';
 import { sampleReplay } from './replay-state.js';
-import { PlaybackEffects, passEventsByTick, scoreEventsByTick } from './playback-fx.js';
+import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
 import { displayPlayerName } from './display-name.js';
 import {
   HTTP_FRAME_BATCH_SIZE,
@@ -169,13 +169,82 @@ function formatClock(ds) {
 function updateScorebug(frame) {
   $('sb-quarter').textContent = frame.quarter <= 4 ? `第 ${frame.quarter} 节` : `加时 ${frame.quarter - 4}`;
   $('sb-game-clock').textContent = formatClock(frame.game_clock_ds);
-  $('sb-shot-clock').textContent = frame.shot_clock_ds < 0xfffe ? (frame.shot_clock_ds / 10).toFixed(1) : '—';
+  const scEl = $('sb-shot-clock');
+  const scValid = frame.shot_clock_ds < 0xfffe;
+  scEl.textContent = scValid ? (frame.shot_clock_ds / 10).toFixed(1) : '—';
+  scEl.classList.toggle('sc-crit', scValid && frame.shot_clock_ds <= 20);
+  scEl.classList.toggle('sc-warn', scValid && frame.shot_clock_ds > 20 && frame.shot_clock_ds <= 50);
   $('sb-home-score').textContent = frame.score_home;
   $('sb-away-score').textContent = frame.score_away;
   $('sb-phase').textContent = frame.game_phase === 1 && frame.possession_side === 2 && frame.ball_state === 4
     ? '拨球争抢' : PHASE_NAMES[frame.game_phase];
   $('sb-tick').textContent = frame.tick ?? '—';
   $('sb-poss').textContent = ['球权：主队', '球权：客队', '球权：争球中'][frame.possession_side] ?? '球权：—';
+  $('sb-poss-home')?.classList.toggle('active', frame.possession_side === 0);
+  $('sb-poss-away')?.classList.toggle('active', frame.possession_side === 1);
+}
+
+let timelineMarkers = [];
+let timelineMarkersKey = '';
+let inspectorUserToggled = false;
+
+function setInspectorCollapsed(collapsed) {
+  document.body.classList.toggle('inspector-collapsed', collapsed);
+  const btn = $('btn-inspector-toggle');
+  if (btn) {
+    btn.classList.toggle('active', !collapsed);
+    btn.setAttribute('aria-pressed', String(!collapsed));
+  }
+  requestAnimationFrame(() => {
+    state.lastDrawnIdx = -1;
+    drawCurrent();
+  });
+}
+
+function updateTimelineMarkersFromPbp(items) {
+  const out = timelineMarkersFromPbp(items);
+  if (out.length || !state.archived) {
+    timelineMarkers = out;
+    timelineMarkersKey = '';
+    if (state.frames.length > 0) {
+      const firstTick = state.frames[0].tick;
+      const lastTick = state.archived ? state.archiveEnd : state.frames.at(-1).tick;
+      renderTimelineMarkers(firstTick, lastTick);
+    }
+  }
+}
+
+function renderTimelineMarkers(firstTick, lastTick) {
+  const host = $('timeline-markers');
+  if (!host) return;
+  const span = Math.max(1, lastTick - firstTick);
+  const key = `${firstTick}:${lastTick}:${timelineMarkers.length}`;
+  if (key === timelineMarkersKey) return;
+  timelineMarkersKey = key;
+  host.innerHTML = '';
+  if (!timelineMarkers.length || lastTick <= firstTick) return;
+  const frag = document.createDocumentFragment();
+  const stride = Math.max(1, Math.ceil(timelineMarkers.length / 180));
+  for (let i = 0; i < timelineMarkers.length; i += stride) {
+    const m = timelineMarkers[i];
+    if (m.tick < firstTick || m.tick > lastTick) continue;
+    const pct = ((m.tick - firstTick) / span) * 100;
+    const dot = document.createElement('span');
+    dot.className = `tl-mark ${m.kind === 'score' && m.pts >= 3 ? 'score-three' : m.kind}`;
+    dot.style.left = `${pct.toFixed(2)}%`;
+    frag.appendChild(dot);
+  }
+  host.appendChild(frag);
+}
+
+function syncSpeedPills() {
+  const cur = String(state.replaySpeed);
+  for (const btn of document.querySelectorAll('.speed-chip')) {
+    const active = btn.dataset.speed === cur;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+    btn.disabled = $('replay-speed').disabled;
+  }
 }
 
 function resetScore() {
@@ -189,6 +258,9 @@ function resetScore() {
   slider.style.setProperty('--played-pct', '0%');
   slider.style.setProperty('--buffered-pct', '0%');
   $('slider-label').textContent = '暂无帧';
+  timelineMarkers = [];
+  timelineMarkersKey = '';
+  if ($('timeline-markers')) $('timeline-markers').innerHTML = '';
 }
 
 function liveRunning() {
@@ -307,6 +379,7 @@ function updatePlaybackControls(live, busy, reviewing, frozen) {
   const slider = $('tick-slider');
   slider.disabled = state.selecting || state.changingRole || !anyFrames || slider.max === slider.min;
   $('replay-speed').disabled = busy || !anyFrames;
+  syncSpeedPills();
   $('buffer-mode').disabled = busy || state.archived;
   const liveTail = $('btn-live-tail');
   const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(85, state.bufferTargetTicks + 55);
@@ -316,6 +389,24 @@ function updatePlaybackControls(live, busy, reviewing, frozen) {
   $('chk-debug').disabled = busy || !state.archived || !state.sim.published_debug_uri || state.auth.role === 'spectator';
   updateLayerControls(anyFrames);
   updateEngineBar(live, busy, frozen);
+}
+
+const TACTICAL_LAYER_IDS = ['lyr-cone', 'lyr-screen', 'lyr-matchup', 'lyr-trail', 'lyr-gravity', 'lyr-pass'];
+
+function syncTacticalOverlaysState() {
+  const anyOn = TACTICAL_LAYER_IDS.some((id) => {
+    const el = $(id);
+    return Boolean(el && !el.disabled && el.checked);
+  });
+  if (renderer.tacticalOverlays !== anyOn) {
+    renderer.tacticalOverlays = anyOn;
+    renderer.resetLabelLayout();
+  }
+  const btn = $('btn-tactical-overlays');
+  if (btn) {
+    btn.classList.toggle('active', anyOn);
+    btn.setAttribute('aria-pressed', String(anyOn));
+  }
 }
 
 function updateLayerControls(anyFrames = state.frames.length > 0) {
@@ -330,12 +421,17 @@ function updateLayerControls(anyFrames = state.frames.length > 0) {
     const el = $(id);
     if (!el) continue;
     el.disabled = !cap.enabled;
+    if (!cap.enabled) {
+      el.checked = false;
+      renderer.layers[id.slice(4)] = false;
+    }
     const label = el.closest('label');
     if (label) {
       label.title = cap.reason;
       label.classList.toggle('disabled', !cap.enabled);
     }
   }
+  syncTacticalOverlaysState();
 }
 
 function updateCoachControls(live, busy, reviewing, frozen) {
@@ -432,6 +528,7 @@ function updateSliderUi(idx) {
       ? `展示 ${frame.tick} / 已推演 ${lastTick} 帧`
       : `${frame.tick} / ${lastTick} 帧`;
   }
+  renderTimelineMarkers(firstTick, lastTick);
   updateScorebug(frame);
 }
 
@@ -797,6 +894,13 @@ async function selectSimulation(sim, launched = false) {
   openMobilePanel(sim.kind === 'batch_fast' ? 'box' : 'pbp');
   updateControls();
   setNotice('');
+  if (window.innerWidth > 1024 && !inspectorUserToggled) {
+    if (sim.kind === 'live' && isParticipant()) {
+      setInspectorCollapsed(false);
+    } else if (sim.kind !== 'batch_fast') {
+      setInspectorCollapsed(true);
+    }
+  }
   if (matchMedia('(max-width: 1024px)').matches && sim.kind !== 'batch_fast') {
     $('court-panel').scrollIntoView({ block: 'nearest' });
   }
@@ -1222,11 +1326,13 @@ async function refreshSimDetails(selection, first = false) {
       state.latestEvents = report.events ?? [];
       state.afterEventSeq = state.latestEvents.length ? state.latestEvents.at(-1).event_seq : 0;
       renderPbpList(state.latestEvents);
+      if (!state.archived) updateTimelineMarkersFromPbp(state.latestEvents);
     } else if (report?.events.length) {
       state.latestEvents = state.latestEvents.concat(report.events);
       if (state.latestEvents.length > 2000) state.latestEvents = state.latestEvents.slice(-2000);
       state.afterEventSeq = report.events.at(-1).event_seq;
       renderPbpList(state.latestEvents);
+      if (!state.archived) updateTimelineMarkersFromPbp(state.latestEvents);
     } else if (report && first) renderPbpList([]);
     updateControls();
   } catch (error) {
@@ -1310,6 +1416,8 @@ async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').ch
     if (coachError) setNotice(`己方 Sidecar 读取失败：${coachError.message}`, true);
     state.archiveCache = loaded;
     state.scoreEvents = scoreEventsByTick(decoded.events);
+    timelineMarkers = timelineMarkersFromEvents(decoded.events);
+    timelineMarkersKey = '';
     renderer.setPassEvents(passEventsByTick(decoded.events));
     state.archived = true;
     state.previewFrame = null;
@@ -1466,8 +1574,39 @@ $('btn-live-tail').onclick = () => {
 };
 $('replay-speed').onchange = (event) => {
   state.replaySpeed = Number(event.target.value);
+  syncSpeedPills();
   updateControls();
 };
+for (const btn of document.querySelectorAll('.speed-chip')) {
+  btn.onclick = () => {
+    const val = btn.dataset.speed;
+    $('replay-speed').value = val;
+    state.replaySpeed = Number(val);
+    syncSpeedPills();
+    updateControls();
+  };
+}
+$('btn-tactical-overlays')?.addEventListener('click', () => {
+  const strip = $('tactical-layers-strip');
+  const next = strip ? strip.hidden : !renderer.tacticalOverlays;
+  if (strip) strip.hidden = !next;
+  for (const id of TACTICAL_LAYER_IDS) {
+    const el = $(id);
+    const key = id.slice(4);
+    if (!el) continue;
+    const on = next && !el.disabled;
+    el.checked = on;
+    renderer.layers[key] = on;
+  }
+  syncTacticalOverlaysState();
+  renderer.resetLabelLayout();
+  state.lastDrawnIdx = -1;
+  drawCurrent();
+});
+$('btn-inspector-toggle')?.addEventListener('click', () => {
+  inspectorUserToggled = true;
+  setInspectorCollapsed(!document.body.classList.contains('inspector-collapsed'));
+});
 $('buffer-mode').onchange = (event) => {
   state.bufferTargetTicks = Number(event.target.value);
   if (state.bufferTargetTicks === 0) state.buffering = false;
@@ -1493,9 +1632,12 @@ $('tick-slider').oninput = (event) => {
 $('chk-debug').onchange = (event) => {
   void seekArchive(state.frames[Math.floor(state.playhead)].tick, state.paused, event.target.checked);
 };
-for (const id of ['lyr-cone', 'lyr-screen', 'lyr-matchup', 'lyr-trail', 'lyr-gravity', 'lyr-pass']) {
+for (const id of TACTICAL_LAYER_IDS) {
   $(id).onchange = (event) => {
+    if (event.target.disabled) event.target.checked = false;
     renderer.layers[id.slice(4)] = event.target.checked;
+    syncTacticalOverlaysState();
+    renderer.resetLabelLayout();
     state.lastDrawnIdx = -1;
     drawCurrent();
   };

@@ -1,5 +1,5 @@
 // Effects consume consecutive simulation ticks, not whichever frames happen to be drawn.
-const duration = { board: 3.8, rim: 4.2, swish: 8.5, bounce: 3.6, whistle: 7, block: 7.5, steal: 7.0 };
+const duration = { board: 3.8, rim: 4.2, swish: 8.5, bounce: 3.6, whistle: 7, block: 12, steal: 12, oob: 12 };
 const indices = [0, 1];
 
 export function scoreEventsByTick(events) {
@@ -23,16 +23,132 @@ export function scoreEventsByTick(events) {
       if (!Number.isInteger(tick) || tick === 0xffffffff || seen.has(shot.shot_id)) continue;
       seen.add(shot.shot_id);
       if (!ticks.has(tick)) ticks.set(tick, []);
-      ticks.get(tick).push({ kind: 'score', side: shot.scorer_team, points: shot.points_awarded, shotId: shot.shot_id });
+      ticks.get(tick).push({
+        kind: 'score',
+        side: shot.scorer_team,
+        points: shot.points_awarded,
+        shotId: shot.shot_id,
+        isAnd1: Boolean(shot.foul_on_shot),
+      });
       continue;
     }
     const steal = event.payload?.PassIntercepted;
     if (steal && !steal.is_deflection_loose && Number.isInteger(event.tick)) {
-      if (!ticks.has(event.tick)) ticks.set(event.tick, []);
-      ticks.get(event.tick).push({ kind: 'steal', side: 0 });
+      const stlKey = `stl:${event.tick}`;
+      if (!seen.has(stlKey)) {
+        seen.add(stlKey);
+        if (!ticks.has(event.tick)) ticks.set(event.tick, []);
+        ticks.get(event.tick).push({ kind: 'steal', side: 0 });
+      }
+      continue;
+    }
+    const to = event.payload?.TurnoverCommitted;
+    if (to && (to.is_live_steal === 1 || to.is_live_steal === true) && Number.isInteger(event.tick)) {
+      const stlKey = `stl:${event.tick}`;
+      if (!seen.has(stlKey)) {
+        seen.add(stlKey);
+        if (!ticks.has(event.tick)) ticks.set(event.tick, []);
+        ticks.get(event.tick).push({ kind: 'steal', side: to.team_side ?? 0 });
+      }
+      continue;
+    }
+    const viol = event.payload?.ViolationTriggered;
+    if (viol && Number.isInteger(event.tick)) {
+      // Strictly rule_code === 1 (VIO_OOB); do not label 2 (VIO_SHOT_CLOCK) or 6 (VIO_DEF_3S) as OOB.
+      if (viol.rule_code === 1) {
+        if (!ticks.has(event.tick)) ticks.set(event.tick, []);
+        ticks.get(event.tick).push({ kind: 'oob', side: viol.team_side ?? 0 });
+      }
     }
   }
   return ticks;
+}
+
+/**
+ * Extract compact key-event markers (made shots, turnovers, fouls) for the timeline scrubber.
+ */
+export function timelineMarkersFromEvents(events) {
+  const markers = [];
+  const seen = new Set();
+  for (const event of events ?? []) {
+    if (!Number.isInteger(event.tick)) continue;
+    const p = event.payload;
+    if (!p) continue;
+    if (p.ShotResolved && p.ShotResolved.points_awarded > 0) {
+      const tick = Number.isInteger(p.ShotResolved.telemetry?.basket_scored_tick) && p.ShotResolved.telemetry.basket_scored_tick !== 0xffffffff
+        ? p.ShotResolved.telemetry.basket_scored_tick
+        : event.tick;
+      const key = `s:${tick}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        markers.push({ tick, kind: 'score', side: p.ShotResolved.scorer_team, pts: p.ShotResolved.points_awarded });
+      }
+    } else if (p.TurnoverCommitted || (p.PassIntercepted && !p.PassIntercepted.is_deflection_loose)) {
+      const key = `t:${event.tick}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        markers.push({ tick: event.tick, kind: 'turnover' });
+      }
+    } else if (p.RefereeInitialCall) {
+      const key = `f:${event.tick}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        markers.push({ tick: event.tick, kind: 'foul' });
+      }
+    }
+  }
+  return markers;
+}
+
+/**
+ * Extract compact key-event markers from live PBP items, excluding releases and misses.
+ */
+export function timelineMarkersFromPbp(items) {
+  const out = [];
+  const seen = new Set();
+  for (const item of items ?? []) {
+    if (!Number.isInteger(item.tick)) continue;
+    const evType = String(item.event_type ?? '');
+    const summary = String(item.summary ?? '');
+    if (evType === 'ShotReleased') continue;
+    const isMiss = /未中|偏出|被封盖|打铁|不中|失手|miss|blocked/i.test(summary);
+    const ptsVal = Number(item.points_awarded ?? item.points ?? 0);
+    const isMadeSummary = /命中|得分|扣篮|打进|罚进|\+[123]/.test(summary);
+    const isMadeShot = !isMiss && (
+      ptsVal > 0
+      || (evType === 'ShotResolved' && isMadeSummary)
+      || (evType === '' && isMadeSummary)
+      || (evType !== 'ShotReleased' && isMadeSummary)
+    );
+    if (isMadeShot) {
+      const key = `s:${item.tick}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const isThree = ptsVal >= 3 || /三分|3分|3pt|\+3/i.test(summary);
+        out.push({ tick: item.tick, kind: 'score', pts: isThree ? 3 : 2 });
+      }
+    } else if (
+      evType === 'TurnoverCommitted'
+      || evType === 'PassIntercepted'
+      || /Turnover|Steal|失误|抢断|断球/i.test(`${evType} ${summary}`)
+    ) {
+      const key = `t:${item.tick}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ tick: item.tick, kind: 'turnover' });
+      }
+    } else if (
+      evType === 'RefereeInitialCall'
+      || /Foul|犯规/i.test(`${evType} ${summary}`)
+    ) {
+      const key = `f:${item.tick}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ tick: item.tick, kind: 'foul' });
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -87,6 +203,7 @@ export class PlaybackEffects {
       for (const ev of atTick) {
         if (ev.kind === 'block') this.add('block', frame.tick, { ...point, end });
         else if (ev.kind === 'steal') this.add('steal', frame.tick, point);
+        else if (ev.kind === 'oob') this.add('oob', frame.tick, point);
       }
       const hadDunk = prev.players?.some((p) => p && p.visible_action === 12) || frame.players?.some((p) => p && p.visible_action === 12);
       for (const side of indices) {
@@ -101,6 +218,7 @@ export class PlaybackEffects {
             pts,
             side,
             isDunk: pts === 2 && Boolean(hadDunk),
+            isAnd1: Boolean(event?.isAnd1),
           });
         }
       }

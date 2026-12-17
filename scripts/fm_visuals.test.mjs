@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { samplePlayerMotion } from '../viewer/motion-projection.js';
+import { sampleBall, samplePlayerMotion } from '../viewer/motion-projection.js';
 import {
   HIGH_SIGNAL_ACTIONS,
   extractRecentPassLinks,
@@ -81,4 +81,31 @@ test('passEventsByTick and resolvePassKind distinguish Chest, Bounce, Lob, Outle
   assert.equal(fresh.length, 1);
   assert.equal(fresh[0].passKind, 1);
   assert.ok(HIGH_SIGNAL_ACTIONS.has(6) && HIGH_SIGNAL_ACTIONS.has(10) && !HIGH_SIGNAL_ACTIONS.has(0));
+});
+
+test('samplePlayerMotion uses C1 Cubic Hermite with engine velocities and guards >2.0m teleports', () => {
+  const fA = makeFrame(20, [{ roster_idx: 0, x_mm: 0, y_mm: 0, vx_dm_s: 60, vy_dm_s: 0, facing_bin: 0, public_flags: 0, visible_action: 2 }]);
+  const fB = makeFrame(21, [{ roster_idx: 0, x_mm: 600, y_mm: 400, vx_dm_s: 0, vy_dm_s: 60, facing_bin: 64, public_flags: 0, visible_action: 2 }]);
+  const mid = samplePlayerMotion([fA], fA, fB, null, 0, 0.5);
+  // With initial tangent (0.6, 0) and final tangent (0, 0.6), Hermite curves smoothly outward in X (> 0.3) and smoothly upward in Y (< 0.2)
+  assert.ok(mid.xm > 0.32 && mid.xm < 0.45, `Hermite X should follow initial velocity tangent: ${mid.xm}`);
+  assert.ok(mid.ym > 0.08 && mid.ym < 0.19, `Hermite Y should ease into final velocity tangent: ${mid.ym}`);
+
+  // Discontinuity > 2.0m must snap cleanly to fA without whipping
+  const fTeleport = makeFrame(21, [{ roster_idx: 0, x_mm: 2600, y_mm: 0, vx_dm_s: 0, vy_dm_s: 0, facing_bin: 0, public_flags: 0, visible_action: 0 }]);
+  const snapped = samplePlayerMotion([fA], fA, fTeleport, null, 0, 0.5);
+  assert.equal(snapped.xm, 0);
+  assert.equal(snapped.ym, 0);
+});
+
+test('sampleBall monotonic Hermite Z preserves dribble bounce without floor penetration', () => {
+  const opts = { game_phase: 1, ball_state: 1, ball_owner_slot: 0, players: [{ roster_idx: 0 }] };
+  const fPrev = makeFrame(30, opts.players, { ...opts, ball_z_mm: 950 });
+  const fLow = makeFrame(31, opts.players, { ...opts, ball_z_mm: 140 });
+  const fNext = makeFrame(32, opts.players, { ...opts, ball_z_mm: 920 });
+  const fAfter = makeFrame(33, opts.players, { ...opts, ball_z_mm: 600 });
+  for (const alpha of [0.1, 0.25, 0.5, 0.75, 0.9]) {
+    const s = sampleBall(fLow, fNext, alpha, fPrev, fAfter);
+    assert.ok(s.z >= 0.14 - 1e-6 && s.z <= 0.92 + 1e-6, `dribble Z must stay bounded: ${s.z}`);
+  }
 });
