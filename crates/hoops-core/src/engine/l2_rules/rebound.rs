@@ -162,6 +162,58 @@ impl SimulationEngine {
             live_ball_03s_restriction_applies(&self.ruleset, dead_ball_restart, residual_ds);
     }
 
+
+    /// Physically deflects a loose ball near the sideline/baseline back toward the court interior
+    /// when reached by a legally in-bounds player. Preserves 180-deg Home/Away symmetry and
+    /// never teleports the player or creates an invisible wall.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_boundary_save_inbounds(
+        &mut self,
+        saver_slot: u8,
+        saver_r: u8,
+        bx: f64,
+        by: f64,
+        dist_endline: f64,
+        dist_sideline: f64,
+        waiting_for_first_ft_touch: bool,
+    ) {
+        if waiting_for_first_ft_touch {
+            self.start_free_throw_rebound_game_clock();
+        }
+        let in_x = if dist_endline <= 1.10 {
+            -bx.signum() * 3.8
+        } else {
+            -bx * 0.15
+        };
+        let in_y = if dist_sideline <= 1.10 {
+            -by.signum() * 3.2
+        } else {
+            -by * 0.20
+        };
+        let norm = libm::hypot(in_x, in_y).max(1.0e-6);
+        let save_speed_xy = 4.6;
+        self.state.ball.velocity_m_s = [
+            (in_x / norm) * save_speed_xy,
+            (in_y / norm) * save_speed_xy,
+            2.15,
+        ];
+        self.state.ball.last_touched_by_slot = Some(saver_slot);
+        if saver_r != ROSTER_IDX_NONE {
+            let sp = &mut self.state.players[usize::from(saver_r)];
+            if dist_endline <= 1.10 && sp.x_m.signum() * sp.vx_m_s > 0.0 {
+                sp.vx_m_s *= 0.30;
+            }
+            if dist_sideline <= 1.10 && sp.y_m.signum() * sp.vy_m_s > 0.0 {
+                sp.vy_m_s *= 0.30;
+            }
+            if sp.z_m <= 0.01 {
+                sp.vz_m_s = 1.8;
+            }
+            sp.action_state = PlayerActionState::ReboundJump;
+            sp.action_timer_ds = 4;
+        }
+    }
+
     pub(in crate::engine) fn start_free_throw_rebound_game_clock(&mut self) {
         // A legal FT-rebound touch starts game time, but the 0.3 s shot restriction is
         // evaluated only when a player gains control (at ReboundSecured / PossessionEstablished).
@@ -231,7 +283,7 @@ impl SimulationEngine {
         // 自由球/篮板争抢每拍更新全员 WorldBelief 并运行 L3 认知闭环（不破坏现有抢板物理与裁决）
         self.step_l3_cognition(prior_off_idx, 1 - prior_off_idx);
 
-        self.advance_ball_with_floor();
+        let first_floor_contact = self.advance_ball_with_floor();
 
         let bx = self.state.ball.position_m[0];
         let by = self.state.ball.position_m[1];
@@ -246,7 +298,12 @@ impl SimulationEngine {
                 | ScrambleOrigin::FromFreeThrowMiss { .. }
                 | ScrambleOrigin::FromNoRimMissOrBlock { .. }
         );
-        if (bz <= 0.14 && self.geom.is_out_of_bounds(bx, by))
+        // Detect exact mid-tick OOB floor bounces even if the ball rebounds above z=0.14
+        // by tick end, so a ball that already touched the floor OOB can never be saved.
+        let mid_tick_oob_landing =
+            first_floor_contact.filter(|&[lx, ly]| self.geom.is_out_of_bounds(lx, ly));
+        if mid_tick_oob_landing.is_some()
+            || (bz <= 0.14 && self.geom.is_out_of_bounds(bx, by))
             || libm::fabs(bx) >= self.geom.half_length_m + 0.70
             || libm::fabs(by) >= self.geom.half_width_m + 0.70
             || self.geom.is_over_or_behind_backboard(
@@ -262,9 +319,10 @@ impl SimulationEngine {
                 self.trigger_shot_clock_violation();
                 return Ok(());
             }
+            let [oob_x, oob_y] = mid_tick_oob_landing.unwrap_or([bx, by]);
             self.trigger_oob_violation(
-                bx,
-                by,
+                oob_x,
+                oob_y,
                 self.state.ball.last_touched_by_slot,
                 prior_offense,
                 from_rim_or_ft,
@@ -295,10 +353,25 @@ impl SimulationEngine {
             }
         }
 
+        let dist_endline = self.geom.half_length_m - libm::fabs(bx);
+        let dist_sideline = self.geom.half_width_m - libm::fabs(by);
+        let min_boundary_clearance = dist_endline.min(dist_sideline);
+        let bvx = self.state.ball.velocity_m_s[0];
+        let bvy = self.state.ball.velocity_m_s[1];
+        let moving_out_x = dist_endline <= 1.10 && bx.signum() * bvx > 0.35;
+        let moving_out_y = dist_sideline <= 1.10 && by.signum() * bvy > 0.35;
+        let moving_in_fast_x = dist_endline <= 1.10 && bx.signum() * bvx < -1.5;
+        let moving_in_fast_y = dist_sideline <= 1.10 && by.signum() * bvy < -1.5;
+        let near_boundary_threat = min_boundary_clearance <= 1.10
+            && (moving_out_x
+                || moving_out_y
+                || (min_boundary_clearance <= 0.45 && !moving_in_fast_x && !moving_in_fast_y));
+
         // Wait until ball descends into reach before resolving scramble
         let still_rising_or_high = (self.state.ball.velocity_m_s[2] > 0.35 || bz > 3.15)
             && (fiba_airball_control_pending || self.state.scramble_ticks < 14);
-        let too_soon = self.state.scramble_ticks < 3
+        let too_soon = !near_boundary_threat
+            && self.state.scramble_ticks < 3
             && !(self.state.scramble_ticks >= 2
                 && bz <= 2.30
                 && self.state.ball.velocity_m_s[2] <= 0.0);
@@ -325,6 +398,8 @@ impl SimulationEngine {
         let mut cands = [(0xFF, 0xFF, 0.0_f64, 0.0_f64); MAX_CCD_ACTORS];
         let mut cands_len = 0usize;
         let mut best_fallback: Option<(u8, u8, f64, f64)> = None;
+        // (slot, roster_idx, cid, d2) for a legally in-bounds player able to lunge-save a ball near OOB.
+        let mut best_boundary_saver: Option<(u8, u8, u8, f64)> = None;
         for team_idx in 0..2 {
             let is_off = (team_idx == 0 && prior_offense == CommandSide::Home)
                 || (team_idx == 1 && prior_offense == CommandSide::Away);
@@ -345,17 +420,17 @@ impl SimulationEngine {
                 let d3 = libm::hypot(d2, dz_reach);
                 let cid = canonical_actor_id(self.canonical_team_ids[team_idx], rank);
 
-                // A grounded player already out of bounds will not intentionally reach out
-                // to touch a loose ball heading OOB off the opposing team (excluded from
-                // both primary `cands` and `best_fallback`).
-                let grounded_oob = p.z_m <= 0.02
-                    && (self.geom.is_out_of_bounds(p.x_m, p.y_m) || p.oob_reentry_pending);
-                if grounded_oob
-                    && self
-                        .state
-                        .ball
-                        .last_touched_by_slot
-                        .is_some_and(|s| usize::from(s) / 5 != team_idx)
+                // A player who is grounded OOB or jumped from OOB without re-establishing
+                // in-bounds (`oob_reentry_pending`) has out-of-bounds status even while airborne.
+                let player_oob_status = p.oob_reentry_pending
+                    || (p.z_m <= 0.02 && self.geom.is_out_of_bounds(p.x_m, p.y_m));
+                let opp_last_touch = self
+                    .state
+                    .ball
+                    .last_touched_by_slot
+                    .is_some_and(|s| usize::from(s) / 5 != team_idx);
+                if player_oob_status
+                    && opp_last_touch
                     && !feasibility::is_loose_ball_playable_inbounds(
                         &self.geom,
                         [bx, by],
@@ -368,6 +443,28 @@ impl SimulationEngine {
                     )
                 {
                     continue;
+                }
+
+                // Unified Path 1 & Path 2 rule: when a loose ball has already crossed the
+                // boundary line (`min_boundary_clearance < 0.0`) and was last touched by the
+                // opponent, an in-bounds player will not reach out to touch it and forfeit possession.
+                if min_boundary_clearance < 0.0 && opp_last_touch {
+                    continue;
+                }
+
+                if near_boundary_threat
+                    && !fiba_airball_control_pending
+                    && !player_oob_status
+                    && d2 <= reach_lim + 0.35
+                    && bz <= hand_reach_z + 0.22
+                {
+                    let is_better = best_boundary_saver.is_none_or(|(_, _, best_cid, best_d2)| {
+                        d2 < best_d2 - 1.0e-6
+                            || ((d2 - best_d2).abs() <= 1.0e-6 && cid < best_cid)
+                    });
+                    if is_better {
+                        best_boundary_saver = Some((slot, r_idx, cid, d2));
+                    }
                 }
 
                 if d2 <= 2.25 && bz <= hand_reach_z + 0.25 && best_fallback.is_none_or(|b| d2 < b.3)
@@ -429,11 +526,9 @@ impl SimulationEngine {
                 } else {
                     w
                 };
-                let w = if is_off && self.shot_kinematics.is_some() {
-                    w * if boxout_disadv { 0.40 } else { 0.54 }
-                } else {
-                    w
-                };
+                // Physical box-out advantage is already modeled by `boxout_disadv` inside
+                // `compute_rebound_weight` plus defender box-out geometry; do not apply
+                // an artificial unboxed-out offensive rebound suppression multiplier.
                 assert!(
                     cands_len < MAX_CCD_ACTORS,
                     "rebound candidate capacity exceeded"
@@ -451,6 +546,18 @@ impl SimulationEngine {
             return Ok(());
         }
         if cands_len == 0 {
+            if let Some((save_slot, save_r, _, _)) = best_boundary_saver {
+                self.execute_boundary_save_inbounds(
+                    save_slot,
+                    save_r,
+                    bx,
+                    by,
+                    dist_endline,
+                    dist_sideline,
+                    waiting_for_first_ft_touch,
+                );
+                return Ok(());
+            }
             if self.state.scramble_ticks >= 26 {
                 if let Some(fb) = best_fallback {
                     cands[cands_len] = fb;
@@ -580,13 +687,31 @@ impl SimulationEngine {
             let tip_team = (tip_slot as usize) / 5;
             let tip_r =
                 self.state.team_states[tip_team].active_lineup_slots[(tip_slot as usize) % 5];
-            if tip_r != ROSTER_IDX_NONE && !from_loose_pass {
-                let tp = &mut self.state.players[tip_r as usize];
-                if tp.z_m <= 0.01 {
-                    tp.vz_m_s = 2.5;
+            if tip_r != ROSTER_IDX_NONE {
+                let (tx, ty, tz, t_oob_pending) = {
+                    let tp = &self.state.players[tip_r as usize];
+                    (tp.x_m, tp.y_m, tp.z_m, tp.oob_reentry_pending)
+                };
+                if t_oob_pending || (tz <= 0.02 && self.geom.is_out_of_bounds(tx, ty)) {
+                    self.state.ball.last_touched_by_slot = Some(tip_slot);
+                    self.trigger_oob_violation(
+                        tx,
+                        ty,
+                        Some(tip_slot),
+                        prior_offense,
+                        from_rim_or_ft,
+                        false,
+                    );
+                    return Ok(());
                 }
-                tp.action_state = PlayerActionState::ReboundJump;
-                tp.action_timer_ds = 5;
+                if !from_loose_pass {
+                    let tp = &mut self.state.players[tip_r as usize];
+                    if tp.z_m <= 0.01 {
+                        tp.vz_m_s = 2.5;
+                    }
+                    tp.action_state = PlayerActionState::ReboundJump;
+                    tp.action_timer_ds = 5;
+                }
             }
             self.state.ball.last_touched_by_slot = Some(tip_slot);
             self.state.ball.velocity_m_s[2] = 2.15;
@@ -624,10 +749,10 @@ impl SimulationEngine {
                 (wp.x_m, wp.y_m, wp.z_m)
             };
 
-            // Grounded rebounder stepping out-of-bounds triggers immediate VIO_OOB!
-            if wz <= 0.02
-                && (self.geom.is_out_of_bounds(wx, wy)
-                    || self.state.players[win_r as usize].oob_reentry_pending)
+            // Grounded OOB rebounder OR airborne player who jumped from OOB without
+            // re-establishing in-bounds (`oob_reentry_pending`) triggers immediate VIO_OOB!
+            if self.state.players[win_r as usize].oob_reentry_pending
+                || (wz <= 0.02 && self.geom.is_out_of_bounds(wx, wy))
             {
                 self.state.ball.last_touched_by_slot = Some(win_slot);
                 self.trigger_oob_violation(
@@ -639,6 +764,54 @@ impl SimulationEngine {
                     false,
                 );
                 return Ok(());
+            }
+
+            // Physically grounded sideline/baseline save: when a legally in-bounds player reaches
+            // a loose rebound at max stretch or while carrying high outward momentum near the line,
+            // deflect/save it back into the court interior instead of carrying it OOB.
+            if near_boundary_threat && !fiba_airball_control_pending {
+                let (wvx, wvy) = {
+                    let wp = &self.state.players[win_r as usize];
+                    (wp.vx_m_s, wp.vy_m_s)
+                };
+                let win_d2 = libm::hypot(wx - bx, wy - by);
+                let player_endline_clear = self.geom.half_length_m - libm::fabs(wx);
+                let player_sideline_clear = self.geom.half_width_m - libm::fabs(wy);
+                let player_outward_spd = (if player_endline_clear <= 0.90 {
+                    (wx.signum() * wvx).max(0.0)
+                } else {
+                    0.0
+                })
+                .max(if player_sideline_clear <= 0.90 {
+                    (wy.signum() * wvy).max(0.0)
+                } else {
+                    0.0
+                });
+                let ball_already_past_line = self.geom.is_out_of_bounds(bx, by);
+                let must_save_tip = ball_already_past_line
+                    || (win_d2 > reach_lim * 0.78 && player_outward_spd > 1.5)
+                    || (player_outward_spd > 2.4
+                        && player_endline_clear.min(player_sideline_clear) <= 0.65);
+                if must_save_tip {
+                    self.execute_boundary_save_inbounds(
+                        win_slot,
+                        win_r,
+                        bx,
+                        by,
+                        dist_endline,
+                        dist_sideline,
+                        waiting_for_first_ft_touch,
+                    );
+                    return Ok(());
+                }
+                // Clean in-bounds boundary secure: plant feet and decelerate outward momentum.
+                let wp = &mut self.state.players[win_r as usize];
+                if player_endline_clear <= 1.10 && wx.signum() * wp.vx_m_s > 0.0 {
+                    wp.vx_m_s *= 0.25;
+                }
+                if player_sideline_clear <= 1.10 && wy.signum() * wp.vy_m_s > 0.0 {
+                    wp.vy_m_s *= 0.25;
+                }
             }
 
             let loose_pass_offender = origin.passer_roster_idx().unwrap_or(0xFF);

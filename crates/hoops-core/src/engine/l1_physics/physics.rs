@@ -239,11 +239,17 @@ impl SimulationEngine {
         );
     }
 
-    pub(in crate::engine) fn advance_ball_with_floor(&mut self) {
+    /// Advances ball kinematics with floor bounce/roll and returns the exact
+    /// `[x, y]` coordinate of the first mid-tick floor contact, if any.
+    pub(in crate::engine) fn advance_ball_with_floor(&mut self) -> Option<[f64; 2]> {
         let [restitution, tangential_keep, roll_decel_m_s2] =
             self.tunables.physics.ball_ground_params;
         let ball = &mut self.state.ball;
-        advance_ball(
+        let x0 = ball.position_m[0];
+        let y0 = ball.position_m[1];
+        let vx0 = ball.velocity_m_s[0];
+        let vy0 = ball.velocity_m_s[1];
+        let out = advance_ball(
             &mut ball.position_m,
             &mut ball.velocity_m_s,
             0.1,
@@ -255,6 +261,8 @@ impl SimulationEngine {
                 roll_decel_m_s2,
             },
         );
+        out.land_time_s
+            .map(|t_land| [x0 + vx0 * t_land, y0 + vy0 * t_land])
     }
 
     pub(in crate::engine) fn player_control_is_in_frontcourt(
@@ -1494,17 +1502,32 @@ impl SimulationEngine {
         let ball_pos = self.state.ball.position_m;
         let ball_velocity = self.state.ball.velocity_m_s;
         let ball_xy = (ball_pos[0], ball_pos[1]);
-        let rebound_landing_xy = if during_shot_flight {
-            ball_xy
+        let nav_b = self.geom.inbounds_nav_bounds(0.45);
+        let carom_active = !during_shot_flight
+            || self.state.ball.rim_touched_this_shot
+            || self.state.ball.backboard_contact_this_shot != BackboardContact::None;
+        let [ground_restitution, ground_tangential_keep, ground_roll_decel] =
+            self.tunables.physics.ball_ground_params;
+        let rebound_intercept_xy = if carom_active {
+            predict_rebound_intercept(
+                ball_pos,
+                ball_velocity,
+                2.55,
+                BallGroundParams {
+                    restitution: ground_restitution,
+                    tangential_keep: ground_tangential_keep,
+                    roll_decel_m_s2: ground_roll_decel,
+                },
+                nav_b,
+            )
         } else {
-            predict_first_rebound_landing(ball_pos, ball_velocity)
+            ball_xy
         };
         let can_jump_for_rebound = !during_shot_flight
             && !matches!(
                 self.state.scramble_origin,
                 Some(ScrambleOrigin::FromLoosePass { .. })
             );
-        let nav_b = self.geom.inbounds_nav_bounds(0.45);
         let stop_bounds = self
             .geom
             .inbounds_nav_bounds(NavigationVelocity::STOP_BUFFER_M);
@@ -1574,6 +1597,36 @@ impl SimulationEngine {
         let crash = self
             .accept_policy::<execution_hooks::CrashAssignments>(off_idx, proposed)
             .unwrap_or(default_crash);
+        // Rank defenders by distance to the projected rebound intercept so only the
+        // nearest 1-2 defenders break immediately for the carom while remaining defenders
+        // maintain box-out / zone discipline (0-alloc, 180-deg Home/Away symmetric).
+        let mut ranked_defenders = [(usize::MAX, f64::INFINITY); 5];
+        for (p_pos, &roster) in self.state.team_states[def_idx]
+            .active_lineup_slots
+            .iter()
+            .enumerate()
+        {
+            if roster == ROSTER_IDX_NONE {
+                continue;
+            }
+            let p = &self.state.players[usize::from(roster)];
+            let d = libm::hypot(
+                rebound_intercept_xy.0 - p.x_m,
+                rebound_intercept_xy.1 - p.y_m,
+            );
+            ranked_defenders[p_pos] = (p_pos, d);
+        }
+        ranked_defenders
+            .sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut def_pursue_intercept = [false; 5];
+        let max_def_pursuers = if during_shot_flight { 2 } else { 3 };
+        for &(p_pos, _) in ranked_defenders.iter().take(max_def_pursuers) {
+            if p_pos == usize::MAX {
+                break;
+            }
+            def_pursue_intercept[p_pos] = true;
+        }
+
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); crate::physics::MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
@@ -1590,7 +1643,8 @@ impl SimulationEngine {
                 let rank = (r as usize) - team_idx * 15;
                 let snap = &self.teams[team_idx].players[rank];
                 let mut box_target = ROSTER_IDX_NONE;
-                let (raw_tx, raw_ty) = if during_shot_flight {
+                let mut def_holding_boxout = false;
+                let (raw_tx, raw_ty) = if during_shot_flight && !carom_active {
                     if is_off {
                         if is_crashing {
                             let m = self.player_harnesses[slot].motor;
@@ -1629,8 +1683,6 @@ impl SimulationEngine {
                         box_target = opp_r;
                         // 卡位必须发生在对手与篮筐之间、且比对手更靠近篮筐：
                         // 防守人站到对手与篮筐连线上、距篮圈约 0.9 m 处。
-                        // 此前防守人停在距篮圈 1.65 m 处，反而比冲抢前场板的进攻球员
-                        // 离球更远，导致进攻方垄断前场板（实测 ORB% 达 0.45，NBA 约 0.25）。
                         let vx = rim_xy.0 - mx;
                         let vy = rim_xy.1 - my;
                         let vn = libm::hypot(vx, vy).max(0.4);
@@ -1641,13 +1693,64 @@ impl SimulationEngine {
                         (box_x, box_y)
                     }
                 } else if is_off && crash[p_pos] {
-                    // Offensive crashers attack the predicted first landing point; defensive
-                    // box-outs keep their existing assignment and react to the live ball.
-                    rebound_landing_xy
+                    // Offensive crashers attack the projected ballistic intercept point.
+                    rebound_intercept_xy
                 } else if !is_off {
-                    ball_xy
+                    if def_pursue_intercept[p_pos] {
+                        // Nearest defenders pursue the early ballistic intercept point.
+                        rebound_intercept_xy
+                    } else {
+                        // Secondary defenders hold box-out discipline against nearby matchups
+                        // rather than all 5 defenders swarming the exact carom landing spot.
+                        let opp_pos =
+                            (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
+                        let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
+                        let p_cur = &self.state.players[r as usize];
+                        let d_self_to_int = libm::hypot(
+                            rebound_intercept_xy.0 - p_cur.x_m,
+                            rebound_intercept_xy.1 - p_cur.y_m,
+                        );
+                        if opp_r != ROSTER_IDX_NONE {
+                            let opp = &self.state.players[opp_r as usize];
+                            let d_self_to_opp =
+                                libm::hypot(opp.x_m - p_cur.x_m, opp.y_m - p_cur.y_m);
+                            let d_opp_to_int = libm::hypot(
+                                rebound_intercept_xy.0 - opp.x_m,
+                                rebound_intercept_xy.1 - opp.y_m,
+                            );
+                            if during_shot_flight || (d_self_to_opp <= 2.4 && d_opp_to_int <= 4.5) {
+                                box_target = opp_r;
+                                def_holding_boxout = true;
+                                let vx = rebound_intercept_xy.0 - opp.x_m;
+                                let vy = rebound_intercept_xy.1 - opp.y_m;
+                                let vn = libm::hypot(vx, vy).max(0.4);
+                                (opp.x_m + (vx / vn) * 0.85, opp.y_m + (vy / vn) * 0.85)
+                            } else if d_self_to_int <= 3.8 {
+                                rebound_intercept_xy
+                            } else {
+                                def_holding_boxout = true;
+                                (
+                                    (rebound_intercept_xy.0 + rim_xy.0) * 0.5,
+                                    (rebound_intercept_xy.1 + p_cur.y_m) * 0.5,
+                                )
+                            }
+                        } else {
+                            rebound_intercept_xy
+                        }
+                    }
                 } else {
-                    (rim_xy.0 - attack_dir * 6.5, ((p_pos as f64) - 1.5) * 2.6)
+                    // Non-crashing perimeter safety players pursue long caroms entering their zone;
+                    // otherwise they maintain transition safety balance.
+                    let p_cur = &self.state.players[r as usize];
+                    let dist_to_intercept = libm::hypot(
+                        rebound_intercept_xy.0 - p_cur.x_m,
+                        rebound_intercept_xy.1 - p_cur.y_m,
+                    );
+                    if !during_shot_flight && dist_to_intercept <= 4.2 {
+                        rebound_intercept_xy
+                    } else {
+                        (rim_xy.0 - attack_dir * 6.5, ((p_pos as f64) - 1.5) * 2.6)
+                    }
                 };
                 let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
                     + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
@@ -1657,8 +1760,12 @@ impl SimulationEngine {
                     6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
                 let (raw_tx, raw_ty) = if !during_shot_flight {
                     let p_cur = &self.state.players[r as usize];
-                    let d_ball = libm::hypot(ball_xy.0 - p_cur.x_m, ball_xy.1 - p_cur.y_m);
-                    let est_intercept_s = (d_ball / max_spd.max(4.0)).clamp(0.15, 0.90);
+                    let d_ball = libm::hypot(
+                        rebound_intercept_xy.0 - p_cur.x_m,
+                        rebound_intercept_xy.1 - p_cur.y_m,
+                    );
+                    let est_intercept_s =
+                        ((d_ball - 1.25).max(0.0) / max_spd.max(4.0)).clamp(0.10, 0.75);
                     let opp_last_touch = self
                         .state
                         .ball
@@ -1694,7 +1801,7 @@ impl SimulationEngine {
                 };
                 let reb_spd_scale = if !during_shot_flight {
                     if !is_off {
-                        0.92
+                        if def_holding_boxout { 0.78 } else { 0.90 }
                     } else if is_crashing {
                         0.90
                     } else {
@@ -1703,7 +1810,11 @@ impl SimulationEngine {
                 } else if is_off && is_crashing {
                     0.88
                 } else if !is_off {
-                    0.90
+                    if carom_active && def_pursue_intercept[p_pos] {
+                        0.90
+                    } else {
+                        0.84
+                    }
                 } else {
                     0.82
                 };
@@ -1984,12 +2095,44 @@ pub(in crate::engine) fn compute_rebound_jump_takeoff_vz(
     raw_vz * suppression
 }
 
-/// Project the first floor-contact point using the committed carom velocity.
-/// The ball dynamics are unchanged; this only chooses the assigned crasher's movement target.
-fn predict_first_rebound_landing(ball: [f64; 3], velocity: [f64; 3]) -> (f64, f64) {
-    let time =
-        crate::physics::projectile::time_to_land(ball[2], velocity[2], BALL_RADIUS_M, GRAVITY_M_S2);
-    (ball[0] + velocity[0] * time, ball[1] + velocity[1] * time)
+/// Project the ball's early ballistic intercept point to catchable height or first damped floor
+/// bounce, clamped inside court navigation bounds so rebounders cut off long caroms in-bounds.
+pub(in crate::engine) fn predict_rebound_intercept(
+    ball: [f64; 3],
+    velocity: [f64; 3],
+    catch_z_m: f64,
+    ground: BallGroundParams,
+    nav_bounds: crate::physics::PlayableBounds,
+) -> (f64, f64) {
+    let disc = velocity[2] * velocity[2] + 2.0 * GRAVITY_M_S2 * (ball[2] - catch_z_m);
+    let (raw_x, raw_y) = if (ball[2] > catch_z_m || velocity[2] > 0.0) && disc >= 0.0 {
+        let t_catch = ((velocity[2] + libm::sqrt(disc)) / GRAVITY_M_S2).clamp(0.0, 0.85);
+        (ball[0] + velocity[0] * t_catch, ball[1] + velocity[1] * t_catch)
+    } else {
+        let t_land = crate::physics::projectile::time_to_land(
+            ball[2],
+            velocity[2],
+            BALL_RADIUS_M,
+            GRAVITY_M_S2,
+        );
+        let t_horizon = 0.45_f64;
+        if t_land >= t_horizon {
+            (ball[0] + velocity[0] * t_horizon, ball[1] + velocity[1] * t_horizon)
+        } else {
+            let t_after = (t_horizon - t_land).max(0.0);
+            let vz_land = velocity[2] - GRAVITY_M_S2 * t_land;
+            let keep = if vz_land < -0.5 {
+                ground.tangential_keep
+            } else {
+                1.0
+            };
+            (
+                ball[0] + velocity[0] * (t_land + keep * t_after),
+                ball[1] + velocity[1] * (t_land + keep * t_after),
+            )
+        }
+    };
+    nav_bounds.clamp(raw_x, raw_y)
 }
 
 /// Short descending-ball forecast, independent of the navigation target.
@@ -2908,5 +3051,38 @@ mod wave_b_tests {
             "rising ball must not trigger premature ReboundJump (vz={vz_rise})"
         );
         assert_eq!(vz_rise, 0.0);
+    }
+
+    #[test]
+    fn predict_rebound_intercept_projects_ballistic_path_with_symmetry_and_clamping() {
+        let geom = crate::physics::CourtGeometry::from_rules(&crate::RuleSet::nba_default().court);
+        let nav = geom.inbounds_nav_bounds(0.45);
+        let ground = BallGroundParams {
+            restitution: 0.62,
+            tangential_keep: 0.80,
+            roll_decel_m_s2: 4.0,
+        };
+
+        // 1. High descending carom: projects to catchable height with exact 180-deg symmetry.
+        let pos_p = [11.0, 2.0, 3.8];
+        let vel_p = [-3.5, 2.2, 1.0];
+        let pos_n = [-11.0, -2.0, 3.8];
+        let vel_n = [3.5, -2.2, 1.0];
+        let p_int = predict_rebound_intercept(pos_p, vel_p, 2.55, ground, nav);
+        let n_int = predict_rebound_intercept(pos_n, vel_n, 2.55, ground, nav);
+        assert!(p_int.0 < pos_p[0] && p_int.1 > pos_p[1]);
+        assert!((p_int.0 + n_int.0).abs() < 1.0e-9);
+        assert!((p_int.1 + n_int.1).abs() < 1.0e-9);
+
+        // 2. Fast sideline-bound carom: intercept target is clamped inside court nav bounds.
+        let fast_int = predict_rebound_intercept(
+            [12.0, geom.half_width_m - 0.8, 1.4],
+            [1.0, 6.0, -1.5],
+            2.55,
+            ground,
+            nav,
+        );
+        assert_eq!(nav.clamp(fast_int.0, fast_int.1), fast_int);
+        assert!(fast_int.1 <= nav.max_y + 1.0e-9);
     }
 }

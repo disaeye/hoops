@@ -622,8 +622,21 @@ impl SimulationEngine {
                 rim_z: self.geom.rim_height_m,
                 attack_dir,
             };
+            let rim_miss_u = if outcome == IntendedOutcomeClass::RimOut {
+                sample_u53_checked(
+                    self.philox_key,
+                    self.state.possession_id,
+                    self.state.possession_tick,
+                    &mut self.state.rng_sample_counters.0,
+                    cid,
+                    RngPurpose::ReboundBounce,
+                )?
+            } else {
+                0.0
+            };
             self.state.ball.position_m = release;
-            self.state.ball.velocity_m_s = basket.launch_field_goal(release, outcome, form);
+            self.state.ball.velocity_m_s =
+                basket.launch_field_goal_with_miss_u(release, outcome, form, rim_miss_u);
             self.state.ball.ball_state = BallState::ShotFlight;
             self.state.ball.owner_slot = None;
             self.state.ball.rim_touched_this_shot = false;
