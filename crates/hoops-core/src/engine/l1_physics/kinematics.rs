@@ -17,8 +17,31 @@ use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::enums::*;
 use crate::state::PlayerRuntimeState;
 
-/// Deciseconds per physical dribble bounce at 10Hz (0.5s per bounce).
-pub(in crate::engine) const DRIBBLE_BOUNCE_CADENCE_DS: u8 = 5;
+/// Deciseconds per physical dribble bounce at 10Hz by movement rhythm:
+/// explosive drive / pressured speed (0.3s), normal jog/advance (0.5s), slow probe (0.7s).
+pub(in crate::engine) const DRIBBLE_CADENCE_EXPLOSIVE_DS: u8 = 3;
+pub(in crate::engine) const DRIBBLE_CADENCE_NORMAL_DS: u8 = 5;
+pub(in crate::engine) const DRIBBLE_CADENCE_PROBE_DS: u8 = 7;
+
+/// Physically modulated dribble bounce cadence (in deciseconds at 10Hz) from action,
+/// horizontal speed, and immediate defensive pressure.
+#[inline]
+pub(in crate::engine) fn dribble_bounce_cadence_ds(
+    action_state: PlayerActionState,
+    speed_m_s: f64,
+    under_pressure: bool,
+) -> u8 {
+    if action_state == PlayerActionState::Drive
+        || speed_m_s >= 4.4
+        || (under_pressure && speed_m_s >= 2.0)
+    {
+        DRIBBLE_CADENCE_EXPLOSIVE_DS
+    } else if speed_m_s < 1.35 && !under_pressure {
+        DRIBBLE_CADENCE_PROBE_DS
+    } else {
+        DRIBBLE_CADENCE_NORMAL_DS
+    }
+}
 
 /// Transition a ball handler from `LiveTripleThreat` into active `Dribbling`,
 /// recording physical dribble bounce #1 and resetting the bounce phase counter.
@@ -40,6 +63,7 @@ pub(in crate::engine) fn advance_dribble_cadence(
     p: &mut PlayerRuntimeState,
     ball_state: BallState,
     speed_m_s: f64,
+    under_pressure: bool,
 ) {
     if p.footwork.dribble_status != DribbleStatus::Dribbling {
         p.dribble_cycle_ds = 0;
@@ -56,8 +80,9 @@ pub(in crate::engine) fn advance_dribble_cadence(
         p.dribble_cycle_ds = 0;
         return;
     }
+    let cadence_ds = dribble_bounce_cadence_ds(p.action_state, speed_m_s, under_pressure);
     p.dribble_cycle_ds = p.dribble_cycle_ds.saturating_add(1);
-    if p.dribble_cycle_ds >= DRIBBLE_BOUNCE_CADENCE_DS {
+    if p.dribble_cycle_ds >= cadence_ds {
         p.dribbles_since_catch = p.dribbles_since_catch.saturating_add(1);
         p.dribble_cycle_ds = 0;
     }
@@ -877,13 +902,23 @@ impl SimulationEngine {
                 {
                     Self::brake_player(p, self.tunables.physics.shot_windup_params[4]);
                 }
+                let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
+                let fatigue = player_fatigue(p, &self.tunables);
                 let is_drive = is_handler && p_action == PlayerActionState::Drive && p_timer > 0;
+                let is_handler_probe = is_handler
+                    && !is_drive
+                    && in_frontcourt
+                    && !eff_sprint_flag
+                    && !must_exit_paint[p_pos]
+                    && reentry.is_none();
                 let cap_spd = if use_skc_ground_prep {
-                    libm::hypot(p.vx_m_s, p.vy_m_s)
+                    cur_v
                 } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_drive {
                     max_spd * 0.99
+                } else if is_handler_probe {
+                    max_spd * eff_speed_scale.min(0.60)
                 } else if is_on_ball_def_slot {
                     let base_def_spd = if handler_is_driving {
                         max_spd * 0.87
@@ -895,7 +930,17 @@ impl SimulationEngine {
                     max_spd * eff_speed_scale
                 };
                 let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
-                let max_acc = if is_on_ball_def_slot || eff_sprint_flag {
+                let ball_handle = f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
+                let drive_first_step_burst = is_drive
+                    && p.burst_energy > 10.0
+                    && (cur_v < max_spd * 0.78
+                        || self.state.play_screen_contact_ds[off_idx] > 0
+                        || self.state.screen_ready_ticks[off_idx] > 0);
+                let max_acc = if drive_first_step_burst {
+                    (9.6 + acceleration * 3.4 + ball_handle * 1.8) * (1.0 - 0.18 * fatigue)
+                } else if is_handler_probe {
+                    5.6 + acceleration * 2.2
+                } else if is_on_ball_def_slot || eff_sprint_flag {
                     8.5 + acceleration * 3.0
                 } else {
                     6.4 + acceleration * 3.0
@@ -903,7 +948,6 @@ impl SimulationEngine {
                 let is_closeout = !is_off
                     && (p_action == PlayerActionState::Closeout
                         || desired_action == Some(PlayerActionState::Closeout));
-                let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
                 let to_ball_x = ball_xy.0 - p.x_m;
                 let to_ball_y = ball_xy.1 - p.y_m;
                 let dist_to_ball = libm::hypot(to_ball_x, to_ball_y);
@@ -918,6 +962,11 @@ impl SimulationEngine {
                 } else {
                     1.0
                 };
+                let facing_target_cos = if desired_norm > 1.0e-5 {
+                    (libm::cos(p.facing_rad) * dx + libm::sin(p.facing_rad) * dy) / desired_norm
+                } else {
+                    1.0
+                };
                 let closeout_slide = !is_off
                     && ((is_closeout
                         && dist_to_ball <= 2.05
@@ -929,7 +978,6 @@ impl SimulationEngine {
                             && closing_ball_spd > 2.6
                             && vel_target_cos < 0.25));
                 let mut profile = locomotion.for_player(snap);
-                let fatigue = player_fatigue(p, &self.tunables);
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;
                 profile.lateral_acc *= 1.0 - 0.22 * fatigue;
                 let mut player_nav_bounds = stop_bounds;
@@ -939,6 +987,31 @@ impl SimulationEngine {
                     } else {
                         player_nav_bounds.max_x = player_nav_bounds.max_x.min(-0.85);
                     }
+                }
+                // Defensive hip-flip / lateral momentum lag: genuine sharp direction reversal
+                // while moving fast induces physical lateral + turning inertia scaled by LateralAgility.
+                // Evaluated before NavigationVelocity::for_player so boundary stopping distance
+                // reflects the reduced lateral acceleration, and hip_lag >= 2 prevents consecutive-tick chaining.
+                let near_nav_boundary = p.x_m <= player_nav_bounds.min_x + 0.90
+                    || p.x_m >= player_nav_bounds.max_x - 0.90
+                    || p.y_m <= player_nav_bounds.min_y + 0.90
+                    || p.y_m >= player_nav_bounds.max_y - 0.90;
+                let def_hip_flip = !is_off
+                    && !airborne
+                    && !lane_exit_override
+                    && reentry.is_none()
+                    && !closeout_slide
+                    && p.contact_recovery_ticks == 0
+                    && !near_nav_boundary
+                    && desired_norm > 0.35
+                    && ((cur_v > 2.6 && vel_target_cos < -0.15)
+                        || (cur_v > 2.6 && facing_target_cos < -0.15 && vel_target_cos < 0.0));
+                if def_hip_flip {
+                    let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
+                    let hip_lag: u8 = if cur_v > 3.8 && agility < 0.72 { 3 } else { 2 };
+                    p.contact_recovery_ticks = p.contact_recovery_ticks.max(hip_lag);
+                    profile.lateral_acc *= 0.62 + 0.22 * agility;
+                    profile.lateral_cap *= 0.76 + 0.16 * agility;
                 }
                 let navigation = physics::NavigationVelocity::for_player(
                     p,
@@ -1176,21 +1249,21 @@ mod dribble_cadence_tests {
         assert_eq!(p.dribbles_since_catch, 1);
         assert_eq!(p.dribble_cycle_ds, 0);
 
-        // Ticks 0..3 (0.4s of live dribbling before gather): still 1 physical bounce.
-        for _ in 0..4 {
-            advance_dribble_cadence(&mut p, BallState::Dribble, 4.5);
+        // Ticks 0..2 (0.2s of explosive Drive before gather, cadence = 3 ds): still 1 physical bounce.
+        for _ in 0..2 {
+            advance_dribble_cadence(&mut p, BallState::Dribble, 4.5, false);
         }
         assert_eq!(p.dribbles_since_catch, 1);
 
-        // Gather + 2 steps + layup windup for 10 more ticks (total 1.4s = 14 ticks):
+        // Gather + 2 steps + layup windup for 10 more ticks:
         // Gathered / AirborneWithBall must NEVER increment dribbles_since_catch.
         p.footwork.dribble_status = DribbleStatus::Gathered;
         for _ in 0..6 {
-            advance_dribble_cadence(&mut p, BallState::Held, 4.0);
+            advance_dribble_cadence(&mut p, BallState::Held, 4.0, false);
         }
         p.footwork.dribble_status = DribbleStatus::AirborneWithBall;
         for _ in 0..4 {
-            advance_dribble_cadence(&mut p, BallState::Held, 3.5);
+            advance_dribble_cadence(&mut p, BallState::Held, 3.5, false);
         }
         assert_eq!(p.dribbles_since_catch, 1);
         assert_eq!(
@@ -1208,9 +1281,9 @@ mod dribble_cadence_tests {
         begin_live_dribble(&mut p);
         assert_eq!(p.dribbles_since_catch, 1);
 
-        // 10 ticks of active moving dribble (1.0s) completes 2 additional bounces -> total 3.
+        // 10 ticks of normal-jog moving dribble (1.0s, cadence = 5 ds) completes 2 additional bounces -> total 3.
         for _ in 0..10 {
-            advance_dribble_cadence(&mut p, BallState::Dribble, 3.2);
+            advance_dribble_cadence(&mut p, BallState::Dribble, 3.2, false);
         }
         assert_eq!(p.dribbles_since_catch, 3);
         assert_eq!(
@@ -1228,17 +1301,56 @@ mod dribble_cadence_tests {
         begin_live_dribble(&mut p);
         assert_eq!(p.dribbles_since_catch, 1);
 
-        // Stationary live dribbling (speed = 0.2 <= 0.7) still completes physical bounces every 5 ds.
-        for _ in 0..10 {
-            advance_dribble_cadence(&mut p, BallState::Dribble, 0.2);
+        // Stationary slow-probe live dribbling (speed = 0.2, unpressured) uses 7 ds cadence:
+        // 14 ticks completes 2 additional bounces -> total 3.
+        for _ in 0..14 {
+            advance_dribble_cadence(&mut p, BallState::Dribble, 0.2, false);
         }
         assert_eq!(p.dribbles_since_catch, 3);
 
         // Idle pose at low speed does not count as an active dribble bounce.
         p.action_state = PlayerActionState::Idle;
-        for _ in 0..10 {
-            advance_dribble_cadence(&mut p, BallState::Dribble, 0.1);
+        for _ in 0..14 {
+            advance_dribble_cadence(&mut p, BallState::Dribble, 0.1, false);
         }
         assert_eq!(p.dribbles_since_catch, 3);
+    }
+
+    #[test]
+    fn dynamic_dribble_cadence_modulates_across_drive_jog_and_slow_probe() {
+        assert_eq!(
+            dribble_bounce_cadence_ds(PlayerActionState::Drive, 5.2, false),
+            DRIBBLE_CADENCE_EXPLOSIVE_DS
+        );
+        assert_eq!(
+            dribble_bounce_cadence_ds(PlayerActionState::Dribble, 3.0, false),
+            DRIBBLE_CADENCE_NORMAL_DS
+        );
+        assert_eq!(
+            dribble_bounce_cadence_ds(PlayerActionState::Dribble, 0.8, false),
+            DRIBBLE_CADENCE_PROBE_DS
+        );
+        assert_eq!(
+            dribble_bounce_cadence_ds(PlayerActionState::Dribble, 2.4, true),
+            DRIBBLE_CADENCE_EXPLOSIVE_DS
+        );
+
+        let run_15_ticks = |action: PlayerActionState, speed: f64, pressured: bool| {
+            let mut p = PlayerRuntimeState::default();
+            p.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+            p.action_state = action;
+            begin_live_dribble(&mut p);
+            for _ in 0..15 {
+                advance_dribble_cadence(&mut p, BallState::Dribble, speed, pressured);
+            }
+            p.dribbles_since_catch
+        };
+        let drive_bounces = run_15_ticks(PlayerActionState::Drive, 5.0, false);
+        let jog_bounces = run_15_ticks(PlayerActionState::Dribble, 3.0, false);
+        let probe_bounces = run_15_ticks(PlayerActionState::Dribble, 0.8, false);
+        assert_eq!(drive_bounces, 6); // 1 + 15/3
+        assert_eq!(jog_bounces, 4);   // 1 + 15/5
+        assert_eq!(probe_bounces, 3); // 1 + 15/7
+        assert!(drive_bounces > jog_bounces && jog_bounces > probe_bounces);
     }
 }

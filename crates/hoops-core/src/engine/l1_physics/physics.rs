@@ -7,9 +7,11 @@ use crate::model::{BALL_RADIUS_M, GRAVITY_M_S2};
 use crate::physics::projectile::{
     advance_ball, advance_exact, advance_player_airborne, BallGroundParams,
 };
-use crate::physics::{run_swept_ccd_step, CcdActor, ContactPairs, PlayableBounds};
+use crate::physics::{
+    run_swept_ccd_step, CcdActor, ContactPairs, PlayableBounds, SUSTAINED_CONTACT_MARGIN_M,
+};
 use crate::rng::RngBudgetExceeded;
-use crate::rotation::canonical_actor_id;
+use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::{config_ir::*, enums::*, state::*, tunables::*};
 
 use crate::engine::l1_physics::feasibility;
@@ -455,11 +457,11 @@ impl SimulationEngine {
         };
         let near_boundary = navigation.is_near_boundary(p.x_m, p.y_m, 0.90, 0.90);
         let hard_reversal =
-            !near_boundary && cur_spd > 3.2 && desired_spd > 0.5 && vel_align < 0.20;
+            !near_boundary && cur_spd > 2.6 && desired_spd > 0.5 && vel_align < 0.15;
         let dv_lim = if hard_reversal && p.contact_recovery_ticks == 0 {
-            max_accel_m_s2 * 0.80 * 0.1
+            max_accel_m_s2 * 0.68 * 0.1
         } else if is_braking {
-            max_accel_m_s2 * 1.05 * 0.1
+            max_accel_m_s2 * 1.08 * 0.1
         } else {
             max_accel_m_s2 * 0.1
         };
@@ -592,6 +594,18 @@ impl SimulationEngine {
                 }
             }
         }
+        // Wire every swept-CCD / screen contact pair into slot_contact_timer_ds so
+        // public_flags (0x40) accurately reflects active opposing body contact.
+        for &(sa, sb) in contact_pairs.as_slice() {
+            if usize::from(sa) < 10 {
+                self.state.slot_contact_timer_ds[usize::from(sa)] =
+                    self.state.slot_contact_timer_ds[usize::from(sa)].max(2);
+            }
+            if usize::from(sb) < 10 {
+                self.state.slot_contact_timer_ds[usize::from(sb)] =
+                    self.state.slot_contact_timer_ds[usize::from(sb)].max(2);
+            }
+        }
         #[cfg(any(test, feature = "baseline-probe"))]
         for actor in actors.iter() {
             crate::engine::baseline_probe::record_pipeline(
@@ -644,6 +658,18 @@ impl SimulationEngine {
         let rim_home = self.geom.rim_xy(1.0);
         let rim_away = self.geom.rim_xy(-1.0);
         let mut riding = [false; 30];
+        let mut orig_hip_ride = [0_u8; 30];
+        for (dst, p) in orig_hip_ride.iter_mut().zip(self.state.players.iter()) {
+            *dst = p.hip_ride_ticks;
+        }
+        let mut orig_v = [(0.0_f64, 0.0_f64); crate::physics::MAX_CCD_ACTORS];
+        let mut orig_inv_mass = [0.0_f64; crate::physics::MAX_CCD_ACTORS];
+        let mut damp_scale = [1.0_f64; crate::physics::MAX_CCD_ACTORS];
+        let mut add_dv = [(0.0_f64, 0.0_f64); crate::physics::MAX_CCD_ACTORS];
+        for (i, a) in actors.iter().enumerate() {
+            orig_v[i] = (a.vx, a.vy);
+            orig_inv_mass[i] = a.inv_mass;
+        }
         let (box_half_angle, anchor_scale, hip_ride_max, backdown_push) = (
             self.tunables.physics.contact_params[2],
             self.tunables.physics.contact_params[3],
@@ -674,7 +700,9 @@ impl SimulationEngine {
                 let dx = bx - ax;
                 let dy = by - ay;
                 let dist = libm::hypot(dx, dy);
-                let touch_thresh = actors[ia].radius + actors[ib].radius + 0.18;
+                let base_contact_thresh =
+                    actors[ia].radius + actors[ib].radius + SUSTAINED_CONTACT_MARGIN_M;
+                let touch_thresh = base_contact_thresh + 0.02;
                 if dist > touch_thresh + 2.0 * self.tunables.physics.contact_params[1] {
                     continue;
                 }
@@ -682,6 +710,7 @@ impl SimulationEngine {
                 let pb = self.state.players[rb as usize];
                 let inv_d = 1.0 / dist.max(0.05);
                 let (nx, ny) = (dx * inv_d, dy * inv_d);
+                let (tx, ty) = (-ny, nx);
                 let shoulder_extension = |p: &PlayerRuntimeState,
                                           snap: &CompiledPlayerSnapshot,
                                           radius: f64| {
@@ -701,6 +730,10 @@ impl SimulationEngine {
                 if dist > touch_thresh + extension {
                     continue;
                 }
+                let in_sustained_envelope = dist <= base_contact_thresh + extension;
+                let overlap_factor =
+                    ((base_contact_thresh + extension - dist) / SUSTAINED_CONTACT_MARGIN_M)
+                        .clamp(0.15, 1.0);
                 let str_diff = (f64::from(snap_a.attributes[AttrIdx::Strength])
                     - f64::from(snap_b.attributes[AttrIdx::Strength]))
                     / 99.0;
@@ -708,6 +741,48 @@ impl SimulationEngine {
                 let adv_a = str_diff * 0.55 + wt_diff * 0.45;
                 let str_a = f64::from(snap_a.attributes[AttrIdx::Strength]) / 99.0;
                 let str_b = f64::from(snap_b.attributes[AttrIdx::Strength]) / 99.0;
+                let allow_boxout = self.state.game_phase != GamePhase::FreeThrows;
+                let braced_leverage =
+                    |p: &PlayerRuntimeState, snap: &CompiledPlayerSnapshot, v_xy: (f64, f64)| {
+                        let str_n = f64::from(snap.attributes[AttrIdx::Strength]) / 99.0;
+                        let mass_n = (snap.physical.weight_kg / 100.0).clamp(0.65, 1.45);
+                        let grounded = p.z_m <= 0.02 && p.vz_m_s <= 0.0;
+                        let spd = libm::hypot(v_xy.0, v_xy.1);
+                        let braced_mult = if !grounded {
+                            0.85
+                        } else if p.action_state == PlayerActionState::SetScreen && spd <= 0.90 {
+                            1.55 + 0.35 * (f64::from(snap.attributes[AttrIdx::ScreenSetting]) / 99.0)
+                        } else if allow_boxout && p.action_state == PlayerActionState::BoxOut {
+                            1.45 + 0.30 * str_n
+                        } else if p.lgp_established_tick.is_some() {
+                            1.22
+                                + 0.18
+                                    * (f64::from(snap.attributes[AttrIdx::PerimeterDefense]) / 99.0)
+                        } else if p.action_state == PlayerActionState::PostBackdown {
+                            1.20 + 0.20 * (f64::from(snap.attributes[AttrIdx::PostControl]) / 99.0)
+                        } else {
+                            1.0
+                        };
+                        ((0.55 * str_n + 0.45 * mass_n) * braced_mult, braced_mult)
+                    };
+                let (lev_a, brace_a) = braced_leverage(&pa, snap_a, orig_v[ia]);
+                let (lev_b, brace_b) = braced_leverage(&pb, snap_b, orig_v[ib]);
+                let pair_inv_a = if brace_a > 1.0 {
+                    let base_inv = 1.0 / snap_a.physical.weight_kg.max(55.0);
+                    let braced = orig_inv_mass[ia].min(base_inv / brace_a.min(2.2));
+                    actors[ia].inv_mass = actors[ia].inv_mass.min(braced);
+                    braced
+                } else {
+                    orig_inv_mass[ia]
+                };
+                let pair_inv_b = if brace_b > 1.0 {
+                    let base_inv = 1.0 / snap_b.physical.weight_kg.max(55.0);
+                    let braced = orig_inv_mass[ib].min(base_inv / brace_b.min(2.2));
+                    actors[ib].inv_mass = actors[ib].inv_mass.min(braced);
+                    braced
+                } else {
+                    orig_inv_mass[ib]
+                };
 
                 self.state.slot_contact_timer_ds[sa] = self.state.slot_contact_timer_ds[sa].max(3);
                 self.state.slot_contact_timer_ds[sb] = self.state.slot_contact_timer_ds[sb].max(3);
@@ -715,8 +790,9 @@ impl SimulationEngine {
                     self.contact_recovery_ticks(adv_a),
                     self.contact_recovery_ticks(-adv_a),
                 );
+                let mut tangential_friction_applied = false;
 
-                // Hard Screen Body Wall：掩护者以肩宽单圆立定，撞上的防守人沿法向弹开并进入恢复
+                // Hard Screen Body Wall + Screen Grind：掩护者以肩宽单圆立定，撞上的防守人受法向弹开与切向摩擦
                 let a_screens = pa.action_state == PlayerActionState::SetScreen;
                 let b_screens = pb.action_state == PlayerActionState::SetScreen;
                 let a_hits_screen = a_screens
@@ -737,148 +813,303 @@ impl SimulationEngine {
                             | PlayerActionState::Closeout
                             | PlayerActionState::Jog
                     );
-                if a_hits_screen || b_hits_screen {
-                    let (screen, runner, setter, navigator, sign) = if a_hits_screen {
-                        (ia, ib, snap_a, snap_b, 1.0)
-                    } else {
-                        (ib, ia, snap_b, snap_a, -1.0)
+                let mut apply_screen_contact =
+                    |screen: usize,
+                     runner: usize,
+                     setter: &CompiledPlayerSnapshot,
+                     navigator: &CompiledPlayerSnapshot,
+                     setter_slot: usize,
+                     defender_slot: usize,
+                     sign: f64| {
+                        let setting = f64::from(setter.attributes[AttrIdx::ScreenSetting]) / 99.0;
+                        let setter_str = f64::from(setter.attributes[AttrIdx::Strength]) / 99.0;
+                        let navigation =
+                            f64::from(navigator.attributes[AttrIdx::ScreenNavigation]) / 99.0;
+                        let (rvx, rvy) = orig_v[runner];
+                        let tangent = rvx * tx + rvy * ty;
+                        let normal = rvx * nx * sign + rvy * ny * sign;
+                        if normal <= 0.15 {
+                            self.body_screen_contacts[setter_slot] |= 1 << (defender_slot % 5);
+                        }
+                        let tang_keep =
+                            (0.56 + 0.34 * navigation - 0.14 * setter_str * overlap_factor)
+                                .clamp(0.38, 0.90);
+                        let slide = tangent * tang_keep;
+                        let rebound =
+                            normal.max(0.0) + (-normal).max(0.0) * (0.08 + 0.15 * setting);
+                        let new_vx = tx * slide + nx * rebound * sign;
+                        let new_vy = ty * slide + ny * rebound * sign;
+                        add_dv[runner].0 += new_vx - rvx;
+                        add_dv[runner].1 += new_vy - rvy;
+                        damp_scale[screen] *= 0.45 - 0.25 * setting;
+                        self.state.slot_contact_timer_ds[sa] = 4;
+                        self.state.slot_contact_timer_ds[sb] = 4;
+                        tangential_friction_applied = true;
                     };
-                    let setting = f64::from(setter.attributes[AttrIdx::ScreenSetting]) / 99.0;
-                    let navigation =
-                        f64::from(navigator.attributes[AttrIdx::ScreenNavigation]) / 99.0;
-                    let (tx, ty) = (-ny, nx);
-                    let tangent = actors[runner].vx * tx + actors[runner].vy * ty;
-                    let normal = actors[runner].vx * nx * sign + actors[runner].vy * ny * sign;
-                    if normal <= 0.15 {
-                        let (setter_slot, defender_slot) =
-                            if a_hits_screen { (sa, sb) } else { (sb, sa) };
-                        self.body_screen_contacts[setter_slot] |= 1 << (defender_slot % 5);
-                    }
-                    let slide = tangent * (0.65 + 0.35 * navigation);
-                    let rebound = normal.max(0.0) + (-normal).max(0.0) * (0.08 + 0.15 * setting);
-                    actors[runner].vx = tx * slide + nx * rebound * sign;
-                    actors[runner].vy = ty * slide + ny * rebound * sign;
-                    actors[screen].vx *= 0.45 - 0.25 * setting;
-                    actors[screen].vy *= 0.45 - 0.25 * setting;
-                    self.state.slot_contact_timer_ds[sa] = 4;
-                    self.state.slot_contact_timer_ds[sb] = 4;
+                if a_hits_screen {
+                    apply_screen_contact(ia, ib, snap_a, snap_b, sa, sb, 1.0);
+                }
+                if b_hits_screen {
+                    apply_screen_contact(ib, ia, snap_b, snap_a, sb, sa, -1.0);
                 }
 
-                // Drive Hip-Ride：防守人骑髋跟随，推力随骑髋拍数增长，达到上限后被截断甩开
-                if pa.action_state == PlayerActionState::Drive
-                    || pb.action_state == PlayerActionState::Drive
-                {
-                    let handler_is_a = pa.action_state == PlayerActionState::Drive;
-                    let (ride_r, ride_rec, h_adv) = if handler_is_a {
-                        (rb as usize, rec_b, adv_a)
-                    } else {
-                        (ra as usize, rec_a, -adv_a)
-                    };
-                    let ride = self.state.players[ride_r].hip_ride_ticks;
-                    let first_contact = !riding[ride_r];
-                    riding[ride_r] = true;
-                    let mut bump = 0.55 + h_adv.max(0.0) * 0.90 + f64::from(ride) * 0.06;
-                    let mut rec = ride_rec.max(2);
-                    if first_contact {
-                        if f64::from(ride) >= hip_ride_max {
-                            bump *= 1.6;
-                            rec = rec.max(4);
-                            self.state.players[ride_r].hip_ride_ticks = 0;
-                        } else {
-                            self.state.players[ride_r].hip_ride_ticks = ride.saturating_add(1);
+                // Drive / Dribble Hip-Ride + Tangential Friction：防守人骑髋跟随，施加法向推力与力量/外防加权切向阻尼
+                let drive_a = pa.action_state == PlayerActionState::Drive;
+                let drive_b = pb.action_state == PlayerActionState::Drive;
+                let drive_or_dribble_a = matches!(
+                    pa.action_state,
+                    PlayerActionState::Drive | PlayerActionState::Dribble
+                );
+                let drive_or_dribble_b = matches!(
+                    pb.action_state,
+                    PlayerActionState::Drive | PlayerActionState::Dribble
+                );
+                let mut apply_drive_contact =
+                    |h_ia: usize,
+                     d_ia: usize,
+                     h_r: usize,
+                     ride_r: usize,
+                     h_snap: &CompiledPlayerSnapshot,
+                     d_snap: &CompiledPlayerSnapshot,
+                     ride_rec: u8,
+                     h_adv: f64,
+                     sign: f64| {
+                        let ride = orig_hip_ride[ride_r];
+                        let first_contact = !riding[ride_r];
+                        riding[ride_r] = true;
+                        let mut bump = 0.55 + h_adv.max(0.0) * 0.90 + f64::from(ride) * 0.06;
+                        let mut rec = ride_rec.max(2);
+                        if first_contact {
+                            if f64::from(ride) >= hip_ride_max {
+                                bump *= 1.6;
+                                rec = rec.max(4);
+                                self.state.players[ride_r].hip_ride_ticks = 0;
+                            } else {
+                                self.state.players[ride_r].hip_ride_ticks = ride.saturating_add(1);
+                            }
                         }
-                    }
-                    let inv_a = actors[ia].inv_mass;
-                    let inv_b = actors[ib].inv_mass;
-                    let inv_sum = (inv_a + inv_b).max(1.0e-6);
-                    let dv_a = bump * (2.0 * inv_a / inv_sum);
-                    let dv_b = bump * (2.0 * inv_b / inv_sum);
-                    actors[ib].vx += nx * dv_b;
-                    actors[ib].vy += ny * dv_b;
-                    actors[ia].vx -= nx * dv_a;
-                    actors[ia].vy -= ny * dv_a;
-                    self.state.players[ride_r].contact_recovery_ticks =
-                        self.state.players[ride_r].contact_recovery_ticks.max(rec);
-                    let (h_ia, h_adv_now) = if handler_is_a {
-                        (ia, adv_a)
-                    } else {
-                        (ib, -adv_a)
-                    };
-                    if h_adv_now < -0.10 {
-                        actors[h_ia].vx *= 0.74;
-                        actors[h_ia].vy *= 0.74;
-                        let h_r = if handler_is_a {
-                            ra as usize
+                        let inv_sum = (pair_inv_a + pair_inv_b).max(1.0e-6);
+                        let (h_inv, d_inv) = if h_ia == ia {
+                            (pair_inv_a, pair_inv_b)
                         } else {
-                            rb as usize
+                            (pair_inv_b, pair_inv_a)
                         };
-                        self.state.players[h_r].burst_energy =
-                            (self.state.players[h_r].burst_energy - 0.8).max(0.0);
+                        let dv_h = bump * (2.0 * h_inv / inv_sum);
+                        let dv_d = bump * (2.0 * d_inv / inv_sum);
+                        add_dv[d_ia].0 += nx * dv_d * sign;
+                        add_dv[d_ia].1 += ny * dv_d * sign;
+                        add_dv[h_ia].0 -= nx * dv_h * sign;
+                        add_dv[h_ia].1 -= ny * dv_h * sign;
+                        self.state.players[ride_r].contact_recovery_ticks =
+                            self.state.players[ride_r].contact_recovery_ticks.max(rec);
+                        if in_sustained_envelope {
+                            let def_fric =
+                                0.45 * (f64::from(d_snap.attributes[AttrIdx::Strength]) / 99.0)
+                                    + 0.55
+                                        * (f64::from(d_snap.attributes[AttrIdx::PerimeterDefense])
+                                            / 99.0);
+                            let att_slip =
+                                0.45 * (f64::from(h_snap.attributes[AttrIdx::Strength]) / 99.0)
+                                    + 0.55
+                                        * (f64::from(h_snap.attributes[AttrIdx::BallHandle]) / 99.0);
+                            let mu_t = (0.16 + 0.24 * def_fric - 0.14 * att_slip).clamp(0.08, 0.36)
+                                * overlap_factor;
+                            let rel_vt_att = (orig_v[h_ia].0 - orig_v[d_ia].0) * tx
+                                + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
+                            add_dv[h_ia].0 -= tx * rel_vt_att * mu_t;
+                            add_dv[h_ia].1 -= ty * rel_vt_att * mu_t;
+                            tangential_friction_applied = true;
+                        }
+                        if h_adv < -0.10 {
+                            damp_scale[h_ia] *= 0.74;
+                            self.state.players[h_r].burst_energy =
+                                (self.state.players[h_r].burst_energy - 0.8).max(0.0);
+                        }
+                    };
+                if drive_a || drive_b {
+                    if drive_a {
+                        apply_drive_contact(
+                            ia,
+                            ib,
+                            ra as usize,
+                            rb as usize,
+                            snap_a,
+                            snap_b,
+                            rec_b,
+                            adv_a,
+                            1.0,
+                        );
                     }
+                    if drive_b {
+                        apply_drive_contact(
+                            ib,
+                            ia,
+                            rb as usize,
+                            ra as usize,
+                            snap_b,
+                            snap_a,
+                            rec_a,
+                            -adv_a,
+                            -1.0,
+                        );
+                    }
+                } else if in_sustained_envelope && (drive_or_dribble_a ^ drive_or_dribble_b) {
+                    let (h_ia, d_ia, h_snap, d_snap) = if drive_or_dribble_a {
+                        (ia, ib, snap_a, snap_b)
+                    } else {
+                        (ib, ia, snap_b, snap_a)
+                    };
+                    let def_fric = 0.45 * (f64::from(d_snap.attributes[AttrIdx::Strength]) / 99.0)
+                        + 0.55 * (f64::from(d_snap.attributes[AttrIdx::PerimeterDefense]) / 99.0);
+                    let att_slip = 0.45 * (f64::from(h_snap.attributes[AttrIdx::Strength]) / 99.0)
+                        + 0.55 * (f64::from(h_snap.attributes[AttrIdx::BallHandle]) / 99.0);
+                    let mu_t = (0.12 + 0.20 * def_fric - 0.12 * att_slip).clamp(0.06, 0.28)
+                        * overlap_factor;
+                    let rel_vt_att =
+                        (orig_v[h_ia].0 - orig_v[d_ia].0) * tx + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
+                    add_dv[h_ia].0 -= tx * rel_vt_att * mu_t;
+                    add_dv[h_ia].1 -= ty * rel_vt_att * mu_t;
+                    tangential_friction_applied = true;
                 }
 
                 // Post Backdown：每拍背打；防守人在持球人与篮筐之间站稳时锚定（更难推动）并按力量抵消推力
                 let post_by_a = pa.action_state == PlayerActionState::PostBackdown;
                 let post_by_b = pb.action_state == PlayerActionState::PostBackdown;
-                if post_by_a || post_by_b {
-                    let (post_ia, post_ib, post_r, def_r, def_str, adv, rim) = if post_by_a {
-                        (ia, ib, ra as usize, rb as usize, str_b, adv_a, rim_home)
-                    } else {
-                        (ib, ia, rb as usize, ra as usize, str_a, -adv_a, rim_away)
+                let mut apply_post_contact =
+                    |post_ia: usize,
+                     post_ib: usize,
+                     post_r: usize,
+                     def_r: usize,
+                     post_snap: &CompiledPlayerSnapshot,
+                     def_str: f64,
+                     adv: f64,
+                     rim: (f64, f64)| {
+                        let (px, py) = (actors[post_ia].x, actors[post_ia].y);
+                        let (rx, ry) = (rim.0 - px, rim.1 - py);
+                        let rn = libm::hypot(rx, ry).max(0.2);
+                        // 防守人位于背打者与篮筐之间（夹角 ≤ 45°）且已站定、面向背打者时成为锚点
+                        let def_to_post = (px - actors[post_ib].x, py - actors[post_ib].y);
+                        let dtp_n = libm::hypot(def_to_post.0, def_to_post.1).max(0.05);
+                        let facing_cos = libm::cos(self.state.players[def_r].facing_rad)
+                            * (def_to_post.0 / dtp_n)
+                            + libm::sin(self.state.players[def_r].facing_rad)
+                                * (def_to_post.1 / dtp_n);
+                        let def_toward_rim =
+                            (-def_to_post.0 * rx - def_to_post.1 * ry) / (dtp_n * rn);
+                        let anchored = libm::hypot(orig_v[post_ib].0, orig_v[post_ib].1) < 1.5
+                            && facing_cos >= 0.5
+                            && def_toward_rim >= core::f64::consts::FRAC_1_SQRT_2;
+                        if anchored {
+                            actors[post_ib].inv_mass =
+                                actors[post_ib].inv_mass.min(orig_inv_mass[post_ib] * anchor_scale);
+                        }
+                        let control = f64::from(post_snap.attributes[AttrIdx::PostControl]) / 99.0;
+                        let mut push =
+                            (backdown_push * (0.65 + 0.70 * control) + adv * 0.28).max(0.0);
+                        if anchored {
+                            push *= 1.0 - 0.4 * def_str;
+                        }
+                        add_dv[post_ib].0 += (rx / rn) * push;
+                        add_dv[post_ib].1 += (ry / rn) * push;
+                        self.state.players[def_r].contact_recovery_ticks = self.state.players
+                            [def_r]
+                            .contact_recovery_ticks
+                            .max(rec_for_post(adv));
+                        debug_assert_ne!(post_r, def_r);
                     };
-                    let (px, py) = (actors[post_ia].x, actors[post_ia].y);
-                    let (rx, ry) = (rim.0 - px, rim.1 - py);
-                    let rn = libm::hypot(rx, ry).max(0.2);
-                    // 防守人位于背打者与篮筐之间（夹角 ≤ 45°）且已站定、面向背打者时成为锚点
-                    let def_to_post = (px - actors[post_ib].x, py - actors[post_ib].y);
-                    let dtp_n = libm::hypot(def_to_post.0, def_to_post.1).max(0.05);
-                    let facing_cos = libm::cos(self.state.players[def_r].facing_rad)
-                        * (def_to_post.0 / dtp_n)
-                        + libm::sin(self.state.players[def_r].facing_rad) * (def_to_post.1 / dtp_n);
-                    let def_toward_rim = (-def_to_post.0 * rx - def_to_post.1 * ry) / (dtp_n * rn);
-                    let anchored = libm::hypot(actors[post_ib].vx, actors[post_ib].vy) < 1.5
-                        && facing_cos >= 0.5
-                        && def_toward_rim >= core::f64::consts::FRAC_1_SQRT_2;
-                    if anchored {
-                        actors[post_ib].inv_mass *= anchor_scale;
-                    }
-                    let post_snap = if post_by_a { snap_a } else { snap_b };
-                    let control = f64::from(post_snap.attributes[AttrIdx::PostControl]) / 99.0;
-                    let mut push = (backdown_push * (0.65 + 0.70 * control) + adv * 0.28).max(0.0);
-                    if anchored {
-                        push *= 1.0 - 0.4 * def_str;
-                    }
-                    actors[post_ib].vx += (rx / rn) * push;
-                    actors[post_ib].vy += (ry / rn) * push;
-                    self.state.players[def_r].contact_recovery_ticks = self.state.players[def_r]
-                        .contact_recovery_ticks
-                        .max(rec_for_post(adv));
-                    debug_assert_ne!(post_r, def_r);
+                if post_by_a {
+                    apply_post_contact(
+                        ia,
+                        ib,
+                        ra as usize,
+                        rb as usize,
+                        snap_a,
+                        str_b,
+                        adv_a,
+                        rim_home,
+                    );
+                }
+                if post_by_b {
+                    apply_post_contact(
+                        ib,
+                        ia,
+                        rb as usize,
+                        ra as usize,
+                        snap_b,
+                        str_a,
+                        -adv_a,
+                        rim_away,
+                    );
                 }
 
-                // Box-Out Seal：仅在卡位者面向对手的扇区内封锁，对手从扇区外可以绕出
-                let box_by_a = pa.action_state == PlayerActionState::BoxOut
-                    && self.state.game_phase != GamePhase::FreeThrows;
-                let box_by_b = pb.action_state == PlayerActionState::BoxOut
-                    && self.state.game_phase != GamePhase::FreeThrows;
-                if box_by_a || box_by_b {
-                    let (box_r, box_xy, opp_xy, opp_i, sign, box_attr) = if box_by_a {
-                        (ra as usize, (ax, ay), (bx, by), ib, 1.0, str_a)
-                    } else {
-                        (rb as usize, (bx, by), (ax, ay), ia, -1.0, str_b)
+                // Box-Out Seal：力量与稳固杠杆加权封锁；正面扇区强阻挡+反推，肩侧施加切向摩擦迫使对手绕行
+                // Evaluate box_by_a and box_by_b independently from pre-contact orig_v for exact 180° symmetry.
+                let box_by_a = pa.action_state == PlayerActionState::BoxOut && allow_boxout;
+                let box_by_b = pb.action_state == PlayerActionState::BoxOut && allow_boxout;
+                let mut apply_boxout_contact =
+                    |box_r: usize,
+                     box_i: usize,
+                     box_xy: (f64, f64),
+                     opp_xy: (f64, f64),
+                     opp_i: usize,
+                     sign: f64,
+                     box_lev: f64,
+                     opp_lev: f64| {
+                        let (ox, oy) = (opp_xy.0 - box_xy.0, opp_xy.1 - box_xy.1);
+                        let on = libm::hypot(ox, oy).max(0.05);
+                        let facing = self.state.players[box_r].facing_rad;
+                        let cos_ang = libm::cos(facing) * (ox / on) + libm::sin(facing) * (oy / on);
+                        let leverage_ratio =
+                            (box_lev / (box_lev + opp_lev).max(1.0e-6)).clamp(0.25, 0.85);
+                        if cos_ang >= libm::cos(box_half_angle) {
+                            let seal_damp = (0.35 + 0.45 * leverage_ratio).clamp(0.35, 0.82);
+                            let seal_push_m_s = 0.40 + 0.65 * leverage_ratio;
+                            damp_scale[opp_i] *= 1.0 - seal_damp;
+                            add_dv[opp_i].0 += nx * seal_push_m_s * sign;
+                            add_dv[opp_i].1 += ny * seal_push_m_s * sign;
+                            damp_scale[box_i] *= 0.65;
+                            tangential_friction_applied = true;
+                        } else if cos_ang >= 0.0 && in_sustained_envelope {
+                            let mu_flank = (0.20 + 0.25 * leverage_ratio) * overlap_factor;
+                            let rel_vt_opp = (orig_v[opp_i].0 - orig_v[box_i].0) * tx
+                                + (orig_v[opp_i].1 - orig_v[box_i].1) * ty;
+                            add_dv[opp_i].0 -= tx * rel_vt_opp * mu_flank;
+                            add_dv[opp_i].1 -= ty * rel_vt_opp * mu_flank;
+                            tangential_friction_applied = true;
+                        }
                     };
-                    let (ox, oy) = (opp_xy.0 - box_xy.0, opp_xy.1 - box_xy.1);
-                    let on = libm::hypot(ox, oy).max(0.05);
-                    let facing = self.state.players[box_r].facing_rad;
-                    let cos_ang = libm::cos(facing) * (ox / on) + libm::sin(facing) * (oy / on);
-                    if cos_ang >= libm::cos(box_half_angle) {
-                        let seal_damp = (0.35 + 0.30 * box_attr).clamp(0.0, 0.85);
-                        let seal_push_m_s = 0.45 + 0.40 * box_attr;
-                        actors[opp_i].vx =
-                            actors[opp_i].vx * (1.0 - seal_damp) + nx * seal_push_m_s * sign;
-                        actors[opp_i].vy =
-                            actors[opp_i].vy * (1.0 - seal_damp) + ny * seal_push_m_s * sign;
-                    }
+                if box_by_a {
+                    apply_boxout_contact(ra as usize, ia, (ax, ay), (bx, by), ib, 1.0, lev_a, lev_b);
+                }
+                if box_by_b {
+                    apply_boxout_contact(
+                        rb as usize,
+                        ib,
+                        (bx, by),
+                        (ax, ay),
+                        ia,
+                        -1.0,
+                        lev_b,
+                        lev_a,
+                    );
+                }
+
+                // General sustained opposing body contact tangential friction (180° symmetric)
+                if in_sustained_envelope
+                    && !tangential_friction_applied
+                    && pa.z_m <= 0.02
+                    && pb.z_m <= 0.02
+                {
+                    let (va_x, va_y) = orig_v[ia];
+                    let (vb_x, vb_y) = orig_v[ib];
+                    let rel_vt = (va_x - vb_x) * tx + (va_y - vb_y) * ty;
+                    let mu_base = 0.12 * overlap_factor;
+                    let share_a = (lev_b / (lev_a + lev_b).max(1.0e-6)).clamp(0.25, 0.75);
+                    let share_b = 1.0 - share_a;
+                    add_dv[ia].0 -= tx * rel_vt * mu_base * share_a;
+                    add_dv[ia].1 -= ty * rel_vt * mu_base * share_a;
+                    add_dv[ib].0 += tx * rel_vt * mu_base * share_b;
+                    add_dv[ib].1 += ty * rel_vt * mu_base * share_b;
                 }
 
                 // 接触后的平衡恢复：劣势方恢复更久
@@ -891,6 +1122,10 @@ impl SimulationEngine {
                     .contact_recovery_ticks
                     .max(rec_b);
             }
+        }
+        for i in 0..actors.len() {
+            actors[i].vx = orig_v[i].0 * damp_scale[i] + add_dv[i].0;
+            actors[i].vy = orig_v[i].1 * damp_scale[i] + add_dv[i].1;
         }
         for (player, riding) in self.state.players.iter_mut().zip(riding) {
             if !riding {
@@ -1570,6 +1805,39 @@ impl SimulationEngine {
                     p.facing_rad
                 };
                 facing_jobs[slot] = (r, facing_target, turn_rate);
+                let rad = snap.physical.collision_radius_m();
+                let (wedged_behind_boxout, in_opposing_contact) = if can_jump_for_rebound {
+                    let opp_team = 1 - team_idx;
+                    let me_xy = (p.x_m, p.y_m);
+                    let mut wedged = false;
+                    let mut in_contact = self.state.slot_contact_timer_ds[slot] > 0;
+                    for &opp_r in &self.state.team_states[opp_team].active_lineup_slots {
+                        if opp_r == ROSTER_IDX_NONE {
+                            continue;
+                        }
+                        let opp_p = &self.state.players[usize::from(opp_r)];
+                        let opp_rank = usize::from(opp_r).saturating_sub(opp_team * 15);
+                        let opp_rad = self.teams[opp_team]
+                            .players
+                            .get(opp_rank)
+                            .map_or(0.30, |s| s.physical.collision_radius_m());
+                        let d_opp = libm::hypot(opp_p.x_m - me_xy.0, opp_p.y_m - me_xy.1);
+                        if d_opp <= rad + opp_rad + SUSTAINED_CONTACT_MARGIN_M {
+                            in_contact = true;
+                        }
+                        if crate::physics::shot::wedged_between_ball_and_rebounder(
+                            me_xy,
+                            (opp_p.x_m, opp_p.y_m),
+                            ball_xy,
+                        ) {
+                            wedged = true;
+                        }
+                    }
+                    (wedged, in_contact)
+                } else {
+                    (false, false)
+                };
+                let p = &mut self.state.players[r as usize];
                 if p.action_timer_ds == 0
                     && !airborne
                     && !matches!(
@@ -1580,18 +1848,46 @@ impl SimulationEngine {
                             | PlayerActionState::ContestJump
                     )
                 {
-                    let vert = f64::from(snap.attributes[AttrIdx::Vertical]);
-                    let jump_vz = 2.1 + (vert / 99.0) * 1.1;
+                    let to_ball_x = ball_pos[0] - p.x_m;
+                    let to_ball_y = ball_pos[1] - p.y_m;
+                    let d_ball = libm::hypot(to_ball_x, to_ball_y);
+                    let approach_spd = if d_ball > 0.1 {
+                        (p.vx_m_s * to_ball_x + p.vy_m_s * to_ball_y) / d_ball
+                    } else {
+                        0.0
+                    };
+                    let fatigue = player_fatigue(p, &self.tunables);
+                    let jump_vz = compute_rebound_jump_takeoff_vz(
+                        snap.attributes[AttrIdx::Vertical],
+                        fatigue,
+                        approach_spd,
+                        wedged_behind_boxout,
+                        in_opposing_contact,
+                    );
+                    let standing_reach_m = snap.physical.standing_reach_cm / 100.0;
+                    let t_apex = (jump_vz / GRAVITY_M_S2).clamp(0.1, 0.35);
+                    let gravity_drop_apex = 0.5 * GRAVITY_M_S2 * t_apex * t_apex;
+                    let ball_z_apex = ball_pos[2] + ball_velocity[2] * t_apex - gravity_drop_apex;
+                    let jump_h_apex = jump_vz * t_apex - gravity_drop_apex;
+                    let dx_apex = ball_pos[0] - p.x_m + (ball_velocity[0] - p.vx_m_s) * t_apex;
+                    let dy_apex = ball_pos[1] - p.y_m + (ball_velocity[1] - p.vy_m_s) * t_apex;
+                    let in_aerial_contest_window = ball_pos[2] >= 1.80
+                        && ball_pos[2] <= 3.70
+                        && ball_velocity[2] <= 0.35
+                        && ball_z_apex >= 1.75
+                        && ball_z_apex <= standing_reach_m + jump_h_apex + 0.35
+                        && dx_apex * dx_apex + dy_apex * dy_apex <= 1.65 * 1.65;
                     let reachable = can_jump_for_rebound
                         && !p.oob_reentry_pending
                         && !self.geom.is_out_of_bounds(p.x_m, p.y_m)
-                        && rebound_jump_can_reach(
-                            p,
-                            ball_pos,
-                            ball_velocity,
-                            snap.physical.standing_reach_cm / 100.0,
-                            jump_vz,
-                        );
+                        && (in_aerial_contest_window
+                            || rebound_jump_can_reach(
+                                p,
+                                ball_pos,
+                                ball_velocity,
+                                standing_reach_m,
+                                jump_vz,
+                            ));
                     let jump = if reachable {
                         use execution_hooks::Reaction::{Jump, StayDown};
                         let proposed = execution_hooks::decide_without_rng(
@@ -1616,6 +1912,18 @@ impl SimulationEngine {
                     };
                     p.action_state = if jump {
                         p.vz_m_s = jump_vz;
+                        // Box-out or active opposing contact suppresses horizontal leap toward the ball.
+                        if (wedged_behind_boxout || in_opposing_contact) && d_ball > 0.1 {
+                            let ux = to_ball_x / d_ball;
+                            let uy = to_ball_y / d_ball;
+                            let toward = p.vx_m_s * ux + p.vy_m_s * uy;
+                            if toward > 0.0 {
+                                let keep = if wedged_behind_boxout { 0.45 } else { 0.72 };
+                                let delta = toward * (1.0 - keep);
+                                p.vx_m_s -= ux * delta;
+                                p.vy_m_s -= uy * delta;
+                            }
+                        }
                         NavigationVelocity::clamp_takeoff(p, stop_bounds);
                         PlayerActionState::ReboundJump
                     } else if !is_off && dist_to_nav_target < 2.2 {
@@ -1626,7 +1934,6 @@ impl SimulationEngine {
                         PlayerActionState::Idle
                     };
                 }
-                let rad = snap.physical.collision_radius_m();
                 actors[actor_count] = CcdActor {
                     slot,
                     canonical_actor_id: canonical_actor_id(self.canonical_team_ids[team_idx], rank),
@@ -1652,6 +1959,29 @@ impl SimulationEngine {
         let _ = self.run_ccd_on_actors(&mut actors[..actor_count]);
         Ok(())
     }
+}
+
+/// Compute physical vertical takeoff velocity (`m/s`) for a `ReboundJump` from
+/// `Vertical` attribute, fatigue, horizontal approach momentum, and opposing box-out/body-contact suppression.
+#[inline]
+pub(in crate::engine) fn compute_rebound_jump_takeoff_vz(
+    vertical_attr: u8,
+    fatigue: f64,
+    approach_speed_toward_ball_m_s: f64,
+    wedged_behind_boxout: bool,
+    in_opposing_contact: bool,
+) -> f64 {
+    let base_vz = 2.40 + (f64::from(vertical_attr) / 99.0) * 1.15;
+    let approach_bonus = (approach_speed_toward_ball_m_s.clamp(0.0, 4.5) / 4.5) * 0.20;
+    let fatigue_scale = (1.0 - 0.16 * fatigue.clamp(0.0, 1.0)).clamp(0.80, 1.0);
+    let raw_vz = (base_vz + approach_bonus) * fatigue_scale;
+    let suppression = match (wedged_behind_boxout, in_opposing_contact) {
+        (true, true) => 0.58,
+        (true, false) => 0.66,
+        (false, true) => 0.78,
+        (false, false) => 1.0,
+    };
+    raw_vz * suppression
 }
 
 /// Project the first floor-contact point using the committed carom velocity.
@@ -2017,5 +2347,566 @@ mod footwork_landing_tests {
         assert_eq!(player.footwork.pivot_pos_mm, Some((2500, 1000)));
         assert_eq!(player.footwork.steps_since_gather, 1);
         assert!(player.footwork.gather_on_air_catch);
+    }
+}
+
+#[cfg(test)]
+mod wave_b_tests {
+    use super::*;
+    use crate::test_common::make_init_spec_with_ruleset;
+
+    fn make_engine(seed: u64) -> SimulationEngine {
+        let spec = make_init_spec_with_ruleset(seed, RuleSet::nba_default(), "home", "away", 12);
+        SimulationEngine::new(&spec, &mut crate::NullSimSink).expect("init engine")
+    }
+
+    #[test]
+    fn sustained_boxout_and_hip_ride_contact_impede_movement_and_set_public_flag_symmetrically() {
+        let run_boxout_case = |home_boxes_out: bool| {
+            let mut eng = make_engine(701);
+            eng.state.game_phase = GamePhase::ReboundScramble;
+            eng.state.possession_side = Some(if home_boxes_out {
+                CommandSide::Away
+            } else {
+                CommandSide::Home
+            });
+            // Spread unrelated players far away so only slot 0 and slot 5 interact.
+            for team_idx in 0..2 {
+                for pos in 1..5 {
+                    let r = eng.state.team_states[team_idx].active_lineup_slots[pos] as usize;
+                    eng.state.players[r].x_m = if team_idx == 0 { -10.0 } else { 10.0 };
+                    eng.state.players[r].y_m = (pos as f64 - 2.5) * 2.5;
+                }
+            }
+            let r_home = eng.state.team_states[0].active_lineup_slots[0] as usize;
+            let r_away = eng.state.team_states[1].active_lineup_slots[0] as usize;
+            let (box_r, opp_r, sign) = if home_boxes_out {
+                (r_home, r_away, 1.0_f64)
+            } else {
+                (r_away, r_home, -1.0_f64)
+            };
+            // Position boxer at (0,0) facing opponent at (0.62*sign, 0), opponent crashing toward boxer.
+            eng.state.players[box_r].x_m = 0.0;
+            eng.state.players[box_r].y_m = 0.0;
+            eng.state.players[box_r].vx_m_s = 0.0;
+            eng.state.players[box_r].vy_m_s = 0.0;
+            eng.state.players[box_r].facing_rad = if sign > 0.0 { 0.0 } else { core::f64::consts::PI };
+            eng.state.players[box_r].action_state = PlayerActionState::BoxOut;
+
+            eng.state.players[opp_r].x_m = 0.62 * sign;
+            eng.state.players[opp_r].y_m = 0.0;
+            eng.state.players[opp_r].vx_m_s = -4.0 * sign;
+            eng.state.players[opp_r].vy_m_s = 0.0;
+            eng.state.players[opp_r].action_state = PlayerActionState::Sprint;
+
+            let bounds = eng.geom.playable_bounds(0.30);
+            let mut actors = [
+                CcdActor {
+                    slot: 0,
+                    canonical_actor_id: 0,
+                    x: eng.state.players[r_home].x_m,
+                    y: eng.state.players[r_home].y_m,
+                    vx: eng.state.players[r_home].vx_m_s,
+                    vy: eng.state.players[r_home].vy_m_s,
+                    radius: 0.30,
+                    inv_mass: 1.0 / 95.0,
+                    bounds,
+                },
+                CcdActor {
+                    slot: 5,
+                    canonical_actor_id: 15,
+                    x: eng.state.players[r_away].x_m,
+                    y: eng.state.players[r_away].y_m,
+                    vx: eng.state.players[r_away].vx_m_s,
+                    vy: eng.state.players[r_away].vy_m_s,
+                    radius: 0.30,
+                    inv_mass: 1.0 / 95.0,
+                    bounds,
+                },
+            ];
+            let _ = eng.run_ccd_on_actors(&mut actors);
+            let frame = eng.build_frames(eng.state.sim_tick).0;
+            let opp_vx_signed = eng.state.players[opp_r].vx_m_s * (-sign);
+            let box_disp = libm::hypot(eng.state.players[box_r].x_m, eng.state.players[box_r].y_m);
+            (
+                opp_vx_signed,
+                box_disp,
+                frame.players[0].public_flags & 0x40,
+                frame.players[5].public_flags & 0x40,
+            )
+        };
+
+        let (opp_v_h, box_d_h, f0_h, f5_h) = run_boxout_case(true);
+        let (opp_v_a, box_d_a, f0_a, f5_a) = run_boxout_case(false);
+
+        // Crashing opponent's inward speed (initially 4.0 m/s) is heavily impeded by the braced BoxOut seal.
+        assert!(opp_v_h < 2.2, "Home BoxOut must impede Away crasher, got inward speed {opp_v_h}");
+        assert!(opp_v_a < 2.2, "Away BoxOut must impede Home crasher, got inward speed {opp_v_a}");
+        assert!(box_d_h < 0.15 && box_d_a < 0.15, "braced BoxOut must hold ground");
+        // Exact 180° Home/Away symmetry.
+        assert!(
+            (opp_v_h - opp_v_a).abs() < 1.0e-6,
+            "Home/Away BoxOut seal must be symmetric: home={opp_v_h}, away={opp_v_a}"
+        );
+        // Active opposing contact lights up public_flags 0x40 for both players.
+        assert_eq!(f0_h, 0x40);
+        assert_eq!(f5_h, 0x40);
+        assert_eq!(f0_a, 0x40);
+        assert_eq!(f5_a, 0x40);
+
+        // Tangential hip-ride friction: Drive sliding tangentially past contacting defender loses tangential speed.
+        let mut eng = make_engine(702);
+        eng.state.game_phase = GamePhase::LiveBall;
+        let r_h = eng.state.team_states[0].active_lineup_slots[0] as usize;
+        let r_d = eng.state.team_states[1].active_lineup_slots[0] as usize;
+        eng.state.players[r_h].action_state = PlayerActionState::Drive;
+        eng.state.players[r_d].action_state = PlayerActionState::DefSlide;
+        let bounds = eng.geom.playable_bounds(0.30);
+        let mut actors = [
+            CcdActor {
+                slot: 0,
+                canonical_actor_id: 0,
+                x: 0.0,
+                y: 0.0,
+                vx: 0.0,
+                vy: 5.0, // purely tangential to normal along +x
+                radius: 0.30,
+                inv_mass: 1.0 / 90.0,
+                bounds,
+            },
+            CcdActor {
+                slot: 5,
+                canonical_actor_id: 15,
+                x: 0.66, // within r_a + r_b + 0.16 = 0.76m sustained contact envelope
+                y: 0.0,
+                vx: 0.0,
+                vy: 0.0,
+                radius: 0.30,
+                inv_mass: 1.0 / 95.0,
+                bounds,
+            },
+        ];
+        let _ = eng.run_ccd_on_actors(&mut actors);
+        assert!(
+            eng.state.players[r_h].vy_m_s < 4.75,
+            "tangential hip-ride friction must damp driving handler's tangential speed, got {}",
+            eng.state.players[r_h].vy_m_s
+        );
+    }
+
+    #[test]
+    fn boxout_and_contact_physically_suppress_rebound_jump_takeoff_and_reach_before_capture() {
+        // 1. Unit check on physical takeoff formula
+        let vz_open = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, false, false);
+        let vz_contact = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, false, true);
+        let vz_wedged = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, true, false);
+        let vz_both = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, true, true);
+        assert!((2.4..=3.8).contains(&vz_open), "realistic takeoff vz: {vz_open}");
+        assert!(vz_open > vz_contact && vz_contact > vz_wedged && vz_wedged > vz_both);
+
+        // 2. Engine behavioral check: pre-capture ReboundJump & box-out vertical suppression
+        let setup_scramble = |with_boxout_defender: bool| {
+            let mut eng = make_engine(703);
+            eng.state.game_phase = GamePhase::ReboundScramble;
+            eng.state.possession_side = Some(CommandSide::Home);
+            eng.state.scramble_origin = Some(ScrambleOrigin::FromRimContact {
+                prior_offense: CommandSide::Home,
+            });
+            eng.state.scramble_ticks = 4;
+            // Descending ball in aerial contest range (3.15m, above standing reach -> not captured on takeoff tick)
+            eng.state.ball.position_m = [10.0, 0.0, 3.15];
+            eng.state.ball.velocity_m_s = [0.0, 0.0, -0.8];
+
+            for team_idx in 0..2 {
+                for pos in 0..5 {
+                    let r = eng.state.team_states[team_idx].active_lineup_slots[pos] as usize;
+                    eng.state.players[r].x_m = -8.0;
+                    eng.state.players[r].y_m = (team_idx as f64 * 5.0 + pos as f64 - 4.5) * 1.1;
+                    eng.state.players[r].vx_m_s = 0.0;
+                    eng.state.players[r].vy_m_s = 0.0;
+                    eng.state.players[r].z_m = 0.0;
+                    eng.state.players[r].vz_m_s = 0.0;
+                    eng.state.players[r].action_timer_ds = 0;
+                }
+            }
+            // Offensive rebounder (Home slot 4) positioned 1.2m from ball
+            let reb_r = eng.state.team_states[0].active_lineup_slots[4] as usize;
+            eng.state.players[reb_r].x_m = 8.8;
+            eng.state.players[reb_r].y_m = 0.0;
+            eng.state.players[reb_r].vx_m_s = 2.0;
+            eng.state.players[reb_r].action_state = PlayerActionState::Jog;
+
+            if with_boxout_defender {
+                // Opposing BoxOut defender wedged between ball (10.0, 0) and rebounder (8.8, 0) within contact envelope
+                let def_r = eng.state.team_states[1].active_lineup_slots[4] as usize;
+                eng.state.players[def_r].x_m = 9.45;
+                eng.state.players[def_r].y_m = 0.0;
+                eng.state.players[def_r].facing_rad = core::f64::consts::PI;
+                eng.state.players[def_r].action_state = PlayerActionState::BoxOut;
+            }
+
+            eng.step_shot_or_rebound_kinematics(0, 1, false).unwrap();
+            let takeoff_vz = eng.state.players[reb_r].vz_m_s;
+            let action_after = eng.state.players[reb_r].action_state;
+            // Advance 2 vertical ticks (0.2s) to measure actual physical aerial height reached.
+            eng.step_player_vertical_kinematics();
+            eng.step_player_vertical_kinematics();
+            let z_after_2_ticks = eng.state.players[reb_r].z_m;
+            (takeoff_vz, action_after, z_after_2_ticks, eng.state.game_phase)
+        };
+
+        let (open_vz, open_act, open_z, open_phase) = setup_scramble(false);
+        let (boxed_vz, _boxed_act, boxed_z, _boxed_phase) = setup_scramble(true);
+
+        assert_eq!(open_phase, GamePhase::ReboundScramble);
+        assert_eq!(open_act, PlayerActionState::ReboundJump);
+        assert!(open_vz >= 2.3, "uncontested rebounder must jump before capture, vz={open_vz}");
+        assert!(
+            boxed_vz < open_vz * 0.80,
+            "BoxOut/contact must physically suppress ReboundJump vz: boxed={boxed_vz} vs open={open_vz}"
+        );
+        assert!(
+            boxed_z < open_z,
+            "suppressed takeoff must yield lower aerial reach: boxed_z={boxed_z} vs open_z={open_z}"
+        );
+    }
+
+    #[test]
+    fn defensive_hip_flip_inertia_triggers_on_sharp_lateral_reversal() {
+        let mut eng = make_engine(704);
+        eng.state.game_phase = GamePhase::LiveBall;
+        eng.state.possession_side = Some(CommandSide::Home);
+        eng.state.ball.owner_slot = Some(0);
+        eng.state.ball.ball_state = BallState::Dribble;
+        eng.state.ball.position_m = [4.0, -2.5, 0.9];
+
+        let def_r = eng.state.team_states[1].active_lineup_slots[0] as usize;
+        eng.state.players[def_r].x_m = 5.2;
+        eng.state.players[def_r].y_m = 0.0;
+        eng.state.players[def_r].vx_m_s = 0.0;
+        eng.state.players[def_r].vy_m_s = 3.6; // sliding fast toward +y
+        eng.state.players[def_r].facing_rad = core::f64::consts::FRAC_PI_2;
+        eng.state.players[def_r].contact_recovery_ticks = 0;
+
+        // Suddenly target -y (crossover reversal)
+        eng.player_harnesses[5].motor.active = true;
+        eng.player_harnesses[5].motor.target_xy = [5.2, -3.5];
+        eng.player_harnesses[5].motor.speed_mode =
+            crate::engine::l3_cognition::harness::SpeedMode::DefSlide;
+
+        let plans = eng.compute_kinematic_plans(crate::engine::l1_physics::kinematics::KinematicPlanContext {
+            off_idx: 0,
+            def_idx: 1,
+            in_frontcourt: true,
+            owner_slot_opt: Some(0),
+            receiver_pos: None,
+            attack_dir: 1.0,
+            rim_xy: eng.geom.rim_xy(1.0),
+        });
+        let off_xy = [(4.0, -2.5); 5];
+        let off_active = [true; 5];
+        let is_screen_or_dho = [false; 5];
+        let _ = eng.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
+            off_idx: 0,
+            def_idx: 1,
+            in_frontcourt: true,
+            handler_is_driving: true,
+            owner_slot_opt: Some(0),
+            receiver_pos: None,
+            ball_xy: (4.0, -2.5),
+            attack_dir: 1.0,
+            rim_xy: eng.geom.rim_xy(1.0),
+            is_man_to_man: true,
+            off_xy: &off_xy,
+            off_active: &off_active,
+            plans: &plans.plans,
+            immediate_lane_exit: &plans.immediate_lane_exit,
+            must_exit_paint: &plans.must_exit_paint,
+            is_screen_or_dho: &is_screen_or_dho,
+        });
+
+        assert!(
+            eng.state.players[def_r].contact_recovery_ticks >= 2,
+            "fast lateral reversal must trigger defensive hip-flip recovery lag >= 2 to prevent consecutive-tick chaining"
+        );
+        assert!(
+            eng.state.players[def_r].vy_m_s > 2.4,
+            "lateral momentum must carry defender briefly past crossover, vy={}",
+            eng.state.players[def_r].vy_m_s
+        );
+
+        // Normal backpedal drop-step (facing ball-handler while already moving toward target) must NOT false-trigger hip-flip.
+        let mut eng_drop = make_engine(705);
+        eng_drop.state.game_phase = GamePhase::LiveBall;
+        eng_drop.state.possession_side = Some(CommandSide::Home);
+        eng_drop.state.ball.owner_slot = Some(0);
+        eng_drop.state.ball.ball_state = BallState::Dribble;
+        eng_drop.state.ball.position_m = [2.0, 0.0, 0.9];
+        let def_r2 = eng_drop.state.team_states[1].active_lineup_slots[0] as usize;
+        eng_drop.state.players[def_r2].x_m = 4.0;
+        eng_drop.state.players[def_r2].y_m = 0.0;
+        eng_drop.state.players[def_r2].vx_m_s = 3.0; // backpedaling toward +x
+        eng_drop.state.players[def_r2].vy_m_s = 0.0;
+        eng_drop.state.players[def_r2].facing_rad = core::f64::consts::PI; // facing handler at -x
+        eng_drop.state.players[def_r2].contact_recovery_ticks = 0;
+        eng_drop.player_harnesses[5].motor.active = true;
+        eng_drop.player_harnesses[5].motor.target_xy = [8.0, 0.0]; // target is in +x (vel_target_cos = +1.0)
+        eng_drop.player_harnesses[5].motor.speed_mode =
+            crate::engine::l3_cognition::harness::SpeedMode::DefSlide;
+
+        let plans2 = eng_drop.compute_kinematic_plans(
+            crate::engine::l1_physics::kinematics::KinematicPlanContext {
+                off_idx: 0,
+                def_idx: 1,
+                in_frontcourt: true,
+                owner_slot_opt: Some(0),
+                receiver_pos: None,
+                attack_dir: 1.0,
+                rim_xy: eng_drop.geom.rim_xy(1.0),
+            },
+        );
+        let off_xy2 = [(2.0, 0.0); 5];
+        let _ = eng_drop.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
+            off_idx: 0,
+            def_idx: 1,
+            in_frontcourt: true,
+            handler_is_driving: false,
+            owner_slot_opt: Some(0),
+            receiver_pos: None,
+            ball_xy: (2.0, 0.0),
+            attack_dir: 1.0,
+            rim_xy: eng_drop.geom.rim_xy(1.0),
+            is_man_to_man: true,
+            off_xy: &off_xy2,
+            off_active: &off_active,
+            plans: &plans2.plans,
+            immediate_lane_exit: &plans2.immediate_lane_exit,
+            must_exit_paint: &plans2.must_exit_paint,
+            is_screen_or_dho: &is_screen_or_dho,
+        });
+        assert_eq!(
+            eng_drop.state.players[def_r2].contact_recovery_ticks, 0,
+            "normal backpedal drop-step must not false-trigger hip-flip"
+        );
+    }
+
+    #[test]
+    fn contact_solver_is_exact_180_symmetric_on_dual_boxout_and_multi_pair_cluster() {
+        // 1. Dual-BoxOut: both Home and Away actively BoxOut face-to-face.
+        let mut eng = make_engine(706);
+        eng.state.game_phase = GamePhase::ReboundScramble;
+        let r_h = eng.state.team_states[0].active_lineup_slots[0] as usize;
+        let r_a = eng.state.team_states[1].active_lineup_slots[0] as usize;
+        // Make physical attributes identical for exact mirror check
+        eng.teams[1].players[0] = eng.teams[0].players[0].clone();
+        eng.state.players[r_h].action_state = PlayerActionState::BoxOut;
+        eng.state.players[r_a].action_state = PlayerActionState::BoxOut;
+        eng.state.players[r_h].facing_rad = 0.0;
+        eng.state.players[r_a].facing_rad = core::f64::consts::PI;
+        let bounds = eng.geom.playable_bounds(0.30);
+        let mut actors = [
+            CcdActor {
+                slot: 0,
+                canonical_actor_id: 0,
+                x: -0.34,
+                y: 0.0,
+                vx: 2.0,
+                vy: 0.5,
+                radius: 0.30,
+                inv_mass: 1.0 / 95.0,
+                bounds,
+            },
+            CcdActor {
+                slot: 5,
+                canonical_actor_id: 15,
+                x: 0.34,
+                y: 0.0,
+                vx: -2.0,
+                vy: -0.5,
+                radius: 0.30,
+                inv_mass: 1.0 / 95.0,
+                bounds,
+            },
+        ];
+        let mut actor_by_slot = [usize::MAX; 10];
+        actor_by_slot[0] = 0;
+        actor_by_slot[5] = 1;
+        eng.apply_physical_body_contact_mechanics(&actor_by_slot, &mut actors);
+        assert!(
+            (actors[0].vx + actors[1].vx).abs() < 1.0e-12
+                && (actors[0].vy + actors[1].vy).abs() < 1.0e-12,
+            "dual BoxOut must be exact 180° symmetric: home=({}, {}), away=({}, {})",
+            actors[0].vx,
+            actors[0].vy,
+            actors[1].vx,
+            actors[1].vy
+        );
+
+        // 2. Multi-pair cluster: 1 driver contacting 2 defenders vs 180°-mirrored Home/Away swap.
+        let run_cluster = |home_is_driver: bool| {
+            let mut e = make_engine(707);
+            e.state.game_phase = GamePhase::LiveBall;
+            e.teams[1].players[0] = e.teams[0].players[0].clone();
+            e.teams[1].players[1] = e.teams[0].players[0].clone();
+            e.teams[0].players[1] = e.teams[0].players[0].clone();
+            let b = e.geom.playable_bounds(0.30);
+            let sign = if home_is_driver { 1.0 } else { -1.0 };
+            let (drv_slot, d1_slot, d2_slot) = if home_is_driver {
+                (0usize, 5usize, 6usize)
+            } else {
+                (5usize, 0usize, 1usize)
+            };
+            let drv_r = if home_is_driver {
+                e.state.team_states[0].active_lineup_slots[0] as usize
+            } else {
+                e.state.team_states[1].active_lineup_slots[0] as usize
+            };
+            let d1_r = if home_is_driver {
+                e.state.team_states[1].active_lineup_slots[0] as usize
+            } else {
+                e.state.team_states[0].active_lineup_slots[0] as usize
+            };
+            let d2_r = if home_is_driver {
+                e.state.team_states[1].active_lineup_slots[1] as usize
+            } else {
+                e.state.team_states[0].active_lineup_slots[1] as usize
+            };
+            e.state.players[drv_r].action_state = PlayerActionState::Drive;
+            e.state.players[d1_r].action_state = PlayerActionState::BoxOut;
+            e.state.players[d2_r].action_state = PlayerActionState::DefSlide;
+            e.state.players[d1_r].facing_rad = if home_is_driver {
+                core::f64::consts::PI
+            } else {
+                0.0
+            };
+            let mut cl_actors = [
+                CcdActor {
+                    slot: drv_slot,
+                    canonical_actor_id: drv_slot as u8,
+                    x: 0.0,
+                    y: 0.0,
+                    vx: 3.0 * sign,
+                    vy: 1.5 * sign,
+                    radius: 0.30,
+                    inv_mass: 1.0 / 95.0,
+                    bounds: b,
+                },
+                CcdActor {
+                    slot: d1_slot,
+                    canonical_actor_id: d1_slot as u8,
+                    x: 0.65 * sign,
+                    y: 0.0,
+                    vx: -0.5 * sign,
+                    vy: 0.0,
+                    radius: 0.30,
+                    inv_mass: 1.0 / 95.0,
+                    bounds: b,
+                },
+                CcdActor {
+                    slot: d2_slot,
+                    canonical_actor_id: d2_slot as u8,
+                    x: 0.0,
+                    y: 0.65 * sign,
+                    vx: 0.0,
+                    vy: -0.5 * sign,
+                    radius: 0.30,
+                    inv_mass: 1.0 / 95.0,
+                    bounds: b,
+                },
+            ];
+            let mut by_slot = [usize::MAX; 10];
+            by_slot[drv_slot] = 0;
+            by_slot[d1_slot] = 1;
+            by_slot[d2_slot] = 2;
+            e.apply_physical_body_contact_mechanics(&by_slot, &mut cl_actors);
+            (
+                cl_actors[0].vx * sign,
+                cl_actors[0].vy * sign,
+                cl_actors[1].vx * sign,
+                cl_actors[1].vy * sign,
+                cl_actors[2].vx * sign,
+                cl_actors[2].vy * sign,
+            )
+        };
+        let h_res = run_cluster(true);
+        let a_res = run_cluster(false);
+        assert!(
+            (h_res.0 - a_res.0).abs() < 1.0e-12
+                && (h_res.1 - a_res.1).abs() < 1.0e-12
+                && (h_res.2 - a_res.2).abs() < 1.0e-12
+                && (h_res.3 - a_res.3).abs() < 1.0e-12
+                && (h_res.4 - a_res.4).abs() < 1.0e-12
+                && (h_res.5 - a_res.5).abs() < 1.0e-12,
+            "multi-pair contact cluster must be exact 180° symmetric: home={h_res:?} vs away={a_res:?}"
+        );
+    }
+
+    #[test]
+    fn non_contact_recovery_does_not_suppress_rebound_jump_and_fast_carom_does_not_lock_airborne() {
+        // 1. Non-contact contact_recovery_ticks (e.g. from hip-flip) must NOT suppress ReboundJump takeoff.
+        let run_reb = |recovery_ticks: u8, ball_vel: [f64; 3]| {
+            let mut eng = make_engine(708);
+            eng.state.game_phase = GamePhase::ReboundScramble;
+            eng.state.possession_side = Some(CommandSide::Home);
+            eng.state.scramble_origin = Some(ScrambleOrigin::FromRimContact {
+                prior_offense: CommandSide::Home,
+            });
+            eng.state.scramble_ticks = 4;
+            eng.state.ball.position_m = [10.0, 0.0, 3.10];
+            eng.state.ball.velocity_m_s = ball_vel;
+            for team_idx in 0..2 {
+                for pos in 0..5 {
+                    let r = eng.state.team_states[team_idx].active_lineup_slots[pos] as usize;
+                    eng.state.players[r].x_m = -8.0;
+                    eng.state.players[r].y_m = (team_idx as f64 * 5.0 + pos as f64 - 4.5) * 1.1;
+                    eng.state.players[r].vx_m_s = 0.0;
+                    eng.state.players[r].vy_m_s = 0.0;
+                    eng.state.players[r].z_m = 0.0;
+                    eng.state.players[r].vz_m_s = 0.0;
+                    eng.state.players[r].action_timer_ds = 0;
+                    eng.state.players[r].contact_recovery_ticks = 0;
+                }
+            }
+            let reb_r = eng.state.team_states[0].active_lineup_slots[4] as usize;
+            eng.state.players[reb_r].x_m = 8.9;
+            eng.state.players[reb_r].y_m = 0.0;
+            eng.state.players[reb_r].vx_m_s = 0.0;
+            eng.state.players[reb_r].action_state = PlayerActionState::Jog;
+            eng.state.players[reb_r].contact_recovery_ticks = recovery_ticks;
+            eng.state.slot_contact_timer_ds[4] = 0;
+            eng.step_shot_or_rebound_kinematics(0, 1, false).unwrap();
+            (
+                eng.state.players[reb_r].action_state,
+                eng.state.players[reb_r].vz_m_s,
+            )
+        };
+
+        let (act0, vz0) = run_reb(0, [0.0, 0.0, -0.6]);
+        let (act_rec, vz_rec) = run_reb(3, [0.0, 0.0, -0.6]);
+        assert_eq!(act0, PlayerActionState::ReboundJump);
+        assert_eq!(act_rec, PlayerActionState::ReboundJump);
+        // No 0.78x opposing-contact vertical suppression (only tiny horizontal approach_bonus delta < 0.05 m/s).
+        assert!(
+            vz_rec > vz0 * 0.95,
+            "non-contact contact_recovery_ticks must not apply opposing-contact suppression to ReboundJump: vz0={vz0} vs vz_rec={vz_rec}"
+        );
+
+        // 2. Fast horizontal carom flying away from player must NOT prematurely lock player airborne.
+        let (act_carom, vz_carom) = run_reb(0, [9.5, 0.0, -0.4]);
+        assert_ne!(
+            act_carom,
+            PlayerActionState::ReboundJump,
+            "fast horizontal carom must not trigger premature ReboundJump (vz={vz_carom})"
+        );
+        assert_eq!(vz_carom, 0.0);
+
+        // 3. Strongly rising ball must NOT prematurely lock player airborne.
+        let (act_rise, vz_rise) = run_reb(0, [0.0, 0.0, 3.2]);
+        assert_ne!(
+            act_rise,
+            PlayerActionState::ReboundJump,
+            "rising ball must not trigger premature ReboundJump (vz={vz_rise})"
+        );
+        assert_eq!(vz_rise, 0.0);
     }
 }

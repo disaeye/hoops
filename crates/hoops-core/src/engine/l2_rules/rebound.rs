@@ -338,9 +338,11 @@ impl SimulationEngine {
                 let rank = (r_idx as usize) - offset;
                 let p = &self.state.players[r_idx as usize];
                 let snap = &self.teams[team_idx].players[rank];
-                let hand_reach_z = (snap.physical.standing_reach_cm / 100.0) + p.z_m.max(0.35);
+                let standing_reach_m = snap.physical.standing_reach_cm / 100.0;
+                let hand_reach_z = standing_reach_m + p.z_m.max(0.0);
                 let d2 = libm::hypot(p.x_m - bx, p.y_m - by);
-                let d3 = libm::sqrt(d2 * d2 + (bz - 1.5) * (bz - 1.5));
+                let dz_reach = (bz - hand_reach_z).max(0.0);
+                let d3 = libm::hypot(d2, dz_reach);
                 let cid = canonical_actor_id(self.canonical_team_ids[team_idx], rank);
 
                 // A grounded player already out of bounds will not intentionally reach out
@@ -411,6 +413,19 @@ impl SimulationEngine {
                 );
                 let w = if !is_off && p.action_state == PlayerActionState::BoxOut {
                     apply_badges_for_hook(w, 7, &snap.badge_indices, &self.badges)
+                } else {
+                    w
+                };
+                // Factor actual 3D hand reach & physical verticality into aerial rebound contests.
+                let w = if bz > 2.20 {
+                    let reach_margin = (hand_reach_z - bz).clamp(-0.20, 0.55);
+                    let aerial_reach_mult = (0.78 + 0.55 * (reach_margin + 0.20)).clamp(0.70, 1.25);
+                    let jump_bonus = if p.z_m > 0.05 && p.action_state == PlayerActionState::ReboundJump {
+                        1.10
+                    } else {
+                        1.0
+                    };
+                    w * aerial_reach_mult * jump_bonus
                 } else {
                     w
                 };
@@ -695,9 +710,6 @@ impl SimulationEngine {
             self.state.ball.last_team_control_side = Some(win_side);
             {
                 let wp = &mut self.state.players[win_r as usize];
-                if !from_loose_pass && bz > 2.05 && wp.z_m <= 0.01 && wp.vz_m_s <= 0.0 {
-                    wp.vz_m_s = 2.6;
-                }
                 let made_aerial_rebound = !from_loose_pass && (wp.z_m > 0.02 || wp.vz_m_s > 0.0);
                 wp.action_state = if made_aerial_rebound {
                     PlayerActionState::ReboundJump

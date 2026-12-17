@@ -923,8 +923,11 @@ impl SimulationEngine {
                 if shooter.footwork.dribble_status == DribbleStatus::Gathered {
                     return Ok(());
                 }
+                let initiating_drive = shooter.action_state != PlayerActionState::Drive;
                 shooter.action_state = PlayerActionState::Drive;
-                shooter.action_timer_ds = shooter.action_timer_ds.max(4);
+                shooter.action_timer_ds = shooter
+                    .action_timer_ds
+                    .max(if initiating_drive { 5 } else { 4 });
                 begin_live_dribble(shooter);
                 self.state.ball.ball_state = BallState::Dribble;
                 self.sync_ball_with_owner();

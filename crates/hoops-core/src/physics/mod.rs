@@ -20,6 +20,8 @@ pub const MAX_CONTACT_PAIRS_PER_TICK: usize = 25;
 pub const SOR_OMEGA: f64 = 1.65;
 pub const EPS_SEP_M: f64 = 1.0e-4;
 pub const EPS_CONVERGED_M: f64 = 1.0e-6;
+/// Active opposing body-contact envelope margin beyond r_i + r_j (box-out, hip-ride, screen grind).
+pub const SUSTAINED_CONTACT_MARGIN_M: f64 = 0.16;
 
 /// Parameterized SI court geometry (§7.1).
 #[derive(Debug, Clone, Copy, PartialEq)]

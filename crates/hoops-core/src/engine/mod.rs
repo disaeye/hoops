@@ -68,7 +68,6 @@ pub(in crate::engine) use l2_rules::contact_rules::{
 
 pub const MAX_SIM_TICKS: u32 = 200_000;
 
-const DRIBBLE_BOUNCE_PHASE_RAD_PER_TICK: f64 = 0.95;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EngineInitError {
@@ -988,11 +987,13 @@ impl SimulationEngine {
         // 5. Dribble step tracking & Travel violation (`VIO_TRAVEL`)
         {
             let spd = libm::hypot(o_vx, o_vy);
+            let under_pressure = self.is_owner_dribble_pressured(owner_slot, def_idx, ox, oy);
             let owner_p = &mut self.state.players[owner_r as usize];
             l1_physics::kinematics::advance_dribble_cadence(
                 owner_p,
                 self.state.ball.ball_state,
                 spd,
+                under_pressure,
             );
             if owner_p.footwork.foot_touched_down_while_lifted
                 && !crate::tactics::release_clears_pivot_lift(&owner_p.footwork)
@@ -1265,6 +1266,26 @@ impl SimulationEngine {
         Ok(contact_pairs)
     }
 
+    #[inline]
+    pub(in crate::engine) fn is_owner_dribble_pressured(
+        &self,
+        owner_slot: u8,
+        def_idx: usize,
+        ox: f64,
+        oy: f64,
+    ) -> bool {
+        self.state.slot_contact_timer_ds[usize::from(owner_slot)] > 0
+            || self.state.team_states[def_idx]
+                .active_lineup_slots
+                .iter()
+                .copied()
+                .filter(|&dr| dr != ROSTER_IDX_NONE)
+                .any(|dr| {
+                    let dp = &self.state.players[usize::from(dr)];
+                    libm::hypot(dp.x_m - ox, dp.y_m - oy) <= 1.45
+                })
+    }
+
     // Sync ball with owner if held/dribbled with natural dribble bounce
     pub(in crate::engine) fn sync_ball_with_owner(&mut self) {
         if let Some(os) = self.state.ball.owner_slot {
@@ -1281,10 +1302,25 @@ impl SimulationEngine {
                         .standing_reach_cm;
                     reach * 0.009
                 } else if pr.footwork.dribble_status == DribbleStatus::Dribbling {
-                    0.82 + 0.30
-                        * libm::fabs(libm::sin(
-                            f64::from(self.state.sim_tick) * DRIBBLE_BOUNCE_PHASE_RAD_PER_TICK,
-                        ))
+                    let spd = libm::hypot(pr.vx_m_s, pr.vy_m_s);
+                    let under_pressure =
+                        self.is_owner_dribble_pressured(os, 1 - team_idx, pr.x_m, pr.y_m);
+                    let cadence = l1_physics::kinematics::dribble_bounce_cadence_ds(
+                        pr.action_state,
+                        spd,
+                        under_pressure,
+                    );
+                    let phase = core::f64::consts::PI
+                        * f64::from(pr.dribble_cycle_ds.min(cadence))
+                        / f64::from(cadence.max(1));
+                    let (base_z, amp_z) = if cadence <= l1_physics::kinematics::DRIBBLE_CADENCE_EXPLOSIVE_DS {
+                        (0.56, 0.36)
+                    } else if cadence >= l1_physics::kinematics::DRIBBLE_CADENCE_PROBE_DS {
+                        (0.78, 0.34)
+                    } else {
+                        (0.72, 0.36)
+                    };
+                    base_z + amp_z * libm::sin(phase).abs()
                 } else {
                     1.22
                 };
