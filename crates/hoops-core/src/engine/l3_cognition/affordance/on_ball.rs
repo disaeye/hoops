@@ -68,7 +68,25 @@ impl SimulationEngine {
             * (1.0 - adv.on_ball_advantage)
             * (0.45 + 0.55 * adv.rim_protection_index);
 
-        let corridor = scan_rim_corridor(belief, def_idx, my_xy, rim_xy, dist_rim);
+        let mut def_reach_bonus_m = [0.0_f64; 5];
+        for (d_pos, bonus) in def_reach_bonus_m.iter_mut().enumerate() {
+            let dr = self.state.team_states[def_idx].active_lineup_slots[d_pos];
+            if dr != ROSTER_IDX_NONE {
+                let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
+                // 以标准外线臂展(~1.03m)和肩半宽(~0.28m)为基准，长臂宽肩防守者扩展真实走廊封堵宽度
+                *bonus = ((d_snap.physical.reach_radius_m() - 1.03) * 0.55
+                    + (d_snap.physical.shoulder_half_width_m() - 0.28) * 0.80)
+                    .clamp(-0.12, 0.24);
+            }
+        }
+        let corridor = scan_rim_corridor(
+            belief,
+            def_idx,
+            my_xy,
+            rim_xy,
+            dist_rim,
+            &def_reach_bonus_m,
+        );
 
         let three_attr = f32::from(snap.attributes[AttrIdx::ThreePoint]) / 99.0;
         let fin_attr = f32::from(snap.attributes[AttrIdx::Layup]) / 99.0;

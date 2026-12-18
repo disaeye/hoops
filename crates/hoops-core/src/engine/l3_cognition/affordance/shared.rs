@@ -167,6 +167,7 @@ pub(super) fn scan_rim_corridor(
     my_xy: [f64; 2],
     rim_xy: (f64, f64),
     dist_rim: f64,
+    def_reach_bonus_m: &[f64; 5],
 ) -> RimCorridorScan {
     let to_rim_x_all = rim_xy.0 - my_xy[0];
     let to_rim_y_all = rim_xy.1 - my_xy[1];
@@ -183,7 +184,7 @@ pub(super) fn scan_rim_corridor(
     let mut paint_rim_protectors = 0u8;
     let mut corridor_contest = 0.0_f32;
     let mut close_def_count = 0u8;
-    for d_pos in 0..5 {
+    for (d_pos, &reach_bonus) in def_reach_bonus_m.iter().enumerate() {
         let d_slot = def_idx * 5 + d_pos;
         let ds = &belief.actors[d_slot];
         if !ds.active {
@@ -205,12 +206,12 @@ pub(super) fn scan_rim_corridor(
         if front_eff_d < nearest_front_def_d {
             nearest_front_def_d = front_eff_d;
         }
-        if d < 1.85 {
+        if d < 1.85 + reach_bonus * 0.65 {
             close_def_count += 1;
         }
         let d_rim = libm::hypot(ds.pos_xy[0] - rim_xy.0, ds.pos_xy[1] - rim_xy.1);
-        // 1) 即时篮下出手护框走廊：严格位于持球人->篮筐前向走廊或正面贴身垂直封盖范围内
-        let corridor_half_w = if dist_rim < 2.6 { 1.30 } else { 1.55 };
+        // 1) 即时篮下出手护框走廊：纳入防守人真实臂展与肩宽带来的横向压迫扩展
+        let corridor_half_w = (if dist_rim < 2.6 { 1.30 } else { 1.55 }) + reach_bonus;
         let in_rim_corridor =
             d_rim < 2.8 && proj > 0.05 && proj < dist_rim + 0.55 && perp < corridor_half_w;
         let tight_front_contest = dist_rim < 2.6 && d < 1.30 && proj > -0.05 && perp < 1.00;

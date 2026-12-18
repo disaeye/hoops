@@ -429,11 +429,36 @@ impl SimulationEngine {
                         }
                         IntentKind::SetScreen => {
                             if dist_to_tgt <= 0.85 {
+                                // 面向持球人的追防者，使宽肩横轴垂直横亘在追防路径上，最大化各向异性物理阻挡面
+                                let tgt_xy = if usize::from(h.intent.target_slot) < 10
+                                    && h.belief.actors[usize::from(h.intent.target_slot)].active
+                                {
+                                    h.belief.actors[usize::from(h.intent.target_slot)].pos_xy
+                                } else {
+                                    ball_xy
+                                };
+                                let opp_team = 1 - team_idx;
+                                let mut chase_xy = ball_xy;
+                                let mut best_d = f64::INFINITY;
+                                for d_pos in 0..5 {
+                                    let ds = &h.belief.actors[opp_team * 5 + d_pos];
+                                    if !ds.active {
+                                        continue;
+                                    }
+                                    let d = libm::hypot(
+                                        ds.pos_xy[0] - tgt_xy[0],
+                                        ds.pos_xy[1] - tgt_xy[1],
+                                    );
+                                    if d < best_d {
+                                        best_d = d;
+                                        chase_xy = ds.pos_xy;
+                                    }
+                                }
                                 (
                                     SpeedMode::HoldGround,
                                     Some(PlayerActionState::SetScreen),
                                     true,
-                                    ball_xy,
+                                    chase_xy,
                                 )
                             } else {
                                 (
@@ -526,12 +551,60 @@ impl SimulationEngine {
                             false,
                             ball_xy,
                         ),
-                        IntentKind::FightOverScreen | IntentKind::GoUnderScreen => (
-                            SpeedMode::Sprint,
-                            Some(PlayerActionState::NavScreen),
-                            false,
-                            ball_xy,
-                        ),
+                        IntentKind::FightOverScreen | IntentKind::GoUnderScreen => {
+                            // 挤过掩护近身时主动收肩（朝向与掩护人法线平行），用较薄胸背面对掩护人穿越窄缝
+                            let mut nav_face = ball_xy;
+                            if h.intent.kind == IntentKind::FightOverScreen {
+                                let opp_team = 1 - team_idx;
+                                let mut nearest_scr: Option<[f64; 2]> = None;
+                                let mut nearest_d = 1.65_f64;
+                                for o_pos in 0..5 {
+                                    let os = &h.belief.actors[opp_team * 5 + o_pos];
+                                    if !os.active
+                                        || os.action_cue != PlayerActionState::SetScreen as u8
+                                    {
+                                        continue;
+                                    }
+                                    let d = libm::hypot(
+                                        os.pos_xy[0] - my_xy[0],
+                                        os.pos_xy[1] - my_xy[1],
+                                    );
+                                    if d < nearest_d {
+                                        nearest_d = d;
+                                        nearest_scr = Some(os.pos_xy);
+                                    }
+                                }
+                                if let Some(sxy) = nearest_scr {
+                                    // Orient facing parallel to defender->screener normal (ux, uy) so
+                                    // the thin chest-to-back axis (front_half_m) faces the screener
+                                    // and shoulders align with the squeeze tangent.
+                                    let sx = sxy[0] - my_xy[0];
+                                    let sy = sxy[1] - my_xy[1];
+                                    let slen = libm::hypot(sx, sy).max(1.0e-4);
+                                    let (ux, uy) = (sx / slen, sy / slen);
+                                    let to_bx = ball_xy[0] - my_xy[0];
+                                    let to_by = ball_xy[1] - my_xy[1];
+                                    let dot_b = ux * to_bx + uy * to_by;
+                                    let sign = if dot_b.abs() >= 0.15 {
+                                        if dot_b > 0.0 { 1.0 } else { -1.0 }
+                                    } else {
+                                        let cur_f = self.state.players[usize::from(roster)].facing_rad;
+                                        if ux * libm::cos(cur_f) + uy * libm::sin(cur_f) >= 0.0 {
+                                            1.0
+                                        } else {
+                                            -1.0
+                                        }
+                                    };
+                                    nav_face = [my_xy[0] + ux * sign * 2.0, my_xy[1] + uy * sign * 2.0];
+                                }
+                            }
+                            (
+                                SpeedMode::Sprint,
+                                Some(PlayerActionState::NavScreen),
+                                false,
+                                nav_face,
+                            )
+                        }
                         IntentKind::SwitchAssign => (
                             SpeedMode::DefSlide,
                             Some(PlayerActionState::DefSlide),

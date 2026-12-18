@@ -1,6 +1,7 @@
 import * as THREE from './vendor/three.module.js';
 import { courtGeometry } from './court.js';
 import {
+  PlayerMotionTracker,
   StylizedJerseyRig,
   classifyShotArcStyle,
   computeBallKinematics,
@@ -237,6 +238,7 @@ export class Viewer3D {
     this.lastPossSide = 0; // 0 = Home (+X), 1 = Away (-X)
     this.orbitAngle = Math.PI; // Smooth sideline arc angle for 2K camera
     this.lastClockSec = 0;
+    this.motionTracker = new PlayerMotionTracker();
     this._lastCssW = 0;
     this._lastCssH = 0;
     this._lastDpr = 0;
@@ -312,7 +314,7 @@ export class Viewer3D {
     for (let slot = 0; slot < 10; slot++) {
       const teamIdx = slot < 5 ? 0 : 1;
       const pal = TEAM_PALETTE[teamIdx];
-      const rig = new StylizedJerseyRig(THREE, { ...pal, jersey: String((slot % 5) + 1) });
+      const rig = new StylizedJerseyRig(THREE, { ...pal, jersey: String((slot % 5) + 1), slotPos: slot % 5 });
       this.scene.add(rig.root);
       this.rigs.push(rig);
     }
@@ -344,6 +346,7 @@ export class Viewer3D {
       this.trailGeo.setDrawRange(0, 0);
       this.trailLine.visible = false;
       this.lastClockSec = 0;
+      this.motionTracker.reset();
       this._snapCamera = true;
     }
     this.geom = courtGeometry(this.ruleId, header);
@@ -444,10 +447,13 @@ export class Viewer3D {
     const clockSec = ((first.tick ?? 0) + alpha) * 0.1;
     const rawDelta = clockSec - this.lastClockSec;
     const timeDiscontinuity = rawDelta < -1e-4 || rawDelta > 0.25;
-    if (timeDiscontinuity && this.trailCount > 0) {
-      this.trailCount = 0;
-      this.trailGeo.setDrawRange(0, 0);
-      this.trailLine.visible = false;
+    if (timeDiscontinuity) {
+      this.motionTracker.reset();
+      if (this.trailCount > 0) {
+        this.trailCount = 0;
+        this.trailGeo.setDrawRange(0, 0);
+        this.trailLine.visible = false;
+      }
     }
     const dt = timeDiscontinuity ? 0 : clamp(rawDelta, 0, 0.1);
     this.lastClockSec = clockSec;
@@ -464,10 +470,15 @@ export class Viewer3D {
     this.ballShadow.scale.set(shadowScale, shadowScale, 1);
     this.ballShadow.material.opacity = clamp(0.42 - ballK.z * 0.065, 0.08, 0.42);
 
+    // Track attacking possession side before shot-arc & player loop so backcourt rimX targets attacking basket
+    if (first.possession_side === 0 || first.possession_side === 1) {
+      this.lastPossSide = first.possession_side;
+    }
+    const attackRimX = (this.lastPossSide === 0 ? 1 : -1) * (this.geom.length / 2 - this.geom.rim);
+
     // Shot-arc trajectory ribbon (pre-allocated Float32Array, color-coded by ShotForm)
     if (first.game_phase === 2 || ballK.state === 3) {
-      const halfL = this.geom.length / 2;
-      const rimX = (ballK.x >= 0 ? 1 : -1) * (halfL - this.geom.rim);
+      const rimX = attackRimX;
       const b0 = extractWireBall(first);
       const b1 = extractWireBall(next);
       const arcStyle = classifyShotArcStyle(b0, b1, rimX, false);
@@ -532,9 +543,14 @@ export class Viewer3D {
       const pose = computePlayerPose(i, p0, p1, alpha, {
         ownerSlot: ballK.ownerSlot,
         ballZ: ballK.z,
+        ballVx: ballK.vx,
+        ballVy: ballK.vy,
+        ballVz: ballK.vz,
         isDribble: ballK.isDribble,
         phase: first.game_phase ?? 1,
         clockSec,
+        rimX: attackRimX,
+        tracker: this.motionTracker,
       });
       rig.update(pose, dt);
     }
@@ -554,10 +570,7 @@ export class Viewer3D {
         this.camPos.lerp(this._scratchPos, 0.10);
       }
     } else {
-      // 2K behind-the-offense camera: preserve lastPossSide on neutral (2), orbit along near sideline (+Z)
-      if (first.possession_side === 0 || first.possession_side === 1) {
-        this.lastPossSide = first.possession_side;
-      }
+      // 2K behind-the-offense camera: uses lastPossSide updated above, orbit along near sideline (+Z)
       const targetAngle = this.lastPossSide === 0 ? Math.PI : 0; // Home (+X) -> camera at -X (PI); Away (-X) -> camera at +X (0)
       this.orbitAngle = this._snapCamera ? targetAngle : lerp(this.orbitAngle, targetAngle, 0.06);
       const camX = Math.cos(this.orbitAngle) * 19.5;

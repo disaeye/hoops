@@ -734,13 +734,25 @@ impl SimulationEngine {
                 && !another_screener
                 && eligible_screener
             {
-                // 掩护位置：贴近持球人防守者侧翼卡位（确保真实身体掩护接触，同时避免与持球人身体重叠）
-                let side_y = if handler_xy[1] >= 0.0 { -1.0 } else { 1.0 };
+                // 掩护位置：采用标准挡拆几何在追防者外侧髋部沿阻挡法线锚定（保持 NBA/FIBA 动态宽度与 180° 对称）
+                let rub_sign = crate::tactics::choose_screen_rub_sign(
+                    (handler_xy[0], handler_xy[1]),
+                    (my_xy[0], my_xy[1]),
+                    self.geom.half_width_m,
+                );
+                let scr_geom = crate::tactics::compute_ball_screen_geometry(
+                    (handler_xy[0], handler_xy[1]),
+                    (my_xy[0], my_xy[1]),
+                    self.state.players[usize::from(roster)].facing_rad,
+                    (h_def_xy[0], h_def_xy[1]),
+                    rim_xy,
+                    rub_sign,
+                );
                 let (mut screen_x, mut screen_y) =
-                    nav_bounds.clamp(h_def_xy[0] - attack_dir * 0.15, h_def_xy[1] + side_y * 0.65);
+                    nav_bounds.clamp(scr_geom.anchor_xy.0, scr_geom.anchor_xy.1);
                 let s_to_h = libm::hypot(screen_x - handler_xy[0], screen_y - handler_xy[1]);
-                if s_to_h < 1.35 && s_to_h > 0.05 {
-                    let scale = 1.35 / s_to_h;
+                if s_to_h < 1.32 && s_to_h > 0.05 {
+                    let scale = 1.32 / s_to_h;
                     (screen_x, screen_y) = nav_bounds.clamp(
                         handler_xy[0] + (screen_x - handler_xy[0]) * scale,
                         handler_xy[1] + (screen_y - handler_xy[1]) * scale,

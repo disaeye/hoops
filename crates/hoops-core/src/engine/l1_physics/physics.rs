@@ -708,38 +708,31 @@ impl SimulationEngine {
                 let dx = bx - ax;
                 let dy = by - ay;
                 let dist = libm::hypot(dx, dy);
-                let base_contact_thresh =
-                    actors[ia].radius + actors[ib].radius + SUSTAINED_CONTACT_MARGIN_M;
-                let touch_thresh = base_contact_thresh + 0.02;
-                if dist > touch_thresh + 2.0 * self.tunables.physics.contact_params[1] {
+                let max_broad_thresh = actors[ia].max_half_extent()
+                    + actors[ib].max_half_extent()
+                    + SUSTAINED_CONTACT_MARGIN_M
+                    + 0.02
+                    + 2.0 * self.tunables.physics.contact_params[1];
+                if dist > max_broad_thresh {
                     continue;
                 }
                 let pa = self.state.players[ra as usize];
                 let pb = self.state.players[rb as usize];
-                let inv_d = 1.0 / dist.max(0.05);
-                let (nx, ny) = (dx * inv_d, dy * inv_d);
-                let (tx, ty) = (-ny, nx);
-                let shoulder_extension = |p: &PlayerRuntimeState,
-                                          snap: &CompiledPlayerSnapshot,
-                                          radius: f64| {
-                    if !matches!(
-                        p.action_state,
-                        PlayerActionState::SetScreen | PlayerActionState::BoxOut
-                    ) {
-                        return 0.0;
-                    }
-                    let alignment = -libm::sin(p.facing_rad) * nx + libm::cos(p.facing_rad) * ny;
-                    (snap.physical.screen_half_width_m() - radius)
-                        .clamp(0.0, self.tunables.physics.contact_params[1])
-                        * alignment.abs()
+                let (nx, ny) = if dist > 1.0e-6 {
+                    (dx / dist, dy / dist)
+                } else {
+                    (1.0, 0.0)
                 };
-                let extension = shoulder_extension(&pa, snap_a, actors[ia].radius)
-                    + shoulder_extension(&pb, snap_b, actors[ib].radius);
-                if dist > touch_thresh + extension {
+                let (tx, ty) = (-ny, nx);
+                let aniso_sep = actors[ia].effective_radius_along(nx, ny)
+                    + actors[ib].effective_radius_along(nx, ny);
+                let base_contact_thresh = aniso_sep + SUSTAINED_CONTACT_MARGIN_M;
+                let touch_thresh = base_contact_thresh + 0.02;
+                if dist > touch_thresh {
                     continue;
                 }
-                let in_sustained_envelope = dist <= base_contact_thresh + extension;
-                let overlap_factor = ((base_contact_thresh + extension - dist)
+                let in_sustained_envelope = dist <= base_contact_thresh;
+                let overlap_factor = ((base_contact_thresh - dist)
                     / SUSTAINED_CONTACT_MARGIN_M)
                     .clamp(0.15, 1.0);
                 let str_diff = (f64::from(snap_a.attributes[AttrIdx::Strength])
@@ -1480,6 +1473,12 @@ impl SimulationEngine {
                     };
                 }
                 let rad = snap.physical.collision_radius_m();
+                let (front_half_m, side_half_m) = crate::physics::actor_body_half_extents(
+                    &snap.physical,
+                    p.action_state,
+                    p.z_m <= 0.02 && p.vz_m_s <= 0.0,
+                    libm::hypot(p.vx_m_s, p.vy_m_s),
+                );
                 actors[actor_count] = CcdActor {
                     slot,
                     canonical_actor_id: canonical_actor_id(self.canonical_team_ids[team_idx], rank),
@@ -1488,6 +1487,10 @@ impl SimulationEngine {
                     vx: p.vx_m_s,
                     vy: p.vy_m_s,
                     radius: rad,
+                    facing_x: libm::cos(p.facing_rad),
+                    facing_y: libm::sin(p.facing_rad),
+                    front_half_m,
+                    side_half_m,
                     inv_mass: 1.0 / snap.physical.weight_kg.max(55.0),
                     bounds: self.geom.playable_bounds(rad),
                 };
@@ -2055,6 +2058,12 @@ impl SimulationEngine {
                         PlayerActionState::Idle
                     };
                 }
+                let (front_half_m, side_half_m) = crate::physics::actor_body_half_extents(
+                    &snap.physical,
+                    p.action_state,
+                    p.z_m <= 0.02 && p.vz_m_s <= 0.0,
+                    libm::hypot(p.vx_m_s, p.vy_m_s),
+                );
                 actors[actor_count] = CcdActor {
                     slot,
                     canonical_actor_id: canonical_actor_id(self.canonical_team_ids[team_idx], rank),
@@ -2063,6 +2072,10 @@ impl SimulationEngine {
                     vx: p.vx_m_s,
                     vy: p.vy_m_s,
                     radius: rad,
+                    facing_x: libm::cos(p.facing_rad),
+                    facing_y: libm::sin(p.facing_rad),
+                    front_half_m,
+                    side_half_m,
                     inv_mass: 1.0 / snap.physical.weight_kg.max(55.0),
                     bounds: self.geom.playable_bounds(rad),
                 };
@@ -2572,6 +2585,10 @@ mod wave_b_tests {
                     vx: eng.state.players[r_home].vx_m_s,
                     vy: eng.state.players[r_home].vy_m_s,
                     radius: 0.30,
+                    facing_x: 1.0,
+                    facing_y: 0.0,
+                    front_half_m: 0.30,
+                    side_half_m: 0.30,
                     inv_mass: 1.0 / 95.0,
                     bounds,
                 },
@@ -2583,6 +2600,10 @@ mod wave_b_tests {
                     vx: eng.state.players[r_away].vx_m_s,
                     vy: eng.state.players[r_away].vy_m_s,
                     radius: 0.30,
+                    facing_x: 1.0,
+                    facing_y: 0.0,
+                    front_half_m: 0.30,
+                    side_half_m: 0.30,
                     inv_mass: 1.0 / 95.0,
                     bounds,
                 },
@@ -2643,6 +2664,10 @@ mod wave_b_tests {
                 vx: 0.0,
                 vy: 5.0, // purely tangential to normal along +x
                 radius: 0.30,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.30,
+                side_half_m: 0.30,
                 inv_mass: 1.0 / 90.0,
                 bounds,
             },
@@ -2654,6 +2679,10 @@ mod wave_b_tests {
                 vx: 0.0,
                 vy: 0.0,
                 radius: 0.30,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.30,
+                side_half_m: 0.30,
                 inv_mass: 1.0 / 95.0,
                 bounds,
             },
@@ -2898,6 +2927,10 @@ mod wave_b_tests {
                 vx: 2.0,
                 vy: 0.5,
                 radius: 0.30,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.30,
+                side_half_m: 0.30,
                 inv_mass: 1.0 / 95.0,
                 bounds,
             },
@@ -2909,6 +2942,10 @@ mod wave_b_tests {
                 vx: -2.0,
                 vy: -0.5,
                 radius: 0.30,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.30,
+                side_half_m: 0.30,
                 inv_mass: 1.0 / 95.0,
                 bounds,
             },
@@ -2973,6 +3010,10 @@ mod wave_b_tests {
                     vx: 3.0 * sign,
                     vy: 1.5 * sign,
                     radius: 0.30,
+                    facing_x: 1.0,
+                    facing_y: 0.0,
+                    front_half_m: 0.30,
+                    side_half_m: 0.30,
                     inv_mass: 1.0 / 95.0,
                     bounds: b,
                 },
@@ -2984,6 +3025,10 @@ mod wave_b_tests {
                     vx: -0.5 * sign,
                     vy: 0.0,
                     radius: 0.30,
+                    facing_x: 1.0,
+                    facing_y: 0.0,
+                    front_half_m: 0.30,
+                    side_half_m: 0.30,
                     inv_mass: 1.0 / 95.0,
                     bounds: b,
                 },
@@ -2995,6 +3040,10 @@ mod wave_b_tests {
                     vx: 0.0,
                     vy: -0.5 * sign,
                     radius: 0.30,
+                    facing_x: 1.0,
+                    facing_y: 0.0,
+                    front_half_m: 0.30,
+                    side_half_m: 0.30,
                     inv_mass: 1.0 / 95.0,
                     bounds: b,
                 },

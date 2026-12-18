@@ -915,9 +915,26 @@ impl PhysicalProfile {
         (0.24 + (self.weight_kg - 75.0) * 0.0014).clamp(0.22, 0.42)
     }
 
+    /// Sagittal (chest-to-back athletic stance) half-thickness along the player's facing axis.
+    pub fn torso_depth_half_m(&self) -> f64 {
+        (0.242 + (self.weight_kg - 75.0) * 0.0011).clamp(0.23, 0.295)
+    }
+
+    /// Coronal (shoulder-to-shoulder) half-width perpendicular to the player's facing axis.
+    pub fn shoulder_half_width_m(&self) -> f64 {
+        (0.285
+            + (self.height_cm - 190.0) * 0.0012
+            + (self.wingspan_cm - 198.0) * 0.0008
+            + (self.weight_kg - 85.0) * 0.0013)
+            .clamp(0.27, 0.39)
+    }
+
+    /// Wide planted stance half-width (SetScreen / BoxOut) perpendicular to facing.
     pub fn screen_half_width_m(&self) -> f64 {
-        self.collision_radius_m()
-            .max((0.10 + 0.0016 * self.weight_kg).clamp(0.24, 0.42))
+        (self.shoulder_half_width_m()
+            + 0.075
+            + ((self.weight_kg - 85.0) * 0.0008).clamp(0.0, 0.035))
+            .clamp(0.35, 0.46)
     }
 
     pub fn shot_release_base_z_m(&self) -> f64 {

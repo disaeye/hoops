@@ -384,8 +384,46 @@ pub struct CcdActor {
     pub vx: f64,
     pub vy: f64,
     pub radius: f64,
+    /// Unit facing direction `(cos(facing_rad), sin(facing_rad))`.
+    pub facing_x: f64,
+    pub facing_y: f64,
+    /// Sagittal (chest-to-back) half-extent along `facing`. Defaults to `radius` when isotropic.
+    pub front_half_m: f64,
+    /// Coronal (shoulder-to-shoulder) half-extent perpendicular to `facing`. Defaults to `radius` when isotropic.
+    pub side_half_m: f64,
     pub inv_mass: f64,
     pub bounds: PlayableBounds,
+}
+
+/// Computes action-aware anisotropic body half-extents `(front_half_m, side_half_m)`
+/// from a player's static physical profile (height, wingspan, weight).
+/// - `SetScreen` / `BoxOut` (grounded): wide planted lateral blocking wall perpendicular to facing.
+/// - `PostBackdown`: wide sealed post-up base.
+/// - `NavScreen` / `Drive`: tucked-shoulder skinny profile to squeeze through tight gaps.
+#[inline]
+pub fn actor_body_half_extents(
+    physical: &crate::config_ir::PhysicalProfile,
+    action: crate::enums::PlayerActionState,
+    grounded: bool,
+    speed_m_s: f64,
+) -> (f64, f64) {
+    let depth = physical.torso_depth_half_m();
+    let shoulder = physical.shoulder_half_width_m();
+    if !grounded {
+        return (depth, shoulder * 0.94);
+    }
+    match action {
+        crate::enums::PlayerActionState::SetScreen if speed_m_s <= 0.90 => {
+            (depth, physical.screen_half_width_m())
+        }
+        crate::enums::PlayerActionState::BoxOut => (depth + 0.015, physical.screen_half_width_m()),
+        crate::enums::PlayerActionState::PostBackdown => {
+            (depth + 0.02, (shoulder + 0.035).min(physical.screen_half_width_m()))
+        }
+        crate::enums::PlayerActionState::NavScreen => (depth * 0.90, (shoulder * 0.84).max(depth)),
+        crate::enums::PlayerActionState::Drive => (depth, (shoulder * 0.90).max(depth)),
+        _ => (depth, shoulder),
+    }
 }
 
 impl CcdActor {
@@ -400,10 +438,57 @@ impl CcdActor {
             vx: 0.0,
             vy: 0.0,
             radius: 0.0,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: 0.0,
+            side_half_m: 0.0,
             inv_mass: 0.0,
             bounds,
         }
     }
+
+    /// Directional support radius of the oriented torso ellipse along unit normal `(nx, ny)`.
+    /// Strictly invariant under 180° rotation `(nx, ny) -> (-nx, -ny)` and `(fx, fy) -> (-fx, -fy)`.
+    #[inline]
+    pub fn effective_radius_along(&self, nx: f64, ny: f64) -> f64 {
+        let f_half = if self.front_half_m > 0.0 {
+            self.front_half_m
+        } else {
+            self.radius
+        };
+        let s_half = if self.side_half_m > 0.0 {
+            self.side_half_m
+        } else {
+            self.radius
+        };
+        if (f_half - s_half).abs() <= 1.0e-9 {
+            return f_half;
+        }
+        let flen2 = self.facing_x * self.facing_x + self.facing_y * self.facing_y;
+        if flen2 <= 1.0e-12 {
+            return self.radius;
+        }
+        let (fx, fy) = if (flen2 - 1.0).abs() > 1.0e-6 {
+            let inv_fl = 1.0 / libm::sqrt(flen2);
+            (self.facing_x * inv_fl, self.facing_y * inv_fl)
+        } else {
+            (self.facing_x, self.facing_y)
+        };
+        let dot_f = fx * nx + fy * ny;
+        let dot_s = -fy * nx + fx * ny;
+        libm::hypot(f_half * dot_f, s_half * dot_s)
+    }
+
+    /// Maximum bounding half-extent (used by broad-phase and radial fallback).
+    #[inline]
+    pub fn max_half_extent(&self) -> f64 {
+        self.radius.max(self.front_half_m).max(self.side_half_m)
+    }
+}
+
+#[inline]
+pub(crate) fn pair_min_sep(a: &CcdActor, b: &CcdActor, nx: f64, ny: f64) -> f64 {
+    a.effective_radius_along(nx, ny) + b.effective_radius_along(nx, ny)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -502,6 +587,10 @@ mod fixed_contact_pair_tests {
             vx,
             vy,
             radius,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: radius,
+            side_half_m: radius,
             inv_mass: 1.0 / 95.0,
             bounds,
         }
@@ -578,8 +667,8 @@ fn measure_max_residual(actors: &[CcdActor]) -> f64 {
     }
     for i in 0..actors.len() {
         for j in (i + 1)..actors.len() {
-            let dist = libm::hypot(actors[j].x - actors[i].x, actors[j].y - actors[i].y);
-            let pen = (actors[i].radius + actors[j].radius) - dist;
+            let (nx, ny, dist) = pair_normal(&actors[i], &actors[j]);
+            let pen = pair_min_sep(&actors[i], &actors[j], nx, ny) - dist;
             if pen > max_res {
                 max_res = pen;
             }
@@ -648,8 +737,8 @@ fn canonical_radial_fallback(
                     if visited[v] {
                         continue;
                     }
-                    let dist = libm::hypot(actors[v].x - actors[u].x, actors[v].y - actors[u].y);
-                    let min_sep = actors[u].radius + actors[v].radius - EPS_CONVERGED_M;
+                    let (nx, ny, dist) = pair_normal(&actors[u], &actors[v]);
+                    let min_sep = pair_min_sep(&actors[u], &actors[v], nx, ny) - EPS_CONVERGED_M;
                     if dist < min_sep {
                         visited[v] = true;
                         queue[q_tail] = v;
@@ -686,8 +775,9 @@ fn canonical_radial_fallback(
                 let a = &actors[idx];
                 sum_x += a.x;
                 sum_y += a.y;
-                if a.radius > r_max {
-                    r_max = a.radius;
+                let r_ext = a.max_half_extent();
+                if r_ext > r_max {
+                    r_max = r_ext;
                 }
                 min_bx = min_bx.max(a.bounds.min_x);
                 max_bx = max_bx.min(a.bounds.max_x);
@@ -753,8 +843,8 @@ fn canonical_radial_fallback(
         let mut in_pen = [false; MAX_CCD_ACTORS];
         for i in 0..n {
             for j in (i + 1)..n {
-                let dist = libm::hypot(actors[j].x - actors[i].x, actors[j].y - actors[i].y);
-                if dist < actors[i].radius + actors[j].radius - EPS_CONVERGED_M {
+                let (nx, ny, dist) = pair_normal(&actors[i], &actors[j]);
+                if dist < pair_min_sep(&actors[i], &actors[j], nx, ny) - EPS_CONVERGED_M {
                     if !in_pen[i] {
                         in_pen[i] = true;
                         pen_set[pen_len] = i;
@@ -788,7 +878,7 @@ fn canonical_radial_fallback(
             let mut max_by = f64::INFINITY;
             for &idx in &pen_set[..pen_len] {
                 let a = &actors[idx];
-                r_max = r_max.max(a.radius);
+                r_max = r_max.max(a.max_half_extent());
                 sum_x += a.x;
                 sum_y += a.y;
                 min_bx = min_bx.max(a.bounds.min_x);
@@ -829,7 +919,7 @@ fn canonical_radial_fallback(
             let mut min_by = f64::NEG_INFINITY;
             let mut max_by = f64::INFINITY;
             for a in &actors[..n] {
-                r_max = r_max.max(a.radius);
+                r_max = r_max.max(a.max_half_extent());
                 sum_x += a.x;
                 sum_y += a.y;
                 min_bx = min_bx.max(a.bounds.min_x);
@@ -901,7 +991,7 @@ fn project_joint_depenetration(
             for i in 0..n {
                 for j in (i + 1)..n {
                     let (nx, ny, dist) = pair_normal(&actors[i], &actors[j]);
-                    let min_d = actors[i].radius + actors[j].radius;
+                    let min_d = pair_min_sep(&actors[i], &actors[j], nx, ny);
                     let pen = min_d - dist;
                     if pen > 0.0 {
                         let push = SOR_OMEGA * (pen + EPS_SEP_M);
@@ -939,7 +1029,7 @@ fn project_joint_depenetration(
             for i in 0..n {
                 for j in (i + 1)..n {
                     let (mut nx, mut ny, dist) = pair_normal(&actors[i], &actors[j]);
-                    let min_d = actors[i].radius + actors[j].radius;
+                    let min_d = pair_min_sep(&actors[i], &actors[j], nx, ny);
                     if dist < min_d + 0.02 {
                         pair_active[p_idx] = true;
                         // Corner/wall inward normal bias if both near same boundary
@@ -1003,7 +1093,7 @@ fn project_joint_depenetration(
                 for i in 0..n {
                     for j in (i + 1)..n {
                         let (nx, ny) = normals[idx];
-                        let target = actors[i].radius + actors[j].radius + EPS_SEP_M;
+                        let target = pair_min_sep(&actors[i], &actors[j], nx, ny) + EPS_SEP_M;
                         let xi = actors[i].x - y_pair[idx].0;
                         let yi = actors[i].y - y_pair[idx].1;
                         let xj = actors[j].x - y_pair[idx].2;
@@ -1068,7 +1158,7 @@ fn clamp_near_contact_and_wall_velocities(actors: &mut [CcdActor], closing_speed
     for i in 0..n {
         for j in (i + 1)..n {
             let (nx, ny, dist) = pair_normal(&actors[i], &actors[j]);
-            let min_d = actors[i].radius + actors[j].radius + EPS_SEP_M;
+            let min_d = pair_min_sep(&actors[i], &actors[j], nx, ny) + EPS_SEP_M;
             if dist <= min_d {
                 let rvx = actors[j].vx - actors[i].vx;
                 let rvy = actors[j].vy - actors[i].vy;
@@ -1111,32 +1201,87 @@ fn pair_toi(a: &CcdActor, b: &CcdActor) -> f64 {
     let py = a.y - b.y;
     let vx = a.vx - b.vx;
     let vy = a.vy - b.vy;
-    let r_sum = a.radius + b.radius;
-    let c = px * px + py * py - r_sum * r_sum;
+    let (nx0, ny0, _) = pair_normal(a, b);
+    let r0 = pair_min_sep(a, b, nx0, ny0);
+    let c0 = px * px + py * py - r0 * r0;
     let b_coef = px * vx + py * vy;
-    if c <= 0.0 {
+    if c0 <= 0.0 {
         if b_coef < 0.0 {
             return 0.0;
         }
-        return f64::INFINITY;
-    }
-    if b_coef >= 0.0 {
         return f64::INFINITY;
     }
     let a_coef = vx * vx + vy * vy;
     if a_coef <= 1.0e-18 {
         return f64::INFINITY;
     }
-    let disc = b_coef * b_coef - a_coef * c;
-    if disc < 0.0 {
+    // Conservative broad-phase bracket with bounding radius so grazing & lateral-rotation hits
+    // inside r_max (even when b_coef >= 0 and c_broad < 0) are never missed.
+    let r_max = a.max_half_extent() + b.max_half_extent();
+    let c_broad = px * px + py * py - r_max * r_max;
+    if c_broad >= 0.0 && b_coef >= 0.0 {
         return f64::INFINITY;
     }
-    let t = (-b_coef - libm::sqrt(disc)) / a_coef;
-    if t >= 0.0 {
-        t
-    } else {
-        f64::INFINITY
+    let disc_b = b_coef * b_coef - a_coef * c_broad;
+    if disc_b < 0.0 {
+        return f64::INFINITY;
     }
+    let sqrt_db = libm::sqrt(disc_b);
+    let t_enter = if c_broad <= 0.0 {
+        0.0
+    } else {
+        let t0 = (-b_coef - sqrt_db) / a_coef;
+        if t0 < 0.0 {
+            return f64::INFINITY;
+        }
+        t0
+    };
+    let t_exit = (-b_coef + sqrt_db) / a_coef;
+    if t_exit <= 0.0 {
+        return f64::INFINITY;
+    }
+
+    let eval_gap = |t: f64| -> f64 {
+        let rx = px + vx * t;
+        let ry = py + vy * t;
+        let rlen = libm::hypot(rx, ry);
+        let (nx, ny) = if rlen > 1.0e-9 {
+            (rx / rlen, ry / rlen)
+        } else {
+            (nx0, ny0)
+        };
+        rlen - pair_min_sep(a, b, nx, ny)
+    };
+    let bisect_positive_toi = |mut t_lo: f64, mut t_hi: f64| -> f64 {
+        for _ in 0..10 {
+            let t_mid = 0.5 * (t_lo + t_hi);
+            if eval_gap(t_mid) <= 0.0 {
+                t_hi = t_mid;
+            } else {
+                t_lo = t_mid;
+            }
+        }
+        t_hi.max(1.0e-6)
+    };
+
+    // Since c0 > 0 (gap(0) > 0), scan [t_enter, t_exit] with 8 deterministic segments and
+    // bisect the first sub-interval where gap(t) <= 0.0.
+    if t_enter > 0.0 && eval_gap(t_enter) <= 0.0 {
+        return bisect_positive_toi(0.0, t_enter);
+    }
+    const SAMPLES: usize = 8;
+    let dt_span = t_exit - t_enter;
+    if dt_span > 0.0 {
+        let mut t_prev = t_enter;
+        for k in 1..=SAMPLES {
+            let t_curr = t_enter + dt_span * (k as f64 / SAMPLES as f64);
+            if eval_gap(t_curr) <= 0.0 {
+                return bisect_positive_toi(t_prev, t_curr);
+            }
+            t_prev = t_curr;
+        }
+    }
+    f64::INFINITY
 }
 
 fn capture_actor_positions(actors: &[CcdActor]) -> [(f64, f64); 10] {
@@ -1341,7 +1486,7 @@ pub fn run_swept_ccd_step(
                 for i in 0..n {
                     for j in (i + 1)..n {
                         let (nx, ny, d) = pair_normal(&actors[i], &actors[j]);
-                        if d <= actors[i].radius + actors[j].radius + EPS_SEP_M {
+                        if d <= pair_min_sep(&actors[i], &actors[j], nx, ny) + EPS_SEP_M {
                             let rvx = actors[j].vx - actors[i].vx;
                             let rvy = actors[j].vy - actors[i].vy;
                             let v_rel = rvx * nx + rvy * ny;
@@ -1409,8 +1554,8 @@ pub fn run_swept_ccd_step(
             let mut locked = [false; MAX_CCD_ACTORS];
             for i in 0..n {
                 for j in (i + 1)..n {
-                    let (_, _, d) = pair_normal(&actors[i], &actors[j]);
-                    if d <= actors[i].radius + actors[j].radius + EPS_SEP_M {
+                    let (nx, ny, d) = pair_normal(&actors[i], &actors[j]);
+                    if d <= pair_min_sep(&actors[i], &actors[j], nx, ny) + EPS_SEP_M {
                         locked[i] = true;
                         locked[j] = true;
                     }
@@ -1859,6 +2004,10 @@ mod wave1_physics_tests {
                 vx: 2.0,
                 vy: -1.6,
                 radius: 0.35,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.35,
+                side_half_m: 0.35,
                 inv_mass: 1.0 / 95.0,
                 bounds,
             },
@@ -1870,6 +2019,10 @@ mod wave1_physics_tests {
                 vx: -1.2,
                 vy: 0.8,
                 radius: 0.35,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.35,
+                side_half_m: 0.35,
                 inv_mass: 1.0 / 100.0,
                 bounds,
             },
@@ -1881,6 +2034,10 @@ mod wave1_physics_tests {
                 vx: 0.4,
                 vy: 2.4,
                 radius: 0.35,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.35,
+                side_half_m: 0.35,
                 inv_mass: 1.0 / 105.0,
                 bounds,
             },
@@ -1892,6 +2049,10 @@ mod wave1_physics_tests {
                 vx: 3.75,
                 vy: -1.25,
                 radius: 0.35,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.35,
+                side_half_m: 0.35,
                 inv_mass: 1.0 / 90.0,
                 bounds,
             },
@@ -1903,6 +2064,10 @@ mod wave1_physics_tests {
                 vx: -2.1,
                 vy: 0.9,
                 radius: 0.35,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.35,
+                side_half_m: 0.35,
                 inv_mass: 1.0 / 92.0,
                 bounds,
             },
@@ -1982,5 +2147,210 @@ mod wave1_physics_tests {
             assert!(geom.is_three_pointer(corner_x, corner_y, 1.0));
             assert_eq!(geom.shot_zone(corner_x, corner_y, 1.0), 3);
         }
+    }
+}
+
+#[cfg(test)]
+mod anisotropic_body_tests {
+    use super::*;
+    use crate::config_ir::{PhysicalProfile, RuleSet};
+    use crate::enums::PlayerActionState;
+
+    fn sample_center() -> PhysicalProfile {
+        PhysicalProfile {
+            height_cm: 213.0,
+            wingspan_cm: 224.0,
+            standing_reach_cm: 282.0,
+            weight_kg: 115.0,
+            age: 26,
+            dominant_hand: 0,
+            display_position: 4,
+        }
+    }
+
+    fn sample_guard() -> PhysicalProfile {
+        PhysicalProfile {
+            height_cm: 190.0,
+            wingspan_cm: 198.0,
+            standing_reach_cm: 248.0,
+            weight_kg: 86.0,
+            age: 25,
+            dominant_hand: 0,
+            display_position: 0,
+        }
+    }
+
+    #[test]
+    fn static_physical_profile_distinguishes_depth_shoulder_and_planted_screen_width() {
+        let center = sample_center();
+        let guard = sample_guard();
+        assert!(center.shoulder_half_width_m() > center.torso_depth_half_m() + 0.08);
+        assert!(center.screen_half_width_m() > center.collision_radius_m() + 0.08);
+        assert!(center.screen_half_width_m() > guard.screen_half_width_m());
+        let (f_scr, s_scr) = actor_body_half_extents(&center, PlayerActionState::SetScreen, true, 0.0);
+        let (f_nav, s_nav) = actor_body_half_extents(&guard, PlayerActionState::NavScreen, true, 4.0);
+        assert!(s_scr > f_scr + 0.15, "planted screen must be much wider laterally than front-to-back");
+        assert!(s_nav < guard.shoulder_half_width_m(), "NavScreen must tuck shoulders skinnier");
+        assert!(f_nav < guard.torso_depth_half_m());
+    }
+
+    #[test]
+    fn oriented_screen_blocks_wider_laterally_when_facing_defender_and_preserves_180_symmetry() {
+        let geometry = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = geometry.playable_bounds(0.30);
+        let center = sample_center();
+        let (f_scr, s_scr) = actor_body_half_extents(&center, PlayerActionState::SetScreen, true, 0.0);
+
+        // Screener facing +X (toward defender approaching from +X): lateral normal is +Y
+        let facing_def = CcdActor {
+            slot: 0,
+            canonical_actor_id: 0,
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: center.collision_radius_m(),
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: f_scr,
+            side_half_m: s_scr,
+            inv_mass: 1.0 / center.weight_kg,
+            bounds,
+        };
+        // Screener rotated 90 deg (sideways, facing +Y): lateral normal +Y sees thin chest/back
+        let sideways = CcdActor {
+            facing_x: 0.0,
+            facing_y: 1.0,
+            ..facing_def
+        };
+        // 180 deg rotated screener (facing -X)
+        let rotated_180 = CcdActor {
+            facing_x: -1.0,
+            facing_y: 0.0,
+            ..facing_def
+        };
+
+        let r_lat_facing = facing_def.effective_radius_along(0.0, 1.0);
+        let r_lat_sideways = sideways.effective_radius_along(0.0, 1.0);
+        let r_lat_180 = rotated_180.effective_radius_along(0.0, -1.0);
+        assert!(
+            r_lat_facing > r_lat_sideways + 0.15,
+            "facing defender must present full lateral shoulder wall ({r_lat_facing} vs {r_lat_sideways})"
+        );
+        assert!((r_lat_facing - r_lat_180).abs() < 1.0e-12, "must be 180-deg symmetric");
+    }
+
+    #[test]
+    fn pair_toi_catches_grazing_wide_shoulder_and_guards_unnormalized_facing() {
+        let geometry = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let bounds = geometry.playable_bounds(0.30);
+        // Screener at (0, 0) facing +X (wide shoulder along Y = 0.46m, thin front = 0.24m).
+        let screener = CcdActor {
+            slot: 0,
+            canonical_actor_id: 0,
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.28,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: 0.24,
+            side_half_m: 0.46,
+            inv_mass: 1.0 / 112.0,
+            bounds,
+        };
+        // Defender moving -X at y = 0.62m: misses isotropic radius (0.28+0.28=0.56)
+        // and misses front_half (0.24+0.24=0.48), but clips wide lateral shoulder (0.46+0.28=0.74).
+        let chaser = CcdActor {
+            slot: 1,
+            canonical_actor_id: 1,
+            x: 0.90,
+            y: 0.62,
+            vx: -10.0,
+            vy: 0.0,
+            radius: 0.28,
+            facing_x: -1.0,
+            facing_y: 0.0,
+            front_half_m: 0.24,
+            side_half_m: 0.28,
+            inv_mass: 1.0 / 88.0,
+            bounds,
+        };
+        let toi = pair_toi(&screener, &chaser);
+        assert!(
+            toi.is_finite() && toi > 0.0 && toi < 0.1,
+            "grazing wide-shoulder TOI must be detected inside 0.1s tick, got {toi}"
+        );
+        // Unnormalized and zero facing vectors must not inflate or produce NaN.
+        let unnorm = CcdActor {
+            facing_x: 3.0,
+            facing_y: 4.0,
+            ..screener
+        };
+        let r_unnorm = unnorm.effective_radius_along(0.0, 1.0);
+        assert!(
+            r_unnorm.is_finite() && r_unnorm <= screener.side_half_m + 1.0e-9,
+            "unnormalized facing must be normalized, got {r_unnorm}"
+        );
+        let zero_f = CcdActor {
+            facing_x: 0.0,
+            facing_y: 0.0,
+            ..screener
+        };
+        assert!((zero_f.effective_radius_along(0.0, 1.0) - screener.radius).abs() < 1.0e-12);
+
+        // Separated at t=0 along front axis (dist=0.65 > r0=0.48), sweeping past wide lateral shoulder
+        // (r_lat=0.74 > 0.65): pair_toi must return strictly positive TOI via bisection, never 0.0.
+        let passer = CcdActor {
+            x: 0.65,
+            y: 0.05,
+            vx: -4.0,
+            vy: 5.5,
+            ..chaser
+        };
+        let toi_bisect = pair_toi(&screener, &passer);
+        assert!(
+            toi_bisect.is_finite() && toi_bisect > 1.0e-5 && toi_bisect < 0.1,
+            "separated sweeping actor must yield strictly positive bisected TOI, got {toi_bisect}"
+        );
+
+        // Oblique -45 deg screener grazed before t_closest must not be missed.
+        let inv_s2 = core::f64::consts::FRAC_1_SQRT_2;
+        let oblique_scr = CcdActor {
+            facing_x: inv_s2,
+            facing_y: -inv_s2,
+            ..screener
+        };
+        let oblique_chaser = CcdActor {
+            x: 0.90,
+            y: 0.65,
+            vx: -10.0,
+            vy: 0.0,
+            ..chaser
+        };
+        let toi_oblique = pair_toi(&oblique_scr, &oblique_chaser);
+        assert!(
+            toi_oblique.is_finite() && toi_oblique > 1.0e-5 && toi_oblique < 0.1,
+            "oblique -45 deg pre-t_closest grazing hit must be detected, got {toi_oblique}"
+        );
+
+        // c0 > 0, c_broad < 0, b_coef >= 0 lateral-rotation into wide shoulder must be detected.
+        let lateral_rot = CcdActor {
+            x: 0.49,
+            y: 0.05,
+            vx: 0.0,
+            vy: 5.0,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: 0.24,
+            side_half_m: 0.46,
+            ..chaser
+        };
+        let toi_lat = pair_toi(&screener, &lateral_rot);
+        assert!(
+            toi_lat.is_finite() && toi_lat > 1.0e-5 && toi_lat < 0.1,
+            "lateral-rotation hit with c_broad < 0 and b_coef >= 0 must be detected, got {toi_lat}"
+        );
     }
 }

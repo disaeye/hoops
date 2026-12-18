@@ -1210,6 +1210,12 @@ impl SimulationEngine {
                     }
                     off_holding_screen[p_pos] = holding_screen;
                 }
+                let (front_half_m, side_half_m) = crate::physics::actor_body_half_extents(
+                    &snap.physical,
+                    p.action_state,
+                    p.z_m <= 0.02 && p.vz_m_s <= 0.0,
+                    libm::hypot(p.vx_m_s, p.vy_m_s),
+                );
                 actors[actor_count] = CcdActor {
                     slot: slot_idx,
                     canonical_actor_id: cid,
@@ -1218,6 +1224,10 @@ impl SimulationEngine {
                     vx: p.vx_m_s,
                     vy: p.vy_m_s,
                     radius: rad,
+                    facing_x: libm::cos(p.facing_rad),
+                    facing_y: libm::sin(p.facing_rad),
+                    front_half_m,
+                    side_half_m,
                     inv_mass: 1.0 / snap.physical.weight_kg.max(55.0),
                     bounds,
                 };

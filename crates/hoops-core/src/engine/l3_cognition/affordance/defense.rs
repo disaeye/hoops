@@ -600,14 +600,22 @@ impl SimulationEngine {
         });
 
         if let Some((scr_slot, scr_xy)) = screen_xy_opt {
-            // 挡拆三选一：FightOverScreen（挤过）vs GoUnderScreen（绕下）vs SwitchAssign（换防）
-            let (ox, oy) = ctx
-                .nav_bounds
-                .clamp(ctx.my_off_xy[0] + ux * 0.78, ctx.my_off_xy[1] + uy * 0.78);
+            // 挡拆三选一：FightOverScreen（高侧贴持球人挤过）vs GoUnderScreen（低侧绕掩护篮筐侧）vs SwitchAssign（换防）
+            // 从掩护人指向持球人的侧向分量，用于明确分离高侧挤过与低侧绕下路线
+            let sh_x = ctx.my_off_xy[0] - scr_xy[0];
+            let sh_y = ctx.my_off_xy[1] - scr_xy[1];
+            let sh_len = libm::hypot(sh_x, sh_y).max(0.25);
+            let high_ux = sh_x / sh_len;
+            let high_uy = sh_y / sh_len;
+            let (ox, oy) = ctx.nav_bounds.clamp(
+                ctx.my_off_xy[0] + ux * 0.72,
+                ctx.my_off_xy[1] + uy * 0.72,
+            );
             let over_xy = [ox, oy];
-            let (ux_p, uy_p) = ctx
-                .nav_bounds
-                .clamp(scr_xy[0] + ux * 1.15, scr_xy[1] + uy * 1.15);
+            let (ux_p, uy_p) = ctx.nav_bounds.clamp(
+                scr_xy[0] + ux * 1.18 - high_ux * 0.32,
+                scr_xy[1] + uy * 1.18 - high_uy * 0.32,
+            );
             let under_xy = [ux_p, uy_p];
             let screen_cue_readiness = if ctx.handler_calling_screen {
                 0.08_f32

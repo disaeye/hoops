@@ -267,6 +267,10 @@ mod tests {
             vx,
             vy: 0.0,
             radius: 0.26,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: 0.26,
+            side_half_m: 0.26,
             inv_mass: 0.01,
             bounds: engine.geom.playable_bounds(0.26),
         };

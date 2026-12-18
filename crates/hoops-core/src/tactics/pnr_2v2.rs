@@ -158,7 +158,9 @@ pub fn choose_screen_rub_sign(
 ) -> f64 {
     let mut rub_sign = if (screener_xy.1 - handler_xy.1).abs() > 0.15 {
         (screener_xy.1 - handler_xy.1).signum()
-    } else if screener_xy.1 >= 0.0 {
+    } else if screener_xy.1.abs() > 1.0e-6 {
+        screener_xy.1.signum()
+    } else if handler_xy.0 >= 0.0 {
         1.0
     } else {
         -1.0
@@ -187,13 +189,10 @@ pub fn compute_ball_screen_geometry(
     let ur_y = to_rim_y / rim_len;
 
     // Lateral unit vector perpendicular to the handler-to-rim line on the rub side.
-    let mut lat_x = -ur_y * rub_sign;
-    let mut lat_y = ur_x * rub_sign;
-    // Ensure lateral vector points toward the intended rub side in court Y when nearly horizontal.
-    if lat_y * rub_sign < -0.15 {
-        lat_x = -lat_x;
-        lat_y = -lat_y;
-    }
+    // Multiplying by `attack_dir` keeps exact 180-deg Home/Away symmetry at all angles (including baseline/corner).
+    let attack_dir = if rim_xy.0 >= 0.0 { 1.0 } else { -1.0 };
+    let lat_x = -ur_y * rub_sign * attack_dir;
+    let lat_y = ur_x * rub_sign * attack_dir;
 
     // Intended handler drive tangent coming off the screen.
     let raw_dx = 0.72 * ur_x + 0.69 * lat_x;
@@ -762,5 +761,45 @@ mod tests {
             mm > 0.4,
             "small-vs-big mismatch should be positive, got {mm}"
         );
+    }
+
+    #[test]
+    fn ball_screen_rub_sign_and_geometry_are_exact_180_symmetric() {
+        let rim_h = (12.75, 0.0);
+        let rim_a = (-12.75, 0.0);
+        let half_w = 7.62;
+        for &(hx, hy, sx, sy, dx, dy) in &[
+            (6.0, 3.2, 7.8, 1.4, 7.2, 2.7),
+            (6.0, 0.0, 7.8, 0.0, 7.2, 0.0),
+            (11.8, -6.2, 10.6, -5.0, 11.4, -5.5),
+        ] {
+            let rub_h = choose_screen_rub_sign((hx, hy), (sx, sy), half_w);
+            let rub_a = choose_screen_rub_sign((-hx, -hy), (-sx, -sy), half_w);
+            let g_h = compute_ball_screen_geometry((hx, hy), (sx, sy), 0.2, (dx, dy), rim_h, rub_h);
+            let g_a = compute_ball_screen_geometry(
+                (-hx, -hy),
+                (-sx, -sy),
+                0.2 + core::f64::consts::PI,
+                (-dx, -dy),
+                rim_a,
+                rub_a,
+            );
+            assert!(
+                (g_h.anchor_xy.0 + g_a.anchor_xy.0).abs() < 1.0e-9
+                    && (g_h.anchor_xy.1 + g_a.anchor_xy.1).abs() < 1.0e-9,
+                "anchor_xy must be 180-deg symmetric: home={:?}, away={:?}",
+                g_h.anchor_xy,
+                g_a.anchor_xy
+            );
+            assert!(
+                (g_h.shoulder_rub_xy.0 + g_a.shoulder_rub_xy.0).abs() < 1.0e-9
+                    && (g_h.shoulder_rub_xy.1 + g_a.shoulder_rub_xy.1).abs() < 1.0e-9,
+                "shoulder_rub_xy must be 180-deg symmetric"
+            );
+            assert!(
+                (g_h.angle_quality - g_a.angle_quality).abs() < 1.0e-9,
+                "angle_quality must be 180-deg symmetric"
+            );
+        }
     }
 }

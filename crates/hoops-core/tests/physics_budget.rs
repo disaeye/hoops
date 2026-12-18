@@ -231,6 +231,10 @@ fn normal_ten_actor_ccd_tick_has_no_heap_allocations() {
             vx: 8.4,
             vy: 0.0,
             radius,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: radius,
+            side_half_m: radius,
             inv_mass: 1.0 / 95.0,
             bounds,
         };
@@ -242,6 +246,10 @@ fn normal_ten_actor_ccd_tick_has_no_heap_allocations() {
             vx: -8.4,
             vy: 0.0,
             radius,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: radius,
+            side_half_m: radius,
             inv_mass: 1.0 / 95.0,
             bounds,
         };
