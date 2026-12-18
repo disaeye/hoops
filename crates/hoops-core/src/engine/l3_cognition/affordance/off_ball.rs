@@ -6,6 +6,9 @@ use super::shared::{
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
 use crate::engine::l3_cognition::advantage::AdvantageState;
+use crate::engine::l3_cognition::floor_spacing::{
+    assign_floor_slot_for_off_ball, OFF_BALL_SEPARATE_NEED_M,
+};
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 use crate::engine::l3_cognition::perception::wrap_angle;
 use crate::engine::l4_coach::coach_intent::{OffensiveRole, PlayConcept};
@@ -260,7 +263,7 @@ impl SimulationEngine {
             out,
         );
 
-        // 4 & 5. 连续空间势场 Relocate 与 HoldSpace
+        // 4 & 5. 共享空间文法（4! 互斥槽位）+ 进攻战术选位 Relocate 与 HoldSpace
         self.push_off_ball_spacing_and_hold(
             slot,
             roster,
@@ -271,6 +274,7 @@ impl SimulationEngine {
             my_xy,
             nav_bounds,
             dist_rim,
+            handler_slot,
             has_handler,
             handler_xy,
             handler_is_driving,
@@ -704,8 +708,13 @@ impl SimulationEngine {
             });
             let max_h_def_d = if handler_calling_screen && observer_in_frontcourt {
                 2.65
+            } else if matches!(
+                coach.play_concept,
+                PlayConcept::HighPnrSpread | PlayConcept::HornsAction
+            ) {
+                1.95
             } else {
-                2.25
+                1.55
             };
             let role_is_screener = matches!(
                 my_role,
@@ -714,7 +723,10 @@ impl SimulationEngine {
             let eligible_screener = is_good_screener
                 || role_is_screener
                 || (called_me_for_screen && observer_in_frontcourt);
+            let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
+            let h_above_break = (rim_xy.0 - handler_xy[0]) * attack_dir >= break_dx_from_rim;
             if (4.8..=11.5).contains(&h_dist_rim)
+                && h_above_break
                 && h_def_d < max_h_def_d
                 && self.state.play_screen_contact_ds[off_idx] == 0
                 && dist_to_handler > 1.40
@@ -727,8 +739,8 @@ impl SimulationEngine {
                 let (mut screen_x, mut screen_y) =
                     nav_bounds.clamp(h_def_xy[0] - attack_dir * 0.15, h_def_xy[1] + side_y * 0.65);
                 let s_to_h = libm::hypot(screen_x - handler_xy[0], screen_y - handler_xy[1]);
-                if s_to_h < 1.20 && s_to_h > 0.05 {
-                    let scale = 1.20 / s_to_h;
+                if s_to_h < 1.35 && s_to_h > 0.05 {
+                    let scale = 1.35 / s_to_h;
                     (screen_x, screen_y) = nav_bounds.clamp(
                         handler_xy[0] + (screen_x - handler_xy[0]) * scale,
                         handler_xy[1] + (screen_y - handler_xy[1]) * scale,
@@ -737,11 +749,17 @@ impl SimulationEngine {
                 let pressure_factor = ((max_h_def_d - h_def_d) / 1.35).clamp(0.0, 1.0) as f32;
                 let big_factor = my_scr_q * 0.45;
                 let call_screen_ev_boost = if observer_in_frontcourt && called_me_for_screen {
-                    0.36_f32
+                    0.50_f32
                 } else if observer_in_frontcourt && handler_calling_screen {
-                    0.22_f32
+                    0.34_f32
                 } else {
                     0.0
+                };
+                let concept_screen_bonus = match coach.play_concept {
+                    PlayConcept::HighPnrSpread | PlayConcept::HornsAction => 0.16_f32,
+                    PlayConcept::SplitAction => 0.06_f32,
+                    PlayConcept::FourOutOneIn => -0.06_f32,
+                    PlayConcept::FiveOutMotion | PlayConcept::PostIso => -0.14_f32,
                 };
                 let call_screen_align_boost = if observer_in_frontcourt && handler_calling_screen {
                     0.08_f32
@@ -752,10 +770,11 @@ impl SimulationEngine {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
                     target_xy: [screen_x, screen_y],
-                    expected_value: 0.92
-                        + pressure_factor * 0.48
-                        + big_factor
+                    expected_value: 0.72
+                        + pressure_factor * 0.36
+                        + big_factor * 0.72
                         + call_screen_ev_boost
+                        + concept_screen_bonus
                         + no_adv_against_wall * 0.18
                         + match my_role {
                             OffensiveRole::RollBig => 0.14_f32,
@@ -844,6 +863,7 @@ impl SimulationEngine {
         my_xy: [f64; 2],
         nav_bounds: PlayableBounds,
         dist_rim: f64,
+        handler_slot: usize,
         has_handler: bool,
         handler_xy: [f64; 2],
         handler_is_driving: bool,
@@ -1160,6 +1180,37 @@ impl SimulationEngine {
             )
         };
 
+        // M11 共享空间文法：去中心化 4! 互斥槽位分配 + 战术微调点（传球阴影规避与射手拉伸）
+        let mut team_three_attrs = [0.68_f32; 5];
+        for (o_pos, three_slot) in team_three_attrs.iter_mut().enumerate() {
+            let r = self.state.team_states[off_idx].active_lineup_slots[o_pos];
+            if r != ROSTER_IDX_NONE {
+                *three_slot =
+                    f32::from(self.teams[off_idx].players[usize::from(r) % 15].attributes[AttrIdx::ThreePoint])
+                        / 99.0;
+            }
+        }
+        let floor_assign = assign_floor_slot_for_off_ball(
+            belief,
+            &self.geom,
+            coach.play_concept,
+            &coach.slot_roles,
+            &team_three_attrs,
+            slot,
+            off_idx,
+            def_idx,
+            attack_dir,
+            rim_xy,
+            nav_bounds,
+            handler_slot,
+            has_handler,
+            handler_xy,
+            handler_is_driving,
+        );
+        let assigned_xy = floor_assign.tactical_xy;
+        let dist_to_assigned = libm::hypot(assigned_xy[0] - my_xy[0], assigned_xy[1] - my_xy[1]);
+
+
         let (cur_spot_val, cur_min_mate) = eval_spot_potential(my_xy, false);
         let my_in_backcourt = my_xy[0] * attack_dir <= 0.5;
         let cur_in_drive_lane = in_drive_corridor(
@@ -1175,7 +1226,7 @@ impl SimulationEngine {
             cur_min_mate,
             my_in_backcourt,
             cur_in_drive_lane,
-            need_separate: cur_min_mate < 3.15,
+            need_separate: cur_min_mate < OFF_BALL_SEPARATE_NEED_M,
             in_bad_midrange: !my_in_backcourt
                 && dist_rim > 2.6
                 && dist_rim < (self.geom.three_arc_radius_m - 0.55)
@@ -1258,6 +1309,19 @@ impl SimulationEngine {
         } else {
             0.015_f32
         };
+        // 优先评估本球员经 4! 分配得到的专属互斥战术槽位（赋予结构一致性加权，彻底杜绝抢位撞车）
+        for (a_idx, &a_xy) in [assigned_xy, floor_assign.assigned_slot.xy].iter().enumerate() {
+            let (val, _) = eval_spot_potential(a_xy, false);
+            let move_cost = (libm::hypot(a_xy[0] - my_xy[0], a_xy[1] - my_xy[1]) as f32
+                * (move_rate * 0.72))
+                .min(move_cap * 0.75);
+            let assign_bonus = if a_idx == 0 { 0.58_f32 } else { 0.42_f32 };
+            let net = val + assign_bonus - move_cost;
+            if net > best_spot_val {
+                best_spot_val = net;
+                best_spot = a_xy;
+            }
+        }
         for &c_xy in &candidate_spots {
             let (val, _) = eval_spot_potential(c_xy, true);
             let move_cost = (libm::hypot(c_xy[0] - my_xy[0], c_xy[1] - my_xy[1]) as f32
@@ -1301,6 +1365,7 @@ impl SimulationEngine {
             || spacing.need_separate
             || spacing.cur_in_drive_lane
             || spacing.in_bad_midrange
+            || (dist_to_assigned > 4.60 && spacing.cur_min_mate < 4.20)
             || best_spot_val > spacing.cur_spot_val + 0.34
         {
             let urgency_reloc = if spacing.cur_min_mate < 2.25 {
@@ -1372,7 +1437,8 @@ impl SimulationEngine {
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::PASS_IN_FLIGHT
                 | abort_flags::SHOT_RELEASED
-                | abort_flags::HANDLER_DRIVING,
+                | abort_flags::HANDLER_DRIVING
+                | abort_flags::SPACE_COMPROMISED,
         });
     }
 }

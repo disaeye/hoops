@@ -76,6 +76,7 @@ pub fn classify_defensive_shell(
     attack_dir: f64,
     matchups: &[u8; 5],
     def_roles: &[DefensiveRole; 5],
+    off_three_attrs: &[f32; 5],
     handler_xy: [f64; 2],
     has_handler: bool,
     handler_slot: usize,
@@ -159,6 +160,16 @@ pub fn classify_defensive_shell(
             DefensiveRole::PoaStopper => 0.65,
             DefensiveRole::SwitchWing => 0.0,
         };
+        // M11 防守选位博弈（"放谁协防"）：公开球探三分威胁越高越应 Stay Home，非射手对位优先充当自由协防人
+        let o_pos_for_d = usize::from(matchups[d_pos]).min(4);
+        let o_three = off_three_attrs[o_pos_for_d];
+        let gravity_help_bias = if o_three >= 0.78 {
+            1.65
+        } else if o_three < 0.58 {
+            -1.35
+        } else {
+            0.0
+        };
         let reach_score = (if d < 3.5 {
             // 油漆区/扣篮位对位天然最近护框，弱侧微小优先打破平局
             d - if off_weak[d_pos] { 0.25 } else { 0.0 }
@@ -167,7 +178,7 @@ pub fn classify_defensive_shell(
             d + 4.5
         } else {
             d
-        }) + role_low_bias;
+        }) + role_low_bias + gravity_help_bias;
         if reach_score + 0.05 < low_man_score {
             low_man_score = reach_score;
             low_man_pos = Some(d_pos);
@@ -214,7 +225,17 @@ pub fn classify_defensive_shell(
             DefensiveRole::RimAnchor => 0.85,
             DefensiveRole::PoaStopper | DefensiveRole::SwitchWing => 0.0,
         };
-        let d_nail = libm::hypot(oxy[0] - nail_xy[0], oxy[1] - nail_xy[1]) + role_nail_bias;
+        let o_pos_for_nail = usize::from(matchups[d_pos]).min(4);
+        let nail_three = off_three_attrs[o_pos_for_nail];
+        let nail_gravity_bias = if nail_three >= 0.80 {
+            1.40
+        } else if nail_three < 0.58 {
+            -1.15
+        } else {
+            0.0
+        };
+        let d_nail =
+            libm::hypot(oxy[0] - nail_xy[0], oxy[1] - nail_xy[1]) + role_nail_bias + nail_gravity_bias;
         if d_nail + 0.05 < best_nail_d {
             best_nail_d = d_nail;
             nail_pos = Some(d_pos);
@@ -361,6 +382,7 @@ mod tests {
                 1.0,
                 &matchups,
                 &[DefensiveRole::SwitchWing; 5],
+                &[0.70; 5],
                 [off_pts[0].0, off_pts[0].1],
                 true,
                 0,
@@ -377,6 +399,7 @@ mod tests {
                 -1.0,
                 &matchups,
                 &[DefensiveRole::SwitchWing; 5],
+                &[0.70; 5],
                 [-off_pts[0].0, -off_pts[0].1],
                 true,
                 5,
@@ -440,6 +463,7 @@ mod tests {
             1.0,
             &matchups,
             &[DefensiveRole::SwitchWing; 5],
+            &[0.70; 5],
             [6.5, 4.5],
             true,
             0,
@@ -456,6 +480,7 @@ mod tests {
             -1.0,
             &matchups,
             &[DefensiveRole::SwitchWing; 5],
+            &[0.70; 5],
             [-6.5, -4.5],
             true,
             5,
@@ -464,5 +489,40 @@ mod tests {
         );
         assert_eq!(away_d4.role, ShellRole::LowMan);
         assert_eq!(home_d4.role, ShellRole::LowMan);
+    }
+
+    #[test]
+    fn scouting_gravity_helps_off_non_shooter_and_stays_home_on_sniper() {
+        let geom = nba_geom();
+        let home_rim = geom.rim_xy(1.0);
+        let matchups = [0u8, 1, 2, 3, 4];
+        // Two weak-side offensive players at comparable distance: pos 3 is an elite 90 3PT sniper,
+        // pos 4 is a 45 3PT non-shooter. Pos 4 defender must be chosen as LowMan so pos 3 stays home!
+        let off_pts = [
+            (6.0, 4.2),   // handler
+            (11.0, 6.2),  // strong corner
+            (5.5, 1.5),   // strong slot
+            (10.8, -5.8), // weak corner elite sniper (slightly closer to rim!)
+            (10.2, -5.2), // weak wing non-shooter
+        ];
+        let mut b = WorldBelief::default();
+        b.ball.owner_slot = 0;
+        for (i, &(ox, oy)) in off_pts.iter().enumerate() {
+            b.actors[i] = make_slot(ox, oy);
+            b.actors[5 + i] = make_slot(ox + 0.8, oy * 0.85);
+        }
+        b.actors[0].has_ball = true;
+        let off_threes = [0.80, 0.78, 0.75, 0.90, 0.45];
+
+        let d3 = classify_defensive_shell(
+            &b, &geom, 8, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &off_threes, [6.0, 4.2], true, 0, true, false,
+        );
+        let d4 = classify_defensive_shell(
+            &b, &geom, 9, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &off_threes, [6.0, 4.2], true, 0, true, false,
+        );
+        assert_eq!(d4.role, ShellRole::LowMan, "Non-shooter defender must absorb LowMan help duty");
+        assert_ne!(d3.role, ShellRole::LowMan, "Elite corner sniper defender must stay home");
     }
 }

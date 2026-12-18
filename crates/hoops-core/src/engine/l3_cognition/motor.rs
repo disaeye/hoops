@@ -95,9 +95,24 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         let dx = my_xy[0] - tb.pos_xy[0];
         let dy = my_xy[1] - tb.pos_xy[1];
         let d = libm::hypot(dx, dy);
-        if d < PERSONAL_SPACE_RADIUS_M {
-            let norm = ((PERSONAL_SPACE_RADIUS_M - d) / PERSONAL_SPACE_RADIUS_M).clamp(0.0, 1.0);
-            let close_boost = ((STRONG_REPULSION_M - d).max(0.0) / STRONG_REPULSION_M) * 1.15;
+        // 非掩护无球进攻球员远离持球人个人空间（2.95m 气泡），避免切入或换位时擦撞持球人
+        let is_non_screen_offball_to_handler = team_idx == off_idx
+            && !is_ball_handler
+            && tb.has_ball
+            && intent_kind != IntentKind::SetScreen;
+        let space_radius = if is_non_screen_offball_to_handler {
+            2.95
+        } else {
+            PERSONAL_SPACE_RADIUS_M
+        };
+        let strong_radius = if is_non_screen_offball_to_handler {
+            2.15
+        } else {
+            STRONG_REPULSION_M
+        };
+        if d < space_radius {
+            let norm = ((space_radius - d) / space_radius).clamp(0.0, 1.0);
+            let close_boost = ((strong_radius - d).max(0.0) / strong_radius) * 1.20;
             let (rx, ry) = if d > 1.0e-4 {
                 (dx / d, dy / d)
             } else {

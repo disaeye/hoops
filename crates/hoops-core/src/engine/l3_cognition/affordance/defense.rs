@@ -248,7 +248,17 @@ impl SimulationEngine {
         let handler_is_shooting =
             has_handler && is_shooting_action_cue(belief.actors[handler_slot].action_cue);
 
-        // 去中心化动态防守壳层分类（纯基于 WorldBelief、CourtGeometry 与己方 matchups，0-alloc、Home/Away 对称）
+        // 公开球探对手三分威胁（供"放谁协防"决策，0-alloc）
+        let mut off_three_attrs = [0.68_f32; 5];
+        for (o_pos, three_slot) in off_three_attrs.iter_mut().enumerate() {
+            let r = self.state.team_states[off_idx].active_lineup_slots[o_pos];
+            if r != ROSTER_IDX_NONE {
+                *three_slot =
+                    f32::from(self.teams[off_idx].players[usize::from(r) % 15].attributes[AttrIdx::ThreePoint])
+                        / 99.0;
+            }
+        }
+        // 去中心化动态防守壳层分类（纯基于 WorldBelief、CourtGeometry、公开球探属性与己方 matchups，0-alloc、Home/Away 对称）
         let shell = classify_defensive_shell(
             belief,
             &self.geom,
@@ -259,6 +269,7 @@ impl SimulationEngine {
             attack_dir,
             &self.state.defense_plans[def_idx].matchups(),
             &self.coach_intents[def_idx].def_roles,
+            &off_three_attrs,
             handler_xy,
             has_handler,
             handler_slot,
@@ -509,9 +520,26 @@ impl SimulationEngine {
             (base_gap + bonus_cushion).clamp(0.82, 2.35)
         }
         .min(to_rim_len * 0.72);
+        // M11 持球战术卡位（Shading）：沿垂直于 (ux, uy) 的边线切向施加偏移（底角不压缩护球距，且严格满足 180° 旋转对称）
+        let (shade_x, shade_y) = if !handler_gathered && libm::fabs(ctx.my_off_xy[1]) > 2.2 {
+            let side = if ctx.my_off_xy[1] >= 0.0 { 1.0 } else { -1.0 };
+            let (tx, ty) = (ctx.attack_dir * side * -uy, ctx.attack_dir * side * ux);
+            let shade_mag = if coach.pnr_blitz_bias >= 0.55 || coach.perimeter_pressure >= 0.72 {
+                // 封中路迫边（Ice）：防守人向中轴切向偏半步
+                -0.26
+            } else if coach.pnr_drop_bias >= 0.52 {
+                // 封底线赶中路（Funnel to RimAnchor）：防守人向边线切向偏半步
+                0.22
+            } else {
+                0.0
+            };
+            (tx * shade_mag, ty * shade_mag)
+        } else {
+            (0.0, 0.0)
+        };
         let (gx, gy) = ctx.nav_bounds.clamp(
-            ctx.my_off_xy[0] + ux * guard_gap,
-            ctx.my_off_xy[1] + uy * guard_gap,
+            ctx.my_off_xy[0] + ux * guard_gap + shade_x,
+            ctx.my_off_xy[1] + uy * guard_gap + shade_y,
         );
         let guard_xy = [gx, gy];
         // 先检测持球人身边是否有进攻掩护者（仅通过 WorldBelief 可见姿态与位置）
@@ -703,7 +731,30 @@ impl SimulationEngine {
             raw_sx = raw_sx * (1.0 - sink_pull) + low_anchor_x * sink_pull;
             raw_sy *= 1.0 - sink_pull * 0.88;
         }
-        let (sx, sy) = ctx.nav_bounds.clamp(raw_sx, raw_sy);
+        // M11 防守壳层最小间距不变量：非夹击/非换防态时，若无球选位与己方协防队友落点 < 1.85m 则做温和排斥拉开
+        let mut sep_x = 0.0_f64;
+        let mut sep_y = 0.0_f64;
+        for d_pos in 0..5 {
+            let d_slot = ctx.def_idx * 5 + d_pos;
+            if d_slot == ctx.slot || !belief.actors[d_slot].active {
+                continue;
+            }
+            let dxy = belief.actors[d_slot].pos_xy;
+            let dx = raw_sx - dxy[0];
+            let dy = raw_sy - dxy[1];
+            let dd = libm::hypot(dx, dy);
+            if dd < 1.85 {
+                let (sux, suy) = if dd > 0.08 {
+                    (dx / dd, dy / dd)
+                } else {
+                    (0.0, ctx.attack_dir * if (ctx.slot % 5) > d_pos { 1.0 } else { -1.0 })
+                };
+                let push = (1.85 - dd) * 0.45;
+                sep_x += sux * push;
+                sep_y += suy * push;
+            }
+        }
+        let (sx, sy) = ctx.nav_bounds.clamp(raw_sx + sep_x, raw_sy + sep_y);
         let mut stay_xy = [sx, sy];
         if own_paint_ds >= 15
             && self.geom.footprint_intersects_paint(

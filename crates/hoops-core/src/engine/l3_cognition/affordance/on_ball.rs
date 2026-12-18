@@ -1122,7 +1122,10 @@ impl SimulationEngine {
         } else {
             2.45
         };
+        let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
+        let above_break = (ctx.rim_xy.0 - ctx.my_xy[0]) * ctx.attack_dir >= break_dx_from_rim;
         if ctx.is_gathered
+            || !above_break
             || !(4.8..=10.5).contains(&ctx.dist_rim)
             || ctx.corridor.nearest_def_d >= screen_concept_def_gate
             || ctx.sc_ds <= 50

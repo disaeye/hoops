@@ -24,7 +24,8 @@ pub mod abort_flags {
     pub const DEFENDER_OPENED_LANE: u16 = 1 << 6;
     pub const ARRIVED_TARGET: u16 = 1 << 7;
     pub const SHOT_WINDUP: u16 = 1 << 8;
-    pub const ALL_LIVE_EVENTS: u16 = 0x01FF;
+    pub const SPACE_COMPROMISED: u16 = 1 << 9;
+    pub const ALL_LIVE_EVENTS: u16 = 0x03FF;
 }
 
 /// 场上公开可见的极简协同身体语言信号（仅在视野锥内刷新，视野外随 `staleness_ticks` 衰减清零）。

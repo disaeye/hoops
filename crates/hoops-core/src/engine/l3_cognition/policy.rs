@@ -68,12 +68,18 @@ impl SimulationEngine {
                         b.actors[ts].pos_xy[0] - my_xy[0],
                         b.actors[ts].pos_xy[1] - my_xy[1],
                     );
-                    if d < min_m {
-                        min_m = d;
+                    let thresh = if self.state.ball.owner_slot == Some(ts as u8) {
+                        super::floor_spacing::HANDLER_SPACE_COMPROMISED_M
+                    } else {
+                        super::floor_spacing::MATE_SPACE_COMPROMISED_M
+                    };
+                    if d < thresh {
+                        min_m = 0.0;
+                        break;
                     }
                 }
             }
-            min_m < 2.60
+            min_m < 1.0
         } else {
             false
         };
@@ -684,6 +690,15 @@ impl SimulationEngine {
         }
 
         let shell_role = if !is_offense {
+            let mut off_three_attrs = [0.68_f32; 5];
+            for (o_pos, three_slot) in off_three_attrs.iter_mut().enumerate() {
+                let r = self.state.team_states[off_idx].active_lineup_slots[o_pos];
+                if r != ROSTER_IDX_NONE {
+                    *three_slot =
+                        f32::from(self.teams[off_idx].players[usize::from(r) % 15].attributes[AttrIdx::ThreePoint])
+                            / 99.0;
+                }
+            }
             let shell = classify_defensive_shell(
                 &h.belief,
                 &self.geom,
@@ -694,6 +709,7 @@ impl SimulationEngine {
                 off_attack_dir,
                 &self.state.defense_plans[def_idx].matchups(),
                 &self.coach_intents[def_idx].def_roles,
+                &off_three_attrs,
                 handler_xy,
                 has_handler,
                 handler_slot_idx,

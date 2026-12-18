@@ -6,6 +6,7 @@
 pub mod advantage;
 pub mod affordance;
 pub mod defensive_shell;
+pub mod floor_spacing;
 pub mod harness;
 pub mod motor;
 pub mod perception;
@@ -100,6 +101,44 @@ impl SimulationEngine {
                         abort_flags::DEFENDER_OPENED_LANE,
                     );
                 }
+            }
+        }
+
+        // Stage 1.6 (M11): 空间不变量守卫 — 非掩护无球进攻人处于 HoldSpace 时若队友/持球人侵入安全间距，立即触发 SPACE_COMPROMISED 中断
+        for pos in 0..5 {
+            let slot = off_idx * 5 + pos;
+            if Some(slot) == active_handler_slot {
+                continue;
+            }
+            let h = &self.player_harnesses[slot];
+            if h.intent.kind != IntentKind::HoldSpace
+                || h.intent.elapsed_ticks < 1
+                || !h.belief.actors[slot].active
+                || (h.intent.abort_mask & abort_flags::SPACE_COMPROMISED) == 0
+            {
+                continue;
+            }
+            let my_xy = h.belief.actors[slot].pos_xy;
+            let mut compromised = false;
+            for t_pos in 0..5 {
+                let t_slot = off_idx * 5 + t_pos;
+                if t_slot == slot || !h.belief.actors[t_slot].active {
+                    continue;
+                }
+                let txy = h.belief.actors[t_slot].pos_xy;
+                let d = libm::hypot(txy[0] - my_xy[0], txy[1] - my_xy[1]);
+                let thresh = if Some(t_slot) == active_handler_slot {
+                    floor_spacing::HANDLER_SPACE_COMPROMISED_M
+                } else {
+                    floor_spacing::MATE_SPACE_COMPROMISED_M
+                };
+                if d < thresh {
+                    compromised = true;
+                    break;
+                }
+            }
+            if compromised {
+                self.interrupt_harness_slot_on_world_event(slot, abort_flags::SPACE_COMPROMISED);
             }
         }
 
