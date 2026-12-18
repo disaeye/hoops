@@ -50,7 +50,9 @@ pub use l3_cognition::{
     ActiveIntent, BallBelief, BeliefSlot, GameMemory, IntentKind, MotorCommand, PlayerHarness,
     PublicCue, SpeedMode, WorldBelief,
 };
-pub use l4_coach::coach_intent::{CoachIntent, DefensePlaybooks, PlayConcept};
+pub use l4_coach::coach_intent::{
+    CoachIntent, DefensePlaybooks, OffensiveRole, PlayConcept, PlayEfficiencyLedger,
+};
 pub use policy_control::{PendingPolicySwitchSnapshot, PolicyControlSnapshot};
 pub use probes::decision_diagnostic_probe::{
     DecisionDiagnosticConfig, DecisionDiagnosticProbe, DecisionDiagnosticRecord,
@@ -221,6 +223,8 @@ pub struct SimulationEngine {
     pub player_harnesses: [l3_cognition::PlayerHarness; 10],
     /// Emergence v2: 双方教练发给己方球员的共享战术意图先验（0-alloc）。
     pub coach_intents: [l4_coach::coach_intent::CoachIntent; 2],
+    /// M7: 双方教练的本场战术效率账本（0-alloc, Copy, PEL1 TLV 持久化）。
+    pub play_ledgers: [l4_coach::coach_intent::PlayEfficiencyLedger; 2],
     /// Public-observation on-ball switch tracker per team (ARCH §5.2 `SwitchIso`).
     /// Own-side coach sidecars (ARCH §10.5); engine-local, never part of `GameState`.
     /// Last decision's possession, global ball slot and roster identity. Cleared

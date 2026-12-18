@@ -395,6 +395,7 @@ impl SimulationEngine {
             screen_observations: [None; 5],
             player_harnesses: [PlayerHarness::default(); 10],
             coach_intents: [CoachIntent::default(); 2],
+            play_ledgers: [crate::PlayEfficiencyLedger::default(); 2],
             persistent_hold_semantics: true,
             decision_router: crate::decision::DecisionRouter::default(),
             referee_profile: crate::decision::RefereeProfile::default(),
@@ -697,6 +698,8 @@ impl SimulationEngine {
             current_tick_events: self.current_tick_events.to_vec(),
             intent: Some(self.intent.clone()),
             player_harnesses: Some(self.player_harnesses),
+            coach_intents: Some(self.coach_intents),
+            play_ledgers: Some(self.play_ledgers),
         }
     }
 
@@ -721,7 +724,14 @@ impl SimulationEngine {
         if let Some(harnesses) = snapshot.player_harnesses {
             engine.player_harnesses = harnesses;
         }
-        engine.refresh_coach_intents();
+        if let Some(ledgers) = snapshot.play_ledgers {
+            engine.play_ledgers = ledgers;
+        }
+        if let Some(coaches) = snapshot.coach_intents {
+            engine.coach_intents = coaches;
+        } else {
+            engine.refresh_coach_intents();
+        }
         // Zero re-emission of [..emitted_tick_event_cursor]
         let (pub_frame, dbg_frame) = engine.build_frames(engine.state.sim_tick);
         engine.last_public_frame = pub_frame;

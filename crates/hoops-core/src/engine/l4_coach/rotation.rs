@@ -97,6 +97,7 @@ impl SimulationEngine {
             }
         }
 
+        self.refresh_coach_intents();
         self.push_event(GameRecordEventPayload::SubstitutionApplied {
             team_side: team_idx as u8,
             out_roster_idx: out_r,

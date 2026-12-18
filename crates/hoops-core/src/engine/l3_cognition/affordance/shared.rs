@@ -6,6 +6,7 @@ use crate::config_ir::CompiledPlayerSnapshot;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::defensive_shell::ShellAssignment;
 use crate::engine::l3_cognition::harness::PublicCue;
+use crate::engine::l4_coach::coach_intent::OffensiveRole;
 use crate::enums::PlayerActionState;
 use crate::physics::{CourtGeometry, PlayableBounds};
 use crate::WorldBelief;
@@ -95,6 +96,8 @@ pub(super) struct OnBallCtx {
     pub closeout_blowby: f32,
     pub is_gathered: bool,
     pub nearby_screener_xy: Option<[f64; 2]>,
+    pub my_role: OffensiveRole,
+    pub zone_weights: [f32; 5],
 }
 
 /// 无球进攻空间势场评估摘要（0-alloc, `Copy`）。
@@ -329,4 +332,10 @@ pub(super) fn compute_paint_tap_out_xy(
         nav_bounds.clamp(out_x, my_xy[1])
     };
     [tx, ty]
+}
+
+/// 判断坐标是否落入底角边底线陷阱区域（严格 180° Home/Away 几何对称）。
+#[inline]
+pub(super) fn is_in_corner_trap(geom: &CourtGeometry, xy: [f64; 2]) -> bool {
+    libm::fabs(xy[0]) > geom.half_length_m - 2.8 && libm::fabs(xy[1]) > geom.half_width_m - 2.2
 }

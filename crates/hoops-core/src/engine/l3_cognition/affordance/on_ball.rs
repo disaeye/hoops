@@ -1,11 +1,13 @@
 //! L3 持球进攻可供性生成（Shoot / Drive / Pass / PostUp / CallScreen / Hold）。
 
-use super::shared::{pass_lead_factor, scan_pass_lane, scan_rim_corridor, OnBallCtx};
+use super::shared::{
+    is_in_corner_trap, pass_lead_factor, scan_pass_lane, scan_rim_corridor, OnBallCtx,
+};
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
-use crate::engine::l4_coach::coach_intent::PlayConcept;
+use crate::engine::l4_coach::coach_intent::{OffensiveRole, PlayConcept};
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
@@ -170,6 +172,14 @@ impl SimulationEngine {
             closeout_blowby,
             is_gathered,
             nearby_screener_xy,
+            my_role: self.coach_intents[off_idx].slot_roles[slot % 5],
+            zone_weights: [
+                snap.tendencies.zone_weights[0] as f32,
+                snap.tendencies.zone_weights[1] as f32,
+                snap.tendencies.zone_weights[2] as f32,
+                snap.tendencies.zone_weights[3] as f32,
+                snap.tendencies.zone_weights[4] as f32,
+            ],
         }
     }
 
@@ -309,10 +319,69 @@ impl SimulationEngine {
         } else {
             ctx.no_adv_against_wall * contest * 0.16
         };
+        let is_corner_three =
+            ctx.is_three && libm::fabs(ctx.my_xy[1]) > self.geom.corner_three_dist_m - 0.85;
+        let zone_three_w = if is_corner_three {
+            ctx.zone_weights[3]
+        } else {
+            ctx.zone_weights[4]
+        };
+        // 角色投篮倾向偏置（RollBig 非压哨三分抑制；射手/空间内线结合 zone_weights 强化空位三分）
+        let (role_shoot_ev, role_shoot_risk) = match ctx.my_role {
+            OffensiveRole::RollBig => {
+                if ctx.is_three && ctx.sc_ds > 50 && !is_airborne_ball {
+                    (-0.25_f32, 0.58_f32)
+                } else if is_rim_finish {
+                    (0.08_f32, 0.0_f32)
+                } else {
+                    (0.0_f32, 0.0_f32)
+                }
+            }
+            OffensiveRole::MovementShooter | OffensiveRole::CornerSpacer => {
+                if ctx.is_three && contest < 0.35 {
+                    let role_open_boost = if ctx.my_role == OffensiveRole::MovementShooter {
+                        0.07_f32
+                    } else if is_corner_three {
+                        0.08_f32
+                    } else {
+                        0.04_f32
+                    };
+                    let z_boost = (zone_three_w * 0.24).clamp(0.0, 0.12);
+                    (role_open_boost + z_boost, 0.0_f32)
+                } else {
+                    (0.0_f32, 0.0_f32)
+                }
+            }
+            OffensiveRole::PopStretchBig => {
+                if ctx.is_three && contest < 0.35 {
+                    (0.06_f32 + (zone_three_w * 0.16).clamp(0.0, 0.08), 0.0_f32)
+                } else {
+                    (0.0_f32, 0.0_f32)
+                }
+            }
+            OffensiveRole::PrimaryInitiator
+            | OffensiveRole::SecondaryCreator
+            | OffensiveRole::HighPostHub => {
+                if ctx.is_three && contest < 0.30 {
+                    ((zone_three_w * 0.12).clamp(0.0, 0.06), 0.0_f32)
+                } else {
+                    (0.0_f32, 0.0_f32)
+                }
+            }
+        };
+        // 重度干扰三分抑制：非压哨（sc_ds > 50）且 c_geom >= 0.35 的三分强投施加出手纪律惩罚
+        let heavy_contest_three_pen =
+            if ctx.is_three && ctx.sc_ds > 50 && !is_airborne_ball && contest >= 0.35 {
+                ((contest - 0.35) * 0.55 + 0.16).min(0.46)
+            } else {
+                0.0_f32
+            };
         let shoot_risk = contest * if is_rim_finish { 0.16 } else { 0.30 }
             + wall_contested_shoot_cost
             + closeout_shoot_pen
             + clock_option_cost
+            + role_shoot_risk
+            + heavy_contest_three_pen
             + if ctx.dist_rim > self.geom.three_arc_radius_m + 0.96 {
                 0.28
             } else {
@@ -323,6 +392,7 @@ impl SimulationEngine {
             target_slot: ctx.corridor.nearest_def_slot,
             target_xy: [ctx.rim_xy.0, ctx.rim_xy.1],
             expected_value: ev
+                + role_shoot_ev
                 + under_adapt
                 + rhythm
                 + ctx.urgency * 0.65
@@ -544,12 +614,59 @@ impl SimulationEngine {
         } else {
             0.0
         };
-        let drive_risk = p_tov * 1.25 + contain_pen + wall_cost;
+        // 底角陷阱逃逸：被逼近底角边底线时惩罚继续往边底线运球，转而向翼侧/中路回撤脱困
+        let in_corner_trap = !ctx.my_in_backcourt && is_in_corner_trap(&self.geom, ctx.my_xy);
+        let mut corner_escape_ev = 0.0_f32;
+        let mut corner_trap_risk = 0.0_f32;
+        if in_corner_trap {
+            let moving_deeper_corner = libm::fabs(drive_tx) > libm::fabs(ctx.my_xy[0]) - 0.35
+                && libm::fabs(drive_ty) > libm::fabs(ctx.my_xy[1]) - 0.35;
+            if moving_deeper_corner || ctx.corridor.nearest_def_d < 2.1 {
+                let y_sign = if ctx.my_xy[1] >= 0.0 { 1.0 } else { -1.0 };
+                let (esc_x, esc_y) = ctx.nav_bounds.clamp(
+                    ctx.rim_xy.0 - ctx.attack_dir * 4.6,
+                    y_sign * (self.geom.half_width_m - 3.6).max(2.6),
+                );
+                drive_tx = esc_x;
+                drive_ty = esc_y;
+                corner_escape_ev = 0.14_f32;
+                if ctx.corridor.close_def_count >= 2 {
+                    corner_trap_risk = 0.22_f32;
+                }
+            } else {
+                corner_trap_risk = 0.26_f32;
+            }
+        }
+        // 角色突破倾向偏置：RollBig 抑制外线单打；射手面对护框重兵抑制硬突；核心持球点适度强化发起
+        let (role_drive_ev, role_drive_risk) = match ctx.my_role {
+            OffensiveRole::RollBig if !ctx.my_in_backcourt && ctx.dist_rim > 5.5 => {
+                (-0.14_f32, 0.36_f32)
+            }
+            OffensiveRole::MovementShooter
+                if !ctx.my_in_backcourt
+                    && ctx.corridor.paint_rim_protectors >= 1
+                    && ctx.closeout_blowby < 0.30 =>
+            {
+                (0.0_f32, 0.14_f32)
+            }
+            OffensiveRole::CornerSpacer
+                if !ctx.my_in_backcourt
+                    && ctx.corridor.paint_rim_protectors >= 1
+                    && ctx.closeout_blowby < 0.30 =>
+            {
+                (0.0_f32, 0.18_f32)
+            }
+            OffensiveRole::PrimaryInitiator => (0.05_f32, 0.0_f32),
+            OffensiveRole::SecondaryCreator => (0.04_f32, 0.0_f32),
+            _ => (0.0_f32, 0.0_f32),
+        };
+        let drive_risk =
+            p_tov * 1.25 + contain_pen + wall_cost + role_drive_risk + corner_trap_risk;
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
             target_xy: [drive_tx, drive_ty],
-            expected_value: drive_ev + ctx.urgency * 0.20,
+            expected_value: drive_ev + role_drive_ev + corner_escape_ev + ctx.urgency * 0.20,
             spacing_value: 0.06,
             coach_alignment: coach.paint_attack_bias * 0.08 + coach.star_usage_bias * 0.05,
             risk_cost: drive_risk,
@@ -751,12 +868,70 @@ impl SimulationEngine {
             } else {
                 0.0
             };
+            let target_role = coach.slot_roles[t_pos];
+            let role_pass_bonus = match ctx.my_role {
+                // RollBig 外线持球优先手递手/回传主控、射手或高位轴心
+                OffensiveRole::RollBig if !ctx.my_in_backcourt && ctx.dist_rim > 5.5 => {
+                    if matches!(
+                        target_role,
+                        OffensiveRole::PrimaryInitiator
+                            | OffensiveRole::MovementShooter
+                            | OffensiveRole::HighPostHub
+                    ) || t_pos == usize::from(coach.preferred_handler_slot)
+                    {
+                        0.18_f32
+                    } else {
+                        0.06_f32
+                    }
+                }
+                // HighPostHub 在高位/肘区显著强化对移动射手切出与空切队友的发牌
+                OffensiveRole::HighPostHub
+                    if !ctx.my_in_backcourt && (3.0..=7.2).contains(&ctx.dist_rim) =>
+                {
+                    if (target_role == OffensiveRole::MovementShooter && t_open > 0.18)
+                        || t_vel_to_rim > 1.2
+                        || epv_roll_or_cut_finish >= 0.95
+                    {
+                        0.16_f32
+                    } else if target_role == OffensiveRole::CornerSpacer && t_open > 0.28 {
+                        0.08_f32
+                    } else {
+                        0.0
+                    }
+                }
+                // 主控/副攻强化向空位三分射手的突分
+                OffensiveRole::PrimaryInitiator | OffensiveRole::SecondaryCreator
+                    if t_is_three
+                        && t_open > 0.25
+                        && matches!(
+                            target_role,
+                            OffensiveRole::MovementShooter
+                                | OffensiveRole::CornerSpacer
+                                | OffensiveRole::PopStretchBig
+                        ) =>
+                {
+                    0.08_f32
+                }
+                _ => 0.0,
+            };
+            // 底角陷阱安全出球奖励：持球人被逼底角时优先出球给非同底角的接应队友
+            let corner_outlet_bonus = if !ctx.my_in_backcourt
+                && is_in_corner_trap(&self.geom, ctx.my_xy)
+                && !is_in_corner_trap(&self.geom, lead_xy)
+                && min_lane_def > 1.15
+            {
+                0.22_f32
+            } else {
+                0.0
+            };
             let escape_bonus = if ctx.corridor.close_def_count >= 2 {
                 0.22
             } else {
                 0.0
             } + advance_pass_bonus
                 + reversal_adv_bonus
+                + role_pass_bonus
+                + corner_outlet_bonus
                 + mem.double_team_freq_ema * 0.06;
             let staleness_pen = (f32::from(ts.staleness_ticks) * 0.03).min(0.30);
             let cand = Affordance {
@@ -815,7 +990,15 @@ impl SimulationEngine {
                 kind: IntentKind::PostUp,
                 target_slot: ctx.corridor.nearest_def_slot,
                 target_xy: post_xy,
-                expected_value: 0.90 + h_adv * 0.50 + s_adv * 0.40 + switch_punish,
+                expected_value: 0.90
+                    + h_adv * 0.50
+                    + s_adv * 0.40
+                    + switch_punish
+                    + if coach.play_concept == PlayConcept::PostIso {
+                        0.12
+                    } else {
+                        0.0
+                    },
                 spacing_value: 0.05,
                 coach_alignment: coach.paint_attack_bias * 0.12,
                 risk_cost: 0.13 + f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.22,
@@ -875,9 +1058,17 @@ impl SimulationEngine {
                 };
                 let approach_bonus = (approach_v / 4.0).clamp(0.0, 1.0) * 0.22
                     + ((5.0 - td).max(0.0) as f32 / 5.0) * 0.12;
-                let s_score =
-                    t_str * 0.35 + ((t_h - 190.0) / 30.0).clamp(0.0, 0.45) + approach_bonus
-                        - (td as f32 * 0.04);
+                let t_role = coach.slot_roles[t_pos];
+                let role_scr_bonus = match t_role {
+                    OffensiveRole::RollBig | OffensiveRole::PopStretchBig => 0.14_f32,
+                    OffensiveRole::HighPostHub => 0.10_f32,
+                    _ => 0.0_f32,
+                };
+                let s_score = t_str * 0.35
+                    + ((t_h - 190.0) / 30.0).clamp(0.0, 0.45)
+                    + approach_bonus
+                    + role_scr_bonus
+                    - (td as f32 * 0.04);
                 if best_screener.is_none_or(|b| s_score > b.2) {
                     best_screener = Some((t_slot as u8, s_pos, s_score));
                 }
@@ -896,11 +1087,19 @@ impl SimulationEngine {
                 match coach.play_concept {
                     PlayConcept::HornsAction => (0.16_f32, 0.08_f32),
                     PlayConcept::HighPnrSpread => (0.13_f32, 0.07_f32),
+                    PlayConcept::SplitAction => (0.09_f32, 0.06_f32),
                     PlayConcept::FourOutOneIn => (0.06_f32, 0.04_f32),
+                    PlayConcept::PostIso => (0.03_f32, 0.02_f32),
                     PlayConcept::FiveOutMotion => (0.02_f32, 0.02_f32),
                 }
             } else {
                 (0.0_f32, 0.0_f32)
+            };
+            let (role_call_ev, role_call_risk) = match ctx.my_role {
+                OffensiveRole::PrimaryInitiator => (0.06_f32, 0.0_f32),
+                OffensiveRole::SecondaryCreator => (0.04_f32, 0.0_f32),
+                OffensiveRole::RollBig | OffensiveRole::CornerSpacer => (0.0_f32, 0.24_f32),
+                _ => (0.0_f32, 0.0_f32),
             };
             out.push(Affordance {
                 kind: IntentKind::CallScreen,
@@ -916,10 +1115,12 @@ impl SimulationEngine {
                     + pressure_need * 0.13
                     + s_score.clamp(0.0, 0.9) * 0.10
                     + ctx.no_adv_against_wall * 0.30
-                    + concept_screen_ev,
+                    + concept_screen_ev
+                    + role_call_ev,
                 spacing_value: 0.04,
                 coach_alignment: coach.screen_bias * 0.08 + concept_screen_align,
                 risk_cost: 0.06
+                    + role_call_risk
                     + screen_wait_cost
                     + ctx.bc_urgency * 0.90
                     + (ctx.adv.clock_urgency - 0.35).max(0.0) * 0.55,
@@ -949,7 +1150,8 @@ impl SimulationEngine {
                 PlayConcept::HighPnrSpread | PlayConcept::HornsAction => {
                     (ctx.my_xy[1] * 0.35).clamp(-1.6, 1.6)
                 }
-                PlayConcept::FiveOutMotion | PlayConcept::FourOutOneIn => {
+                PlayConcept::SplitAction => (ctx.my_xy[1] * 0.55).clamp(-2.8, 2.8),
+                PlayConcept::FiveOutMotion | PlayConcept::FourOutOneIn | PlayConcept::PostIso => {
                     (ctx.my_xy[1] * 0.65).clamp(-3.2, 3.2)
                 }
             };

@@ -374,7 +374,7 @@ impl V2TailEvidence {
         let rem = reader.remaining();
         if rem > 0 && rem < 4 {
             if let Some(bytes) = reader.peek_bytes(rem) {
-                const KNOWN: [&[u8; 4]; 10] = [
+                const KNOWN: [&[u8; 4]; 13] = [
                     TRANSITION_STATE_TAG,
                     SHOT_LIFECYCLE_TAG,
                     SHOT_LIFECYCLE_V2_TAG,
@@ -385,6 +385,9 @@ impl V2TailEvidence {
                     DRIBBLE_CYCLE_TAG,
                     INTENT_STATE_V1_TAG,
                     INTENT_STATE_TAG,
+                    crate::engine::l3_cognition::harness::PLAYER_HARNESS_TAG,
+                    crate::engine::l3_cognition::harness::COACH_INTENT_TAG,
+                    crate::engine::l3_cognition::harness::PLAY_LEDGER_TAG,
                 ];
                 if KNOWN.iter().any(|tag| &tag[..rem] == bytes) {
                     self.matched_partial_known_tag_prefix = true;
@@ -1895,6 +1898,12 @@ pub struct EngineCheckpointSnapshotV2 {
     /// Emergence v2 L3 球员认知外壳快照（可选 `PLH1` TLV 尾部，向下兼容旧快照）。
     #[serde(skip, default)]
     pub player_harnesses: Option<[crate::engine::l3_cognition::PlayerHarness; 10]>,
+    /// L4 教练战术意图与 5 人角色分配快照（可选 `COI1` TLV 尾部，向下兼容旧快照）。
+    #[serde(skip, default)]
+    pub coach_intents: Option<[crate::engine::CoachIntent; 2]>,
+    /// L4 动态战术池效率账本快照（可选 `PEL1` TLV 尾部，向下兼容旧快照）。
+    #[serde(skip, default)]
+    pub play_ledgers: Option<[crate::engine::PlayEfficiencyLedger; 2]>,
 }
 
 // Guard 1 (Plan A): EngineCheckpointSnapshotV2 does NOT implement public CanonicalLeBytes.
@@ -1912,6 +1921,12 @@ impl EngineCheckpointSnapshotV2 {
         }
         if let Some(harnesses) = &self.player_harnesses {
             crate::engine::l3_cognition::harness::write_plh1_tlv(harnesses, out);
+        }
+        if let Some(coaches) = &self.coach_intents {
+            crate::engine::l3_cognition::harness::write_coi1_tlv(coaches, out);
+        }
+        if let Some(ledgers) = &self.play_ledgers {
+            crate::engine::l3_cognition::harness::write_pel1_tlv(ledgers, out);
         }
         Ok(())
     }
@@ -1936,6 +1951,12 @@ impl EngineCheckpointSnapshotV2 {
         }
         if let Some(harnesses) = &self.player_harnesses {
             crate::engine::l3_cognition::harness::write_plh1_tlv(harnesses, &mut out);
+        }
+        if let Some(coaches) = &self.coach_intents {
+            crate::engine::l3_cognition::harness::write_coi1_tlv(coaches, &mut out);
+        }
+        if let Some(ledgers) = &self.play_ledgers {
+            crate::engine::l3_cognition::harness::write_pel1_tlv(ledgers, &mut out);
         }
         out
     }
@@ -1990,6 +2011,26 @@ impl EngineCheckpointSnapshotV2 {
                 }
                 Err(e) => return Err((e, ev)),
             };
+        let coach_intents =
+            match crate::engine::l3_cognition::harness::read_coi1_tlv_opt(&mut reader) {
+                Ok(c) => {
+                    if c.is_some() {
+                        ev.matched_any_v2_tag = true;
+                    }
+                    c
+                }
+                Err(e) => return Err((e, ev)),
+            };
+        let play_ledgers =
+            match crate::engine::l3_cognition::harness::read_pel1_tlv_opt(&mut reader) {
+                Ok(l) => {
+                    if l.is_some() {
+                        ev.matched_any_v2_tag = true;
+                    }
+                    l
+                }
+                Err(e) => return Err((e, ev)),
+            };
         ev.record_partial_known_tag_prefix(&reader);
         if let Err(e) = reader.ensure_eof() {
             return Err((e, ev));
@@ -2004,6 +2045,8 @@ impl EngineCheckpointSnapshotV2 {
             current_tick_events,
             intent,
             player_harnesses,
+            coach_intents,
+            play_ledgers,
         })
     }
 
@@ -2043,6 +2086,8 @@ impl EngineCheckpointSnapshotV2 {
                         current_tick_events: legacy.current_tick_events,
                         intent: None,
                         player_harnesses: None,
+                        coach_intents: None,
+                        play_ledgers: None,
                     }),
                     Err(_) => Err(v2_err),
                 }

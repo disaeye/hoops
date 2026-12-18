@@ -33,40 +33,115 @@ impl DefensePlaybooks {
     }
 }
 
+/// 赛前/阵容级 5 人进攻角色枚举（0-alloc, `Copy`）。
+///
+/// 教练在赛前、换人与回合建立前按己方阵容属性、倾向与徽章分配角色；
+/// 场上球员仍通过物理 EPV + 角色倾向偏置自主 Read & React，绝不退回硬编码脚本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum OffensiveRole {
+    /// 主控发起点
+    PrimaryInitiator = 0,
+    /// 二号持球/副攻点
+    SecondaryCreator = 1,
+    /// 借掩护/外线移动射手
+    MovementShooter = 2,
+    /// 底角/弱侧定点牵制射手
+    #[default]
+    CornerSpacer = 3,
+    /// 顺下掩护/吃饼内线
+    RollBig = 4,
+    /// 外弹空间型内线
+    PopStretchBig = 5,
+    /// 高位肘区发牌/策应轴心
+    HighPostHub = 6,
+}
+
+impl OffensiveRole {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::PrimaryInitiator,
+            1 => Self::SecondaryCreator,
+            2 => Self::MovementShooter,
+            3 => Self::CornerSpacer,
+            4 => Self::RollBig,
+            5 => Self::PopStretchBig,
+            6 => Self::HighPostHub,
+            _ => Self::CornerSpacer,
+        }
+    }
+
+    #[inline]
+    pub fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::PrimaryInitiator),
+            1 => Ok(Self::SecondaryCreator),
+            2 => Ok(Self::MovementShooter),
+            3 => Ok(Self::CornerSpacer),
+            4 => Ok(Self::RollBig),
+            5 => Ok(Self::PopStretchBig),
+            6 => Ok(Self::HighPostHub),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "OffensiveRole",
+                value: u32::from(v),
+            }),
+        }
+    }
+}
+
 /// L4 教练发给己方的共享进攻概念先验（0-alloc, `Copy`）。
 ///
 /// 用于引导半场结构性落位与弧顶发起触发语法（随后自然流入 Read & React），
 /// 绝不作为硬编码逐拍脚本或固定拍数状态机。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum PlayConcept {
     /// 5-Out 动态空间：五人拉开三分线外，重传切、突分与外线牵制
-    FiveOutMotion,
+    FiveOutMotion = 0,
     /// 高位挡拆拉开：持球人在弧顶发起高位挡拆，其余三人分占两底角与弱侧翼
     #[default]
-    HighPnrSpread,
+    HighPnrSpread = 1,
     /// 双高位牛角（Horns）：两名大个子落位两肘区，两射手占两底角，持球人在弧顶选侧挡拆发起
-    HornsAction,
+    HornsAction = 2,
     /// 4-Out 1-In：四外一内（弱侧扣篮位/低位轴心 + 外线四射手）
-    FourOutOneIn,
+    FourOutOneIn = 3,
+    /// 高位策应/分裂切出（Split Action / High Post Hub）：肘区轴心发牌配合无球掩护兜出
+    SplitAction = 4,
+    /// 低位单打/错位惩罚（Post Iso）：低位要位惩罚换防错位与内线强吃
+    PostIso = 5,
 }
 
 impl PlayConcept {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::FiveOutMotion,
+        Self::HighPnrSpread,
+        Self::HornsAction,
+        Self::FourOutOneIn,
+        Self::SplitAction,
+        Self::PostIso,
+    ];
+
     #[inline]
     pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::FiveOutMotion => 0,
-            Self::HighPnrSpread => 1,
-            Self::HornsAction => 2,
-            Self::FourOutOneIn => 3,
-        }
+        self as u8
     }
 
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::FiveOutMotion,
+            1 => Self::HighPnrSpread,
             2 => Self::HornsAction,
             3 => Self::FourOutOneIn,
+            4 => Self::SplitAction,
+            5 => Self::PostIso,
             _ => Self::HighPnrSpread,
         }
     }
@@ -78,12 +153,53 @@ impl PlayConcept {
             1 => Ok(Self::HighPnrSpread),
             2 => Ok(Self::HornsAction),
             3 => Ok(Self::FourOutOneIn),
+            4 => Ok(Self::SplitAction),
+            5 => Ok(Self::PostIso),
             _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
                 field: "PlayConcept",
                 value: u32::from(v),
             }),
         }
     }
+}
+
+/// 单支球队的本场战术效率账本（0-alloc, `Copy`，纳入 `HSC3` 检查点序列化）。
+///
+/// 追踪 6 种 `PlayConcept` 的回合使用次数与累计得分、连发计数与暂停后 ATO 标记，
+/// 供 L4 教练在回合级动态战术调度中进行贝叶斯 PPP 反馈与防连发衰减。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayEfficiencyLedger {
+    pub attempts: [u16; PlayConcept::COUNT],
+    pub points: [u16; PlayConcept::COUNT],
+    pub last_concept: PlayConcept,
+    pub consecutive_same: u8,
+    pub last_possession_id: u32,
+    pub last_possession_score: u16,
+    pub ato_pending: bool,
+}
+
+impl Default for PlayEfficiencyLedger {
+    fn default() -> Self {
+        Self {
+            attempts: [0; PlayConcept::COUNT],
+            points: [0; PlayConcept::COUNT],
+            last_concept: PlayConcept::HighPnrSpread,
+            consecutive_same: 0,
+            last_possession_id: u32::MAX,
+            last_possession_score: 0,
+            ato_pending: false,
+        }
+    }
+}
+
+/// 纯确定性 `splitmix64` 哈希采样器（返回 `[0.0, 1.0)`，不扰动物理/投篮 Philox RNG 流）。
+#[inline]
+pub(in crate::engine) fn splitmix64_unit(mut x: u64) -> f64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let z = x ^ (x >> 31);
+    ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
 /// L4 教练发给**己方球员**的共享战术意图先验（0-alloc, `Copy`）。
@@ -95,6 +211,8 @@ pub struct CoachIntent {
     // --- 进攻共享原则 ---
     /// 共享进攻起手与结构空间概念先验
     pub play_concept: PlayConcept,
+    /// 赛前/阵容级 5 人进攻角色分配（0-alloc `Copy`）
+    pub slot_roles: [OffensiveRole; 5],
     /// 外线空间拉开倾向 `[0.0, 1.0]`（越高越倾向 4-out / 5-out 拉开三分线）
     pub spacing_bias: f32,
     /// 掩护/挡拆倾向 `[0.0, 1.0]`（越高越鼓励内线主动上前设障、持球人呼唤掩护）
@@ -127,6 +245,13 @@ impl Default for CoachIntent {
     fn default() -> Self {
         Self {
             play_concept: PlayConcept::HighPnrSpread,
+            slot_roles: [
+                OffensiveRole::PrimaryInitiator,
+                OffensiveRole::SecondaryCreator,
+                OffensiveRole::MovementShooter,
+                OffensiveRole::CornerSpacer,
+                OffensiveRole::RollBig,
+            ],
             spacing_bias: 0.65,
             screen_bias: 0.60,
             pace_bias: 0.55,
@@ -159,33 +284,544 @@ pub(in crate::engine) fn select_initial_play(
 }
 
 impl SimulationEngine {
-    /// 从己方球队配置、场上阵容与当前防守方案派生**己方** `CoachIntent`（严格只读己方数据）。
-    pub(in crate::engine) fn compute_own_coach_intent(&self, team_idx: usize) -> CoachIntent {
+    /// 纯只读己方球员徽章检查（0-alloc）。
+    fn player_has_badge(&self, snap: &CompiledPlayerSnapshot, needle: &str) -> bool {
+        snap.badge_indices.iter().any(|&idx| {
+            self.badges
+                .get(usize::from(idx))
+                .is_some_and(|b| b.badge_id == needle)
+        })
+    }
+
+    /// 赛前/阵容级 5 人进攻角色分配（严格只读己方球员属性/身高/倾向/徽章与 `primary_handlers`，0-alloc）。
+    pub fn assign_lineup_roles(&self, team_idx: usize, concept: PlayConcept) -> [OffensiveRole; 5] {
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        let tactics = &self.teams[team_idx].tactics;
+        let mut roles = [OffensiveRole::CornerSpacer; 5];
+        let mut assigned = [false; 5];
+
+        let mut active_slots = [0usize; 5];
+        let mut active_len = 0usize;
+        for (slot, &r) in lineup.iter().enumerate() {
+            if r != ROSTER_IDX_NONE {
+                active_slots[active_len] = slot;
+                active_len += 1;
+            }
+        }
+        if active_len == 0 {
+            return roles;
+        }
+        if active_len == 1 {
+            roles[active_slots[0]] = OffensiveRole::PrimaryInitiator;
+            return roles;
+        }
+
+        // 1. 识别前场内线大个（最多 2 人，3v3/2v2 最多 1 人；严格基于体型/力量/掩护/护框，不误判高大外线侧翼）
+        let max_bigs = if active_len >= 5 { 2 } else { 1 };
+        let mut big_candidates: [(usize, f64); 5] = [(0, -1.0); 5];
+        let mut big_cand_len = 0usize;
+        let mut fallback_big: Option<(usize, f64)> = None;
+
+        for &slot in &active_slots[..active_len] {
+            let r = lineup[slot];
+            let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+            let h = snap.physical.height_cm;
+            let w = snap.physical.weight_kg;
+            let str_v = f64::from(snap.attributes[AttrIdx::Strength]);
+            let scr_v = f64::from(snap.attributes[AttrIdx::ScreenSetting]);
+            let int_v = f64::from(snap.attributes[AttrIdx::InteriorDefense]);
+            let roll_t = snap.tendencies.pnr_roll_vs_pop;
+
+            let h_term = ((h - 194.0) / 24.0).clamp(0.0, 1.2);
+            let w_term = ((w - 92.0) / 26.0).clamp(0.0, 1.2);
+            let frontcourt_score = h_term * 0.28
+                + w_term * 0.24
+                + (scr_v / 99.0) * 0.24
+                + (str_v / 99.0) * 0.14
+                + (int_v / 99.0) * 0.10;
+
+            if fallback_big.is_none_or(|(_, bs)| frontcourt_score > bs) {
+                fallback_big = Some((slot, frontcourt_score));
+            }
+            let qualifies_big = (h >= 203.0 && (scr_v >= 72.0 || w >= 102.0 || roll_t >= 0.65))
+                || (w >= 102.0 && scr_v >= 80.0 && str_v >= 82.0);
+            if qualifies_big {
+                big_candidates[big_cand_len] = (slot, frontcourt_score);
+                big_cand_len += 1;
+            }
+        }
+        // 简单定长降序排序（0-alloc）
+        for i in 0..big_cand_len {
+            let mut best = i;
+            for j in (i + 1)..big_cand_len {
+                if big_candidates[j].1 > big_candidates[best].1 {
+                    best = j;
+                }
+            }
+            big_candidates.swap(i, best);
+        }
+        if big_cand_len == 0 && active_len >= 4 {
+            if let Some(fb) = fallback_big {
+                big_candidates[0] = fb;
+                big_cand_len = 1;
+            }
+        }
+
+        let pick_bigs = big_cand_len.min(max_bigs);
+        for &(slot, _) in &big_candidates[..pick_bigs] {
+            let r = lineup[slot];
+            let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+            let tp = snap.attributes[AttrIdx::ThreePoint];
+            let pv = snap.attributes[AttrIdx::PassVision];
+            let pa = snap.attributes[AttrIdx::PassAccuracy];
+            let roll_t = snap.tendencies.pnr_roll_vs_pop;
+            let pass_t = snap.tendencies.pass_vs_shoot;
+            let z34 = snap.tendencies.zone_weights[3] + snap.tendencies.zone_weights[4];
+            let has_dimer = self.player_has_badge(snap, "b04_dimer");
+
+            let is_hub = (pv >= 84 && pa >= 80)
+                || (pv >= 80 && pass_t >= 0.65)
+                || (has_dimer && pv >= 80)
+                || (matches!(concept, PlayConcept::SplitAction | PlayConcept::HornsAction)
+                    && pv >= 82
+                    && pa >= 80
+                    && tp < 82);
+            let is_pop = tp >= 76 && (roll_t <= 0.48 || z34 >= 0.34);
+
+            roles[slot] = if is_hub {
+                OffensiveRole::HighPostHub
+            } else if is_pop {
+                OffensiveRole::PopStretchBig
+            } else {
+                OffensiveRole::RollBig
+            };
+            assigned[slot] = true;
+        }
+
+        // 2. 从剩余活跃槽位结合 primary_handlers / ball_handle / pass_vision 选定 PrimaryInitiator
+        let mut best_init: Option<(usize, f64)> = None;
+        for &slot in &active_slots[..active_len] {
+            if assigned[slot] {
+                continue;
+            }
+            let r = lineup[slot];
+            let rank = usize::from(r) % 15;
+            let snap = &self.teams[team_idx].players[rank];
+            let bh = f64::from(snap.attributes[AttrIdx::BallHandle]);
+            let pv = f64::from(snap.attributes[AttrIdx::PassVision]);
+            let pa = f64::from(snap.attributes[AttrIdx::PassAccuracy]);
+            let tp = f64::from(snap.attributes[AttrIdx::ThreePoint]);
+            let handler_bonus = tactics
+                .primary_handlers
+                .as_slice()
+                .iter()
+                .position(|&h| usize::from(h) == rank)
+                .map_or(0.0, |pos| (26.0 - (pos as f64) * 5.0).max(12.0));
+            let score = bh * 0.40 + pv * 0.30 + pa * 0.20 + tp * 0.10 + handler_bonus;
+            if best_init.is_none_or(|(_, bs)| score > bs) {
+                best_init = Some((slot, score));
+            }
+        }
+        if let Some((init_slot, _)) = best_init {
+            roles[init_slot] = OffensiveRole::PrimaryInitiator;
+            assigned[init_slot] = true;
+        } else {
+            // 极端 2v2 全内线场景回退：让最高持球/传球能力的活跃槽位担任发起点
+            let fallback_slot = active_slots[0];
+            roles[fallback_slot] = OffensiveRole::PrimaryInitiator;
+            assigned[fallback_slot] = true;
+        }
+
+        // 3. 剩余外线按 three_pt + zone_weights[3..=4] + drive_vs_pullup + badges 分配 MovementShooter / SecondaryCreator / CornerSpacer
+        let mut best_shooter: Option<(usize, f64)> = None;
+        for &slot in &active_slots[..active_len] {
+            if assigned[slot] {
+                continue;
+            }
+            let r = lineup[slot];
+            let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+            let tp = f64::from(snap.attributes[AttrIdx::ThreePoint]);
+            if tp < 74.0 {
+                continue;
+            }
+            let cs = f64::from(snap.attributes[AttrIdx::CatchAndShoot]);
+            let obm = f64::from(snap.attributes[AttrIdx::OffBallMovement]);
+            let z34 = snap.tendencies.zone_weights[3] + snap.tendencies.zone_weights[4];
+            let pullup_pref = 1.0 - snap.tendencies.drive_vs_pullup;
+            let badge_bonus = if self.player_has_badge(snap, "b01_catch_shoot") {
+                6.0
+            } else {
+                0.0
+            } + if self.player_has_badge(snap, "b02_corner_specialist") {
+                4.0
+            } else {
+                0.0
+            };
+            let score =
+                tp * 0.42 + cs * 0.24 + obm * 0.14 + z34 * 35.0 + pullup_pref * 18.0 + badge_bonus;
+            if best_shooter.is_none_or(|(_, bs)| score > bs) {
+                best_shooter = Some((slot, score));
+            }
+        }
+        if let Some((sh_slot, _)) = best_shooter {
+            roles[sh_slot] = OffensiveRole::MovementShooter;
+            assigned[sh_slot] = true;
+        }
+
+        let mut best_creator: Option<(usize, f64)> = None;
+        for &slot in &active_slots[..active_len] {
+            if assigned[slot] {
+                continue;
+            }
+            let r = lineup[slot];
+            let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+            let bh = f64::from(snap.attributes[AttrIdx::BallHandle]);
+            let drive_t = snap.tendencies.drive_vs_pullup;
+            if bh < 72.0 && drive_t < 0.50 {
+                continue;
+            }
+            let lay = f64::from(snap.attributes[AttrIdx::Layup]);
+            let pv = f64::from(snap.attributes[AttrIdx::PassVision]);
+            let ods = f64::from(snap.attributes[AttrIdx::OffDribbleShot]);
+            let score = bh * 0.35 + drive_t * 36.0 + lay * 0.22 + pv * 0.18 + ods * 0.15;
+            if best_creator.is_none_or(|(_, bs)| score > bs) {
+                best_creator = Some((slot, score));
+            }
+        }
+        if let Some((cr_slot, _)) = best_creator {
+            roles[cr_slot] = OffensiveRole::SecondaryCreator;
+            assigned[cr_slot] = true;
+        }
+
+        for &slot in &active_slots[..active_len] {
+            if !assigned[slot] {
+                roles[slot] = OffensiveRole::CornerSpacer;
+                assigned[slot] = true;
+            }
+        }
+        roles
+    }
+
+    /// 严格基于公开 `WorldBelief` 汇总出的己方 `GameMemory` 与公开观测侧车，推断对手防守挡拆习惯（绝不偷读对手私有意图或防守计划）。
+    pub(in crate::engine) fn observed_opponent_coverage_for_offense(
+        &self,
+        team_idx: usize,
+    ) -> Option<PnrCoverageKind> {
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        let mut max_under = 0.0_f32;
+        let mut max_switch = 0.0_f32;
+        let mut max_double = 0.0_f32;
+        for (pos, &r) in lineup.iter().enumerate() {
+            if r == ROSTER_IDX_NONE {
+                continue;
+            }
+            let mem = &self.player_harnesses[team_idx * 5 + pos].memory;
+            max_under = max_under.max(mem.opp_pnr_under_ema);
+            max_switch = max_switch.max(mem.opp_pnr_switch_ema);
+            max_double = max_double.max(mem.double_team_freq_ema);
+        }
+        if max_double >= 0.28 {
+            return Some(PnrCoverageKind::Blitz);
+        }
+        if max_switch >= 0.34 && max_switch >= max_under {
+            return Some(PnrCoverageKind::Switch);
+        }
+        if max_under >= 0.34 {
+            return Some(PnrCoverageKind::Drop);
+        }
+        match self.intent.observed_coverage[team_idx] {
+            1 => Some(PnrCoverageKind::Drop),
+            2 => Some(PnrCoverageKind::Switch),
+            3 => Some(PnrCoverageKind::Blitz),
+            4 => Some(PnrCoverageKind::Ice),
+            5 => Some(PnrCoverageKind::HighShowAndRecover),
+            _ => None,
+        }
+    }
+
+    /// 计算己方 6 种 `PlayConcept` 的动态调度权重（0-alloc、严格只读己方配置/阵容/公开观测与本场效率账本）。
+    pub fn compute_dynamic_play_weights(
+        &self,
+        team_idx: usize,
+        is_ato: bool,
+    ) -> [f64; PlayConcept::COUNT] {
         let tactics = &self.teams[team_idx].tactics;
         let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        let ledger = &self.play_ledgers[team_idx];
 
-        // 统计己方场上外线射手、内线高度与空间能力（严格只读己方数据，0-alloc）
-        let mut three_sum = 0.0_f64;
-        let mut active_count = 0.0_f64;
         let mut shooters_count = 0u8;
         let mut bigs_count = 0u8;
+        let mut hub_count = 0u8;
+        let mut post_big_count = 0u8;
         let mut min_three = 99u8;
         for &r in &lineup {
             if r != ROSTER_IDX_NONE {
                 let snap = &self.teams[team_idx].players[usize::from(r) % 15];
                 let tp = snap.attributes[AttrIdx::ThreePoint];
                 let st = snap.attributes[AttrIdx::Strength];
-                three_sum += f64::from(tp);
-                active_count += 1.0;
+                let pv = snap.attributes[AttrIdx::PassVision];
+                let pc = snap.attributes[AttrIdx::PostControl];
                 if tp >= 72 {
                     shooters_count += 1;
                 }
-                if snap.physical.height_cm >= 203.0 || st >= 76 {
+                if snap.physical.height_cm >= 203.0
+                    || (snap.physical.weight_kg >= 102.0 && st >= 82)
+                {
                     bigs_count += 1;
+                    if pv >= 84 {
+                        hub_count += 1;
+                    }
+                    if pc >= 74 {
+                        post_big_count += 1;
+                    }
                 }
                 if tp < min_three {
                     min_three = tp;
                 }
+            }
+        }
+
+        // 修复 default_spacing 0..=100 标度：>=78 偏向五外，<=55 偏向四外一内/低位
+        let spacing_01 = (f64::from(tactics.default_spacing) / 100.0).clamp(0.0, 1.0);
+        let mut weights = [0.0_f64; PlayConcept::COUNT];
+        // 阵容属性与 default_spacing 先验
+        weights[PlayConcept::FiveOutMotion.as_u8() as usize] =
+            if min_three >= 68 && shooters_count >= 4 {
+                0.35
+            } else {
+                0.12
+            } + if tactics.default_spacing >= 78 {
+                0.25
+            } else {
+                spacing_01 * 0.10
+            };
+        weights[PlayConcept::HighPnrSpread.as_u8() as usize] =
+            0.30 + if bigs_count >= 1 && shooters_count >= 3 {
+                0.20
+            } else {
+                0.06
+            } + if (56..=82).contains(&tactics.default_spacing) {
+                0.12
+            } else {
+                0.04
+            };
+        weights[PlayConcept::HornsAction.as_u8() as usize] =
+            if bigs_count >= 2 { 0.32 } else { 0.14 };
+        weights[PlayConcept::FourOutOneIn.as_u8() as usize] = if min_three < 65 && bigs_count >= 1 {
+            0.36
+        } else {
+            0.10
+        } + if tactics.default_spacing <= 55 {
+            0.28
+        } else {
+            (1.0 - spacing_01) * 0.10
+        };
+        weights[PlayConcept::SplitAction.as_u8() as usize] =
+            if hub_count >= 1 && shooters_count >= 3 {
+                0.34
+            } else {
+                0.12
+            } + if tactics.default_spacing >= 76 {
+                0.08
+            } else {
+                0.0
+            };
+        weights[PlayConcept::PostIso.as_u8() as usize] =
+            if post_big_count >= 1 { 0.22 } else { 0.08 }
+                + if tactics.default_spacing <= 68 {
+                    0.12
+                } else {
+                    0.0
+                };
+
+        // 叠加球队配置的 play_weights（8 套 playbooks/*.toml 均有明确语义映射）
+        if !tactics.play_weights.is_empty() {
+            for w in &mut weights {
+                *w *= 0.35;
+            }
+            for (play_id, weight) in &tactics.play_weights {
+                if *weight <= 0.0 {
+                    continue;
+                }
+                let w = (*weight).min(1.0);
+                let bytes = play_id.as_bytes();
+                let contains_ci = |needle: &[u8]| -> bool {
+                    bytes.len() >= needle.len()
+                        && bytes.windows(needle.len()).any(|win| {
+                            win.iter()
+                                .zip(needle.iter())
+                                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                        })
+                };
+                if contains_ci(b"split") || contains_ci(b"high_post") || contains_ci(b"hub") {
+                    weights[PlayConcept::SplitAction.as_u8() as usize] += w * 1.10;
+                } else if contains_ci(b"post_iso") || contains_ci(b"iso") {
+                    weights[PlayConcept::PostIso.as_u8() as usize] += w * 1.10;
+                } else if contains_ci(b"horns") {
+                    weights[PlayConcept::HornsAction.as_u8() as usize] += w * 1.10;
+                } else if contains_ci(b"five_out") || contains_ci(b"5out") || contains_ci(b"motion")
+                {
+                    weights[PlayConcept::FiveOutMotion.as_u8() as usize] += w * 1.10;
+                } else if contains_ci(b"ato_") {
+                    weights[PlayConcept::FiveOutMotion.as_u8() as usize] += w * 0.60;
+                    weights[PlayConcept::HornsAction.as_u8() as usize] += w * 0.50;
+                } else if contains_ci(b"4out") || contains_ci(b"dunker") || contains_ci(b"post") {
+                    weights[PlayConcept::FourOutOneIn.as_u8() as usize] += w * 1.10;
+                } else if contains_ci(b"spain")
+                    || contains_ci(b"pnr")
+                    || contains_ci(b"spread")
+                    || contains_ci(b"pick")
+                {
+                    weights[PlayConcept::HighPnrSpread.as_u8() as usize] += w * 1.10;
+                }
+            }
+        }
+
+        // 1) 场景因子：ATO 暂停后与末节最后 3 分钟关键球
+        if is_ato {
+            weights[PlayConcept::HornsAction.as_u8() as usize] *= 1.45;
+            weights[PlayConcept::FiveOutMotion.as_u8() as usize] *= 1.35;
+            weights[PlayConcept::SplitAction.as_u8() as usize] *= 1.15;
+        }
+        let is_clutch = self.state.quarter >= 4 && self.state.game_clock_ds <= 1800;
+        if is_clutch {
+            weights[PlayConcept::HighPnrSpread.as_u8() as usize] *= 1.35;
+            weights[PlayConcept::FiveOutMotion.as_u8() as usize] *= 1.25;
+        }
+
+        // 2) 公开防守针对因子（仅读己方基于 WorldBelief 观测到的对手防守习惯）
+        if let Some(obs_cov) = self.observed_opponent_coverage_for_offense(team_idx) {
+            match obs_cov {
+                PnrCoverageKind::Drop => {
+                    weights[PlayConcept::HighPnrSpread.as_u8() as usize] *= 1.30;
+                    weights[PlayConcept::HornsAction.as_u8() as usize] *= 1.25;
+                    weights[PlayConcept::SplitAction.as_u8() as usize] *= 1.25;
+                }
+                PnrCoverageKind::Switch => {
+                    weights[PlayConcept::PostIso.as_u8() as usize] *= 1.45;
+                    weights[PlayConcept::SplitAction.as_u8() as usize] *= 1.25;
+                    weights[PlayConcept::FourOutOneIn.as_u8() as usize] *= 1.20;
+                }
+                PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover => {
+                    weights[PlayConcept::FiveOutMotion.as_u8() as usize] *= 1.35;
+                    weights[PlayConcept::HornsAction.as_u8() as usize] *= 1.30;
+                }
+                PnrCoverageKind::Ice => {
+                    weights[PlayConcept::HornsAction.as_u8() as usize] *= 1.20;
+                    weights[PlayConcept::FiveOutMotion.as_u8() as usize] *= 1.20;
+                }
+            }
+        }
+
+        // 3) 本场 PPP 效率反馈因子：贝叶斯平滑 (pts + 4.2) / (att + 4.0) 相对 1.05 映射至 [0.65, 1.35]
+        for (i, w) in weights.iter_mut().enumerate() {
+            let ppp = (f64::from(ledger.points[i]) + 4.2) / (f64::from(ledger.attempts[i]) + 4.0);
+            let eff_factor = (ppp / 1.05).clamp(0.65, 1.35);
+            *w *= eff_factor;
+        }
+
+        // 4) 防连发衰减因子：连续 1 次同战术 ×0.70，连续 >=2 次 ×0.42
+        if ledger.last_possession_id != u32::MAX {
+            let last_i = ledger.last_concept.as_u8() as usize;
+            if ledger.consecutive_same >= 2 {
+                weights[last_i] *= 0.42;
+            } else if ledger.consecutive_same >= 1 {
+                weights[last_i] *= 0.70;
+            }
+        }
+
+        weights
+    }
+
+    fn sample_play_concept_from_weights(
+        seed: u64,
+        team_idx: usize,
+        possession_id: u32,
+        weights: &[f64; PlayConcept::COUNT],
+    ) -> PlayConcept {
+        let mut total = 0.0_f64;
+        for &w in weights {
+            if w > 0.0 {
+                total += w;
+            }
+        }
+        if total <= 0.0 {
+            return PlayConcept::HighPnrSpread;
+        }
+        let hash_in = seed
+            ^ ((team_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95))
+            ^ (u64::from(possession_id).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let u = splitmix64_unit(hash_in) * total;
+        let mut acc = 0.0_f64;
+        for (i, &w) in weights.iter().enumerate() {
+            if w <= 0.0 {
+                continue;
+            }
+            acc += w;
+            if u < acc {
+                return PlayConcept::from_u8(i as u8);
+            }
+        }
+        PlayConcept::HighPnrSpread
+    }
+
+    /// 新进攻回合建立时结算上一回合得分效率并抽取本回合 `PlayConcept`（0-alloc）。
+    pub(in crate::engine) fn advance_play_pool_for_possession(
+        &mut self,
+        off_idx: usize,
+        is_ato_inbound: bool,
+        live_transition: bool,
+    ) {
+        let poss_id = self.state.possession_id;
+        let cur_score = self.state.team_states[off_idx].score_on_court;
+
+        // 1. 结算上一回合得分增量到本场效率账本
+        if self.play_ledgers[off_idx].last_possession_id != u32::MAX
+            && self.play_ledgers[off_idx].last_possession_id != poss_id
+        {
+            let delta = cur_score.saturating_sub(self.play_ledgers[off_idx].last_possession_score);
+            let idx = self.play_ledgers[off_idx].last_concept.as_u8() as usize;
+            self.play_ledgers[off_idx].attempts[idx] =
+                self.play_ledgers[off_idx].attempts[idx].saturating_add(1);
+            self.play_ledgers[off_idx].points[idx] =
+                self.play_ledgers[off_idx].points[idx].saturating_add(delta);
+        }
+
+        let is_ato = !live_transition && (is_ato_inbound || self.play_ledgers[off_idx].ato_pending);
+        if is_ato {
+            self.play_ledgers[off_idx].ato_pending = false;
+            self.play_ledgers[1 - off_idx].ato_pending = false;
+        }
+
+        // 2. 仅当进入新回合（或首次初始化）时重新抽取 PlayConcept
+        if self.play_ledgers[off_idx].last_possession_id != poss_id {
+            let weights = self.compute_dynamic_play_weights(off_idx, is_ato);
+            let chosen =
+                Self::sample_play_concept_from_weights(self.seed, off_idx, poss_id, &weights);
+            let ledger = &mut self.play_ledgers[off_idx];
+            if ledger.last_possession_id != u32::MAX && chosen == ledger.last_concept {
+                ledger.consecutive_same = ledger.consecutive_same.saturating_add(1);
+            } else {
+                ledger.consecutive_same = 1;
+            }
+            ledger.last_concept = chosen;
+            ledger.last_possession_id = poss_id;
+            ledger.last_possession_score = cur_score;
+        }
+    }
+
+    /// 从己方球队配置、场上阵容与当前防守方案派生**己方** `CoachIntent`（严格只读己方数据）。
+    pub(in crate::engine) fn compute_own_coach_intent(&self, team_idx: usize) -> CoachIntent {
+        let tactics = &self.teams[team_idx].tactics;
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+
+        let mut three_sum = 0.0_f64;
+        let mut active_count = 0.0_f64;
+        for &r in &lineup {
+            if r != ROSTER_IDX_NONE {
+                let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+                three_sum += f64::from(snap.attributes[AttrIdx::ThreePoint]);
+                active_count += 1.0;
             }
         }
         let avg_three = if active_count > 0.0 {
@@ -195,74 +831,29 @@ impl SimulationEngine {
         };
         let spacing_bias = (0.40 + (avg_three - 60.0) / 80.0).clamp(0.30, 0.92) as f32;
 
-        // 从己方阵容属性、tactics.default_spacing 与 play_weights 确定性推导 PlayConcept（0-alloc）
-        let mut w_five_out = if min_three >= 68 && shooters_count >= 4 {
-            0.45
+        // 若本队已在当前/历史回合中由动态调度器选定概念，则沿用该概念；否则按权重确定性采样初始概念
+        let play_concept = if self.play_ledgers[team_idx].last_possession_id != u32::MAX {
+            self.play_ledgers[team_idx].last_concept
         } else {
-            0.15
-        } + if tactics.default_spacing >= 5 {
-            0.35
-        } else {
-            0.0
+            let weights = self
+                .compute_dynamic_play_weights(team_idx, self.play_ledgers[team_idx].ato_pending);
+            Self::sample_play_concept_from_weights(
+                self.seed,
+                team_idx,
+                self.state.possession_id,
+                &weights,
+            )
         };
-        let mut w_high_pnr =
-            0.40 + if bigs_count >= 1 && shooters_count >= 3 {
-                0.25
-            } else {
-                0.0
-            } + if tactics.default_spacing == 4 {
-                0.15
-            } else {
-                0.0
-            };
-        let mut w_horns = if bigs_count >= 2 { 0.48 } else { 0.12 };
-        let mut w_four_out_one_in = if min_three < 65 && bigs_count >= 1 {
-            0.50
-        } else {
-            0.15
-        } + if tactics.default_spacing <= 3 {
-            0.30
-        } else {
-            0.0
-        };
-        for (play_id, weight) in &tactics.play_weights {
-            if *weight <= 0.0 {
-                continue;
-            }
-            let w = (*weight).min(1.0);
-            let bytes = play_id.as_bytes();
-            let contains_ci = |needle: &[u8]| -> bool {
-                bytes.windows(needle.len()).any(|win| {
-                    win.iter()
-                        .zip(needle.iter())
-                        .all(|(a, b)| a.to_ascii_lowercase() == *b)
-                })
-            };
-            if contains_ci(b"horns") {
-                w_horns += w * 0.65;
-            } else if contains_ci(b"five_out") || contains_ci(b"5out") || contains_ci(b"motion") {
-                w_five_out += w * 0.65;
-            } else if contains_ci(b"post") || contains_ci(b"4out") || contains_ci(b"dunker") {
-                w_four_out_one_in += w * 0.65;
-            } else if contains_ci(b"pnr") || contains_ci(b"spread") || contains_ci(b"pick") {
-                w_high_pnr += w * 0.65;
-            }
-        }
-        let mut play_concept = PlayConcept::HighPnrSpread;
-        let mut best_w = w_high_pnr;
-        if w_five_out > best_w {
-            best_w = w_five_out;
-            play_concept = PlayConcept::FiveOutMotion;
-        }
-        if w_horns > best_w {
-            best_w = w_horns;
-            play_concept = PlayConcept::HornsAction;
-        }
-        if w_four_out_one_in > best_w {
-            play_concept = PlayConcept::FourOutOneIn;
-        }
+
+        let slot_roles = self.assign_lineup_roles(team_idx, play_concept);
+        let preferred_handler_slot = slot_roles
+            .iter()
+            .position(|&role| role == OffensiveRole::PrimaryInitiator)
+            .map_or_else(
+                || self.preferred_handler_pos(team_idx, None) as u8,
+                |slot| slot as u8,
+            );
         let pace_bias = (f64::from(tactics.pace) / 100.0).clamp(0.25, 0.90) as f32;
-        let preferred_handler_slot = self.preferred_handler_pos(team_idx, None) as u8;
 
         // 己方防守原则（仅读己方 defense_plans[team_idx]）
         let plan = &self.state.defense_plans[team_idx];
@@ -292,6 +883,7 @@ impl SimulationEngine {
 
         CoachIntent {
             play_concept,
+            slot_roles,
             spacing_bias,
             screen_bias: 0.62,
             pace_bias,
@@ -582,7 +1174,7 @@ impl SimulationEngine {
     pub(in crate::engine) fn start_offensive_possession(
         &mut self,
         off_idx: usize,
-        _is_ato_inbound: bool,
+        is_ato_inbound: bool,
         live_transition: bool,
     ) {
         self.state.play_phase_idx[off_idx] = 0;
@@ -595,6 +1187,7 @@ impl SimulationEngine {
         } else {
             0
         };
+        self.advance_play_pool_for_possession(off_idx, is_ato_inbound, live_transition);
         self.refresh_coach_intents();
         // 仅当挂载了外部自定义 DecisionProvider 时触发 PlayCall 钩子（默认路径 0 堆分配）
         let side = Self::policy_side(off_idx);
@@ -663,15 +1256,22 @@ impl SimulationEngine {
                 ctx,
                 &mut rng,
             ) {
-                let ci = &mut self.coach_intents[off_idx];
                 match choice.as_str() {
                     "intent_pnr" => {
-                        ci.play_concept = PlayConcept::HighPnrSpread;
-                        ci.screen_bias = (ci.screen_bias + 0.18).min(0.95);
+                        self.coach_intents[off_idx].play_concept = PlayConcept::HighPnrSpread;
+                        self.coach_intents[off_idx].screen_bias =
+                            (self.coach_intents[off_idx].screen_bias + 0.18).min(0.95);
+                        self.coach_intents[off_idx].slot_roles =
+                            self.assign_lineup_roles(off_idx, PlayConcept::HighPnrSpread);
+                        self.play_ledgers[off_idx].last_concept = PlayConcept::HighPnrSpread;
                     }
                     "intent_space" => {
-                        ci.play_concept = PlayConcept::FiveOutMotion;
-                        ci.spacing_bias = (ci.spacing_bias + 0.15).min(0.95);
+                        self.coach_intents[off_idx].play_concept = PlayConcept::FiveOutMotion;
+                        self.coach_intents[off_idx].spacing_bias =
+                            (self.coach_intents[off_idx].spacing_bias + 0.15).min(0.95);
+                        self.coach_intents[off_idx].slot_roles =
+                            self.assign_lineup_roles(off_idx, PlayConcept::FiveOutMotion);
+                        self.play_ledgers[off_idx].last_concept = PlayConcept::FiveOutMotion;
                     }
                     _ => {}
                 }

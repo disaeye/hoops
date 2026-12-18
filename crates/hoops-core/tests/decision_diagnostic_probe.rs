@@ -209,7 +209,12 @@ fn decision_diagnostic_probe_supports_all_ten_slots_cooldown_wave_fields_and_max
         }
         if matches!(
             rec.perception.play_concept.as_str(),
-            "FiveOutMotion" | "HighPnrSpread" | "HornsAction" | "FourOutOneIn"
+            "FiveOutMotion"
+                | "HighPnrSpread"
+                | "HornsAction"
+                | "FourOutOneIn"
+                | "SplitAction"
+                | "PostIso"
         ) {
             seen_play_concept = true;
         }

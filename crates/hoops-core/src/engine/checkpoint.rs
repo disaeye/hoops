@@ -1,10 +1,13 @@
 //! Native, phase-boundary checkpoint; independent of the legacy checkpoint and wire hash.
 
 use super::l3_cognition::{
-    harness::{read_coi1_tlv_opt, read_plh1_tlv_opt, write_coi1_tlv, write_plh1_tlv},
+    harness::{
+        read_coi1_tlv_opt, read_pel1_tlv_opt, read_plh1_tlv_opt, write_coi1_tlv, write_pel1_tlv,
+        write_plh1_tlv,
+    },
     PlayerHarness,
 };
-use super::l4_coach::coach_intent::CoachIntent;
+use super::l4_coach::coach_intent::{CoachIntent, PlayEfficiencyLedger};
 use super::{RefereeOverride, SimulationEngine, SwitchIsoState};
 use crate::execution_hooks::{
     DecisionPointId, MatchPolicies, PersonalScope, PolicyBindingSnapshot, PolicySwitchError,
@@ -77,6 +80,7 @@ pub struct SliceCheckpointV3 {
     referee: Option<RefereeOverride>,
     player_harnesses: [PlayerHarness; 10],
     coach_intents: Option<[CoachIntent; 2]>,
+    play_ledgers: Option<[PlayEfficiencyLedger; 2]>,
 }
 
 impl SliceCheckpointV3 {
@@ -106,6 +110,8 @@ impl SimulationEngine {
             core: EngineCheckpointSnapshotV2 {
                 intent: None,
                 player_harnesses: None,
+                coach_intents: None,
+                play_ledgers: None,
                 ..self.capture_checkpoint_snapshot()
             },
             last_hashes: self.last_hashes,
@@ -127,6 +133,7 @@ impl SimulationEngine {
             referee: self.debug_referee_override,
             player_harnesses: self.player_harnesses,
             coach_intents: Some(self.coach_intents),
+            play_ledgers: Some(self.play_ledgers),
         };
         c.validate()?;
         Ok(c)
@@ -170,6 +177,9 @@ impl SimulationEngine {
         engine.debug_ccd_hooks.capture_sub_segments = checkpoint.ccd_hooks.1;
         engine.debug_referee_override = checkpoint.referee;
         engine.player_harnesses = checkpoint.player_harnesses;
+        if let Some(pl) = checkpoint.play_ledgers {
+            engine.play_ledgers = pl;
+        }
         if let Some(ci) = checkpoint.coach_intents {
             engine.coach_intents = ci;
         } else {
@@ -431,6 +441,9 @@ impl SliceCheckpointV3 {
             if let Some(ci) = &self.coach_intents {
                 write_coi1_tlv(ci, &mut out);
             }
+            if let Some(pl) = &self.play_ledgers {
+                write_pel1_tlv(pl, &mut out);
+            }
         }
         out
     }
@@ -589,12 +602,13 @@ impl SliceCheckpointV3 {
         if version < V5 {
             intent.strict_policy = read_strict_policy(&mut r)?;
         }
-        let (player_harnesses, coach_intents) = if version >= VERSION {
+        let (player_harnesses, coach_intents, play_ledgers) = if version >= VERSION {
             let ph = read_plh1_tlv_opt(&mut r)?.unwrap_or([PlayerHarness::default(); 10]);
             let ci = read_coi1_tlv_opt(&mut r)?;
-            (ph, ci)
+            let pl = read_pel1_tlv_opt(&mut r)?;
+            (ph, ci, pl)
         } else {
-            ([PlayerHarness::default(); 10], None)
+            ([PlayerHarness::default(); 10], None, None)
         };
         r.ensure_eof()?;
         let checkpoint = Self {
@@ -615,6 +629,7 @@ impl SliceCheckpointV3 {
             referee,
             player_harnesses,
             coach_intents,
+            play_ledgers,
         };
         checkpoint.validate()?;
         if version == VERSION && checkpoint.try_payload()? != payload {

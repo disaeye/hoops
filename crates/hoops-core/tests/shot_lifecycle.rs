@@ -1525,6 +1525,8 @@ fn phase_fg_osh1_srp1_roundtrip_validation_and_v2_tail_evidence() {
         current_tick_events: Vec::new(),
         intent: None,
         player_harnesses: None,
+        coach_intents: None,
+        play_ledgers: None,
     };
     let snap_bytes = snap
         .try_to_canonical_le_bytes()

@@ -92,6 +92,8 @@ fn counterfactual_5_determinism_probe_zero_side_effect_and_checkpoint_compat() {
     let base_no_intent = EngineCheckpointSnapshotV2 {
         intent: None,
         player_harnesses: None,
+        coach_intents: None,
+        play_ledgers: None,
         ..eng_off.capture_checkpoint_snapshot()
     };
     let mut legacy_int1_bytes = base_no_intent.try_to_canonical_le_bytes().unwrap();

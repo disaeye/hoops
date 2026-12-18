@@ -1,12 +1,14 @@
 //! L3 无球进攻可供性生成（MeetPass / CrashBoard / TransitionBack / Cut / SetScreen / PopOut / Relocate / HoldSpace）。
 
-use super::shared::{in_drive_corridor, is_shooting_action_cue, screener_quality, SpacingEval};
+use super::shared::{
+    in_drive_corridor, is_in_corner_trap, is_shooting_action_cue, screener_quality, SpacingEval,
+};
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 use crate::engine::l3_cognition::perception::wrap_angle;
-use crate::engine::l4_coach::coach_intent::PlayConcept;
+use crate::engine::l4_coach::coach_intent::{OffensiveRole, PlayConcept};
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use crate::physics::PlayableBounds;
@@ -216,6 +218,7 @@ impl SimulationEngine {
         // 4 & 5. 连续空间势场 Relocate 与 HoldSpace
         self.push_off_ball_spacing_and_hold(
             slot,
+            roster,
             off_idx,
             def_idx,
             attack_dir,
@@ -223,6 +226,7 @@ impl SimulationEngine {
             my_xy,
             nav_bounds,
             dist_rim,
+            has_handler,
             handler_xy,
             handler_is_driving,
             nearest_mate_d,
@@ -363,14 +367,28 @@ impl SimulationEngine {
                 0.45,
                 0.25,
             );
+        let my_role = coach.slot_roles[slot % 5];
+        let role_crash_bonus = match my_role {
+            OffensiveRole::RollBig => 0.16_f32,
+            OffensiveRole::HighPostHub => 0.06_f32,
+            OffensiveRole::CornerSpacer | OffensiveRole::MovementShooter => -0.06_f32,
+            _ => 0.0_f32,
+        };
+        let role_back_bonus = match my_role {
+            OffensiveRole::PrimaryInitiator
+            | OffensiveRole::MovementShooter
+            | OffensiveRole::CornerSpacer => 0.06_f32,
+            _ => 0.0_f32,
+        };
         let crash_ev = if loose_going_oob_off_opp {
             0.05
         } else {
-            0.42 + glass_skill * 0.68 + proximity_bonus - crowd_glass_pen
+            0.42 + glass_skill * 0.68 + proximity_bonus + role_crash_bonus - crowd_glass_pen
         };
         let back_ev = 0.54
             + (1.0 - reb_attr) * 0.40
-            + ((dist_rim - 4.2).max(0.0) as f32 / 5.0).clamp(0.0, 0.36);
+            + ((dist_rim - 4.2).max(0.0) as f32 / 5.0).clamp(0.0, 0.36)
+            + role_back_bonus;
         // 连续回防目标生成（零位置号特判）：基于护框/速度属性、当前站位与 WorldBelief 队友排斥
         let blk_attr = f32::from(snap.attributes[AttrIdx::Block]) / 99.0;
         let rim_anchor =
@@ -452,6 +470,9 @@ impl SimulationEngine {
         let belief = &harness.belief;
         let coach = &self.coach_intents[off_idx];
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
+        let my_role = coach.slot_roles[slot % 5];
+        let roll_pref = (snap.tendencies.pnr_roll_vs_pop as f32).clamp(0.0, 1.0);
+        let pop_pref = 1.0 - roll_pref;
 
         // 2. SetScreen（主动设障）与掩护后自然空间分离（Roll 顺下 / PopOut 外弹，纯物理与感知条件，无硬定时）
         let was_screening = harness.intent.kind == IntentKind::SetScreen;
@@ -505,7 +526,15 @@ impl SimulationEngine {
                     kind: IntentKind::Cut,
                     target_slot: 0xFF,
                     target_xy: roll_target,
-                    expected_value: 1.18 + fin_attr * 0.28 + (1.0 - three_attr) * 0.18,
+                    expected_value: 1.12
+                        + fin_attr * 0.26
+                        + (1.0 - three_attr) * 0.14
+                        + roll_pref * 0.18
+                        + match my_role {
+                            OffensiveRole::RollBig => 0.16_f32,
+                            OffensiveRole::PopStretchBig => -0.10_f32,
+                            _ => 0.0_f32,
+                        },
                     spacing_value: 0.24,
                     coach_alignment: coach.paint_attack_bias * 0.16,
                     risk_cost: 0.06,
@@ -541,7 +570,14 @@ impl SimulationEngine {
                 kind: IntentKind::PopOut,
                 target_slot: 0xFF,
                 target_xy: pop_xy,
-                expected_value: 1.06 + three_attr * 0.36,
+                expected_value: 1.00
+                    + three_attr * 0.32
+                    + pop_pref * 0.20
+                    + match my_role {
+                        OffensiveRole::PopStretchBig => 0.18_f32,
+                        OffensiveRole::RollBig => -0.24_f32,
+                        _ => 0.0_f32,
+                    },
                 spacing_value: 0.26,
                 coach_alignment: coach.spacing_bias * 0.18,
                 risk_cost: 0.05,
@@ -623,8 +659,13 @@ impl SimulationEngine {
             } else {
                 2.25
             };
-            let eligible_screener =
-                is_good_screener || (called_me_for_screen && observer_in_frontcourt);
+            let role_is_screener = matches!(
+                my_role,
+                OffensiveRole::RollBig | OffensiveRole::PopStretchBig | OffensiveRole::HighPostHub
+            );
+            let eligible_screener = is_good_screener
+                || role_is_screener
+                || (called_me_for_screen && observer_in_frontcourt);
             if (4.8..=11.5).contains(&h_dist_rim)
                 && h_def_d < max_h_def_d
                 && self.state.play_screen_contact_ds[off_idx] == 0
@@ -667,7 +708,18 @@ impl SimulationEngine {
                         + pressure_factor * 0.48
                         + big_factor
                         + call_screen_ev_boost
-                        + no_adv_against_wall * 0.18,
+                        + no_adv_against_wall * 0.18
+                        + match my_role {
+                            OffensiveRole::RollBig => 0.14_f32,
+                            OffensiveRole::PopStretchBig => 0.12_f32,
+                            OffensiveRole::HighPostHub => 0.08_f32,
+                            OffensiveRole::CornerSpacer | OffensiveRole::MovementShooter
+                                if !called_me_for_screen =>
+                            {
+                                -0.14_f32
+                            }
+                            _ => 0.0_f32,
+                        },
                     spacing_value: 0.12,
                     coach_alignment: coach.screen_bias * 0.22 + call_screen_align_boost,
                     risk_cost: 0.08
@@ -710,7 +762,13 @@ impl SimulationEngine {
                     kind: IntentKind::PopOut,
                     target_slot: 0xFF,
                     target_xy: pop_xy,
-                    expected_value: 0.56 + three_attr * 0.28,
+                    expected_value: 0.56
+                        + three_attr * 0.28
+                        + if my_role == OffensiveRole::PopStretchBig {
+                            0.10 + pop_pref * 0.10
+                        } else {
+                            0.0
+                        },
                     spacing_value: 0.18,
                     coach_alignment: coach.spacing_bias * 0.16,
                     risk_cost: 0.06,
@@ -728,6 +786,7 @@ impl SimulationEngine {
     fn push_off_ball_spacing_and_hold(
         &self,
         slot: usize,
+        roster: u8,
         off_idx: usize,
         def_idx: usize,
         attack_dir: f64,
@@ -735,6 +794,7 @@ impl SimulationEngine {
         my_xy: [f64; 2],
         nav_bounds: PlayableBounds,
         dist_rim: f64,
+        has_handler: bool,
         handler_xy: [f64; 2],
         handler_is_driving: bool,
         nearest_mate_d: f64,
@@ -746,6 +806,10 @@ impl SimulationEngine {
     ) {
         let belief = &self.player_harnesses[slot].belief;
         let coach = &self.coach_intents[off_idx];
+        let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
+        let my_role = coach.slot_roles[slot % 5];
+        let zone_34 = (snap.tendencies.zone_weights[3] + snap.tendencies.zone_weights[4]) as f32;
+        let handler_in_corner = has_handler && is_in_corner_trap(&self.geom, handler_xy);
 
         // 4. 连续空间势场（替代 7 点离散撞车）：
         //    结合“队友强烈排斥(<3.6m) + 路径防穿插 + 突破走廊让道 + 防守空位 + 传球视线 + 己方 CoachIntent”做连续局部/全场优选。
@@ -859,7 +923,9 @@ impl SimulationEngine {
             let elbow_x = rim_xy.0
                 - attack_dir * (self.geom.paint_length_m - self.geom.rim_offset_m + 0.35).max(3.8);
             let elbow_y = (self.geom.paint_width_m * 0.5 + 0.25).min(nav_bounds.max_y - 0.5);
-            let corner_y_ref = (self.geom.corner_three_dist_m + 0.28).min(nav_bounds.max_y);
+            let corner_y_ref = (self.geom.corner_three_dist_m + 0.20)
+                .min(self.geom.half_width_m - 0.55)
+                .min(nav_bounds.max_y);
             let at_elbow =
                 libm::hypot(cand_xy[0] - elbow_x, libm::fabs(cand_xy[1]) - elbow_y) < 1.35;
             let at_corner = c_is_three && libm::fabs(cand_xy[1]) > corner_y_ref - 1.35;
@@ -907,17 +973,124 @@ impl SimulationEngine {
                             0.0
                         }
                     }
+                    PlayConcept::SplitAction => {
+                        if my_role == OffensiveRole::HighPostHub && at_elbow {
+                            0.24
+                        } else if matches!(
+                            my_role,
+                            OffensiveRole::MovementShooter | OffensiveRole::CornerSpacer
+                        ) && c_is_three
+                        {
+                            0.12
+                        } else if my_role == OffensiveRole::RollBig && at_dunker {
+                            0.10
+                        } else {
+                            0.0
+                        }
+                    }
+                    PlayConcept::PostIso => {
+                        if matches!(my_role, OffensiveRole::RollBig | OffensiveRole::HighPostHub)
+                            && at_dunker
+                        {
+                            0.16
+                        } else if c_is_three {
+                            0.10
+                        } else {
+                            0.0
+                        }
+                    }
                 }
+            };
+            // 角色无球空间落位偏置（结合 zone_weights[3]+zone_weights[4]）
+            let role_spot_bias = if c_in_backcourt {
+                0.0_f32
+            } else {
+                match my_role {
+                    OffensiveRole::HighPostHub => {
+                        if at_elbow {
+                            0.16_f32
+                        } else {
+                            0.0
+                        }
+                    }
+                    OffensiveRole::MovementShooter => {
+                        if c_is_three {
+                            0.08_f32 + (zone_34 * 0.16).clamp(0.0, 0.12)
+                        } else {
+                            -0.06_f32
+                        }
+                    }
+                    OffensiveRole::CornerSpacer => {
+                        if at_corner {
+                            0.15_f32
+                        } else if c_is_three {
+                            0.06_f32
+                        } else {
+                            -0.08_f32
+                        }
+                    }
+                    OffensiveRole::PopStretchBig => {
+                        if c_is_three && !at_corner {
+                            0.12_f32
+                        } else if at_elbow {
+                            0.06_f32
+                        } else {
+                            0.0
+                        }
+                    }
+                    OffensiveRole::RollBig => {
+                        if at_dunker {
+                            0.14_f32
+                        } else if at_corner {
+                            -0.12_f32
+                        } else {
+                            0.0
+                        }
+                    }
+                    OffensiveRole::PrimaryInitiator | OffensiveRole::SecondaryCreator => {
+                        if c_is_three && !at_corner {
+                            0.06_f32
+                        } else {
+                            0.0
+                        }
+                    }
+                }
+            };
+            // 底角受困接应 & 反同角堆叠：持球人被逼底角时，强惩罚跑入同一底角，奖励拉向同侧翼侧/弧顶提供安全接应角
+            let corner_relief_adj = if handler_in_corner && !c_in_backcourt {
+                let same_corner = (cand_xy[0] * handler_xy[0] > 0.0)
+                    && (cand_xy[1] * handler_xy[1] > 0.0)
+                    && is_in_corner_trap(&self.geom, cand_xy);
+                let d_to_h = libm::hypot(cand_xy[0] - handler_xy[0], cand_xy[1] - handler_xy[1]);
+                let release_valve = (3.8..=8.5).contains(&d_to_h)
+                    && libm::fabs(cand_xy[1]) < self.geom.half_width_m - 2.3
+                    && cand_xy[0] * attack_dir > 1.0;
+                if same_corner {
+                    -1.20_f32
+                } else if release_valve {
+                    0.32_f32
+                } else {
+                    0.0_f32
+                }
+            } else {
+                0.0_f32
             };
             let role_fit = if c_in_backcourt {
                 // 后场位置不具备有效进攻威胁，原地驻守价值严格偏低
                 -0.65 - ((c_dist_rim - c_max_3).max(0.0) as f32 * 0.025).min(0.40)
             } else if c_is_three {
-                0.24 + three_attr * 0.28 + coach.spacing_bias * 0.08 + concept_fit
+                0.24 + three_attr * 0.28
+                    + coach.spacing_bias * 0.08
+                    + concept_fit
+                    + role_spot_bias
+                    + corner_relief_adj
             } else if c_dist_rim < self.geom.restricted_area_radius_m + 1.45 && three_attr < 0.64 {
-                0.30 + coach.paint_attack_bias * 0.10 + concept_fit
+                0.30 + coach.paint_attack_bias * 0.10
+                    + concept_fit
+                    + role_spot_bias
+                    + corner_relief_adj
             } else {
-                0.02 + concept_fit
+                0.02 + concept_fit + role_spot_bias + corner_relief_adj
             };
             let d_handler = libm::hypot(handler_xy[0] - cand_xy[0], handler_xy[1] - cand_xy[1]);
             let pass_window = if d_handler > 3.6 && d_handler < 11.8 {
@@ -985,8 +1158,10 @@ impl SimulationEngine {
         };
         let arc_r =
             self.geom.three_arc_radius_m + 0.42 + f64::from((three_attr - 0.72).max(0.0)) * 0.45;
-        let corner_y = (self.geom.corner_three_dist_m + 0.28).min(nav_bounds.max_y);
-        let corner_dx = (self.geom.corner_break_dx() - self.geom.rim_offset_m).clamp(0.8, 2.2);
+        let corner_y = (self.geom.corner_three_dist_m + 0.20)
+            .min(self.geom.half_width_m - 0.55)
+            .min(nav_bounds.max_y);
+        let corner_dx = (self.geom.corner_break_dx() - self.geom.rim_offset_m).clamp(1.25, 2.2);
         let dunk_dx = (self.geom.restricted_area_radius_m + 0.35).max(1.55);
         let dunk_y = (self.geom.paint_width_m * 0.5 + 0.25).min(nav_bounds.max_y - 0.5);
         let elbow_dx = (self.geom.paint_length_m - self.geom.rim_offset_m + 0.35).max(3.8);

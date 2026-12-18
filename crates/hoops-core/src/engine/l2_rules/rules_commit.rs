@@ -333,6 +333,8 @@ impl SimulationEngine {
         self.state.game_clock_running = false;
         self.state.shot_clock_running = false;
         self.state.game_phase = GamePhase::Timeout;
+        self.play_ledgers[0].ato_pending = true;
+        self.play_ledgers[1].ato_pending = true;
         self.state.timeout_sub_stage = 0;
         self.state.timeout_stage_ticks = 0;
         self.clear_pending_shot();

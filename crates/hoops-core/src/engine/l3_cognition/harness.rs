@@ -10,6 +10,8 @@ use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 pub const PLAYER_HARNESS_TAG: &[u8; 4] = b"PLH1";
 /// `HSC3` 检查点中的 CoachIntent TLV 魔数。
 pub const COACH_INTENT_TAG: &[u8; 4] = b"COI1";
+/// `HSC3` 检查点中的 PlayEfficiencyLedger TLV 魔数。
+pub const PLAY_LEDGER_TAG: &[u8; 4] = b"PEL1";
 
 /// 意图中断事件位掩码。
 pub mod abort_flags {
@@ -821,6 +823,11 @@ pub(crate) fn write_coi1_tlv(intents: &[crate::CoachIntent; 2], out: &mut Vec<u8
     for ci in intents {
         ci.play_concept.as_u8().write_canonical_le(out);
     }
+    for ci in intents {
+        for &role in &ci.slot_roles {
+            role.as_u8().write_canonical_le(out);
+        }
+    }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
@@ -862,8 +869,65 @@ pub(crate) fn read_coi1_tlv_opt(
             ci.play_concept = crate::PlayConcept::try_from_u8(u8::read_canonical_le(&mut sub)?)?;
         }
     }
+    if sub.remaining() > 0 {
+        for ci in &mut intents {
+            for role in &mut ci.slot_roles {
+                *role = crate::OffensiveRole::try_from_u8(u8::read_canonical_le(&mut sub)?)?;
+            }
+        }
+    }
     sub.ensure_eof()?;
     Ok(Some(intents))
+}
+
+/// 将 `[PlayEfficiencyLedger; 2]` 编码为 `PEL1` TLV（确保检查点恢复时本场战术效率账本与 ATO 状态逐字节一致）。
+pub(crate) fn write_pel1_tlv(ledgers: &[crate::PlayEfficiencyLedger; 2], out: &mut Vec<u8>) {
+    out.extend_from_slice(PLAY_LEDGER_TAG);
+    let len_pos = out.len();
+    0u32.write_canonical_le(out);
+    let payload_start = out.len();
+    for l in ledgers {
+        l.attempts.write_canonical_le(out);
+        l.points.write_canonical_le(out);
+        l.last_concept.as_u8().write_canonical_le(out);
+        l.consecutive_same.write_canonical_le(out);
+        l.last_possession_id.write_canonical_le(out);
+        l.last_possession_score.write_canonical_le(out);
+        l.ato_pending.write_canonical_le(out);
+    }
+    let payload_len = (out.len() - payload_start) as u32;
+    out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+}
+
+/// 若流中存在 `PEL1` TLV，则解码并返回 `[PlayEfficiencyLedger; 2]`；缺失时返回 `Ok(None)` 兼容历史快照。
+pub(crate) fn read_pel1_tlv_opt(
+    r: &mut CanonicalReader<'_>,
+) -> Result<Option<[crate::PlayEfficiencyLedger; 2]>, DecodeError> {
+    if r.remaining() < 4 {
+        return Ok(None);
+    }
+    let Some(peek) = r.peek_bytes(4) else {
+        return Ok(None);
+    };
+    if peek != PLAY_LEDGER_TAG {
+        return Ok(None);
+    }
+    let _ = r.read_bytes(4)?;
+    let len = u32::read_canonical_le(r)? as usize;
+    let payload = r.read_bytes(len)?;
+    let mut sub = CanonicalReader::new(payload);
+    let mut ledgers = [crate::PlayEfficiencyLedger::default(); 2];
+    for l in &mut ledgers {
+        l.attempts = <[u16; crate::PlayConcept::COUNT]>::read_canonical_le(&mut sub)?;
+        l.points = <[u16; crate::PlayConcept::COUNT]>::read_canonical_le(&mut sub)?;
+        l.last_concept = crate::PlayConcept::try_from_u8(u8::read_canonical_le(&mut sub)?)?;
+        l.consecutive_same = u8::read_canonical_le(&mut sub)?;
+        l.last_possession_id = u32::read_canonical_le(&mut sub)?;
+        l.last_possession_score = u16::read_canonical_le(&mut sub)?;
+        l.ato_pending = bool::read_canonical_le(&mut sub)?;
+    }
+    sub.ensure_eof()?;
+    Ok(Some(ledgers))
 }
 
 #[cfg(test)]
@@ -950,10 +1014,10 @@ mod tests {
                 ..crate::CoachIntent::default()
             },
         ];
-        // Build legacy 90-byte COI1 payload (without trailing 2 play_concept bytes)
+        // Build legacy 90-byte COI1 payload (without trailing play_concept & slot_roles bytes)
         let mut full = Vec::new();
         write_coi1_tlv(&intents, &mut full);
-        assert_eq!(full.len(), 8 + 92);
+        assert_eq!(full.len(), 8 + 102);
         let mut legacy = Vec::with_capacity(8 + 90);
         legacy.extend_from_slice(COACH_INTENT_TAG);
         90u32.write_canonical_le(&mut legacy);
@@ -971,42 +1035,51 @@ mod tests {
     }
 
     #[test]
-    fn coi1_tlv_roundtrips_all_four_play_concepts_and_rejects_invalid_tag() {
-        let all = [
-            crate::PlayConcept::FiveOutMotion,
-            crate::PlayConcept::HighPnrSpread,
-            crate::PlayConcept::HornsAction,
-            crate::PlayConcept::FourOutOneIn,
-        ];
+    fn coi1_tlv_roundtrips_all_six_play_concepts_and_slot_roles_and_rejects_invalid_tag() {
+        let all = crate::PlayConcept::ALL;
         for (i, &c0) in all.iter().enumerate() {
             let c1 = all[(i + 1) % all.len()];
             let intents = [
                 crate::CoachIntent {
                     play_concept: c0,
+                    slot_roles: [
+                        crate::OffensiveRole::PrimaryInitiator,
+                        crate::OffensiveRole::MovementShooter,
+                        crate::OffensiveRole::CornerSpacer,
+                        crate::OffensiveRole::HighPostHub,
+                        crate::OffensiveRole::RollBig,
+                    ],
                     ..crate::CoachIntent::default()
                 },
                 crate::CoachIntent {
                     play_concept: c1,
+                    slot_roles: [
+                        crate::OffensiveRole::PrimaryInitiator,
+                        crate::OffensiveRole::SecondaryCreator,
+                        crate::OffensiveRole::MovementShooter,
+                        crate::OffensiveRole::CornerSpacer,
+                        crate::OffensiveRole::PopStretchBig,
+                    ],
                     ..crate::CoachIntent::default()
                 },
             ];
             let mut buf = Vec::new();
             write_coi1_tlv(&intents, &mut buf);
-            assert_eq!(buf.len(), 8 + 92);
+            assert_eq!(buf.len(), 8 + 102);
             let mut reader = CanonicalReader::new(&buf);
             let decoded = read_coi1_tlv_opt(&mut reader)
-                .expect("92-byte COI1 must decode")
+                .expect("102-byte COI1 must decode")
                 .expect("present COI1");
             reader.ensure_eof().expect("eof");
             assert_eq!(decoded, intents);
         }
 
-        // Corrupt play_concept bytes to invalid tags (4 and 255) -> Err(DecodeError::InvalidEnumValue)
-        for bad_tag in [4u8, 255u8] {
+        // Corrupt play_concept byte to invalid tags (6 and 255) -> Err(DecodeError::InvalidEnumValue)
+        for bad_tag in [6u8, 255u8] {
             let mut buf = Vec::new();
             write_coi1_tlv(&[crate::CoachIntent::default(); 2], &mut buf);
-            let last = buf.len() - 1;
-            buf[last] = bad_tag;
+            // play_concept bytes are at offset 8 + 90 and 8 + 91
+            buf[8 + 91] = bad_tag;
             let mut reader = CanonicalReader::new(&buf);
             let err =
                 read_coi1_tlv_opt(&mut reader).expect_err("invalid PlayConcept tag must fail");
@@ -1018,5 +1091,38 @@ mod tests {
                 } if value == u32::from(bad_tag)
             ));
         }
+    }
+
+    #[test]
+    fn pel1_tlv_roundtrips_play_efficiency_ledgers() {
+        let ledgers = [
+            crate::PlayEfficiencyLedger {
+                attempts: [2, 3, 1, 0, 4, 1],
+                points: [3, 5, 2, 0, 6, 2],
+                last_concept: crate::PlayConcept::SplitAction,
+                consecutive_same: 2,
+                last_possession_id: 17,
+                last_possession_score: 42,
+                ato_pending: true,
+            },
+            crate::PlayEfficiencyLedger {
+                attempts: [4, 2, 2, 1, 1, 0],
+                points: [6, 2, 3, 0, 2, 0],
+                last_concept: crate::PlayConcept::FiveOutMotion,
+                consecutive_same: 1,
+                last_possession_id: 18,
+                last_possession_score: 39,
+                ato_pending: false,
+            },
+        ];
+        let mut buf = Vec::new();
+        write_pel1_tlv(&ledgers, &mut buf);
+        assert_eq!(&buf[..4], PLAY_LEDGER_TAG);
+        let mut reader = CanonicalReader::new(&buf);
+        let decoded = read_pel1_tlv_opt(&mut reader)
+            .expect("PEL1 must decode")
+            .expect("present PEL1");
+        reader.ensure_eof().expect("eof");
+        assert_eq!(decoded, ledgers);
     }
 }
