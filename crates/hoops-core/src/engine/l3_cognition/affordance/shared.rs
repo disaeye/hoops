@@ -2,14 +2,20 @@
 //!
 //! 严格遵守 DAG 叶子节点约束：本模块不依赖 `on_ball` / `off_ball` / `defense`。
 
-use crate::config_ir::CompiledPlayerSnapshot;
+use crate::config_ir::{BadgeDef, CompiledPlayerSnapshot, ShotKinematicsConfigV1};
+use crate::engine::l2_rules::shot_execution::shot_contest_3d;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::defensive_shell::ShellAssignment;
 use crate::engine::l3_cognition::harness::PublicCue;
 use crate::engine::l4_coach::coach_intent::OffensiveRole;
-use crate::enums::PlayerActionState;
+use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use crate::physics::{CourtGeometry, PlayableBounds};
-use crate::WorldBelief;
+use crate::resolve::{
+    apply_badges_for_hook, assess_defender_contest_kinematics, compute_imbalance_logit_pen,
+    compute_shot_probabilities, shot_form_in_context, weak_hand_finish, ShotEvalInputs, ShotForm,
+};
+use crate::tunables::EngineTunables;
+use crate::{TakeoffKinematicsSnapshot, WorldBelief};
 use hoops_spec::AttrIdx;
 
 /// 根据接球人速度、切向篮筐分量与公开协同手势，计算物理拦截提前量系数（0-alloc、确定性）。
@@ -82,7 +88,6 @@ pub(super) struct OnBallCtx {
     pub no_adv_against_wall: f32,
     pub corridor: RimCorridorScan,
     pub three_attr: f32,
-    pub mid_attr: f32,
     pub fin_attr: f32,
     pub speed_attr: f32,
     pub handle_attr: f32,
@@ -338,4 +343,218 @@ pub(super) fn compute_paint_tap_out_xy(
 #[inline]
 pub(super) fn is_in_corner_trap(geom: &CourtGeometry, xy: [f64; 2]) -> bool {
     libm::fabs(xy[0]) > geom.half_length_m - 2.8 && libm::fabs(xy[1]) > geom.half_width_m - 2.2
+}
+
+/// L3 单真值源投篮物理评估结果（严格复用 L2 `resolve::compute_shot_probabilities`，0-alloc, `Copy`）。
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(super) struct BeliefShotEval {
+    pub p_make_clean: f32,
+    pub p_clean_make: f32,
+    pub p_and1: f32,
+    pub p_foul_miss: f32,
+    pub p_blk_tov: f32,
+    pub c_geom: f32,
+    pub imbalance_pen: f32,
+    pub epv_pts: f32,
+    pub form: ShotForm,
+}
+
+/// 严格基于局部 `WorldBelief` 与 L2 同一套 `resolve::compute_shot_probabilities` 评估投篮真实物理 EPV。
+///
+/// 彻底消除 L3 手写近似公式与 L2 物理结算之间的“双真值分裂”：
+/// - 仅消费 `WorldBelief` 中可观测的防守人位置/速度/朝向（零读心、0-alloc）；
+/// - 统一计入 `shot_contest_3d`、动态扑防缩放、防守徽章、`ShotKinematicsConfigV1` 起跳失衡惩罚、
+///   体力惩罚、投篮徽章、造犯规罚球期望与封盖失误风险。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn eval_belief_shot_epv(
+    geom: &CourtGeometry,
+    tunables: &EngineTunables,
+    badges: &[BadgeDef],
+    shot_kinematics: Option<&ShotKinematicsConfigV1>,
+    belief: &WorldBelief,
+    def_lineup_slots: &[u8; 5],
+    def_roster: &[CompiledPlayerSnapshot],
+    def_idx: usize,
+    shooter_snap: &CompiledPlayerSnapshot,
+    shooter_xy: [f64; 2],
+    shooter_vel: [f64; 2],
+    shooter_facing_rad: f64,
+    attack_dir: f64,
+    is_catch_and_shoot: bool,
+    is_post_up: bool,
+    windup_horizon_s: f64,
+    fatigue_penalty: f64,
+    rhythm_score: f64,
+    assist_quality: f64,
+    clutch: bool,
+) -> BeliefShotEval {
+    let ox = shooter_xy[0];
+    let oy = shooter_xy[1];
+    let dist_rim = geom.dist_to_rim(ox, oy, attack_dir);
+    let is_three = geom.is_three_pointer(ox, oy, attack_dir);
+    let zone = geom.shot_zone(ox, oy, attack_dir);
+    let form = shot_form_in_context(shooter_snap, dist_rim, oy, is_catch_and_shoot, is_post_up);
+    let rim_xy = geom.rim_xy(attack_dir);
+
+    let base_release_z_m = shooter_snap.physical.shot_release_base_z_m();
+    let release_z = base_release_z_m
+        + match form {
+            ShotForm::Dunk => 0.50,
+            ShotForm::Layup => 0.40,
+            ShotForm::Floater => 0.36,
+            ShotForm::Jumper => 0.32,
+        };
+
+    // 仅从 WorldBelief 扫描在场防守人，外推 windup_horizon_s 后的物理干扰（与 L2 shot_contest_3d 同源）
+    let mut contest = [0.0_f64; 2];
+    let mut min_def_d = 99.0_f64;
+    let mut primary_def_int = 70.0_f64;
+    let mut primary_def_blk = 65.0_f64;
+    let horizon = windup_horizon_s.clamp(0.0, 0.85);
+    for (d_pos, &dr) in def_lineup_slots.iter().enumerate() {
+        let d_slot = def_idx * 5 + d_pos;
+        let ds = &belief.actors[d_slot];
+        if !ds.active || dr == ROSTER_IDX_NONE {
+            continue;
+        }
+        let Some(d_snap) = def_roster.get(usize::from(dr) % 15) else {
+            continue;
+        };
+        // 防守人在风摆/传球窗口内的保守闭合位移：严格限制在原逼近侧且不穿透 0.42m 最小贴防间距
+        let dx0 = ox - ds.pos_xy[0];
+        let dy0 = oy - ds.pos_xy[1];
+        let d0 = libm::hypot(dx0, dy0);
+        let pred_x = ds.pos_xy[0] + ds.vel_xy[0] * horizon * 0.65;
+        let pred_y = ds.pos_xy[1] + ds.vel_xy[1] * horizon * 0.65;
+        let pdx = ox - pred_x;
+        let pdy = oy - pred_y;
+        let d_pred = libm::hypot(pdx, pdy);
+        let same_side = pdx * dx0 + pdy * dy0 > 0.0;
+        let (dx_eff, dy_eff, d_eff) = if !same_side && d0 > 1.0e-6 {
+            // 闭合外推越过出手点：回收到原逼近侧 0.42m 贴防位置，绝不翻转干扰方向
+            let scale = 0.42_f64.min(d0) / d0;
+            (dx0 * scale, dy0 * scale, d0 * scale)
+        } else if same_side && d_pred < d0 {
+            if d_pred < 0.42 && d_pred > 1.0e-6 {
+                let scale = 0.42 / d_pred;
+                (pdx * scale, pdy * scale, 0.42)
+            } else if d_pred <= 1.0e-6 && d0 > 1.0e-6 {
+                let scale = 0.42_f64.min(d0) / d0;
+                (dx0 * scale, dy0 * scale, d0 * scale)
+            } else {
+                (pdx, pdy, d_pred)
+            }
+        } else {
+            (dx0, dy0, d0)
+        };
+        if d_eff < min_def_d {
+            min_def_d = d_eff;
+            primary_def_int = f64::from(d_snap.attributes[AttrIdx::InteriorDefense]);
+            primary_def_blk = f64::from(d_snap.attributes[AttrIdx::Block]);
+        }
+        let hand_z = d_snap.physical.standing_reach_cm * 0.01
+            + if ds.action_cue == PlayerActionState::ContestJump as u8 {
+                0.22
+            } else {
+                0.0
+            };
+        let mut pressure = shot_contest_3d((dx_eff, dy_eff), release_z, hand_z, ds.facing_rad);
+        if shot_kinematics.is_some() {
+            let assess = assess_defender_contest_kinematics(
+                (ox - dx_eff, oy - dy_eff),
+                (ds.vel_xy[0], ds.vel_xy[1]),
+                ds.facing_rad,
+                0.0,
+                0.0,
+                (ox, oy),
+            );
+            pressure *= assess.contest_scale;
+        }
+        pressure = apply_badges_for_hook(
+            pressure,
+            if dist_rim <= 3.0 { 5 } else { 4 },
+            &d_snap.badge_indices,
+            badges,
+        );
+        if pressure > contest[0] {
+            contest = [pressure, contest[0]];
+        } else if pressure > contest[1] {
+            contest[1] = pressure;
+        }
+    }
+    let c_geom = (contest[0]
+        + if dist_rim <= 3.0 {
+            contest[1] * 0.35
+        } else {
+            0.0
+        })
+    .min(1.0);
+
+    // 预测 GroundPrep 制动/转向后的起跳失衡惩罚（与 L2 ShotKinematicsConfigV1 完全同源）
+    let imbalance_logit_pen = if let Some(skc) = shot_kinematics {
+        let cur_spd = libm::hypot(shooter_vel[0], shooter_vel[1]);
+        let prep_s = if is_catch_and_shoot { 0.24 } else { 0.20 };
+        let residual_spd = (cur_spd - skc.prep_brake_decel_m_s2 * prep_s).max(0.0);
+        let desired_yaw = libm::atan2(rim_xy.1 - oy, rim_xy.0 - ox);
+        let yaw_err = crate::physics::wrap_angle_pi(desired_yaw - shooter_facing_rad).abs();
+        let residual_yaw = (yaw_err - skc.prep_yaw_rate_rad_s * prep_s).max(0.0);
+        let snap = TakeoffKinematicsSnapshot {
+            takeoff_tick: 0,
+            horiz_speed_m_s: residual_spd,
+            facing_err_rad: residual_yaw,
+        };
+        compute_imbalance_logit_pen(snap, form, is_catch_and_shoot, skc)
+    } else {
+        0.0
+    };
+
+    let inp = ShotEvalInputs {
+        clutch,
+        assist_quality,
+        form,
+        weak_hand_finish: weak_hand_finish(shooter_snap.physical.dominant_hand, oy, attack_dir),
+        zone,
+        is_three,
+        dist_to_rim_m: dist_rim,
+        is_catch_and_shoot,
+        c_geom,
+        backboard_angle_factor: if form == ShotForm::Dunk {
+            0.0
+        } else {
+            geom.backboard_angle_factor(ox, oy, attack_dir, is_three)
+        },
+        fatigue_penalty,
+        rhythm_score,
+        release_foul: false,
+        allow_release_block: min_def_d <= 0.85 && c_geom >= 0.35,
+        imbalance_logit_pen,
+    };
+    let probs = compute_shot_probabilities(
+        shooter_snap,
+        tunables,
+        badges,
+        inp,
+        primary_def_int,
+        primary_def_blk,
+    );
+    let pts = if is_three { 3.0 } else { 2.0 };
+    let ft_pct =
+        (0.55 + f64::from(shooter_snap.attributes[AttrIdx::FreeThrow]) / 99.0 * 0.38).clamp(0.55, 0.93);
+    let epv_pts = probs.p_clean_make * pts
+        + probs.p_and1 * (pts + ft_pct)
+        + probs.p_foul_miss * (pts * ft_pct);
+
+    BeliefShotEval {
+        p_make_clean: probs.p_make_clean as f32,
+        p_clean_make: probs.p_clean_make as f32,
+        p_and1: probs.p_and1 as f32,
+        p_foul_miss: probs.p_foul_miss as f32,
+        p_blk_tov: probs.p_blk_tov as f32,
+        c_geom: c_geom as f32,
+        imbalance_pen: imbalance_logit_pen as f32,
+        epv_pts: epv_pts as f32,
+        form,
+    }
 }

@@ -625,11 +625,7 @@ impl SimulationEngine {
                 nearest_defender_distance,
                 pass.will_bobble,
             );
-            let loss_prob = if self.shot_kinematics.is_some() && nearest_defender_distance < 1.8 {
-                (base_loss_prob * 1.85).clamp(0.0, 0.28)
-            } else {
-                base_loss_prob
-            };
+            let loss_prob = base_loss_prob;
             if u_bob < loss_prob {
                 self.intent.pre_catch_scan[off_idx] = None;
                 self.state.ball.ball_state = BallState::Loose;

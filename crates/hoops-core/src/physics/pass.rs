@@ -321,10 +321,10 @@ pub fn catch_loss_probability(
     let lack_of_control = 1.0 - f64::from(hands.min(99)) / 99.0;
     let speed_stress = ((pass_speed_m_s - 8.0).max(0.0) / 18.0).clamp(0.0, 1.0);
     let pressure = ((1.5 - nearest_defender_distance_m).max(0.0) / 1.5).clamp(0.0, 1.0);
-    (0.003
-        + 0.055 * lack_of_control * lack_of_control
-        + 0.16 * speed_stress * speed_stress
-        + 0.18 * pressure * pressure
+    (0.002
+        + 0.045 * lack_of_control * lack_of_control
+        + 0.08 * speed_stress * speed_stress
+        + 0.055 * pressure * pressure
         + if bobbled {
             0.08 + 0.52 * lack_of_control
         } else {

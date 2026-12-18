@@ -557,3 +557,344 @@ mod modularity_guard_tests {
         }
     }
 }
+
+mod m8_architecture_tests {
+    use super::super::shared::eval_belief_shot_epv;
+    use super::super::*;
+    use crate::config_ir::RuleSet;
+    use crate::enums::{CommandSide, GamePhase, PlayerActionState};
+    use crate::{OffensiveRole, PlayConcept};
+    use crate::model::NullSimSink;
+    use hoops_spec::AttrIdx;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine
+    }
+
+    #[test]
+    fn eval_belief_shot_epv_reflects_contest_and_catch_and_shoot_imbalance() {
+        let mut engine = make_live_engine(801);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Place shooter (slot 0) on the 3PT arc facing the rim; defender (slot 5) either far or tight.
+        let shooter_xy = [5.8, 0.0];
+        engine.state.players[usize::from(h[0])].x_m = shooter_xy[0];
+        engine.state.players[usize::from(h[0])].y_m = shooter_xy[1];
+        engine.state.players[usize::from(h[0])].facing_rad = 0.0;
+        let shooter_rank = usize::from(h[0]) % 15;
+        engine.teams[0].players[shooter_rank].attributes[AttrIdx::ThreePoint] = 95;
+
+        // Far defender (wide open)
+        for (i, &def_r) in a.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(def_r)];
+            p.x_m = 10.5;
+            p.y_m = -4.0 + i as f64 * 2.0;
+        }
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let snap = &engine.teams[0].players[shooter_rank];
+
+        let open_cs = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [0.0, 0.0],
+            0.0,
+            1.0,
+            true,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.25,
+            false,
+        );
+        let moving_pullup = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [4.5, 2.5],
+            1.2,
+            1.0,
+            false,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.0,
+            false,
+        );
+        assert!(
+            open_cs.epv_pts > moving_pullup.epv_pts + 0.08,
+            "planted open C&S 3PT EPV ({:.3}) must exceed off-balance moving pullup ({:.3})",
+            open_cs.epv_pts,
+            moving_pullup.epv_pts
+        );
+
+        // Now move primary defender tight onto shooter -> EPV must drop sharply
+        engine.state.players[usize::from(a[0])].x_m = shooter_xy[0] + 0.85;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+        let snap = &engine.teams[0].players[shooter_rank];
+        let contested_cs = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [0.0, 0.0],
+            0.0,
+            1.0,
+            true,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.25,
+            false,
+        );
+        assert!(
+            open_cs.epv_pts > contested_cs.epv_pts + 0.15 && contested_cs.c_geom > open_cs.c_geom,
+            "tight contest must raise c_geom ({:.2} vs {:.2}) and drop EPV ({:.3} vs {:.3})",
+            contested_cs.c_geom,
+            open_cs.c_geom,
+            contested_cs.epv_pts,
+            open_cs.epv_pts
+        );
+
+        // Fast-closing defender at short range (d0 = 1.0m, closing at 5.5 m/s over 0.60s horizon)
+        // must stay on the approach side (>= 0.42m) without inverting alignment or collapsing c_geom.
+        engine.state.players[usize::from(a[0])].x_m = shooter_xy[0] + 1.0;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        engine.state.players[usize::from(a[0])].vx_m_s = -5.5;
+        engine.state.players[usize::from(a[0])].vy_m_s = 0.0;
+        engine.state.players[usize::from(a[0])].facing_rad = core::f64::consts::PI;
+        engine.state.sim_tick = 3;
+        engine.update_all_player_beliefs();
+        let snap = &engine.teams[0].players[shooter_rank];
+        let fast_closeout = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [0.0, 0.0],
+            0.0,
+            1.0,
+            true,
+            false,
+            0.60,
+            0.0,
+            0.0,
+            0.25,
+            false,
+        );
+        assert!(
+            fast_closeout.c_geom >= contested_cs.c_geom * 0.85,
+            "fast short-range closeout must not invert alignment: fast_c={:.3} vs static_c={:.3}",
+            fast_closeout.c_geom,
+            contested_cs.c_geom
+        );
+
+        // Paint floater (is_post_up=false, CloseTouch>=78) vs PostUp (is_post_up=true) parity:
+        // high CloseTouch + low MidRange must yield higher EPV on driving floater than post-up jumper.
+        let rim = engine.geom.rim_xy(1.0);
+        let paint_xy = [rim.0 - 3.2, 0.8];
+        engine.teams[0].players[shooter_rank].attributes[AttrIdx::CloseTouch] = 92;
+        engine.teams[0].players[shooter_rank].attributes[AttrIdx::MidRange] = 60;
+        let snap = &engine.teams[0].players[shooter_rank];
+        let floater_eval = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            paint_xy,
+            [2.0, 0.0],
+            0.0,
+            1.0,
+            false,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.0,
+            false,
+        );
+        let post_eval = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            paint_xy,
+            [2.0, 0.0],
+            0.0,
+            1.0,
+            false,
+            true,
+            0.34,
+            0.0,
+            0.0,
+            0.0,
+            false,
+        );
+        assert!(
+            floater_eval.epv_pts > post_eval.epv_pts + 0.05,
+            "is_post_up=false must classify high-CloseTouch paint shot as Floater ({:.3}) > PostUp Jumper ({:.3})",
+            floater_eval.epv_pts,
+            post_eval.epv_pts
+        );
+    }
+
+    #[test]
+    fn off_ball_offensive_intents_subscribe_to_pass_in_flight() {
+        let mut engine = make_live_engine(802);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let off_coords = [
+            (5.5, 0.0),
+            (7.0, 5.5),
+            (7.0, -5.5),
+            (11.5, -5.5),
+            (9.5, 1.5),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.action_state = PlayerActionState::Idle;
+        }
+        for i in 0..5 {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = off_coords[i].0 + 1.4;
+            p.y_m = off_coords[i].1;
+        }
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [5.5, 0.0, 1.0];
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+
+        for slot in 1..5 {
+            let set = engine.extract_affordances(slot, 0, 1);
+            assert!(set.len > 0, "off-ball slot {slot} must have affordances");
+            for aff in set.as_slice() {
+                assert!(
+                    (aff.abort_mask & abort_flags::PASS_IN_FLIGHT) != 0,
+                    "off-ball affordance {:?} on slot {} must subscribe to PASS_IN_FLIGHT (mask={:#x})",
+                    aff.kind,
+                    slot,
+                    aff.abort_mask
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_action_concept_aware_role_binding_frees_elite_shooter_off_ball() {
+        let mut engine = make_live_engine(803);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        // Slot 0: Curry archetype (elite 3PT + high handle + off-ball movement)
+        let r0 = usize::from(h[0]) % 15;
+        engine.teams[0].players[r0].attributes[AttrIdx::ThreePoint] = 98;
+        engine.teams[0].players[r0].attributes[AttrIdx::BallHandle] = 94;
+        engine.teams[0].players[r0].attributes[AttrIdx::PassAccuracy] = 88;
+        engine.teams[0].players[r0].attributes[AttrIdx::TopSpeed] = 96;
+        engine.teams[0].players[r0].physical.height_cm = 188.0;
+
+        // Slot 1: Secondary guard handler (Podziemski/CP3 archetype)
+        let r1 = usize::from(h[1]) % 15;
+        engine.teams[0].players[r1].attributes[AttrIdx::ThreePoint] = 80;
+        engine.teams[0].players[r1].attributes[AttrIdx::BallHandle] = 84;
+        engine.teams[0].players[r1].attributes[AttrIdx::PassAccuracy] = 84;
+        engine.teams[0].players[r1].attributes[AttrIdx::TopSpeed] = 76;
+        engine.teams[0].players[r1].physical.height_cm = 193.0;
+
+        // Slot 2 & 3: Wings
+        for s in [2usize, 3usize] {
+            let r = usize::from(h[s]) % 15;
+            engine.teams[0].players[r].attributes[AttrIdx::ThreePoint] = 82;
+            engine.teams[0].players[r].attributes[AttrIdx::BallHandle] = 70;
+            engine.teams[0].players[r].attributes[AttrIdx::PassAccuracy] = 72;
+            engine.teams[0].players[r].physical.height_cm = 201.0;
+        }
+
+        // Slot 4: HighPostHub big (Draymond archetype)
+        let r4 = usize::from(h[4]) % 15;
+        engine.teams[0].players[r4].attributes[AttrIdx::ThreePoint] = 72;
+        engine.teams[0].players[r4].attributes[AttrIdx::BallHandle] = 70;
+        engine.teams[0].players[r4].attributes[AttrIdx::PassAccuracy] = 88;
+        engine.teams[0].players[r4].attributes[AttrIdx::PassVision] = 90;
+        engine.teams[0].players[r4].physical.height_cm = 203.0;
+
+        let split_roles = engine.assign_lineup_roles(0, PlayConcept::SplitAction);
+        assert_eq!(
+            split_roles[4],
+            OffensiveRole::HighPostHub,
+            "Draymond archetype must be HighPostHub in SplitAction"
+        );
+        assert_eq!(
+            split_roles[0],
+            OffensiveRole::MovementShooter,
+            "Curry archetype must be freed into MovementShooter in SplitAction when Hub + secondary handler exist"
+        );
+        assert_eq!(
+            split_roles[1],
+            OffensiveRole::PrimaryInitiator,
+            "Secondary guard handler must take PrimaryInitiator in SplitAction"
+        );
+
+        let pnr_roles = engine.assign_lineup_roles(0, PlayConcept::HighPnrSpread);
+        assert_eq!(
+            pnr_roles[0],
+            OffensiveRole::PrimaryInitiator,
+            "In HighPnrSpread, Curry archetype must return to PrimaryInitiator"
+        );
+    }
+}

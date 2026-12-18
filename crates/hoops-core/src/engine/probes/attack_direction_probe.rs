@@ -74,8 +74,14 @@ fn assert_period_direction(ruleset: RuleSet, quarter: u8) {
     let mut thrower_slot = None;
     let mut pass_start = None;
     let mut caught = false;
-    for _ in 0..64 {
-        engine.step(&mut formation);
+    for _ in 0..128 {
+        loop {
+            let status = step_with_batch_ai(&mut engine, &mut formation, &mut Vec::new());
+            if let StepStatus::AwaitingPostWhistle { .. } = status {
+                continue;
+            }
+            break;
+        }
         if thrower_slot.is_none()
             && engine.state.inbound_sub_stage == 1
             && engine

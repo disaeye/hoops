@@ -145,7 +145,8 @@ impl BallBelief {
         }
     }
 
-    /// 纯由公开球体位置/速度射线与公开队友位置，推断传球飞行目标区域的进攻接球槽位与主动迎球点 `(slot, meet_xy)`。
+    /// 纯由公开球体位置/速度与公开队友位置/速度求解物理时空交汇（Time-to-Intercept），
+    /// 推断传球目标区域的进攻接球槽位与真实物理交汇点 `(slot, meet_xy)`（0-alloc、零读心、180° 对称）。
     pub fn estimate_pass_receiver_meet_point(
         &self,
         actors: &[BeliefSlot; 10],
@@ -155,34 +156,72 @@ impl BallBelief {
         if bspd <= 1.5 {
             return None;
         }
-        let bux = self.vel_xy[0] / bspd;
-        let buy = self.vel_xy[1] / bspd;
-        let max_ray_len = (bspd * 1.15).max(3.5);
+        const MIN_T_S: f64 = 0.08;
+        const MAX_T_S: f64 = 2.20;
+        let bvx = self.vel_xy[0];
+        let bvy = self.vel_xy[1];
+        let bspd_sq = bvx * bvx + bvy * bvy;
         let mut best: Option<(usize, f64, [f64; 2])> = None;
+
         for o_pos in 0..5 {
             let o_slot = off_idx * 5 + o_pos;
-            if !actors[o_slot].active {
+            let ob = &actors[o_slot];
+            if !ob.active {
                 continue;
             }
-            let oxy = actors[o_slot].pos_xy;
-            let dx = oxy[0] - self.pos_xy[0];
-            let dy = oxy[1] - self.pos_xy[1];
-            let along = dx * bux + dy * buy;
-            let perp = libm::fabs(dx * buy - dy * bux);
-            if along > 0.25 && along < max_ray_len && perp < 2.2 {
-                let score = perp * 2.5 + along * 0.12;
+            let dx = ob.pos_xy[0] - self.pos_xy[0];
+            let dy = ob.pos_xy[1] - self.pos_xy[1];
+            // 排除球后方无法追上传球射线的球员（包括已出手且距离 >= 1.35m 的传球人）
+            let cur_along = (dx * bvx + dy * bvy) / bspd;
+            let cur_dist = libm::hypot(dx, dy);
+            let vel_along_ball = ob.vel_xy[0] * bvx + ob.vel_xy[1] * bvy;
+            if (cur_along <= 0.15 && cur_dist < 1.35)
+                || (cur_along <= 0.0 && vel_along_ball <= bspd_sq)
+            {
+                continue;
+            }
+
+            // 1) 静态投影最近时刻 t_stat：球飞到接球人当前投影位置的时间
+            let t_stat = ((dx * bvx + dy * bvy) / bspd_sq).clamp(MIN_T_S, MAX_T_S);
+            let stat_meet = [
+                self.pos_xy[0] + bvx * t_stat,
+                self.pos_xy[1] + bvy * t_stat,
+            ];
+            let stat_miss = libm::hypot(stat_meet[0] - ob.pos_xy[0], stat_meet[1] - ob.pos_xy[1]);
+
+            // 2) 相对运动交汇时刻 t_rel（受限于 t_stat + 0.35s，绝不顺着球速无限外推跑过落点）
+            let rvx = bvx - ob.vel_xy[0];
+            let rvy = bvy - ob.vel_xy[1];
+            let r_sq = rvx * rvx + rvy * rvy;
+            let t_rel_cap = (t_stat + 0.35).min(MAX_T_S);
+            let t_rel = if r_sq > 1.0e-4 {
+                ((dx * rvx + dy * rvy) / r_sq).clamp(MIN_T_S, t_rel_cap)
+            } else {
+                t_stat
+            };
+            let rel_meet = [self.pos_xy[0] + bvx * t_rel, self.pos_xy[1] + bvy * t_rel];
+            let rel_miss = libm::hypot(
+                ob.pos_xy[0] + ob.vel_xy[0] * t_rel - rel_meet[0],
+                ob.pos_xy[1] + ob.vel_xy[1] * t_rel - rel_meet[1],
+            );
+            let rel_chase = libm::hypot(rel_meet[0] - ob.pos_xy[0], rel_meet[1] - ob.pos_xy[1]);
+
+            // 若球射线本身已经直指接球人当前位置（stat_miss <= 1.2m），优先稳站/微调至 stat_meet，
+            // 仅当存在明显提前量斜传（stat_miss > 1.2m）时启用有界的 t_rel 迎球交汇点
+            let (t_star, meet_xy, miss_d, chase_d) = if stat_miss <= 1.20 {
+                (t_stat, stat_meet, stat_miss, stat_miss)
+            } else if rel_miss < stat_miss {
+                (t_rel, rel_meet, rel_miss, rel_chase)
+            } else {
+                (t_stat, stat_meet, stat_miss, stat_miss)
+            };
+
+            // 物理可达包络校验：接球人在 t_star 时间内必须有能力抵达交汇点，且轨迹偏差在合理提前量窗内
+            let max_reach_d = 1.35 + 7.2 * t_star;
+            let max_miss_d = 2.60 + 1.65 * t_star;
+            if chase_d <= max_reach_d && miss_d <= max_miss_d {
+                let score = miss_d * 2.2 + chase_d * 0.28 + t_star * 0.35;
                 if best.is_none_or(|(_, bs, _)| score < bs) {
-                    // 若球距接球人超过 0.35s 飞行距离则主动沿射线前迎，否则稳站射线接球点避免跑过球
-                    let hold_dist = bspd * 0.35;
-                    let meet_along = if along > hold_dist {
-                        (along - 0.55).max(hold_dist)
-                    } else {
-                        along
-                    };
-                    let meet_xy = [
-                        self.pos_xy[0] + bux * meet_along,
-                        self.pos_xy[1] + buy * meet_along,
-                    ];
                     best = Some((o_slot, score, meet_xy));
                 }
             }
@@ -1124,5 +1163,124 @@ mod tests {
             .expect("present PEL1");
         reader.ensure_eof().expect("eof");
         assert_eq!(decoded, ledgers);
+    }
+
+    #[test]
+    fn estimate_pass_receiver_meet_point_handles_long_pass_and_bounded_lead() {
+        let mut actors = [BeliefSlot::default(); 10];
+        // Passer at (-10, 0), Receiver at (5, 0) running away along +x at 4.0 m/s
+        actors[0] = BeliefSlot {
+            pos_xy: [-10.0, 0.0],
+            vel_xy: [0.0, 0.0],
+            active: true,
+            ..BeliefSlot::default()
+        };
+        actors[1] = BeliefSlot {
+            pos_xy: [5.0, 0.0],
+            vel_xy: [4.0, 0.0],
+            active: true,
+            ..BeliefSlot::default()
+        };
+        // Case A: 15m long pass at 12 m/s aimed directly along receiver line (stat_miss == 0)
+        // Must NOT return None (old 1.15s cutoff failed here) AND must NOT overshoot far past receiver.
+        let ball = BallBelief {
+            pos_xy: [-10.0, 0.0],
+            vel_xy: [12.0, 0.0],
+            in_flight: true,
+            visible: true,
+            ..BallBelief::default()
+        };
+        let (slot, meet_xy) = ball
+            .estimate_pass_receiver_meet_point(&actors, 0)
+            .expect("15m long pass must resolve a valid receiver meet point");
+        assert_eq!(slot, 1);
+        assert!(
+            (meet_xy[0] - 5.0).abs() < 0.5 && meet_xy[1].abs() < 0.5,
+            "direct ray pass must prioritize stat_meet without runaway overshoot: got {:?}",
+            meet_xy
+        );
+
+        // Case B: Diagonal lead pass ahead of cutter moving in +y (stat_miss > 1.2m)
+        actors[2] = BeliefSlot {
+            pos_xy: [2.0, 1.0],
+            vel_xy: [0.0, 5.0],
+            active: true,
+            ..BeliefSlot::default()
+        };
+        let diag_ball = BallBelief {
+            pos_xy: [-4.0, 0.0],
+            vel_xy: [10.0, 6.0],
+            in_flight: true,
+            visible: true,
+            ..BallBelief::default()
+        };
+        let (d_slot, d_meet) = diag_ball
+            .estimate_pass_receiver_meet_point(&actors, 0)
+            .expect("diagonal lead pass must resolve cutter meet point");
+        assert_eq!(d_slot, 2);
+        assert!(
+            d_meet[1] > 2.0,
+            "diagonal lead pass must meet cutter ahead along +y: got {:?}",
+            d_meet
+        );
+
+        // Case C: Slow lob/bounce pass 1.4m past passer (cur_along = -1.4, cur_dist = 1.4 >= 1.35)
+        // must NOT match the passer behind the ball, and must match the receiver ahead.
+        let mut lob_actors = [BeliefSlot::default(); 10];
+        lob_actors[0] = BeliefSlot {
+            pos_xy: [0.0, 0.0],
+            vel_xy: [0.0, 0.0],
+            active: true,
+            ..BeliefSlot::default()
+        };
+        lob_actors[1] = BeliefSlot {
+            pos_xy: [10.0, 1.5],
+            vel_xy: [0.0, 2.0],
+            active: true,
+            ..BeliefSlot::default()
+        };
+        let lob_ball = BallBelief {
+            pos_xy: [1.4, 0.0],
+            vel_xy: [6.0, 1.2],
+            in_flight: true,
+            visible: true,
+            ..BallBelief::default()
+        };
+        let (l_slot, l_meet) = lob_ball
+            .estimate_pass_receiver_meet_point(&lob_actors, 0)
+            .expect("receiver ahead of lob must match");
+        assert_eq!(l_slot, 1, "passer behind ball at cur_dist=1.4m must be excluded");
+
+        // Case D: Exact 180-degree Home/Away symmetry
+        let mut mir_actors = [BeliefSlot::default(); 10];
+        mir_actors[5] = BeliefSlot {
+            pos_xy: [0.0, 0.0],
+            vel_xy: [0.0, 0.0],
+            active: true,
+            ..BeliefSlot::default()
+        };
+        mir_actors[6] = BeliefSlot {
+            pos_xy: [-10.0, -1.5],
+            vel_xy: [0.0, -2.0],
+            active: true,
+            ..BeliefSlot::default()
+        };
+        let mir_ball = BallBelief {
+            pos_xy: [-1.4, 0.0],
+            vel_xy: [-6.0, -1.2],
+            in_flight: true,
+            visible: true,
+            ..BallBelief::default()
+        };
+        let (m_slot, m_meet) = mir_ball
+            .estimate_pass_receiver_meet_point(&mir_actors, 1)
+            .expect("mirrored away receiver must match");
+        assert_eq!(m_slot, 6);
+        assert!(
+            (m_meet[0] + l_meet[0]).abs() < 1.0e-9 && (m_meet[1] + l_meet[1]).abs() < 1.0e-9,
+            "180-deg symmetry broken: home={:?} vs away={:?}",
+            l_meet,
+            m_meet
+        );
     }
 }

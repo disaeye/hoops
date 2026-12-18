@@ -398,74 +398,119 @@ impl SimulationEngine {
             assigned[slot] = true;
         }
 
-        // 2. 从剩余活跃槽位结合 primary_handlers / ball_handle / pass_vision 选定 PrimaryInitiator
-        let mut best_init: Option<(usize, f64)> = None;
-        for &slot in &active_slots[..active_len] {
-            if assigned[slot] {
-                continue;
-            }
-            let r = lineup[slot];
-            let rank = usize::from(r) % 15;
-            let snap = &self.teams[team_idx].players[rank];
-            let bh = f64::from(snap.attributes[AttrIdx::BallHandle]);
-            let pv = f64::from(snap.attributes[AttrIdx::PassVision]);
-            let pa = f64::from(snap.attributes[AttrIdx::PassAccuracy]);
-            let tp = f64::from(snap.attributes[AttrIdx::ThreePoint]);
-            let handler_bonus = tactics
-                .primary_handlers
-                .as_slice()
-                .iter()
-                .position(|&h| usize::from(h) == rank)
-                .map_or(0.0, |pos| (26.0 - (pos as f64) * 5.0).max(12.0));
-            let score = bh * 0.40 + pv * 0.30 + pa * 0.20 + tp * 0.10 + handler_bonus;
-            if best_init.is_none_or(|(_, bs)| score > bs) {
-                best_init = Some((slot, score));
-            }
-        }
-        if let Some((init_slot, _)) = best_init {
-            roles[init_slot] = OffensiveRole::PrimaryInitiator;
-            assigned[init_slot] = true;
-        } else {
-            // 极端 2v2 全内线场景回退：让最高持球/传球能力的活跃槽位担任发起点
-            let fallback_slot = active_slots[0];
-            roles[fallback_slot] = OffensiveRole::PrimaryInitiator;
-            assigned[fallback_slot] = true;
-        }
+        // 2. 战术概念驱动角色绑定（Concept-Aware Role Binding）：
+        // 在 SplitAction / HornsAction 下，若已存在高位轴心（HighPostHub）且外线有 >= 2 名合格持球手，
+        // 优先把全队最高三分+无球移动的精英射手绑定为 MovementShooter，释放无球绕掩护体系，
+        // 再由次级持球手担任 PrimaryInitiator；切换到 HighPnrSpread / FiveOutMotion 等概念时则先定主控。
+        let has_high_post_hub = active_slots[..active_len]
+            .iter()
+            .any(|&s| assigned[s] && roles[s] == OffensiveRole::HighPostHub);
+        let unassigned_ball_handlers = active_slots[..active_len]
+            .iter()
+            .filter(|&&s| {
+                !assigned[s]
+                    && self.teams[team_idx].players[usize::from(lineup[s]) % 15].attributes
+                        [AttrIdx::BallHandle]
+                        >= 76
+            })
+            .count();
+        let offball_shooter_first =
+            matches!(concept, PlayConcept::SplitAction | PlayConcept::HornsAction)
+                && has_high_post_hub
+                && unassigned_ball_handlers >= 2;
 
-        // 3. 剩余外线按 three_pt + zone_weights[3..=4] + drive_vs_pullup + badges 分配 MovementShooter / SecondaryCreator / CornerSpacer
-        let mut best_shooter: Option<(usize, f64)> = None;
-        for &slot in &active_slots[..active_len] {
-            if assigned[slot] {
-                continue;
+        let pick_best_shooter = |assigned: &[bool; 5]| -> Option<(usize, f64)> {
+            let mut best_shooter: Option<(usize, f64)> = None;
+            for &slot in &active_slots[..active_len] {
+                if assigned[slot] {
+                    continue;
+                }
+                let r = lineup[slot];
+                let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+                let tp = f64::from(snap.attributes[AttrIdx::ThreePoint]);
+                if tp < 74.0 {
+                    continue;
+                }
+                let cs = f64::from(snap.attributes[AttrIdx::CatchAndShoot]);
+                let obm = f64::from(snap.attributes[AttrIdx::OffBallMovement]);
+                let z34 = snap.tendencies.zone_weights[3] + snap.tendencies.zone_weights[4];
+                let pullup_pref = 1.0 - snap.tendencies.drive_vs_pullup;
+                let badge_bonus = if self.player_has_badge(snap, "b01_catch_shoot") {
+                    6.0
+                } else {
+                    0.0
+                } + if self.player_has_badge(snap, "b02_corner_specialist") {
+                    4.0
+                } else {
+                    0.0
+                };
+                let score = tp * 0.42
+                    + cs * 0.24
+                    + obm * 0.14
+                    + z34 * 35.0
+                    + pullup_pref * 18.0
+                    + badge_bonus;
+                if best_shooter.is_none_or(|(_, bs)| score > bs) {
+                    best_shooter = Some((slot, score));
+                }
             }
-            let r = lineup[slot];
-            let snap = &self.teams[team_idx].players[usize::from(r) % 15];
-            let tp = f64::from(snap.attributes[AttrIdx::ThreePoint]);
-            if tp < 74.0 {
-                continue;
+            best_shooter
+        };
+
+        let pick_best_initiator = |assigned: &[bool; 5]| -> Option<(usize, f64)> {
+            let mut best_init: Option<(usize, f64)> = None;
+            for &slot in &active_slots[..active_len] {
+                if assigned[slot] {
+                    continue;
+                }
+                let r = lineup[slot];
+                let rank = usize::from(r) % 15;
+                let snap = &self.teams[team_idx].players[rank];
+                let bh = f64::from(snap.attributes[AttrIdx::BallHandle]);
+                let pv = f64::from(snap.attributes[AttrIdx::PassVision]);
+                let pa = f64::from(snap.attributes[AttrIdx::PassAccuracy]);
+                let tp = f64::from(snap.attributes[AttrIdx::ThreePoint]);
+                let handler_bonus = tactics
+                    .primary_handlers
+                    .as_slice()
+                    .iter()
+                    .position(|&h| usize::from(h) == rank)
+                    .map_or(0.0, |pos| (26.0 - (pos as f64) * 5.0).max(12.0));
+                let score = bh * 0.40 + pv * 0.30 + pa * 0.20 + tp * 0.10 + handler_bonus;
+                if best_init.is_none_or(|(_, bs)| score > bs) {
+                    best_init = Some((slot, score));
+                }
             }
-            let cs = f64::from(snap.attributes[AttrIdx::CatchAndShoot]);
-            let obm = f64::from(snap.attributes[AttrIdx::OffBallMovement]);
-            let z34 = snap.tendencies.zone_weights[3] + snap.tendencies.zone_weights[4];
-            let pullup_pref = 1.0 - snap.tendencies.drive_vs_pullup;
-            let badge_bonus = if self.player_has_badge(snap, "b01_catch_shoot") {
-                6.0
+            best_init
+        };
+
+        if offball_shooter_first {
+            if let Some((sh_slot, _)) = pick_best_shooter(&assigned) {
+                roles[sh_slot] = OffensiveRole::MovementShooter;
+                assigned[sh_slot] = true;
+            }
+            if let Some((init_slot, _)) = pick_best_initiator(&assigned) {
+                roles[init_slot] = OffensiveRole::PrimaryInitiator;
+                assigned[init_slot] = true;
             } else {
-                0.0
-            } + if self.player_has_badge(snap, "b02_corner_specialist") {
-                4.0
-            } else {
-                0.0
-            };
-            let score =
-                tp * 0.42 + cs * 0.24 + obm * 0.14 + z34 * 35.0 + pullup_pref * 18.0 + badge_bonus;
-            if best_shooter.is_none_or(|(_, bs)| score > bs) {
-                best_shooter = Some((slot, score));
+                let fallback_slot = active_slots[0];
+                roles[fallback_slot] = OffensiveRole::PrimaryInitiator;
+                assigned[fallback_slot] = true;
             }
-        }
-        if let Some((sh_slot, _)) = best_shooter {
-            roles[sh_slot] = OffensiveRole::MovementShooter;
-            assigned[sh_slot] = true;
+        } else {
+            if let Some((init_slot, _)) = pick_best_initiator(&assigned) {
+                roles[init_slot] = OffensiveRole::PrimaryInitiator;
+                assigned[init_slot] = true;
+            } else {
+                // 极端 2v2 全内线场景回退：让最高持球/传球能力的活跃槽位担任发起点
+                let fallback_slot = active_slots[0];
+                roles[fallback_slot] = OffensiveRole::PrimaryInitiator;
+                assigned[fallback_slot] = true;
+            }
+            if let Some((sh_slot, _)) = pick_best_shooter(&assigned) {
+                roles[sh_slot] = OffensiveRole::MovementShooter;
+                assigned[sh_slot] = true;
+            }
         }
 
         let mut best_creator: Option<(usize, f64)> = None;

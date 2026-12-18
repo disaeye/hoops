@@ -184,6 +184,7 @@ impl SimulationEngine {
                 commit_ticks: 6,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::ARRIVED_TARGET,
             });
@@ -541,6 +542,7 @@ impl SimulationEngine {
                     commit_ticks: 7,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::PASS_IN_FLIGHT
                         | abort_flags::SHOT_RELEASED
                         | abort_flags::ARRIVED_TARGET,
                 });
@@ -584,6 +586,7 @@ impl SimulationEngine {
                 commit_ticks: 6,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::ARRIVED_TARGET,
             });
@@ -728,6 +731,7 @@ impl SimulationEngine {
                     commit_ticks: 7,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::PASS_IN_FLIGHT
                         | abort_flags::SHOT_RELEASED
                         | abort_flags::SCREEN_CONTACT,
                 });
@@ -775,6 +779,7 @@ impl SimulationEngine {
                     commit_ticks: 6,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::PASS_IN_FLIGHT
                         | abort_flags::SHOT_RELEASED
                         | abort_flags::ARRIVED_TARGET,
                 });
@@ -1275,6 +1280,7 @@ impl SimulationEngine {
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::ARRIVED_TARGET,
             });
@@ -1319,6 +1325,7 @@ impl SimulationEngine {
             commit_ticks: 7,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
+                | abort_flags::PASS_IN_FLIGHT
                 | abort_flags::SHOT_RELEASED
                 | abort_flags::HANDLER_DRIVING,
         });

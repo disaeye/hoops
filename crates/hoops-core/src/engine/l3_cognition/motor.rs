@@ -277,7 +277,13 @@ impl SimulationEngine {
             let ball_xy = h.belief.ball.pos_xy;
             let is_ball_handler =
                 team_idx == off_idx && self.state.ball.owner_slot == Some(slot as u8);
-            let avoidance_exempt = h.intent.kind == IntentKind::SetScreen;
+            let is_meet_pass = team_idx == off_idx
+                && !is_ball_handler
+                && h.belief.ball.in_flight
+                && !h.belief.ball.is_shot
+                && h.intent.kind == IntentKind::Relocate
+                && h.intent.target_slot == slot as u8;
+            let avoidance_exempt = h.intent.kind == IntentKind::SetScreen || is_meet_pass;
             let raw_dist_to_tgt = libm::hypot(
                 h.intent.target_xy[0] - my_xy[0],
                 h.intent.target_xy[1] - my_xy[1],
@@ -877,7 +883,7 @@ impl SimulationEngine {
                             .state
                             .sim_tick
                             .saturating_sub(self.state.ball.last_pass_completed_tick)
-                            <= 8;
+                            <= 12;
                 let action_for_windup = match form {
                     ShotForm::Dunk => PlayerActionState::Dunk,
                     ShotForm::Layup => PlayerActionState::Layup,
@@ -1125,12 +1131,16 @@ impl SimulationEngine {
             .belief
             .actors[usize::from(target_slot_u8)]
         .signal_cue;
-        let lead_factor = crate::engine::l3_cognition::affordance::pass_lead_factor(
+        let raw_lead = crate::engine::l3_cognition::affordance::pass_lead_factor(
             [rx, ry],
             [rvx, rvy],
             rim_xy,
             target_cue,
         );
+        // 长传/后场推进传球随距离衰减提前量，防止外推点超出接球人物理可达包络
+        let raw_pass_dist = libm::hypot(rx - px, ry - py);
+        let dist_decay = (1.0 - ((raw_pass_dist - 8.5).max(0.0) / 14.0) * 0.55).clamp(0.45, 1.0);
+        let lead_factor = raw_lead * dist_decay;
         let Some(validated_lead) = feasibility::solve_intercept_xy(
             &self.geom,
             [px, py],
