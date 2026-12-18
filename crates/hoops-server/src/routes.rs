@@ -291,6 +291,10 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::whatif::whatif_handler),
         )
         .route(
+            "/api/v1/simulations/{sim_id}/diagnose",
+            get(crate::whatif::diagnose_handler),
+        )
+        .route(
             "/api/v1/simulations/{sim_id}/narrative",
             get(narrative_handler),
         )

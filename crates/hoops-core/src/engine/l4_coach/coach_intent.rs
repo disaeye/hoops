@@ -351,6 +351,48 @@ impl SimulationEngine {
         if let (Some(d), Some(o)) = (locked_def, locked_off) {
             Self::assign_matchup_pair(&mut matchups, d, o);
         }
+        // 非 5v5 沙箱场景下确保活跃防守槽位始终对位活跃进攻槽位，不盯防 ROSTER_IDX_NONE；
+        // 5v5 时所有 attackers 均非空，此段完全无副作用。
+        let mut active_off = [0u8; 5];
+        let mut active_off_len = 0usize;
+        for (o_pos, &r) in attackers.iter().enumerate() {
+            if r != ROSTER_IDX_NONE {
+                active_off[active_off_len] = o_pos as u8;
+                active_off_len += 1;
+            }
+        }
+        if active_off_len > 0 && active_off_len < 5 {
+            let mut assigned_off = [false; 5];
+            for (d_pos, &def_r) in defenders.iter().enumerate() {
+                if def_r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let o_pos = usize::from(matchups[d_pos]);
+                if o_pos < 5 && attackers[o_pos] != ROSTER_IDX_NONE {
+                    assigned_off[o_pos] = true;
+                }
+            }
+            let mut rr_cursor = 0usize;
+            for (d_pos, &def_r) in defenders.iter().enumerate() {
+                if def_r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let o_pos = usize::from(matchups[d_pos]);
+                if o_pos >= 5 || attackers[o_pos] == ROSTER_IDX_NONE {
+                    let chosen = active_off[..active_off_len]
+                        .iter()
+                        .copied()
+                        .find(|&cand| !assigned_off[usize::from(cand)])
+                        .unwrap_or_else(|| {
+                            let c = active_off[rr_cursor % active_off_len];
+                            rr_cursor += 1;
+                            c
+                        });
+                    matchups[d_pos] = chosen;
+                    assigned_off[usize::from(chosen)] = true;
+                }
+            }
+        }
         self.state.defense_plans[def_idx].set_matchups(matchups);
     }
 

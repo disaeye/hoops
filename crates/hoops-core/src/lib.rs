@@ -20,6 +20,7 @@ pub mod hash;
 pub mod intent;
 pub mod intent_state;
 pub mod journal;
+pub mod lab;
 pub mod model;
 pub mod offball;
 pub mod perception;

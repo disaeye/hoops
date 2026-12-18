@@ -8,7 +8,8 @@ use axum::Json;
 use hoops_core::NullSimSink;
 use hoops_core::{
     sha256_bytes, AnchoredCommand, ChallengeWindowState, CommandPayload, CommandPhase, CommandSide,
-    DebugOverlayFrameV1, EngineCheckpointSnapshotV2, EngineCursor, GameRecordEventV1,
+    DebugOverlayFrameV1, DecisionDiagnosticConfig, DecisionDiagnosticRecord,
+    DiagnosticCandidateScore, EngineCheckpointSnapshotV2, EngineCursor, GameRecordEventV1,
     IngressCommand, MatchInitSpecV2, PublicFrameV1, ReplayManifest, ReplayVerificationV1,
     SimulationEngine, StepStatus, SystemCommand, VecSimSink,
 };
@@ -17,7 +18,6 @@ use hoops_output::{
     decode_soa_zstd_archive_range, encode_soa_zstd_archive, project_match_analytics,
     AnalyticsVisibility, CheckpointIndex, HReplayContainer, Hps1Header, LiveBoxScoreState,
     MatchAnalyticsSummary, PbpZhContext, StreamVisibility, WhatIfCausalDelta,
-    CHECKPOINT_INDEX_INTERVAL,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -27,7 +27,10 @@ use crate::archive_store::{
 };
 use crate::auth::{Claims, ExternalCoachCommand, ExternalCommandRequest, Role};
 use crate::batch_scheduler::{BatchMode, BatchResultRecord};
-use crate::checkpoint_index::load_or_build_checkpoint_index;
+use crate::checkpoint_index::{
+    load_or_build_checkpoint_index, load_or_build_checkpoint_index_for_replay,
+    restore_engine_at_tick,
+};
 use crate::config::BATCH_POOL_HWM_BYTES;
 use crate::error::ApiError;
 use crate::live_actor::decode_raw_bundle_for_browser;
@@ -980,12 +983,6 @@ fn baseline_from_checkpoint_index(
     let horizon_tick = horizon_cutoff.unwrap_or(u32::MAX);
     let internal = |msg: &str| ApiError::internal(msg);
 
-    let anchor_tick = index
-        .anchor_tick_for(effective_branch)
-        .ok_or_else(|| internal("checkpoint index has no anchor"))?;
-    let snapshot = index
-        .anchor_for(effective_branch)
-        .ok_or_else(|| internal("checkpoint index has no anchor"))?;
     if frames.len() != index.frame_count as usize
         || debug.len() != frames.len()
         || frames
@@ -1006,58 +1003,7 @@ fn baseline_from_checkpoint_index(
         return Err(internal("archive ends before the branch tick"));
     }
 
-    let mut sink = NullSimSink;
-    let mut eng = Box::new(
-        SimulationEngine::from_checkpoint_snapshot(init_spec, snapshot.clone(), &mut sink)
-            .map_err(|e| internal(&format!("index engine restore: {e:?}")))?,
-    );
-    if eng.state.sim_tick != anchor_tick {
-        return Err(internal("restored engine tick disagrees with its anchor"));
-    }
-    let mut ci = cmds.partition_point(|c| c.resolved_tick < anchor_tick);
-    // Reject snapshots containing an anchored command at this very tick (including
-    // any index built before PreTick anchoring was corrected), even for zero catch-up.
-    let expected_ingress = cmds.get(ci).map_or_else(
-        || cmds.last().map_or(1, |c| c.ingress_seq.saturating_add(1)),
-        |c| c.ingress_seq,
-    );
-    if expected_ingress != eng.state.next_ingress_seq {
-        return Err(internal(
-            "checkpoint ingress watermark disagrees with replay",
-        ));
-    }
-    let mut guard = 0usize;
-    while eng.state.sim_tick < effective_branch && guard <= CHECKPOINT_INDEX_INTERVAL as usize {
-        guard += 1;
-        while ci < cmds.len()
-            && cmds[ci].resolved_tick == eng.state.sim_tick
-            && cmds[ci].resolved_phase == CommandPhase::PreTick
-        {
-            eng.replay_anchored_command(cmds[ci], &mut sink)
-                .map_err(|e| internal(&format!("index catch-up pretick cmd: {e:?}")))?;
-            ci += 1;
-        }
-        let mut st = eng.step(&mut sink);
-        while let StepStatus::AwaitingPostWhistle { .. } = st {
-            while ci < cmds.len()
-                && cmds[ci].resolved_tick == eng.state.sim_tick
-                && cmds[ci].resolved_phase == CommandPhase::PostWhistle
-            {
-                eng.replay_anchored_command(cmds[ci], &mut sink)
-                    .map_err(|e| internal(&format!("index catch-up postwhistle cmd: {e:?}")))?;
-                ci += 1;
-            }
-            st = eng.step(&mut sink);
-        }
-        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
-            break;
-        }
-    }
-    if eng.state.sim_tick != effective_branch {
-        return Err(internal(
-            "match ended before the branch tick during index catch-up",
-        ));
-    }
+    let (eng, _ci) = restore_engine_at_tick(manifest, index, effective_branch)?;
     let branch_snapshot = Box::new(eng.capture_checkpoint_snapshot());
     let branch_prefix_frames = frames.partition_point(|f| f.tick < effective_branch);
     let branch_prefix_debug = debug.partition_point(|d| d.tick < effective_branch);
@@ -1858,6 +1804,370 @@ fn persist_variant_zero_artifacts(
     })
 }
 
+pub const MAX_DIAGNOSE_WINDOW_TICKS: u32 = 60;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiagnoseQuery {
+    pub tick: u32,
+    pub slot: u8,
+    #[serde(default)]
+    pub window: Option<u32>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnoseStage1Perception {
+    pub ball_holder_slot: u8,
+    pub ball_holder_roster_idx: u8,
+    pub ball_pos_m: [f64; 2],
+    pub player_pos_m: [f64; 2],
+    pub speed_m_s: f64,
+    pub yaw_rad: f64,
+    pub dist_to_rim_m: f64,
+    pub openness_m: f64,
+    pub nearest_def_roster_idx: u8,
+    pub nearest_def_dist_m: f64,
+    pub second_def_dist_m: f64,
+    pub shot_clock_ds: Option<u16>,
+    pub game_clock_ds: u16,
+    pub quarter: u8,
+    pub rim_corridor_protectors: u8,
+    pub paint_rim_protectors: u8,
+    pub nearest_rim_protector_dist_m: Option<f64>,
+    pub defender_hip_lag_rad: f64,
+    pub pre_catch_scanned: bool,
+    pub drive_delta_t_ms: i16,
+    pub contest_at_release_cm: u16,
+    pub shot_window_clear: bool,
+    pub defender_closeout_overshoot: bool,
+    pub advantage_pass_target_open_cm: u16,
+    pub extra_pass_window: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnoseStage2Situation {
+    pub role: String,
+    pub shell_role: Option<String>,
+    pub play_concept: String,
+    pub active_play_id: String,
+    pub play_phase_idx: u8,
+    pub play_status: String,
+    pub observed_pnr_coverage: String,
+    pub pnr_screen_angle_quality: f64,
+    pub pnr_roller_advantage_cm: i16,
+    pub help_pull_count: u8,
+    pub clutch_hierarchy_active: bool,
+    pub in_backcourt_phase: bool,
+    pub on_ball_advantage: f32,
+    pub rim_protection_index: f32,
+    pub help_rotation_gap: f32,
+    pub clock_urgency: f32,
+    pub def_set_index: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnoseStage3Affordances {
+    pub mode: String,
+    pub legal_count: usize,
+    pub top_candidates: Vec<DiagnosticCandidateScore>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnoseStage4Decision {
+    pub chosen_action: Option<String>,
+    pub window_state: String,
+    pub source: String,
+    pub active_intent: String,
+    pub cooldown_remaining_ticks: u32,
+    pub cadence_ticks: u8,
+    pub next_eval_tick: u32,
+    pub commit_ticks: u16,
+    pub elapsed_ticks: u16,
+    pub feet_set_ticks: u16,
+    pub action_state: String,
+    pub hold_active: bool,
+    pub switch_iso_active: bool,
+    pub transition_reason: String,
+    pub pump_fake_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnoseStage5Execution {
+    pub applied_action: Option<String>,
+    pub veto_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnoseTickRecord {
+    pub tick: u32,
+    pub possession_id: u32,
+    pub team_side: u8,
+    pub player_slot: u8,
+    pub player_roster_idx: u8,
+    pub player_name: String,
+    pub stage1_perception: DiagnoseStage1Perception,
+    pub stage2_situation: DiagnoseStage2Situation,
+    pub stage3_affordances: DiagnoseStage3Affordances,
+    pub stage4_decision: DiagnoseStage4Decision,
+    pub stage5_execution: DiagnoseStage5Execution,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnoseResponse {
+    pub sim_id: String,
+    pub tick: u32,
+    pub slot: u8,
+    pub window: u32,
+    pub from_tick: u32,
+    pub to_tick: u32,
+    pub records: Vec<DiagnoseTickRecord>,
+}
+
+fn map_diagnostic_record(rec: DecisionDiagnosticRecord) -> DiagnoseTickRecord {
+    DiagnoseTickRecord {
+        tick: rec.tick,
+        possession_id: rec.possession_id,
+        team_side: rec.team_side,
+        player_slot: rec.player_slot,
+        player_roster_idx: rec.player_roster_idx,
+        player_name: rec.player_name,
+        stage1_perception: DiagnoseStage1Perception {
+            ball_holder_slot: rec.perception.ball_holder_slot,
+            ball_holder_roster_idx: rec.perception.ball_holder_roster_idx,
+            ball_pos_m: rec.perception.ball_pos_m,
+            player_pos_m: rec.perception.player_pos_m,
+            speed_m_s: rec.perception.handler_speed_m_s,
+            yaw_rad: rec.perception.handler_yaw_rad,
+            dist_to_rim_m: rec.perception.dist_to_rim_m,
+            openness_m: rec.perception.openness_m,
+            nearest_def_roster_idx: rec.perception.nearest_def_roster_idx,
+            nearest_def_dist_m: rec.perception.nearest_def_dist_m,
+            second_def_dist_m: rec.perception.second_def_dist_m,
+            shot_clock_ds: rec.perception.shot_clock_ds,
+            game_clock_ds: rec.perception.game_clock_ds,
+            quarter: rec.perception.quarter,
+            rim_corridor_protectors: rec.perception.rim_corridor_protectors,
+            paint_rim_protectors: rec.perception.paint_rim_protectors,
+            nearest_rim_protector_dist_m: rec.perception.nearest_rim_protector_dist_m,
+            defender_hip_lag_rad: rec.perception.defender_hip_lag_rad,
+            pre_catch_scanned: rec.perception.pre_catch_scanned,
+            drive_delta_t_ms: rec.perception.drive_delta_t_ms,
+            contest_at_release_cm: rec.perception.contest_at_release_cm,
+            shot_window_clear: rec.perception.shot_window_clear,
+            defender_closeout_overshoot: rec.perception.defender_closeout_overshoot,
+            advantage_pass_target_open_cm: rec.perception.advantage_pass_target_open_cm,
+            extra_pass_window: rec.perception.extra_pass_window,
+        },
+        stage2_situation: DiagnoseStage2Situation {
+            role: rec.role,
+            shell_role: rec.perception.shell_role,
+            play_concept: rec.perception.play_concept,
+            active_play_id: rec.intent.active_play_id,
+            play_phase_idx: rec.intent.play_phase_idx,
+            play_status: rec.intent.play_status,
+            observed_pnr_coverage: rec.perception.observed_pnr_coverage,
+            pnr_screen_angle_quality: rec.perception.pnr_screen_angle_quality,
+            pnr_roller_advantage_cm: rec.perception.pnr_roller_advantage_cm,
+            help_pull_count: rec.perception.help_pull_count,
+            clutch_hierarchy_active: rec.perception.clutch_hierarchy_active,
+            in_backcourt_phase: rec.perception.in_backcourt_phase,
+            on_ball_advantage: rec.perception.on_ball_advantage,
+            rim_protection_index: rec.perception.rim_protection_index,
+            help_rotation_gap: rec.perception.help_rotation_gap,
+            clock_urgency: rec.perception.clock_urgency,
+            def_set_index: rec.perception.def_set_index,
+        },
+        stage3_affordances: DiagnoseStage3Affordances {
+            mode: rec.opportunity.mode,
+            legal_count: rec.opportunity.legal_count,
+            top_candidates: rec.opportunity.top_candidates,
+        },
+        stage4_decision: DiagnoseStage4Decision {
+            chosen_action: rec.decision.chosen_action,
+            window_state: rec.decision.window_state,
+            source: rec.decision.source,
+            active_intent: rec.decision.active_intent,
+            cooldown_remaining_ticks: rec.decision.cooldown_remaining_ticks,
+            cadence_ticks: rec.decision.cadence_ticks,
+            next_eval_tick: rec.decision.next_eval_tick,
+            commit_ticks: rec.decision.commit_ticks,
+            elapsed_ticks: rec.decision.elapsed_ticks,
+            feet_set_ticks: rec.decision.feet_set_ticks,
+            action_state: rec.intent.action_state,
+            hold_active: rec.intent.hold_active,
+            switch_iso_active: rec.intent.switch_iso_active,
+            transition_reason: rec.intent.transition_reason,
+            pump_fake_active: rec.intent.pump_fake_active,
+        },
+        stage5_execution: DiagnoseStage5Execution {
+            applied_action: rec.execution.applied_action,
+            veto_reason: rec.execution.veto_reason,
+        },
+    }
+}
+
+pub async fn diagnose_handler(
+    State(state): State<AppState>,
+    Path(sim_id): Path<String>,
+    Query(query): Query<DiagnoseQuery>,
+    headers: HeaderMap,
+) -> Result<Json<DiagnoseResponse>, ApiError> {
+    let claims = state
+        .auth
+        .extract_from_headers_or_query(&headers, query.token.as_deref())?;
+    check_sim_token_binding(&claims, &sim_id)?;
+
+    if query.slot >= 10 {
+        return Err(ApiError::bad_request(
+            "InvalidDiagnoseSlot",
+            format!("slot must be in 0..10, got {}", query.slot),
+        ));
+    }
+    let window = query.window.unwrap_or(1);
+    if window == 0 || window > MAX_DIAGNOSE_WINDOW_TICKS {
+        return Err(ApiError::bad_request(
+            "InvalidDiagnoseWindow",
+            format!("window must be in 1..={MAX_DIAGNOSE_WINDOW_TICKS}, got {window}"),
+        ));
+    }
+
+    let entry = state
+        .archive_store
+        .get_entry(&sim_id)
+        .ok_or_else(|| ApiError::not_found("SimulationNotFound", format!("unknown {sim_id}")))?;
+
+    if entry.kind == SimulationKind::BatchFast {
+        return Err(ApiError::conflict(
+            "ArtifactsDisabledInFastBatch",
+            "FastBatch simulations have no replay artifacts for on-demand diagnosis",
+        ));
+    }
+    if entry.lifecycle == MatchLifecycleState::Aborted {
+        return Err(ApiError::gone(
+            "MatchAborted",
+            entry.abort_reason.unwrap_or_else(|| "aborted".to_owned()),
+        ));
+    }
+    if entry.lifecycle != MatchLifecycleState::Finished && claims.role != Role::ServiceAdmin {
+        return Err(ApiError::forbidden(
+            "DiagnoseForbiddenBeforeMatchEnd",
+            "on-demand decision diagnosis is locked until match completion for non-admin roles",
+        ));
+    }
+
+    let replay_uri = resolve_replay_uri(&entry)?;
+    let replay_bytes = state
+        .archive_store
+        .read_artifact_async(&replay_uri)
+        .await
+        .map_err(|e| ApiError::internal(format!("read replay: {e}")))?;
+    let hreplay = HReplayContainer::from_bytes(&replay_bytes)
+        .map_err(|e| ApiError::internal(format!("decode replay: {e}")))?;
+
+    let orig_final_tick = hreplay
+        .manifest
+        .verification
+        .as_ref()
+        .map_or(entry.last_tick, |v| v.final_tick);
+    if query.tick == 0 || query.tick > orig_final_tick {
+        return Err(ApiError::bad_request(
+            "DiagnoseTickOutOfRange",
+            format!("tick {} must be within 1..={orig_final_tick}", query.tick),
+        ));
+    }
+
+    let _permit = state
+        .quotas
+        .batch_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            ApiError::service_unavailable("BatchSemaphoreClosed", "shutting down", Some(1))
+        })?;
+
+    let archive_store = Arc::clone(&state.archive_store);
+    let base_entry = entry.clone();
+    let target_tick = query.tick;
+    let slot = query.slot;
+    let to_tick = target_tick
+        .saturating_add(window.saturating_sub(1))
+        .min(orig_final_tick);
+    let resp_sim_id = sim_id.clone();
+
+    let response = tokio::task::spawn_blocking(move || -> Result<DiagnoseResponse, ApiError> {
+        let manifest = hreplay.manifest;
+        let index =
+            load_or_build_checkpoint_index_for_replay(&archive_store, &base_entry, &manifest)?;
+        let (mut eng, mut ci) = restore_engine_at_tick(&manifest, &index, target_tick)?;
+
+        let max_records = usize::try_from(window).unwrap_or(60).max(1) * 4;
+        eng.enable_decision_diagnostic_filtered(
+            DecisionDiagnosticConfig {
+                from_tick: target_tick,
+                to_tick,
+                player_roster_idx: None,
+                max_candidates: 8,
+            },
+            Some(slot),
+            max_records,
+        );
+
+        let cmds = &manifest.applied_commands;
+        let mut sink = NullSimSink;
+        let mut guard = 0u32;
+        while eng.state.sim_tick <= to_tick && guard <= window.saturating_add(2) {
+            guard += 1;
+            while ci < cmds.len()
+                && cmds[ci].resolved_tick == eng.state.sim_tick
+                && cmds[ci].resolved_phase == CommandPhase::PreTick
+            {
+                eng.replay_anchored_command(cmds[ci], &mut sink)
+                    .map_err(|e| ApiError::internal(format!("diagnose pretick cmd: {e:?}")))?;
+                ci += 1;
+            }
+            let mut st = eng.step(&mut sink);
+            while let StepStatus::AwaitingPostWhistle { .. } = st {
+                while ci < cmds.len()
+                    && cmds[ci].resolved_tick == eng.state.sim_tick
+                    && cmds[ci].resolved_phase == CommandPhase::PostWhistle
+                {
+                    eng.replay_anchored_command(cmds[ci], &mut sink)
+                        .map_err(|e| {
+                            ApiError::internal(format!("diagnose postwhistle cmd: {e:?}"))
+                        })?;
+                    ci += 1;
+                }
+                st = eng.step(&mut sink);
+            }
+            if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+                break;
+            }
+        }
+
+        let records = eng
+            .take_diagnostic_records()
+            .into_iter()
+            .map(map_diagnostic_record)
+            .collect();
+
+        Ok(DiagnoseResponse {
+            sim_id: resp_sim_id,
+            tick: target_tick,
+            slot,
+            window,
+            from_tick: target_tick,
+            to_tick,
+            records,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("diagnose task join: {e}")))??;
+
+    Ok(Json(response))
+}
+
 #[cfg(test)]
 mod baseline_differential_tests {
     use super::*;
@@ -1866,6 +2176,7 @@ mod baseline_differential_tests {
         CanonicalLeBytes, PlayerCoachCommand, SimulationEngine, StateHashMode, TickHashesRecord,
         VecSimSink,
     };
+    use hoops_output::CHECKPOINT_INDEX_INTERVAL;
 
     fn repo_root() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

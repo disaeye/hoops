@@ -222,6 +222,23 @@
     </section>
 
     <section class="left-col" id="inspector-drawer" aria-label="模拟与执教控制面板">
+      <div class="card player-diag-panel" id="player-diag-panel" hidden>
+        <div class="player-diag-head">
+          <div class="player-diag-title-wrap">
+            <span class="player-diag-badge" id="player-diag-badge">--</span>
+            <div>
+              <h2 id="player-diag-title">五段式因果诊断</h2>
+              <div class="player-diag-meta" id="player-diag-meta">点击球场任意球员查看实时诊断</div>
+            </div>
+          </div>
+          <div class="player-diag-actions">
+            <button id="btn-player-diag-refresh" class="btn-secondary btn-xs" type="button" title="按当前帧刷新诊断">刷新</button>
+            <button id="btn-player-diag-close" class="btn-secondary btn-xs" type="button" aria-label="关闭球员诊断面板">✕</button>
+          </div>
+        </div>
+        <div id="player-diag-status" class="player-diag-status" hidden></div>
+        <div id="player-diag-body" class="player-diag-body"></div>
+      </div>
       <div class="card launcher mobile-active" id="launch-panel" data-mobile-card="launch">
         <h2>启动对局</h2>
         <form id="launch-form">

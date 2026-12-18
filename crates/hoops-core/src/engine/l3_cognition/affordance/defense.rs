@@ -1,0 +1,1032 @@
+//! L3 防守可供性生成（BoxOut / StuntRecover / ContestShot / IntentionalFoul / RotateCloseout / GuardBall / PnR / DenyPass / SwitchAssign / HelpRim）。
+
+use super::shared::{
+    compute_paint_tap_out_xy, is_shooting_action_cue, DefenseCtx, HelpDecisionMetrics,
+};
+use super::{Affordance, AffordanceSet};
+use crate::engine::l3_cognition::defensive_shell::{classify_defensive_shell, ShellRole};
+use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
+use crate::engine::SimulationEngine;
+use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
+use crate::physics::PlayableBounds;
+use hoops_spec::AttrIdx;
+
+impl SimulationEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn extract_defense_affordances(
+        &self,
+        slot: usize,
+        roster: u8,
+        off_idx: usize,
+        def_idx: usize,
+        attack_dir: f64,
+        rim_xy: (f64, f64),
+        out: &mut AffordanceSet,
+    ) {
+        let belief = &self.player_harnesses[slot].belief;
+        let my_xy = belief.actors[slot].pos_xy;
+        let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+
+        // 投篮在空中或篮板/自由球争抢期：卡位 BoxOut（兼顾 NBA 防守三秒 tap-out）
+        if self.try_push_defense_rebound_box_out(
+            slot, roster, off_idx, def_idx, attack_dir, rim_xy, my_xy, nav_bounds, out,
+        ) {
+            return;
+        }
+
+        // 自身 NBA 防守三秒退防意识：油漆区计时 >= 1.2s 时主动提出最近点 tap-out 选项重置计时
+        self.push_defense_early_3sec_tap_out(roster, attack_dir, my_xy, nav_bounds, out);
+
+        let ctx = self.build_defense_ctx(
+            slot, roster, off_idx, def_idx, attack_dir, rim_xy, my_xy, nav_bounds,
+        );
+
+        // 1. ContestShot：感知到对位进攻人（或近距离持球人）正在投篮
+        self.push_defense_contest_shot(&ctx, out);
+
+        // 1b. 己方开启战术故意犯规模式时，对位防守人（或 HackTarget 对位人）全力冲向目标实施战术犯规
+        self.push_defense_intentional_foul(&ctx, out);
+
+        // 2. 传球飞行中：射线投影接球人无人看守且本防守人是负责响应者时触发 RotateCloseout
+        self.push_defense_pass_flight_closeout(&ctx, out);
+
+        // 3. 持球主防逻辑（GuardBall + 挡拆应对：FightOverScreen / GoUnderScreen / SwitchAssign）
+        if ctx.is_on_ball {
+            self.push_defense_on_ball_and_pnr(&ctx, out);
+            return;
+        }
+
+        // 4. 无球防守逻辑：贴防/锁射手 + 掩护人换防 + X-Out 轮转 + 壳层分工协防博弈
+        self.push_defense_off_ball_shell(&ctx, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_push_defense_rebound_box_out(
+        &self,
+        slot: usize,
+        roster: u8,
+        off_idx: usize,
+        def_idx: usize,
+        attack_dir: f64,
+        rim_xy: (f64, f64),
+        my_xy: [f64; 2],
+        nav_bounds: PlayableBounds,
+        out: &mut AffordanceSet,
+    ) -> bool {
+        let belief = &self.player_harnesses[slot].belief;
+        if !(belief.ball.is_shot
+            || self.state.game_phase == crate::enums::GamePhase::ReboundScramble)
+        {
+            return false;
+        }
+        let coach = &self.coach_intents[def_idx];
+        let pos_idx = slot % 5;
+        let my_off_pos = usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
+        let my_off_slot = off_idx * 5 + my_off_pos;
+        let off_xy = if belief.actors[my_off_slot].active {
+            belief.actors[my_off_slot].pos_xy
+        } else {
+            [rim_xy.0 - attack_dir * 2.0, 0.0]
+        };
+        let to_rim_x = rim_xy.0 - off_xy[0];
+        let to_rim_y = rim_xy.1 - off_xy[1];
+        let len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+        let (bx, by) = nav_bounds.clamp(
+            off_xy[0] + (to_rim_x / len) * 0.75,
+            off_xy[1] + (to_rim_y / len) * 0.75,
+        );
+        let box_xy = [bx, by];
+        let own_paint_ds_box = self.state.players[usize::from(roster)].paint_timer_ds;
+        out.push(Affordance {
+            kind: IntentKind::BoxOut,
+            target_slot: my_off_slot as u8,
+            target_xy: box_xy,
+            expected_value: 1.05,
+            spacing_value: 0.10,
+            coach_alignment: coach.rim_protect_priority * 0.12,
+            risk_cost: if self.ruleset.clocks.defensive_3sec_enabled
+                && belief.ball.is_shot
+                && own_paint_ds_box >= 18
+            {
+                0.85
+            } else {
+                0.04
+            },
+            commit_ticks: 6,
+            abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+        });
+        if self.ruleset.clocks.defensive_3sec_enabled
+            && belief.ball.is_shot
+            && own_paint_ds_box >= 18
+        {
+            let tap_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
+            out.push(Affordance {
+                kind: IntentKind::StuntRecover,
+                target_slot: 0xFF,
+                target_xy: tap_xy,
+                expected_value: 1.45,
+                spacing_value: 0.10,
+                coach_alignment: 0.08,
+                risk_cost: 0.02,
+                commit_ticks: 2,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::ARRIVED_TARGET,
+            });
+        }
+        true
+    }
+
+    fn push_defense_early_3sec_tap_out(
+        &self,
+        roster: u8,
+        attack_dir: f64,
+        my_xy: [f64; 2],
+        nav_bounds: PlayableBounds,
+        out: &mut AffordanceSet,
+    ) {
+        let own_paint_ds_early = self.state.players[usize::from(roster)].paint_timer_ds;
+        if self.ruleset.clocks.defensive_3sec_enabled && own_paint_ds_early >= 12 {
+            let tap_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
+            out.push(Affordance {
+                kind: IntentKind::StuntRecover,
+                target_slot: 0xFF,
+                target_xy: tap_xy,
+                expected_value: 1.38 + (f32::from(own_paint_ds_early) - 12.0) * 0.10,
+                spacing_value: 0.10,
+                coach_alignment: 0.08,
+                risk_cost: 0.02,
+                commit_ticks: 2,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::ARRIVED_TARGET,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_defense_ctx(
+        &self,
+        slot: usize,
+        roster: u8,
+        off_idx: usize,
+        def_idx: usize,
+        attack_dir: f64,
+        rim_xy: (f64, f64),
+        my_xy: [f64; 2],
+        nav_bounds: PlayableBounds,
+    ) -> DefenseCtx {
+        let harness = &self.player_harnesses[slot];
+        let belief = &harness.belief;
+        let mem = &harness.memory;
+        let pos_idx = slot % 5;
+
+        // 读取己方基础对位槽位（仅读己方 defense_plans[def_idx]，绝不读对手）
+        let my_off_pos = usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
+        let my_off_slot = off_idx * 5 + my_off_pos;
+        let my_off_r = self.state.team_states[off_idx].active_lineup_slots[my_off_pos];
+        let my_off_belief = &belief.actors[my_off_slot];
+        let my_off_xy = if my_off_belief.active {
+            my_off_belief.pos_xy
+        } else {
+            [rim_xy.0 - attack_dir * 4.5, 0.0]
+        };
+
+        // 对位进攻人的公开投篮能力 + 局内热手记忆（射手重力第一性原理！）
+        let (my_off_three, my_off_speed) = if my_off_r != ROSTER_IDX_NONE {
+            let os = &self.teams[off_idx].players[usize::from(my_off_r) % 15];
+            (
+                f32::from(os.attributes[AttrIdx::ThreePoint]) / 99.0,
+                f32::from(os.attributes[AttrIdx::TopSpeed]) / 99.0,
+            )
+        } else {
+            (0.65, 0.70)
+        };
+        let my_off_hot = mem.shooter_hot_ema[my_off_pos];
+        // 距离/射程感知动态 shooter_gravity：有效三分射程内高重力，8.5m..12.5m 平滑衰减，后场 > 12.5m 趋近于 0
+        let my_off_dist_rim = libm::hypot(rim_xy.0 - my_off_xy[0], rim_xy.1 - my_off_xy[1]);
+        let range_full = (self.geom.three_arc_radius_m + 1.25).max(8.5);
+        let range_zero = range_full + 4.0;
+        let range_factor = if my_off_dist_rim <= range_full {
+            1.0_f32
+        } else if my_off_dist_rim >= range_zero {
+            0.03_f32
+        } else {
+            let t = ((my_off_dist_rim - range_full) / (range_zero - range_full)) as f32;
+            1.0 - t * 0.97
+        };
+        let base_shooter_gravity = (my_off_three * 0.78 + my_off_hot * 0.22).clamp(0.20, 1.0);
+        let shooter_gravity = (base_shooter_gravity * range_factor).clamp(0.02, 1.0);
+
+        let handler_slot = belief.ball.owner_slot as usize;
+        let has_handler =
+            handler_slot < 10 && handler_slot / 5 == off_idx && belief.actors[handler_slot].active;
+        let is_on_ball = has_handler && handler_slot == my_off_slot;
+        let handler_xy = if has_handler {
+            belief.actors[handler_slot].pos_xy
+        } else {
+            belief.ball.pos_xy
+        };
+        let handler_is_driving = has_handler
+            && (belief.actors[handler_slot].action_cue == PlayerActionState::Drive as u8
+                || belief.actors[handler_slot].signal_cue == PublicCue::AttackRim as u8);
+        let handler_calling_screen =
+            has_handler && belief.actors[handler_slot].signal_cue == PublicCue::CallScreen as u8;
+        let handler_screen_target = if handler_calling_screen {
+            belief.actors[handler_slot].signal_target_slot
+        } else {
+            0xFF
+        };
+        let my_off_slip_or_roll =
+            my_off_belief.active && my_off_belief.signal_cue == PublicCue::SlipOrRoll as u8;
+        let any_roller_visible = (0..5).any(|o_pos| {
+            let o_slot = off_idx * 5 + o_pos;
+            belief.actors[o_slot].active
+                && belief.actors[o_slot].signal_cue == PublicCue::SlipOrRoll as u8
+        });
+        let handler_is_shooting =
+            has_handler && is_shooting_action_cue(belief.actors[handler_slot].action_cue);
+
+        // 去中心化动态防守壳层分类（纯基于 WorldBelief、CourtGeometry 与己方 matchups，0-alloc、Home/Away 对称）
+        let shell = classify_defensive_shell(
+            belief,
+            &self.geom,
+            slot,
+            off_idx,
+            def_idx,
+            rim_xy,
+            attack_dir,
+            &self.state.defense_plans[def_idx].matchups(),
+            handler_xy,
+            has_handler,
+            handler_slot,
+            handler_is_driving,
+            any_roller_visible,
+        );
+
+        DefenseCtx {
+            slot,
+            roster,
+            off_idx,
+            def_idx,
+            pos_idx,
+            attack_dir,
+            rim_xy,
+            my_xy,
+            nav_bounds,
+            my_off_slot,
+            my_off_xy,
+            my_off_speed,
+            shooter_gravity,
+            handler_slot,
+            has_handler,
+            is_on_ball,
+            handler_xy,
+            handler_is_driving,
+            handler_calling_screen,
+            handler_screen_target,
+            my_off_slip_or_roll,
+            any_roller_visible,
+            handler_is_shooting,
+            shell,
+        }
+    }
+
+    fn push_defense_contest_shot(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
+        let harness = &self.player_harnesses[ctx.slot];
+        let belief = &harness.belief;
+        let mem = &harness.memory;
+        let coach = &self.coach_intents[ctx.def_idx];
+        let my_off_belief = &belief.actors[ctx.my_off_slot];
+
+        let my_off_shooting =
+            my_off_belief.active && is_shooting_action_cue(my_off_belief.action_cue);
+        if my_off_shooting || (ctx.is_on_ball && ctx.handler_is_shooting) {
+            let d = libm::hypot(
+                ctx.my_off_xy[0] - ctx.my_xy[0],
+                ctx.my_off_xy[1] - ctx.my_xy[1],
+            );
+            if d < 3.5 {
+                let dx = ctx.my_xy[0] - ctx.my_off_xy[0];
+                let dy = ctx.my_xy[1] - ctx.my_off_xy[1];
+                let inv = 1.0 / d.max(0.1);
+                let def_spd = libm::hypot(
+                    belief.actors[ctx.slot].vel_xy[0],
+                    belief.actors[ctx.slot].vel_xy[1],
+                );
+                let contest_r = if def_spd > 0.5 || d > 0.90 {
+                    (d * 0.45).min(0.85)
+                } else {
+                    0.85
+                };
+                let (cx, cy) = ctx.nav_bounds.clamp(
+                    ctx.my_off_xy[0] + dx * inv * contest_r,
+                    ctx.my_off_xy[1] + dy * inv * contest_r,
+                );
+                let contest_xy = [cx, cy];
+                out.push(Affordance {
+                    kind: IntentKind::ContestShot,
+                    target_slot: ctx.my_off_slot as u8,
+                    target_xy: contest_xy,
+                    expected_value: 1.25 - mem.foul_trouble_caution * 0.25,
+                    spacing_value: 0.10,
+                    coach_alignment: coach.perimeter_pressure * 0.15,
+                    risk_cost: mem.foul_trouble_caution * 0.22,
+                    commit_ticks: 3,
+                    abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::SHOT_RELEASED,
+                });
+            }
+        }
+    }
+
+    fn push_defense_intentional_foul(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
+        if !(self.state.team_states[ctx.def_idx].intentional_foul_mode && ctx.has_handler) {
+            return;
+        }
+        let belief = &self.player_harnesses[ctx.slot].belief;
+        let hack_pos = self.hack_target_slot(ctx.def_idx, self.teams[ctx.off_idx].team_id.as_str());
+        let target_off_slot = hack_pos
+            .map(|p| ctx.off_idx * 5 + p)
+            .unwrap_or(ctx.handler_slot);
+        if ctx.my_off_slot == target_off_slot
+            && target_off_slot < 10
+            && belief.actors[target_off_slot].active
+        {
+            let raw_txy = belief.actors[target_off_slot].pos_xy;
+            let dx = raw_txy[0] - ctx.my_xy[0];
+            let dy = raw_txy[1] - ctx.my_xy[1];
+            let d = libm::hypot(dx, dy);
+            let txy = if d > 0.05 && d < 1.8 {
+                let ext = 1.5 / d;
+                [raw_txy[0] + dx * ext, raw_txy[1] + dy * ext]
+            } else {
+                raw_txy
+            };
+            out.push(Affordance {
+                kind: IntentKind::GuardBall,
+                target_slot: target_off_slot as u8,
+                target_xy: txy,
+                expected_value: 2.40,
+                spacing_value: 0.10,
+                coach_alignment: 0.60,
+                risk_cost: 0.01,
+                commit_ticks: 2,
+                abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
+            });
+        }
+    }
+
+    fn push_defense_pass_flight_closeout(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
+        let belief = &self.player_harnesses[ctx.slot].belief;
+        let coach = &self.coach_intents[ctx.def_idx];
+        if !(belief.ball.in_flight && !belief.ball.is_shot) {
+            return;
+        }
+        let bpos = belief.ball.pos_xy;
+        let bvel = belief.ball.vel_xy;
+        let bspd = libm::hypot(bvel[0], bvel[1]);
+        if bspd <= 2.0 {
+            return;
+        }
+        let bux = bvel[0] / bspd;
+        let buy = bvel[1] / bspd;
+        let max_ray_len = bspd * 0.9;
+        let mut est_recv_slot: Option<usize> = None;
+        let mut best_ray_score = f64::INFINITY;
+        let mut target_xy = {
+            let (ex, ey) = ctx
+                .nav_bounds
+                .clamp(bpos[0] + bvel[0] * 0.35, bpos[1] + bvel[1] * 0.35);
+            [ex, ey]
+        };
+        for o_pos in 0..5 {
+            let o_slot = ctx.off_idx * 5 + o_pos;
+            if !belief.actors[o_slot].active {
+                continue;
+            }
+            let oxy = belief.actors[o_slot].pos_xy;
+            let dx = oxy[0] - bpos[0];
+            let dy = oxy[1] - bpos[1];
+            let along = dx * bux + dy * buy;
+            let perp = libm::fabs(dx * buy - dy * bux);
+            if along > 0.0 && along < max_ray_len && perp < 1.6 {
+                let ray_score = perp * 2.5 + along * 0.12;
+                if ray_score < best_ray_score {
+                    best_ray_score = ray_score;
+                    est_recv_slot = Some(o_slot);
+                    let (rx, ry) = ctx.nav_bounds.clamp(oxy[0], oxy[1]);
+                    target_xy = [rx, ry];
+                }
+            }
+        }
+
+        let my_d_est = libm::hypot(target_xy[0] - ctx.my_xy[0], target_xy[1] - ctx.my_xy[1]);
+        if my_d_est < 6.0 {
+            let mut min_other_def_to_target = 99.0_f64;
+            let mut closer_closeout_mate = false;
+            for d_pos in 0..5 {
+                let d_slot = ctx.def_idx * 5 + d_pos;
+                if d_slot == ctx.slot || !belief.actors[d_slot].active {
+                    continue;
+                }
+                let ds = &belief.actors[d_slot];
+                let to_t_x = target_xy[0] - ds.pos_xy[0];
+                let to_t_y = target_xy[1] - ds.pos_xy[1];
+                let td_target = libm::hypot(to_t_x, to_t_y);
+                if td_target < min_other_def_to_target {
+                    min_other_def_to_target = td_target;
+                }
+                let closing_v = if td_target > 0.15 {
+                    (ds.vel_xy[0] * to_t_x + ds.vel_xy[1] * to_t_y) / td_target
+                } else {
+                    0.0
+                };
+                if (td_target + 0.35 < my_d_est)
+                    || (closing_v > 1.8
+                        && (td_target + 0.25 < my_d_est
+                            || (libm::fabs(td_target - my_d_est) <= 0.25 && d_pos < ctx.pos_idx)))
+                    || (libm::fabs(td_target - my_d_est) <= 0.20 && d_pos < ctx.pos_idx)
+                {
+                    closer_closeout_mate = true;
+                }
+            }
+
+            let landing_unguarded = min_other_def_to_target >= 1.80;
+            let is_my_matchup_target = est_recv_slot == Some(ctx.my_off_slot);
+            let appropriate_responder = is_my_matchup_target || !closer_closeout_mate;
+
+            if landing_unguarded && appropriate_responder {
+                out.push(Affordance {
+                    kind: IntentKind::RotateCloseout,
+                    target_slot: est_recv_slot.map_or(0xFF, |s| s as u8),
+                    target_xy,
+                    expected_value: 0.96 + (6.0 - my_d_est as f32) * 0.07,
+                    spacing_value: 0.12,
+                    coach_alignment: coach.perimeter_pressure * 0.12,
+                    risk_cost: 0.08,
+                    commit_ticks: 4,
+                    abort_mask: abort_flags::POSSESSION_CHANGED
+                        | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::SHOT_RELEASED
+                        | abort_flags::ARRIVED_TARGET,
+                });
+            }
+        }
+    }
+
+    fn push_defense_on_ball_and_pnr(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
+        let belief = &self.player_harnesses[ctx.slot].belief;
+        let coach = &self.coach_intents[ctx.def_idx];
+        let my_off_belief = &belief.actors[ctx.my_off_slot];
+
+        let to_rim_x = ctx.rim_xy.0 - ctx.my_off_xy[0];
+        let to_rim_y = ctx.rim_xy.1 - ctx.my_off_xy[1];
+        let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+        let ux = to_rim_x / to_rim_len;
+        let uy = to_rim_y / to_rim_len;
+
+        // 1v1 射手重力核心公式：
+        // 射手三分威胁越高、越靠近外线、己方外线施压越高 -> 贴防间距越紧（~0.85m）；
+        // 弱射手 -> 防守人自然退步放投防突破（~1.85m）！
+        let base_gap = 2.20
+            - f64::from(ctx.shooter_gravity) * 1.32
+            - f64::from(coach.perimeter_pressure) * 0.22
+            + f64::from(ctx.my_off_speed) * 0.18;
+        let handler_gathered = my_off_belief.dribble_gathered;
+        let guard_gap = if handler_gathered {
+            base_gap.min(0.84).clamp(0.75, 0.88)
+        } else {
+            base_gap.clamp(0.82, 2.25)
+        }
+        .min(to_rim_len * 0.72);
+        let (gx, gy) = ctx.nav_bounds.clamp(
+            ctx.my_off_xy[0] + ux * guard_gap,
+            ctx.my_off_xy[1] + uy * guard_gap,
+        );
+        let guard_xy = [gx, gy];
+        // 先检测持球人身边是否有进攻掩护者（仅通过 WorldBelief 可见姿态与位置）
+        let mut screen_xy_opt: Option<(u8, [f64; 2])> = None;
+        for o_pos in 0..5 {
+            let o_slot = ctx.off_idx * 5 + o_pos;
+            if o_slot == ctx.my_off_slot || !belief.actors[o_slot].active {
+                continue;
+            }
+            let os = &belief.actors[o_slot];
+            let d_to_h = libm::hypot(
+                os.pos_xy[0] - ctx.my_off_xy[0],
+                os.pos_xy[1] - ctx.my_off_xy[1],
+            );
+            let d_to_me = libm::hypot(os.pos_xy[0] - ctx.my_xy[0], os.pos_xy[1] - ctx.my_xy[1]);
+            let o_spd = libm::hypot(os.vel_xy[0], os.vel_xy[1]);
+            let called_screener_approaching = ctx.handler_calling_screen
+                && ctx.handler_screen_target == o_slot as u8
+                && d_to_h < 3.4;
+            let setting_screen = os.action_cue == PlayerActionState::SetScreen as u8
+                || (d_to_h < 2.1 && d_to_me < 1.35 && o_spd < 2.2)
+                || called_screener_approaching;
+            if d_to_h < 3.4 && setting_screen {
+                screen_xy_opt = Some((o_slot as u8, os.pos_xy));
+                break;
+            }
+        }
+
+        // 若掩护人已就位，硬顶常规 GuardBall 会撞墙失位，存在真实掩护碰撞代价
+        let screen_collision_risk = if screen_xy_opt.is_some() {
+            0.42_f32
+        } else {
+            0.0
+        };
+        out.push(Affordance {
+            kind: IntentKind::GuardBall,
+            target_slot: ctx.my_off_slot as u8,
+            target_xy: guard_xy,
+            expected_value: 0.95,
+            spacing_value: 0.10,
+            coach_alignment: coach.perimeter_pressure * 0.10,
+            risk_cost: 0.05 + screen_collision_risk,
+            commit_ticks: 5,
+            abort_mask: abort_flags::POSSESSION_CHANGED
+                | abort_flags::BALL_OWNER_CHANGED
+                | abort_flags::SHOT_WINDUP
+                | abort_flags::SHOT_RELEASED
+                | abort_flags::SCREEN_CONTACT,
+        });
+
+        if let Some((scr_slot, scr_xy)) = screen_xy_opt {
+            // 挡拆三选一：FightOverScreen（挤过）vs GoUnderScreen（绕下）vs SwitchAssign（换防）
+            let (ox, oy) = ctx
+                .nav_bounds
+                .clamp(ctx.my_off_xy[0] + ux * 0.78, ctx.my_off_xy[1] + uy * 0.78);
+            let over_xy = [ox, oy];
+            let (ux_p, uy_p) = ctx
+                .nav_bounds
+                .clamp(scr_xy[0] + ux * 1.15, scr_xy[1] + uy * 1.15);
+            let under_xy = [ux_p, uy_p];
+            let screen_cue_readiness = if ctx.handler_calling_screen {
+                0.08_f32
+            } else {
+                0.0
+            };
+            // 射手重力高 -> 挤过或换防；弱射手 -> 绕下更优
+            out.push(Affordance {
+                kind: IntentKind::FightOverScreen,
+                target_slot: ctx.my_off_slot as u8,
+                target_xy: over_xy,
+                expected_value: 0.84 + ctx.shooter_gravity * 0.45 + screen_cue_readiness,
+                spacing_value: 0.08,
+                coach_alignment: coach.perimeter_pressure * 0.25 + coach.pnr_blitz_bias * 0.15,
+                risk_cost: 0.12,
+                commit_ticks: 4,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::SHOT_WINDUP
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
+            });
+            out.push(Affordance {
+                kind: IntentKind::GoUnderScreen,
+                target_slot: ctx.my_off_slot as u8,
+                target_xy: under_xy,
+                expected_value: 0.82 + (1.0 - ctx.shooter_gravity) * 0.50 + screen_cue_readiness,
+                spacing_value: 0.10,
+                coach_alignment: coach.pnr_drop_bias * 0.34,
+                risk_cost: ctx.shooter_gravity * 0.24,
+                commit_ticks: 4,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::SHOT_WINDUP
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
+            });
+            out.push(Affordance {
+                kind: IntentKind::SwitchAssign,
+                target_slot: scr_slot,
+                target_xy: {
+                    let (sx, sy) = ctx
+                        .nav_bounds
+                        .clamp(scr_xy[0] + ux * 0.95, scr_xy[1] + uy * 0.95);
+                    [sx, sy]
+                },
+                expected_value: 0.86 + ctx.shooter_gravity * 0.22 + screen_cue_readiness,
+                spacing_value: 0.14,
+                coach_alignment: coach.pnr_switch_bias * 0.40,
+                risk_cost: 0.10,
+                commit_ticks: 5,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::SHOT_WINDUP
+                    | abort_flags::SHOT_RELEASED,
+            });
+        }
+    }
+
+    fn push_defense_off_ball_shell(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
+        let harness = &self.player_harnesses[ctx.slot];
+        let belief = &harness.belief;
+        let coach = &self.coach_intents[ctx.def_idx];
+        let my_off_belief = &belief.actors[ctx.my_off_slot];
+
+        // 4. 无球防守逻辑：贴防/锁射手 vs 面对突破的三选一真实博弈（HelpRim vs StuntRecover vs DenyPass/StayHome）
+        let to_rim_x = ctx.rim_xy.0 - ctx.my_off_xy[0];
+        let to_rim_y = ctx.rim_xy.1 - ctx.my_off_xy[1];
+        let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+        let ux = to_rim_x / to_rim_len;
+        let uy = to_rim_y / to_rim_len;
+
+        // 基础无球站位：由传球飞行时间 × 防守扑防可达距离反推强侧一传位三分射手最大安全间距，避免 1.89–2.45m 放空
+        let dist_off_to_ball = libm::hypot(
+            ctx.my_off_xy[0] - ctx.handler_xy[0],
+            ctx.my_off_xy[1] - ctx.handler_xy[1],
+        );
+        let pass_flight_t = (dist_off_to_ball / 15.5).clamp(0.15, 0.65);
+        let closeout_reach = pass_flight_t * 4.2;
+        let base_off_gap = 2.45
+            - f64::from(ctx.shooter_gravity) * 1.50
+            - f64::from(coach.perimeter_pressure) * 0.22
+            + (dist_off_to_ball * 0.05).min(0.50);
+        let pass_prox = ((8.5 - dist_off_to_ball) / 2.5).clamp(0.0, 1.0);
+        let grav_weight = ((f64::from(ctx.shooter_gravity) - 0.35) / 0.45).clamp(0.0, 1.0);
+        let tight_cap = (0.88 + closeout_reach * (1.0 - f64::from(ctx.shooter_gravity) * 0.72))
+            .clamp(0.88, 1.55);
+        let one_pass_blend = pass_prox * grav_weight;
+        let one_pass_cap = 2.85 * (1.0 - one_pass_blend) + tight_cap * one_pass_blend;
+        let off_gap = base_off_gap
+            .min(one_pass_cap)
+            .clamp(0.85, 2.85)
+            .min(to_rim_len * 0.72);
+        // 微微向球-筐方向偏置（帮助视野兼顾人与球）
+        let to_ball_x = ctx.handler_xy[0] - ctx.my_off_xy[0];
+        let to_ball_y = ctx.handler_xy[1] - ctx.my_off_xy[1];
+        let to_ball_len = libm::hypot(to_ball_x, to_ball_y).max(0.2);
+        let own_paint_ds = self.state.players[usize::from(ctx.roster)].paint_timer_ds;
+        let (mut raw_sx, mut raw_sy) = (
+            ctx.my_off_xy[0] + ux * off_gap * 0.78 + (to_ball_x / to_ball_len) * off_gap * 0.22,
+            ctx.my_off_xy[1] + uy * off_gap * 0.78 + (to_ball_y / to_ball_len) * off_gap * 0.22,
+        );
+        // NailHelper 向罚球线钉子位收缩占位；LowMan 在弱侧向篮下中轴（"I"位）沉降预备护框（均受射手重力约束）
+        if ctx.shell.role == ShellRole::NailHelper {
+            let nail_pull = (1.0 - f64::from(ctx.shooter_gravity) * 0.65).clamp(0.08, 0.35) * 0.32;
+            raw_sx = raw_sx * (1.0 - nail_pull) + ctx.shell.nail_xy[0] * nail_pull;
+            raw_sy = raw_sy * (1.0 - nail_pull) + ctx.shell.nail_xy[1] * nail_pull;
+        } else if ctx.shell.role == ShellRole::LowMan && ctx.my_off_xy[0] * ctx.attack_dir > 1.0 {
+            // LowMan 在球位于翼侧/弧顶时提前向中轴“I”位沉降，确保突破破线后 <= 0.4s 物理可达护框
+            let ball_far = ((dist_off_to_ball - 3.8) / 4.2).clamp(0.28, 1.0);
+            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.68).clamp(0.20, 0.92);
+            let sink_pull = (ball_far * grav_relax * 0.72).clamp(0.12, 0.66);
+            let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.05;
+            raw_sx = raw_sx * (1.0 - sink_pull) + low_anchor_x * sink_pull;
+            raw_sy *= 1.0 - sink_pull * 0.88;
+        }
+        let (sx, sy) = ctx.nav_bounds.clamp(raw_sx, raw_sy);
+        let mut stay_xy = [sx, sy];
+        if own_paint_ds >= 15
+            && self.geom.footprint_intersects_paint(
+                stay_xy[0],
+                stay_xy[1],
+                ctx.attack_dir,
+                0.0,
+                0.35,
+            )
+        {
+            let clear_y = (self.geom.paint_width_m * 0.5 + 0.65).min(ctx.nav_bounds.max_y);
+            let side_y = if ctx.my_xy[1] >= 0.0 {
+                clear_y
+            } else {
+                -clear_y
+            };
+            stay_xy[1] = side_y;
+        }
+
+        // 留守外线锁射手（DenyPass / StayHome）：对位强射手时价值极高！
+        let stay_value = 0.62 + ctx.shooter_gravity * 0.56;
+        out.push(Affordance {
+            kind: IntentKind::DenyPass,
+            target_slot: ctx.my_off_slot as u8,
+            target_xy: stay_xy,
+            expected_value: stay_value,
+            spacing_value: 0.10,
+            coach_alignment: coach.perimeter_pressure * 0.14,
+            risk_cost: 0.04,
+            commit_ticks: 4,
+            abort_mask: abort_flags::POSSESSION_CHANGED
+                | abort_flags::BALL_OWNER_CHANGED
+                | abort_flags::HANDLER_DRIVING
+                | abort_flags::PASS_IN_FLIGHT
+                | abort_flags::SHOT_RELEASED,
+        });
+
+        // 对称防守感知：掩护人防守者观测到公开 CallScreen / SlipOrRoll 信号，提前进入延误/沉退/换防/协防博弈
+        let guarding_called_screener = ctx.handler_calling_screen
+            && my_off_belief.active
+            && (ctx.handler_screen_target == ctx.my_off_slot as u8 || dist_off_to_ball < 3.5);
+        if guarding_called_screener
+            && ctx.has_handler
+            && my_off_belief.action_cue == PlayerActionState::SetScreen as u8
+            && libm::hypot(
+                ctx.my_xy[0] - ctx.handler_xy[0],
+                ctx.my_xy[1] - ctx.handler_xy[1],
+            ) < 3.2
+        {
+            let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
+            let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
+            let h_to_rim_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
+            let (swx, swy) = ctx.nav_bounds.clamp(
+                ctx.handler_xy[0] + (h_to_rim_x / h_to_rim_len) * 0.95,
+                ctx.handler_xy[1] + (h_to_rim_y / h_to_rim_len) * 0.95,
+            );
+            out.push(Affordance {
+                kind: IntentKind::SwitchAssign,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: [swx, swy],
+                expected_value: 0.84 + coach.pnr_switch_bias * 0.22,
+                spacing_value: 0.12,
+                coach_alignment: coach.pnr_switch_bias * 0.36,
+                risk_cost: 0.12,
+                commit_ticks: 5,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::SHOT_WINDUP
+                    | abort_flags::SHOT_RELEASED,
+            });
+        }
+
+        // X-Out 轮转：仅当 WeakSidePerimeter 观测到 LowMan 已收缩护框且放空弱侧底角/外线时触发
+        if ctx.shell.role == ShellRole::WeakSidePerimeter && ctx.shell.low_man_collapsed {
+            if let Some(vac_xy) = ctx.shell.vacated_low_man_off_xy {
+                let (rx, ry) = ctx.nav_bounds.clamp(
+                    ctx.my_off_xy[0] * 0.45 + vac_xy[0] * 0.55,
+                    ctx.my_off_xy[1] * 0.45 + vac_xy[1] * 0.55,
+                );
+                out.push(Affordance {
+                    kind: IntentKind::RotateCloseout,
+                    target_slot: 0xFF,
+                    target_xy: [rx, ry],
+                    expected_value: 0.86 + coach.help_aggressiveness * 0.16,
+                    spacing_value: 0.16,
+                    coach_alignment: coach.help_aggressiveness * 0.14,
+                    risk_cost: ctx.shooter_gravity * ctx.shooter_gravity * 0.35,
+                    commit_ticks: 4,
+                    abort_mask: abort_flags::POSSESSION_CHANGED
+                        | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::PASS_IN_FLIGHT
+                        | abort_flags::SHOT_RELEASED
+                        | abort_flags::ARRIVED_TARGET,
+                });
+            }
+        }
+
+        // 面对突破/内线威胁/公开挡拆与顺下信号的壳层分工协防博弈（杜绝全队同时向球收缩）
+        let drive_threat = ctx.shell.rim_help_triggered
+            || ctx.shell.handler_penetrating_perimeter
+            || guarding_called_screener
+            || ctx.my_off_slip_or_roll
+            || ctx.any_roller_visible;
+        if drive_threat {
+            let metrics = self.compute_help_decision_metrics(ctx, own_paint_ds);
+            self.push_defense_help_and_stunt(
+                ctx,
+                &metrics,
+                guarding_called_screener,
+                dist_off_to_ball,
+                out,
+            );
+        }
+    }
+
+    fn compute_help_decision_metrics(
+        &self,
+        ctx: &DefenseCtx,
+        own_paint_ds: u16,
+    ) -> HelpDecisionMetrics {
+        let belief = &self.player_harnesses[ctx.slot].belief;
+        let snap = &self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15];
+        let handler_dist_rim = libm::hypot(
+            ctx.rim_xy.0 - ctx.handler_xy[0],
+            ctx.rim_xy.1 - ctx.handler_xy[1],
+        );
+        let help_iq = f32::from(snap.attributes[AttrIdx::HelpDefenseIq]) / 99.0;
+        let blk = f32::from(snap.attributes[AttrIdx::Block]) / 99.0;
+        let my_dist_rim = libm::hypot(ctx.rim_xy.0 - ctx.my_xy[0], ctx.rim_xy.1 - ctx.my_xy[1]);
+        let rim_reachability = ((7.5 - my_dist_rim).max(0.0) / 6.0) as f32;
+        // 持球人距篮筐很远（如后场推进）时威胁平滑衰减，进入前场或近筐时威胁拉满
+        let dist_threat_scale = ((14.0 - handler_dist_rim) / 8.0).clamp(0.15, 1.0) as f32;
+        let threat_intensity = if ctx.handler_is_driving {
+            0.85_f32 * dist_threat_scale
+        } else {
+            ((5.5 - handler_dist_rim) / 4.0).clamp(0.2, 0.8) as f32
+        };
+
+        // 放空自己对位射手的期望失分代价（射手三分越高、越准，代价越大！）
+        let leave_shooter_cost = ctx.shooter_gravity * ctx.shooter_gravity * 0.92;
+
+        // 自身油漆区计时意识（NBA 防守三秒违例代价 ≈ 1 罚 + 对手球权，超过 1.6s 时自然拉出禁区重置）
+        let def_3s_risk = if own_paint_ds >= 16 {
+            ((f32::from(own_paint_ds) - 14.0) * 0.14).min(1.60)
+        } else {
+            0.0
+        };
+
+        // 去中心化护框协防去重（仅读 WorldBelief，不偷读队友意图）：
+        // 若已有更近队友处于护框位或正向篮筐收缩，显著衰减自身 HelpRim 效用，根除多人扎堆油漆区
+        let mut rim_helpers_closer = 0u8;
+        for d_pos in 0..5 {
+            let d_slot = ctx.def_idx * 5 + d_pos;
+            if d_slot == ctx.slot || !belief.actors[d_slot].active {
+                continue;
+            }
+            let ds = &belief.actors[d_slot];
+            let to_rim_dx = ctx.rim_xy.0 - ds.pos_xy[0];
+            let to_rim_dy = ctx.rim_xy.1 - ds.pos_xy[1];
+            let td_rim = libm::hypot(to_rim_dx, to_rim_dy);
+            let vel_to_rim = if td_rim > 0.2 {
+                (ds.vel_xy[0] * to_rim_dx + ds.vel_xy[1] * to_rim_dy) / td_rim
+            } else {
+                0.0
+            };
+            if td_rim + 0.35 < my_dist_rim && (td_rim < 3.4 || (td_rim < 5.0 && vel_to_rim > 0.8)) {
+                rim_helpers_closer += 1;
+            }
+        }
+        let help_dup_pen = (f32::from(rim_helpers_closer) * 0.58).min(1.20);
+
+        HelpDecisionMetrics {
+            help_iq,
+            blk,
+            rim_reachability,
+            handler_dist_rim,
+            threat_intensity,
+            leave_shooter_cost,
+            def_3s_risk,
+            rim_helpers_closer,
+            help_dup_pen,
+        }
+    }
+
+    fn push_defense_help_and_stunt(
+        &self,
+        ctx: &DefenseCtx,
+        metrics: &HelpDecisionMetrics,
+        guarding_called_screener: bool,
+        dist_off_to_ball: f64,
+        out: &mut AffordanceSet,
+    ) {
+        let mem = &self.player_harnesses[ctx.slot].memory;
+        let coach = &self.coach_intents[ctx.def_idx];
+
+        // A. HelpRim（深度协防护框）：首要职责归属弱侧 LowMan（或掩护者主防/应急无护框者补位），
+        //    强侧一传位与弱侧外线射手盯防者严守外线纪律，不盲目收缩油漆区。
+        let allow_help_rim = match ctx.shell.role {
+            ShellRole::LowMan => {
+                ctx.shell.rim_help_triggered || guarding_called_screener || ctx.my_off_slip_or_roll
+            }
+            ShellRole::NailHelper => {
+                guarding_called_screener
+                    || ctx.my_off_slip_or_roll
+                    || (metrics.rim_helpers_closer == 0 && metrics.handler_dist_rim < 4.0)
+            }
+            ShellRole::StrongSideDeny => {
+                guarding_called_screener
+                    || ctx.my_off_slip_or_roll
+                    || (metrics.rim_helpers_closer == 0 && metrics.handler_dist_rim < 2.8)
+            }
+            ShellRole::WeakSidePerimeter => {
+                guarding_called_screener
+                    || ctx.my_off_slip_or_roll
+                    || (metrics.rim_helpers_closer == 0 && metrics.handler_dist_rim < 3.2)
+            }
+            ShellRole::OnBall => false,
+        };
+        if allow_help_rim {
+            let (hrx, hry) = ctx.nav_bounds.clamp(
+                ctx.rim_xy.0 - ctx.attack_dir * 1.65,
+                (ctx.handler_xy[1] * 0.35).clamp(-2.2, 2.2),
+            );
+            let help_rim_xy = [hrx, hry];
+            let pnr_drop_awareness = if guarding_called_screener {
+                0.08 + coach.pnr_drop_bias * 0.14
+            } else {
+                0.0
+            };
+            let roller_tag_awareness = if ctx.my_off_slip_or_roll {
+                0.16_f32
+            } else if ctx.any_roller_visible {
+                0.10_f32 * metrics.rim_reachability
+            } else {
+                0.0
+            };
+            let low_man_duty_bonus =
+                if ctx.shell.role == ShellRole::LowMan && ctx.shell.rim_help_triggered {
+                    0.10_f32
+                } else {
+                    0.0
+                };
+            let help_rim_benefit = 0.55
+                + metrics.threat_intensity * 0.52
+                + metrics.rim_reachability * 0.25
+                + metrics.blk * 0.16
+                + metrics.help_iq * 0.12
+                + pnr_drop_awareness
+                + roller_tag_awareness
+                + low_man_duty_bonus;
+            // 边际 EPV 权衡：当 LowMan 面对无人补防的直杀篮下且弱侧外线具备 X-Out 轮转条件时，
+            // 放空底角射手的真实边际敞口显著低于目送空篮上篮，折扣 leave_shooter_cost 使 LowMan 坚决顶上护框。
+            let help_leave_cost = if ctx.shell.role == ShellRole::LowMan
+                && metrics.rim_helpers_closer == 0
+                && ctx.shell.rim_help_triggered
+            {
+                if ctx.shell.weak_side_xout_ready {
+                    metrics.leave_shooter_cost * 0.40
+                } else {
+                    metrics.leave_shooter_cost * 0.58
+                }
+            } else {
+                metrics.leave_shooter_cost
+            };
+            out.push(Affordance {
+                kind: IntentKind::HelpRim,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: help_rim_xy,
+                expected_value: help_rim_benefit,
+                spacing_value: 0.08,
+                coach_alignment: coach.rim_protect_priority * 0.24
+                    + coach.help_aggressiveness * 0.14,
+                risk_cost: help_leave_cost
+                    + mem.foul_trouble_caution * 0.12
+                    + metrics.def_3s_risk
+                    + metrics.help_dup_pen,
+                commit_ticks: 4,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
+            });
+        }
+
+        // B. StuntRecover（假协防/钉子位延误回撤）：首要由 NailHelper 在突破越过外线平面时触发，
+        //    其余角色仅在面对掩护延误或强侧近距离突破时触发，杜绝无球防守人原地乱晃。
+        let allow_stunt = match ctx.shell.role {
+            ShellRole::NailHelper => {
+                ctx.shell.handler_penetrating_perimeter || guarding_called_screener
+            }
+            ShellRole::LowMan => {
+                ctx.shell.handler_penetrating_perimeter
+                    || guarding_called_screener
+                    || ctx.any_roller_visible
+            }
+            ShellRole::StrongSideDeny => {
+                guarding_called_screener
+                    || (ctx.shell.handler_penetrating_perimeter
+                        && metrics.handler_dist_rim < 4.5
+                        && dist_off_to_ball < 4.2)
+            }
+            ShellRole::WeakSidePerimeter => guarding_called_screener || ctx.any_roller_visible,
+            ShellRole::OnBall => false,
+        };
+        if allow_stunt {
+            let (stx, sty) = if ctx.shell.role == ShellRole::NailHelper && !guarding_called_screener
+            {
+                ctx.nav_bounds.clamp(
+                    ctx.my_off_xy[0] * 0.45
+                        + ctx.shell.nail_xy[0] * 0.35
+                        + ctx.handler_xy[0] * 0.20,
+                    ctx.my_off_xy[1] * 0.45
+                        + ctx.shell.nail_xy[1] * 0.35
+                        + ctx.handler_xy[1] * 0.20,
+                )
+            } else {
+                ctx.nav_bounds.clamp(
+                    ctx.my_off_xy[0] * 0.55 + ctx.handler_xy[0] * 0.45,
+                    ctx.my_off_xy[1] * 0.55 + ctx.handler_xy[1] * 0.45,
+                )
+            };
+            let stunt_xy = [stx, sty];
+            let pnr_hedge_awareness = if guarding_called_screener {
+                0.10 + coach.pnr_blitz_bias * 0.14
+            } else if ctx.any_roller_visible {
+                0.06_f32
+            } else {
+                0.0
+            };
+            let stunt_benefit = 0.62
+                + metrics.threat_intensity * 0.34
+                + metrics.help_iq * 0.14
+                + pnr_hedge_awareness;
+            out.push(Affordance {
+                kind: IntentKind::StuntRecover,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: stunt_xy,
+                expected_value: stunt_benefit,
+                spacing_value: 0.12,
+                coach_alignment: coach.help_aggressiveness * 0.16,
+                risk_cost: metrics.leave_shooter_cost * 0.42,
+                commit_ticks: 3,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
+            });
+        }
+    }
+}

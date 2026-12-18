@@ -1,5 +1,5 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
-import { CourtRenderer, PHASE_NAMES } from './renderer.js';
+import { CourtRenderer, PHASE_NAMES, formatDiagnoseStages } from './renderer.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
 import { displayPlayerName } from './display-name.js';
@@ -56,6 +56,7 @@ const state = {
   // Own-side coach sidecars by tick (live 0x03 composites and post-game SCD1 bundles).
   sidecarByTick: new Map(), coachPanelKey: null, narrative: [], narrativeFilter: 'all', bookmarks: [],
   models: [], decisions: [], decisionRoleFilter: 'all',
+  playerDiag: { slot: null, info: null, timer: null, abort: null, lastTick: null },
 };
 
 function labelOf(dict, key) {
@@ -1628,6 +1629,9 @@ $('tick-slider').oninput = (event) => {
     }, 80);
   } else drawAt(frameIndex(tick));
   updateControls();
+  if (state.playerDiag.slot !== null) {
+    schedulePlayerDiagnosisRefresh(tick);
+  }
 };
 $('chk-debug').onchange = (event) => {
   void seekArchive(state.frames[Math.floor(state.playhead)].tick, state.paused, event.target.checked);
@@ -2200,3 +2204,205 @@ try {
   setNotice(`页面初始化失败：${error.message}`, true);
 }
 updateControls();
+
+
+// ---- M2: Five-Stage Player Causal Diagnosis Controller ----
+function currentDisplayTick() {
+  if (state.frames.length) {
+    const idx = Math.max(0, Math.min(state.frames.length - 1, Math.floor(state.playhead)));
+    return state.frames[idx]?.tick ?? 1;
+  }
+  return state.previewFrame?.tick ?? 1;
+}
+
+function setPlayerDiagStatus(text, isError = false) {
+  const el = $('player-diag-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('error', Boolean(isError));
+  el.hidden = !text;
+}
+
+function renderPlayerDiagBody(record) {
+  const body = $('player-diag-body');
+  if (!body) return;
+  body.replaceChildren();
+  const stages = formatDiagnoseStages(record);
+  for (const stage of stages) {
+    const sec = document.createElement('div');
+    sec.className = 'diag-stage';
+    const head = document.createElement('div');
+    head.className = 'diag-stage-title';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = stage.title;
+    const tagSpan = document.createElement('span');
+    tagSpan.className = `diag-stage-tag${stage.tagKind && stage.tagKind !== 'info' ? ` ${stage.tagKind}` : ''}`;
+    tagSpan.textContent = stage.tag;
+    head.append(titleSpan, tagSpan);
+    sec.appendChild(head);
+
+    if (Array.isArray(stage.candidates)) {
+      const list = document.createElement('div');
+      list.className = 'diag-cand-list';
+      if (!stage.candidates.length) {
+        const empty = document.createElement('div');
+        empty.className = 'diag-cand-sub';
+        empty.textContent = '冷却期跳过重新评估（保持当前意图）';
+        list.appendChild(empty);
+      } else {
+        for (const cand of stage.candidates) {
+          const row = document.createElement('div');
+          row.className = `diag-cand-row${cand.action === stage.chosenAction ? ' chosen' : ''}`;
+          const left = document.createElement('div');
+          const act = document.createElement('div');
+          act.className = 'diag-cand-action';
+          act.textContent = cand.action + (cand.target_slot != null ? ` → 槽位 ${cand.target_slot}` : '');
+          const sub = document.createElement('div');
+          sub.className = 'diag-cand-sub';
+          const ev = Number.isFinite(cand.expected_value) ? cand.expected_value.toFixed(2) : '0.00';
+          const sp = Number.isFinite(cand.spacing_value) ? cand.spacing_value.toFixed(2) : '0.00';
+          const rk = Number.isFinite(cand.risk_cost) ? cand.risk_cost.toFixed(2) : '0.00';
+          sub.textContent = `EPV ${ev} · 空间 ${sp} · 风险 -${rk}`;
+          left.append(act, sub);
+          const sc = document.createElement('div');
+          sc.className = 'diag-cand-score';
+          sc.textContent = Number.isFinite(cand.score) ? cand.score.toFixed(3) : '—';
+          row.append(left, sc);
+          list.appendChild(row);
+        }
+      }
+      sec.appendChild(list);
+    } else if (Array.isArray(stage.items)) {
+      const grid = document.createElement('div');
+      grid.className = 'diag-kv-grid';
+      for (const [k, v] of stage.items) {
+        const kv = document.createElement('div');
+        kv.className = 'diag-kv';
+        const ks = document.createElement('span');
+        ks.textContent = k;
+        const vs = document.createElement('span');
+        vs.textContent = String(v);
+        kv.append(ks, vs);
+        grid.appendChild(kv);
+      }
+      sec.appendChild(grid);
+    }
+    body.appendChild(sec);
+  }
+}
+
+function closePlayerDiagnosis() {
+  clearTimeout(state.playerDiag.timer);
+  state.playerDiag.timer = null;
+  state.playerDiag.abort?.abort();
+  state.playerDiag.abort = null;
+  state.playerDiag.slot = null;
+  state.playerDiag.info = null;
+  renderer.setSelectedSlot(null);
+  const panel = $('player-diag-panel');
+  if (panel) panel.hidden = true;
+  state.lastDrawnIdx = -1;
+  drawCurrent();
+}
+
+function schedulePlayerDiagnosisRefresh(tickOverride = null) {
+  if (state.playerDiag.slot === null) return;
+  clearTimeout(state.playerDiag.timer);
+  state.playerDiag.timer = setTimeout(() => {
+    state.playerDiag.timer = null;
+    if (state.playerDiag.slot !== null) {
+      void fetchPlayerDiagnosis(state.playerDiag.slot, state.playerDiag.info, tickOverride);
+    }
+  }, 180);
+}
+
+async function fetchPlayerDiagnosis(slot, info = null, tickOverride = null) {
+  const panel = $('player-diag-panel');
+  const badge = $('player-diag-badge');
+  const title = $('player-diag-title');
+  const meta = $('player-diag-meta');
+  const body = $('player-diag-body');
+  if (!panel) return;
+
+  state.playerDiag.slot = slot;
+  if (info) state.playerDiag.info = info;
+  const cachedInfo = info || state.playerDiag.info || renderer.lastPlayerGeom.find((g) => g.slot === slot);
+  renderer.setSelectedSlot(slot);
+  state.lastDrawnIdx = -1;
+  drawCurrent();
+
+  panel.hidden = false;
+  if (document.body.classList.contains('inspector-collapsed')) {
+    setInspectorCollapsed(false);
+  }
+
+  const isAway = slot >= 5;
+  const tick = Math.max(1, Number(tickOverride ?? currentDisplayTick()) || 1);
+  state.playerDiag.lastTick = tick;
+  if (badge) {
+    badge.textContent = cachedInfo?.jersey ? `#${cachedInfo.jersey}` : `S${slot}`;
+    badge.classList.toggle('away', isAway);
+  }
+  if (title) {
+    const teamLabel = isAway ? '客队' : '主队';
+    title.textContent = `${cachedInfo?.name || `槽位 ${slot}`} · 五段式诊断`;
+    if (meta) meta.textContent = `${teamLabel} · 槽位 ${slot} · 第 ${tick} 帧`;
+  }
+
+  if (!state.sim?.sim_id) {
+    if (body) body.replaceChildren();
+    setPlayerDiagStatus('仅在线仿真支持实时 5 段式诊断', false);
+    return;
+  }
+
+  state.playerDiag.abort?.abort();
+  const ctrl = new AbortController();
+  state.playerDiag.abort = ctrl;
+  setPlayerDiagStatus(`正在从 HCKP 检查点恢复并诊断第 ${tick} 帧…`, false);
+
+  try {
+    const data = await apiJson(
+      `${simPath()}/diagnose?tick=${encodeURIComponent(tick)}&slot=${encodeURIComponent(slot)}&window=1`,
+      { signal: ctrl.signal },
+    );
+    if (ctrl.signal.aborted) return;
+    const rec = Array.isArray(data.records) && data.records.length ? data.records[0] : null;
+    if (!rec) {
+      if (body) body.replaceChildren();
+      setPlayerDiagStatus(`第 ${tick} 帧未捕获到槽位 ${slot} 的活球决策记录（可能处于死球/暂停阶段）。`, false);
+      return;
+    }
+    if (title && rec.player_name) {
+      title.textContent = `${rec.player_name} · 五段式诊断`;
+    }
+    if (meta) {
+      const teamLabel = rec.team_side === 1 ? '客队' : '主队';
+      meta.textContent = `${teamLabel} · 槽位 ${rec.player_slot} · 第 ${rec.tick} 帧 · 回合 #${rec.possession_id}`;
+    }
+    setPlayerDiagStatus('', false);
+    renderPlayerDiagBody(rec);
+  } catch (error) {
+    if (ctrl.signal.aborted || error?.name === 'AbortError') return;
+    if (body) body.replaceChildren();
+    if (error?.status === 403 || error?.code === 'DiagnoseForbiddenBeforeMatchEnd') {
+      setPlayerDiagStatus('对局尚未结束：非管理员角色需等待比赛完成后再触发按需 5 段式诊断。', true);
+    } else {
+      setPlayerDiagStatus(`诊断失败：${error?.message || '未知错误'}`, true);
+    }
+  }
+}
+
+canvas?.addEventListener('click', (event) => {
+  const hit = renderer.hitTestPlayer(event.clientX, event.clientY);
+  if (hit) {
+    void fetchPlayerDiagnosis(hit.slot, hit);
+  }
+});
+
+$('btn-player-diag-refresh')?.addEventListener('click', () => {
+  if (state.playerDiag.slot !== null) {
+    void fetchPlayerDiagnosis(state.playerDiag.slot, state.playerDiag.info);
+  }
+});
+
+$('btn-player-diag-close')?.addEventListener('click', closePlayerDiagnosis);

@@ -7,7 +7,8 @@
 //! full-replay path.
 use hoops_core::{
     step_with_batch_ai, CanonicalLeBytes, CommandPhase, EngineCheckpointSnapshotV2, EngineCursor,
-    MatchInitSpecV2, ReplayManifest, SimulationEngine, StepStatus, TickHashesRecord, VecSimSink,
+    MatchInitSpecV2, NullSimSink, ReplayManifest, SimulationEngine, StepStatus, TickHashesRecord,
+    VecSimSink,
 };
 use hoops_output::{CheckpointIndex, CHECKPOINT_INDEX_INTERVAL, REPLAY_HASH_CHECKPOINT_STRIDE};
 use sha2::{Digest, Sha256};
@@ -288,4 +289,109 @@ pub fn load_or_build_checkpoint_index(
     }
     write_index(store, &uri, &index);
     Ok(index)
+}
+
+/// Load an existing `HCKP` checkpoint index for a published replay without decoding `HDBG`,
+/// falling back to an in-memory replay build if the sidecar is absent or stale.
+pub fn load_or_build_checkpoint_index_for_replay(
+    store: &ArchiveStore,
+    entry: &SimulationDirectoryEntry,
+    manifest: &ReplayManifest,
+) -> Result<CheckpointIndex, ApiError> {
+    if let Some(uri) = entry
+        .published_replay_uri
+        .as_deref()
+        .and_then(|path| checkpoint_index_uri(path, manifest))
+    {
+        if let Ok(bytes) = store.read_artifact(&uri) {
+            match CheckpointIndex::from_bytes(&bytes) {
+                Ok(index) if index.matches_replay(manifest) => return Ok(index),
+                Ok(_) => warn!(
+                    uri,
+                    "checkpoint index does not match its replay; rebuilding in memory"
+                ),
+                Err(e) => {
+                    warn!(uri, error = %e, "checkpoint index unreadable; rebuilding in memory")
+                }
+            }
+        }
+    }
+    build_checkpoint_index(manifest, [0u8; 32])
+}
+
+/// Restores a `SimulationEngine` from the nearest `HCKP` checkpoint anchor `<= target_tick`
+/// and deterministically advances it (replaying anchored PreTick/PostWhistle commands) so that
+/// `eng.state.sim_tick == target_tick.max(1)`.
+///
+/// Returns `(engine, next_cmd_index)` where `next_cmd_index` points to the first anchored command
+/// at or after `target_tick.max(1)`. Shared by both What-If branching and on-demand `/diagnose`.
+pub fn restore_engine_at_tick(
+    manifest: &ReplayManifest,
+    index: &CheckpointIndex,
+    target_tick: u32,
+) -> Result<(Box<SimulationEngine>, usize), ApiError> {
+    let init_spec = &manifest.init_spec;
+    let cmds = &manifest.applied_commands;
+    let effective_tick = target_tick.max(1);
+    let internal = |msg: &str| ApiError::internal(msg);
+
+    let anchor_tick = index
+        .anchor_tick_for(effective_tick)
+        .ok_or_else(|| internal("checkpoint index has no anchor"))?;
+    let snapshot = index
+        .anchor_for(effective_tick)
+        .ok_or_else(|| internal("checkpoint index has no anchor"))?;
+
+    let mut sink = NullSimSink;
+    let mut eng = Box::new(
+        SimulationEngine::from_checkpoint_snapshot(init_spec, snapshot.clone(), &mut sink)
+            .map_err(|e| internal(&format!("index engine restore: {e:?}")))?,
+    );
+    if eng.state.sim_tick != anchor_tick {
+        return Err(internal("restored engine tick disagrees with its anchor"));
+    }
+    let mut ci = cmds.partition_point(|c| c.resolved_tick < anchor_tick);
+    let expected_ingress = cmds.get(ci).map_or_else(
+        || cmds.last().map_or(1, |c| c.ingress_seq.saturating_add(1)),
+        |c| c.ingress_seq,
+    );
+    if expected_ingress != eng.state.next_ingress_seq {
+        return Err(internal(
+            "checkpoint ingress watermark disagrees with replay",
+        ));
+    }
+
+    let mut guard = 0usize;
+    while eng.state.sim_tick < effective_tick && guard <= CHECKPOINT_INDEX_INTERVAL as usize {
+        guard += 1;
+        while ci < cmds.len()
+            && cmds[ci].resolved_tick == eng.state.sim_tick
+            && cmds[ci].resolved_phase == CommandPhase::PreTick
+        {
+            eng.replay_anchored_command(cmds[ci], &mut sink)
+                .map_err(|e| internal(&format!("index catch-up pretick cmd: {e:?}")))?;
+            ci += 1;
+        }
+        let mut st = eng.step(&mut sink);
+        while let StepStatus::AwaitingPostWhistle { .. } = st {
+            while ci < cmds.len()
+                && cmds[ci].resolved_tick == eng.state.sim_tick
+                && cmds[ci].resolved_phase == CommandPhase::PostWhistle
+            {
+                eng.replay_anchored_command(cmds[ci], &mut sink)
+                    .map_err(|e| internal(&format!("index catch-up postwhistle cmd: {e:?}")))?;
+                ci += 1;
+            }
+            st = eng.step(&mut sink);
+        }
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+    }
+    if eng.state.sim_tick != effective_tick {
+        return Err(internal(
+            "match ended before target tick during checkpoint index catch-up",
+        ));
+    }
+    Ok((eng, ci))
 }

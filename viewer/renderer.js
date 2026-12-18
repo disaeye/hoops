@@ -44,6 +44,25 @@ function shortDisplayName(info, jersey) {
   return cleaned.split(/\s+/).pop() || `#${jersey}`;
 }
 
+export function hitTestPlayerGeom(geoms, canvasX, canvasY, extraPadPx = 6) {
+  if (!Array.isArray(geoms) || !Number.isFinite(canvasX) || !Number.isFinite(canvasY)) return null;
+  let best = null;
+  let bestDistSq = Infinity;
+  for (const g of geoms) {
+    if (!g || !Number.isFinite(g.px)) continue;
+    const cy = Number.isFinite(g.drawY) ? g.drawY : g.py;
+    const r = (Number.isFinite(g.drawRad) ? g.drawRad : g.rad) + extraPadPx;
+    const dx = canvasX - g.px;
+    const dy = canvasY - cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= r * r && d2 < bestDistSq) {
+      bestDistSq = d2;
+      best = g;
+    }
+  }
+  return best;
+}
+
 export class CourtRenderer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -61,7 +80,25 @@ export class CourtRenderer {
     this.tacticalOverlays = false;
     this.layers = { cone: false, screen: false, matchup: false, trail: false, gravity: false, pass: false };
     this.labelSlots = new Map();
+    this.lastPlayerGeom = [];
+    this.selectedSlot = null;
+    this.lastDpr = 1;
     this.setRule('nba');
+  }
+
+  setSelectedSlot(slot) {
+    this.selectedSlot = Number.isInteger(slot) && slot >= 0 && slot < 10 ? slot : null;
+  }
+
+  hitTestPlayer(clientX, clientY) {
+    if (!this.canvas || !this.lastPlayerGeom.length) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const scaleX = this.canvas.width / rect.width;
+    const scaleY = this.canvas.height / rect.height;
+    const cx = (clientX - rect.left) * scaleX;
+    const cy = (clientY - rect.top) * scaleY;
+    return hitTestPlayerGeom(this.lastPlayerGeom, cx, cy, 6 * (this.lastDpr || 1));
   }
 
   setTacticalOverlays(enabled) {
@@ -103,6 +140,7 @@ export class CourtRenderer {
     if (header !== this.header) this.updateGeometry(header);
     const ctx = this.ctx;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.lastDpr = dpr;
     const cssW = this.canvas.clientWidth;
     const cssH = this.canvas.clientHeight;
     if (!cssW || !cssH) return;
@@ -291,6 +329,7 @@ export class CourtRenderer {
     const pendingLabels = [];
     const reservedLabelAreas = [];
     const playerGeomBySlot = new Array(10).fill(null);
+    const currentPlayerGeom = [];
     const samePhase = prevFrame?.tick === baseFrame.tick - 1 && prevFrame.quarter === baseFrame.quarter
       && prevFrame.game_phase === baseFrame.game_phase;
 
@@ -344,6 +383,18 @@ export class CourtRenderer {
       const geom = { px, py, drawY, rad, drawRad, ang, isAirborne };
       playerGeomBySlot[s] = geom;
       playerCircles.push({ x: px, y: drawY, r: drawRad });
+      currentPlayerGeom.push({
+        slot: s,
+        px,
+        py,
+        drawY,
+        rad,
+        drawRad,
+        team: isHome ? 'home' : 'away',
+        jersey: String(jersey),
+        rosterIdx: p.roster_idx,
+        name: shortDisplayName(info, jersey),
+      });
 
       drawFmPlayer(
         ctx,
@@ -372,6 +423,21 @@ export class CourtRenderer {
         reduced,
         showTactical,
       );
+
+      if (this.selectedSlot === s) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(px, drawY, drawRad + 5.5 * dpr, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.32)';
+        ctx.lineWidth = 4.5 * dpr;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(px, drawY, drawRad + 3.5 * dpr, 0, Math.PI * 2);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.0 * dpr;
+        ctx.stroke();
+        ctx.restore();
+      }
 
       // 3-Tier Label Focus Hierarchy:
       // - Default Broadcast Mode: minimal surname ONLY for ball handler (plus brief shooter/passer/receiver)
@@ -445,6 +511,8 @@ export class CourtRenderer {
         ctx.fillRect(bx0, by0, barW * (ds.cum_stamina / 100), 4 * dpr);
       }
     }
+
+    this.lastPlayerGeom = currentPlayerGeom;
 
     // Tactical overlays (on-demand analytical layers)
     if (this.layers.screen) {
@@ -631,4 +699,122 @@ export class CourtRenderer {
     this.labelSlots = slots;
     for (const label of placed) drawCourtLabel(ctx, label);
   }
+}
+
+const ROLE_ZH = {
+  on_ball: '持球进攻',
+  off_ball: '无球进攻',
+  defense: '防守',
+};
+
+const SHELL_ROLE_ZH = {
+  OnBall: '主防持球',
+  StrongSideDeny: '强侧拒传',
+  NailHelper: '罚球线钉子协防',
+  LowMan: '弱侧底线护框 (LowMan)',
+  WeakSidePerimeter: '弱侧外线轮转',
+};
+
+const PLAY_CONCEPT_ZH = {
+  FiveOutMotion: '五外动态空间 (Five-Out)',
+  HighPnrSpread: '高位挡拆拉开 (High PnR)',
+  HornsAction: '双高位牛角 (Horns)',
+  FourOutOneIn: '四外一内 (4-Out 1-In)',
+};
+
+const VETO_REASON_ZH = {
+  out_of_bounds_clamped: '界外投影限幅 (out_of_bounds_clamped)',
+  screen_blocked: '掩护阻挡恢复中 (screen_blocked)',
+  ball_in_flight: '传球飞行中 (ball_in_flight)',
+  gathered_cannot_dribble: '已收球不可再运球 (gathered_cannot_dribble)',
+  live_ball_03s_restricted: '0.3秒规则限制 (live_ball_03s_restricted)',
+  in_action_recovery: '动作后摇/碰撞硬直 (in_action_recovery)',
+  unplanted_catch_hold: '接球未站稳缓冲 (unplanted_catch_hold)',
+  pending_shot_windup: '投篮起势锁定中 (pending_shot_windup)',
+  pass_target_oob_aborted: '接球人出界中止传球 (pass_target_oob_aborted)',
+  invalid_pass_target: '传球目标无效 (invalid_pass_target)',
+  landing_zone_foul: '落地空间犯规打断 (landing_zone_foul)',
+};
+
+function fmtNum(v, digits = 2, suffix = '') {
+  return Number.isFinite(v) ? `${Number(v).toFixed(digits)}${suffix}` : '—';
+}
+
+/**
+ * Pure formatter turning one `/diagnose` 5-stage record into structured Chinese UI stages.
+ */
+export function formatDiagnoseStages(record) {
+  if (!record || typeof record !== 'object') return [];
+  const s1 = record.stage1_perception || {};
+  const s2 = record.stage2_situation || {};
+  const s3 = record.stage3_affordances || {};
+  const s4 = record.stage4_decision || {};
+  const s5 = record.stage5_execution || {};
+
+  const roleLabel = ROLE_ZH[s2.role] || s2.role || '未知';
+  const shellLabel = s2.shell_role ? (SHELL_ROLE_ZH[s2.shell_role] || s2.shell_role) : '进攻无壳层';
+  const conceptLabel = PLAY_CONCEPT_ZH[s2.play_concept] || s2.play_concept || '—';
+  const isCooldown = s4.window_state === 'cooldown';
+  const vetoLabel = s5.veto_reason ? (VETO_REASON_ZH[s5.veto_reason] || s5.veto_reason) : null;
+
+  return [
+    {
+      id: 'stage1',
+      title: '① 感知 (Perception)',
+      tag: s1.shot_window_clear ? '空位窗口' : '常规观测',
+      tagKind: s1.shot_window_clear ? 'ok' : 'info',
+      items: [
+        ['距篮筐', fmtNum(s1.dist_to_rim_m, 2, ' m')],
+        ['空位/对位距', fmtNum(s1.openness_m, 2, ' m')],
+        ['护框走廊人数', `${s1.rim_corridor_protectors ?? 0} / 油漆区 ${s1.paint_rim_protectors ?? 0}`],
+        ['最近护框距筐', s1.nearest_rim_protector_dist_m != null ? fmtNum(s1.nearest_rim_protector_dist_m, 2, ' m') : '无'],
+        ['防守人髋部滞后', fmtNum(s1.defender_hip_lag_rad, 2, ' rad')],
+        ['进攻时钟', s1.shot_clock_ds != null ? `${(s1.shot_clock_ds / 10).toFixed(1)} s` : '—'],
+      ],
+    },
+    {
+      id: 'stage2',
+      title: '② 局势 / Shell / 战术概念',
+      tag: roleLabel,
+      tagKind: s2.role === 'defense' ? 'warn' : 'info',
+      items: [
+        ['防守壳层 Shell', shellLabel],
+        ['进攻概念', conceptLabel],
+        ['挡拆覆盖', s2.observed_pnr_coverage || '—'],
+        ['持球优势指数', fmtNum(s2.on_ball_advantage, 2)],
+        ['护框完整度', fmtNum(s2.rim_protection_index, 2)],
+        ['轮转缺口 / 紧迫度', `${fmtNum(s2.help_rotation_gap, 2)} / ${fmtNum(s2.clock_urgency, 2)}`],
+      ],
+    },
+    {
+      id: 'stage3',
+      title: '③ 候选可供性与 EPV',
+      tag: `${s3.legal_count ?? 0} 项合法`,
+      tagKind: 'info',
+      candidates: Array.isArray(s3.top_candidates) ? s3.top_candidates : [],
+      chosenAction: s4.chosen_action || null,
+    },
+    {
+      id: 'stage4',
+      title: '④ 决策 / 冷却窗口',
+      tag: isCooldown ? `冷却剩 ${s4.cooldown_remaining_ticks ?? 0} 拍` : '评估开启',
+      tagKind: isCooldown ? 'warn' : 'ok',
+      items: [
+        ['当前决策/意图', s4.chosen_action || s4.active_intent || '—'],
+        ['决策来源', s4.source || '—'],
+        ['承诺进度', `${s4.elapsed_ticks ?? 0} / ${s4.commit_ticks ?? 0} 拍`],
+        ['下次评估帧', s4.next_eval_tick != null ? `#${s4.next_eval_tick}` : '—'],
+      ],
+    },
+    {
+      id: 'stage5',
+      title: '⑤ 物理执行与否决原因',
+      tag: vetoLabel ? '执行否决' : '已执行',
+      tagKind: vetoLabel ? 'veto' : 'ok',
+      items: [
+        ['实际执行动作', s5.applied_action || '无（已拦截/覆盖）'],
+        ['否决/限幅原因', vetoLabel || '无'],
+      ],
+    },
+  ];
 }

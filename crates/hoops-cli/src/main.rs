@@ -1,3 +1,4 @@
+mod lab_cli;
 mod slice_cli;
 
 use std::fs;
@@ -171,6 +172,8 @@ enum Commands {
     BlindPack(slice_cli::BlindPackArgs),
     /// Verify continuous, chained and independent replay against the archive
     VerifyChain(slice_cli::VerifyArgs),
+    /// Run a Basketball Lab 1v1/2v2/3v3/5v5 zero-fork sandbox scenario JSON
+    LabRun(lab_cli::LabRunArgs),
     /// Throughput benchmark (headless vs FullTrace)
     Bench {
         #[arg(long, default_value = "nba")]
@@ -190,6 +193,7 @@ fn main() {
             slice_cli::report(slice_cli::blind_pack(args, &cli.configs_dir))
         }
         Commands::VerifyChain(args) => slice_cli::report(slice_cli::verify(args)),
+        Commands::LabRun(args) => lab_cli::report(lab_cli::run(args, &cli.configs_dir)),
         Commands::Bisect { a, b } => {
             let ba = fs::read(&a).expect("failed to read -a HTR1");
             let bb = fs::read(&b).expect("failed to read -b HTR1");

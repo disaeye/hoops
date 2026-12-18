@@ -64,7 +64,7 @@ impl SimulationEngine {
                 let r = self.state.team_states[t].active_lineup_slots[(s as usize) % 5];
                 (r != ROSTER_IDX_NONE).then_some(r)
             })
-            .unwrap_or(self.state.team_states[offender_idx].active_lineup_slots[0]);
+            .unwrap_or_else(|| self.first_active_roster(offender_idx));
 
         let awarded_side = offending_side.opponent();
         let awarded_idx = awarded_side.team_index().unwrap_or(0);
@@ -612,10 +612,10 @@ impl SimulationEngine {
                         .iter()
                         .find(|c| (c.0 as usize) / 5 == def_t)
                         .copied();
-                    let opp_r = opp_cand
-                        .map_or(self.state.team_states[def_t].active_lineup_slots[4], |c| {
-                            self.state.team_states[def_t].active_lineup_slots[(c.0 as usize) % 5]
-                        });
+                    let opp_r = opp_cand.map_or_else(
+                        || self.last_active_roster(def_t),
+                        |c| self.state.team_states[def_t].active_lineup_slots[(c.0 as usize) % 5],
+                    );
                     let f_side = if off_t == 0 {
                         CommandSide::Home
                     } else {

@@ -232,6 +232,8 @@ pub struct SimulationEngine {
     pub referee_profile: crate::decision::RefereeProfile,
     decision_tape: Vec<crate::decision::DecisionRecord>,
     diagnostic_probe: Option<DecisionDiagnosticProbe>,
+    /// Basketball Lab: 锁定阵容并跳过死球自动换人（5v5 默认 false）。
+    pub(crate) lock_lineups: bool,
     state_hash_scratch: Vec<u8>,
     event_wire_scratch: Vec<u8>,
 }
@@ -247,6 +249,66 @@ impl SimulationEngine {
     /// A teammate with no defender closer than this is genuinely open.
     #[allow(dead_code)]
     const HOLD_OUTLET_COVER_M: f64 = 2.4;
+
+    /// 返回某队第一个活跃槽位下标（0..5）；若全空则回退 0（0-alloc）。
+    #[inline]
+    pub(crate) fn first_active_pos(&self, side: usize) -> usize {
+        let slots = self.state.team_states[side].active_lineup_slots;
+        for (pos, &r) in slots.iter().enumerate() {
+            if r != ROSTER_IDX_NONE {
+                return pos;
+            }
+        }
+        0
+    }
+
+    /// 返回某队最后一个活跃槽位下标（0..5）；若全空则回退 4（0-alloc）。
+    #[inline]
+    pub(crate) fn last_active_pos(&self, side: usize) -> usize {
+        let slots = self.state.team_states[side].active_lineup_slots;
+        for pos in (0..5).rev() {
+            if slots[pos] != ROSTER_IDX_NONE {
+                return pos;
+            }
+        }
+        4
+    }
+
+    /// 返回某队第一个活跃球员的 roster 下标；若全空则返回 `ROSTER_IDX_NONE`（0-alloc）。
+    #[inline]
+    pub(crate) fn first_active_roster(&self, side: usize) -> u8 {
+        let slots = self.state.team_states[side].active_lineup_slots;
+        for &r in &slots {
+            if r != ROSTER_IDX_NONE {
+                return r;
+            }
+        }
+        ROSTER_IDX_NONE
+    }
+
+    /// 返回某队最后一个活跃球员的 roster 下标；若全空则返回 `ROSTER_IDX_NONE`（0-alloc）。
+    #[inline]
+    pub(crate) fn last_active_roster(&self, side: usize) -> u8 {
+        let slots = self.state.team_states[side].active_lineup_slots;
+        for pos in (0..5).rev() {
+            if slots[pos] != ROSTER_IDX_NONE {
+                return slots[pos];
+            }
+        }
+        ROSTER_IDX_NONE
+    }
+
+    /// 返回某队当前在场活跃槽位数量（0..=5，0-alloc）。
+    #[inline]
+    pub fn active_slot_count(&self, side: usize) -> usize {
+        let mut count = 0usize;
+        for &r in &self.state.team_states[side].active_lineup_slots {
+            if r != ROSTER_IDX_NONE {
+                count += 1;
+            }
+        }
+        count
+    }
 
     /// Enable the optional read-only 5-stage decision diagnostic probe.
     /// Does not affect RNG, `GameState`, or `rolling_hash`.
@@ -569,13 +631,15 @@ impl SimulationEngine {
         }
 
         // Stage 2: Coach & Rotation (AI subs on deadballs)
-        self.execute_stage2_coach_and_rotation();
-        if matches!(
-            self.state.game_phase,
-            GamePhase::FreeThrows | GamePhase::InboundSetup | GamePhase::JumpBall
-        ) && self.check_fiba_loss_by_default()
-        {
-            return self.finish_tick_with_dynamics(sink);
+        if !self.lock_lineups {
+            self.execute_stage2_coach_and_rotation();
+            if matches!(
+                self.state.game_phase,
+                GamePhase::FreeThrows | GamePhase::InboundSetup | GamePhase::JumpBall
+            ) && self.check_fiba_loss_by_default()
+            {
+                return self.finish_tick_with_dynamics(sink);
+            }
         }
 
         // Stage 3 & 4 & 5 & 6a (with RNG budget protection)

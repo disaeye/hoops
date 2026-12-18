@@ -127,29 +127,153 @@ impl SimulationEngine {
             || inb.inbound_ball_at_disposal
     }
 
+    /// 1v1 沙箱死球/回合重置：跳过界外发球，直接执行弧顶 Check-Ball 恢复活球。
+    /// 严格保持 Home/Away 180° 几何对称（进攻方位于弧顶三分线外，防守方位于篮筐连线内侧 ~1.5m）。
+    fn execute_1v1_check_ball(
+        &mut self,
+        team_idx: usize,
+        def_idx: usize,
+        attack_dir: f64,
+        inb: InboundContext,
+    ) {
+        let off_pos = self.first_active_pos(team_idx);
+        let off_r = self.first_active_roster(team_idx);
+        let off_slot = (team_idx * 5 + off_pos) as u8;
+        let def_r = self.first_active_roster(def_idx);
+
+        let (rim_x, rim_y) = self.geom.rim_xy(attack_dir);
+        let top_dist = self.geom.three_arc_radius_m + 0.45;
+        let off_x = rim_x - attack_dir * top_dist;
+        let off_y = rim_y;
+        let def_x = off_x + attack_dir * 1.5;
+        let def_y = rim_y;
+
+        let off_facing = if attack_dir > 0.0 {
+            0.0
+        } else {
+            core::f64::consts::PI
+        };
+        let def_facing = if attack_dir > 0.0 {
+            core::f64::consts::PI
+        } else {
+            0.0
+        };
+
+        if off_r != ROSTER_IDX_NONE {
+            let p = &mut self.state.players[usize::from(off_r)];
+            p.x_m = off_x;
+            p.y_m = off_y;
+            p.z_m = 0.0;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.vz_m_s = 0.0;
+            p.facing_rad = off_facing;
+            p.oob_reentry_pending = false;
+            p.dribbles_since_catch = 0;
+            p.dribble_cycle_ds = 0;
+            p.caught_ball_inside_ldb = false;
+            p.action_state = PlayerActionState::Idle;
+            p.action_timer_ds = 0;
+            p.feet_set_ticks = 4;
+            p.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+        }
+        if def_r != ROSTER_IDX_NONE {
+            let d = &mut self.state.players[usize::from(def_r)];
+            d.x_m = def_x;
+            d.y_m = def_y;
+            d.z_m = 0.0;
+            d.vx_m_s = 0.0;
+            d.vy_m_s = 0.0;
+            d.vz_m_s = 0.0;
+            d.facing_rad = def_facing;
+            d.oob_reentry_pending = false;
+            d.action_state = PlayerActionState::Idle;
+            d.action_timer_ds = 0;
+            d.feet_set_ticks = 4;
+        }
+
+        self.intent.inbound_roles = None;
+        self.state.oob_is_endline = false;
+        self.state.ball.position_m = [off_x, off_y, 1.25];
+        self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
+        self.state.ball.ball_state = BallState::Held;
+        self.state.ball.owner_slot = Some(off_slot);
+        self.state.ball.last_touched_by_slot = Some(off_slot);
+        self.state.ball.last_team_control_side = Some(inb.side);
+        self.state.ball.shot_ctx = None;
+        self.state.ball.pass_ctx = None;
+        self.clear_pending_shot();
+        self.state.ball.rim_touched_this_shot = false;
+        self.state.ball.backboard_contact_this_shot = BackboardContact::None;
+
+        self.state.possession_side = Some(inb.side);
+        self.state.ball_in_frontcourt = true;
+        self.state.backcourt_8s_timer_ds = 0;
+        self.state.game_clock_running = true;
+        let full_sc = self.ruleset.clocks.full_shot_clock_ds;
+        let target_sc = inb.pending_shot_clock_ds.or(Some(full_sc));
+        let new_sc = target_sc.filter(|&s| self.state.game_clock_ds > s);
+        self.state.shot_clock_ds = new_sc;
+        self.state.shot_clock_rem_10us = new_sc.map(|s| (s as u32) * SUB_DS_UNITS);
+        self.state.shot_clock_running = new_sc.is_some();
+
+        self.refresh_live_ball_03s_restriction(true);
+        self.reset_possession_epoch();
+        self.reset_substage_counters();
+        self.start_offensive_possession(team_idx, false, false);
+        self.state.last_stoppage_resume_event_seq = self.state.next_event_seq.saturating_sub(1);
+        self.state
+            .recent_reviewable_events
+            .mark_stoppage_occurred(self.state.last_stoppage_resume_event_seq);
+        self.state.team_states[0].consecutive_timeouts_used_in_deadball = 0;
+        self.state.team_states[1].consecutive_timeouts_used_in_deadball = 0;
+
+        self.state.game_phase = GamePhase::LiveBall;
+        self.push_event(GameRecordEventPayload::PossessionEstablished {
+            possession_id: self.state.possession_id,
+            side: inb.side as u8,
+            handler_roster_idx: off_r,
+            trigger_kind: 1,
+            new_shot_clock_ds: self.state.shot_clock_ds.unwrap_or(0xFFFF),
+        });
+    }
+
     pub(in crate::engine) fn choose_inbound_roles(
         &mut self,
         team_idx: usize,
         inb: &InboundContext,
     ) -> (usize, usize) {
-        let initiator = if inb.spot == InboundSpot::BackcourtEndline {
-            4
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        let preferred_initiator = if inb.spot == InboundSpot::BackcourtEndline {
+            4usize
         } else {
-            3
+            3usize
+        };
+        let initiator = if lineup[preferred_initiator] != ROSTER_IDX_NONE {
+            preferred_initiator as u8
+        } else {
+            self.last_active_pos(team_idx) as u8
+        };
+        let receiver_pos = {
+            let cand = self.preferred_handler_pos(team_idx, Some(usize::from(initiator)));
+            if lineup[cand] != ROSTER_IDX_NONE {
+                cand
+            } else {
+                self.first_active_pos(team_idx)
+            }
         };
         let default = execution_hooks::SetPieceRoles {
             initiator,
-            receiver: self.preferred_handler_pos(team_idx, Some(usize::from(initiator))) as u8,
+            receiver: receiver_pos as u8,
         };
         let slots = |roles: execution_hooks::SetPieceRoles| {
             (usize::from(roles.initiator), usize::from(roles.receiver))
         };
-        let lineup = self.state.team_states[team_idx].active_lineup_slots;
         if let Some((side, previous_lineup, roles)) = self.intent.inbound_roles {
             if side == inb.side
                 && [roles.initiator, roles.receiver].into_iter().all(|slot| {
                     let slot = usize::from(slot);
-                    previous_lineup[slot] == lineup[slot]
+                    lineup[slot] != ROSTER_IDX_NONE && previous_lineup[slot] == lineup[slot]
                 })
             {
                 return slots(roles);
@@ -218,6 +342,11 @@ impl SimulationEngine {
         let team_idx = inb.side.team_index().unwrap_or(0);
         let def_idx = 1 - team_idx;
         let attack_dir = crate::rules::attack_direction(self.state.quarter, team_idx);
+        // 1v1 Top-of-Key Check-Ball：进攻方仅 1 名活跃球员时跳过界外发球直接弧顶发球进入 LiveBall。
+        if self.active_slot_count(team_idx) == 1 {
+            self.execute_1v1_check_ball(team_idx, def_idx, attack_dir, inb);
+            return Ok(());
+        }
         let (inb_xy, mut recv_xy) = self.inbound_spot_targets(&inb, attack_dir);
         let frontcourt_or_midcourt_inbound = match inb.spot {
             InboundSpot::BackcourtEndline => false,

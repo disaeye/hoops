@@ -1,0 +1,70 @@
+{
+  "id": "3v3_slot_drive_kick",
+  "description": "3v3 突破分球/轮转沙箱：强侧持球突破触发协防收缩与弱侧三分外弹",
+  "rule": "nba",
+  "home_team": "boston_five_out",
+  "away_team": "mile_high_hub",
+  "seed": 42,
+  "duration_ticks": 300,
+  "active_mask": [21, 21],
+  "lock_lineups": true,
+  "possession_side": "home",
+  "shot_clock_ds": 160,
+  "phase": "live_play",
+  "players": [
+    {
+      "side": "home",
+      "slot": 0,
+      "x": 5.2,
+      "y": -2.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": true
+    },
+    {
+      "side": "home",
+      "slot": 2,
+      "x": 10.2,
+      "y": 5.8,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "home",
+      "slot": 4,
+      "x": 9.8,
+      "y": -2.5,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 0,
+      "x": 6.8,
+      "y": -1.7,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 2,
+      "x": 10.0,
+      "y": 3.8,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 4,
+      "x": 10.8,
+      "y": -1.2,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    }
+  ]
+}

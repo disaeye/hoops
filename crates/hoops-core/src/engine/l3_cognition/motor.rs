@@ -208,6 +208,24 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
 }
 
 impl SimulationEngine {
+    #[inline]
+    fn backfill_diagnostic_execution(
+        &mut self,
+        slot: usize,
+        applied_action: Option<&str>,
+        veto_reason: Option<&str>,
+    ) {
+        if let Some(probe) = self.diagnostic_probe.as_mut() {
+            let tick = self.state.sim_tick;
+            probe.update_execution(
+                tick,
+                slot as u8,
+                applied_action.map(str::to_string),
+                veto_reason.map(str::to_string),
+            );
+        }
+    }
+
     /// 将全部 10 名球员的 `ActiveIntent` 转译为单一 `MotorCommand`（供 L1 kinematics 直接消费）。
     pub(in crate::engine) fn translate_all_intents_to_motor(
         &mut self,
@@ -248,6 +266,11 @@ impl SimulationEngine {
                     crash_board: false,
                     avoidance_exempt: false,
                 };
+                if h.intent.kind == IntentKind::Shoot {
+                    self.backfill_diagnostic_execution(slot, Some("shoot"), None);
+                } else {
+                    self.backfill_diagnostic_execution(slot, None, Some("pending_shot_windup"));
+                }
                 continue;
             }
             let my_xy = h.belief.actors[slot].pos_xy;
@@ -281,7 +304,7 @@ impl SimulationEngine {
                 is_rebound_scramble,
                 h.intent.target_xy,
             );
-            let ([tx, ty], _) = {
+            let ([tx, ty], nav_clamped) = {
                 let p = &self.state.players[usize::from(roster)];
                 let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
                 let max_decel =
@@ -530,6 +553,36 @@ impl SimulationEngine {
                 crash_board: h.intent.kind == IntentKind::CrashBoard,
                 avoidance_exempt: h.intent.kind == IntentKind::SetScreen,
             };
+            if self.diagnostic_probe.is_some() {
+                let veto = if is_unplanted_catch_handler {
+                    Some("unplanted_catch_hold")
+                } else if (is_ball_handler && self.state.ball.ball_state == BallState::PassFlight)
+                    || (!is_ball_handler
+                        && h.belief.ball.in_flight
+                        && h.intent.kind == IntentKind::SetScreen)
+                {
+                    Some("ball_in_flight")
+                } else if team_idx != off_idx
+                    && self.state.players[usize::from(roster)].contact_recovery_ticks > 0
+                    && matches!(
+                        h.intent.kind,
+                        IntentKind::GuardBall
+                            | IntentKind::FightOverScreen
+                            | IntentKind::GoUnderScreen
+                    )
+                {
+                    Some("screen_blocked")
+                } else if nav_clamped {
+                    Some("out_of_bounds_clamped")
+                } else {
+                    None
+                };
+                if let Some(reason) = veto {
+                    self.backfill_diagnostic_execution(slot, None, Some(reason));
+                } else {
+                    self.backfill_diagnostic_execution(slot, Some(h.intent.kind.as_str()), None);
+                }
+            }
 
             // 若防守人自主选择了 SwitchAssign，则在本方 defense_plans 内完成原子双向对位同步并即时唤醒 other_def（严禁跨队读写）
             if h.intent.kind == IntentKind::SwitchAssign
@@ -657,6 +710,7 @@ impl SimulationEngine {
         if let Some(pending) = self.state.ball.pending_release {
             if pending.shooter_roster_idx == owner_r {
                 if self.landing_zone_foul_during_windup(off_idx, owner_r)? {
+                    self.backfill_diagnostic_execution(slot, None, Some("landing_zone_foul"));
                     return Ok(());
                 }
                 let release_due = if self.state.shot_lifecycle.is_active() {
@@ -690,10 +744,24 @@ impl SimulationEngine {
                         off_screen,
                     )?;
                     self.interrupt_harnesses_on_world_event(abort_flags::SHOT_RELEASED);
+                    if self.player_harnesses[slot].intent.kind == IntentKind::Shoot {
+                        self.backfill_diagnostic_execution(slot, Some("shoot"), None);
+                    } else {
+                        self.backfill_diagnostic_execution(
+                            slot,
+                            None,
+                            Some("pending_shot_release"),
+                        );
+                    }
                     return Ok(());
                 } else {
                     let p = &mut self.state.players[usize::from(owner_r)];
                     p.shot_windup_ticks = p.shot_windup_ticks.saturating_sub(1);
+                    if self.player_harnesses[slot].intent.kind == IntentKind::Shoot {
+                        self.backfill_diagnostic_execution(slot, Some("shoot"), None);
+                    } else {
+                        self.backfill_diagnostic_execution(slot, None, Some("pending_shot_windup"));
+                    }
                     return Ok(());
                 }
             }
@@ -741,6 +809,7 @@ impl SimulationEngine {
                             | PlayerActionState::Dunk
                     ));
             if in_action_recovery {
+                self.backfill_diagnostic_execution(slot, None, Some("in_action_recovery"));
                 return Ok(());
             }
             if p.action_state == PlayerActionState::Catch && p.action_timer_ds > 0 {
@@ -752,9 +821,11 @@ impl SimulationEngine {
                     && p.footwork.gather_tick == Some(self.state.ball.last_pass_completed_tick)
                     && u32::from(p.action_timer_ds).saturating_add(pass_age) >= 8;
                 if !is_planted_catch {
+                    self.backfill_diagnostic_execution(slot, None, Some("unplanted_catch_hold"));
                     return Ok(());
                 }
                 if !matches!(intent.kind, IntentKind::Shoot | IntentKind::Pass) {
+                    self.backfill_diagnostic_execution(slot, None, Some("unplanted_catch_hold"));
                     return Ok(());
                 }
             }
@@ -775,6 +846,11 @@ impl SimulationEngine {
             IntentKind::Shoot => {
                 // 0.3s 规则检查：若剩余时间不足且非空中补篮则不合法
                 if self.state.ball.live_ball_03s_restricted {
+                    self.backfill_diagnostic_execution(
+                        slot,
+                        None,
+                        Some("live_ball_03s_restricted"),
+                    );
                     return Ok(());
                 }
                 let dist_rim = libm::hypot(rim_xy.0 - ox, rim_xy.1 - oy);
@@ -916,6 +992,7 @@ impl SimulationEngine {
                     // 起势阶段使用 SHOT_WINDUP 唤醒 GuardBall 防守人扑防，避免提前打断已在 ContestShot 中的封盖意图
                     self.interrupt_harnesses_on_world_event(abort_flags::SHOT_WINDUP);
                 }
+                self.backfill_diagnostic_execution(slot, Some("shoot"), None);
             }
             IntentKind::Pass => {
                 let target_slot_u8 = intent.target_slot;
@@ -932,12 +1009,17 @@ impl SimulationEngine {
                             intent.target_xy,
                             used_screen_recently,
                         );
+                    } else {
+                        self.backfill_diagnostic_execution(slot, None, Some("invalid_pass_target"));
                     }
+                } else {
+                    self.backfill_diagnostic_execution(slot, None, Some("invalid_pass_target"));
                 }
             }
             IntentKind::Drive => {
                 let shooter = &mut self.state.players[usize::from(owner_r)];
                 if shooter.footwork.dribble_status == DribbleStatus::Gathered {
+                    self.backfill_diagnostic_execution(slot, None, Some("gathered_cannot_dribble"));
                     return Ok(());
                 }
                 let initiating_drive = shooter.action_state != PlayerActionState::Drive;
@@ -974,6 +1056,7 @@ impl SimulationEngine {
             IntentKind::PostUp => {
                 let p = &mut self.state.players[usize::from(owner_r)];
                 if p.footwork.dribble_status == DribbleStatus::Gathered {
+                    self.backfill_diagnostic_execution(slot, None, Some("gathered_cannot_dribble"));
                     return Ok(());
                 }
                 p.action_state = PlayerActionState::PostBackdown;
@@ -1060,6 +1143,11 @@ impl SimulationEngine {
             let h = &mut self.player_harnesses[usize::from(passer_slot_u8)];
             h.next_decision_tick = self.state.sim_tick;
             h.intent.commit_ticks = 0;
+            self.backfill_diagnostic_execution(
+                usize::from(passer_slot_u8),
+                None,
+                Some("pass_target_oob_aborted"),
+            );
             return;
         };
         let _ = lead_xy;
@@ -1185,6 +1273,7 @@ impl SimulationEngine {
         self.interrupt_harnesses_on_world_event(
             abort_flags::PASS_IN_FLIGHT | abort_flags::BALL_OWNER_CHANGED,
         );
+        self.backfill_diagnostic_execution(usize::from(passer_slot_u8), Some("pass"), None);
     }
 
     fn find_nearest_defender_physical(&self, def_idx: usize, ox: f64, oy: f64) -> (u8, u8, f64) {
@@ -1272,7 +1361,7 @@ impl SimulationEngine {
         let def_r = guard_pos
             .map(|dp| self.state.team_states[def_idx].active_lineup_slots[dp])
             .filter(|&roster| roster != ROSTER_IDX_NONE)
-            .unwrap_or(self.state.team_states[def_idx].active_lineup_slots[0]);
+            .unwrap_or_else(|| self.first_active_roster(def_idx));
         if def_r == ROSTER_IDX_NONE {
             return false;
         }

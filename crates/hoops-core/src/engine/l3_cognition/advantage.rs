@@ -50,6 +50,7 @@ impl AdvantageState {
         // 1. rim_protection_index & def_set_index（单次遍历 5 名可见/信念防守人）
         let mut rim_prot_sum = 0.0_f32;
         let mut set_count_f = 0.0_f32;
+        let mut active_def_count = 0u8;
         let mut rim_helpers = 0u8;
         let mut close_to_handler_defs = 0u8;
 
@@ -61,6 +62,7 @@ impl AdvantageState {
             if !ds.active {
                 continue;
             }
+            active_def_count += 1;
             let dx_rim = ds.pos_xy[0] - rim_xy.0;
             let dy_rim = ds.pos_xy[1] - rim_xy.1;
             let d_rim = libm::hypot(dx_rim, dy_rim);
@@ -102,10 +104,15 @@ impl AdvantageState {
         }
 
         let rim_protection_index = rim_prot_sum.clamp(0.0, 1.0);
-        let def_set_index = if set_count_f <= 1.5 {
+        let scaled_set_count = if active_def_count > 0 && active_def_count < 5 {
+            set_count_f * (5.0_f32 / active_def_count as f32)
+        } else {
+            set_count_f
+        };
+        let def_set_index = if scaled_set_count <= 1.5 {
             0.0_f32
         } else {
-            ((set_count_f - 1.5) / 2.7).clamp(0.0, 1.0)
+            ((scaled_set_count - 1.5) / 2.7).clamp(0.0, 1.0)
         };
 
         // 2. on_ball_advantage：基于持球人相对主防人的距离、角度、掩护绕防与扑防失衡

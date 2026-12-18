@@ -411,7 +411,9 @@ impl SimulationEngine {
             apply_q4_timeout_caps(&mut self.state, &self.ruleset);
 
             // AI substitutions during timeout (incoming players spawn at bench sideline)
-            self.execute_stage2_coach_and_rotation();
+            if !self.lock_lineups {
+                self.execute_stage2_coach_and_rotation();
+            }
         }
 
         self.state.timeout_stage_ticks = self.state.timeout_stage_ticks.saturating_add(1);
@@ -567,7 +569,9 @@ impl SimulationEngine {
         }
 
         // AI subs during break
-        self.execute_stage2_coach_and_rotation();
+        if !self.lock_lineups {
+            self.execute_stage2_coach_and_rotation();
+        }
 
         self.reset_possession_epoch();
 
@@ -596,11 +600,7 @@ impl SimulationEngine {
             self.state.ball.last_team_control_side = None;
             self.state.shot_clock_ds = None;
             self.state.shot_clock_rem_10us = None;
-            let defaults = self
-                .state
-                .team_states
-                .each_ref()
-                .map(|team| team.active_lineup_slots[4]);
+            let defaults = [self.last_active_roster(0), self.last_active_roster(1)];
             let jumpers = self.policy_jumpers(
                 defaults,
                 crate::execution_hooks::SetPieceSelectionReason::OvertimeTip,
@@ -763,7 +763,7 @@ impl SimulationEngine {
     pub(in crate::engine) fn trigger_shot_clock_violation(&mut self) {
         let off_side = self.state.possession_side.unwrap_or(CommandSide::Home);
         let t_idx = off_side.team_index().unwrap_or(0);
-        let offender_r = self.state.team_states[t_idx].active_lineup_slots[0];
+        let offender_r = self.first_active_roster(t_idx);
         self.trigger_turnover_stoppage(RuleCode::VIO_SHOT_CLOCK, off_side, offender_r);
     }
 
@@ -969,7 +969,7 @@ impl SimulationEngine {
                     })
                     .unwrap_or_else(|| {
                         let team = 1 - off_idx;
-                        let fallback = self.state.team_states[team].active_lineup_slots[0];
+                        let fallback = self.first_active_roster(team);
                         if matches!(
                             call.rule_code,
                             RuleCode::FOUL_TECH_CONDUCT
@@ -1095,7 +1095,7 @@ impl SimulationEngine {
                 })
                 .unwrap_or_else(|| {
                     let team = 1 - off_idx;
-                    let fallback = self.state.team_states[team].active_lineup_slots[0];
+                    let fallback = self.first_active_roster(team);
                     self.policy_lineup_selection::<crate::execution_hooks::FreeThrowShooter>(
                         team,
                         fallback,
@@ -1243,8 +1243,8 @@ impl SimulationEngine {
                 && self.state.inbound_context.is_none())
         {
             if self.ruleset.fouls.possession_start_mode == 0 {
-                let mut home_r = self.state.team_states[0].active_lineup_slots[4];
-                let mut away_r = self.state.team_states[1].active_lineup_slots[4];
+                let mut home_r = self.last_active_roster(0);
+                let mut away_r = self.last_active_roster(1);
                 let mut designated = [false; 2];
                 for rr in [Some(call.offender_roster_idx), call.victim_roster_idx]
                     .into_iter()
@@ -1262,10 +1262,10 @@ impl SimulationEngine {
                     }
                 }
                 if home_r == ROSTER_IDX_NONE {
-                    home_r = self.state.team_states[0].active_lineup_slots[0];
+                    home_r = self.first_active_roster(0);
                 }
                 if away_r == ROSTER_IDX_NONE {
-                    away_r = self.state.team_states[1].active_lineup_slots[0];
+                    away_r = self.first_active_roster(1);
                 }
                 let mut jumpers = [home_r, away_r];
                 for (team, jumper) in jumpers.iter_mut().enumerate() {
@@ -1604,7 +1604,7 @@ impl SimulationEngine {
             ejected_or_fouled_out_flags: 0,
         });
         let team_idx = 1 - offending_side.team_index().unwrap_or(0);
-        let fallback = self.state.team_states[team_idx].active_lineup_slots[0];
+        let fallback = self.first_active_roster(team_idx);
         let shooter = self.policy_lineup_selection::<crate::execution_hooks::FreeThrowShooter>(
             team_idx,
             fallback,

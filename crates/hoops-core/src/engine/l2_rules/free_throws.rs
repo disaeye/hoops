@@ -754,11 +754,7 @@ impl SimulationEngine {
                 }
                 PostFtOutcome::ResumeJumpBall { spot } => {
                     self.state.game_phase = GamePhase::JumpBall;
-                    let defaults = self
-                        .state
-                        .team_states
-                        .each_ref()
-                        .map(|team| team.active_lineup_slots[4]);
+                    let defaults = [self.last_active_roster(0), self.last_active_roster(1)];
                     let jumpers = self.policy_jumpers(
                         defaults,
                         execution_hooks::SetPieceSelectionReason::PostFreeThrowTip,

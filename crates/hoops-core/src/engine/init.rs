@@ -400,6 +400,7 @@ impl SimulationEngine {
             referee_profile: crate::decision::RefereeProfile::default(),
             decision_tape: Vec::new(),
             diagnostic_probe: None,
+            lock_lineups: false,
             state_hash_scratch: Vec::with_capacity(16_384),
             event_wire_scratch: Vec::with_capacity(4_096),
         };
@@ -419,6 +420,219 @@ impl SimulationEngine {
             arrow_side: 0xFF,
         });
         engine.refresh_coach_intents();
+        engine.finalize_stage8_tick0(sink);
+        Ok(engine)
+    }
+
+    /// 基于标准 5v5 `MatchInitSpecV2` 与 `LabScenarioSpec` 构建 Basketball Lab 1v1/2v2/3v3/5v5 零分叉沙箱引擎。
+    ///
+    /// 复用标准 5v5 初始化后将 `active_mask` 为 0 的槽位置为 `ROSTER_IDX_NONE`（坐标停放至场外、速度清零），
+    /// 并应用自定义坐标、速度、朝向、球权与初始阶段，同时按 `lab.lock_lineups` 控制是否跳过自动换人。
+    pub fn from_lab_scenario(
+        base_spec: &MatchInitSpecV2,
+        lab: &crate::lab::LabScenarioSpec,
+        sink: &mut impl SimSink,
+    ) -> Result<Self, String> {
+        lab.validate()?;
+        let mut null_sink = NullSimSink;
+        let mut engine = Self::new(base_spec, &mut null_sink).map_err(|e| e.to_string())?;
+        engine.lock_lineups = lab.lock_lineups;
+
+        // 1. 按 active_mask 屏蔽非活跃槽位并停放至场外
+        for team_idx in 0..2 {
+            let mask = lab.active_mask[team_idx];
+            for slot in 0..5 {
+                if (mask & (1u8 << slot)) == 0 {
+                    let r = engine.state.team_states[team_idx].active_lineup_slots[slot];
+                    engine.state.team_states[team_idx].active_lineup_slots[slot] = ROSTER_IDX_NONE;
+                    if r != ROSTER_IDX_NONE {
+                        let p = &mut engine.state.players[usize::from(r)];
+                        p.on_court_slot = None;
+                        p.x_m = if team_idx == 0 {
+                            -(engine.geom.half_length_m + 6.0)
+                        } else {
+                            engine.geom.half_length_m + 6.0
+                        };
+                        p.y_m = -(engine.geom.half_width_m + 4.0 + slot as f64);
+                        p.z_m = 0.0;
+                        p.vx_m_s = 0.0;
+                        p.vy_m_s = 0.0;
+                        p.vz_m_s = 0.0;
+                        p.action_state = PlayerActionState::Idle;
+                        p.action_timer_ds = 0;
+                    }
+                    engine.player_harnesses[team_idx * 5 + slot] = PlayerHarness::default();
+                }
+            }
+        }
+
+        // 2. 配置时间、球权与初始比赛阶段
+        let poss_cmd = lab.possession_side.to_command_side();
+        let off_idx = lab.possession_side.team_index();
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, off_idx);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+
+        let gc_ds = lab
+            .game_clock_ds
+            .unwrap_or(engine.ruleset.clocks.quarter_sec * 10);
+        let sc_ds = Some(
+            lab.shot_clock_ds
+                .unwrap_or(engine.ruleset.clocks.full_shot_clock_ds),
+        );
+        crate::rules::set_clocks_exact_ds(&mut engine.state, gc_ds, sc_ds);
+        engine.state.jump_ball_context = None;
+        engine.state.inbound_context = None;
+
+        // 3. 应用活跃球员落位、速度、朝向与球权
+        let mut ball_owner: Option<(usize, usize, u8)> = None;
+        for pl in &lab.players {
+            let t = pl.side.team_index();
+            let s = usize::from(pl.slot);
+            let r = engine.state.team_states[t].active_lineup_slots[s];
+            if r == ROSTER_IDX_NONE {
+                return Err(format!(
+                    "placement references inactive slot {:?} {}",
+                    pl.side, pl.slot
+                ));
+            }
+            let facing = pl.yaw.unwrap_or_else(|| {
+                if t == off_idx {
+                    libm::atan2(rim_xy.1 - pl.y, rim_xy.0 - pl.x)
+                } else {
+                    libm::atan2(-pl.y, -pl.x)
+                }
+            });
+            let p = &mut engine.state.players[usize::from(r)];
+            p.x_m = pl.x;
+            p.y_m = pl.y;
+            p.z_m = 0.0;
+            p.vx_m_s = pl.vx;
+            p.vy_m_s = pl.vy;
+            p.vz_m_s = 0.0;
+            p.facing_rad = facing;
+            p.oob_reentry_pending = false;
+            p.action_state = PlayerActionState::Idle;
+            p.action_timer_ds = 0;
+            p.feet_set_ticks = 4;
+            if pl.has_ball {
+                ball_owner = Some((t, s, r));
+            }
+        }
+
+        match lab.phase {
+            crate::lab::LabPhase::LivePlay => {
+                engine.state.game_phase = GamePhase::LiveBall;
+                engine.state.possession_side = Some(poss_cmd);
+                engine.state.ball.last_team_control_side = Some(poss_cmd);
+                engine.state.game_clock_running = true;
+                engine.state.shot_clock_running = sc_ds.is_some();
+                engine.state.q1_game_clock_ever_started = true;
+                engine.state.possession_id = 1;
+                engine.state.possession_tick = 0;
+                engine.state.transition_window_ds = [0, 0];
+                engine.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Completed;
+
+                if ball_owner.is_none() && lab.ball_pos.is_none() {
+                    let pos = engine.first_active_pos(off_idx);
+                    let r = engine.first_active_roster(off_idx);
+                    if r != ROSTER_IDX_NONE {
+                        ball_owner = Some((off_idx, pos, r));
+                    }
+                }
+                if let Some((bt, bs, br)) = ball_owner {
+                    let global_slot = (bt * 5 + bs) as u8;
+                    let (bx, by) = {
+                        let bp = &mut engine.state.players[usize::from(br)];
+                        bp.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
+                        bp.dribbles_since_catch = 0;
+                        bp.dribble_cycle_ds = 0;
+                        (bp.x_m, bp.y_m)
+                    };
+                    engine.state.ball.owner_slot = Some(global_slot);
+                    engine.state.ball.last_touched_by_slot = Some(global_slot);
+                    engine.state.ball.ball_state = BallState::Held;
+                    engine.state.ball.position_m = lab.ball_pos.unwrap_or([bx, by, 1.15]);
+                    engine.state.ball.velocity_m_s = lab.ball_vel.unwrap_or([0.0, 0.0, 0.0]);
+                    engine.state.ball_in_frontcourt =
+                        engine.state.ball.position_m[0] * attack_dir >= 0.0;
+                } else if let Some(bpos) = lab.ball_pos {
+                    engine.state.ball.owner_slot = None;
+                    engine.state.ball.ball_state = BallState::Loose;
+                    engine.state.ball.position_m = bpos;
+                    engine.state.ball.velocity_m_s = lab.ball_vel.unwrap_or([0.0, 0.0, 0.0]);
+                    engine.state.ball_in_frontcourt = bpos[0] * attack_dir >= 0.0;
+                }
+            }
+            crate::lab::LabPhase::JumpBall => {
+                engine.state.game_phase = GamePhase::JumpBall;
+                engine.state.possession_side = None;
+                engine.state.game_clock_running = false;
+                engine.state.shot_clock_running = false;
+                let jumpers = [engine.last_active_roster(0), engine.last_active_roster(1)];
+                engine.state.jump_ball_context = Some(JumpBallContext {
+                    spot: JumpBallSpot::CenterCircle,
+                    jumpers,
+                    toss_timer_ds: 10,
+                    ball_tossed: false,
+                    ball_tapped: false,
+                    is_opening_tip: true,
+                });
+                engine.state.ball.ball_state = BallState::Dead;
+                engine.state.ball.owner_slot = None;
+                engine.state.ball.position_m = lab.ball_pos.unwrap_or([0.0, 0.0, 2.5]);
+                engine.state.ball.velocity_m_s = lab.ball_vel.unwrap_or([0.0, 0.0, 0.0]);
+            }
+            crate::lab::LabPhase::InboundSetup => {
+                engine.state.game_phase = GamePhase::InboundSetup;
+                engine.state.possession_side = Some(poss_cmd);
+                engine.state.game_clock_running = false;
+                engine.state.shot_clock_running = false;
+                engine.state.q1_game_clock_ever_started = true;
+                engine.state.inbound_context = Some(InboundContext {
+                    side: poss_cmd,
+                    spot: InboundSpot::FrontcourtSideline28ft,
+                    sideline_side: CourtSideLine::OppositeTableSide,
+                    allow_endline_run: false,
+                    stop_clock_until_touch: true,
+                    inbound_ball_at_disposal: false,
+                    inbound_touched_court_player: false,
+                    inbound_5s_timer_ds: 0,
+                    original_spot: InboundSpot::FrontcourtSideline28ft,
+                    pending_shot_clock_ds: sc_ds,
+                    is_period_start_arrow_inbound: false,
+                    allow_both_sides_advance: false,
+                    post_made_fg: false,
+                    post_made_last_ft: false,
+                });
+                engine.state.ball.ball_state = BallState::Dead;
+                engine.state.ball.owner_slot = None;
+                if let Some(bpos) = lab.ball_pos {
+                    engine.state.ball.position_m = bpos;
+                }
+                if let Some(bvel) = lab.ball_vel {
+                    engine.state.ball.velocity_m_s = bvel;
+                }
+            }
+        }
+
+        // 4. 刷新对位、教练先验、认知外壳与 tick 0 帧输出
+        engine.assign_team_matchups_for_defense(0);
+        engine.assign_team_matchups_for_defense(1);
+        engine.refresh_coach_intents();
+        engine.reset_harnesses_for_new_possession();
+
+        engine.state.sim_tick = 0;
+        engine.prev_rolling_hash = [0u8; 32];
+        engine.state.next_event_seq = 1;
+        engine.state.emitted_tick_event_cursor = 0;
+        engine.current_tick_events.clear();
+        engine.push_event(GameRecordEventPayload::PeriodStarted {
+            quarter: engine.state.quarter,
+            start_mode: 0,
+            inbounding_side: 0xFF,
+            inbound_spot: InboundSpot::BackcourtEndline as u8,
+            arrow_side: 0xFF,
+        });
         engine.finalize_stage8_tick0(sink);
         Ok(engine)
     }

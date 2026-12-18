@@ -4,15 +4,17 @@
 //! - 接入只读 5 阶段 `DecisionDiagnosticProbe`（关闭时 0 分配）。
 
 use crate::decision::{DecisionKind, LegalAction};
+use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::affordance::{Affordance, AffordanceSet};
-use crate::engine::l3_cognition::harness::{ActiveIntent, IntentKind};
+use crate::engine::l3_cognition::defensive_shell::classify_defensive_shell;
+use crate::engine::l3_cognition::harness::{ActiveIntent, IntentKind, PublicCue};
 use crate::engine::probes::decision_diagnostic_probe::{
-    DecisionDiagnosticRecord, DiagnosticCandidateScore, DiagnosticDecisionStage,
-    DiagnosticExecutionStage, DiagnosticIntentStage, DiagnosticOpportunityStage,
-    DiagnosticPerceptionStage,
+    DecisionDiagnosticConfig, DecisionDiagnosticProbe, DecisionDiagnosticRecord,
+    DiagnosticCandidateScore, DiagnosticDecisionStage, DiagnosticExecutionStage,
+    DiagnosticIntentStage, DiagnosticOpportunityStage, DiagnosticPerceptionStage,
 };
 use crate::engine::SimulationEngine;
-use crate::enums::ROSTER_IDX_NONE;
+use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
 
 /// 意图切换迟滞门槛：新意图效用必须高出当前已承诺意图至少该值，才在承诺期内打断切换。
@@ -141,6 +143,11 @@ impl SimulationEngine {
                 || self.player_harnesses[slot].intent.elapsed_ticks
                     < self.player_harnesses[slot].intent.commit_ticks)
         {
+            if self.should_diagnose_slot(slot, roster) {
+                self.record_l3_diagnostic_cooldown(
+                    slot, roster, team_idx, off_idx, def_idx, is_offense,
+                );
+            }
             return;
         }
 
@@ -458,16 +465,422 @@ impl SimulationEngine {
         };
         h.next_decision_tick = sim_tick.saturating_add(cadence_ticks);
 
-        if is_handler && self.should_diagnose_player(roster) {
+        if self.should_diagnose_slot(slot, roster) {
             self.record_l3_diagnostic(
                 slot,
                 roster,
                 team_idx,
+                off_idx,
+                def_idx,
+                is_offense,
+                is_handler,
                 cadence_ticks as u8,
                 used_custom,
                 &affordances,
                 chosen_idx,
             );
+        }
+    }
+
+    /// Enable the read-only 5-stage decision diagnostic probe with optional court slot filter
+    /// (`0..10`, where `0..5`=Home, `5..10`=Away) and explicit `max_records` cap.
+    /// Does not affect RNG, `GameState`, or `rolling_hash`.
+    pub fn enable_decision_diagnostic_filtered(
+        &mut self,
+        config: DecisionDiagnosticConfig,
+        slot_filter: Option<u8>,
+        max_records: usize,
+    ) {
+        self.diagnostic_probe = Some(DecisionDiagnosticProbe::new_with_filter(
+            config,
+            slot_filter,
+            max_records,
+        ));
+    }
+
+    /// Returns true if the active diagnostic probe dropped records due to `max_records`.
+    pub fn diagnostic_truncated(&self) -> bool {
+        self.diagnostic_probe.as_ref().is_some_and(|p| p.truncated)
+    }
+
+    #[inline]
+    pub(in crate::engine) fn should_diagnose_slot(&mut self, slot: usize, roster_idx: u8) -> bool {
+        if !self.should_diagnose_player(roster_idx) {
+            return false;
+        }
+        let tick = self.state.sim_tick;
+        self.diagnostic_probe
+            .as_mut()
+            .is_some_and(|probe| probe.try_match_slot(tick, slot as u8, roster_idx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_perception_stage(
+        &self,
+        slot: usize,
+        roster: u8,
+        team_idx: usize,
+        off_idx: usize,
+        def_idx: usize,
+        is_offense: bool,
+        is_handler: bool,
+    ) -> DiagnosticPerceptionStage {
+        let h = self.player_harnesses[slot];
+        let my_xy = h.belief.actors[slot].pos_xy;
+        let my_vel = h.belief.actors[slot].vel_xy;
+        let my_yaw = h.belief.actors[slot].facing_rad;
+        let off_attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let off_rim_xy = self.geom.rim_xy(off_attack_dir);
+        let dist_rim = libm::hypot(off_rim_xy.0 - my_xy[0], off_rim_xy.1 - my_xy[1]);
+
+        let mut nearest_opp = 99.0_f64;
+        let mut second_opp = 99.0_f64;
+        let mut nearest_opp_r = ROSTER_IDX_NONE;
+        let mut nearest_opp_slot: Option<usize> = None;
+        let opp_team = 1 - team_idx;
+        for d_pos in 0..5 {
+            let opp_slot = opp_team * 5 + d_pos;
+            let ds = h.belief.actors[opp_slot];
+            if ds.active {
+                let d = libm::hypot(ds.pos_xy[0] - my_xy[0], ds.pos_xy[1] - my_xy[1]);
+                if d < nearest_opp {
+                    second_opp = nearest_opp;
+                    nearest_opp = d;
+                    nearest_opp_r = self.state.team_states[opp_team].active_lineup_slots[d_pos];
+                    nearest_opp_slot = Some(opp_slot);
+                } else if d < second_opp {
+                    second_opp = d;
+                }
+            }
+        }
+
+        // Directional rim-protection corridor & reachable paint protectors (Wave A–C grounded)
+        let mut rim_corridor_protectors = 0u8;
+        let mut paint_rim_protectors = 0u8;
+        let mut nearest_rim_protector_dist_m: Option<f64> = None;
+        let to_rim_x = off_rim_xy.0 - my_xy[0];
+        let to_rim_y = off_rim_xy.1 - my_xy[1];
+        let to_rim_len = dist_rim.max(1e-4);
+        let rx_u = to_rim_x / to_rim_len;
+        let ry_u = to_rim_y / to_rim_len;
+        let corridor_half_w = if dist_rim < 2.6 { 1.30 } else { 1.55 };
+
+        for d_pos in 0..5 {
+            let d_slot = def_idx * 5 + d_pos;
+            let ds = h.belief.actors[d_slot];
+            if !ds.active {
+                continue;
+            }
+            let d_rim = libm::hypot(ds.pos_xy[0] - off_rim_xy.0, ds.pos_xy[1] - off_rim_xy.1);
+            if d_rim < 3.4 {
+                paint_rim_protectors = paint_rim_protectors.saturating_add(1);
+                if nearest_rim_protector_dist_m.is_none_or(|cur| d_rim < cur) {
+                    nearest_rim_protector_dist_m = Some(d_rim);
+                }
+            }
+            if is_offense {
+                let dx = ds.pos_xy[0] - my_xy[0];
+                let dy = ds.pos_xy[1] - my_xy[1];
+                let proj = dx * rx_u + dy * ry_u;
+                let perp = libm::fabs(dx * (-ry_u) + dy * rx_u);
+                let in_rim_corridor =
+                    d_rim < 2.8 && proj > 0.05 && proj < dist_rim + 0.55 && perp < corridor_half_w;
+                let tight_front_contest = proj > -0.15 && proj < 1.35 && perp < 0.95;
+                if in_rim_corridor || tight_front_contest {
+                    rim_corridor_protectors = rim_corridor_protectors.saturating_add(1);
+                }
+            }
+        }
+
+        // Local observable AdvantageState V(s)
+        let adv = AdvantageState::compute(
+            &h.belief,
+            &self.geom,
+            off_idx,
+            def_idx,
+            off_rim_xy,
+            self.state.shot_clock_ds.unwrap_or(240),
+        );
+
+        // Decentralized defensive ShellRole for defenders
+        let handler_slot_opt = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&s| s < 10 && s / 5 == off_idx && h.belief.actors[s].active);
+        let (has_handler, handler_slot_idx, handler_xy, handler_is_driving) =
+            if let Some(hs) = handler_slot_opt {
+                let hb = h.belief.actors[hs];
+                let h_spd = libm::hypot(hb.vel_xy[0], hb.vel_xy[1]);
+                let driving = hb.action_cue == PlayerActionState::Drive as u8
+                    || hb.signal_cue == PublicCue::AttackRim as u8
+                    || h_spd > 3.2;
+                (true, hs, hb.pos_xy, driving)
+            } else {
+                (false, off_idx * 5, h.belief.ball.pos_xy, false)
+            };
+
+        let mut any_roller_visible = false;
+        let mut pnr_screen_angle_quality = 0.0_f64;
+        let mut pnr_roller_advantage_cm: i16 = 0;
+        let mut advantage_pass_target_open_cm: u16 = 0;
+
+        for o_pos in 0..5 {
+            let o_slot = off_idx * 5 + o_pos;
+            let ob = h.belief.actors[o_slot];
+            if !ob.active {
+                continue;
+            }
+            if ob.signal_cue == PublicCue::SlipOrRoll as u8 {
+                any_roller_visible = true;
+                let mut roller_nearest_d = 99.0_f64;
+                for d_pos in 0..5 {
+                    let db = h.belief.actors[def_idx * 5 + d_pos];
+                    if db.active {
+                        let d =
+                            libm::hypot(db.pos_xy[0] - ob.pos_xy[0], db.pos_xy[1] - ob.pos_xy[1]);
+                        if d < roller_nearest_d {
+                            roller_nearest_d = d;
+                        }
+                    }
+                }
+                let adv_cm = ((roller_nearest_d - 1.5) * 100.0).clamp(-3000.0, 3000.0) as i16;
+                if adv_cm > pnr_roller_advantage_cm {
+                    pnr_roller_advantage_cm = adv_cm;
+                }
+            }
+            if ob.action_cue == PlayerActionState::SetScreen as u8
+                && has_handler
+                && o_slot != handler_slot_idx
+            {
+                let sx = ob.pos_xy[0] - handler_xy[0];
+                let sy = ob.pos_xy[1] - handler_xy[1];
+                let sd = libm::hypot(sx, sy);
+                if sd > 0.2 && sd < 4.5 {
+                    let qual = (1.0 - libm::fabs(sd - 1.45) / 3.05).clamp(0.0, 1.0);
+                    if qual > pnr_screen_angle_quality {
+                        pnr_screen_angle_quality = qual;
+                    }
+                }
+            }
+            if o_slot != slot {
+                let mut tm_nearest_d = 99.0_f64;
+                for d_pos in 0..5 {
+                    let db = h.belief.actors[def_idx * 5 + d_pos];
+                    if db.active {
+                        let d =
+                            libm::hypot(db.pos_xy[0] - ob.pos_xy[0], db.pos_xy[1] - ob.pos_xy[1]);
+                        if d < tm_nearest_d {
+                            tm_nearest_d = d;
+                        }
+                    }
+                }
+                let open_cm = (tm_nearest_d * 100.0).clamp(0.0, 65000.0) as u16;
+                if open_cm > advantage_pass_target_open_cm {
+                    advantage_pass_target_open_cm = open_cm;
+                }
+            }
+        }
+
+        let shell_role = if !is_offense {
+            let shell = classify_defensive_shell(
+                &h.belief,
+                &self.geom,
+                slot,
+                off_idx,
+                def_idx,
+                off_rim_xy,
+                off_attack_dir,
+                &self.state.defense_plans[def_idx].matchups(),
+                handler_xy,
+                has_handler,
+                handler_slot_idx,
+                handler_is_driving,
+                any_roller_visible,
+            );
+            Some(format!("{:?}", shell.role))
+        } else {
+            None
+        };
+
+        // Defender hip-lag & closeout overshoot
+        let wrap_angle_abs = |a: f64, b: f64| -> f64 {
+            let mut d = (a - b) % (2.0 * core::f64::consts::PI);
+            if d > core::f64::consts::PI {
+                d -= 2.0 * core::f64::consts::PI;
+            } else if d < -core::f64::consts::PI {
+                d += 2.0 * core::f64::consts::PI;
+            }
+            libm::fabs(d)
+        };
+
+        let (defender_hip_lag_rad, defender_closeout_overshoot, drive_delta_t_ms) = if is_offense {
+            if let Some(ds_idx) = nearest_opp_slot {
+                let db = h.belief.actors[ds_idx];
+                let desired_yaw = libm::atan2(my_xy[1] - db.pos_xy[1], my_xy[0] - db.pos_xy[0]);
+                let hip_lag = wrap_angle_abs(db.facing_rad, desired_yaw);
+                let d_spd = libm::hypot(db.vel_xy[0], db.vel_xy[1]);
+                let overshoot = (db.action_cue == PlayerActionState::Closeout as u8 && d_spd > 2.6)
+                    || (d_spd > 3.2 && hip_lag > 0.65);
+                let def_dist_rim =
+                    libm::hypot(off_rim_xy.0 - db.pos_xy[0], off_rim_xy.1 - db.pos_xy[1]);
+                let delta_ms =
+                    (((def_dist_rim - dist_rim) / 5.5) * 1000.0).clamp(-5000.0, 5000.0) as i16;
+                (hip_lag, overshoot, delta_ms)
+            } else {
+                (0.0, false, 0)
+            }
+        } else {
+            let target_xy = if let Some(ds_idx) = nearest_opp_slot {
+                h.belief.actors[ds_idx].pos_xy
+            } else {
+                h.belief.ball.pos_xy
+            };
+            let desired_yaw = libm::atan2(target_xy[1] - my_xy[1], target_xy[0] - my_xy[0]);
+            let hip_lag = wrap_angle_abs(my_yaw, desired_yaw);
+            let my_spd = libm::hypot(my_vel[0], my_vel[1]);
+            let overshoot = (h.belief.actors[slot].action_cue == PlayerActionState::Closeout as u8
+                && my_spd > 2.6)
+                || (my_spd > 3.2 && hip_lag > 0.65);
+            (hip_lag, overshoot, 0)
+        };
+
+        let openness_m = if is_offense {
+            nearest_opp
+        } else {
+            let my_off_pos =
+                usize::from(self.state.defense_plans[def_idx].matchups()[slot % 5]).min(4);
+            let my_off_b = h.belief.actors[off_idx * 5 + my_off_pos];
+            if my_off_b.active {
+                libm::hypot(my_off_b.pos_xy[0] - my_xy[0], my_off_b.pos_xy[1] - my_xy[1])
+            } else {
+                nearest_opp
+            }
+        };
+
+        let ball_holder_slot = self.state.ball.owner_slot.unwrap_or(0xFF);
+        let ball_holder_roster_idx = if ball_holder_slot < 10 {
+            self.state.team_states[usize::from(ball_holder_slot) / 5].active_lineup_slots
+                [usize::from(ball_holder_slot) % 5]
+        } else if is_handler {
+            roster
+        } else {
+            ROSTER_IDX_NONE
+        };
+
+        let play_concept = format!("{:?}", self.coach_intents[off_idx].play_concept);
+        let observed_pnr_coverage = format!("{:?}", self.audit_defensive_coverage(def_idx));
+
+        DiagnosticPerceptionStage {
+            ball_holder_roster_idx,
+            ball_holder_slot,
+            ball_pos_m: h.belief.ball.pos_xy,
+            player_pos_m: my_xy,
+            handler_speed_m_s: libm::hypot(my_vel[0], my_vel[1]),
+            handler_yaw_rad: my_yaw,
+            dist_to_rim_m: dist_rim,
+            nearest_def_roster_idx: nearest_opp_r,
+            nearest_def_dist_m: nearest_opp,
+            second_def_dist_m: second_opp,
+            shot_clock_ds: self.state.shot_clock_ds,
+            game_clock_ds: self.state.game_clock_ds,
+            quarter: self.state.quarter,
+            in_backcourt_phase: !self.state.ball_in_frontcourt,
+            pre_catch_scanned: h.belief.ball.visible && h.belief.ball.staleness_ticks == 0,
+            drive_delta_t_ms,
+            contest_at_release_cm: (nearest_opp * 100.0).clamp(0.0, 65000.0) as u16,
+            shot_window_clear: is_offense && nearest_opp > 1.65 && rim_corridor_protectors == 0,
+            defender_closeout_overshoot,
+            observed_pnr_coverage,
+            pnr_screen_angle_quality,
+            pnr_roller_advantage_cm,
+            help_pull_count: paint_rim_protectors,
+            advantage_pass_target_open_cm,
+            extra_pass_window: advantage_pass_target_open_cm >= 240,
+            team_identity_profile: play_concept.clone(),
+            clutch_hierarchy_active: self.coach_intents[team_idx].star_usage_bias > 0.65,
+            rim_corridor_protectors,
+            paint_rim_protectors,
+            nearest_rim_protector_dist_m,
+            shell_role,
+            play_concept,
+            defender_hip_lag_rad,
+            openness_m,
+            on_ball_advantage: adv.on_ball_advantage,
+            rim_protection_index: adv.rim_protection_index,
+            help_rotation_gap: adv.help_rotation_gap,
+            clock_urgency: adv.clock_urgency,
+            def_set_index: adv.def_set_index,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_l3_diagnostic_cooldown(
+        &mut self,
+        slot: usize,
+        roster: u8,
+        team_idx: usize,
+        off_idx: usize,
+        def_idx: usize,
+        is_offense: bool,
+    ) {
+        let perception = self
+            .build_perception_stage(slot, roster, team_idx, off_idx, def_idx, is_offense, false);
+        let h = self.player_harnesses[slot];
+        let p = &self.state.players[usize::from(roster)];
+        let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+        let active_str = h.intent.kind.as_str().to_string();
+        let cooldown_remaining = h.next_decision_tick.saturating_sub(self.state.sim_tick);
+        let role = if is_offense { "off_ball" } else { "defense" }.to_string();
+
+        let rec = DecisionDiagnosticRecord {
+            tick: self.state.sim_tick,
+            possession_id: self.state.possession_id,
+            team_side: team_idx as u8,
+            player_slot: slot as u8,
+            player_roster_idx: roster,
+            player_name: snap.display_name.clone(),
+            role,
+            perception,
+            opportunity: DiagnosticOpportunityStage {
+                mode: "l3_cooldown_skip".to_string(),
+                legal_count: 0,
+                top_candidates: Vec::new(),
+            },
+            decision: DiagnosticDecisionStage {
+                chosen_action: Some(active_str.clone()),
+                window_state: "cooldown".to_string(),
+                source: "cooldown_hold".to_string(),
+                feet_set_ticks: p.feet_set_ticks,
+                cadence_ticks: cooldown_remaining.min(u32::from(u8::MAX)) as u8,
+                next_eval_tick: h.next_decision_tick,
+                cooldown_remaining_ticks: cooldown_remaining,
+                active_intent: active_str.clone(),
+                commit_ticks: u16::from(h.intent.commit_ticks),
+                elapsed_ticks: u16::from(h.intent.elapsed_ticks),
+            },
+            intent: DiagnosticIntentStage {
+                active_play_id: self.state.active_play_id[team_idx].as_str().to_string(),
+                play_phase_idx: self.state.play_phase_idx[team_idx],
+                play_status: "Cooldown".to_string(),
+                action_state: format!("{:?}", p.action_state),
+                action_timer_ds: p.action_timer_ds,
+                hold_active: h.intent.kind == IntentKind::Hold
+                    || h.intent.kind == IntentKind::HoldSpace,
+                follow_play_active: false,
+                switch_iso_active: h.intent.kind == IntentKind::SwitchAssign,
+                transition_reason: "cooldown_hold".to_string(),
+                intent_interrupt_reason: None,
+                pump_fake_active: p.pump_fake_ticks > 0,
+            },
+            execution: DiagnosticExecutionStage {
+                applied_action: Some(active_str),
+                veto_reason: None,
+            },
+        };
+        if let Some(probe) = self.diagnostic_probe.as_mut() {
+            probe.push(rec);
         }
     }
 
@@ -477,35 +890,19 @@ impl SimulationEngine {
         slot: usize,
         roster: u8,
         team_idx: usize,
+        off_idx: usize,
+        def_idx: usize,
+        is_offense: bool,
+        is_handler: bool,
         cadence_ticks: u8,
         used_custom: bool,
         affordances: &AffordanceSet,
         chosen_idx: usize,
     ) {
+        let perception = self.build_perception_stage(
+            slot, roster, team_idx, off_idx, def_idx, is_offense, is_handler,
+        );
         let h = self.player_harnesses[slot];
-        let my_xy = h.belief.actors[slot].pos_xy;
-        let my_vel = h.belief.actors[slot].vel_xy;
-        let attack_dir = crate::rules::attack_direction(self.state.quarter, team_idx);
-        let rim_xy = self.geom.rim_xy(attack_dir);
-        let dist_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
-
-        let mut nearest_def = 99.0_f64;
-        let mut second_def = 99.0_f64;
-        let mut nearest_def_r = ROSTER_IDX_NONE;
-        let opp_team = 1 - team_idx;
-        for d_pos in 0..5 {
-            let ds = h.belief.actors[opp_team * 5 + d_pos];
-            if ds.active {
-                let d = libm::hypot(ds.pos_xy[0] - my_xy[0], ds.pos_xy[1] - my_xy[1]);
-                if d < nearest_def {
-                    second_def = nearest_def;
-                    nearest_def = d;
-                    nearest_def_r = self.state.team_states[opp_team].active_lineup_slots[d_pos];
-                } else if d < second_def {
-                    second_def = d;
-                }
-            }
-        }
 
         let max_cands = self
             .diagnostic_probe
@@ -517,6 +914,16 @@ impl SimulationEngine {
             .map(|a| DiagnosticCandidateScore {
                 action: a.kind.as_str().to_string(),
                 score: f64::from(affordance_utility(a)),
+                expected_value: a.expected_value,
+                spacing_value: a.spacing_value,
+                coach_alignment: a.coach_alignment,
+                risk_cost: a.risk_cost,
+                target_slot: if a.target_slot < 10 {
+                    Some(a.target_slot)
+                } else {
+                    None
+                },
+                target_xy: Some(a.target_xy),
             })
             .collect();
         scored.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -525,47 +932,32 @@ impl SimulationEngine {
         let chosen = affordances.items[chosen_idx];
         let p = &self.state.players[usize::from(roster)];
         let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+        let chosen_str = chosen.kind.as_str().to_string();
+        let role = if is_handler {
+            "on_ball"
+        } else if is_offense {
+            "off_ball"
+        } else {
+            "defense"
+        }
+        .to_string();
+
         let rec = DecisionDiagnosticRecord {
             tick: self.state.sim_tick,
             possession_id: self.state.possession_id,
             team_side: team_idx as u8,
+            player_slot: slot as u8,
             player_roster_idx: roster,
             player_name: snap.display_name.clone(),
-            perception: DiagnosticPerceptionStage {
-                ball_holder_roster_idx: roster,
-                ball_holder_slot: slot as u8,
-                ball_pos_m: h.belief.ball.pos_xy,
-                handler_speed_m_s: libm::hypot(my_vel[0], my_vel[1]),
-                handler_yaw_rad: h.belief.actors[slot].facing_rad,
-                dist_to_rim_m: dist_rim,
-                nearest_def_roster_idx: nearest_def_r,
-                nearest_def_dist_m: nearest_def,
-                second_def_dist_m: second_def,
-                shot_clock_ds: self.state.shot_clock_ds,
-                game_clock_ds: self.state.game_clock_ds,
-                quarter: self.state.quarter,
-                in_backcourt_phase: !self.state.ball_in_frontcourt,
-                pre_catch_scanned: false,
-                drive_delta_t_ms: 0,
-                contest_at_release_cm: (nearest_def * 100.0).clamp(0.0, 65000.0) as u16,
-                shot_window_clear: nearest_def > 1.65,
-                defender_closeout_overshoot: false,
-                observed_pnr_coverage: "emergent".to_string(),
-                pnr_screen_angle_quality: 0.0,
-                pnr_roller_advantage_cm: 0,
-                help_pull_count: 0,
-                advantage_pass_target_open_cm: 0,
-                extra_pass_window: false,
-                team_identity_profile: "coach_intent".to_string(),
-                clutch_hierarchy_active: self.coach_intents[team_idx].star_usage_bias > 0.65,
-            },
+            role,
+            perception,
             opportunity: DiagnosticOpportunityStage {
                 mode: "l3_affordance_utility".to_string(),
                 legal_count: affordances.len,
                 top_candidates: scored,
             },
             decision: DiagnosticDecisionStage {
-                chosen_action: Some(chosen.kind.as_str().to_string()),
+                chosen_action: Some(chosen_str.clone()),
                 window_state: "open".to_string(),
                 source: if used_custom {
                     "decision_router".to_string()
@@ -575,6 +967,10 @@ impl SimulationEngine {
                 feet_set_ticks: p.feet_set_ticks,
                 cadence_ticks,
                 next_eval_tick: h.next_decision_tick,
+                cooldown_remaining_ticks: 0,
+                active_intent: h.intent.kind.as_str().to_string(),
+                commit_ticks: u16::from(h.intent.commit_ticks),
+                elapsed_ticks: u16::from(h.intent.elapsed_ticks),
             },
             intent: DiagnosticIntentStage {
                 active_play_id: self.state.active_play_id[team_idx].as_str().to_string(),
@@ -582,15 +978,16 @@ impl SimulationEngine {
                 play_status: "Emergent".to_string(),
                 action_state: format!("{:?}", p.action_state),
                 action_timer_ds: p.action_timer_ds,
-                hold_active: chosen.kind == IntentKind::Hold,
-                follow_play_active: false,
-                switch_iso_active: false,
-                transition_reason: chosen.kind.as_str().to_string(),
+                hold_active: chosen.kind == IntentKind::Hold
+                    || chosen.kind == IntentKind::HoldSpace,
+                follow_play_active: chosen.kind == IntentKind::CallScreen,
+                switch_iso_active: chosen.kind == IntentKind::SwitchAssign,
+                transition_reason: chosen_str.clone(),
                 intent_interrupt_reason: None,
                 pump_fake_active: p.pump_fake_ticks > 0,
             },
             execution: DiagnosticExecutionStage {
-                applied_action: Some(chosen.kind.as_str().to_string()),
+                applied_action: Some(chosen_str),
                 veto_reason: None,
             },
         };
