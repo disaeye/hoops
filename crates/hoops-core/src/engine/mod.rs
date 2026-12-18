@@ -21,7 +21,9 @@ mod l1_physics;
 mod l2_rules;
 pub mod l3_cognition;
 pub mod l4_coach;
-pub use l4_coach::{ATO_SELECTION_MAX_SHOT_CLOCK_DS, ato_window_is_open, select_offensive_play, select_pass_kind};
+pub use l4_coach::{
+    ato_window_is_open, select_offensive_play, select_pass_kind, ATO_SELECTION_MAX_SHOT_CLOCK_DS,
+};
 mod probes;
 
 // 运行时基础设施（不归属单一决策层）
@@ -29,21 +31,21 @@ mod batch_driver;
 mod checkpoint;
 mod frames;
 mod init;
-pub(crate) mod slice_runner;
 mod policy_control;
+pub(crate) mod slice_runner;
 mod stage8;
 
 // 公开与引擎内模块路径桥接
 #[cfg(any(test, feature = "baseline-probe"))]
 pub use probes::baseline_probe;
 
+pub use crate::intent_state::SwitchIsoState;
+pub use batch_driver::step_with_batch_ai;
+pub use checkpoint::{SliceCheckpointError, SliceCheckpointV3};
+pub use ingress::{AcceptedSliceInput, SliceIngress, SliceIngressError, SliceInput};
 use l1_physics::kinematics::{CcdBuildContext, KinematicPlanContext, KinematicScreenContext};
 use l1_physics::{physics, screens, shot_forms};
 use l2_rules::{ingress, referee_decision};
-pub use batch_driver::step_with_batch_ai;
-pub use checkpoint::{SliceCheckpointError, SliceCheckpointV3};
-pub use crate::intent_state::SwitchIsoState;
-pub use ingress::{AcceptedSliceInput, SliceIngress, SliceIngressError, SliceInput};
 pub use l3_cognition::{
     ActiveIntent, BallBelief, BeliefSlot, GameMemory, IntentKind, MotorCommand, PlayerHarness,
     PublicCue, SpeedMode, WorldBelief,
@@ -67,7 +69,6 @@ pub(in crate::engine) use l2_rules::contact_rules::{
 };
 
 pub const MAX_SIM_TICKS: u32 = 200_000;
-
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EngineInitError {
@@ -238,13 +239,13 @@ pub struct SimulationEngine {
 impl SimulationEngine {
     /// Two defenders closer than this to the holder constitute a real double-team
     /// that ends a Hold commitment.
-#[allow(dead_code)]
+    #[allow(dead_code)]
     const HOLD_TRAP_RADIUS_M: f64 = 1.6;
     /// An outlet is worth looking at only within comfortable passing range.
-#[allow(dead_code)]
+    #[allow(dead_code)]
     const HOLD_OUTLET_RANGE_M: f64 = 9.0;
     /// A teammate with no defender closer than this is genuinely open.
-#[allow(dead_code)]
+    #[allow(dead_code)]
     const HOLD_OUTLET_COVER_M: f64 = 2.4;
 
     /// Enable the optional read-only 5-stage decision diagnostic probe.
@@ -321,8 +322,7 @@ impl SimulationEngine {
     /// control, its teammates' positions and how closely they are guarded, the two
     /// clocks, the score, the rule-authoritative attack direction and the action it
     /// is already executing. No opponent plan, tendency or assignment is copied in.
-#[allow(dead_code)]
-    fn on_ball_observation(
+    pub(super) fn on_ball_observation(
         &self,
         off_idx: usize,
         owner_r: u8,
@@ -523,7 +523,7 @@ impl SimulationEngine {
         }
 
         // A committed stoppage ends off-ball routes before any policy is asked.
-        
+
         // Stage 1: policy controls run before the original PreTick command queue.
         self.apply_ready_policy_switches();
         let cur_tick = self.state.sim_tick;
@@ -960,6 +960,17 @@ impl SimulationEngine {
         if self.evaluate_live_onball_steal_and_reach(off_idx, def_idx, owner_r, ox, oy)? {
             return Ok(());
         }
+        // 3a2. L4 战术故意犯规 / HackTarget 执行链路（0-alloc，经由 L2 open_pending_ruling 触发升级判定）
+        if self.commit_defensive_intentional_foul(
+            off_side,
+            off_idx,
+            def_idx,
+            owner_slot,
+            owner_r,
+            (ox, oy),
+        ) {
+            return Ok(());
+        }
         // 3b. Official error and flopping: independent referee-noise slots
         // (cid 0xFF -> slot 32, cid 0x0F -> slot 15) never shift a budgeted draw.
         if self.inadvertent_whistle_fires()? {
@@ -1111,6 +1122,18 @@ impl SimulationEngine {
             self.state.closely_guarded_timer_ds = 0;
         }
 
+        // FIBA Art. 27: 满 50ds（5.0s）严密防守违例仅对本拍开始前已处于空中或投篮前摇的持球人豁免；
+        // 地面持球人不可在满 50ds 当拍通过新起跳/传球/运球覆盖已成立的 5 秒违例。
+        let pre_action_airborne_or_shooting = self.state.players[usize::from(owner_r)]
+            .footwork
+            .dribble_status
+            == DribbleStatus::AirborneWithBall
+            || self.player_has_pending_shot(owner_r);
+        if closely_guarded_violation_pending && !pre_action_airborne_or_shooting {
+            self.trigger_turnover_stoppage(RuleCode::VIO_5S_CLOSELY_GUARDED, off_side, owner_r);
+            return Ok(());
+        }
+
         // Stage 4: L3 Motor 持球动作提交（投篮起跳/释放、传球发起、突破/背打步法，与 L2 规则闭环）
         self.commit_ball_handler_action(off_idx, def_idx, owner_slot, owner_r, attack_dir)?;
         if !self.screen_has_live_handler(off_idx, usize::from(owner_slot) % 5) {
@@ -1217,12 +1240,19 @@ impl SimulationEngine {
         let offball_screen_count = screens.offball_screen_count;
 
         // 单一通道运动学计划：直接消费 PlayerHarness.motor（零双轨混合、零 OSH1）
+        let plan_receiver_pos = receiver_pos.filter(|&rp| {
+            let r_slot = off_idx * 5 + rp;
+            let h = &self.player_harnesses[r_slot];
+            !(h.motor.active
+                && h.intent.kind == crate::engine::l3_cognition::harness::IntentKind::Relocate
+                && h.intent.target_slot == r_slot as u8)
+        });
         let kinematic_plans = self.compute_kinematic_plans(KinematicPlanContext {
             off_idx,
             def_idx,
             in_frontcourt,
             owner_slot_opt,
-            receiver_pos,
+            receiver_pos: plan_receiver_pos,
             attack_dir,
             rim_xy,
         });
@@ -1252,7 +1282,37 @@ impl SimulationEngine {
             is_screen_or_dho: &is_screen_or_dho,
         });
 
+        // 记录接触力学前置阻尼前的真实相对接近速度，供真实 CCD 碰撞对保留原始冲击强度（0-alloc 栈数组）
+        let mut pre_ccd_pos = [[0.0_f64; 2]; 10];
+        let mut pre_ccd_vel = [[0.0_f64; 2]; 10];
+        let mut pre_ccd_active = [false; 10];
+        for a in &batch.actors[..batch.actor_count] {
+            if a.slot < 10 {
+                pre_ccd_pos[a.slot] = [a.x, a.y];
+                pre_ccd_vel[a.slot] = [a.vx, a.vy];
+                pre_ccd_active[a.slot] = true;
+            }
+        }
         let contact_pairs = self.run_ccd_on_actors(&mut batch.actors[..batch.actor_count]);
+        for &(sa, sb) in contact_pairs.as_slice() {
+            let (ia, ib) = (usize::from(sa), usize::from(sb));
+            if ia < 10 && ib < 10 && ia / 5 != ib / 5 && pre_ccd_active[ia] && pre_ccd_active[ib] {
+                let dx = pre_ccd_pos[ib][0] - pre_ccd_pos[ia][0];
+                let dy = pre_ccd_pos[ib][1] - pre_ccd_pos[ia][1];
+                let d = libm::hypot(dx, dy);
+                if d > 1.0e-6 {
+                    let rvx = pre_ccd_vel[ib][0] - pre_ccd_vel[ia][0];
+                    let rvy = pre_ccd_vel[ib][1] - pre_ccd_vel[ia][1];
+                    let closing = -((rvx * dx + rvy * dy) / d);
+                    if closing > self.transient_contact_closing_m_s[ia] {
+                        self.transient_contact_closing_m_s[ia] = closing;
+                    }
+                    if closing > self.transient_contact_closing_m_s[ib] {
+                        self.transient_contact_closing_m_s[ib] = closing;
+                    }
+                }
+            }
+        }
         self.observe_screen_tick(
             off_idx,
             active_ball_screen,
@@ -1310,16 +1370,16 @@ impl SimulationEngine {
                         spd,
                         under_pressure,
                     );
-                    let phase = core::f64::consts::PI
-                        * f64::from(pr.dribble_cycle_ds.min(cadence))
+                    let phase = core::f64::consts::PI * f64::from(pr.dribble_cycle_ds.min(cadence))
                         / f64::from(cadence.max(1));
-                    let (base_z, amp_z) = if cadence <= l1_physics::kinematics::DRIBBLE_CADENCE_EXPLOSIVE_DS {
-                        (0.56, 0.36)
-                    } else if cadence >= l1_physics::kinematics::DRIBBLE_CADENCE_PROBE_DS {
-                        (0.78, 0.34)
-                    } else {
-                        (0.72, 0.36)
-                    };
+                    let (base_z, amp_z) =
+                        if cadence <= l1_physics::kinematics::DRIBBLE_CADENCE_EXPLOSIVE_DS {
+                            (0.56, 0.36)
+                        } else if cadence >= l1_physics::kinematics::DRIBBLE_CADENCE_PROBE_DS {
+                            (0.78, 0.34)
+                        } else {
+                            (0.72, 0.36)
+                        };
                     base_z + amp_z * libm::sin(phase).abs()
                 } else {
                     1.22

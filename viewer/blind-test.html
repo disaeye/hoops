@@ -9,15 +9,16 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-meta">
+    <div class="topbar-left">
       <div class="brand">
         <span class="badge-live">A/B 盲测</span>
         <h1>HOOPS 双场同步盲测对比</h1>
       </div>
-      <div class="server-pill">
-        <a href="./index.html" class="btn-link">返回主控制台</a>
-        <span id="bt-server-status" class="status-dot">检测服务器…</span>
-      </div>
+    </div>
+    <div></div>
+    <div class="server-pill">
+      <a href="./index.html" class="btn-link">返回主控制台</a>
+      <span id="bt-server-status" class="status-dot">检测服务器…</span>
     </div>
   </header>
 
@@ -28,9 +29,31 @@
       <div class="panel-heading">
         <h2>选择两场待对比录像</h2>
         <div class="bt-mode-tabs" role="tablist" aria-label="输入源类型">
+          <button id="tab-mode-pack" type="button" class="tab" role="tab" aria-selected="false">盲测包 (manifest.json)</button>
           <button id="tab-mode-local" type="button" class="tab active" role="tab" aria-selected="true">本地文件 (.hframes.zst)</button>
           <button id="tab-mode-server" type="button" class="tab" role="tab" aria-selected="false">服务器已完赛对局</button>
         </div>
+      </div>
+
+      <div id="bt-pack-pane" class="bt-source-pane" hidden>
+        <p class="panel-note">一键加载由 <code>hoops-cli blind-pack</code> 或 <code>slice-diff --export-blind-pack</code> 生成的盲测包（含 <code>manifest.json</code> 与两个 <code>.hframes.zst</code>），也支持通过 URL 参数 <code>?pack=&lt;manifest_url&gt;</code> 自动载入。提交评价前严格隐藏版本标签与策略覆盖。</p>
+        <div class="bt-input-grid">
+          <label class="bt-file-box">
+            <span>选择盲测包目录</span>
+            <input id="pack-dir" type="file" webkitdirectory multiple />
+            <span class="bt-file-meta">选择包含 manifest.json 与 slot_0/slot_1 的文件夹</span>
+          </label>
+          <label class="bt-file-box">
+            <span>或同时多选盲测包文件</span>
+            <input id="pack-files" type="file" multiple accept=".json,.zst,.hframes,application/json,application/octet-stream" />
+            <span class="bt-file-meta">同时选中 manifest.json + slot_0.hframes.zst + slot_1.hframes.zst</span>
+          </label>
+        </div>
+        <div class="bt-server-bar">
+          <input id="pack-url" type="url" placeholder="或输入 manifest.json URL（例如 ./packs/demo/manifest.json）" style="flex: 1 1 280px;" />
+          <button id="btn-load-pack-url" type="button" class="btn-secondary">拉取盲测包 URL</button>
+        </div>
+        <div id="pack-info" class="bt-file-meta">未加载盲测包</div>
       </div>
 
       <div id="bt-local-pane" class="bt-source-pane">
@@ -130,7 +153,10 @@
             <button id="btn-step-fwd" type="button" class="btn-secondary">+1帧</button>
           </div>
           <div class="bt-scrubber-wrap">
-            <input id="bt-slider" type="range" min="0" max="0" value="0" aria-label="同步时间轴" />
+            <div class="timeline-track">
+              <div id="timeline-markers" class="timeline-markers" aria-hidden="true"></div>
+              <input id="bt-slider" type="range" min="0" max="0" value="0" aria-label="同步时间轴" />
+            </div>
             <span id="bt-slider-label" class="bt-tick bt-mono">0 / 0 帧</span>
           </div>
           <div class="playback-right">
@@ -140,8 +166,10 @@
                 <option value="0.5">0.5×</option>
                 <option value="1" selected>1×</option>
                 <option value="2">2×</option>
+                <option value="4">4×</option>
               </select>
             </label>
+            <button id="btn-tactical-overlays" class="chip-btn" type="button" aria-pressed="false" title="同步切换双球场战术分析叠加层">战术叠加层</button>
             <label class="inline-check">
               <input id="bt-loop" type="checkbox" checked /> 循环片段
             </label>
@@ -163,12 +191,12 @@
           <label class="bt-radio-pill"><input type="radio" name="bt-verdict" value="both_issues" /> 两个都有问题</label>
         </fieldset>
 
-        <div class="bt-checks-group" role="group" aria-label="篮球观感快评项">
-          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="持球意图清晰" /> 持球意图清晰</label>
-          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="掩护确实起效" /> 掩护确实起效</label>
-          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="防守轮转合理" /> 防守轮转合理</label>
-          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="无无意义折返" /> 无无意义折返</label>
-          <label class="inline-check"><input type="checkbox" class="bt-check-item" value="传球时机合理" /> 传球时机合理</label>
+        <div class="bt-checks-group" role="group" aria-label="结构化行为观察勾选">
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" data-key="clear_ball_handler_intent" value="持球意图清晰" /> 持球意图清晰</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" data-key="effective_screen_separation" value="掩护产生有效阻挡" /> 掩护产生有效阻挡</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" data-key="timely_help_rotation" value="协防/轮转时机合理" /> 协防/轮转时机合理</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" data-key="no_aimless_backtrack" value="无明显无意义折返" /> 无明显无意义折返</label>
+          <label class="inline-check"><input type="checkbox" class="bt-check-item" data-key="reasonable_pass_timing" value="传球时机合理" /> 传球时机合理</label>
         </div>
 
         <label class="bt-notes-label">

@@ -61,7 +61,7 @@ test('fast runner rejects a target shared by two selected packages', () => {
 test('fast runner aligns workspace integration features and forwards exact filters', () => {
   const samples = [
     ['hoops-core', 'on_ball_policies'],
-    ['hoops-config', 'playbook_responsibility'],
+    ['hoops-config', 'config_tests'],
     ['hoops-output', 'output_tests'],
     ['hoops-audit', 'slice_golden'],
     ['hoops-server', 'server_integration'],

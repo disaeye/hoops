@@ -231,16 +231,13 @@ impl ShotBasket {
             };
             let y = from[1] + vel[1] * t;
             let z = from[2] + vel[2] * t - 0.5 * GRAVITY_M_S2 * t * t;
-            let vz_after = (vel[2] - GRAVITY_M_S2 * t) * BOARD_TANGENTIAL_KEEP
-                - GRAVITY_M_S2 * (time - t);
+            let vz_after =
+                (vel[2] - GRAVITY_M_S2 * t) * BOARD_TANGENTIAL_KEEP - GRAVITY_M_S2 * (time - t);
             if (y - self.rim_xy.1).abs() <= 0.67
                 && (0.16..=0.58).contains(&(z - self.rim_z))
                 && -vz_after
                     >= 0.90
-                        * libm::hypot(
-                            vel[0] * BOARD_RESTITUTION,
-                            vel[1] * BOARD_TANGENTIAL_KEEP,
-                        )
+                        * libm::hypot(vel[0] * BOARD_RESTITUTION, vel[1] * BOARD_TANGENTIAL_KEEP)
             {
                 return Some(vel);
             }
@@ -921,8 +918,7 @@ mod tests {
                 let to_shooter = (from[0] - basket.rim_xy.0, from[1] - basket.rim_xy.1);
                 let shooter_side = offset.0 * to_shooter.0 + offset.1 * to_shooter.1;
                 assert!(
-                    radial >= RIM_RADIUS_M - contact_radius - 0.02
-                        && radial <= RIM_RADIUS_M + 0.03,
+                    radial >= RIM_RADIUS_M - contact_radius - 0.02 && radial <= RIM_RADIUS_M + 0.03,
                     "{name}: a rim-out must graze the rim ring (radial {radial})"
                 );
                 assert!(

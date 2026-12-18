@@ -261,11 +261,19 @@ pub fn compute_shot_probabilities(
         _ => 2,
     };
     let paint_zone_lift = if inp.zone == 1 {
-        if inp.form == ShotForm::Floater { 0.32 } else { 0.08 }
+        if inp.form == ShotForm::Floater {
+            0.32
+        } else {
+            0.08
+        }
     } else {
         0.0
     };
-    let contest_form_scale = if inp.form == ShotForm::Floater { 0.52 } else { 1.0 };
+    let contest_form_scale = if inp.form == ShotForm::Floater {
+        0.52
+    } else {
+        1.0
+    };
     let rim_protect_pen = if inp.zone == 0
         && matches!(inp.form, ShotForm::Layup | ShotForm::Dunk)
         && inp.c_geom > 0.30
@@ -593,9 +601,8 @@ pub fn compute_live_onball_steal_and_foul_prob(
         * exposure;
 
     let p_steal = (attempt_rate * skill_ratio).clamp(0.0, 0.05);
-    let foul_ratio =
-        (0.35 + 0.50 * gamble + 0.40 * handle - 0.35 * def_perim - 0.25 * def_steal)
-            .clamp(0.15, 1.10);
+    let foul_ratio = (0.35 + 0.50 * gamble + 0.40 * handle - 0.35 * def_perim - 0.25 * def_steal)
+        .clamp(0.15, 1.10);
     let p_foul = (attempt_rate * 0.42 * foul_ratio).clamp(0.0, 0.025);
     (p_steal, p_foul)
 }

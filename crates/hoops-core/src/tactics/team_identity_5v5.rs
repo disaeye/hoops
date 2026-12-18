@@ -111,12 +111,7 @@ pub fn compute_closer_score(player: &CompiledPlayerSnapshot) -> f64 {
     let layup = f64::from(attrs[AttrIdx::Layup as usize]) / 99.0;
     let pv = f64::from(attrs[AttrIdx::PassVision as usize]) / 99.0;
     let post = f64::from(attrs[AttrIdx::PostControl as usize]) / 99.0;
-    (0.30 * clutch
-        + 0.22 * bh
-        + 0.16 * iq
-        + 0.14 * three.max(layup)
-        + 0.10 * pv
-        + 0.08 * post)
+    (0.30 * clutch + 0.22 * bh + 0.16 * iq + 0.14 * three.max(layup) + 0.10 * pv + 0.08 * post)
         .clamp(0.0, 1.0)
 }
 
@@ -208,7 +203,11 @@ pub fn evaluate_offensive_identity(
         if id.contains("five_out") || id.contains("spread") || id.contains("quick_three") {
             w_five_out += *weight;
         }
-        if id.contains("split") || id.contains("horns") || id.contains("motion") || id.contains("flare") {
+        if id.contains("split")
+            || id.contains("horns")
+            || id.contains("motion")
+            || id.contains("flare")
+        {
             w_motion += *weight;
         }
         if id.contains("hub") || id.contains("high_post") {
@@ -246,9 +245,9 @@ pub fn evaluate_offensive_identity(
     let r_spacer = (spacer_cnt / denom).clamp(0.0, 1.0);
     let r_post_big = (post_big_cnt / 2.0).clamp(0.0, 1.0);
 
-    let five_out_affinity =
-        (0.45 * w_five_out + 0.30 * f_space.max(0.0) + 0.25 * r_spacer - 0.25 * w_post)
-            .clamp(0.0, 1.0);
+    let five_out_affinity = (0.45 * w_five_out + 0.30 * f_space.max(0.0) + 0.25 * r_spacer
+        - 0.25 * w_post)
+        .clamp(0.0, 1.0);
     let motion_affinity = (0.55 * w_motion
         + 0.20 * f_pace.max(0.0)
         + 0.15 * f_trans.max(0.0)
@@ -277,9 +276,9 @@ pub fn evaluate_offensive_identity(
 
     let transition_push_bonus = (0.12 * f_trans + 0.06 * f_pace).clamp(-0.14, 0.20);
     let early_clock_patience_delta = (-0.10 * f_pace - 0.04 * f_trans).clamp(-0.14, 0.16);
-    let perimeter_three_bias =
-        (0.12 * five_out_affinity + 0.04 * motion_affinity - 0.10 * grit_paint_affinity)
-            .clamp(-0.10, 0.14);
+    let perimeter_three_bias = (0.12 * five_out_affinity + 0.04 * motion_affinity
+        - 0.10 * grit_paint_affinity)
+        .clamp(-0.10, 0.14);
     let post_feed_bias = (0.20 * grit_paint_affinity + 0.08 * post_hub_affinity).clamp(0.0, 0.24);
     let hub_entry_bias = (0.22 * post_hub_affinity).clamp(0.0, 0.22);
     let motion_cut_pass_bias = (0.16 * motion_affinity + 0.12 * post_hub_affinity).clamp(0.0, 0.20);
@@ -323,13 +322,18 @@ pub fn evaluate_defensive_identity_modulation(
     let h_shrink = ((f64::from(help_shrink_level) - 50.0) / 50.0).clamp(-1.0, 1.0);
     let sw_tol = ((switch_max_height_diff_cm - 12.0) / 12.0).clamp(-0.5, 1.0);
 
-    let (switch_bias, drop_contain_bias, blitz_hedge_bias, tight_base, help_scheme_offset): (f64, f64, f64, f64, f64) =
-        match base_scheme {
-            1 => (0.20 + 0.06 * sw_tol, -0.10, -0.04, 0.14, -0.06),
-            2 => (-0.06, -0.12, 0.24, 0.04, 0.06),
-            3 => (-0.10, 0.10, -0.08, -0.08, 0.10),
-            _ => (-0.08, 0.16, -0.08, 0.0, 0.0),
-        };
+    let (switch_bias, drop_contain_bias, blitz_hedge_bias, tight_base, help_scheme_offset): (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    ) = match base_scheme {
+        1 => (0.20 + 0.06 * sw_tol, -0.10, -0.04, 0.14, -0.06),
+        2 => (-0.06, -0.12, 0.24, 0.04, 0.06),
+        3 => (-0.10, 0.10, -0.08, -0.08, 0.10),
+        _ => (-0.08, 0.16, -0.08, 0.0, 0.0),
+    };
 
     DefensiveIdentityModulation {
         switch_bias: switch_bias.clamp(-0.14, 0.28),
@@ -435,7 +439,13 @@ mod tests {
         role.attributes.0[AttrIdx::ComposureClutch as usize] = 65;
         role.attributes.0[AttrIdx::BallHandle as usize] = 65;
 
-        let lineup = [Some(&role), Some(&star), Some(&role), Some(&role), Some(&role)];
+        let lineup = [
+            Some(&role),
+            Some(&star),
+            Some(&role),
+            Some(&role),
+            Some(&role),
+        ];
         let early = evaluate_clutch_hierarchy(1, 5000, 20, 20, &lineup);
         assert!(!early.clutch_hierarchy_active);
 

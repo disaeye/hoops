@@ -12,9 +12,9 @@ use crate::engine::{
     fiba_active_legal_guarding_position, is_legal_guarding_position, OffBallScreen,
     SimulationEngine, MAX_CONCURRENT_OFFBALL_SCREENS,
 };
+use crate::enums::*;
 use crate::physics::{CcdActor, CourtGeometry, MAX_CCD_ACTORS};
 use crate::rotation::{canonical_actor_id, player_fatigue};
-use crate::enums::*;
 use crate::state::PlayerRuntimeState;
 
 /// Deciseconds per physical dribble bounce at 10Hz by movement rhythm:
@@ -87,7 +87,6 @@ pub(in crate::engine) fn advance_dribble_cadence(
         p.dribble_cycle_ds = 0;
     }
 }
-
 
 /// L1 单球员运动学计划（具名结构体，严格区分冲刺标志与真实持球主防身份）。
 #[derive(Clone, Copy, Debug)]
@@ -180,9 +179,15 @@ impl SimulationEngine {
         let d_side = libm::fabs(side_y - y_m);
         let d_top = libm::fabs(top_x - x_m);
         if d_side <= d_top {
-            (x_m.clamp(-geom.half_length_m + 0.8, geom.half_length_m - 0.8), side_y)
+            (
+                x_m.clamp(-geom.half_length_m + 0.8, geom.half_length_m - 0.8),
+                side_y,
+            )
         } else {
-            (top_x, y_m.clamp(-geom.half_width_m + 0.8, geom.half_width_m - 0.8))
+            (
+                top_x,
+                y_m.clamp(-geom.half_width_m + 0.8, geom.half_width_m - 0.8),
+            )
         }
     }
 
@@ -207,7 +212,8 @@ impl SimulationEngine {
         let off_idx = 1 - def_idx;
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
-        let (ex, ey) = Self::nearest_paint_exit_target(&self.geom, p.x_m, p.y_m, attack_dir, rim_xy.0);
+        let (ex, ey) =
+            Self::nearest_paint_exit_target(&self.geom, p.x_m, p.y_m, attack_dir, rim_xy.0);
         (
             KinematicTargetPlan {
                 target_x_m: ex,
@@ -562,13 +568,9 @@ impl SimulationEngine {
                 let base_ty = eff_ty;
                 {
                     let p = &mut self.state.players[r as usize];
-                    if !is_off
-                        && in_frontcourt
-                        && !is_on_ball_def_slot
-                        && is_man_to_man
-                    {
-                        let urgent_lane_exit = self.ruleset.clocks.defensive_3sec_enabled
-                            && p.paint_timer_ds >= 23u16;
+                    if !is_off && in_frontcourt && !is_on_ball_def_slot && is_man_to_man {
+                        let urgent_lane_exit =
+                            self.ruleset.clocks.defensive_3sec_enabled && p.paint_timer_ds >= 23u16;
                         if lane_exit_override
                             || urgent_lane_exit
                             || desired_action == Some(PlayerActionState::NavScreen)
@@ -799,44 +801,43 @@ impl SimulationEngine {
                 let pass_age = self.state.sim_tick.saturating_sub(last_pass_tick);
                 let has_last_passer = self.state.ball.last_passer_roster_idx.is_some();
                 let is_shot_ground_prep = self.is_player_in_shot_ground_prep(r);
-                let screen_face_target = if is_off
-                    && desired_action == Some(PlayerActionState::SetScreen)
-                {
-                    // Prefer facing the defender nearest to the ball handler (chase defender)
-                    // using only public court positions; fall back to screener position if no owner.
-                    let sp = &self.state.players[r as usize];
-                    let ref_xy = self
-                        .state
-                        .ball
-                        .owner_slot
-                        .and_then(|s| {
-                            self.state.team_states[off_idx]
-                                .active_lineup_slots
-                                .get(usize::from(s) % 5)
-                                .copied()
-                        })
-                        .filter(|&hr| hr != ROSTER_IDX_NONE)
-                        .map_or((sp.x_m, sp.y_m), |hr| {
-                            let hp = &self.state.players[usize::from(hr)];
-                            (hp.x_m, hp.y_m)
-                        });
-                    let mut best_d = f64::INFINITY;
-                    let mut best_xy: Option<(f64, f64)> = None;
-                    for &dr in &self.state.team_states[def_idx].active_lineup_slots {
-                        if dr == ROSTER_IDX_NONE {
-                            continue;
+                let screen_face_target =
+                    if is_off && desired_action == Some(PlayerActionState::SetScreen) {
+                        // Prefer facing the defender nearest to the ball handler (chase defender)
+                        // using only public court positions; fall back to screener position if no owner.
+                        let sp = &self.state.players[r as usize];
+                        let ref_xy = self
+                            .state
+                            .ball
+                            .owner_slot
+                            .and_then(|s| {
+                                self.state.team_states[off_idx]
+                                    .active_lineup_slots
+                                    .get(usize::from(s) % 5)
+                                    .copied()
+                            })
+                            .filter(|&hr| hr != ROSTER_IDX_NONE)
+                            .map_or((sp.x_m, sp.y_m), |hr| {
+                                let hp = &self.state.players[usize::from(hr)];
+                                (hp.x_m, hp.y_m)
+                            });
+                        let mut best_d = f64::INFINITY;
+                        let mut best_xy: Option<(f64, f64)> = None;
+                        for &dr in &self.state.team_states[def_idx].active_lineup_slots {
+                            if dr == ROSTER_IDX_NONE {
+                                continue;
+                            }
+                            let dp = &self.state.players[usize::from(dr)];
+                            let d = libm::hypot(dp.x_m - ref_xy.0, dp.y_m - ref_xy.1);
+                            if d < best_d {
+                                best_d = d;
+                                best_xy = Some((dp.x_m, dp.y_m));
+                            }
                         }
-                        let dp = &self.state.players[usize::from(dr)];
-                        let d = libm::hypot(dp.x_m - ref_xy.0, dp.y_m - ref_xy.1);
-                        if d < best_d {
-                            best_d = d;
-                            best_xy = Some((dp.x_m, dp.y_m));
-                        }
-                    }
-                    best_xy
-                } else {
-                    None
-                };
+                        best_xy
+                    } else {
+                        None
+                    };
                 let p = &mut self.state.players[r as usize];
                 let p_action = p.action_state;
                 let p_timer = p.action_timer_ds;
@@ -1349,7 +1350,7 @@ mod dribble_cadence_tests {
         let jog_bounces = run_15_ticks(PlayerActionState::Dribble, 3.0, false);
         let probe_bounces = run_15_ticks(PlayerActionState::Dribble, 0.8, false);
         assert_eq!(drive_bounces, 6); // 1 + 15/3
-        assert_eq!(jog_bounces, 4);   // 1 + 15/5
+        assert_eq!(jog_bounces, 4); // 1 + 15/5
         assert_eq!(probe_bounces, 3); // 1 + 15/7
         assert!(drive_bounces > jog_bounces && jog_bounces > probe_bounces);
     }

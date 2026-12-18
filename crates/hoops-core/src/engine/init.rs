@@ -1,7 +1,7 @@
 //! 引擎初始化、球队与球员初始状态构建、检查点快照恢复及只读战术观测。
 
-use super::l4_coach::coach_intent::{CoachIntent, DefensePlaybooks, TeamDefensePlan};
 use super::l3_cognition::PlayerHarness;
+use super::l4_coach::coach_intent::{CoachIntent, DefensePlaybooks, TeamDefensePlan};
 use super::{
     EngineInitError, OffBallScreen, OffenseInspection, SimulationEngine,
     MAX_CONCURRENT_OFFBALL_SCREENS,

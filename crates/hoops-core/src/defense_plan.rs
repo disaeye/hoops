@@ -114,7 +114,7 @@ impl TeamDefensePlan {
         self.adaptive_coverage
     }
 
-#[allow(dead_code)]
+    #[allow(dead_code)]
     pub(crate) fn set_adaptive_coverage(&mut self, adaptive: AdaptiveCoverageState) {
         self.adaptive_coverage = adaptive;
     }

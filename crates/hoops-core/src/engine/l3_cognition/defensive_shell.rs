@@ -92,10 +92,9 @@ pub fn classify_defensive_shell(
     let perim_plane = (geom.three_arc_radius_m + 0.35).max(7.2);
     let handler_penetrating_perimeter =
         (handler_is_driving && handler_dist_rim < perim_plane) || handler_dist_rim < 5.6;
-    let rim_help_triggered =
-        (handler_dist_rim < 6.8 && handler_is_driving)
-            || handler_dist_rim < 5.2
-            || any_roller_visible;
+    let rim_help_triggered = (handler_dist_rim < 6.8 && handler_is_driving)
+        || handler_dist_rim < 5.2
+        || any_roller_visible;
 
     if has_handler && handler_slot == my_off_slot {
         return ShellAssignment {
@@ -415,10 +414,34 @@ mod tests {
         b_away.actors[5].has_ball = true;
 
         let away_d4 = classify_defensive_shell(
-            &b_home, &geom, 9, 0, 1, home_rim, 1.0, &matchups, [6.5, 4.5], true, 0, true, false,
+            &b_home,
+            &geom,
+            9,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            [6.5, 4.5],
+            true,
+            0,
+            true,
+            false,
         );
         let home_d4 = classify_defensive_shell(
-            &b_away, &geom, 4, 1, 0, away_rim, -1.0, &matchups, [-6.5, -4.5], true, 5, true, false,
+            &b_away,
+            &geom,
+            4,
+            1,
+            0,
+            away_rim,
+            -1.0,
+            &matchups,
+            [-6.5, -4.5],
+            true,
+            5,
+            true,
+            false,
         );
         assert_eq!(away_d4.role, ShellRole::LowMan);
         assert_eq!(home_d4.role, ShellRole::LowMan);

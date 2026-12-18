@@ -327,14 +327,12 @@ pub fn evaluate_advantage_3v3_read(
             .clamp(0.0, 1.0);
 
         let is_recent_passer = last_passer_opt == Some(tm.roster_idx) && pass_age <= 14;
-        let help_vacated_openness_m = if (help_pull_count > 0
-            || (facing_closeout && d_t > s0 + 0.65))
-            && d_t >= 1.85
-        {
-            (d_t - 1.20).max(0.0)
-        } else {
-            0.0
-        };
+        let help_vacated_openness_m =
+            if (help_pull_count > 0 || (facing_closeout && d_t > s0 + 0.65)) && d_t >= 1.85 {
+                (d_t - 1.20).max(0.0)
+            } else {
+                0.0
+            };
 
         let safe_lane_and_sight =
             c_lane >= ADVANTAGE_MIN_LANE_CLEARANCE_M && q_sight >= ADVANTAGE_MIN_SIGHT_QUALITY;
@@ -372,11 +370,9 @@ pub fn evaluate_advantage_3v3_read(
             && pass_dist <= 11.5
         {
             let f_do = ((delta_open - 0.75) / 1.85).clamp(0.0, 1.0);
-            let bonus = ((0.20 + 0.22 * f_do)
-                * (0.65 + 0.35 * f_shoot)
-                * (0.45 + 0.55 * q_lane)
-                * q_sight)
-                .clamp(0.0, 0.42);
+            let bonus =
+                ((0.20 + 0.22 * f_do) * (0.65 + 0.35 * f_shoot) * (0.45 + 0.55 * q_lane) * q_sight)
+                    .clamp(0.0, 0.42);
             out.extra_pass_window = true;
             if q_lane >= 0.45 && q_sight >= 0.75 {
                 out.extra_pass_clean_window = true;
@@ -527,8 +523,13 @@ pub fn compute_offball_sightline_relocation(
             cy = rim.1 + uy * (geom.three_arc_radius_m + 0.35);
         }
         let (clamped_x, clamped_y) = bounds.clamp(cx, cy);
-        let sight =
-            sightline_min_clearance_xy(handler_xy.0, handler_xy.1, clamped_x, clamped_y, defenders_xy);
+        let sight = sightline_min_clearance_xy(
+            handler_xy.0,
+            handler_xy.1,
+            clamped_x,
+            clamped_y,
+            defenders_xy,
+        );
         let drive_clear = point_to_segment_dist(
             clamped_x,
             clamped_y,

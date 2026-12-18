@@ -76,7 +76,7 @@ fn decision_diagnostic_probe_preserves_exact_rolling_hash_and_captures_five_stag
     );
     let evaluated: Vec<&DecisionDiagnosticRecord> = records
         .iter()
-        .filter(|r| r.decision.window_state == "evaluated")
+        .filter(|r| r.decision.window_state == "open" || r.decision.window_state == "evaluated")
         .collect();
     assert!(
         !evaluated.is_empty(),
@@ -102,13 +102,16 @@ fn decision_diagnostic_probe_preserves_exact_rolling_hash_and_captures_five_stag
                 "unvetoed evaluated decision must apply the chosen action"
             );
         }
-        // On actions that mutate velocity/facing during execution (Drive/Pivot/Pass),
+        // On actions that mutate velocity/facing during execution (Drive/Pivot/Pass/Cut/Relocate),
         // Stage 1 perception must reflect pre-execution kinematics rather than post-execution state.
         if let Some(&(post_spd, post_yaw)) =
             post_step_kinematics.get(&(rec.tick, rec.player_roster_idx))
         {
             let is_kinematics_mutating = rec.execution.applied_action.as_deref().is_some_and(|a| {
-                a.starts_with("Drive(") || a.starts_with("Pivot(") || a.starts_with("Pass(")
+                matches!(a, "drive" | "pass" | "cut" | "relocate" | "post_up")
+                    || a.starts_with("Drive")
+                    || a.starts_with("Pivot")
+                    || a.starts_with("Pass")
             });
             if is_kinematics_mutating
                 && ((rec.perception.handler_speed_m_s - post_spd).abs() > 1e-4
@@ -120,6 +123,6 @@ fn decision_diagnostic_probe_preserves_exact_rolling_hash_and_captures_five_stag
     }
     assert!(
         observed_pre_exec_kinematics_distinct_from_post,
-        "expected Stage 1 perception on Drive/Pivot/Pass ticks to preserve pre-execution kinematics distinct from post-execution state"
+        "expected Stage 1 perception on kinematics-mutating ticks to preserve pre-execution kinematics distinct from post-execution state"
     );
 }

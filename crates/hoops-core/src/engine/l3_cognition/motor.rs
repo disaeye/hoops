@@ -7,9 +7,10 @@
 
 use crate::engine::l1_physics::{feasibility, kinematics::begin_live_dribble};
 use crate::engine::l2_rules::shot_execution::{shot_action_for, shot_windup_for};
-use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, MotorCommand, PublicCue, SpeedMode, WorldBelief};
+use crate::engine::l3_cognition::harness::{
+    abort_flags, IntentKind, MotorCommand, PublicCue, SpeedMode, WorldBelief,
+};
 use crate::engine::SimulationEngine;
-use hoops_spec::AttrIdx;
 use crate::enums::{
     BallState, CommandSide, DribbleStatus, GamePhase, PlayerActionState, ROSTER_IDX_NONE,
 };
@@ -17,7 +18,10 @@ use crate::events::GameRecordEventPayload;
 use crate::model::{PnrAuditEvent, BALL_RADIUS_M};
 use crate::resolve::ShotForm;
 use crate::rng::RngBudgetExceeded;
-use crate::state::{CourtSlot, PassFlightContext, PendingShotRelease, ShotLifecycleState, ShotPhase};
+use crate::state::{
+    CourtSlot, PassFlightContext, PendingShotRelease, ShotLifecycleState, ShotPhase,
+};
+use hoops_spec::AttrIdx;
 
 /// 连续短程局部势场（L3 运动目标平滑修正，0-alloc、确定性、仅消费个体 `WorldBelief`）。
 ///
@@ -97,7 +101,10 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             let (rx, ry) = if d > 1.0e-4 {
                 (dx / d, dy / d)
             } else {
-                (0.0, team_attack_dir * if my_pos > t_pos { 1.0 } else { -1.0 })
+                (
+                    0.0,
+                    team_attack_dir * if my_pos > t_pos { 1.0 } else { -1.0 },
+                )
             };
             // 若两名队友正在相对靠近，提前施加预见性排斥以防进入 1.35m 拥挤区
             let rel_vx = tb.vel_xy[0] - my_vel[0];
@@ -291,9 +298,8 @@ impl SimulationEngine {
             };
             let dist_to_tgt = libm::hypot(tx - my_xy[0], ty - my_xy[1]);
 
-            let is_unplanted_catch_handler = team_idx == off_idx
-                && self.state.ball.owner_slot == Some(slot as u8)
-                && {
+            let is_unplanted_catch_handler =
+                team_idx == off_idx && self.state.ball.owner_slot == Some(slot as u8) && {
                     let hp = &self.state.players[usize::from(roster)];
                     if hp.action_state == PlayerActionState::Catch && hp.action_timer_ds > 0 {
                         let pass_age = self
@@ -320,182 +326,187 @@ impl SimulationEngine {
                     (SpeedMode::Jog, None, false, [rim_xy.0, rim_xy.1])
                 } else {
                     match h.intent.kind {
-                // --- 持球 ---
-                IntentKind::Shoot => (
-                    SpeedMode::HoldGround,
-                    None,
-                    false,
-                    [rim_xy.0, rim_xy.1],
-                ),
-                IntentKind::Drive => (
-                    SpeedMode::Sprint,
-                    Some(PlayerActionState::Drive),
-                    false,
-                    [tx, ty],
-                ),
-                IntentKind::PostUp => (
-                    SpeedMode::DefSlide,
-                    Some(PlayerActionState::PostBackdown),
-                    false,
-                    [rim_xy.0, rim_xy.1],
-                ),
-                IntentKind::Pass | IntentKind::CallScreen | IntentKind::Hold => {
-                    let is_gathered = self.state.players[usize::from(roster)]
-                        .footwork
-                        .dribble_status
-                        == DribbleStatus::Gathered;
-                    (
-                        if is_gathered || dist_to_tgt <= 0.35 {
-                            SpeedMode::HoldGround
-                        } else {
-                            SpeedMode::Jog
-                        },
-                        None,
-                        false,
-                        [rim_xy.0, rim_xy.1],
-                    )
-                }
+                        // --- 持球 ---
+                        IntentKind::Shoot => {
+                            (SpeedMode::HoldGround, None, false, [rim_xy.0, rim_xy.1])
+                        }
+                        IntentKind::Drive => (
+                            SpeedMode::Sprint,
+                            Some(PlayerActionState::Drive),
+                            false,
+                            [tx, ty],
+                        ),
+                        IntentKind::PostUp => (
+                            SpeedMode::DefSlide,
+                            Some(PlayerActionState::PostBackdown),
+                            false,
+                            [rim_xy.0, rim_xy.1],
+                        ),
+                        IntentKind::Pass | IntentKind::CallScreen | IntentKind::Hold => {
+                            let is_gathered = self.state.players[usize::from(roster)]
+                                .footwork
+                                .dribble_status
+                                == DribbleStatus::Gathered;
+                            (
+                                if is_gathered || dist_to_tgt <= 0.35 {
+                                    SpeedMode::HoldGround
+                                } else {
+                                    SpeedMode::Jog
+                                },
+                                None,
+                                false,
+                                [rim_xy.0, rim_xy.1],
+                            )
+                        }
 
-                // --- 无球 ---
-                IntentKind::Cut => (
-                    SpeedMode::Sprint,
-                    Some(PlayerActionState::Sprint),
-                    false,
-                    [tx, ty],
-                ),
-                IntentKind::PopOut | IntentKind::Relocate => {
-                    let use_sprint = dist_to_tgt > 1.8;
-                    (
-                        if use_sprint {
-                            SpeedMode::Sprint
-                        } else if dist_to_tgt > 0.40 {
-                            SpeedMode::Jog
-                        } else {
-                            SpeedMode::HoldGround
-                        },
-                        None,
-                        false,
-                        if use_sprint { [tx, ty] } else { ball_xy },
-                    )
-                }
-                IntentKind::SetScreen => {
-                    if dist_to_tgt <= 0.85 {
-                        (
-                            SpeedMode::HoldGround,
-                            Some(PlayerActionState::SetScreen),
-                            true,
-                            ball_xy,
-                        )
-                    } else {
-                        (
+                        // --- 无球 ---
+                        IntentKind::Cut => (
                             SpeedMode::Sprint,
                             Some(PlayerActionState::Sprint),
                             false,
                             [tx, ty],
-                        )
-                    }
-                }
-                IntentKind::CrashBoard => (
-                    SpeedMode::Sprint,
-                    Some(PlayerActionState::Sprint),
-                    false,
-                    [rim_xy.0, rim_xy.1],
-                ),
-                IntentKind::TransitionBack => (
-                    SpeedMode::Sprint,
-                    Some(PlayerActionState::Sprint),
-                    false,
-                    [tx, ty],
-                ),
-                IntentKind::HoldSpace => {
-                    if pot_perturbed && dist_to_tgt > 0.70 {
-                        (SpeedMode::Sprint, None, false, ball_xy)
-                    } else if pot_perturbed && dist_to_tgt > 0.20 {
-                        (SpeedMode::Jog, None, false, ball_xy)
-                    } else {
-                        // 稳脚待投：零伪摆动！
-                        (SpeedMode::HoldGround, Some(PlayerActionState::Idle), false, ball_xy)
-                    }
-                }
+                        ),
+                        IntentKind::PopOut | IntentKind::Relocate => {
+                            let use_sprint = dist_to_tgt > 1.8;
+                            (
+                                if use_sprint {
+                                    SpeedMode::Sprint
+                                } else if dist_to_tgt > 0.40 {
+                                    SpeedMode::Jog
+                                } else {
+                                    SpeedMode::HoldGround
+                                },
+                                None,
+                                false,
+                                if use_sprint { [tx, ty] } else { ball_xy },
+                            )
+                        }
+                        IntentKind::SetScreen => {
+                            if dist_to_tgt <= 0.85 {
+                                (
+                                    SpeedMode::HoldGround,
+                                    Some(PlayerActionState::SetScreen),
+                                    true,
+                                    ball_xy,
+                                )
+                            } else {
+                                (
+                                    SpeedMode::Sprint,
+                                    Some(PlayerActionState::Sprint),
+                                    false,
+                                    [tx, ty],
+                                )
+                            }
+                        }
+                        IntentKind::CrashBoard => (
+                            SpeedMode::Sprint,
+                            Some(PlayerActionState::Sprint),
+                            false,
+                            [rim_xy.0, rim_xy.1],
+                        ),
+                        IntentKind::TransitionBack => (
+                            SpeedMode::Sprint,
+                            Some(PlayerActionState::Sprint),
+                            false,
+                            [tx, ty],
+                        ),
+                        IntentKind::HoldSpace => {
+                            if pot_perturbed && dist_to_tgt > 0.70 {
+                                (SpeedMode::Sprint, None, false, ball_xy)
+                            } else if pot_perturbed && dist_to_tgt > 0.20 {
+                                (SpeedMode::Jog, None, false, ball_xy)
+                            } else {
+                                // 稳脚待投：零伪摆动！
+                                (
+                                    SpeedMode::HoldGround,
+                                    Some(PlayerActionState::Idle),
+                                    false,
+                                    ball_xy,
+                                )
+                            }
+                        }
 
-                // --- 防守 ---
-                IntentKind::GuardBall | IntentKind::DenyPass => {
-                    let ball_dist_rim = libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
-                    let use_sprint = dist_to_tgt > 1.15 || ball_dist_rim > self.geom.half_length_m;
-                    (
-                        if use_sprint {
-                            SpeedMode::Sprint
-                        } else if dist_to_tgt > 0.20 {
-                            SpeedMode::DefSlide
-                        } else {
-                            SpeedMode::HoldGround
-                        },
-                        Some(if use_sprint {
-                            PlayerActionState::Sprint
-                        } else {
-                            PlayerActionState::DefSlide
-                        }),
-                        false,
-                        if use_sprint && dist_to_tgt > 1.5 {
-                            [tx, ty]
-                        } else {
-                            ball_xy
-                        },
-                    )
-                }
-                IntentKind::ContestShot | IntentKind::RotateCloseout => (
-                    SpeedMode::Closeout,
-                    Some(PlayerActionState::Closeout),
-                    false,
-                    [tx, ty],
-                ),
-                IntentKind::HelpRim => (
-                    if dist_to_tgt > 1.15 {
-                        SpeedMode::Sprint
-                    } else {
-                        SpeedMode::DefSlide
-                    },
-                    Some(PlayerActionState::DefSlide),
-                    false,
-                    ball_xy,
-                ),
-                IntentKind::StuntRecover => (
-                    if dist_to_tgt > 1.15 {
-                        SpeedMode::Sprint
-                    } else {
-                        SpeedMode::DefSlide
-                    },
-                    Some(PlayerActionState::DefSlide),
-                    false,
-                    ball_xy,
-                ),
-                IntentKind::FightOverScreen | IntentKind::GoUnderScreen => (
-                    SpeedMode::Sprint,
-                    Some(PlayerActionState::NavScreen),
-                    false,
-                    ball_xy,
-                ),
-                IntentKind::SwitchAssign => (
-                    SpeedMode::DefSlide,
-                    Some(PlayerActionState::DefSlide),
-                    false,
-                    [tx, ty],
-                ),
-                IntentKind::BoxOut => {
-                    let opp_xy = if usize::from(h.intent.target_slot) < 10
-                        && h.belief.actors[usize::from(h.intent.target_slot)].active
-                    {
-                        h.belief.actors[usize::from(h.intent.target_slot)].pos_xy
-                    } else {
-                        [rim_xy.0, rim_xy.1]
-                    };
-                    (
-                        SpeedMode::DefSlide,
-                        Some(PlayerActionState::BoxOut),
-                        false,
-                        opp_xy,
-                    )
-                }
+                        // --- 防守 ---
+                        IntentKind::GuardBall | IntentKind::DenyPass => {
+                            let ball_dist_rim =
+                                libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
+                            let use_sprint = dist_to_tgt > 1.15
+                                || ball_dist_rim > self.geom.half_length_m
+                                || self.state.team_states[team_idx].intentional_foul_mode;
+                            (
+                                if use_sprint {
+                                    SpeedMode::Sprint
+                                } else if dist_to_tgt > 0.20 {
+                                    SpeedMode::DefSlide
+                                } else {
+                                    SpeedMode::HoldGround
+                                },
+                                Some(if use_sprint {
+                                    PlayerActionState::Sprint
+                                } else {
+                                    PlayerActionState::DefSlide
+                                }),
+                                false,
+                                if use_sprint && dist_to_tgt > 1.5 {
+                                    [tx, ty]
+                                } else {
+                                    ball_xy
+                                },
+                            )
+                        }
+                        IntentKind::ContestShot | IntentKind::RotateCloseout => (
+                            SpeedMode::Closeout,
+                            Some(PlayerActionState::Closeout),
+                            false,
+                            [tx, ty],
+                        ),
+                        IntentKind::HelpRim => (
+                            if dist_to_tgt > 1.15 {
+                                SpeedMode::Sprint
+                            } else {
+                                SpeedMode::DefSlide
+                            },
+                            Some(PlayerActionState::DefSlide),
+                            false,
+                            ball_xy,
+                        ),
+                        IntentKind::StuntRecover => (
+                            if dist_to_tgt > 1.15 {
+                                SpeedMode::Sprint
+                            } else {
+                                SpeedMode::DefSlide
+                            },
+                            Some(PlayerActionState::DefSlide),
+                            false,
+                            ball_xy,
+                        ),
+                        IntentKind::FightOverScreen | IntentKind::GoUnderScreen => (
+                            SpeedMode::Sprint,
+                            Some(PlayerActionState::NavScreen),
+                            false,
+                            ball_xy,
+                        ),
+                        IntentKind::SwitchAssign => (
+                            SpeedMode::DefSlide,
+                            Some(PlayerActionState::DefSlide),
+                            false,
+                            [tx, ty],
+                        ),
+                        IntentKind::BoxOut => {
+                            let opp_xy = if usize::from(h.intent.target_slot) < 10
+                                && h.belief.actors[usize::from(h.intent.target_slot)].active
+                            {
+                                h.belief.actors[usize::from(h.intent.target_slot)].pos_xy
+                            } else {
+                                [rim_xy.0, rim_xy.1]
+                            };
+                            (
+                                SpeedMode::DefSlide,
+                                Some(PlayerActionState::BoxOut),
+                                false,
+                                opp_xy,
+                            )
+                        }
                     }
                 };
 
@@ -660,8 +671,8 @@ impl SimulationEngine {
                     let (nearest_def_slot, nearest_def_r, min_def_d) =
                         self.find_nearest_defender_physical(def_idx, ox, oy);
                     let takeoff_snapshot = self.state.shot_lifecycle.takeoff_snapshot;
-                    let off_screen = self.pending_shot_off_screen
-                        == Some((self.state.possession_id, owner_r));
+                    let off_screen =
+                        self.pending_shot_off_screen == Some((self.state.possession_id, owner_r));
                     self.state.players[usize::from(owner_r)].shot_windup_ticks = 0;
                     self.state.ball.pending_release = None;
                     self.state.shot_lifecycle = ShotLifecycleState::default();
@@ -698,7 +709,11 @@ impl SimulationEngine {
             self.pending_audit.pnr_events.push(PnrAuditEvent {
                 tick: self.state.sim_tick,
                 possession_id: self.state.possession_id,
-                offense_side: if off_idx == 0 { CommandSide::Home } else { CommandSide::Away },
+                offense_side: if off_idx == 0 {
+                    CommandSide::Home
+                } else {
+                    CommandSide::Away
+                },
                 coverage: self.audit_defensive_coverage(def_idx),
                 handler_pullup_3: false,
                 passed_out_of_blitz: false,
@@ -764,9 +779,8 @@ impl SimulationEngine {
                 }
                 let dist_rim = libm::hypot(rim_xy.0 - ox, rim_xy.1 - oy);
                 let form = if dist_rim < 2.25 {
-                    let dunk_attr =
-                        self.teams[off_idx].players[usize::from(owner_r) % 15].attributes
-                            [AttrIdx::Dunk];
+                    let dunk_attr = self.teams[off_idx].players[usize::from(owner_r) % 15]
+                        .attributes[AttrIdx::Dunk];
                     if dunk_attr >= 80 && dist_rim < 1.45 {
                         ShotForm::Dunk
                     } else {
@@ -781,14 +795,13 @@ impl SimulationEngine {
                 } else {
                     ShotForm::Jumper
                 };
-                let is_catch_and_shoot = self.state.players[usize::from(owner_r)]
-                    .dribbles_since_catch
-                    == 0
-                    && self
-                        .state
-                        .sim_tick
-                        .saturating_sub(self.state.ball.last_pass_completed_tick)
-                        <= 8;
+                let is_catch_and_shoot =
+                    self.state.players[usize::from(owner_r)].dribbles_since_catch == 0
+                        && self
+                            .state
+                            .sim_tick
+                            .saturating_sub(self.state.ball.last_pass_completed_tick)
+                            <= 8;
                 let action_for_windup = match form {
                     ShotForm::Dunk => PlayerActionState::Dunk,
                     ShotForm::Layup => PlayerActionState::Layup,
@@ -883,7 +896,11 @@ impl SimulationEngine {
                             self.pending_audit.pnr_events.push(PnrAuditEvent {
                                 tick: self.state.sim_tick,
                                 possession_id: self.state.possession_id,
-                                offense_side: if off_idx == 0 { CommandSide::Home } else { CommandSide::Away },
+                                offense_side: if off_idx == 0 {
+                                    CommandSide::Home
+                                } else {
+                                    CommandSide::Away
+                                },
                                 coverage: self.audit_defensive_coverage(def_idx),
                                 handler_pullup_3: is_three,
                                 passed_out_of_blitz: false,
@@ -925,9 +942,10 @@ impl SimulationEngine {
                 }
                 let initiating_drive = shooter.action_state != PlayerActionState::Drive;
                 shooter.action_state = PlayerActionState::Drive;
-                shooter.action_timer_ds = shooter
-                    .action_timer_ds
-                    .max(if initiating_drive { 5 } else { 4 });
+                shooter.action_timer_ds =
+                    shooter
+                        .action_timer_ds
+                        .max(if initiating_drive { 5 } else { 4 });
                 begin_live_dribble(shooter);
                 self.state.ball.ball_state = BallState::Dribble;
                 self.sync_ball_with_owner();
@@ -935,7 +953,11 @@ impl SimulationEngine {
                     self.pending_audit.pnr_events.push(PnrAuditEvent {
                         tick: self.state.sim_tick,
                         possession_id: self.state.possession_id,
-                        offense_side: if off_idx == 0 { CommandSide::Home } else { CommandSide::Away },
+                        offense_side: if off_idx == 0 {
+                            CommandSide::Home
+                        } else {
+                            CommandSide::Away
+                        },
                         coverage: self.audit_defensive_coverage(def_idx),
                         handler_pullup_3: false,
                         passed_out_of_blitz: false,
@@ -1019,7 +1041,7 @@ impl SimulationEngine {
         let target_cue = self.player_harnesses[usize::from(passer_slot_u8)]
             .belief
             .actors[usize::from(target_slot_u8)]
-            .signal_cue;
+        .signal_cue;
         let lead_factor = crate::engine::l3_cognition::affordance::pass_lead_factor(
             [rx, ry],
             [rvx, rvy],
@@ -1058,8 +1080,8 @@ impl SimulationEngine {
                 continue;
             }
             let dxy = belief.actors[d_slot].pos_xy;
-            let t = (((dxy[0] - px) * seg_dx + (dxy[1] - py) * seg_dy) / seg_len_sq)
-                .clamp(0.08, 0.92);
+            let t =
+                (((dxy[0] - px) * seg_dx + (dxy[1] - py) * seg_dy) / seg_len_sq).clamp(0.08, 0.92);
             let proj_x = px + seg_dx * t;
             let proj_y = py + seg_dy * t;
             let d_lane = libm::hypot(dxy[0] - proj_x, dxy[1] - proj_y);
@@ -1142,7 +1164,11 @@ impl SimulationEngine {
             self.pending_audit.pnr_events.push(PnrAuditEvent {
                 tick: self.state.sim_tick,
                 possession_id: self.state.possession_id,
-                offense_side: if off_idx == 0 { CommandSide::Home } else { CommandSide::Away },
+                offense_side: if off_idx == 0 {
+                    CommandSide::Home
+                } else {
+                    CommandSide::Away
+                },
                 coverage: self.audit_defensive_coverage(def_idx),
                 handler_pullup_3: false,
                 passed_out_of_blitz: false,
@@ -1179,6 +1205,229 @@ impl SimulationEngine {
             }
         }
         (best_slot, best_r, best_d)
+    }
+
+    /// 解析己方防守策略配置的 `HackTarget` 目标进攻槽位（严格只读己方 `defense_strategy` 与公开球员属性，0-alloc）。
+    pub(in crate::engine) fn hack_target_slot(
+        &self,
+        def_idx: usize,
+        opponent_team_id: &str,
+    ) -> Option<usize> {
+        let adjustment = self.defense_strategy.as_ref()?.teams[def_idx]
+            .as_ref()?
+            .opponent_adjustments
+            .iter()
+            .find(|adj| {
+                adj.opponent_team_id.as_str() == opponent_team_id
+                    && adj.adjustment == crate::config_ir::OpponentAdjustmentV2::HackTarget
+            })
+            .copied()?;
+        if adjustment.strength <= 0.0 {
+            return None;
+        }
+        let off_idx = 1 - def_idx;
+        let lineup = self.state.team_states[off_idx].active_lineup_slots;
+        adjustment
+            .target
+            .map(usize::from)
+            .filter(|&slot| slot < 5 && lineup[slot] != ROSTER_IDX_NONE)
+            .or_else(|| {
+                (0..5)
+                    .filter(|&slot| lineup[slot] != ROSTER_IDX_NONE)
+                    .max_by(|&a, &b| {
+                        let ra = usize::from(lineup[a]) % 15;
+                        let rb = usize::from(lineup[b]) % 15;
+                        self.teams[off_idx].players[ra].functional.scores[0]
+                            .total_cmp(&self.teams[off_idx].players[rb].functional.scores[0])
+                    })
+            })
+    }
+
+    /// L3 防守故意犯规 / HackTarget 执行链路（0-alloc 常规路径，仅读己方 `team_states[def_idx]`、`defense_plans[def_idx]`、
+    /// `defense_strategy` 与公开物理坐标，交由 L2 `open_pending_ruling` 统一完成 Clear Path / Transition Take /
+    /// Away-From-Play / Flagrant 升级裁决）。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine) fn commit_defensive_intentional_foul(
+        &mut self,
+        off_side: CommandSide,
+        off_idx: usize,
+        def_idx: usize,
+        owner_slot: u8,
+        owner_r: u8,
+        (ox, oy): (f64, f64),
+    ) -> bool {
+        if !self.state.team_states[def_idx].intentional_foul_mode || self.state.possession_tick < 4
+        {
+            return false;
+        }
+        let handler_pos = usize::from(owner_slot) % 5;
+        let hack_target = self.hack_target_slot(def_idx, self.teams[off_idx].team_id.as_str());
+        if !hack_target.is_none_or(|target| target == handler_pos) {
+            return false;
+        }
+
+        let guard_pos = (0..5).find(|&dp| {
+            usize::from(self.state.defense_plans[def_idx].matchups()[dp]) == handler_pos
+        });
+        let def_r = guard_pos
+            .map(|dp| self.state.team_states[def_idx].active_lineup_slots[dp])
+            .filter(|&roster| roster != ROSTER_IDX_NONE)
+            .unwrap_or(self.state.team_states[def_idx].active_lineup_slots[0]);
+        if def_r == ROSTER_IDX_NONE {
+            return false;
+        }
+
+        let def_policy_side = Self::policy_side(def_idx);
+        let has_custom_gm = self.decision_router.has_custom_provider(
+            def_policy_side,
+            crate::decision::DecisionKind::GameManagement,
+        );
+        if self.decision_router.should_invoke(
+            def_policy_side,
+            crate::decision::DecisionKind::GameManagement,
+        ) {
+            let mut gm_ctx = std::collections::BTreeMap::new();
+            gm_ctx.insert(
+                "situation".to_string(),
+                "intentional_foul_window".to_string(),
+            );
+            let legal = vec![
+                crate::decision::LegalAction {
+                    id: "commit_intentional_foul".to_string(),
+                    label: "Commit Intentional Foul".to_string(),
+                    description: "Foul the ball handler immediately to stop the clock.".to_string(),
+                    code_score: Some(1.0),
+                },
+                crate::decision::LegalAction {
+                    id: "play_straight_defense".to_string(),
+                    label: "Play Straight Defense".to_string(),
+                    description: "Defend without fouling and force a tough shot or turnover."
+                        .to_string(),
+                    code_score: Some(0.2),
+                },
+            ];
+            let mut rng = || 0.5;
+            if let Some(chosen) = self.invoke_decision(
+                def_idx,
+                crate::decision::DecisionKind::GameManagement,
+                None,
+                "Decide whether to commit an intentional foul or play straight defense.",
+                legal,
+                gm_ctx,
+                &mut rng,
+            ) {
+                if has_custom_gm && chosen == "play_straight_defense" {
+                    return false;
+                }
+            }
+        }
+
+        let def_side = off_side.opponent();
+        let mut victim_r = owner_r;
+        let mut offender_r = def_r;
+        let observation = self.team_policy_observation(def_idx);
+        let policy = self
+            .policies
+            .at::<crate::execution_hooks::SelectFoulActors>(observation.side);
+        let mut choices = [crate::execution_hooks::FoulActors {
+            defender: def_r,
+            opponent: owner_r,
+        }; 26];
+        let mut choice_count = usize::from(def_r != ROSTER_IDX_NONE);
+
+        if hack_target.is_none() {
+            let guard_dist = libm::hypot(
+                self.state.players[usize::from(def_r)].x_m - ox,
+                self.state.players[usize::from(def_r)].y_m - oy,
+            );
+            let mut nearest: Option<(f64, u8, u8)> = None;
+            for o_pos in 0..5 {
+                let o_r = self.state.team_states[off_idx].active_lineup_slots[o_pos];
+                if o_r == ROSTER_IDX_NONE || o_r == owner_r {
+                    continue;
+                }
+                for d_pos in 0..5 {
+                    let d_r = self.state.team_states[def_idx].active_lineup_slots[d_pos];
+                    if d_r == ROSTER_IDX_NONE || d_r == def_r {
+                        continue;
+                    }
+                    let op = &self.state.players[usize::from(o_r)];
+                    let dp = &self.state.players[usize::from(d_r)];
+                    let d = libm::hypot(op.x_m - dp.x_m, op.y_m - dp.y_m);
+                    if d <= 1.1 {
+                        if nearest.is_none_or(|n| d < n.0) {
+                            nearest = Some((d, o_r, d_r));
+                        }
+                        if guard_dist > 3.0 && choice_count < choices.len() {
+                            choices[choice_count] = crate::execution_hooks::FoulActors {
+                                defender: d_r,
+                                opponent: o_r,
+                            };
+                            choice_count += 1;
+                        }
+                    }
+                }
+            }
+            if let Some((_, o_r, d_r)) = nearest {
+                if guard_dist > 3.0 {
+                    victim_r = o_r;
+                    offender_r = d_r;
+                }
+            }
+        }
+
+        let legacy = crate::execution_hooks::FoulActors {
+            defender: offender_r,
+            opponent: victim_r,
+        };
+        let choices = &choices[..choice_count];
+        let proposed = crate::execution_hooks::decide_without_rng(
+            policy,
+            &observation,
+            choices,
+            &legacy,
+            |default| Some(*default),
+            |choice| {
+                choices.contains(choice)
+                    || (choice.defender == offender_r && choice.opponent == victim_r)
+            },
+        );
+        if let Some(actors) =
+            self.accept_policy::<crate::execution_hooks::SelectFoulActors>(def_idx, proposed)
+        {
+            let away_from_play = actors.opponent != owner_r
+                && self.state.quarter >= 4
+                && self.state.game_clock_ds <= 1200;
+            let rule_code = if away_from_play {
+                crate::enums::RuleCode::FOUL_AWAY_FROM_PLAY
+            } else {
+                crate::enums::RuleCode::FOUL_REACH_COMMON
+            };
+            let ft_count = u8::from(away_from_play);
+            let rid = self.state.next_ruling_id;
+            self.state.next_ruling_id += 1;
+            let call = crate::state::RuleCallSnapshot {
+                rule_code,
+                offending_side: def_side,
+                offender_roster_idx: actors.defender,
+                victim_roster_idx: Some(actors.opponent),
+                ft_count,
+                ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
+                interruption_spot: crate::enums::InboundSpot::NearestToInterruption,
+                stoppage_sideline_side: crate::enums::CourtSideLine::from_y_m(oy),
+                restart_shot_clock_ds: crate::rules::compute_shot_clock_reset(
+                    crate::rules::ShotClockScenario::OffenseFrontcourtNonShotDefFoul,
+                    self.state.shot_clock_ds,
+                    self.state.game_clock_ds,
+                    &self.ruleset,
+                ),
+                foul_category: 0,
+                ..crate::state::RuleCallSnapshot::default()
+            };
+            self.open_pending_ruling(rid, self.state.sim_tick, call, false);
+            return true;
+        }
+        false
     }
 }
 
@@ -1243,7 +1492,10 @@ mod potential_field_tests {
             false,
             [6.0, -0.6],
         );
-        assert!(p1 && p2, "both crowded teammates must receive repulsive perturbation");
+        assert!(
+            p1 && p2,
+            "both crowded teammates must receive repulsive perturbation"
+        );
         assert!(
             t1[1] > 0.9 && t2[1] < -0.9,
             "teammates must fan out away from each other: t1={t1:?}, t2={t2:?}"
@@ -1274,7 +1526,10 @@ mod potential_field_tests {
             false,
             [7.5, 0.4],
         );
-        assert!(perturbed, "teammate in drive corridor must be cleared laterally");
+        assert!(
+            perturbed,
+            "teammate in drive corridor must be cleared laterally"
+        );
         assert!(
             adj[1] > 1.2,
             "teammate at y=+0.4 in +x drive corridor must clear toward +y, got {adj:?}"
@@ -1305,7 +1560,10 @@ mod potential_field_tests {
             false,
             raw,
         );
-        assert!(!perturbed, "avoidance_exempt screener must NOT be perturbed");
+        assert!(
+            !perturbed,
+            "avoidance_exempt screener must NOT be perturbed"
+        );
         assert_eq!(adj, raw);
     }
 
@@ -1386,7 +1644,10 @@ mod potential_field_tests {
             false,
             [-6.5, -2.0],
         );
-        assert!(ph && pa, "both Home and Away off-ball players must clear corridor");
+        assert!(
+            ph && pa,
+            "both Home and Away off-ball players must clear corridor"
+        );
         assert!(
             (adj_a[0] + adj_h[0]).abs() < 1e-9 && (adj_a[1] + adj_h[1]).abs() < 1e-9,
             "perp==0 drive corridor clearing must be 180-deg symmetric: home={adj_h:?}, away={adj_a:?}"
@@ -1466,7 +1727,10 @@ mod potential_field_tests {
             false,
             raw,
         );
-        assert!(!perturbed, "well-spaced shooter must receive zero perturbation");
+        assert!(
+            !perturbed,
+            "well-spaced shooter must receive zero perturbation"
+        );
         assert_eq!(adj, raw);
     }
 

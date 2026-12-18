@@ -607,8 +607,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     }
 
     // P3: Stamina fatigue or garbage time
-    let is_clutch_close =
-        quarter >= 4 && game_clock_ds <= 3000 && score_diff.unsigned_abs() <= 8;
+    let is_clutch_close = quarter >= 4 && game_clock_ds <= 3000 && score_diff.unsigned_abs() <= 8;
     let derived_closing_ranks: Option<[u8; 5]> = defense_strategy
         .and_then(|strategy| strategy.closing_lineup_ranks)
         .or_else(|| {
@@ -685,8 +684,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     // P4: Late-game closing lineup takes sole precedence over `rotation_script`
     // during the final 2 min (for configured closing five) or Q4/OT clutch close
     // window (last 5 min, margin <= 8), preventing thrashing against bench stints.
-    let closing_window_active =
-        (quarter >= 4 && game_clock_ds <= 1200) || is_clutch_close;
+    let closing_window_active = (quarter >= 4 && game_clock_ds <= 1200) || is_clutch_close;
     let closing_stamina_floor = if is_clutch_close {
         (tunables.coach.rotation_sub_in_stamina - 15.0).max(45.0)
     } else {
@@ -714,12 +712,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
             if let Some(out_pos) = on_court_buf[..on_court_len].iter().position(|&r| {
                 let out_rank = r.saturating_sub(team_offset);
                 !closing_ranks.contains(&(out_rank as u8))
-                    && can_sub_out_voluntary(
-                        r,
-                        &used_in,
-                        &on_court_buf[..on_court_len],
-                        &used_out,
-                    )
+                    && can_sub_out_voluntary(r, &used_in, &on_court_buf[..on_court_len], &used_out)
             }) {
                 let out_r = on_court_buf[out_pos];
                 on_court_buf[out_pos] = target_r;

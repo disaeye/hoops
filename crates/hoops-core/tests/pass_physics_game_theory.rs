@@ -2,7 +2,9 @@ mod common;
 
 use hoops_core::{
     config_ir::AttrIdx,
-    enums::{BallState, CommandSide, CourtSideLine, GamePhase, InboundSpot, PassKind, PlayerActionState},
+    enums::{
+        BallState, CommandSide, CourtSideLine, GamePhase, InboundSpot, PassKind, PlayerActionState,
+    },
     events::GameRecordEventPayload,
     model::GRAVITY_M_S2,
     physics::pass,
@@ -76,7 +78,10 @@ fn inbound_pass_uses_locked_gravity_trajectory_and_allows_interception() {
             saw_inflight_straight = true;
         }
     }
-    assert!(saw_inflight_straight, "must observe at least one in-flight inbound tick");
+    assert!(
+        saw_inflight_straight,
+        "must observe at least one in-flight inbound tick"
+    );
 
     // Across multiple seeds with a defender fronting the inbound corridor, real interception must occur
     let mut any_intercepted = false;
@@ -104,7 +109,11 @@ fn inbound_pass_uses_locked_gravity_trajectory_and_allows_interception() {
         e2.teams[1].players[dr % 15].attributes[AttrIdx::PerimeterDefense] = 99;
         for _ in 0..4 {
             let _ = e2.step(&mut sink2);
-            if sink2.events.iter().any(|e| matches!(e.payload, GameRecordEventPayload::PassIntercepted { .. })) {
+            if sink2
+                .events
+                .iter()
+                .any(|e| matches!(e.payload, GameRecordEventPayload::PassIntercepted { .. }))
+            {
                 assert_ne!(e2.state.game_phase, GamePhase::InboundSetup);
                 any_intercepted = true;
                 break;
@@ -114,7 +123,10 @@ fn inbound_pass_uses_locked_gravity_trajectory_and_allows_interception() {
             break;
         }
     }
-    assert!(any_intercepted, "defender fronting the inbound passing lane must be able to intercept/deflect");
+    assert!(
+        any_intercepted,
+        "defender fronting the inbound passing lane must be able to intercept/deflect"
+    );
 }
 
 #[test]

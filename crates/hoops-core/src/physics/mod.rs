@@ -803,8 +803,10 @@ fn canonical_radial_fallback(
             let half_h = 0.5 * ((rows - 1) as f64) * pitch;
             let mid_x = 0.5 * (min_bx + max_bx);
             let mid_y = 0.5 * (min_by + max_by);
-            let cx = (sum_x / (pen_len as f64)).clamp((min_bx + half_w).min(mid_x), (max_bx - half_w).max(mid_x));
-            let cy = (sum_y / (pen_len as f64)).clamp((min_by + half_h).min(mid_y), (max_by - half_h).max(mid_y));
+            let cx = (sum_x / (pen_len as f64))
+                .clamp((min_bx + half_w).min(mid_x), (max_bx - half_w).max(mid_x));
+            let cy = (sum_y / (pen_len as f64))
+                .clamp((min_by + half_h).min(mid_y), (max_by - half_h).max(mid_y));
             for (k, &idx) in pen_set[..pen_len].iter().enumerate() {
                 let col = (k % cols) as f64;
                 let row = (k / cols) as f64;

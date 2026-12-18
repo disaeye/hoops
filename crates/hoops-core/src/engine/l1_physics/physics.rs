@@ -179,7 +179,7 @@ impl NavigationVelocity {
 
     /// Don't let spacing corrections add outward speed beyond the safe
     /// envelope; if already sliding, they can help brake but cannot worsen it.
-#[allow(dead_code)]
+    #[allow(dead_code)]
     pub(in crate::engine) fn spacing_delta(
         self,
         base: (f64, f64),
@@ -521,7 +521,7 @@ impl SimulationEngine {
     }
 
     #[inline]
-#[allow(dead_code)]
+    #[allow(dead_code)]
     pub(in crate::engine) fn point_to_segment_dist(
         px: f64,
         py: f64,
@@ -739,9 +739,9 @@ impl SimulationEngine {
                     continue;
                 }
                 let in_sustained_envelope = dist <= base_contact_thresh + extension;
-                let overlap_factor =
-                    ((base_contact_thresh + extension - dist) / SUSTAINED_CONTACT_MARGIN_M)
-                        .clamp(0.15, 1.0);
+                let overlap_factor = ((base_contact_thresh + extension - dist)
+                    / SUSTAINED_CONTACT_MARGIN_M)
+                    .clamp(0.15, 1.0);
                 let str_diff = (f64::from(snap_a.attributes[AttrIdx::Strength])
                     - f64::from(snap_b.attributes[AttrIdx::Strength]))
                     / 99.0;
@@ -750,29 +750,28 @@ impl SimulationEngine {
                 let str_a = f64::from(snap_a.attributes[AttrIdx::Strength]) / 99.0;
                 let str_b = f64::from(snap_b.attributes[AttrIdx::Strength]) / 99.0;
                 let allow_boxout = self.state.game_phase != GamePhase::FreeThrows;
-                let braced_leverage =
-                    |p: &PlayerRuntimeState, snap: &CompiledPlayerSnapshot, v_xy: (f64, f64)| {
-                        let str_n = f64::from(snap.attributes[AttrIdx::Strength]) / 99.0;
-                        let mass_n = (snap.physical.weight_kg / 100.0).clamp(0.65, 1.45);
-                        let grounded = p.z_m <= 0.02 && p.vz_m_s <= 0.0;
-                        let spd = libm::hypot(v_xy.0, v_xy.1);
-                        let braced_mult = if !grounded {
-                            0.85
-                        } else if p.action_state == PlayerActionState::SetScreen && spd <= 0.90 {
-                            1.55 + 0.35 * (f64::from(snap.attributes[AttrIdx::ScreenSetting]) / 99.0)
-                        } else if allow_boxout && p.action_state == PlayerActionState::BoxOut {
-                            1.45 + 0.30 * str_n
-                        } else if p.lgp_established_tick.is_some() {
-                            1.22
-                                + 0.18
-                                    * (f64::from(snap.attributes[AttrIdx::PerimeterDefense]) / 99.0)
-                        } else if p.action_state == PlayerActionState::PostBackdown {
-                            1.20 + 0.20 * (f64::from(snap.attributes[AttrIdx::PostControl]) / 99.0)
-                        } else {
-                            1.0
-                        };
-                        ((0.55 * str_n + 0.45 * mass_n) * braced_mult, braced_mult)
+                let braced_leverage = |p: &PlayerRuntimeState,
+                                       snap: &CompiledPlayerSnapshot,
+                                       v_xy: (f64, f64)| {
+                    let str_n = f64::from(snap.attributes[AttrIdx::Strength]) / 99.0;
+                    let mass_n = (snap.physical.weight_kg / 100.0).clamp(0.65, 1.45);
+                    let grounded = p.z_m <= 0.02 && p.vz_m_s <= 0.0;
+                    let spd = libm::hypot(v_xy.0, v_xy.1);
+                    let braced_mult = if !grounded {
+                        0.85
+                    } else if p.action_state == PlayerActionState::SetScreen && spd <= 0.90 {
+                        1.55 + 0.35 * (f64::from(snap.attributes[AttrIdx::ScreenSetting]) / 99.0)
+                    } else if allow_boxout && p.action_state == PlayerActionState::BoxOut {
+                        1.45 + 0.30 * str_n
+                    } else if p.lgp_established_tick.is_some() {
+                        1.22 + 0.18 * (f64::from(snap.attributes[AttrIdx::PerimeterDefense]) / 99.0)
+                    } else if p.action_state == PlayerActionState::PostBackdown {
+                        1.20 + 0.20 * (f64::from(snap.attributes[AttrIdx::PostControl]) / 99.0)
+                    } else {
+                        1.0
                     };
+                    ((0.55 * str_n + 0.45 * mass_n) * braced_mult, braced_mult)
+                };
                 let (lev_a, brace_a) = braced_leverage(&pa, snap_a, orig_v[ia]);
                 let (lev_b, brace_b) = braced_leverage(&pb, snap_b, orig_v[ib]);
                 let pair_inv_a = if brace_a > 1.0 {
@@ -839,9 +838,9 @@ impl SimulationEngine {
                         if normal <= 0.15 {
                             self.body_screen_contacts[setter_slot] |= 1 << (defender_slot % 5);
                         }
-                        let tang_keep =
-                            (0.56 + 0.34 * navigation - 0.14 * setter_str * overlap_factor)
-                                .clamp(0.38, 0.90);
+                        let tang_keep = (0.56 + 0.34 * navigation
+                            - 0.14 * setter_str * overlap_factor)
+                            .clamp(0.38, 0.90);
                         let slide = tangent * tang_keep;
                         let rebound =
                             normal.max(0.0) + (-normal).max(0.0) * (0.08 + 0.15 * setting);
@@ -911,15 +910,14 @@ impl SimulationEngine {
                         self.state.players[ride_r].contact_recovery_ticks =
                             self.state.players[ride_r].contact_recovery_ticks.max(rec);
                         if in_sustained_envelope {
-                            let def_fric =
-                                0.45 * (f64::from(d_snap.attributes[AttrIdx::Strength]) / 99.0)
-                                    + 0.55
-                                        * (f64::from(d_snap.attributes[AttrIdx::PerimeterDefense])
-                                            / 99.0);
-                            let att_slip =
-                                0.45 * (f64::from(h_snap.attributes[AttrIdx::Strength]) / 99.0)
-                                    + 0.55
-                                        * (f64::from(h_snap.attributes[AttrIdx::BallHandle]) / 99.0);
+                            let def_fric = 0.45
+                                * (f64::from(d_snap.attributes[AttrIdx::Strength]) / 99.0)
+                                + 0.55
+                                    * (f64::from(d_snap.attributes[AttrIdx::PerimeterDefense])
+                                        / 99.0);
+                            let att_slip = 0.45
+                                * (f64::from(h_snap.attributes[AttrIdx::Strength]) / 99.0)
+                                + 0.55 * (f64::from(h_snap.attributes[AttrIdx::BallHandle]) / 99.0);
                             let mu_t = (0.16 + 0.24 * def_fric - 0.14 * att_slip).clamp(0.08, 0.36)
                                 * overlap_factor;
                             let rel_vt_att = (orig_v[h_ia].0 - orig_v[d_ia].0) * tx
@@ -973,8 +971,8 @@ impl SimulationEngine {
                         + 0.55 * (f64::from(h_snap.attributes[AttrIdx::BallHandle]) / 99.0);
                     let mu_t = (0.12 + 0.20 * def_fric - 0.12 * att_slip).clamp(0.06, 0.28)
                         * overlap_factor;
-                    let rel_vt_att =
-                        (orig_v[h_ia].0 - orig_v[d_ia].0) * tx + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
+                    let rel_vt_att = (orig_v[h_ia].0 - orig_v[d_ia].0) * tx
+                        + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
                     add_dv[h_ia].0 -= tx * rel_vt_att * mu_t;
                     add_dv[h_ia].1 -= ty * rel_vt_att * mu_t;
                     tangential_friction_applied = true;
@@ -1008,8 +1006,9 @@ impl SimulationEngine {
                             && facing_cos >= 0.5
                             && def_toward_rim >= core::f64::consts::FRAC_1_SQRT_2;
                         if anchored {
-                            actors[post_ib].inv_mass =
-                                actors[post_ib].inv_mass.min(orig_inv_mass[post_ib] * anchor_scale);
+                            actors[post_ib].inv_mass = actors[post_ib]
+                                .inv_mass
+                                .min(orig_inv_mass[post_ib] * anchor_scale);
                         }
                         let control = f64::from(post_snap.attributes[AttrIdx::PostControl]) / 99.0;
                         let mut push =
@@ -1087,7 +1086,16 @@ impl SimulationEngine {
                         }
                     };
                 if box_by_a {
-                    apply_boxout_contact(ra as usize, ia, (ax, ay), (bx, by), ib, 1.0, lev_a, lev_b);
+                    apply_boxout_contact(
+                        ra as usize,
+                        ia,
+                        (ax, ay),
+                        (bx, by),
+                        ib,
+                        1.0,
+                        lev_a,
+                        lev_b,
+                    );
                 }
                 if box_by_b {
                     apply_boxout_contact(
@@ -1616,8 +1624,7 @@ impl SimulationEngine {
             );
             ranked_defenders[p_pos] = (p_pos, d);
         }
-        ranked_defenders
-            .sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_defenders.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let mut def_pursue_intercept = [false; 5];
         let max_def_pursuers = if during_shot_flight { 2 } else { 3 };
         for &(p_pos, _) in ranked_defenders.iter().take(max_def_pursuers) {
@@ -1801,7 +1808,11 @@ impl SimulationEngine {
                 };
                 let reb_spd_scale = if !during_shot_flight {
                     if !is_off {
-                        if def_holding_boxout { 0.78 } else { 0.90 }
+                        if def_holding_boxout {
+                            0.78
+                        } else {
+                            0.90
+                        }
                     } else if is_crashing {
                         0.90
                     } else {
@@ -1864,10 +1875,9 @@ impl SimulationEngine {
                 });
                 let [mut tx, mut ty] = movement.target_m;
                 let mut reb_spd_scale = movement.tempo;
-                if let Some((rx, ry)) = NavigationVelocity::reentry_target(
-                    &self.geom,
-                    &self.state.players[r as usize],
-                ) {
+                if let Some((rx, ry)) =
+                    NavigationVelocity::reentry_target(&self.geom, &self.state.players[r as usize])
+                {
                     tx = rx;
                     ty = ry;
                     reb_spd_scale = reb_spd_scale.max(0.98);
@@ -2107,7 +2117,10 @@ pub(in crate::engine) fn predict_rebound_intercept(
     let disc = velocity[2] * velocity[2] + 2.0 * GRAVITY_M_S2 * (ball[2] - catch_z_m);
     let (raw_x, raw_y) = if (ball[2] > catch_z_m || velocity[2] > 0.0) && disc >= 0.0 {
         let t_catch = ((velocity[2] + libm::sqrt(disc)) / GRAVITY_M_S2).clamp(0.0, 0.85);
-        (ball[0] + velocity[0] * t_catch, ball[1] + velocity[1] * t_catch)
+        (
+            ball[0] + velocity[0] * t_catch,
+            ball[1] + velocity[1] * t_catch,
+        )
     } else {
         let t_land = crate::physics::projectile::time_to_land(
             ball[2],
@@ -2117,7 +2130,10 @@ pub(in crate::engine) fn predict_rebound_intercept(
         );
         let t_horizon = 0.45_f64;
         if t_land >= t_horizon {
-            (ball[0] + velocity[0] * t_horizon, ball[1] + velocity[1] * t_horizon)
+            (
+                ball[0] + velocity[0] * t_horizon,
+                ball[1] + velocity[1] * t_horizon,
+            )
         } else {
             let t_after = (t_horizon - t_land).max(0.0);
             let vz_land = velocity[2] - GRAVITY_M_S2 * t_land;
@@ -2533,7 +2549,11 @@ mod wave_b_tests {
             eng.state.players[box_r].y_m = 0.0;
             eng.state.players[box_r].vx_m_s = 0.0;
             eng.state.players[box_r].vy_m_s = 0.0;
-            eng.state.players[box_r].facing_rad = if sign > 0.0 { 0.0 } else { core::f64::consts::PI };
+            eng.state.players[box_r].facing_rad = if sign > 0.0 {
+                0.0
+            } else {
+                core::f64::consts::PI
+            };
             eng.state.players[box_r].action_state = PlayerActionState::BoxOut;
 
             eng.state.players[opp_r].x_m = 0.62 * sign;
@@ -2583,9 +2603,18 @@ mod wave_b_tests {
         let (opp_v_a, box_d_a, f0_a, f5_a) = run_boxout_case(false);
 
         // Crashing opponent's inward speed (initially 4.0 m/s) is heavily impeded by the braced BoxOut seal.
-        assert!(opp_v_h < 2.2, "Home BoxOut must impede Away crasher, got inward speed {opp_v_h}");
-        assert!(opp_v_a < 2.2, "Away BoxOut must impede Home crasher, got inward speed {opp_v_a}");
-        assert!(box_d_h < 0.15 && box_d_a < 0.15, "braced BoxOut must hold ground");
+        assert!(
+            opp_v_h < 2.2,
+            "Home BoxOut must impede Away crasher, got inward speed {opp_v_h}"
+        );
+        assert!(
+            opp_v_a < 2.2,
+            "Away BoxOut must impede Home crasher, got inward speed {opp_v_a}"
+        );
+        assert!(
+            box_d_h < 0.15 && box_d_a < 0.15,
+            "braced BoxOut must hold ground"
+        );
         // Exact 180° Home/Away symmetry.
         assert!(
             (opp_v_h - opp_v_a).abs() < 1.0e-6,
@@ -2644,7 +2673,10 @@ mod wave_b_tests {
         let vz_contact = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, false, true);
         let vz_wedged = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, true, false);
         let vz_both = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, true, true);
-        assert!((2.4..=3.8).contains(&vz_open), "realistic takeoff vz: {vz_open}");
+        assert!(
+            (2.4..=3.8).contains(&vz_open),
+            "realistic takeoff vz: {vz_open}"
+        );
         assert!(vz_open > vz_contact && vz_contact > vz_wedged && vz_wedged > vz_both);
 
         // 2. Engine behavioral check: pre-capture ReboundJump & box-out vertical suppression
@@ -2695,7 +2727,12 @@ mod wave_b_tests {
             eng.step_player_vertical_kinematics();
             eng.step_player_vertical_kinematics();
             let z_after_2_ticks = eng.state.players[reb_r].z_m;
-            (takeoff_vz, action_after, z_after_2_ticks, eng.state.game_phase)
+            (
+                takeoff_vz,
+                action_after,
+                z_after_2_ticks,
+                eng.state.game_phase,
+            )
         };
 
         let (open_vz, open_act, open_z, open_phase) = setup_scramble(false);
@@ -2703,7 +2740,10 @@ mod wave_b_tests {
 
         assert_eq!(open_phase, GamePhase::ReboundScramble);
         assert_eq!(open_act, PlayerActionState::ReboundJump);
-        assert!(open_vz >= 2.3, "uncontested rebounder must jump before capture, vz={open_vz}");
+        assert!(
+            open_vz >= 2.3,
+            "uncontested rebounder must jump before capture, vz={open_vz}"
+        );
         assert!(
             boxed_vz < open_vz * 0.80,
             "BoxOut/contact must physically suppress ReboundJump vz: boxed={boxed_vz} vs open={open_vz}"
@@ -2737,15 +2777,17 @@ mod wave_b_tests {
         eng.player_harnesses[5].motor.speed_mode =
             crate::engine::l3_cognition::harness::SpeedMode::DefSlide;
 
-        let plans = eng.compute_kinematic_plans(crate::engine::l1_physics::kinematics::KinematicPlanContext {
-            off_idx: 0,
-            def_idx: 1,
-            in_frontcourt: true,
-            owner_slot_opt: Some(0),
-            receiver_pos: None,
-            attack_dir: 1.0,
-            rim_xy: eng.geom.rim_xy(1.0),
-        });
+        let plans = eng.compute_kinematic_plans(
+            crate::engine::l1_physics::kinematics::KinematicPlanContext {
+                off_idx: 0,
+                def_idx: 1,
+                in_frontcourt: true,
+                owner_slot_opt: Some(0),
+                receiver_pos: None,
+                attack_dir: 1.0,
+                rim_xy: eng.geom.rim_xy(1.0),
+            },
+        );
         let off_xy = [(4.0, -2.5); 5];
         let off_active = [true; 5];
         let is_screen_or_dho = [false; 5];

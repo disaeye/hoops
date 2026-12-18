@@ -10,7 +10,9 @@ import { ALL_GATES, GATES, routeGates } from './ci_routes.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NAMES = {
   lint: 'Format, Clippy and JS',
-  rust: 'Rust workspace tests',
+  g0: 'G0 invariants (determinism, 0-alloc, boundaries)',
+  g1: 'G1 rules, physics and workspace tests',
+  g2: 'G2 emergence counterfactuals',
   wasm: 'NBA and FIBA native/WASM parity',
   browser: 'Chromium viewer regression',
 };
@@ -18,21 +20,22 @@ const matrix = (gates) => ({ include: gates.map((gate) => ({ gate, name: NAMES[g
 
 const pr = { event: 'pull_request' };
 
-test('on pull requests, recognised documentation, viewer and script changes reduce only to gates that cover them', () => {
+test('on pull requests, recognised documentation, viewer, tunables and script changes reduce only to gates that cover them', () => {
   assert.deepEqual(routeGates(['docs/ARCHITECTURE.md', 'README.md'], pr), ['lint']);
   assert.deepEqual(routeGates(['viewer/app.js', 'viewer/styles.css'], pr), ['lint', 'browser']);
+  assert.deepEqual(routeGates(['configs/tunables/param_registry.toml'], pr), ['lint', 'g0', 'g1', 'g2', 'wasm']);
   assert.deepEqual(routeGates(['scripts/verify_wasm.mjs', 'scripts/wasm_trace.test.mjs'], pr), ['lint', 'wasm']);
   assert.deepEqual(routeGates(['scripts/test_viewer_browser.mjs', 'scripts/verify_viewer_p22.mjs'], pr), ['lint', 'browser']);
   assert.deepEqual(routeGates(['scripts/live_ws_probe.mjs', 'scripts/sim_reference.sh', 'scripts/test_fast.test.mjs'], pr), ['lint']);
   // Scripts are routed by every gate that executes them, not by their name.
   assert.deepEqual(routeGates(['scripts/dev_local.sh', 'scripts/cargo_dev.sh'], pr), ['lint', 'browser']);
   assert.deepEqual(routeGates(['scripts/wasm_step.mjs'], pr), ['lint', 'wasm']);
-  // No Rust source changed in this combination, so `rust` is the only gate that may be skipped.
+  // No Rust source changed in this combination, so g0/g1/g2 may be skipped.
   assert.deepEqual(routeGates(['docs/VIEWER.md', 'viewer/codec.js', 'scripts/verify_wasm_matches.sh'], pr), ['lint', 'wasm', 'browser']);
   assert.deepEqual(routeGates([], pr), ALL_GATES, 'no recognised paths means nothing to prove: run everything');
 });
 
-test('unknown paths, shared infrastructure and everything under crates/configs always run all four gates', () => {
+test('unknown paths, shared infrastructure and everything under crates/non-tunable configs always run all six blocking gates', () => {
   for (const path of [
     'crates/hoops-core/src/engine/mod.rs', 'configs/rules/nba.toml', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml',
     'package.json', '.node-version', '.github/workflows/ci.yml', '.github/dependabot.yml', 'scripts/check.sh',
@@ -47,12 +50,13 @@ test('unknown paths, shared infrastructure and everything under crates/configs a
 test('only pull requests may reduce the gate set; merge groups and other events always run everything', () => {
   for (const event of ['merge_group', 'push', 'workflow_dispatch', undefined]) {
     assert.deepEqual(routeGates(['docs/TESTING.md'], { event }), ALL_GATES, String(event));
+    assert.deepEqual(routeGates(['configs/tunables/param_registry.toml'], { event }), ALL_GATES, String(event));
   }
   assert.deepEqual(routeGates(['docs/TESTING.md'], { event: 'pull_request' }), ['lint']);
 });
 
-test('the gate list is the frozen four-gate matrix in its fixed order', () => {
-  assert.deepEqual(GATES, ['lint', 'rust', 'wasm', 'browser']);
+test('the gate list is the frozen six-gate blocking matrix in its fixed order', () => {
+  assert.deepEqual(GATES, ['lint', 'g0', 'g1', 'g2', 'wasm', 'browser']);
   assert(Object.isFrozen(ALL_GATES));
 });
 

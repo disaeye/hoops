@@ -179,8 +179,7 @@ impl AdvantageState {
                     let sep_term = ((nearest_d - 1.35) / 1.45).clamp(0.0, 1.0) as f32;
                     let angle_term = ((lateral - 0.55) / 1.15).clamp(0.0, 0.70) as f32;
                     let closeout_term = if nearest_d < 3.6
-                        && (def_closing_v > 1.5
-                            || nearest_cue == PlayerActionState::Closeout as u8)
+                        && (def_closing_v > 1.5 || nearest_cue == PlayerActionState::Closeout as u8)
                     {
                         (((def_closing_v - 1.1) / 3.2).clamp(0.0, 0.55) as f32)
                             + if nearest_cue == PlayerActionState::Closeout as u8 {
@@ -194,7 +193,11 @@ impl AdvantageState {
                     (sep_term * 0.65 + angle_term * 0.55 + closeout_term).clamp(0.0, 1.0)
                 };
 
-                let blocker_damp = if extra_blockers >= 1 { 0.72_f32 } else { 1.0_f32 };
+                let blocker_damp = if extra_blockers >= 1 {
+                    0.72_f32
+                } else {
+                    1.0_f32
+                };
                 (raw_adv * blocker_damp).clamp(0.0, 1.0)
             }
         } else {
@@ -309,7 +312,13 @@ mod tests {
         belief.actors[0].has_ball = true;
 
         // 4+ defenders set in frontcourt
-        let set_defs = [(6.5, 0.0), (11.2, 0.2), (8.0, 4.0), (8.5, -4.0), (10.5, 2.5)];
+        let set_defs = [
+            (6.5, 0.0),
+            (11.2, 0.2),
+            (8.0, 4.0),
+            (8.5, -4.0),
+            (10.5, 2.5),
+        ];
         for (i, &(x, y)) in set_defs.iter().enumerate() {
             belief.actors[5 + i] = make_slot(x, y);
         }
@@ -321,7 +330,13 @@ mod tests {
         );
 
         // Transition: only 1 defender back in frontcourt, 4 trailing in backcourt
-        let trans_defs = [(9.0, 0.0), (-4.0, 1.0), (-5.0, -2.0), (-6.0, 3.0), (-7.0, -1.0)];
+        let trans_defs = [
+            (9.0, 0.0),
+            (-4.0, 1.0),
+            (-5.0, -2.0),
+            (-6.0, 3.0),
+            (-7.0, -1.0),
+        ];
         for (i, &(x, y)) in trans_defs.iter().enumerate() {
             belief.actors[5 + i] = make_slot(x, y);
         }
@@ -408,8 +423,14 @@ mod tests {
         assert!((0.05..=0.15).contains(&u140), "14s urgency={u140}");
         assert!(u240 <= u180 && u180 <= u140);
         assert!(u140 < u100 && u100 < u70 && u70 < u40);
-        assert!((u40 - 1.0).abs() < 1e-6, "4s urgency must saturate at 1.0, got {u40}");
-        assert!((u10 - 1.0).abs() < 1e-6, "1s urgency must saturate at 1.0, got {u10}");
+        assert!(
+            (u40 - 1.0).abs() < 1e-6,
+            "4s urgency must saturate at 1.0, got {u40}"
+        );
+        assert!(
+            (u10 - 1.0).abs() < 1e-6,
+            "1s urgency must saturate at 1.0, got {u10}"
+        );
     }
 
     #[test]
@@ -418,8 +439,20 @@ mod tests {
         let home_rim = geom.rim_xy(1.0);
         let away_rim = geom.rim_xy(-1.0);
 
-        let off_pts = [(5.5, 1.2), (11.0, -5.8), (6.5, 4.6), (8.2, -2.5), (9.5, 1.5)];
-        let def_pts = [(6.8, 1.0), (11.2, -1.2), (7.5, 3.8), (9.2, -2.1), (11.5, 0.3)];
+        let off_pts = [
+            (5.5, 1.2),
+            (11.0, -5.8),
+            (6.5, 4.6),
+            (8.2, -2.5),
+            (9.5, 1.5),
+        ];
+        let def_pts = [
+            (6.8, 1.0),
+            (11.2, -1.2),
+            (7.5, 3.8),
+            (9.2, -2.1),
+            (11.5, 0.3),
+        ];
 
         let mut b_home = WorldBelief::default();
         b_home.ball.owner_slot = 0;

@@ -167,6 +167,8 @@ enum Commands {
     SliceReplay(slice_cli::ReplayArgs),
     /// Compare two policy selections at the same slice boundary and seed
     SliceDiff(slice_cli::DiffArgs),
+    /// Generate a blinded A/B comparison pack (manifest.json + slot_0/slot_1 .hframes.zst)
+    BlindPack(slice_cli::BlindPackArgs),
     /// Verify continuous, chained and independent replay against the archive
     VerifyChain(slice_cli::VerifyArgs),
     /// Throughput benchmark (headless vs FullTrace)
@@ -184,6 +186,9 @@ fn main() {
         Commands::SliceExport(args) => slice_cli::report(slice_cli::export(args, &cli.configs_dir)),
         Commands::SliceReplay(args) => slice_cli::report(slice_cli::replay(args)),
         Commands::SliceDiff(args) => slice_cli::report_diff(slice_cli::diff(args)),
+        Commands::BlindPack(args) => {
+            slice_cli::report(slice_cli::blind_pack(args, &cli.configs_dir))
+        }
         Commands::VerifyChain(args) => slice_cli::report(slice_cli::verify(args)),
         Commands::Bisect { a, b } => {
             let ba = fs::read(&a).expect("failed to read -a HTR1");

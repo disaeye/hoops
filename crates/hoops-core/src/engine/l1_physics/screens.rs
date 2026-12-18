@@ -59,9 +59,9 @@ impl SimulationEngine {
             }
             let global_slot = 5 * off + slot;
             let intent = self.player_harnesses[global_slot].intent;
-            let targeting_former_handler =
-                intent.kind == crate::engine::l3_cognition::harness::IntentKind::SetScreen
-                    && intent.target_slot == former_global;
+            let targeting_former_handler = intent.kind
+                == crate::engine::l3_cognition::harness::IntentKind::SetScreen
+                && intent.target_slot == former_global;
             if observed_onball || targeting_former_handler {
                 let p = &mut self.state.players[usize::from(r)];
                 if p.action_state == PlayerActionState::SetScreen {
@@ -181,10 +181,7 @@ impl SimulationEngine {
                     let to_scr_d = libm::hypot(to_scr_x, to_scr_y).max(1.0e-4);
                     let approach_speed =
                         (defender.vx_m_s * to_scr_x + defender.vy_m_s * to_scr_y) / to_scr_d;
-                    if !def_rim_side_bypass
-                        && approach_speed > 0.15
-                        && geom.angle_quality >= 0.45
-                    {
+                    if !def_rim_side_bypass && approach_speed > 0.15 && geom.angle_quality >= 0.45 {
                         let rec = (2.0 + (2.0 * geom.angle_quality).round()).clamp(2.0, 4.0) as u8;
                         ball_contact_recovery = Some((defense[d], rec));
                     }
@@ -214,7 +211,8 @@ impl SimulationEngine {
         if rising_screen_contact {
             let mut wake_mask = crate::engine::l3_cognition::harness::abort_flags::SCREEN_CONTACT;
             if ball_use || had_ball_contact_recovery {
-                wake_mask |= crate::engine::l3_cognition::harness::abort_flags::DEFENDER_OPENED_LANE;
+                wake_mask |=
+                    crate::engine::l3_cognition::harness::abort_flags::DEFENDER_OPENED_LANE;
             }
             self.interrupt_harnesses_on_world_event(wake_mask);
         } else if ball_use && !prev_screen_used {

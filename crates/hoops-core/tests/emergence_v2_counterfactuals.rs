@@ -104,13 +104,7 @@ fn g2_1_offball_no_sin_jitter_and_cuts_when_defender_loses_vision() {
         spec.home_team.players[2].attributes[AttrIdx::TopSpeed] = 92;
         spec.home_team.players[2].attributes[AttrIdx::Layup] = 90;
         let mut eng = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
-        let def_cf = [
-            (7.2, 0.0),
-            (11.5, 5.2),
-            (9.8, -4.4),
-            (8.8, 3.8),
-            (9.5, 1.5),
-        ];
+        let def_cf = [(7.2, 0.0), (11.5, 5.2), (9.8, -4.4), (8.8, 3.8), (9.5, 1.5)];
         setup_halfcourt_live(&mut eng, off_pos, def_cf, 0);
         let sf_def_r = eng.state.team_states[1].active_lineup_slots[2] as usize;
         eng.state.players[sf_def_r].facing_rad = def_facing_rad;
@@ -249,9 +243,7 @@ fn g2_3_pnr_emerges_naturally_under_tight_ball_pressure() {
             }
             if matches!(
                 engine.player_harnesses[5].intent.kind,
-                IntentKind::FightOverScreen
-                    | IntentKind::GoUnderScreen
-                    | IntentKind::SwitchAssign
+                IntentKind::FightOverScreen | IntentKind::GoUnderScreen | IntentKind::SwitchAssign
             ) {
                 pnr_def_resp += 1;
             }
@@ -288,14 +280,15 @@ fn g2_3_pnr_emerges_naturally_under_tight_ball_pressure() {
             }
             if matches!(
                 engine_full.player_harnesses[slot].intent.kind,
-                IntentKind::FightOverScreen
-                    | IntentKind::GoUnderScreen
-                    | IntentKind::SwitchAssign
+                IntentKind::FightOverScreen | IntentKind::GoUnderScreen | IntentKind::SwitchAssign
             ) {
                 full_def_resp += 1;
             }
         }
-        if matches!(status, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+        if matches!(
+            status,
+            StepStatus::Finished { .. } | StepStatus::Aborted { .. }
+        ) {
             break;
         }
     }
@@ -354,7 +347,10 @@ fn g2_4_weakside_help_differentiates_by_corner_shooter_without_cross_team_writes
 
     let (rim_dist_weak_shooter, xout_ok_weak) = run_help_probe(30);
     let (rim_dist_elite_shooter, xout_ok_elite) = run_help_probe(98);
-    assert!(xout_ok_weak && xout_ok_elite, "offense must never write defense xout_rotator_slot");
+    assert!(
+        xout_ok_weak && xout_ok_elite,
+        "offense must never write defense xout_rotator_slot"
+    );
     assert!(
         rim_dist_weak_shooter < rim_dist_elite_shooter,
         "weakside defender should sink closer to rim against weak corner shooter than elite shooter (weak={rim_dist_weak_shooter:.3}m, elite={rim_dist_elite_shooter:.3}m)"
@@ -401,12 +397,9 @@ fn g2_5_public_info_boundary_and_hsc3_bit_exact_determinism() {
 
     let cp_decoded = SliceCheckpointV3::decode(checkpoint_bytes.as_ref().unwrap()).unwrap();
     let mut sink_b = VecSimSink::default();
-    let mut engine_b = SimulationEngine::from_slice_checkpoint(
-        &spec,
-        &cp_decoded,
-        MatchPolicies::default(),
-    )
-    .unwrap();
+    let mut engine_b =
+        SimulationEngine::from_slice_checkpoint(&spec, &cp_decoded, MatchPolicies::default())
+            .unwrap();
     for _ in 121..240 {
         commands.clear();
         loop {
@@ -464,8 +457,18 @@ fn g2_5_public_info_boundary_and_hsc3_bit_exact_determinism() {
         let a = &eng_p1.state.players[idx];
         let b = &eng_p2.state.players[idx];
         assert_eq!(
-            (a.x_m.to_bits(), a.y_m.to_bits(), a.vx_m_s.to_bits(), a.vy_m_s.to_bits()),
-            (b.x_m.to_bits(), b.y_m.to_bits(), b.vx_m_s.to_bits(), b.vy_m_s.to_bits()),
+            (
+                a.x_m.to_bits(),
+                a.y_m.to_bits(),
+                a.vx_m_s.to_bits(),
+                a.vy_m_s.to_bits()
+            ),
+            (
+                b.x_m.to_bits(),
+                b.y_m.to_bits(),
+                b.vx_m_s.to_bits(),
+                b.vy_m_s.to_bits()
+            ),
             "player {idx} must be bit-identical when opponent private tactics change"
         );
     }
@@ -526,7 +529,8 @@ fn g2_6_game_memory_in_game_adaptation_counterfactual() {
 
     // 绑定场上 roster_idx 防止首拍换人同步重置；仅在 eng_under 中注入“对手连续绕下挡拆”的局内记忆状态
     eng_cold.player_harnesses[0].roster_idx = eng_cold.state.team_states[0].active_lineup_slots[0];
-    eng_under.player_harnesses[0].roster_idx = eng_under.state.team_states[0].active_lineup_slots[0];
+    eng_under.player_harnesses[0].roster_idx =
+        eng_under.state.team_states[0].active_lineup_slots[0];
     eng_under.player_harnesses[0].memory.opp_pnr_under_ema = 0.90;
     eng_under.player_harnesses[0].memory.pnr_under_streak = 4;
 
@@ -560,7 +564,10 @@ fn g2_6_game_memory_in_game_adaptation_counterfactual() {
             any_below_half = true;
             break;
         }
-        if matches!(status, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+        if matches!(
+            status,
+            StepStatus::Finished { .. } | StepStatus::Aborted { .. }
+        ) {
             break;
         }
     }

@@ -1,8 +1,10 @@
 # Merge gate. `route` selects the gate matrix for pull requests (see
 # scripts/ci_routes.mjs); every other event, an unknown path or a base without a
-# router runs all four gates. `required` aggregates route + checks under
-# `always()`, so a failed or skipped route, or any red gate, is a red required
-# check. Structural guards: scripts/ci_workflow.test.mjs and
+# router runs all six blocking gates (lint, g0, g1, g2, wasm, browser).
+# `required` aggregates route + checks under `always()`, so a failed or skipped
+# route, or any red blocking gate, is a red required check. `g3-report` runs
+# report-only realism/calibration checks without blocking merge.
+# Structural guards: scripts/ci_workflow.test.mjs and
 # scripts/ci_routed_workflow.test.mjs (run by `npm test`).
 name: Quality gates
 
@@ -46,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           full_matrix() {
-            printf '%s\n' 'matrix={"include":[{"gate":"lint","name":"Format, Clippy and JS"},{"gate":"rust","name":"Rust workspace tests"},{"gate":"wasm","name":"NBA and FIBA native/WASM parity"},{"gate":"browser","name":"Chromium viewer regression"}]}'
+            printf '%s\n' 'matrix={"include":[{"gate":"lint","name":"Format, Clippy and JS"},{"gate":"g0","name":"G0 invariants (determinism, 0-alloc, boundaries)"},{"gate":"g1","name":"G1 rules, physics and workspace tests"},{"gate":"g2","name":"G2 emergence counterfactuals"},{"gate":"wasm","name":"NBA and FIBA native/WASM parity"},{"gate":"browser","name":"Chromium viewer regression"}]}'
           }
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
             full_matrix >> "$GITHUB_OUTPUT"
@@ -85,7 +87,7 @@ jobs:
           # cache hit and only the cache grew. See docs/PERFORMANCE_PLAN.md (P1b CI).
           cache-on-failure: true
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: matrix.gate != 'rust'
+        if: matrix.gate != 'g0' && matrix.gate != 'g1' && matrix.gate != 'g2'
         with:
           node-version-file: .node-version
           package-manager-cache: false
@@ -104,6 +106,26 @@ jobs:
           name: ${{ matrix.gate }}-evidence
           path: target/verify/${{ matrix.gate == 'browser' && 'viewer' || 'wasm' }}/
           retention-days: 7
+
+  g3-report:
+    name: G3 realism and calibration report (non-blocking)
+    needs: route
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: g3-report
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Run G3 report-only check
+        run: bash scripts/check.sh g3
 
   required:
     name: Quality gates required

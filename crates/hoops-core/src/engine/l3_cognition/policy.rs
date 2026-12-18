@@ -4,7 +4,6 @@
 //! - 接入只读 5 阶段 `DecisionDiagnosticProbe`（关闭时 0 分配）。
 
 use crate::decision::{DecisionKind, LegalAction};
-use crate::execution_hooks::DecisionPoint;
 use crate::engine::l3_cognition::affordance::{Affordance, AffordanceSet};
 use crate::engine::l3_cognition::harness::{ActiveIntent, IntentKind};
 use crate::engine::probes::decision_diagnostic_probe::{
@@ -63,7 +62,10 @@ impl SimulationEngine {
             for t_pos in 0..5 {
                 let ts = off_idx * 5 + t_pos;
                 if ts != slot && b.actors[ts].active {
-                    let d = libm::hypot(b.actors[ts].pos_xy[0] - my_xy[0], b.actors[ts].pos_xy[1] - my_xy[1]);
+                    let d = libm::hypot(
+                        b.actors[ts].pos_xy[0] - my_xy[0],
+                        b.actors[ts].pos_xy[1] - my_xy[1],
+                    );
                     if d < min_m {
                         min_m = d;
                     }
@@ -177,22 +179,64 @@ impl SimulationEngine {
             DecisionKind::DefensiveDecision
         };
         let side = Self::policy_side(team_idx);
-        if is_handler
-            && self
+        if is_handler {
+            let on_ball_policy = self
                 .policies
-                .binding_id(side, crate::execution_hooks::OnBallAction::ID, None) == "always_shoot"
-        {
-            if let Some(shoot_idx) = affordances
-                .as_slice()
-                .iter()
-                .position(|a| a.kind == IntentKind::Shoot)
-            {
-                best_idx = shoot_idx;
+                .at_actor::<crate::execution_hooks::OnBallAction>(
+                    side,
+                    roster,
+                    Some(pos_idx as u8),
+                );
+            if on_ball_policy.is_registered() {
+                use crate::engine::l3_cognition::affordance::MAX_AFFORDANCES;
+                use crate::execution_hooks::{decide_without_rng, OnBallAction};
+                use crate::tactics::CandidateAction;
+
+                let mut cands = [CandidateAction::Hold; MAX_AFFORDANCES];
+                let mut cand_aff_idx = [0usize; MAX_AFFORDANCES];
+                let mut cand_len = 0usize;
+                for (idx, a) in affordances.as_slice().iter().enumerate() {
+                    let action = match a.kind {
+                        IntentKind::Shoot => CandidateAction::Shoot,
+                        IntentKind::Pass => CandidateAction::Pass {
+                            target_slot: a.target_slot % 5,
+                            receiver_cid: a.target_slot,
+                        },
+                        IntentKind::Drive => CandidateAction::Drive {
+                            corridor: idx as u8,
+                        },
+                        IntentKind::PostUp => CandidateAction::Pivot { dir_idx: idx as u8 },
+                        IntentKind::CallScreen => CandidateAction::FollowPlay,
+                        IntentKind::Hold => CandidateAction::Hold,
+                        _ => continue,
+                    };
+                    cands[cand_len] = action;
+                    cand_aff_idx[cand_len] = idx;
+                    cand_len += 1;
+                }
+                if cand_len > 0 {
+                    let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+                    let obs = self.on_ball_observation(off_idx, roster, attack_dir, def_idx);
+                    let cand_slice = &cands[..cand_len];
+                    let proposed = decide_without_rng(
+                        on_ball_policy,
+                        &obs,
+                        cand_slice,
+                        &(),
+                        |_| None,
+                        |choice| cand_slice.contains(choice),
+                    );
+                    if let Some(chosen) = self.accept_policy::<OnBallAction>(team_idx, proposed) {
+                        if let Some(pos) = cand_slice.iter().position(|c| *c == chosen) {
+                            best_idx = cand_aff_idx[pos];
+                        }
+                    }
+                }
             }
         }
-        let has_custom = self
-            .decision_router
-            .has_custom_provider_for_actor(side, Some(roster), decision_kind);
+        let has_custom =
+            self.decision_router
+                .has_custom_provider_for_actor(side, Some(roster), decision_kind);
         let mut chosen_idx = best_idx;
         let mut used_custom = false;
         if has_custom
@@ -245,7 +289,11 @@ impl SimulationEngine {
             );
             ctx.insert(
                 "ball_in_flight".to_string(),
-                self.player_harnesses[slot].belief.ball.in_flight.to_string(),
+                self.player_harnesses[slot]
+                    .belief
+                    .ball
+                    .in_flight
+                    .to_string(),
             );
             let mut rng_state = self.seed
                 ^ (u64::from(sim_tick).wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -280,7 +328,78 @@ impl SimulationEngine {
             }
         }
 
-        let chosen = affordances.items[chosen_idx];
+        let mut chosen = affordances.items[chosen_idx];
+        if is_offense && !is_handler && !used_custom {
+            let strict_off_ball = self
+                .policies
+                .at_actor::<crate::execution_hooks::StrictOffBall>(
+                    side,
+                    roster,
+                    Some(pos_idx as u8),
+                );
+            if strict_off_ball.is_registered() {
+                use crate::execution_hooks::{decide_without_rng, StrictOffBall};
+                use crate::intent::OffBallRoute;
+                use crate::offball::StrictOffBallObservation;
+                use crate::perception::{project_player_observation, PlayerMemory};
+
+                let mut mem = PlayerMemory::default();
+                if let Some(player_obs) =
+                    project_player_observation(&self.state, roster, &mut mem, None)
+                {
+                    let obs = StrictOffBallObservation {
+                        player: player_obs,
+                        own_intent: None,
+                        own_transition_lane: None,
+                    };
+                    let proposed =
+                        decide_without_rng(strict_off_ball, &obs, &[], &(), |_| None, |_| true);
+                    if let Some(move_intent) =
+                        self.accept_policy::<StrictOffBall>(team_idx, proposed)
+                    {
+                        let half_l = self.geom.half_length_m - 0.6;
+                        let half_w = self.geom.half_width_m - 0.6;
+                        let clamp_xy = |xy: [f64; 2]| {
+                            [xy[0].clamp(-half_l, half_l), xy[1].clamp(-half_w, half_w)]
+                        };
+                        match move_intent.route {
+                            OffBallRoute::Space { anchor_m }
+                            | OffBallRoute::CustomSpot { anchor_m } => {
+                                chosen.kind = IntentKind::Relocate;
+                                chosen.target_xy = clamp_xy(anchor_m);
+                            }
+                            OffBallRoute::Cut { anchor_m } => {
+                                chosen.kind = IntentKind::Cut;
+                                chosen.target_xy = clamp_xy(anchor_m);
+                            }
+                            OffBallRoute::ApproachScreen { anchor_m } => {
+                                chosen.kind = IntentKind::SetScreen;
+                                chosen.target_xy = clamp_xy(anchor_m);
+                            }
+                            OffBallRoute::PopOut => {
+                                chosen.kind = IntentKind::PopOut;
+                            }
+                            OffBallRoute::RollToRim
+                            | OffBallRoute::ShortRoll
+                            | OffBallRoute::Slip
+                            | OffBallRoute::GortatRoute => {
+                                let attack_dir =
+                                    crate::rules::attack_direction(self.state.quarter, off_idx);
+                                let rim = self.geom.rim_xy(attack_dir);
+                                chosen.kind = IntentKind::Cut;
+                                chosen.target_xy = [rim.0, rim.1];
+                            }
+                            OffBallRoute::Hold => {
+                                let p = &self.state.players[usize::from(roster)];
+                                chosen.kind = IntentKind::HoldSpace;
+                                chosen.target_xy = [p.x_m, p.y_m];
+                            }
+                        }
+                        chosen.commit_ticks = move_intent.commit_ticks.max(1);
+                    }
+                }
+            }
+        }
         let chosen_utility = affordance_utility(&chosen);
 
         let snap = &self.teams[team_idx].players[usize::from(roster) % 15];

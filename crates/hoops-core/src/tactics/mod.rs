@@ -2,8 +2,7 @@ use crate::model::SUB_DS_UNITS;
 use crate::physics::CourtGeometry;
 use crate::resolve::{
     compute_pass_intercept_prob, compute_shot_probabilities, shot_form_in_context,
-    weak_hand_finish,
-    ShotEvalInputs, ShotOutcomeProbs,
+    weak_hand_finish, ShotEvalInputs, ShotOutcomeProbs,
 };
 use crate::{commands::*, config_ir::*, enums::*, state::*, tunables::*};
 

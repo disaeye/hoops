@@ -566,7 +566,7 @@ impl SimulationEngine {
                 || new_pos[2] > snap.physical.standing_reach_cm * 0.01 + receiver.z_m + 0.14
         };
         if cannot_reach {
-                        // 传球落空：球变为无归属的散球，但不得保留传球速度——否则它会在两拍内
+            // 传球落空：球变为无归属的散球，但不得保留传球速度——否则它会在两拍内
             // 飞出边线并被误记为界外失误（实测每场 132 次）。散球速度按地面物理接管，
             // 水平方向保留但大幅降速。
             // 依 NBA Rule 8 §II-3 / FIBA Art. 23.2.1，球最后触球人仍是传球者，
@@ -631,7 +631,7 @@ impl SimulationEngine {
                 base_loss_prob
             };
             if u_bob < loss_prob {
-                                self.intent.pre_catch_scan[off_idx] = None;
+                self.intent.pre_catch_scan[off_idx] = None;
                 self.state.ball.ball_state = BallState::Loose;
                 self.state.ball.owner_slot = None;
                 self.state.ball.last_touched_by_slot = Some(pass.passer_slot.raw());

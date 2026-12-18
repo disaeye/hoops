@@ -170,7 +170,10 @@ impl SimulationEngine {
         }
 
         let ball_pos = [self.state.ball.position_m[0], self.state.ball.position_m[1]];
-        let ball_vel = [self.state.ball.velocity_m_s[0], self.state.ball.velocity_m_s[1]];
+        let ball_vel = [
+            self.state.ball.velocity_m_s[0],
+            self.state.ball.velocity_m_s[1],
+        ];
         let ball_in_flight = matches!(
             self.state.ball.ball_state,
             BallState::PassFlight | BallState::ShotFlight
@@ -413,13 +416,13 @@ impl SimulationEngine {
                                     nearest_xy = dxy;
                                 }
                             }
-                            let new_pnr_event = poss_id != harness.memory.last_pnr_obs_possession_id
+                            let new_pnr_event = poss_id
+                                != harness.memory.last_pnr_obs_possession_id
                                 || sim_tick.saturating_sub(harness.memory.last_pnr_obs_tick) >= 25;
                             if nearest_d < 5.0 && new_pnr_event {
                                 let d_rim_def =
                                     libm::hypot(nearest_xy[0] - rim_xy.0, nearest_xy[1] - rim_xy.1);
-                                let d_rim_scr =
-                                    libm::hypot(s_xy[0] - rim_xy.0, s_xy[1] - rim_xy.1);
+                                let d_rim_scr = libm::hypot(s_xy[0] - rim_xy.0, s_xy[1] - rim_xy.1);
                                 let went_under = d_rim_def + 0.35 < d_rim_scr && nearest_d > 1.75;
                                 // 公开检测换防/错位：遍历全部实际防守人，基于真实体型/速度与能力差异识别错位贴防（零位置号假定）
                                 let my_h = snap.physical.height_cm as f32;
@@ -437,10 +440,12 @@ impl SimulationEngine {
                                     }
                                     let dxy = harness.belief.actors[d_slot].pos_xy;
                                     if libm::hypot(dxy[0] - my_pos[0], dxy[1] - my_pos[1]) < 1.75 {
-                                        let d_snap = &self.teams[opp_team].players[usize::from(d_roster) % 15];
+                                        let d_snap = &self.teams[opp_team].players
+                                            [usize::from(d_roster) % 15];
                                         let dh = d_snap.physical.height_cm as f32 - my_h;
                                         let dw = d_snap.physical.weight_kg as f32 - my_w;
-                                        let d_lat = f32::from(d_snap.attributes[AttrIdx::LateralAgility]);
+                                        let d_lat =
+                                            f32::from(d_snap.attributes[AttrIdx::LateralAgility]);
                                         let d_spd = f32::from(d_snap.attributes[AttrIdx::TopSpeed]);
                                         let big_on_small = (dh >= 8.0 || dw >= 10.0)
                                             && (my_spd - d_spd >= 6.0 || my_spd - d_lat >= 8.0);
@@ -489,7 +494,9 @@ impl SimulationEngine {
         let sample = if made { 1.0f32 } else { 0.0f32 };
 
         // 1. 射手自身节奏 EMA（覆盖全部运动战出手：篮下/中投/三分）
-        let own = &mut self.player_harnesses[shooter_slot].memory.own_shot_rhythm_ema;
+        let own = &mut self.player_harnesses[shooter_slot]
+            .memory
+            .own_shot_rhythm_ema;
         let own_alpha = if is_three { 0.28f32 } else { 0.20f32 };
         *own = *own * (1.0 - own_alpha) + sample * own_alpha;
 
@@ -598,7 +605,10 @@ mod tests {
         engine.state.sim_tick = 1;
         engine.update_all_player_beliefs();
         let b_in = engine.player_harnesses[4].belief.actors[0];
-        assert!(b_in.visible, "handler must be visible when observer faces them");
+        assert!(
+            b_in.visible,
+            "handler must be visible when observer faces them"
+        );
         assert_eq!(b_in.signal_cue, PublicCue::CallScreen as u8);
         assert_eq!(b_in.signal_target_slot, 4);
         assert_eq!(b_in.staleness_ticks, 0);
@@ -611,7 +621,10 @@ mod tests {
             engine.state.sim_tick = t;
             engine.update_all_player_beliefs();
             let b = engine.player_harnesses[4].belief.actors[0];
-            assert!(!b.visible, "handler must be out of FOV when observer turns away");
+            assert!(
+                !b.visible,
+                "handler must be out of FOV when observer turns away"
+            );
             assert_eq!(b.staleness_ticks, (t - 1) as u16);
             assert_eq!(b.signal_cue, PublicCue::CallScreen as u8);
             assert_eq!(b.signal_target_slot, 4);

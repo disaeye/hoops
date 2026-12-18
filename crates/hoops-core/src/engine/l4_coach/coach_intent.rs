@@ -25,7 +25,10 @@ impl DefensePlaybooks {
             .position(|plan| plan.gameplan_id == *gameplan_id)
     }
 
-    pub(in crate::engine) fn get(&self, gameplan_id: &GameplanId) -> Option<&CompiledDefenseGameplan> {
+    pub(in crate::engine) fn get(
+        &self,
+        gameplan_id: &GameplanId,
+    ) -> Option<&CompiledDefenseGameplan> {
         self.index_of(gameplan_id).map(|i| &self.0[i])
     }
 }
@@ -193,14 +196,35 @@ impl SimulationEngine {
         let spacing_bias = (0.40 + (avg_three - 60.0) / 80.0).clamp(0.30, 0.92) as f32;
 
         // 从己方阵容属性、tactics.default_spacing 与 play_weights 确定性推导 PlayConcept（0-alloc）
-        let mut w_five_out = if min_three >= 68 && shooters_count >= 4 { 0.45 } else { 0.15 }
-            + if tactics.default_spacing >= 5 { 0.35 } else { 0.0 };
-        let mut w_high_pnr = 0.40
-            + if bigs_count >= 1 && shooters_count >= 3 { 0.25 } else { 0.0 }
-            + if tactics.default_spacing == 4 { 0.15 } else { 0.0 };
+        let mut w_five_out = if min_three >= 68 && shooters_count >= 4 {
+            0.45
+        } else {
+            0.15
+        } + if tactics.default_spacing >= 5 {
+            0.35
+        } else {
+            0.0
+        };
+        let mut w_high_pnr =
+            0.40 + if bigs_count >= 1 && shooters_count >= 3 {
+                0.25
+            } else {
+                0.0
+            } + if tactics.default_spacing == 4 {
+                0.15
+            } else {
+                0.0
+            };
         let mut w_horns = if bigs_count >= 2 { 0.48 } else { 0.12 };
-        let mut w_four_out_one_in = if min_three < 65 && bigs_count >= 1 { 0.50 } else { 0.15 }
-            + if tactics.default_spacing <= 3 { 0.30 } else { 0.0 };
+        let mut w_four_out_one_in = if min_three < 65 && bigs_count >= 1 {
+            0.50
+        } else {
+            0.15
+        } + if tactics.default_spacing <= 3 {
+            0.30
+        } else {
+            0.0
+        };
         for (play_id, weight) in &tactics.play_weights {
             if *weight <= 0.0 {
                 continue;
@@ -243,21 +267,25 @@ impl SimulationEngine {
         // 己方防守原则（仅读己方 defense_plans[team_idx]）
         let plan = &self.state.defense_plans[team_idx];
         let gameplan = self.defenses.get(&plan.gameplan_id());
-        let (pnr_drop_bias, pnr_switch_bias, pnr_blitz_bias) = match self.audit_defensive_coverage(team_idx) {
-            PnrCoverageKind::Switch => (0.15_f32, 0.80_f32, 0.15_f32),
-            PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover => (0.15_f32, 0.20_f32, 0.78_f32),
-            PnrCoverageKind::Ice => (0.65_f32, 0.20_f32, 0.25_f32),
-            PnrCoverageKind::Drop => (0.75_f32, 0.20_f32, 0.15_f32),
-        };
-        let (rim_protect_priority, perimeter_pressure, help_aggressiveness) =
-            if let Some(gp) = gameplan {
-                let help = (0.35 + f64::from(gp.help_shrink_level) * 0.22).clamp(0.25, 0.90) as f32;
-                let rim = (0.45 + f64::from(gp.help_shrink_level) * 0.18).clamp(0.25, 0.92) as f32;
-                let press = (0.72 - f64::from(gp.help_shrink_level) * 0.12).clamp(0.25, 0.92) as f32;
-                (rim, press, help)
-            } else {
-                (0.60, 0.55, 0.55)
+        let (pnr_drop_bias, pnr_switch_bias, pnr_blitz_bias) =
+            match self.audit_defensive_coverage(team_idx) {
+                PnrCoverageKind::Switch => (0.15_f32, 0.80_f32, 0.15_f32),
+                PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover => {
+                    (0.15_f32, 0.20_f32, 0.78_f32)
+                }
+                PnrCoverageKind::Ice => (0.65_f32, 0.20_f32, 0.25_f32),
+                PnrCoverageKind::Drop => (0.75_f32, 0.20_f32, 0.15_f32),
             };
+        let (rim_protect_priority, perimeter_pressure, help_aggressiveness) = if let Some(gp) =
+            gameplan
+        {
+            let help = (0.35 + f64::from(gp.help_shrink_level) * 0.22).clamp(0.25, 0.90) as f32;
+            let rim = (0.45 + f64::from(gp.help_shrink_level) * 0.18).clamp(0.25, 0.92) as f32;
+            let press = (0.72 - f64::from(gp.help_shrink_level) * 0.12).clamp(0.25, 0.92) as f32;
+            (rim, press, help)
+        } else {
+            (0.60, 0.55, 0.55)
+        };
 
         let is_clutch = self.state.quarter >= 4 && self.state.game_clock_ds <= 1800;
         let star_usage_bias = if is_clutch { 0.72 } else { 0.50 };
@@ -316,7 +344,9 @@ impl SimulationEngine {
                 off_snaps[slot] = Some(&self.teams[off_idx].players[usize::from(r) % 15]);
             }
         }
-        let gp_opt = self.defenses.get(&self.state.defense_plans[def_idx].gameplan_id());
+        let gp_opt = self
+            .defenses
+            .get(&self.state.defense_plans[def_idx].gameplan_id());
         let mut matchups = assign_initial_defensive_matchups(gp_opt, &off_snaps, &def_snaps);
         if let (Some(d), Some(o)) = (locked_def, locked_off) {
             Self::assign_matchup_pair(&mut matchups, d, o);
@@ -526,13 +556,15 @@ impl SimulationEngine {
         self.refresh_coach_intents();
         // 仅当挂载了外部自定义 DecisionProvider 时触发 PlayCall 钩子（默认路径 0 堆分配）
         let side = Self::policy_side(off_idx);
-        if self
-            .decision_router
-            .has_custom_provider_for_actor(side, None, crate::decision::DecisionKind::PlayCall)
-            && self
-                .decision_router
-                .should_invoke_for_actor(side, None, crate::decision::DecisionKind::PlayCall)
-        {
+        if self.decision_router.has_custom_provider_for_actor(
+            side,
+            None,
+            crate::decision::DecisionKind::PlayCall,
+        ) && self.decision_router.should_invoke_for_actor(
+            side,
+            None,
+            crate::decision::DecisionKind::PlayCall,
+        ) {
             let legal = vec![
                 crate::decision::LegalAction {
                     id: "intent_balanced".to_string(),
@@ -555,8 +587,14 @@ impl SimulationEngine {
             ];
             let mut ctx = std::collections::BTreeMap::new();
             ctx.insert("quarter".to_string(), self.state.quarter.to_string());
-            ctx.insert("game_clock_ds".to_string(), self.state.game_clock_ds.to_string());
-            ctx.insert("possession_id".to_string(), self.state.possession_id.to_string());
+            ctx.insert(
+                "game_clock_ds".to_string(),
+                self.state.game_clock_ds.to_string(),
+            );
+            ctx.insert(
+                "possession_id".to_string(),
+                self.state.possession_id.to_string(),
+            );
             ctx.insert(
                 "score_diff".to_string(),
                 (i32::from(self.state.team_states[off_idx].score_on_court)
@@ -599,13 +637,15 @@ impl SimulationEngine {
         }
         let def_idx = 1 - off_idx;
         let def_side = Self::policy_side(def_idx);
-        if self
-            .decision_router
-            .has_custom_provider_for_actor(def_side, None, crate::decision::DecisionKind::DefenseScheme)
-            && self
-                .decision_router
-                .should_invoke_for_actor(def_side, None, crate::decision::DecisionKind::DefenseScheme)
-        {
+        if self.decision_router.has_custom_provider_for_actor(
+            def_side,
+            None,
+            crate::decision::DecisionKind::DefenseScheme,
+        ) && self.decision_router.should_invoke_for_actor(
+            def_side,
+            None,
+            crate::decision::DecisionKind::DefenseScheme,
+        ) {
             let legal = vec![
                 crate::decision::LegalAction {
                     id: "def_drop".to_string(),
@@ -628,8 +668,14 @@ impl SimulationEngine {
             ];
             let mut ctx = std::collections::BTreeMap::new();
             ctx.insert("quarter".to_string(), self.state.quarter.to_string());
-            ctx.insert("game_clock_ds".to_string(), self.state.game_clock_ds.to_string());
-            ctx.insert("possession_id".to_string(), self.state.possession_id.to_string());
+            ctx.insert(
+                "game_clock_ds".to_string(),
+                self.state.game_clock_ds.to_string(),
+            );
+            ctx.insert(
+                "possession_id".to_string(),
+                self.state.possession_id.to_string(),
+            );
             ctx.insert(
                 "score_diff".to_string(),
                 (i32::from(self.state.team_states[def_idx].score_on_court)
@@ -705,10 +751,7 @@ pub fn select_offensive_play(
         total += mass;
     }
     if total <= 0.0 {
-        return playbooks
-            .first()
-            .map(|p| p.play_id)
-            .unwrap_or(previous);
+        return playbooks.first().map(|p| p.play_id).unwrap_or(previous);
     }
     let threshold = sample.clamp(0.0, 0.999_999_999) * total;
     let mut acc = 0.0_f64;

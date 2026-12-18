@@ -213,8 +213,7 @@ fn kinematic_arrival_time_s(
     } else {
         1.0
     };
-    let acc_scale =
-        (w_fwd + w_lat * p.lateral_acc + w_back * p.backward_acc) / w_sum * rec_scale;
+    let acc_scale = (w_fwd + w_lat * p.lateral_acc + w_back * p.backward_acc) / w_sum * rec_scale;
 
     let v_eff = (p.max_speed_m_s * cap_scale).max(1.5);
     let a_eff = (p.max_accel_m_s2 * acc_scale).max(2.0);
@@ -346,7 +345,8 @@ pub fn evaluate_shot_window_at_release(
     };
 
     let closing_speed = def.vx_m_s * to_x + def.vy_m_s * to_y;
-    let face_cos = (to_x * libm::cos(def.facing_rad) + to_y * libm::sin(def.facing_rad)).clamp(-1.0, 1.0);
+    let face_cos =
+        (to_x * libm::cos(def.facing_rad) + to_y * libm::sin(def.facing_rad)).clamp(-1.0, 1.0);
     let airborne = def.z_m > 0.02 || def.vz_m_s > 0.05;
     let rec_scale = if def.contact_recovery_ticks > 0 {
         def.recovery_penalty
@@ -417,9 +417,8 @@ pub fn evaluate_shot_window_at_release(
         ((1.0 - d_rel / 2.6).clamp(0.0, 1.0) * align_factor * vertical_factor * overshoot_factor)
             .clamp(0.0, 1.0);
     let shot_window_clear = d_rel >= 1.55 && projected_c_geom < 0.34;
-    let defender_closeout_overshoot = flyby_overshoot
-        || def.contact_recovery_ticks >= 2
-        || (closing_speed >= 2.6 && d0 <= 2.8);
+    let defender_closeout_overshoot =
+        flyby_overshoot || def.contact_recovery_ticks >= 2 || (closing_speed >= 2.6 && d0 <= 2.8);
 
     ShotWindowAssessment {
         contest_at_release_m: d_rel,

@@ -88,8 +88,10 @@ impl SimulationEngine {
                 } else {
                     1.0
                 };
-                let lane_open_now =
-                    !nearest_d.is_finite() || def_navigating_screen || nearest_d > 1.85 || lane_align < 0.25;
+                let lane_open_now = !nearest_d.is_finite()
+                    || def_navigating_screen
+                    || nearest_d > 1.85
+                    || lane_align < 0.25;
                 let was_open = self.player_harnesses[h_slot].lane_was_open;
                 self.player_harnesses[h_slot].lane_was_open = lane_open_now;
                 if lane_open_now && !was_open {
@@ -118,10 +120,7 @@ impl SimulationEngine {
             h.reset_for_new_possession(poss_id, tick);
         }
     }
-
-
 }
-
 
 #[cfg(test)]
 mod wave2_tests {
@@ -229,8 +228,7 @@ mod wave2_tests {
         // 1) 全员 10 人在 PassFlight 期间都刷新了 WorldBelief（step 内部在 tick=10 更新信念，末尾递增 sim_tick 至 11）
         for slot in 0..10 {
             assert_eq!(
-                engine.player_harnesses[slot].belief.last_update_tick,
-                10,
+                engine.player_harnesses[slot].belief.last_update_tick, 10,
                 "slot {slot} belief must update during PassFlight"
             );
             assert!(
@@ -403,8 +401,20 @@ mod wave2_tests {
         engine.state.sim_tick = 30;
 
         // 预设攻防坐标并刷新一次 WorldBelief
-        let off_pos = [(6.0, 0.0), (7.5, 2.0), (10.0, -4.0), (9.0, 4.0), (11.0, 0.0)];
-        let def_pos = [(6.6, 0.0), (8.0, 2.0), (10.5, -3.8), (9.5, 3.8), (11.2, 0.2)];
+        let off_pos = [
+            (6.0, 0.0),
+            (7.5, 2.0),
+            (10.0, -4.0),
+            (9.0, 4.0),
+            (11.0, 0.0),
+        ];
+        let def_pos = [
+            (6.6, 0.0),
+            (8.0, 2.0),
+            (10.5, -3.8),
+            (9.5, 3.8),
+            (11.2, 0.2),
+        ];
         for i in 0..5 {
             engine.state.players[usize::from(h[i])].x_m = off_pos[i].0;
             engine.state.players[usize::from(h[i])].y_m = off_pos[i].1;
@@ -490,13 +500,15 @@ mod wave2_tests {
         // 验证 SwitchAssign 原子双向同步（pos_idx < other_def 与 pos_idx > other_def 两种顺序完全对称）
         let m = engine.state.defense_plans[1].matchups();
         assert_eq!(m[0], 1, "def 0 must now guard off 1");
-        assert_eq!(m[1], 0, "def 1 must now guard off 0 without same-tick ping-pong");
+        assert_eq!(
+            m[1], 0,
+            "def 1 must now guard off 0 without same-tick ping-pong"
+        );
         assert_eq!(m[4], 3, "def 4 must now guard off 3");
         assert_eq!(m[3], 4, "def 3 must now guard off 4");
-        for (other_slot, expected_off_slot, expected_xy) in [
-            (6usize, 0u8, [6.0, 0.0]),
-            (8usize, 4u8, [11.0, 0.0]),
-        ] {
+        for (other_slot, expected_off_slot, expected_xy) in
+            [(6usize, 0u8, [6.0, 0.0]), (8usize, 4u8, [11.0, 0.0])]
+        {
             let oh = &engine.player_harnesses[other_slot];
             assert_eq!(
                 oh.next_decision_tick, 30,
@@ -800,7 +812,10 @@ mod wave3_tests {
         for i in 0..5 {
             let r = h[i];
             if r != crate::enums::ROSTER_IDX_NONE {
-                off_xy[i] = (engine.state.players[usize::from(r)].x_m, engine.state.players[usize::from(r)].y_m);
+                off_xy[i] = (
+                    engine.state.players[usize::from(r)].x_m,
+                    engine.state.players[usize::from(r)].y_m,
+                );
                 off_active[i] = true;
             }
         }
@@ -815,26 +830,24 @@ mod wave3_tests {
                 rim_xy,
             },
         );
-        let _ = engine.build_ccd_actors(
-            crate::engine::l1_physics::kinematics::CcdBuildContext {
-                off_idx: 0,
-                def_idx: 1,
-                in_frontcourt: true,
-                handler_is_driving: false,
-                owner_slot_opt: Some(0),
-                receiver_pos: None,
-                ball_xy: (5.0, 0.0),
-                attack_dir,
-                rim_xy,
-                is_man_to_man: true,
-                off_xy: &off_xy,
-                off_active: &off_active,
-                plans: &kin_plans.plans,
-                immediate_lane_exit: &kin_plans.immediate_lane_exit,
-                must_exit_paint: &kin_plans.must_exit_paint,
-                is_screen_or_dho: &[false; 5],
-            },
-        );
+        let _ = engine.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
+            off_idx: 0,
+            def_idx: 1,
+            in_frontcourt: true,
+            handler_is_driving: false,
+            owner_slot_opt: Some(0),
+            receiver_pos: None,
+            ball_xy: (5.0, 0.0),
+            attack_dir,
+            rim_xy,
+            is_man_to_man: true,
+            off_xy: &off_xy,
+            off_active: &off_active,
+            plans: &kin_plans.plans,
+            immediate_lane_exit: &kin_plans.immediate_lane_exit,
+            must_exit_paint: &kin_plans.must_exit_paint,
+            is_screen_or_dho: &[false; 5],
+        });
 
         let new_facing = engine.state.players[roster].facing_rad;
         assert!(
@@ -975,13 +988,17 @@ mod wave3_tests {
         engine.state.players[usize::from(h[1])].y_m = shooter_y;
         engine.state.players[usize::from(h[1])].vx_m_s = 0.0;
         engine.state.players[usize::from(h[1])].vy_m_s = 0.0;
-        engine.teams[0].players[usize::from(h[1]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] = 85;
+        engine.teams[0].players[usize::from(h[1]) % 15].attributes
+            [hoops_spec::AttrIdx::ThreePoint] = 85;
 
         // 队友 slot 4（大个子）在持球人附近 3.5m，可触发 CallScreen
         engine.state.players[usize::from(h[4])].x_m = handler_x + attack_dir * 2.0;
         engine.state.players[usize::from(h[4])].y_m = -2.5;
-        engine.teams[0].players[usize::from(h[4]) % 15].physical.height_cm = 210.0;
-        engine.teams[0].players[usize::from(h[4]) % 15].attributes[hoops_spec::AttrIdx::Strength] = 86;
+        engine.teams[0].players[usize::from(h[4]) % 15]
+            .physical
+            .height_cm = 210.0;
+        engine.teams[0].players[usize::from(h[4]) % 15].attributes[hoops_spec::AttrIdx::Strength] =
+            86;
 
         // 其余进攻队友拉开
         engine.state.players[usize::from(h[2])].x_m = rim_xy.0 - attack_dir * 6.0;
@@ -1037,7 +1054,8 @@ mod wave3_tests {
         );
 
         // 场景 B：持球人自身处于大空位三分（距最近防守人 > 3.2m），sc_ds = 200
-        engine.teams[0].players[usize::from(h[0]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] = 85;
+        engine.teams[0].players[usize::from(h[0]) % 15].attributes
+            [hoops_spec::AttrIdx::ThreePoint] = 85;
         engine.state.players[usize::from(a[0])].x_m = rim_xy.0 - attack_dir * 3.5;
         engine.state.players[usize::from(a[0])].y_m = 0.0;
         engine.state.ball.last_pass_completed_tick = 28;

@@ -162,7 +162,6 @@ impl SimulationEngine {
             live_ball_03s_restriction_applies(&self.ruleset, dead_ball_restart, residual_ds);
     }
 
-
     /// Physically deflects a loose ball near the sideline/baseline back toward the court interior
     /// when reached by a legally in-bounds player. Preserves 180-deg Home/Away symmetry and
     /// never teleports the player or creates an invisible wall.
@@ -459,8 +458,7 @@ impl SimulationEngine {
                     && bz <= hand_reach_z + 0.22
                 {
                     let is_better = best_boundary_saver.is_none_or(|(_, _, best_cid, best_d2)| {
-                        d2 < best_d2 - 1.0e-6
-                            || ((d2 - best_d2).abs() <= 1.0e-6 && cid < best_cid)
+                        d2 < best_d2 - 1.0e-6 || ((d2 - best_d2).abs() <= 1.0e-6 && cid < best_cid)
                     });
                     if is_better {
                         best_boundary_saver = Some((slot, r_idx, cid, d2));
@@ -517,11 +515,12 @@ impl SimulationEngine {
                 let w = if bz > 2.20 {
                     let reach_margin = (hand_reach_z - bz).clamp(-0.20, 0.55);
                     let aerial_reach_mult = (0.78 + 0.55 * (reach_margin + 0.20)).clamp(0.70, 1.25);
-                    let jump_bonus = if p.z_m > 0.05 && p.action_state == PlayerActionState::ReboundJump {
-                        1.10
-                    } else {
-                        1.0
-                    };
+                    let jump_bonus =
+                        if p.z_m > 0.05 && p.action_state == PlayerActionState::ReboundJump {
+                            1.10
+                        } else {
+                            1.0
+                        };
                     w * aerial_reach_mult * jump_bonus
                 } else {
                     w
@@ -869,7 +868,8 @@ impl SimulationEngine {
                     self.intent.play_status[win_team_idx] = crate::intent_state::PlayStatus::Broken;
                     self.intent.follow_play_carry[win_team_idx] = None;
                 } else {
-                    self.intent.play_status[win_team_idx] = crate::intent_state::PlayStatus::Forming;
+                    self.intent.play_status[win_team_idx] =
+                        crate::intent_state::PlayStatus::Forming;
                 }
                 self.intent.pre_catch_scan[win_team_idx] = None;
                 self.state.play_screen_contact_ds[win_team_idx] = 0;

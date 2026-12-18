@@ -65,8 +65,8 @@ pub fn position_at(
                 z.max(BALL_RADIUS_M),
             ]
         } else {
-            let s =
-                (BOUNCE_TIME_FRACTION + BOUNCE_HORIZ_RETENTION * (t - BOUNCE_TIME_FRACTION)) / denom;
+            let s = (BOUNCE_TIME_FRACTION + BOUNCE_HORIZ_RETENTION * (t - BOUNCE_TIME_FRACTION))
+                / denom;
             let u = (t - BOUNCE_TIME_FRACTION) / (1.0 - BOUNCE_TIME_FRACTION);
             let t2 = (1.0 - BOUNCE_TIME_FRACTION) * dur;
             let z = BALL_RADIUS_M
@@ -81,9 +81,8 @@ pub fn position_at(
     } else {
         let x = start[0] + (target[0] - start[0]) * t;
         let y = start[1] + (target[1] - start[1]) * t;
-        let z = start[2]
-            + (target[2] - start[2]) * t
-            + 0.5 * GRAVITY_M_S2 * dur * dur * t * (1.0 - t);
+        let z =
+            start[2] + (target[2] - start[2]) * t + 0.5 * GRAVITY_M_S2 * dur * dur * t * (1.0 - t);
         [x, y, z.max(BALL_RADIUS_M)]
     }
 }
@@ -210,7 +209,13 @@ pub fn interception_sample(
 ) -> Option<(f64, [f64; 3], f64)> {
     let mut best = None;
     for fraction in span.sample_fractions() {
-        let point = position_at(span.kind, span.start, span.target, fraction, span.duration_s);
+        let point = position_at(
+            span.kind,
+            span.start,
+            span.target,
+            fraction,
+            span.duration_s,
+        );
         let distance = libm::hypot(point[0] - defender.0, point[1] - defender.1);
         if distance > reach_m
             || !(base_z..=max_z).contains(&point[2])
@@ -239,7 +244,13 @@ pub fn receiver_early_catch_sample(
         if fraction < min_fraction {
             continue;
         }
-        let point = position_at(span.kind, span.start, span.target, fraction, span.duration_s);
+        let point = position_at(
+            span.kind,
+            span.start,
+            span.target,
+            fraction,
+            span.duration_s,
+        );
         let distance = libm::hypot(point[0] - receiver.0, point[1] - receiver.1);
         if distance > reach_m || !(min_z..=max_z).contains(&point[2]) {
             continue;
@@ -260,7 +271,13 @@ pub fn kick_sample(
         return None;
     }
     span.sample_fractions().find_map(|fraction| {
-        let point = position_at(span.kind, span.start, span.target, fraction, span.duration_s);
+        let point = position_at(
+            span.kind,
+            span.start,
+            span.target,
+            fraction,
+            span.duration_s,
+        );
         (point[2] <= 0.65 && libm::hypot(point[0] - defender.0, point[1] - defender.1) <= 0.38)
             .then_some((point, fraction))
     })
@@ -372,7 +389,12 @@ mod tests {
         let pass_fraction = 0.125;
         let expected_height = start[2]
             + (target[2] - start[2]) * pass_fraction
-            + 0.5 * GRAVITY_M_S2 * chest_default_dur * chest_default_dur * pass_fraction * (1.0 - pass_fraction);
+            + 0.5
+                * GRAVITY_M_S2
+                * chest_default_dur
+                * chest_default_dur
+                * pass_fraction
+                * (1.0 - pass_fraction);
         assert!((height - expected_height).abs() < 1.0e-12);
         let (_, lob_height, _) = lane_sample_trajectory(
             (4.0, 0.0),
@@ -411,8 +433,12 @@ mod tests {
         assert!(kick_sample((5.2, 0.0), true, span(BOUNCE)).is_some());
         assert!(kick_sample((5.2, 0.0), false, span(BOUNCE)).is_none());
         // Receiver stepping into the pass lane at x=6.0 can catch early
-        assert!(receiver_early_catch_sample((5.2, 0.2), 0.45, 2.4, 1.0, 0.5, span(CHEST)).is_some());
-        assert!(receiver_early_catch_sample((2.0, 0.2), 0.45, 2.4, 1.0, 0.5, span(CHEST)).is_none());
+        assert!(
+            receiver_early_catch_sample((5.2, 0.2), 0.45, 2.4, 1.0, 0.5, span(CHEST)).is_some()
+        );
+        assert!(
+            receiver_early_catch_sample((2.0, 0.2), 0.45, 2.4, 1.0, 0.5, span(CHEST)).is_none()
+        );
     }
 
     #[test]

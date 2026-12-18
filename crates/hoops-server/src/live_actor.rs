@@ -1421,32 +1421,33 @@ impl LiveActor {
                     // keep pre-computing frames during ordinary dead time so slow
                     // decision models refill the lead buffer without stalling.
                     if enable_deadtime_dwell {
-                    if let Some(dt_ds) = sink.events.iter().rev().find_map(|e| {
-                        if e.tick == self.engine.last_public_frame.tick {
-                            if let hoops_core::GameRecordEventPayload::DeadTime {
-                                duration_ds,
-                                ..
-                            } = e.payload
-                            {
-                                Some(duration_ds)
+                        if let Some(dt_ds) = sink.events.iter().rev().find_map(|e| {
+                            if e.tick == self.engine.last_public_frame.tick {
+                                if let hoops_core::GameRecordEventPayload::DeadTime {
+                                    duration_ds,
+                                    ..
+                                } = e.payload
+                                {
+                                    Some(duration_ds)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
-                        } else {
-                            None
+                        }) {
+                            let dwell_ms =
+                                (dt_ds as u64 * 100).div_ceil(self.pace_multiplier as u64);
+                            new_timer = ServiceTimerState {
+                                kind: ServiceTimerKind::DeadTimeDwell as u8,
+                                ruling_id: 0,
+                                window_epoch: 0,
+                                request_seq: 0,
+                                deadline_wall_ms: self.clock.now_ms() + dwell_ms.min(8_000),
+                                paused_open_remaining_ms: 0,
+                            };
+                            break;
                         }
-                    }) {
-                        let dwell_ms = (dt_ds as u64 * 100).div_ceil(self.pace_multiplier as u64);
-                        new_timer = ServiceTimerState {
-                            kind: ServiceTimerKind::DeadTimeDwell as u8,
-                            ruling_id: 0,
-                            window_epoch: 0,
-                            request_seq: 0,
-                            deadline_wall_ms: self.clock.now_ms() + dwell_ms.min(8_000),
-                            paused_open_remaining_ms: 0,
-                        };
-                        break;
-                    }
                     }
                     if !enable_deadtime_dwell && batch_started.elapsed().as_millis() >= 25 {
                         break;

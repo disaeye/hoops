@@ -132,6 +132,13 @@ pub fn validate_tunables(t: &EngineTunables) -> Result<(), ConfigError> {
     Ok(())
 }
 
+pub fn validate_tunables_with_registry(
+    tunables: &EngineTunables,
+    registry: &crate::registry::ParamRegistryFile,
+) -> Result<(), ConfigError> {
+    crate::registry::validate_tunables_with_registry(tunables, registry)
+}
+
 pub fn validate_badges(badges: &[BadgeDef]) -> Result<BTreeMap<String, u16>, ConfigError> {
     let mut map = BTreeMap::new();
     for (i, b) in badges.iter().enumerate() {

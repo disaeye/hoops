@@ -85,28 +85,28 @@ fn decision_router_invokes_tactical_and_game_theory_sub_decisions() {
         }
     }
 
+    // Emergence v2 routes all L3 player decisions (on-ball, off-ball, defensive),
+    // L4 defense scheme updates, and inbound release decisions through DecisionRouter.
     let seen = counts.lock().unwrap();
-    let pass_style = seen.get("pass_style").copied().unwrap_or(0);
-    let jump_lane = seen.get("jump_passing_lane").copied().unwrap_or(0);
-    let low_man = seen.get("low_man_assignment").copied().unwrap_or(0);
-    let xout = seen.get("xout_rotation").copied().unwrap_or(0);
-    let crash = seen.get("crash_offensive_glass").copied().unwrap_or(0);
+    let on_ball = seen.get("OnBallDecision").copied().unwrap_or(0);
+    let off_ball = seen.get("OffBallDecision").copied().unwrap_or(0);
+    let defensive = seen.get("DefensiveDecision").copied().unwrap_or(0);
+    let defense_scheme = seen.get("DefenseScheme").copied().unwrap_or(0);
     let inbound = seen.get("inbound_release").copied().unwrap_or(0);
 
-    assert!(pass_style > 0, "expected pass_style; seen={seen:?}");
-    assert!(jump_lane > 0, "expected jump_passing_lane; seen={seen:?}");
-    assert!(low_man > 0, "expected low_man_assignment; seen={seen:?}");
-    assert!(xout > 0, "expected xout_rotation; seen={seen:?}");
-    assert!(crash > 0, "expected crash_offensive_glass; seen={seen:?}");
+    assert!(on_ball > 0, "expected OnBallDecision; seen={seen:?}");
+    assert!(off_ball > 0, "expected OffBallDecision; seen={seen:?}");
+    assert!(defensive > 0, "expected DefensiveDecision; seen={seen:?}");
+    assert!(defense_scheme > 0, "expected DefenseScheme; seen={seen:?}");
     assert!(inbound > 0, "expected inbound_release; seen={seen:?}");
 
-    // Verify geometric pre-filtering and event gating prevent per-tick call explosion
+    // Verify cadence/event gating prevents per-tick call explosion on macro/restart decisions.
     assert!(
-        jump_lane < 400,
-        "jump_passing_lane should be geometrically pre-filtered (got {jump_lane}); seen={seen:?}"
+        defense_scheme < 200,
+        "DefenseScheme should be possession/cadence gated (got {defense_scheme}); seen={seen:?}"
     );
     assert!(
-        low_man < 500,
-        "low_man_assignment should be event/cadence gated (got {low_man}); seen={seen:?}"
+        inbound < 200,
+        "inbound_release should be restart-event gated (got {inbound}); seen={seen:?}"
     );
 }

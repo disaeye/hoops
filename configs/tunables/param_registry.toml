@@ -1,0 +1,1304 @@
+# Hoops 117-Parameter Authoritative Governance Registry (M5)
+# 1-to-1 with configs/tunables/default_v1.toml (117 keys / 173 scalars).
+#
+# Class taxonomy:
+#   Meta - Wire/schema metadata (not a simulation parameter)
+#   A    - Physical & physiological laws / invariants (tunable_in_g3 = false)
+#   B    - Calibratable domain priors / probabilistic resolution & referee models
+#   C    - Coach / rotation / game-management policy thresholds
+#   D    - Legacy heuristics / non-physical outcome proxies (active_sunset <= 12, only decrease)
+
+registry_schema_version = 1
+max_active_class_d = 12
+
+[[param]]
+key = "tunables_schema_version"
+class = "Meta"
+status = "active"
+owner = "crates/hoops-spec/src/tunables.rs::EngineTunables"
+unit = "version"
+bounds = [1.0, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止用于任何物理、规则或决策分支，仅限 Wire 编解码与配置加载器校验版本"
+rationale = "Wire v2 协议版本标识，保持历史 v1/v2 归档向后兼容"
+
+[[param]]
+key = "max_offball_speed_min_max_m_s"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l1_physics/kinematics.rs::build_ccd_actors"
+unit = "m/s"
+bounds = [[3.0, 10.0], [4.0, 12.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中直接修改以拟合回合节奏或得分，应由球员属性与运动学约束决定"
+rationale = "无球跑动速度上下界（m/s），对应人体短跑生理极值"
+
+[[param]]
+key = "burst_drain_speed_trigger_u"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "ratio"
+bounds = [0.3, 0.98]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 统计调参旋钮，仅用于区分冲刺与常规跑动的生理阈值"
+rationale = "触发爆发体能消耗的归一化速度阈值"
+
+[[param]]
+key = "burst_drain_speed_offset_u"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "ratio"
+bounds = [0.2, 0.95]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 统计调参旋钮，需保持低于触发阈值以保证超额速度连续计耗"
+rationale = "爆发体能超额速度计算的基准偏移量"
+
+[[param]]
+key = "burst_drain_speed_coeff"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "1/tick"
+bounds = [0.1, 5.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于替代教练轮换策略，仅用于校准高强度冲刺下的短期体能负荷"
+rationale = "高速移动对爆发体能的消耗系数"
+
+[[param]]
+key = "burst_drain_contact_coeff"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "1/tick"
+bounds = [0.0, 5.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于替代身体对抗碰撞物理，仅校准对抗下的短期体能消耗"
+rationale = "身体对抗接触对爆发体能的额外消耗系数"
+
+[[param]]
+key = "burst_recovery_rate"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "1/tick"
+bounds = [0.1, 5.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止超过生理恢复合理区间导致无限冲刺"
+rationale = "低强度状态下每拍爆发体能恢复速率"
+
+[[param]]
+key = "stamina_factor_base"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "ratio"
+bounds = [0.5, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改以掩盖体能消耗曲线失真"
+rationale = "体能属性对负荷敏感度缩放的基准截距"
+
+[[param]]
+key = "stamina_factor_slope"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "ratio"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改以消除球员体能属性区分度"
+rationale = "体能属性对负荷敏感度的线性斜率"
+
+[[param]]
+key = "cum_stamina_base_drain_per_live_tick"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "pct/tick"
+bounds = [0.0, 0.05]
+tunable_in_g3 = true
+prohibited_usage = "禁止设为 0 以绕过全场疲劳与轮换机制"
+rationale = "活球每拍累计体能的基础自然消耗"
+
+[[param]]
+key = "cum_stamina_burst_load_coeff"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "pct/tick"
+bounds = [0.0, 0.05]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于替代爆发力物理边界"
+rationale = "爆发负荷折算为累计体能消耗的系数"
+
+[[param]]
+key = "bench_stamina_recovery_per_live_tick"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_stamina_live_tick"
+unit = "pct/tick"
+bounds = [0.0, 0.1]
+tunable_in_g3 = true
+prohibited_usage = "禁止过高设置导致主力短休即满血从而破坏轮换节奏"
+rationale = "替补席每活球拍的累计体能恢复速率"
+
+[[param]]
+key = "timeout_stamina_recovery"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::apply_deadtime_stamina_recovery"
+unit = "pct"
+bounds = [0.0, 20.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止作为胜负操控手段，仅反映暂停死球期间的体能回复"
+rationale = "单次暂停期间的体能恢复量"
+
+[[param]]
+key = "period_break_stamina_recovery"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::apply_deadtime_stamina_recovery"
+unit = "pct"
+bounds = [0.0, 30.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止超出真实节间休息恢复幅度"
+rationale = "节间休息期间的体能恢复量"
+
+[[param]]
+key = "halftime_stamina_recovery"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::apply_deadtime_stamina_recovery"
+unit = "pct"
+bounds = [0.0, 50.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止设为 100 抹平上半场全部负荷累积"
+rationale = "中场休息期间的体能恢复量"
+
+[[param]]
+key = "fatigue_penalty_threshold"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::compute_fatigue_penalty"
+unit = "pct"
+bounds = [30.0, 95.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改以人为提前或延后疲劳衰减拐点"
+rationale = "开始触发疲劳表现衰减的累计体能阈值"
+
+[[param]]
+key = "fatigue_penalty_exponent"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::compute_fatigue_penalty"
+unit = "exponent"
+bounds = [1.0, 3.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止设为非凸曲线 (<1.0) 破坏高疲劳递增加重规律"
+rationale = "疲劳衰减非线性幂指数"
+
+[[param]]
+key = "rhythm_logit_cap"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [0.0, 0.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 校准中调大以人为制造连中连铁；未来由球员认知/信心状态机制替代后下线"
+rationale = "手感节奏对投篮 logit 的硬截断上限（遗留启发式代理，计划日落）"
+
+[[param]]
+key = "timeout_momentum_decay_ratio"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/engine/l2_rules/rules_commit.rs::step_deadtime_timeout"
+unit = "ratio"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止用于拟合暂停后得分波动；随节奏代理一并日落"
+rationale = "暂停对球队/球员动量值的衰减比例（遗留启发式代理，计划日落）"
+
+[[param]]
+key = "help_reaction_delay_min_max_ds"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l1_physics/kinematics.rs::build_ccd_actors"
+unit = "ds"
+bounds = [[0.0, 5.0], [1.0, 8.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改以人为放水或加强协防，应由人类视觉反应延迟边界约束"
+rationale = "协防球员识别协防目标变化的最小/最大反应延迟（0.1s 拍）"
+
+[[param]]
+key = "injury_base_prob"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/rules_commit.rs::execute_stage7_dynamics"
+unit = "prob/tick"
+bounds = [0.0, 0.01]
+tunable_in_g3 = true
+prohibited_usage = "禁止调高以人为制造伤病剧情，仅按联盟赛季伤病率基准校准"
+rationale = "高负荷下每拍基础伤病触发概率"
+
+[[param]]
+key = "pace_tempo_scale"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "scale"
+bounds = [0.5, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；回合节奏必须由真实运动与决策节拍涌现"
+rationale = "生产 0 引用死参数（保留 default_v1.toml 历史 Wire v2 冻结值 1.325）"
+frozen_value = 1.325
+
+[[param]]
+key = "transition_push_scale"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "scale"
+bounds = [0.5, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；推进强度由 TeamTactics::transition_push 驱动"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "shot_zone_bias_3"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [[-1.0, 2.0], [-1.5, 1.5], [-1.5, 1.0]]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于掩盖明显空间或干扰物理缺陷，仅作篮下/中投/三分三区先验截距校准"
+rationale = "三投篮分区（篮下/中距离/三分）的基础命中 logit 偏置"
+
+[[param]]
+key = "shot_alpha_zone"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [0.0, 1.5]
+tunable_in_g3 = true
+prohibited_usage = "禁止设为 0 抹平球员分区投射能力差异"
+rationale = "球员分区投篮属性对命中 logit 的权重"
+
+[[param]]
+key = "shot_alpha_style"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [0.0, 1.5]
+tunable_in_g3 = true
+prohibited_usage = "禁止设为 0 抹平接球投篮与运球急停的风格区分"
+rationale = "投篮方式（接球投/持球投/上篮等）匹配属性权重"
+
+[[param]]
+key = "shot_alpha_range"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [0.0, 1.5]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于替代物理三分线距离计算，仅控制超远距离衰减斜率"
+rationale = "投篮距离超出舒适射程时的命中率衰减权重"
+
+[[param]]
+key = "shot_alpha_contest"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [0.2, 3.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止调低至接近 0 导致空位与重干扰无区分"
+rationale = "防守几何干扰强度 c_geom 对命中 logit 的负向权重"
+
+[[param]]
+key = "shot_contest_attr_relief"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "ratio"
+bounds = [0.0, 0.8]
+tunable_in_g3 = true
+prohibited_usage = "禁止超过 0.8 导致高属性球员无视防守干扰"
+rationale = "强投/抗干扰属性对防守干扰惩罚的缓解比例"
+
+[[param]]
+key = "shot_alpha_fatigue"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [0.0, 1.5]
+tunable_in_g3 = true
+prohibited_usage = "禁止设为 0 导致体能枯竭不影响投篮命中"
+rationale = "疲劳惩罚值对投篮命中 logit 的负向权重"
+
+[[param]]
+key = "shot_alpha_rhythm"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "logit"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 校准中放大；与 rhythm_logit_cap 耦合，待认知信心状态替换后日落"
+rationale = "手感节奏值对投篮 logit 的加权系数（遗留启发式代理，计划日落）"
+
+[[param]]
+key = "bank_make_max_prob"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::sample_intended_shot_outcome"
+unit = "prob"
+bounds = [0.0, 0.8]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；未来由 3D shot_kinematics 篮板碰撞几何自然涌现"
+rationale = "打板命中条件概率上限（统计结果代理，计划日落）"
+
+[[param]]
+key = "swish_base"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob"
+bounds = [0.1, 0.95]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；未来由 3D 进筐入射角与散布物理替代"
+rationale = "空心命中基础概率（统计结果代理，计划日落）"
+
+[[param]]
+key = "swish_contest_slope"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob/unit"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；未来由干扰导致的出手散布替代"
+rationale = "防守干扰对空心命中概率的线性压低斜率（统计结果代理，计划日落）"
+
+[[param]]
+key = "swish_zone_attr_coeff"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob/unit"
+bounds = [0.0, 0.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；未来由射手出手精度散布模型替代"
+rationale = "分区投射属性对空心概率的加成系数（统计结果代理，计划日落）"
+
+[[param]]
+key = "swish_prob_min_max"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob"
+bounds = [[0.0, 0.5], [0.5, 1.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；随 swish_base 等统计代理一并日落"
+rationale = "空心命中概率截断上下界（统计结果代理，计划日落）"
+
+[[param]]
+key = "airball_base"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob"
+bounds = [0.0, 0.05]
+tunable_in_g3 = true
+prohibited_usage = "禁止调高制造非真实三不沾频率"
+rationale = "打铁时发生三不沾的基础概率"
+
+[[param]]
+key = "airball_contest_coeff"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob/unit"
+bounds = [0.0, 0.3]
+tunable_in_g3 = true
+prohibited_usage = "禁止替代干扰对命中率的主模型，仅刻画重干扰下的脱靶尾部风险"
+rationale = "防守干扰对三不沾概率的增量系数"
+
+[[param]]
+key = "airball_range_coeff"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob/unit"
+bounds = [0.0, 0.2]
+tunable_in_g3 = true
+prohibited_usage = "禁止替代射程衰减主模型，仅刻画超远投篮尾部脱靶风险"
+rationale = "超远射程对三不沾概率的增量系数"
+
+[[param]]
+key = "airball_attr_relief_coeff"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob/unit"
+bounds = [0.0, 0.05]
+tunable_in_g3 = true
+prohibited_usage = "禁止使高属性球员三不沾概率低于下界约束"
+rationale = "投篮属性对三不沾概率的缓解系数"
+
+[[param]]
+key = "airball_prob_min_max"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_shot_probabilities"
+unit = "prob"
+bounds = [[0.0, 0.05], [0.05, 0.5]]
+tunable_in_g3 = true
+prohibited_usage = "禁止将下界设为负值或上界超过合理脱靶尾部"
+rationale = "三不沾条件概率截断上下界"
+
+[[param]]
+key = "backboard_only_miss_max_prob"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::sample_intended_shot_outcome"
+unit = "prob"
+bounds = [0.0, 0.3]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；未来由 3D 投篮轨迹与篮板碰撞物理替代"
+rationale = "仅擦板不碰筐打铁的概率上限（统计结果代理，计划日落）"
+
+[[param]]
+key = "bank_miss_max_prob"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::sample_intended_shot_outcome"
+unit = "prob"
+bounds = [0.0, 0.6]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；未来由 3D 投篮轨迹与篮筐/篮板弹射物理替代"
+rationale = "打板打铁的条件概率上限（统计结果代理，计划日落）"
+
+[[param]]
+key = "rebound_sigma_m"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_rebound_weight"
+unit = "m"
+bounds = [0.5, 5.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止调大至覆盖半场而抹平卡位与落点空间优势"
+rationale = "篮板争抢空间高斯核标准差（m）"
+
+[[param]]
+key = "boxout_disadvantage_factor"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_rebound_weight"
+unit = "ratio"
+bounds = [0.02, 0.8]
+tunable_in_g3 = true
+prohibited_usage = "禁止设为 1.0 导致卡位机制完全失效"
+rationale = "被对手成功卡位时的篮板权重折损因子"
+
+[[param]]
+key = "rebound_attr_weights"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_rebound_weight"
+unit = "weight"
+bounds = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
+tunable_in_g3 = true
+prohibited_usage = "禁止出现负权重；四维权重对应身高触及/篮板属性/弹跳力量/拼抢积极性"
+rationale = "篮板争抢四项能力因子的线性组合权重"
+
+[[param]]
+key = "rebound_fatigue_penalty_coeff"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_rebound_weight"
+unit = "ratio"
+bounds = [0.0, 0.9]
+tunable_in_g3 = true
+prohibited_usage = "禁止设为 >=1.0 导致疲劳球员篮板权重归零或变负"
+rationale = "疲劳惩罚对篮板争抢权重的衰减系数"
+
+[[param]]
+key = "rebound_tip_continue_prob"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/engine/l2_rules/rebound.rs::step_rebound_scramble"
+unit = "prob"
+bounds = [0.0, 0.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 中调高制造无限点板循环；未来由物理点板冲量与二次落点替代"
+rationale = "篮板混战中继续点拨球而非直接抓下的概率（启发式代理，计划日落）"
+
+[[param]]
+key = "shooting_foul_contact_base"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/contact_adjudication.rs::evaluate_live_contact_fouls"
+unit = "prob"
+bounds = [0.01, 0.5]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于脱离物理接触凭空造犯规，仅在真实投篮对抗接触后校准吹罚率"
+rationale = "投篮身体接触触发投篮犯规的基础概率"
+
+[[param]]
+key = "reach_foul_contact_base"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::RefereeTunables"
+unit = "prob"
+bounds = [0.0, 0.3]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；切球犯规已由 steal 结算统一处理"
+rationale = "生产 0 引用死参数（保留 default_v1.toml 历史 Wire v2 冻结值 0.074）"
+frozen_value = 0.074
+
+[[param]]
+key = "charge_block_contact_scale"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/contact_adjudication.rs::evaluate_live_contact_fouls"
+unit = "scale"
+bounds = [0.01, 0.6]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于替代合法防守站位判定，仅校准高冲量碰撞的带球撞人/阻挡触发尺度"
+rationale = "突破身体碰撞触发撞人/阻挡犯规的尺度系数"
+
+[[param]]
+key = "pass_speed_min_max"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::PhysicsTunables"
+unit = "m/s"
+bounds = [[5.0, 20.0], [10.0, 30.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；传球飞行速度现由 pass_flight 物理求解器决定"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "pass_intercept_cone_rad"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/pass_flight.rs::evaluate_pass_corridor_interference"
+unit = "rad"
+bounds = [0.05, 0.8]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改以拟合抢断数，属于传球通道几何截断角"
+rationale = "防守者拦截传球通道的几何扇区半角（弧度）"
+
+[[param]]
+key = "steal_hazard_base"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_live_onball_steal_and_foul_prob"
+unit = "prob/tick"
+bounds = [0.0, 0.1]
+tunable_in_g3 = true
+prohibited_usage = "禁止脱离臂展与位置几何单独放大，仅校准持球/传球断球基础风险率"
+rationale = "近身抢断与传球拦截的基础风险率"
+
+[[param]]
+key = "gathered_steal_hazard_mult"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_live_onball_steal_and_foul_prob"
+unit = "mult"
+bounds = [0.5, 4.0]
+tunable_in_g3 = true
+prohibited_usage = "禁止低于 1.0 破坏死球/合球状态更易被夹击切球的篮球常识"
+rationale = "合球停运状态下被抢断风险的倍率放大因子"
+
+[[param]]
+key = "hustle_loose_ball_scale"
+class = "D"
+status = "active_sunset"
+owner = "crates/hoops-core/src/resolve/mod.rs::compute_rebound_weight"
+unit = "scale"
+bounds = [0.0, 3.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 调参目标；未来由真实地板球追逐与扑球运动学替代"
+rationale = "拼抢属性在篮板/地板球争抢中的额外缩放因子（启发式代理，计划日落）"
+
+[[param]]
+key = "decision_softmax_temp_base"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "temp"
+bounds = [0.01, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；决策探索温度已迁移至 PlayerHarness 认知模型"
+rationale = "生产 0 引用死参数（保留 default_v1.toml 历史 Wire v2 冻结值 0.092）"
+frozen_value = 0.092
+
+[[param]]
+key = "shot_release_duration_ds"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/shot_execution.rs::shot_windup_for"
+unit = "ds"
+bounds = [1.0, 10.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改以拟合盖帽率，对应跳投出手动作生物力学时长"
+rationale = "跳投标准出手前摇时长（0.1s 拍）"
+
+[[param]]
+key = "wp_avg_poss_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "ds"
+bounds = [60.0, 240.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改；仅残留于已绕过的 tactics/mod.rs 旧函数"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_first_poss_ev"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "pts"
+bounds = [0.5, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_first_poss_var"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "pts^2"
+bounds = [0.1, 5.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_pair_variance"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "pts^2"
+bounds = [0.5, 8.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_floor_var"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "pts^2"
+bounds = [0.01, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_alpha_first_03s_scale"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "scale"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_alpha_first_03s_max_abs_diff"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "pts"
+bounds = [0.0, 20.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_alpha_first_ramp_ds_and_floor"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "ds_ratio"
+bounds = [[1.0, 120.0], [0.0, 1.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_kill_var_ramp_ds_and_floor"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_v_wp"
+unit = "ds_ratio"
+bounds = [[10.0, 600.0], [0.0, 1.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 WP 估值主路径或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_v_wp，生产主路径不调用"
+
+[[param]]
+key = "wp_prune_delta"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "prob"
+bounds = [0.0, 0.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "wp_mode_max_game_clock_ds"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/shot_execution.rs::release_field_goal"
+unit = "ds"
+bounds = [0.0, 3600.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于联盟口径下的关键时刻时间窗口定义"
+rationale = "末节关键时刻（clutch）认定的剩余比赛时间上限（0.1s 拍，默认最后 2 分钟）"
+
+[[param]]
+key = "wp_mode_max_abs_score_diff"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/shot_execution.rs::release_field_goal"
+unit = "pts"
+bounds = [0.0, 25.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于关键时刻分差窗口定义"
+rationale = "末节关键时刻（clutch）认定的绝对分差上限（分）"
+
+[[param]]
+key = "wp_argmax_clock_threshold_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "ds"
+bounds = [0.0, 1200.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "hold_min_shot_clock_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_wp_hold"
+unit = "ds"
+bounds = [0.0, 100.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧持球评估函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_wp_hold，生产主路径不调用"
+
+[[param]]
+key = "hold_eval_horizon_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_wp_hold"
+unit = "ds"
+bounds = [1.0, 100.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧持球评估函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_wp_hold，生产主路径不调用"
+
+[[param]]
+key = "hold_reeval_interval_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "ds"
+bounds = [1.0, 50.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；异步决策节拍由 PlayerDecisionClock 管理"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_halfcourt_base"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_hold"
+unit = "pts"
+bounds = [0.5, 1.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 EPV 估值函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::epv_hold，生产主路径不调用"
+
+[[param]]
+key = "epv_hold_clock_params"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_hold"
+unit = "ds_ratio"
+bounds = [[1.0, 100.0], [20.0, 240.0], [0.0, 1.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 EPV 估值函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::epv_hold，生产主路径不调用"
+
+[[param]]
+key = "epv_gamma_extra"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_pass"
+unit = "ratio"
+bounds = [0.5, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧传球 EPV 折扣或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::epv_pass（保留 default_v1.toml 历史冻结值 0.905）"
+frozen_value = 0.905
+
+[[param]]
+key = "epv_extra_pass_min_rem_shot_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_pass"
+unit = "ds"
+bounds = [0.0, 100.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧传球 EPV 估值或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::epv_pass，生产主路径不调用"
+
+[[param]]
+key = "epv_pivot_delay_cost"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "pts"
+bounds = [0.0, 0.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_play_base_scale"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "scale"
+bounds = [0.0, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_play_decay_min"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "ratio"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_role_fit_beta"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "pts"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_tendency_bias_cap"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "pts"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_putback"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_shoot_with_inputs"
+unit = "pts"
+bounds = [0.5, 2.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 EPV 估值或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::epv_ft 与 epv_shoot_with_inputs，生产主路径不调用"
+
+[[param]]
+key = "epv_opp_transition"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_drive_with_cached_best_pass"
+unit = "pts"
+bounds = [0.5, 2.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 EPV 估值或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs 旧 EPV 函数（保留 default_v1.toml 历史冻结值 1.75）"
+frozen_value = 1.75
+
+[[param]]
+key = "epv_opp_halfcourt"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_drive_with_cached_best_pass"
+unit = "pts"
+bounds = [0.5, 1.5]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧 EPV 估值或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::epv_drive_with_cached_best_pass，生产主路径不调用"
+
+[[param]]
+key = "drive_eval_horizon_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "ds"
+bounds = [1.0, 50.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "pivot_action_duration_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::PhysicsTunables"
+unit = "ds"
+bounds = [1.0, 20.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "follow_play_min_shot_clock_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::follow_play_late_penalty"
+unit = "ds"
+bounds = [0.0, 240.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧剧本尾段惩罚函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::follow_play_late_penalty，生产主路径不调用"
+
+[[param]]
+key = "epv_hold_horizon_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::epv_hold"
+unit = "ds"
+bounds = [1.0, 50.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧持球 EPV 估值或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::epv_hold，生产主路径不调用"
+
+[[param]]
+key = "epv_bad_shot_iq_penalty_scale"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "scale"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_urgent_shot_clock_ds"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "ds"
+bounds = [0.0, 120.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "epv_urgent_shot_bonus_max"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "pts"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "spacing_field_params"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::evaluate_spacing_potential_field"
+unit = "mixed"
+bounds = [[0.0, 2.0], [0.5, 8.0], [0.0, 3.0], [0.0, 2.0], [0.0, 2.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧势场函数或在调参中修改；无球空间决策已迁至 l3_cognition"
+rationale = "仅残留于已绕过的 tactics/mod.rs::evaluate_spacing_potential_field，生产主路径不调用"
+
+[[param]]
+key = "backdoor_cut_overplay_dist_m"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "m"
+bounds = [0.5, 5.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "help_alpha_strong"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::DecisionPrefs"
+unit = "ratio"
+bounds = [0.0, 1.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "d_pen_norm_speed_m_s"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::compute_help_triangle"
+unit = "m/s"
+bounds = [1.0, 12.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧协防三角函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::compute_help_triangle，生产主路径不调用"
+
+[[param]]
+key = "b_beat_params"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::compute_help_triangle"
+unit = "mixed"
+bounds = [[0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧协防三角函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::compute_help_triangle，生产主路径不调用"
+
+[[param]]
+key = "d_pen_weights"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::compute_help_triangle"
+unit = "weight"
+bounds = [[0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧协防三角函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::compute_help_triangle，生产主路径不调用"
+
+[[param]]
+key = "lambda_help_params"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-core/src/tactics/mod.rs::compute_help_triangle"
+unit = "mixed"
+bounds = [[0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 3.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止重新启用旧协防三角函数或在调参中修改"
+rationale = "仅残留于已绕过的 tactics/mod.rs::compute_help_triangle，生产主路径不调用"
+
+[[param]]
+key = "referee_base_error_rate"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/shot_execution.rs::borderline_three_call_error_probability"
+unit = "prob"
+bounds = [0.0, 0.25]
+tunable_in_g3 = true
+prohibited_usage = "禁止用于操控非边界明确违例，仅作边界踩线三分等模糊判罚的裁判误差率"
+rationale = "裁判在边界模糊判罚中的基础误判率"
+
+[[param]]
+key = "home_whistle_bias"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/shot_execution.rs::borderline_three_call_error_probability"
+unit = "prob"
+bounds = [-0.2, 0.2]
+tunable_in_g3 = true
+prohibited_usage = "禁止默认非零偏向主队，仅作为可选主客场环境先验参数"
+rationale = "边界模糊判罚偏向主队的概率偏移（默认 0.0 保持中性）"
+
+[[param]]
+key = "sym_perturbation_sigma"
+class = "D"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::RefereeTunables"
+unit = "sigma"
+bounds = [0.0, 0.1]
+tunable_in_g3 = false
+prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；对称性打破由确定性 Philox PRNG 处理"
+rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+
+[[param]]
+key = "rotation_p0_stint_lock_live_ticks"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/engine/l4_coach/rotation.rs::apply_substitution"
+unit = "ticks"
+bounds = [0.0, 3600.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止作为 G3 统计拟合参数，属于教练换人最小驻场防抖策略"
+rationale = "首发/换上球员的最小在场锁定活球拍数（防止高频抖动换人）"
+
+[[param]]
+key = "rotation_foul_trouble_nba_q1_h1_q3"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::plan_ai_substitutions"
+unit = "fouls"
+bounds = [[1.0, 6.0], [1.0, 6.0], [1.0, 6.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于 NBA 六犯规则下的教练犯规保护阈值"
+rationale = "NBA 规则下 Q1/半场/Q3 触发犯规麻烦换下的个人犯规数阈值"
+
+[[param]]
+key = "rotation_foul_trouble_fiba_q1_h1_q3"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::plan_ai_substitutions"
+unit = "fouls"
+bounds = [[1.0, 255.0], [1.0, 5.0], [1.0, 5.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于 FIBA 五犯规则下的教练犯规保护阈值（255 表示 Q1 不强制保护）"
+rationale = "FIBA 规则下 Q1/半场/Q3 触发犯规麻烦换下的个人犯规数阈值"
+
+[[param]]
+key = "rotation_foul_unlock_q4_clock_ds"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::plan_ai_substitutions"
+unit = "ds"
+bounds = [0.0, 7200.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于末节解除犯规保护的教练策略时间点"
+rationale = "第四节剩余时间低于该值时解除犯规麻烦换下限制（0.1s 拍）"
+
+[[param]]
+key = "rotation_sub_out_stamina"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::plan_ai_substitutions"
+unit = "pct"
+bounds = [20.0, 90.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止高于 rotation_sub_in_stamina 造成换人死循环"
+rationale = "常规轮换触发疲劳换下的累计体能阈值"
+
+[[param]]
+key = "rotation_sub_in_stamina"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::plan_ai_substitutions"
+unit = "pct"
+bounds = [40.0, 100.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止低于 rotation_sub_out_stamina 造成换人死循环"
+rationale = "替补休整后具备重新登场资格的累计体能阈值"
+
+[[param]]
+key = "garbage_time_abs_diff_and_clock_ds"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::plan_ai_substitutions"
+unit = "pts_ds"
+bounds = [[10.0, 50.0], [0.0, 7200.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于垃圾时间派上替补阵容的教练策略阈值"
+rationale = "垃圾时间判定阈值：[绝对分差, 第四节剩余时间 ds]"
+
+[[param]]
+key = "intentional_foul_deficit_min_max"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_clutch_coaching_flags"
+unit = "pts"
+bounds = [[1.0, 10.0], [2.0, 20.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于末节落后时战术犯规的教练策略区间"
+rationale = "触发落后方战术故意犯规的分差上下界（分）"
+
+[[param]]
+key = "intentional_foul_clock_margin_ds"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_clutch_coaching_flags"
+unit = "ds"
+bounds = [0.0, 300.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于战术犯规时间差安全裕度"
+rationale = "比赛时间与进攻时间差值触发战术犯规的裕度（0.1s 拍）"
+
+[[param]]
+key = "foul_up_three_max_clock_ds"
+class = "C"
+status = "active"
+owner = "crates/hoops-core/src/rotation/mod.rs::update_clutch_coaching_flags"
+unit = "ds"
+bounds = [0.0, 240.0]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改，属于领先三分时点球战术的时间窗口"
+rationale = "领先 3 分采用点球策略的最大剩余比赛时间（0.1s 拍）"
+
+[[param]]
+key = "locomotion_params"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l1_physics/physics.rs::from_tunables"
+unit = "mixed"
+bounds = [[0.1, 1.5], [0.1, 1.5], [0.1, 2.0], [0.1, 2.0], [0.1, 12.0], [0.0, 1.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改以拟合突破成功率；受 PhysicsTunables::is_safe 物理安全边界约束"
+rationale = "人体运动学各向异性参数：[横移速度比, 后退速度比, 横移加速度比, 后退加速度比, 朝向角速度 rad/s, 恢复期转向惩罚]"
+
+[[param]]
+key = "contact_params"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l1_physics/physics.rs::apply_physical_body_contact_mechanics"
+unit = "mixed"
+bounds = [[0.0, 10.0], [0.0, 0.75], [0.0, 3.141592653589793], [0.0, 1.0], [0.0, 20.0], [0.0, 2.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改；属于 10Hz 身体对抗接触力学与恢复期硬物理参数"
+rationale = "身体接触力学参数：[恢复拍数上限, 肩部展宽上限 m, 卡位扇区半角 rad, 背打锚定 inv_mass 比, 骑髋截断拍数, 每拍背打推力 m/s]"
+
+[[param]]
+key = "shot_windup_params"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l2_rules/shot_execution.rs::shot_windup_for"
+unit = "mixed"
+bounds = [[0.0, 20.0], [0.0, 20.0], [0.0, 20.0], [0.0, 3.5], [0.0, 20.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改；属于上篮/扣篮/假动作前摇时长与合球减速物理边界"
+rationale = "投篮前摇与合球动力学参数：[上篮前摇拍数, 扣篮前摇拍数, 假动作拍数, 防守起跳距离 m, 合球惯性减速度 m/s²]"
+
+[[param]]
+key = "ball_ground_params"
+class = "A"
+status = "active"
+owner = "crates/hoops-core/src/engine/l1_physics/physics.rs::advance_ball_with_floor"
+unit = "mixed"
+bounds = [[0.0, 1.0], [0.0, 1.0], [0.0, 20.0]]
+tunable_in_g3 = false
+prohibited_usage = "禁止在 G3 统计校准中修改；属于篮球与木地板碰撞恢复系数与滚动摩擦物理定律"
+rationale = "篮球地面动力学参数：[法向恢复系数, 切向保留比, 滚动减速度 m/s²]"

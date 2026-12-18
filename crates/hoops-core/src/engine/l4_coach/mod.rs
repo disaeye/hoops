@@ -4,4 +4,6 @@ pub(in crate::engine) mod coach_decisions;
 pub(in crate::engine) mod coach_intent;
 pub(in crate::engine) mod rotation;
 
-pub use coach_intent::{ATO_SELECTION_MAX_SHOT_CLOCK_DS, ato_window_is_open, select_offensive_play, select_pass_kind};
+pub use coach_intent::{
+    ato_window_is_open, select_offensive_play, select_pass_kind, ATO_SELECTION_MAX_SHOT_CLOCK_DS,
+};

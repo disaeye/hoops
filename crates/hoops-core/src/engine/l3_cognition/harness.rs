@@ -119,6 +119,76 @@ impl Default for BallBelief {
     }
 }
 
+impl BallBelief {
+    /// 传球飞行中的公开可观测水平球速（m/s）；非传球飞行时返回 `0.0`。
+    #[inline]
+    pub fn pass_flight_speed(&self) -> f64 {
+        if self.in_flight && !self.is_shot {
+            libm::hypot(self.vel_xy[0], self.vel_xy[1])
+        } else {
+            0.0
+        }
+    }
+
+    /// 基于公开物理位置与速度外推传球在 `horizon_s` 秒后的投影落点（不读取任何私有意图）。
+    #[inline]
+    pub fn projected_pass_xy(&self, horizon_s: f64) -> Option<[f64; 2]> {
+        if self.pass_flight_speed() > 1.5 {
+            Some([
+                self.pos_xy[0] + self.vel_xy[0] * horizon_s,
+                self.pos_xy[1] + self.vel_xy[1] * horizon_s,
+            ])
+        } else {
+            None
+        }
+    }
+
+    /// 纯由公开球体位置/速度射线与公开队友位置，推断传球飞行目标区域的进攻接球槽位与主动迎球点 `(slot, meet_xy)`。
+    pub fn estimate_pass_receiver_meet_point(
+        &self,
+        actors: &[BeliefSlot; 10],
+        off_idx: usize,
+    ) -> Option<(usize, [f64; 2])> {
+        let bspd = self.pass_flight_speed();
+        if bspd <= 1.5 {
+            return None;
+        }
+        let bux = self.vel_xy[0] / bspd;
+        let buy = self.vel_xy[1] / bspd;
+        let max_ray_len = (bspd * 1.15).max(3.5);
+        let mut best: Option<(usize, f64, [f64; 2])> = None;
+        for o_pos in 0..5 {
+            let o_slot = off_idx * 5 + o_pos;
+            if !actors[o_slot].active {
+                continue;
+            }
+            let oxy = actors[o_slot].pos_xy;
+            let dx = oxy[0] - self.pos_xy[0];
+            let dy = oxy[1] - self.pos_xy[1];
+            let along = dx * bux + dy * buy;
+            let perp = libm::fabs(dx * buy - dy * bux);
+            if along > 0.25 && along < max_ray_len && perp < 2.2 {
+                let score = perp * 2.5 + along * 0.12;
+                if best.is_none_or(|(_, bs, _)| score < bs) {
+                    // 若球距接球人超过 0.35s 飞行距离则主动沿射线前迎，否则稳站射线接球点避免跑过球
+                    let hold_dist = bspd * 0.35;
+                    let meet_along = if along > hold_dist {
+                        (along - 0.55).max(hold_dist)
+                    } else {
+                        along
+                    };
+                    let meet_xy = [
+                        self.pos_xy[0] + bux * meet_along,
+                        self.pos_xy[1] + buy * meet_along,
+                    ];
+                    best = Some((o_slot, score, meet_xy));
+                }
+            }
+        }
+        best.map(|(s, _, xy)| (s, xy))
+    }
+}
+
 /// 单个球员的局部世界信念（基于视野锥更新，视野外按速度外推并递增 `staleness_ticks`）。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WorldBelief {
@@ -126,8 +196,6 @@ pub struct WorldBelief {
     pub ball: BallBelief,
     pub last_update_tick: u32,
 }
-
-
 
 /// 轻量级跨回合 EMA 经验记忆（严格仅由公开可见的场上事件更新）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -470,7 +538,11 @@ impl PlayerHarness {
 // ============================================================================
 
 fn write_f32_le(v: f32, out: &mut Vec<u8>) {
-    let bits = if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+    let bits = if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    };
     out.extend_from_slice(&bits.to_le_bytes());
 }
 
@@ -727,10 +799,7 @@ pub(crate) fn read_plh1_tlv_opt(
 }
 
 /// 将 `[CoachIntent; 2]` 编码为 `COI1` TLV（确保检查点恢复时保留外部/回合 CoachIntent 覆盖）。
-pub(crate) fn write_coi1_tlv(
-    intents: &[crate::CoachIntent; 2],
-    out: &mut Vec<u8>,
-) {
+pub(crate) fn write_coi1_tlv(intents: &[crate::CoachIntent; 2], out: &mut Vec<u8>) {
     out.extend_from_slice(COACH_INTENT_TAG);
     let len_pos = out.len();
     0u32.write_canonical_le(out);
@@ -853,9 +922,15 @@ mod tests {
             .expect("present plh1");
         reader.ensure_eof().expect("eof");
         assert_eq!(decoded, harnesses);
-        assert_eq!(decoded[0].belief.actors[2].signal_cue, PublicCue::CallScreen as u8);
+        assert_eq!(
+            decoded[0].belief.actors[2].signal_cue,
+            PublicCue::CallScreen as u8
+        );
         assert_eq!(decoded[0].belief.actors[2].signal_target_slot, 4);
-        assert_eq!(decoded[5].belief.actors[1].signal_cue, PublicCue::SlipOrRoll as u8);
+        assert_eq!(
+            decoded[5].belief.actors[1].signal_cue,
+            PublicCue::SlipOrRoll as u8
+        );
         assert_eq!(decoded[5].belief.actors[1].signal_target_slot, 0xFF);
     }
 
@@ -933,7 +1008,8 @@ mod tests {
             let last = buf.len() - 1;
             buf[last] = bad_tag;
             let mut reader = CanonicalReader::new(&buf);
-            let err = read_coi1_tlv_opt(&mut reader).expect_err("invalid PlayConcept tag must fail");
+            let err =
+                read_coi1_tlv_opt(&mut reader).expect_err("invalid PlayConcept tag must fail");
             assert!(matches!(
                 err,
                 DecodeError::InvalidEnumValue {

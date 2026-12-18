@@ -193,13 +193,13 @@ impl SliceCheckpointV3 {
     }
 
     #[cfg(test)]
-#[allow(dead_code)]
+    #[allow(dead_code)]
     pub(super) fn hold_commitments_for_test(&self) -> [Option<super::HoldCommitment>; 2] {
         self.intent.hold_commitments
     }
 
     #[cfg(test)]
-#[allow(dead_code)]
+    #[allow(dead_code)]
     pub(super) fn persistent_hold_semantics_for_test(&self) -> bool {
         self.persistent_hold_semantics
     }
@@ -436,7 +436,7 @@ impl SliceCheckpointV3 {
     }
 
     #[cfg(test)]
-#[allow(dead_code)]
+    #[allow(dead_code)]
     pub(super) fn encode_legacy_v3(&self) -> Result<Vec<u8>, SliceCheckpointError> {
         self.validate()?;
         let core_bytes = self.core.try_to_canonical_le_bytes()?;

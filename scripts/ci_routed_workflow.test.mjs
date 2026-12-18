@@ -17,7 +17,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const workflow = readFileSync(path.join(__dirname, '../.github/workflows/ci.yml'), 'utf8');
 const checksHeader = workflow.indexOf('\n  checks:');
 const routeJob = workflow.slice(workflow.indexOf('\n  route:'), checksHeader);
-const checksJob = workflow.slice(checksHeader, workflow.indexOf('\n  required:'));
+const checksJob = workflow.slice(checksHeader, workflow.indexOf('\n  g3-report:'));
 const checksStrategy = checksJob.slice(0, checksJob.indexOf('    steps:'));
 const matrixFor = (gates) => ({ include: gates.map((gate) => ({ gate, name: GATE_NAMES[gate] })) });
 
@@ -40,14 +40,14 @@ test('every routed leg runs the same gate steps, evidence upload and caches', ()
   const steps = checksJob.slice(checksJob.indexOf('    steps:'));
   assert.equal((steps.match(/- uses: actions\/checkout@[0-9a-f]{40}[^\n]*# v/g) ?? []).length, 1);
   assert.match(steps, /Swatinem\/rust-cache@[0-9a-f]{40}[^\n]*# v/);
-  assert.match(steps, /actions\/setup-node@[0-9a-f]{40}[^\n]*# v[^\n]*\n\s+if: matrix\.gate != 'rust'/);
+  assert.match(steps, /actions\/setup-node@[0-9a-f]{40}[^\n]*# v[^\n]*\n\s+if: matrix\.gate != 'g0' && matrix\.gate != 'g1' && matrix\.gate != 'g2'/);
   assert.match(steps, /if: matrix\.gate == 'browser'/);
   assert.match(steps, /run: bash scripts\/check\.sh "\$HOOPS_CHECK"/);
   assert.match(steps, /actions\/upload-artifact@[0-9a-f]{40}[^\n]*# v[^\n]*\n\s+if: \$\{\{ !cancelled\(\) && \(matrix\.gate == 'browser' \|\| matrix\.gate == 'wasm'\) \}\}/);
   assert.match(steps, /path: target\/verify\/\$\{\{ matrix\.gate == 'browser' && 'viewer' \|\| 'wasm' \}\}\//);
 });
 
-test('shared scripts, the workflow and unknown paths retain all four gates; no test may self-exempt', () => {
+test('shared scripts, the workflow and unknown paths retain all six blocking gates; no test may self-exempt', () => {
   for (const file of [
     'scripts/ci_routes.mjs', 'scripts/ci_routes.test.mjs', 'scripts/ci_workflow.test.mjs', 'scripts/ci_routed_workflow.test.mjs',
     'scripts/check.sh', 'scripts/target_guard.sh', 'scripts/verify_docs.mjs', '.github/workflows/ci.yml', 'scripts/hoops-new-thing.mjs',
@@ -119,7 +119,7 @@ function scriptsReachedFrom(gate) {
   while (queue.length) {
     const file = queue.pop();
     // scripts/check.sh is the dispatcher every gate enters through (already routed to
-    // all four). Expanding it would pull the other gates' branches into this one.
+    // all gates). Expanding it would pull the other gates' branches into this one.
     if (file === path.join(ROOT, 'scripts/check.sh')) continue;
     for (const next of referencedScripts(file)) if (!reached.has(next)) { reached.add(next); queue.push(next); }
   }
@@ -155,8 +155,8 @@ function requiredResult(routeResult, gateResults, scheduled = ALL_GATES) {
 }
 
 test('a red gate, a failed route or a cancelled route can never produce a green required check', () => {
-  assert.equal(requiredResult('success', { lint: 'success', rust: 'success', wasm: 'success', browser: 'success' }), 'success');
-  assert.equal(requiredResult('success', { lint: 'success', rust: 'failure' }), 'failure');
+  assert.equal(requiredResult('success', { lint: 'success', g0: 'success', g1: 'success', g2: 'success', wasm: 'success', browser: 'success' }), 'success');
+  assert.equal(requiredResult('success', { lint: 'success', g0: 'success', g1: 'failure' }), 'failure');
   assert.equal(requiredResult('success', { lint: 'success', browser: 'cancelled' }), 'failure');
   assert.equal(requiredResult('failure', {}), 'failure', 'routing failure skips checks');
   assert.equal(requiredResult('cancelled', {}), 'failure');
@@ -171,9 +171,9 @@ test('a reduced matrix is green only when every routed gate ran and passed', () 
   assert.equal(requiredResult('success', { lint: 'success' }, docsOnly), 'success');
   assert.equal(requiredResult('success', { lint: 'failure' }, docsOnly), 'failure');
   assert.equal(requiredResult('success', {}, docsOnly), 'failure');
-  // A push or merge-group run never reduces, so its green required check means all four ran.
+  // A push or merge-group run never reduces, so its green required check means all six ran.
   const full = routeGates(['docs/TESTING.md'], { event: 'merge_group' });
-  assert.equal(full.length, 4);
+  assert.equal(full.length, 6);
 });
 
 test('the route step script runs every gate for the merge queue and a base without a router, and routes a real pull request', (t) => {
@@ -184,9 +184,9 @@ test('the route step script runs every gate for the merge queue and a base witho
   execFileSync('git', ['init', '-q', dir]);
   const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
   const commit = () => git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'test');
-  const run = (event, base, output) => spawnSync('bash', ['-c', script], {
+  const run = (event, base, output) => spawnSync('bash', ['--noprofile', '--norc', '-c', script], {
     cwd: dir, stdio: 'pipe',
-    env: { ...process.env, GITHUB_EVENT_NAME: event, BASE_SHA: base, GITHUB_OUTPUT: output, RUNNER_TEMP: temp },
+    env: { ...process.env, BASH_ENV: '', GITHUB_EVENT_NAME: event, BASE_SHA: base, GITHUB_OUTPUT: output, RUNNER_TEMP: temp },
   });
   let sequence = 0;
   const routed = (event, base) => {
@@ -210,7 +210,13 @@ test('the route step script runs every gate for the merge queue and a base witho
   git('add', '.');
   commit();
   assert.equal(routed('pull_request', 'HEAD~1'), `matrix=${JSON.stringify(matrixFor(['lint']))}`);
-  // ... while a Rust change in the same shape of pull request still runs all four.
+  // ... a tunables change routes to lint/g0/g1/g2/wasm ...
+  mkdirSync(path.join(dir, 'configs/tunables'), { recursive: true });
+  writeFileSync(path.join(dir, 'configs/tunables/param_registry.toml'), '# tunable');
+  git('add', '.');
+  commit();
+  assert.equal(routed('pull_request', 'HEAD~1'), `matrix=${JSON.stringify(matrixFor(['lint', 'g0', 'g1', 'g2', 'wasm']))}`);
+  // ... while a Rust change in the same shape of pull request still runs all six.
   mkdirSync(path.join(dir, 'crates/hoops-core/src'), { recursive: true });
   writeFileSync(path.join(dir, 'crates/hoops-core/src/lib.rs'), '// rust');
   git('add', '.');

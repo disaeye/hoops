@@ -63,7 +63,11 @@ impl SimulationEngine {
         }
     }
 
-    pub(in crate::engine) fn shot_assist_quality(&self, off_idx: usize, catch_and_shoot: bool) -> f64 {
+    pub(in crate::engine) fn shot_assist_quality(
+        &self,
+        off_idx: usize,
+        catch_and_shoot: bool,
+    ) -> f64 {
         if !catch_and_shoot
             || self
                 .state
@@ -723,7 +727,12 @@ pub(in crate::engine) fn shot_action_for(form: ShotForm) -> PlayerActionState {
     }
 }
 
-pub(in crate::engine) fn shot_contest_3d(delta: (f64, f64), release_z: f64, hand_z: f64, facing: f64) -> f64 {
+pub(in crate::engine) fn shot_contest_3d(
+    delta: (f64, f64),
+    release_z: f64,
+    hand_z: f64,
+    facing: f64,
+) -> f64 {
     let horizontal = libm::hypot(delta.0, delta.1);
     let distance = libm::hypot(horizontal, (release_z + BALL_RADIUS_M - hand_z).max(0.0));
     let alignment = if horizontal > 1.0e-6 {
@@ -954,7 +963,10 @@ impl SimulationEngine {
         ox: f64,
         oy: f64,
     ) -> Result<bool, RngBudgetExceeded> {
-        if !matches!(self.state.ball.ball_state, BallState::Held | BallState::Dribble) {
+        if !matches!(
+            self.state.ball.ball_state,
+            BallState::Held | BallState::Dribble
+        ) {
             return Ok(false);
         }
         if self.state.ball.pending_release.is_some() {
@@ -993,7 +1005,8 @@ impl SimulationEngine {
                 close_defs = close_defs.saturating_add(1);
             }
             let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
-            let reach_m = (1.10 + 0.30 * (d_snap.physical.wingspan_cm - 195.0) / 35.0).clamp(1.00, 1.45);
+            let reach_m =
+                (1.10 + 0.30 * (d_snap.physical.wingspan_cm - 195.0) / 35.0).clamp(1.00, 1.45);
             if d > reach_m {
                 continue;
             }
@@ -1019,7 +1032,11 @@ impl SimulationEngine {
 
         let h_snap = &self.teams[off_idx].players[usize::from(owner_r) % 15];
         let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
-        let caution = f64::from(self.player_harnesses[usize::from(d_slot)].memory.foul_trouble_caution);
+        let caution = f64::from(
+            self.player_harnesses[usize::from(d_slot)]
+                .memory
+                .foul_trouble_caution,
+        );
         let (p_steal, p_foul) = crate::resolve::compute_live_onball_steal_and_foul_prob(
             h_snap,
             d_snap,

@@ -255,15 +255,13 @@ pub fn compute_ball_screen_geometry(
     let perp_dist = libm::fabs(ds_x * p_uy - ds_y * p_ux);
 
     let perp_score = (1.0 - (perp_dist - 0.38).max(0.0) / 0.95).clamp(0.0, 1.0);
-    let along_pen =
-        ((0.10 - proj_t).max(0.0) / 0.35) + ((proj_t - 0.92).max(0.0) / 0.35);
+    let along_pen = ((0.10 - proj_t).max(0.0) / 0.35) + ((proj_t - 0.92).max(0.0) / 0.35);
     let along_score = (1.0 - along_pen).clamp(0.0, 1.0);
     let pos_seal = perp_score * along_score;
 
     // Facing width factor: presenting broad chest/shoulders perpendicular to pursuit line.
-    let face_dot = libm::fabs(
-        libm::cos(screener_facing_rad) * p_ux + libm::sin(screener_facing_rad) * p_uy,
-    );
+    let face_dot =
+        libm::fabs(libm::cos(screener_facing_rad) * p_ux + libm::sin(screener_facing_rad) * p_uy);
     let face_factor = 0.55 + 0.45 * face_dot;
     let angle_quality = (pos_seal * (0.65 + 0.35 * face_factor)).clamp(0.0, 1.0);
 
@@ -422,7 +420,11 @@ pub fn observe_pnr_coverage_public(
         );
     }
 
-    (ObservedPnrCoverage::None, roller_adv_m, switch_mismatch_score)
+    (
+        ObservedPnrCoverage::None,
+        roller_adv_m,
+        switch_mismatch_score,
+    )
 }
 
 /// Evaluates the full 2v2 PnR read for the ball handler (pure, deterministic, zero-alloc).
@@ -756,6 +758,9 @@ mod tests {
         let (cov_s, _, mm) =
             observe_pnr_coverage_public(&handler, &screener, &switch_defs, rim, 1.0);
         assert_eq!(cov_s, ObservedPnrCoverage::Switch);
-        assert!(mm > 0.4, "small-vs-big mismatch should be positive, got {mm}");
+        assert!(
+            mm > 0.4,
+            "small-vs-big mismatch should be positive, got {mm}"
+        );
     }
 }

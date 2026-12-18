@@ -8,9 +8,11 @@ use serde::Deserialize;
 use crate::compiler::{
     compile_defense, compile_playbook, compile_playbook_graph, compile_team,
     compile_team_defense_strategy, validate_badges, validate_ruleset, validate_tunables,
+    validate_tunables_with_registry,
 };
 use crate::error::ConfigError;
 use crate::hasher::{compute_config_hashes, ConfigHashInputs};
+use crate::registry::ParamRegistryFile;
 
 #[derive(Debug, Deserialize)]
 pub struct BadgesFile {
@@ -373,6 +375,11 @@ impl ConfigBundle {
         // Revision 1 tunables carry no physics parameter arrays; upgrade so the
         // canonical payload and the engine always use the current revision.
         tunables.upgrade_wire_version();
+        let registry_path = root.join("tunables/param_registry.toml");
+        if registry_path.exists() {
+            let registry: ParamRegistryFile = read_toml(&registry_path)?;
+            validate_tunables_with_registry(&tunables, &registry)?;
+        }
 
         let badges_file: BadgesFile = read_toml(&root.join("badges/default.toml"))?;
         let badge_map = validate_badges(&badges_file.badges)?;

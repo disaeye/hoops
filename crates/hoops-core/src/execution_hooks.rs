@@ -1189,7 +1189,7 @@ impl MatchPolicies {
             .expect("binding was checked on insertion")
     }
 
-#[allow(dead_code)]
+    #[allow(dead_code)]
     pub(crate) fn at_actor<P: DecisionPoint>(
         &self,
         side: TeamSide,
