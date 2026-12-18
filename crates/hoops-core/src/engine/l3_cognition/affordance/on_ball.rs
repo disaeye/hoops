@@ -350,6 +350,22 @@ impl SimulationEngine {
             } else {
                 0.0_f32
             };
+        // M10-A: 2-for-1 节末加速窗口（非末节领先时，28..38s 且进攻时间充裕）与末节领先控时（<24s 且领先 >=3 分）
+        let off_score = self.state.team_states[ctx.off_idx].score_on_court;
+        let def_score = self.state.team_states[ctx.def_idx].score_on_court;
+        let two_for_one_window = (280..=380).contains(&self.state.game_clock_ds)
+            && ctx.sc_ds >= 140
+            && (self.state.quarter < 4 || off_score <= def_score);
+        let leading_bleed_clock = self.state.quarter >= 4
+            && self.state.game_clock_ds <= 240
+            && off_score >= def_score.saturating_add(3)
+            && ctx.sc_ds > 70;
+        let game_clock_shoot_ev = if two_for_one_window { 0.09_f32 } else { 0.0 };
+        let game_clock_shoot_risk = if leading_bleed_clock && !open_rim_layup {
+            0.14_f32
+        } else {
+            0.0
+        };
         let shoot_risk = eval.p_blk_tov * 1.15
             + contest * if is_rim_finish { 0.14 } else { 0.24 }
             + wall_contested_shoot_cost
@@ -357,6 +373,7 @@ impl SimulationEngine {
             + clock_option_cost
             + role_shoot_risk
             + heavy_contest_three_pen
+            + game_clock_shoot_risk
             + if ctx.dist_rim > self.geom.three_arc_radius_m + 1.10 {
                 0.24
             } else {
@@ -370,6 +387,7 @@ impl SimulationEngine {
                 + role_shoot_ev
                 + under_adapt
                 + rhythm
+                + game_clock_shoot_ev
                 + ctx.urgency * 0.65
                 + if ctx.sc_ds <= 35 { 0.20 } else { 0.0 },
             spacing_value: 0.0,
@@ -394,20 +412,24 @@ impl SimulationEngine {
         let coach = &self.coach_intents[ctx.off_idx];
         let snap = &self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15];
 
-        let def_speed = if ctx.corridor.nearest_def_slot != 0xFF {
+        let (def_speed, def_lat) = if ctx.corridor.nearest_def_slot != 0xFF {
             let dr = self.state.team_states[ctx.def_idx].active_lineup_slots
                 [usize::from(ctx.corridor.nearest_def_slot) % 5];
             if dr != ROSTER_IDX_NONE {
-                f32::from(
-                    self.teams[ctx.def_idx].players[usize::from(dr) % 15].attributes
-                        [AttrIdx::TopSpeed],
-                ) / 99.0
+                let d_attrs = &self.teams[ctx.def_idx].players[usize::from(dr) % 15].attributes;
+                (
+                    f32::from(d_attrs[AttrIdx::TopSpeed]) / 99.0,
+                    f32::from(d_attrs[AttrIdx::LateralAgility]) / 99.0,
+                )
             } else {
-                0.75
+                (0.75, 0.75)
             }
         } else {
-            0.70
+            (0.70, 0.70)
         };
+        let my_lat = f32::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
+        let mobility_mismatch =
+            ((0.5 * (ctx.speed_attr + my_lat)) - (0.5 * (def_speed + def_lat))).clamp(-0.35, 0.35);
         let to_rim_x = ctx.rim_xy.0 - ctx.my_xy[0];
         let to_rim_y = ctx.rim_xy.1 - ctx.my_xy[1];
         let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.1);
@@ -518,16 +540,36 @@ impl SimulationEngine {
             - f32::from(ctx.corridor.paint_rim_protectors).min(2.0) * 0.12
             - f32::from(path_blockers).min(2.0) * 0.11)
             .clamp(0.14, 0.76);
+        let opp_in_bonus = crate::rules::is_team_in_bonus(
+            &self.state.team_states[ctx.def_idx],
+            self.state.quarter,
+            self.state.game_clock_ds,
+            &self.ruleset.fouls,
+            1,
+        );
         let p_foul = (0.09
             + f32::from(ctx.corridor.paint_rim_protectors).min(2.0) * 0.04
             + ctx.closeout_blowby * 0.06
             + ctx.draw_foul_attr * 0.05
+            + if opp_in_bonus { 0.035 } else { 0.0 }
             + (ctx.strength_attr - 0.65).max(0.0) * 0.04)
-            .clamp(0.06, 0.24);
+            .clamp(0.06, 0.28);
+        let bonus_attack_ev = if opp_in_bonus && !ctx.my_in_backcourt {
+            0.045 * (0.55 + ctx.draw_foul_attr * 0.45) * ctx.ft_pct
+        } else {
+            0.0
+        };
+        let speed_mismatch_hunt_ev = if !ctx.my_in_backcourt && ctx.dist_rim >= 4.0 && mobility_mismatch > 0.18 {
+            (mobility_mismatch - 0.18).clamp(0.0, 0.22) * 0.45
+        } else {
+            0.0
+        };
         let drive_tendency_bias = (snap.tendencies.drive_vs_pullup as f32 - 0.50) * 0.22;
         let finish_and_ft_ev = dist_factor
             * ((1.0 - p_foul) * p_finish_make * 2.0 + p_foul * 2.0 * ctx.ft_pct)
-            + drive_tendency_bias;
+            + drive_tendency_bias
+            + bonus_attack_ev
+            + speed_mismatch_hunt_ev;
         // 仅在突入中近距且外线有拉开射手时计入真实突分延续期权价值，以及掩护/后场8秒推进价值
         let kickout_creation_ev =
             if spaced_shooters >= 1 && ctx.dist_rim < 5.5 && ctx.corridor.paint_rim_protectors >= 1
@@ -562,7 +604,7 @@ impl SimulationEngine {
         let contain_pen = if frontcourt_contain {
             let d_fac = ((2.70 - ctx.corridor.nearest_def_d) / 1.85).clamp(0.25, 1.0) as f32;
             let align_fac = ((1.15 - lateral) / 1.15).clamp(0.15, 1.0) as f32;
-            let iso_relief = (speed_adv.max(0.0) * 0.22).min(0.08);
+            let iso_relief = (speed_adv.max(0.0) * 0.22 + (mobility_mismatch - 0.12).max(0.0) * 0.40).min(0.16);
             (d_fac * align_fac * 0.44 - iso_relief).max(0.0)
         } else {
             0.0
@@ -927,6 +969,48 @@ impl SimulationEngine {
                 }
                 _ => 0.0,
             };
+            // M10-B: 双向错位喂球——发现低位大个子背打/卡位小个子时，优先送出高价值喂球
+            let mut post_mismatch_entry_bonus = 0.0_f32;
+            if !ctx.my_in_backcourt
+                && t_dist_rim < 4.6
+                && min_lane_def > 0.85
+                && tr != ROSTER_IDX_NONE
+            {
+                let mut nearest_d_slot_t = 0xFFu8;
+                let mut nearest_d_dist_t = f64::MAX;
+                for d_pos in 0..5 {
+                    let d_slot = ctx.def_idx * 5 + d_pos;
+                    if !belief.actors[d_slot].active {
+                        continue;
+                    }
+                    let dd = libm::hypot(
+                        belief.actors[d_slot].pos_xy[0] - lead_xy[0],
+                        belief.actors[d_slot].pos_xy[1] - lead_xy[1],
+                    );
+                    if dd < nearest_d_dist_t {
+                        nearest_d_dist_t = dd;
+                        nearest_d_slot_t = d_slot as u8;
+                    }
+                }
+                if nearest_d_slot_t != 0xFF && nearest_d_dist_t < 2.2 {
+                    let dr_t = self.state.team_states[ctx.def_idx].active_lineup_slots
+                        [usize::from(nearest_d_slot_t) % 5];
+                    if dr_t != ROSTER_IDX_NONE {
+                        let t_snap_m = &self.teams[ctx.off_idx].players[usize::from(tr) % 15];
+                        let d_snap_m = &self.teams[ctx.def_idx].players[usize::from(dr_t) % 15];
+                        let h_adv_t = ((t_snap_m.physical.height_cm as f32
+                            - d_snap_m.physical.height_cm as f32)
+                            / 18.0)
+                            .clamp(-0.3, 0.5);
+                        let s_adv_t = (f32::from(t_snap_m.attributes[AttrIdx::Strength]) / 99.0
+                            - f32::from(d_snap_m.attributes[AttrIdx::Strength]) / 99.0)
+                            .clamp(-0.3, 0.4);
+                        if h_adv_t + s_adv_t > 0.24 {
+                            post_mismatch_entry_bonus = 0.16_f32;
+                        }
+                    }
+                }
+            }
             // 底角陷阱安全出球奖励：持球人被逼底角时优先出球给非同底角的接应队友
             let corner_outlet_bonus = if !ctx.my_in_backcourt
                 && is_in_corner_trap(&self.geom, ctx.my_xy)
@@ -945,6 +1029,7 @@ impl SimulationEngine {
                 + reversal_adv_bonus
                 + role_pass_bonus
                 + corner_outlet_bonus
+                + post_mismatch_entry_bonus
                 + mem.double_team_freq_ema * 0.06;
             let staleness_pen = (f32::from(ts.staleness_ticks) * 0.03).min(0.30);
             let cand = Affordance {
@@ -1153,10 +1238,18 @@ impl SimulationEngine {
         let coach = &self.coach_intents[ctx.off_idx];
 
         let init_r = (self.geom.three_arc_radius_m + 0.65).clamp(7.2, 8.4);
-        let advancing_to_init_zone = !ctx.is_gathered
-            && !ctx.my_in_backcourt
-            && ctx.dist_rim > self.geom.three_arc_radius_m + 1.0
-            && ctx.adv.def_set_index > 0.55;
+        let p_self = &self.state.players[usize::from(ctx.roster)];
+        let burst_deficit = ((p_self.cumulative_stamina - p_self.burst_energy) / 100.0).clamp(0.0, 1.0) as f32;
+        let backcourt_recovery_walkup = !ctx.is_gathered
+            && ctx.my_in_backcourt
+            && self.state.backcourt_8s_timer_ds <= 45
+            && ctx.adv.def_set_index > 0.35
+            && ctx.corridor.close_def_count == 0;
+        let advancing_to_init_zone = backcourt_recovery_walkup
+            || (!ctx.is_gathered
+                && !ctx.my_in_backcourt
+                && ctx.dist_rim > self.geom.three_arc_radius_m + 1.0
+                && ctx.adv.def_set_index > 0.55);
         let hold_target_xy = if advancing_to_init_zone {
             let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
             let init_y = match coach.play_concept {
@@ -1174,11 +1267,30 @@ impl SimulationEngine {
             ctx.my_xy
         };
         let clock_patience = ((f32::from(ctx.sc_ds) - 50.0) / 190.0).clamp(0.0, 1.0);
-        let hold_ev = if advancing_to_init_zone {
-            1.06 + ((ctx.dist_rim - init_r) / 4.0).clamp(0.15, 0.70) as f32 * 0.26
+        let recovery_bonus = burst_deficit * 0.38 * (1.0 - coach.pace_bias * 0.45);
+        let off_score = self.state.team_states[ctx.off_idx].score_on_court;
+        let def_score = self.state.team_states[ctx.def_idx].score_on_court;
+        let two_for_one_window = (280..=380).contains(&self.state.game_clock_ds)
+            && ctx.sc_ds >= 140
+            && (self.state.quarter < 4 || off_score <= def_score);
+        let leading_bleed_clock = self.state.quarter >= 4
+            && self.state.game_clock_ds <= 240
+            && off_score >= def_score.saturating_add(3)
+            && ctx.sc_ds > 70;
+        let clock_situation_hold_delta = if leading_bleed_clock {
+            0.18_f32
+        } else if two_for_one_window {
+            -0.14_f32
+        } else {
+            0.0
+        };
+        let hold_ev = clock_situation_hold_delta + if advancing_to_init_zone {
+            1.08 + ((ctx.dist_rim - init_r) / 4.0).clamp(0.15, 0.75) as f32 * 0.28
+                + recovery_bonus
+                + if backcourt_recovery_walkup { 0.16 * (1.0 - coach.pace_bias * 0.5) } else { 0.0 }
                 - (ctx.adv.clock_urgency - 0.30).max(0.0) * 0.65
         } else {
-            0.88 + clock_patience * 0.14 + ctx.no_adv_against_wall * 0.18
+            0.88 + clock_patience * 0.14 + ctx.no_adv_against_wall * 0.18 + recovery_bonus * 0.45
                 - (ctx.adv.clock_urgency - 0.20).max(0.0) * 0.72
         };
         let hold_elapsed_s = if harness.intent.kind == IntentKind::Hold {
@@ -1202,8 +1314,8 @@ impl SimulationEngine {
                 + hold_stagnation_cost
                 + if ctx.is_gathered { 0.18 } else { 0.0 }
                 + f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.26
-                + ctx.bc_urgency * 0.95,
-            commit_ticks: if advancing_to_init_zone { 3 } else { 4 },
+                + if backcourt_recovery_walkup { 0.0 } else { ctx.bc_urgency * 0.95 },
+            commit_ticks: 4,
             abort_mask: abort_flags::ALL_LIVE_EVENTS,
         });
     }

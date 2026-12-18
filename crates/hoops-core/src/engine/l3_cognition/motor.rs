@@ -396,7 +396,9 @@ impl SimulationEngine {
                             [tx, ty],
                         ),
                         IntentKind::PopOut | IntentKind::Relocate => {
-                            let use_sprint = dist_to_tgt > 1.8;
+                            let p_burst = self.state.players[usize::from(roster)].burst_energy;
+                            let sc_urgent = self.state.shot_clock_ds.is_some_and(|s| s <= 70);
+                            let use_sprint = (dist_to_tgt > 2.2 && p_burst > 25.0) || (sc_urgent && dist_to_tgt > 1.5);
                             (
                                 if use_sprint {
                                     SpeedMode::Sprint

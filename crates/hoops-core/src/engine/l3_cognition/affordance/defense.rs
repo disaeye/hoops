@@ -5,6 +5,7 @@ use super::shared::{
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l3_cognition::defensive_shell::{classify_defensive_shell, ShellRole};
+use crate::engine::l4_coach::coach_intent::DefensiveRole;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
@@ -257,6 +258,7 @@ impl SimulationEngine {
             rim_xy,
             attack_dir,
             &self.state.defense_plans[def_idx].matchups(),
+            &self.coach_intents[def_idx].def_roles,
             handler_xy,
             has_handler,
             handler_slot,
@@ -492,11 +494,19 @@ impl SimulationEngine {
             - f64::from(ctx.shooter_gravity) * 1.32
             - f64::from(coach.perimeter_pressure) * 0.22
             + f64::from(ctx.my_off_speed) * 0.18;
+        let own_in_bonus = crate::rules::is_team_in_bonus(
+            &self.state.team_states[ctx.def_idx],
+            self.state.quarter,
+            self.state.game_clock_ds,
+            &self.ruleset.fouls,
+            1,
+        );
         let handler_gathered = my_off_belief.dribble_gathered;
+        let bonus_cushion = if own_in_bonus && !handler_gathered { 0.14 } else { 0.0 };
         let guard_gap = if handler_gathered {
             base_gap.min(0.84).clamp(0.75, 0.88)
         } else {
-            base_gap.clamp(0.82, 2.25)
+            (base_gap + bonus_cushion).clamp(0.82, 2.35)
         }
         .min(to_rim_len * 0.72);
         let (gx, gy) = ctx.nav_bounds.clamp(
@@ -518,13 +528,22 @@ impl SimulationEngine {
             );
             let d_to_me = libm::hypot(os.pos_xy[0] - ctx.my_xy[0], os.pos_xy[1] - ctx.my_xy[1]);
             let o_spd = libm::hypot(os.vel_xy[0], os.vel_xy[1]);
-            let called_screener_approaching = ctx.handler_calling_screen
+            let closing_to_h = if d_to_h > 0.2 {
+                ((ctx.my_off_xy[0] - os.pos_xy[0]) * os.vel_xy[0]
+                    + (ctx.my_off_xy[1] - os.pos_xy[1]) * os.vel_xy[1])
+                    / d_to_h
+            } else {
+                0.0
+            };
+            // Screen Call 提前预警：掩护人向持球人高速靠近时提前 0.5–0.8s 识别
+            let called_screener_approaching = (ctx.handler_calling_screen
                 && ctx.handler_screen_target == o_slot as u8
-                && d_to_h < 3.4;
+                && d_to_h < 4.4)
+                || (!handler_gathered && d_to_h < 3.0 && closing_to_h > 1.35 && d_to_me < 2.6);
             let setting_screen = os.action_cue == PlayerActionState::SetScreen as u8
                 || (d_to_h < 2.1 && d_to_me < 1.35 && o_spd < 2.2)
                 || called_screener_approaching;
-            if d_to_h < 3.4 && setting_screen {
+            if d_to_h < 4.4 && setting_screen {
                 screen_xy_opt = Some((o_slot as u8, os.pos_xy));
                 break;
             }
@@ -567,15 +586,22 @@ impl SimulationEngine {
             } else {
                 0.0
             };
+            let my_def_role = coach.def_roles[ctx.slot % 5];
+            let poa_over_bonus = match my_def_role {
+                DefensiveRole::PoaStopper => 0.14_f32,
+                DefensiveRole::OffBallChaser => 0.10_f32,
+                DefensiveRole::RimAnchor => -0.14_f32,
+                _ => 0.0,
+            };
             // 射手重力高 -> 挤过或换防；弱射手 -> 绕下更优
             out.push(Affordance {
                 kind: IntentKind::FightOverScreen,
                 target_slot: ctx.my_off_slot as u8,
                 target_xy: over_xy,
-                expected_value: 0.84 + ctx.shooter_gravity * 0.45 + screen_cue_readiness,
+                expected_value: 0.84 + ctx.shooter_gravity * 0.45 + screen_cue_readiness + poa_over_bonus,
                 spacing_value: 0.08,
                 coach_alignment: coach.perimeter_pressure * 0.25 + coach.pnr_blitz_bias * 0.15,
-                risk_cost: 0.12,
+                risk_cost: 0.12 + if own_in_bonus { 0.05 } else { 0.0 },
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -697,8 +723,14 @@ impl SimulationEngine {
             stay_xy[1] = side_y;
         }
 
-        // 留守外线锁射手（DenyPass / StayHome）：对位强射手时价值极高！
-        let stay_value = 0.62 + ctx.shooter_gravity * 0.56;
+        let my_def_role = coach.def_roles[ctx.slot % 5];
+        let role_stay_bonus = match my_def_role {
+            DefensiveRole::OffBallChaser => 0.20_f32,
+            DefensiveRole::Roamer if ctx.shooter_gravity < 0.55 => -0.10_f32,
+            _ => 0.0,
+        };
+        // 留守外线锁射手（DenyPass / StayHome）：对位强射手或 OffBallChaser 时价值极高！
+        let stay_value = 0.62 + ctx.shooter_gravity * 0.56 + role_stay_bonus;
         out.push(Affordance {
             kind: IntentKind::DenyPass,
             target_slot: ctx.my_off_slot as u8,
@@ -748,6 +780,38 @@ impl SimulationEngine {
                     | abort_flags::SHOT_WINDUP
                     | abort_flags::SHOT_RELEASED,
             });
+        }
+
+        // M9-D DeadDribble 停球紧逼/短夹击：持球人合球失去运球能力时，邻近非追防锁防守人上抢夹击切传球线
+        if ctx.has_handler
+            && belief.actors[ctx.handler_slot].dribble_gathered
+            && my_def_role != DefensiveRole::OffBallChaser
+            && ctx.shooter_gravity < 0.72
+        {
+            let d_me_to_h = libm::hypot(
+                ctx.my_xy[0] - ctx.handler_xy[0],
+                ctx.my_xy[1] - ctx.handler_xy[1],
+            );
+            if d_me_to_h > 1.2 && d_me_to_h < 4.2 {
+                let (tx, ty) = ctx.nav_bounds.clamp(
+                    ctx.handler_xy[0] * 0.68 + ctx.my_off_xy[0] * 0.32,
+                    ctx.handler_xy[1] * 0.68 + ctx.my_off_xy[1] * 0.32,
+                );
+                out.push(Affordance {
+                    kind: IntentKind::GuardBall,
+                    target_slot: ctx.handler_slot as u8,
+                    target_xy: [tx, ty],
+                    expected_value: 1.04 + coach.perimeter_pressure * 0.14,
+                    spacing_value: 0.10,
+                    coach_alignment: coach.help_aggressiveness * 0.18,
+                    risk_cost: 0.10 + ctx.shooter_gravity * 0.24,
+                    commit_ticks: 3,
+                    abort_mask: abort_flags::POSSESSION_CHANGED
+                        | abort_flags::BALL_OWNER_CHANGED
+                        | abort_flags::PASS_IN_FLIGHT
+                        | abort_flags::SHOT_RELEASED,
+                });
+            }
         }
 
         // X-Out 轮转：仅当 WeakSidePerimeter 观测到 LowMan 已收缩护框且放空弱侧底角/外线时触发

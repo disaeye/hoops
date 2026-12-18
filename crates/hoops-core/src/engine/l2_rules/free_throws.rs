@@ -266,12 +266,12 @@ impl SimulationEngine {
             }
 
             self.state.ft_stage_ticks = self.state.ft_stage_ticks.saturating_add(1);
-            let arrived = self.step_deadball_walk_kinematics(targets, face_targets, 5.2, false);
+            let arrived = self.step_deadball_walk_kinematics(targets, face_targets, 3.8, false);
             self.state.ball.ball_state = BallState::Dead;
             self.state.ball.owner_slot = None;
             let ball_arrived =
                 self.advance_dead_ball_transfer([ft_x + attack_dir * 0.25, 0.0, 1.15], 0.95);
-            if (arrived && ball_arrived) || self.state.ft_stage_ticks >= 42 {
+            if (arrived && ball_arrived) || self.state.ft_stage_ticks >= 52 {
                 self.state.ft_sub_stage = 0;
                 self.state.ft_stage_ticks = 0;
             }
@@ -370,11 +370,9 @@ impl SimulationEngine {
             }
 
             self.state.ft_stage_ticks = self.state.ft_stage_ticks.saturating_add(1);
-            let bounce_z =
-                1.05 + 0.25 * libm::fabs(libm::sin((self.state.ft_stage_ticks as f64) * 1.55));
             self.state.ball.ball_state = BallState::Held;
             self.state.ball.owner_slot = shooter_slot;
-            self.state.ball.position_m = [ft_x + attack_dir * 0.28, 0.0, bounce_z];
+            self.state.ball.position_m = [ft_x + attack_dir * 0.25, 0.0, 1.08];
             self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
 
             if (self.state.ft_stage_ticks as u16) >= self.ruleset.clocks.free_throw_timer_ds {
@@ -385,7 +383,16 @@ impl SimulationEngine {
                 );
                 return Ok(());
             }
-            if self.state.ft_stage_ticks < 5 {
+            if self.state.ft_stage_ticks < 12 {
+                // Realistic 2-bounce free-throw pre-shot routine (0.12m floor touch -> 1.05m waist)
+                let bounce_z = match self.state.ft_stage_ticks {
+                    2 | 6 => 0.58,
+                    3 | 7 => 0.14,
+                    4 | 8 => 0.65,
+                    10 | 11 => 1.55,
+                    _ => 1.08,
+                };
+                self.state.ball.position_m = [ft_x + attack_dir * 0.25, 0.0, bounce_z];
                 return Ok(());
             }
             let shooter = &self.state.players[usize::from(shooter_idx)];
@@ -398,7 +405,7 @@ impl SimulationEngine {
                 lane_positions_active,
             );
 
-            // Release FT on tick 5: sample outcome & launch 0.7s parabolic arc toward rim
+            // Release FT on tick 12: sample outcome & launch 0.7s parabolic arc toward rim
             let rank = (shooter_idx as usize) % 15;
             let ft_attr = self.teams[team_idx]
                 .players

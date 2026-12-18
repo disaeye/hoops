@@ -693,6 +693,7 @@ impl SimulationEngine {
                 off_rim_xy,
                 off_attack_dir,
                 &self.state.defense_plans[def_idx].matchups(),
+                &self.coach_intents[def_idx].def_roles,
                 handler_xy,
                 has_handler,
                 handler_slot_idx,

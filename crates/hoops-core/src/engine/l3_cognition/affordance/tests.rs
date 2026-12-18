@@ -898,3 +898,190 @@ mod m8_architecture_tests {
         );
     }
 }
+
+
+mod m9_m10_architecture_tests {
+    use super::super::*;
+    use crate::config_ir::RuleSet;
+    use crate::enums::{CommandSide, DribbleStatus, GamePhase, PlayerActionState};
+    use crate::model::NullSimSink;
+    use crate::physics::shot::ShotBasket;
+    use crate::resolve::ShotForm;
+    use crate::{DefensiveRole, IntendedOutcomeClass};
+    use hoops_spec::AttrIdx;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine
+    }
+
+    #[test]
+    fn defensive_role_assignment_is_orthogonal_and_home_away_symmetric() {
+        let engine = make_live_engine(901);
+        let r0 = engine.assign_defensive_roles(0);
+        let r1 = engine.assign_defensive_roles(1);
+        assert!(r0.contains(&DefensiveRole::RimAnchor));
+        assert!(r0.contains(&DefensiveRole::PoaStopper));
+        assert!(r0.contains(&DefensiveRole::OffBallChaser));
+        assert!(r0.contains(&DefensiveRole::Roamer));
+        // Symmetric default rosters must produce symmetric defensive role distributions
+        let count_role = |arr: [DefensiveRole; 5], target: DefensiveRole| {
+            arr.iter().filter(|&&r| r == target).count()
+        };
+        assert_eq!(
+            count_role(r0, DefensiveRole::RimAnchor),
+            count_role(r1, DefensiveRole::RimAnchor)
+        );
+        assert_eq!(
+            count_role(r0, DefensiveRole::PoaStopper),
+            count_role(r1, DefensiveRole::PoaStopper)
+        );
+    }
+
+    #[test]
+    fn floater_arc_is_higher_than_jumper_and_rim_out_stays_missed() {
+        let basket = ShotBasket {
+            rim_xy: (12.73, 0.0),
+            rim_z: 3.048,
+            attack_dir: 1.0,
+        };
+        let from = [9.73, 0.0, 2.35];
+        let v_floater =
+            basket.launch_field_goal_with_miss_u(from, IntendedOutcomeClass::Swish, ShotForm::Floater, 0.0);
+        let v_jumper =
+            basket.launch_field_goal_with_miss_u(from, IntendedOutcomeClass::Swish, ShotForm::Jumper, 0.0);
+        assert!(
+            v_floater[2] > v_jumper[2] + 0.45,
+            "Floater vz ({:.3}) must significantly exceed Jumper vz ({:.3})",
+            v_floater[2],
+            v_jumper[2]
+        );
+        for miss_u in [0.05, 0.25, 0.50, 0.75, 0.95] {
+            let mut pos = from;
+            let mut vel = basket.launch_field_goal_with_miss_u(
+                from,
+                IntendedOutcomeClass::RimOut,
+                ShotForm::Floater,
+                miss_u,
+            );
+            let mut terminal = crate::physics::shot::ShotTerminal::InFlight;
+            let mut touched_rim = false;
+            for _ in 0..35 {
+                let adv = basket.advance(&mut pos, &mut vel, touched_rim);
+                touched_rim |= adv.rim_touched;
+                terminal = adv.terminal;
+                if matches!(
+                    terminal,
+                    crate::physics::shot::ShotTerminal::Made
+                        | crate::physics::shot::ShotTerminal::Missed
+                ) {
+                    break;
+                }
+            }
+            assert_eq!(
+                terminal,
+                crate::physics::shot::ShotTerminal::Missed,
+                "Floater RimOut must stay Missed at miss_u={miss_u}"
+            );
+        }
+    }
+
+    #[test]
+    fn dribble_bounce_touches_floor_below_carry_ceiling_with_lateral_hand_offset() {
+        let mut engine = make_live_engine(902);
+        let r = engine.state.team_states[0].active_lineup_slots[0];
+        engine.state.ball.owner_slot = Some(0);
+        {
+            let p = &mut engine.state.players[usize::from(r)];
+            p.x_m = 2.0;
+            p.y_m = 1.0;
+            p.z_m = 0.0;
+            p.facing_rad = 0.0;
+            p.vx_m_s = 3.0;
+            p.vy_m_s = 0.0;
+            p.action_state = PlayerActionState::Dribble;
+            p.footwork.dribble_status = DribbleStatus::Dribbling;
+            p.dribble_cycle_ds = 0;
+        }
+        engine.sync_ball_with_owner();
+        let trough = engine.state.ball.position_m;
+        assert!(
+            trough[2] <= 0.18,
+            "Dribble trough z ({:.3}) should approach floor",
+            trough[2]
+        );
+        assert!(
+            (trough[1] - 1.0).abs() >= 0.20,
+            "Dribble lateral offset ({:.3}) should shift to dribbling hand",
+            (trough[1] - 1.0).abs()
+        );
+        // Peak at half cadence
+        engine.state.players[usize::from(r)].dribble_cycle_ds = 2;
+        engine.sync_ball_with_owner();
+        let peak = engine.state.ball.position_m;
+        assert!(
+            peak[2] > 0.75 && peak[2] < 1.14,
+            "Dribble peak z ({:.3}) must be realistic and below 1.14m carry ceiling",
+            peak[2]
+        );
+    }
+
+    #[test]
+    fn bonus_and_speed_mismatch_boost_drive_expected_value() {
+        let mut engine = make_live_engine(903);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let h0 = usize::from(h[0]);
+        let a0 = usize::from(a[0]);
+        engine.state.players[h0].x_m = 6.2;
+        engine.state.players[h0].y_m = 0.0;
+        engine.state.players[a0].x_m = 7.9;
+        engine.state.players[a0].y_m = 0.0;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+
+        let rim_xy = engine.geom.rim_xy(1.0);
+        let mut base_out = AffordanceSet::default();
+        engine.extract_on_ball_affordances(0, h[0], 0, 1, 1.0, rim_xy, &mut base_out);
+        let base_drive_ev = base_out
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::Drive)
+            .expect("base drive")
+            .expected_value;
+
+        // Put away team in bonus + make defender slow big vs quick guard
+        engine.state.team_states[1].period_team_fouls = 5;
+        engine.teams[0].players[h0 % 15].attributes[AttrIdx::TopSpeed] = 95;
+        engine.teams[0].players[h0 % 15].attributes[AttrIdx::LateralAgility] = 94;
+        engine.teams[1].players[a0 % 15].attributes[AttrIdx::TopSpeed] = 55;
+        engine.teams[1].players[a0 % 15].attributes[AttrIdx::LateralAgility] = 52;
+        let mut boost_out = AffordanceSet::default();
+        engine.extract_on_ball_affordances(0, h[0], 0, 1, 1.0, rim_xy, &mut boost_out);
+        let boost_drive_ev = boost_out
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::Drive)
+            .expect("boost drive")
+            .expected_value;
+
+        assert!(
+            boost_drive_ev > base_drive_ev + 0.08,
+            "Bonus + speed mismatch must raise Drive EV: base={:.3} boost={:.3}",
+            base_drive_ev,
+            boost_drive_ev
+        );
+    }
+}

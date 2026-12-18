@@ -123,6 +123,50 @@ impl SimulationEngine {
             }
         }
 
+        // M9-D DeadDribble 接应解围（Bailout Flash）：持球人合球遇压时，仅最近一名无球队友向 3.8m 安全接应点切出（避免多人扎堆）
+        if has_handler && belief.actors[handler_slot].dribble_gathered {
+            let d_to_h = libm::hypot(my_xy[0] - handler_xy[0], my_xy[1] - handler_xy[1]);
+            if d_to_h > 3.2 && d_to_h < 8.5 {
+                let mut is_closest_outlet = true;
+                for o_pos in 0..5 {
+                    let o_slot = off_idx * 5 + o_pos;
+                    if o_slot == slot || o_slot == handler_slot || !belief.actors[o_slot].active {
+                        continue;
+                    }
+                    let od = libm::hypot(
+                        belief.actors[o_slot].pos_xy[0] - handler_xy[0],
+                        belief.actors[o_slot].pos_xy[1] - handler_xy[1],
+                    );
+                    if od + 1e-6 < d_to_h || ((od - d_to_h).abs() <= 1e-6 && (o_slot % 5) < (slot % 5)) {
+                        is_closest_outlet = false;
+                        break;
+                    }
+                }
+                if is_closest_outlet {
+                    let dir_x = (my_xy[0] - handler_xy[0]) / d_to_h;
+                    let dir_y = (my_xy[1] - handler_xy[1]) / d_to_h;
+                    let (bx, by) = nav_bounds.clamp(
+                        handler_xy[0] + dir_x * 3.8,
+                        handler_xy[1] + dir_y * 3.8,
+                    );
+                    out.push(Affordance {
+                        kind: IntentKind::Cut,
+                        target_slot: handler_slot as u8,
+                        target_xy: [bx, by],
+                        expected_value: 1.14 - (d_to_h as f32 - 3.2) * 0.04,
+                        spacing_value: 0.16,
+                        coach_alignment: 0.10,
+                        risk_cost: 0.05,
+                        commit_ticks: 3,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT
+                            | abort_flags::SHOT_RELEASED,
+                    });
+                }
+            }
+        }
+
         // 1. Cut（空切机会）
         let paint_crowd = (0..5)
             .filter(|&p| {
@@ -346,6 +390,7 @@ impl SimulationEngine {
         };
         let crash_y = crash_side * 1.55;
         let (crash_x, crash_y) = nav_bounds.clamp(rim_xy.0 - attack_dir * 1.55, crash_y);
+        let my_role = coach.slot_roles[slot % 5];
         let glass_skill = reb_attr * 0.56 + hustle_attr * 0.24 + vert_attr * 0.20;
         let proximity_bonus = ((7.2 - dist_rim).max(0.0) as f32 / 5.8) * 0.34;
         let crowd_glass_pen = if mates_near_glass >= 2 {
@@ -368,17 +413,17 @@ impl SimulationEngine {
                 0.45,
                 0.25,
             );
-        let my_role = coach.slot_roles[slot % 5];
         let role_crash_bonus = match my_role {
-            OffensiveRole::RollBig => 0.16_f32,
-            OffensiveRole::HighPostHub => 0.06_f32,
-            OffensiveRole::CornerSpacer | OffensiveRole::MovementShooter => -0.06_f32,
+            OffensiveRole::RollBig => 0.22_f32,
+            OffensiveRole::HighPostHub => 0.14_f32,
+            OffensiveRole::PrimaryInitiator | OffensiveRole::MovementShooter => -0.18_f32,
+            OffensiveRole::CornerSpacer => -0.08_f32,
             _ => 0.0_f32,
         };
         let role_back_bonus = match my_role {
             OffensiveRole::PrimaryInitiator
             | OffensiveRole::MovementShooter
-            | OffensiveRole::CornerSpacer => 0.06_f32,
+            | OffensiveRole::CornerSpacer => 0.10_f32,
             _ => 0.0_f32,
         };
         let crash_ev = if loose_going_oob_off_opp {

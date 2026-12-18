@@ -468,7 +468,7 @@ impl SpeedMode {
     pub const fn tempo_scale(self) -> f64 {
         match self {
             Self::Idle | Self::HoldGround => 0.0,
-            Self::Jog => 0.68,
+            Self::Jog => 0.56,
             Self::DefSlide => 0.80,
             Self::Closeout => 0.94,
             Self::Sprint => 1.0,
@@ -867,6 +867,11 @@ pub(crate) fn write_coi1_tlv(intents: &[crate::CoachIntent; 2], out: &mut Vec<u8
             role.as_u8().write_canonical_le(out);
         }
     }
+    for ci in intents {
+        for &role in &ci.def_roles {
+            role.as_u8().write_canonical_le(out);
+        }
+    }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
@@ -912,6 +917,13 @@ pub(crate) fn read_coi1_tlv_opt(
         for ci in &mut intents {
             for role in &mut ci.slot_roles {
                 *role = crate::OffensiveRole::try_from_u8(u8::read_canonical_le(&mut sub)?)?;
+            }
+        }
+    }
+    if sub.remaining() > 0 {
+        for ci in &mut intents {
+            for role in &mut ci.def_roles {
+                *role = crate::DefensiveRole::try_from_u8(u8::read_canonical_le(&mut sub)?)?;
             }
         }
     }
@@ -1056,7 +1068,7 @@ mod tests {
         // Build legacy 90-byte COI1 payload (without trailing play_concept & slot_roles bytes)
         let mut full = Vec::new();
         write_coi1_tlv(&intents, &mut full);
-        assert_eq!(full.len(), 8 + 102);
+        assert_eq!(full.len(), 8 + 112);
         let mut legacy = Vec::with_capacity(8 + 90);
         legacy.extend_from_slice(COACH_INTENT_TAG);
         90u32.write_canonical_le(&mut legacy);
@@ -1088,6 +1100,13 @@ mod tests {
                         crate::OffensiveRole::HighPostHub,
                         crate::OffensiveRole::RollBig,
                     ],
+                    def_roles: [
+                        crate::DefensiveRole::PoaStopper,
+                        crate::DefensiveRole::OffBallChaser,
+                        crate::DefensiveRole::SwitchWing,
+                        crate::DefensiveRole::Roamer,
+                        crate::DefensiveRole::RimAnchor,
+                    ],
                     ..crate::CoachIntent::default()
                 },
                 crate::CoachIntent {
@@ -1104,13 +1123,62 @@ mod tests {
             ];
             let mut buf = Vec::new();
             write_coi1_tlv(&intents, &mut buf);
-            assert_eq!(buf.len(), 8 + 102);
+            assert_eq!(buf.len(), 8 + 112);
             let mut reader = CanonicalReader::new(&buf);
             let decoded = read_coi1_tlv_opt(&mut reader)
-                .expect("102-byte COI1 must decode")
+                .expect("112-byte COI1 must decode")
                 .expect("present COI1");
             reader.ensure_eof().expect("eof");
             assert_eq!(decoded, intents);
+        }
+
+        // Verify 102-byte legacy COI1 (M8 checkpoint with play_concept + slot_roles, no def_roles) decodes cleanly
+        {
+            let mut full = Vec::new();
+            let sample = [
+                crate::CoachIntent {
+                    play_concept: crate::PlayConcept::HornsAction,
+                    slot_roles: [
+                        crate::OffensiveRole::PrimaryInitiator,
+                        crate::OffensiveRole::MovementShooter,
+                        crate::OffensiveRole::CornerSpacer,
+                        crate::OffensiveRole::HighPostHub,
+                        crate::OffensiveRole::RollBig,
+                    ],
+                    ..crate::CoachIntent::default()
+                },
+                crate::CoachIntent::default(),
+            ];
+            write_coi1_tlv(&sample, &mut full);
+            let mut legacy102 = Vec::with_capacity(8 + 102);
+            legacy102.extend_from_slice(COACH_INTENT_TAG);
+            102u32.write_canonical_le(&mut legacy102);
+            legacy102.extend_from_slice(&full[8..8 + 102]);
+            let mut reader = CanonicalReader::new(&legacy102);
+            let decoded = read_coi1_tlv_opt(&mut reader)
+                .expect("legacy 102-byte COI1 must decode")
+                .expect("present COI1");
+            reader.ensure_eof().expect("eof");
+            assert_eq!(decoded[0].play_concept, crate::PlayConcept::HornsAction);
+            assert_eq!(decoded[0].slot_roles, sample[0].slot_roles);
+            assert_eq!(decoded[0].def_roles, crate::CoachIntent::default().def_roles);
+        }
+
+        // Corrupt def_roles byte to invalid tags (5 and 255) -> Err(DecodeError::InvalidEnumValue)
+        for bad_def in [5u8, 255u8] {
+            let mut buf = Vec::new();
+            write_coi1_tlv(&[crate::CoachIntent::default(); 2], &mut buf);
+            buf[8 + 102] = bad_def;
+            let mut reader = CanonicalReader::new(&buf);
+            let err =
+                read_coi1_tlv_opt(&mut reader).expect_err("invalid DefensiveRole tag must fail");
+            assert!(matches!(
+                err,
+                DecodeError::InvalidEnumValue {
+                    field: "DefensiveRole",
+                    value,
+                } if value == u32::from(bad_def)
+            ));
         }
 
         // Corrupt play_concept byte to invalid tags (6 and 255) -> Err(DecodeError::InvalidEnumValue)

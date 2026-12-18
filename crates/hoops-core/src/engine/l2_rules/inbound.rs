@@ -464,7 +464,7 @@ impl SimulationEngine {
             if adv_live_inbound_clock(self, &inb) {
                 return Ok(());
             }
-            if self.state.inbound_stage_ticks >= 5 {
+            if self.state.inbound_stage_ticks >= 8 {
                 self.state.inbound_sub_stage = 1;
                 self.state.inbound_stage_ticks = 0;
             }
@@ -589,7 +589,7 @@ impl SimulationEngine {
                 && (d_to_spot <= 1.25
                     || self.state.inbound_stage_ticks >= max_walk_ticks
                     || ((inb.post_made_fg || inb.post_made_last_ft)
-                        && self.state.inbound_stage_ticks >= 8))
+                        && self.state.inbound_stage_ticks >= 12))
             {
                 if inb.inbound_ball_at_disposal
                     || self.advance_dead_ball_transfer([inb_x, inb_y, 1.45], 0.95)
@@ -670,16 +670,16 @@ impl SimulationEngine {
                     && pg_inbounds
                     && pg_frontcourt_legal
                     && inb.inbound_ball_at_disposal
-                    && inb.inbound_5s_timer_ds >= 2
-                    && ((self.state.inbound_stage_ticks >= 3 && pg_dist <= 2.4)
-                        || self.state.inbound_stage_ticks >= 28)
+                    && inb.inbound_5s_timer_ds >= 6
+                    && ((self.state.inbound_stage_ticks >= 12 && pg_dist <= 2.4)
+                        || self.state.inbound_stage_ticks >= 32)
             } else {
                 inbounder_behind_line
                     && pg_inbounds
                     && inb.inbound_ball_at_disposal
-                    && inb.inbound_5s_timer_ds >= 2
-                    && ((self.state.inbound_stage_ticks >= 4 && pg_dist <= 2.4)
-                        || self.state.inbound_stage_ticks >= 10)
+                    && inb.inbound_5s_timer_ds >= 7
+                    && ((self.state.inbound_stage_ticks >= 14 && pg_dist <= 2.4)
+                        || self.state.inbound_stage_ticks >= 22)
             };
 
             let release = ready_to_pass

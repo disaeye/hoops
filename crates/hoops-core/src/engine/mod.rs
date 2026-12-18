@@ -51,7 +51,7 @@ pub use l3_cognition::{
     PublicCue, SpeedMode, WorldBelief,
 };
 pub use l4_coach::coach_intent::{
-    CoachIntent, DefensePlaybooks, OffensiveRole, PlayConcept, PlayEfficiencyLedger,
+    CoachIntent, DefensePlaybooks, DefensiveRole, OffensiveRole, PlayConcept, PlayEfficiencyLedger,
 };
 pub use policy_control::{PendingPolicySwitchSnapshot, PolicyControlSnapshot};
 pub use probes::decision_diagnostic_probe::{
@@ -1442,19 +1442,25 @@ impl SimulationEngine {
                         / f64::from(cadence.max(1));
                     let (base_z, amp_z) =
                         if cadence <= l1_physics::kinematics::DRIBBLE_CADENCE_EXPLOSIVE_DS {
-                            (0.56, 0.36)
+                            (0.14, 0.72)
                         } else if cadence >= l1_physics::kinematics::DRIBBLE_CADENCE_PROBE_DS {
-                            (0.78, 0.34)
+                            (0.14, 0.90)
                         } else {
-                            (0.72, 0.36)
+                            (0.14, 0.82)
                         };
                     base_z + amp_z * libm::sin(phase).abs()
                 } else {
                     1.22
                 };
+                let is_live_dribble = pr.footwork.dribble_status == DribbleStatus::Dribbling
+                    && !in_shot_motion
+                    && pr.pump_fake_ticks == 0;
+                let fwd_off = if is_live_dribble { 0.30 } else { 0.28 };
+                let lat_off = if is_live_dribble { 0.24 } else { 0.0 };
+                let (cf, sf) = (libm::cos(pr.facing_rad), libm::sin(pr.facing_rad));
                 let (bx, by) = self.geom.inbounds_nav_bounds(0.08).clamp(
-                    pr.x_m + libm::cos(pr.facing_rad) * 0.28,
-                    pr.y_m + libm::sin(pr.facing_rad) * 0.28,
+                    pr.x_m + cf * fwd_off + sf * lat_off,
+                    pr.y_m + sf * fwd_off - cf * lat_off,
                 );
                 self.state.ball.position_m = [bx, by, z + pr.z_m];
                 self.state.ball.ball_state = if pr.footwork.dribble_status

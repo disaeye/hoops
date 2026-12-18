@@ -162,10 +162,20 @@ impl ShotBasket {
                     return vel;
                 }
             }
+            ShotForm::Floater => {
+                // High teardrop arc clearly distinct from flat layups and standard jumpers
+                let floater_flight_s = (0.86 + 0.062 * d).clamp(0.90, 1.24);
+                return self.launch_velocity_with_miss_u(
+                    from,
+                    outcome,
+                    floater_flight_s,
+                    rim_miss_u,
+                );
+            }
+
             _ => {}
         }
-        // Outside the measured glass window, retain the original release timing.
-        // Do not alter all ordinary layups to fit the bank or dunk geometry.
+        // Standard Jumper / long-range arc
         let flight_s = if d <= 1.3 {
             0.32
         } else if d <= 2.3 {

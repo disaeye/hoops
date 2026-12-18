@@ -202,6 +202,45 @@ pub(in crate::engine) fn splitmix64_unit(mut x: u64) -> f64 {
     ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
+/// 阵容级/赛前防守角色分配（0-alloc, `Copy`），与 L3 `ShellRole` 正交耦合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DefensiveRole {
+    /// 领防大闸：主防持球人、挡拆优先 Go-Over 挤过施压
+    PoaStopper = 0,
+    /// 无球追防锁：死追对手顶射/无球跑动射手，不轻易收缩放空三分
+    OffBallChaser = 1,
+    /// 换防锋线：体型横移均衡，挡拆优先触发干净换防 Switch
+    #[default]
+    SwitchWing = 2,
+    /// 游弋协防手（Free Safety）：对位弱射手时主动收缩钉子位/油漆区扫荡协防
+    Roamer = 3,
+    /// 护框中锋：挡拆默认 Drop 沉退、优先承担 LowMan 护框职责
+    RimAnchor = 4,
+}
+
+impl DefensiveRole {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::PoaStopper),
+            1 => Ok(Self::OffBallChaser),
+            2 => Ok(Self::SwitchWing),
+            3 => Ok(Self::Roamer),
+            4 => Ok(Self::RimAnchor),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "DefensiveRole",
+                value: v as u32,
+            }),
+        }
+    }
+}
+
 /// L4 教练发给**己方球员**的共享战术意图先验（0-alloc, `Copy`）。
 ///
 /// 球员在 `l3_cognition::affordance` 与 `l3_cognition::policy` 中仅将己方 `CoachIntent`
@@ -213,6 +252,8 @@ pub struct CoachIntent {
     pub play_concept: PlayConcept,
     /// 赛前/阵容级 5 人进攻角色分配（0-alloc `Copy`）
     pub slot_roles: [OffensiveRole; 5],
+    /// 赛前/阵容级 5 人防守角色分配（0-alloc `Copy`，与 L3 ShellRole 正交）
+    pub def_roles: [DefensiveRole; 5],
     /// 外线空间拉开倾向 `[0.0, 1.0]`（越高越倾向 4-out / 5-out 拉开三分线）
     pub spacing_bias: f32,
     /// 掩护/挡拆倾向 `[0.0, 1.0]`（越高越鼓励内线主动上前设障、持球人呼唤掩护）
@@ -251,6 +292,13 @@ impl Default for CoachIntent {
                 OffensiveRole::MovementShooter,
                 OffensiveRole::CornerSpacer,
                 OffensiveRole::RollBig,
+            ],
+            def_roles: [
+                DefensiveRole::PoaStopper,
+                DefensiveRole::OffBallChaser,
+                DefensiveRole::SwitchWing,
+                DefensiveRole::Roamer,
+                DefensiveRole::RimAnchor,
             ],
             spacing_bias: 0.65,
             screen_bias: 0.60,
@@ -293,7 +341,130 @@ impl SimulationEngine {
         })
     }
 
-    /// 赛前/阵容级 5 人进攻角色分配（严格只读己方球员属性/身高/倾向/徽章与 `primary_handlers`，0-alloc）。
+    /// 赛前/阵容级 5 人防守角色分配（0-alloc、Home/Away 对称、仅读公开球探属性与己方对位）。
+    pub fn assign_defensive_roles(&self, team_idx: usize) -> [DefensiveRole; 5] {
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        let opp_idx = 1 - team_idx;
+        let opp_lineup = self.state.team_states[opp_idx].active_lineup_slots;
+        let matchups = self.state.defense_plans[team_idx].matchups();
+        let mut roles = [DefensiveRole::SwitchWing; 5];
+        let mut assigned = [false; 5];
+
+        let mut active_slots = [0usize; 5];
+        let mut active_count = 0usize;
+        for (pos, &r) in lineup.iter().enumerate() {
+            if r != ROSTER_IDX_NONE {
+                active_slots[active_count] = pos;
+                active_count += 1;
+            }
+        }
+        if active_count == 0 {
+            return roles;
+        }
+
+        // 1. RimAnchor：综合护框、盖帽与身高最强的大个子
+        let mut best_rim = None;
+        let mut best_rim_score = f32::NEG_INFINITY;
+        for &s in &active_slots[..active_count] {
+            let snap = &self.teams[team_idx].players[usize::from(lineup[s]) % 15];
+            let h_norm = ((snap.physical.height_cm as f32 - 192.0) / 26.0).clamp(0.0, 1.2);
+            let score = f32::from(snap.attributes[AttrIdx::InteriorDefense]) * 0.42
+                + f32::from(snap.attributes[AttrIdx::Block]) * 0.38
+                + h_norm * 32.0;
+            if score > best_rim_score {
+                best_rim_score = score;
+                best_rim = Some(s);
+            }
+        }
+        if let Some(s) = best_rim {
+            roles[s] = DefensiveRole::RimAnchor;
+            assigned[s] = true;
+        }
+
+        // 2. OffBallChaser：对位对手最强外线三分威胁（ThreePoint >= 80）且自身绕掩护/外线防守靠前的防守人
+        let mut best_chaser = None;
+        let mut best_chaser_score = f32::NEG_INFINITY;
+        for &s in &active_slots[..active_count] {
+            if assigned[s] {
+                continue;
+            }
+            let o_pos = usize::from(matchups[s]).min(4);
+            let o_r = opp_lineup[o_pos];
+            let opp_three = if o_r != ROSTER_IDX_NONE {
+                f32::from(self.teams[opp_idx].players[usize::from(o_r) % 15].attributes[AttrIdx::ThreePoint])
+            } else {
+                0.0
+            };
+            if opp_three < 80.0 {
+                continue;
+            }
+            let snap = &self.teams[team_idx].players[usize::from(lineup[s]) % 15];
+            let score = opp_three * 0.65
+                + f32::from(snap.attributes[AttrIdx::ScreenNavigation]) * 0.25
+                + f32::from(snap.attributes[AttrIdx::DefCloseout]) * 0.20;
+            if score > best_chaser_score {
+                best_chaser_score = score;
+                best_chaser = Some(s);
+            }
+        }
+        if let Some(s) = best_chaser {
+            roles[s] = DefensiveRole::OffBallChaser;
+            assigned[s] = true;
+        }
+
+        // 3. PoaStopper：剩余球员中外线领防 + 横移敏捷 + 绕掩护最强者
+        let mut best_poa = None;
+        let mut best_poa_score = f32::NEG_INFINITY;
+        for &s in &active_slots[..active_count] {
+            if assigned[s] {
+                continue;
+            }
+            let snap = &self.teams[team_idx].players[usize::from(lineup[s]) % 15];
+            let score = f32::from(snap.attributes[AttrIdx::PerimeterDefense]) * 0.45
+                + f32::from(snap.attributes[AttrIdx::LateralAgility]) * 0.30
+                + f32::from(snap.attributes[AttrIdx::ScreenNavigation]) * 0.25;
+            if score > best_poa_score {
+                best_poa_score = score;
+                best_poa = Some(s);
+            }
+        }
+        if let Some(s) = best_poa {
+            roles[s] = DefensiveRole::PoaStopper;
+            assigned[s] = true;
+        }
+
+        // 4. Roamer：剩余球员中协防智商 + 抢断 + 对位非射手优势最强者
+        let mut best_roamer = None;
+        let mut best_roamer_score = f32::NEG_INFINITY;
+        for &s in &active_slots[..active_count] {
+            if assigned[s] {
+                continue;
+            }
+            let snap = &self.teams[team_idx].players[usize::from(lineup[s]) % 15];
+            let o_pos = usize::from(matchups[s]).min(4);
+            let o_r = opp_lineup[o_pos];
+            let opp_three = if o_r != ROSTER_IDX_NONE {
+                f32::from(self.teams[opp_idx].players[usize::from(o_r) % 15].attributes[AttrIdx::ThreePoint])
+            } else {
+                75.0
+            };
+            let non_shooter_bonus = (85.0 - opp_three).max(0.0) * 0.55;
+            let score = f32::from(snap.attributes[AttrIdx::HelpDefenseIq]) * 0.45
+                + f32::from(snap.attributes[AttrIdx::Steal]) * 0.25
+                + f32::from(snap.attributes[AttrIdx::InteriorDefense]) * 0.20
+                + non_shooter_bonus;
+            if score > best_roamer_score {
+                best_roamer_score = score;
+                best_roamer = Some(s);
+            }
+        }
+        if let Some(s) = best_roamer {
+            roles[s] = DefensiveRole::Roamer;
+        }
+
+        roles
+    }
+
     pub fn assign_lineup_roles(&self, team_idx: usize, concept: PlayConcept) -> [OffensiveRole; 5] {
         let lineup = self.state.team_states[team_idx].active_lineup_slots;
         let tactics = &self.teams[team_idx].tactics;
@@ -891,6 +1062,7 @@ impl SimulationEngine {
         };
 
         let slot_roles = self.assign_lineup_roles(team_idx, play_concept);
+        let def_roles = self.assign_defensive_roles(team_idx);
         let preferred_handler_slot = slot_roles
             .iter()
             .position(|&role| role == OffensiveRole::PrimaryInitiator)
@@ -929,6 +1101,7 @@ impl SimulationEngine {
         CoachIntent {
             play_concept,
             slot_roles,
+            def_roles,
             spacing_bias,
             screen_bias: 0.62,
             pace_bias,

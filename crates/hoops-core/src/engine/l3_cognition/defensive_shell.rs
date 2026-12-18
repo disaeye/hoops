@@ -7,6 +7,7 @@
 //! - 全程纯栈标量与 `libm` 数学，100% Home/Away 180° 几何对称，动态适配 NBA/FIBA 场地尺寸。
 
 use crate::engine::l3_cognition::harness::WorldBelief;
+use crate::engine::l4_coach::coach_intent::DefensiveRole;
 use crate::physics::CourtGeometry;
 
 /// 去中心化防守壳层角色（0-alloc, `Copy`）。
@@ -74,6 +75,7 @@ pub fn classify_defensive_shell(
     rim_xy: (f64, f64),
     attack_dir: f64,
     matchups: &[u8; 5],
+    def_roles: &[DefensiveRole; 5],
     handler_xy: [f64; 2],
     has_handler: bool,
     handler_slot: usize,
@@ -150,7 +152,14 @@ pub fn classify_defensive_shell(
             continue;
         }
         let d = off_dist_rim[d_pos];
-        let reach_score = if d < 3.5 {
+        let role_low_bias = match def_roles[d_pos] {
+            DefensiveRole::RimAnchor => -1.40,
+            DefensiveRole::Roamer => -0.85,
+            DefensiveRole::OffBallChaser => 2.40,
+            DefensiveRole::PoaStopper => 0.65,
+            DefensiveRole::SwitchWing => 0.0,
+        };
+        let reach_score = (if d < 3.5 {
             // 油漆区/扣篮位对位天然最近护框，弱侧微小优先打破平局
             d - if off_weak[d_pos] { 0.25 } else { 0.0 }
         } else if any_weak && !off_weak[d_pos] {
@@ -158,7 +167,7 @@ pub fn classify_defensive_shell(
             d + 4.5
         } else {
             d
-        };
+        }) + role_low_bias;
         if reach_score + 0.05 < low_man_score {
             low_man_score = reach_score;
             low_man_pos = Some(d_pos);
@@ -199,7 +208,13 @@ pub fn classify_defensive_shell(
             continue;
         }
         let oxy = off_xy_by_def[d_pos];
-        let d_nail = libm::hypot(oxy[0] - nail_xy[0], oxy[1] - nail_xy[1]);
+        let role_nail_bias = match def_roles[d_pos] {
+            DefensiveRole::Roamer => -1.10,
+            DefensiveRole::OffBallChaser => 2.20,
+            DefensiveRole::RimAnchor => 0.85,
+            DefensiveRole::PoaStopper | DefensiveRole::SwitchWing => 0.0,
+        };
+        let d_nail = libm::hypot(oxy[0] - nail_xy[0], oxy[1] - nail_xy[1]) + role_nail_bias;
         if d_nail + 0.05 < best_nail_d {
             best_nail_d = d_nail;
             nail_pos = Some(d_pos);
@@ -345,6 +360,7 @@ mod tests {
                 home_rim,
                 1.0,
                 &matchups,
+                &[DefensiveRole::SwitchWing; 5],
                 [off_pts[0].0, off_pts[0].1],
                 true,
                 0,
@@ -360,6 +376,7 @@ mod tests {
                 away_rim,
                 -1.0,
                 &matchups,
+                &[DefensiveRole::SwitchWing; 5],
                 [-off_pts[0].0, -off_pts[0].1],
                 true,
                 5,
@@ -422,6 +439,7 @@ mod tests {
             home_rim,
             1.0,
             &matchups,
+            &[DefensiveRole::SwitchWing; 5],
             [6.5, 4.5],
             true,
             0,
@@ -437,6 +455,7 @@ mod tests {
             away_rim,
             -1.0,
             &matchups,
+            &[DefensiveRole::SwitchWing; 5],
             [-6.5, -4.5],
             true,
             5,
