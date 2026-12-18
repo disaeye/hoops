@@ -1,5 +1,6 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
 import { CourtRenderer, PHASE_NAMES, formatDiagnoseStages } from './renderer.js';
+import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
 import { displayPlayerName } from './display-name.js';
@@ -33,7 +34,46 @@ const ARCHIVE_PREFETCH_TICKS = 30;
 const playbackEffects = new PlaybackEffects();
 const $ = (id) => document.getElementById(id);
 const canvas = $('court-canvas');
+const canvas3d = $('court-canvas-3d');
 const renderer = new CourtRenderer(canvas);
+let viewer3d = null;
+let activeViewMode = 'tactical2d';
+
+function setViewMode(mode) {
+  if (mode === 'broadcast3d' || mode === '2k3d') {
+    if (!viewer3d && canvas3d) {
+      try {
+        viewer3d = new Viewer3D(canvas3d);
+      } catch (err) {
+        console.warn('WebGL 3D viewer unavailable, falling back to 2D:', err);
+        activeViewMode = 'tactical2d';
+        return;
+      }
+    }
+    if (viewer3d) {
+      const activeRule = state.sim?.rule_id || $('cfg-rule')?.value || renderer.ruleId;
+      if (activeRule) viewer3d.setRule(activeRule);
+      activeViewMode = mode;
+      viewer3d.setCameraMode(mode);
+      canvas.classList.add('hidden');
+      canvas3d.classList.remove('hidden');
+      viewer3d.resize();
+    }
+  } else {
+    activeViewMode = 'tactical2d';
+    if (canvas3d) canvas3d.classList.add('hidden');
+    canvas.classList.remove('hidden');
+  }
+  document.querySelectorAll('.view-chip').forEach((btn) => {
+    const isAct = btn.dataset.viewMode === activeViewMode;
+    btn.classList.toggle('active', isAct);
+    btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+  });
+  drawCurrent();
+}
+document.querySelectorAll('.view-chip').forEach((btn) => {
+  btn.addEventListener('click', () => setViewMode(btn.dataset.viewMode));
+});
 const WS_RECOVERY_PROBE_MS = 15000;
 const PBP_SCROLL_HOLD_MS = 4000;
 
@@ -157,6 +197,7 @@ function updateLaunchFields() {
   }
   if (!state.sim && state.catalog) {
     renderer.setRule($('cfg-rule').value);
+    if (viewer3d) viewer3d.setRule($('cfg-rule').value);
     $('court-title').textContent = `${renderer.court.name} 球场`;
     resetScore();
     drawAt(0);
@@ -563,7 +604,11 @@ function drawAt(idx) {
 
 function drawCurrent() {
   if (!state.frames.length || (state.previewFrame && !state.ready && state.liveFollow)) {
-    renderer.render(state.previewFrame, state.header);
+    if (activeViewMode !== 'tactical2d' && viewer3d) {
+      viewer3d.render(state.previewFrame, state.header);
+    } else {
+      renderer.render(state.previewFrame, state.header);
+    }
     updateCoachSidecar(null);
     return;
   }
@@ -573,7 +618,11 @@ function drawCurrent() {
   const start = Math.max(0, state.lastDrawnIdx);
   playbackEffects.consume(state.frames, start, idx, state.scoreEvents);
   const effects = playbackEffects.at(first.tick + alpha);
-  renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects, state.frames[idx + 2] ?? null);
+  if (activeViewMode !== 'tactical2d' && viewer3d) {
+    viewer3d.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects);
+  } else {
+    renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects, state.frames[idx + 2] ?? null);
+  }
   updateCoachSidecar(sample);
   if (state.lastDrawnIdx !== idx) {
     state.lastDrawnIdx = idx;
@@ -887,6 +936,7 @@ async function selectSimulation(sim, launched = false) {
   $('chk-debug').checked = false;
   renderer.showDebug = false;
   renderer.setRule(sim.rule_id);
+  if (viewer3d) viewer3d.setRule(sim.rule_id);
   $('court-title').textContent = `${renderer.court.name} 球场`;
   resetScore();
   drawAt(0);
@@ -2188,7 +2238,9 @@ for (const evtName of ['wheel', 'pointerdown', 'touchstart']) {
     state.pbpUserScrolledUntilMs = performance.now() + PBP_SCROLL_HOLD_MS;
   }, { passive: true });
 }
-new ResizeObserver(drawCurrent).observe(canvas);
+const courtResizeObserver = new ResizeObserver(drawCurrent);
+courtResizeObserver.observe(canvas);
+if (canvas3d) courtResizeObserver.observe(canvas3d);
 openMobilePanel('launch');
 updateControls();
 requestAnimationFrame(stepRaf);

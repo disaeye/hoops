@@ -93,6 +93,7 @@
 
         <div class="court-stage">
           <canvas id="court-canvas" aria-label="篮球场与球员位置"></canvas>
+          <canvas id="court-canvas-3d" class="hidden" aria-label="3D 比赛转播画面"></canvas>
         </div>
 
         <div class="scrubber-bar">
@@ -125,6 +126,11 @@
             </div>
 
             <div class="playback-right">
+              <div class="view-mode-pills" role="group" aria-label="画面视角">
+                <button class="view-chip active" type="button" data-view-mode="tactical2d" aria-pressed="true">战术 2D</button>
+                <button class="view-chip" type="button" data-view-mode="broadcast3d" aria-pressed="false">转播 3D</button>
+                <button class="view-chip" type="button" data-view-mode="2k3d" aria-pressed="false">2K 视角</button>
+              </div>
               <button id="btn-tactical-overlays" class="chip-btn" type="button" aria-pressed="false" title="切换战术分析叠加层">战术叠加层</button>
               <label class="inline-check debug-check">
                 <input id="chk-debug" type="checkbox" disabled /> 复盘叠加

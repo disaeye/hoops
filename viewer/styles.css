@@ -450,7 +450,8 @@ body.inspector-collapsed .left-col {
   overflow: hidden;
 }
 
-#court-canvas {
+#court-canvas,
+#court-canvas-3d {
   width: 100%;
   height: auto;
   max-height: calc(100vh - 188px);
@@ -461,7 +462,8 @@ body.inspector-collapsed .left-col {
   background: #0b0e14;
 }
 
-body.inspector-collapsed #court-canvas {
+body.inspector-collapsed #court-canvas,
+body.inspector-collapsed #court-canvas-3d {
   width: min(100%, calc((100vh - 178px) * var(--court-aspect, 1.85)));
   max-height: calc(100vh - 178px);
 }
@@ -721,7 +723,7 @@ button:enabled:active { transform: translateY(0.5px); }
   overflow-wrap: anywhere;
 }
 
-body .hidden { display: none; }
+body .hidden { display: none !important; }
 
 .sims-container {
   max-height: 220px;
@@ -904,7 +906,9 @@ table.box-table th:first-child, table.box-table td:first-child {
   .action-status { grid-row: auto; order: 1; }
   .court-card { order: 2; }
   #court-canvas,
-  body.inspector-collapsed #court-canvas {
+  #court-canvas-3d,
+  body.inspector-collapsed #court-canvas,
+  body.inspector-collapsed #court-canvas-3d {
     width: 100%;
     max-height: none;
   }
@@ -1552,4 +1556,33 @@ table.box-table th:first-child, table.box-table td:first-child {
 
 #court-canvas {
   cursor: pointer;
+}
+
+/* ---- V3 3D / 2D Camera Mode Switcher ---- */
+.view-mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+}
+.view-chip {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.view-chip:hover {
+  color: var(--text);
+}
+.view-chip.active {
+  background: #2563eb;
+  color: #ffffff;
 }
