@@ -584,22 +584,6 @@ export class CourtRenderer {
       const activePassKind = resolvePassKind(trail, history, baseFrame.tick, this.passEvents);
       drawPassFlight(ctx, trail, history, activePassKind, toPx, scale, dpr, reduced);
     } else if (trail.length > 1 && !reduced) {
-      // Subtle floor shadow path underneath elevated shot arcs so 3D height reads clearly on 2D hardwood
-      if (ball.state === 3) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(11, 14, 20, 0.22)';
-        ctx.lineWidth = 1.6 * dpr;
-        ctx.setLineDash([3 * dpr, 4 * dpr]);
-        ctx.beginPath();
-        for (let i = 0; i < trail.length; i += 1) {
-          const [gx, gy] = toPx(trail[i].x, trail[i].y);
-          if (i === 0) ctx.moveTo(gx, gy);
-          else ctx.lineTo(gx, gy);
-        }
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.restore();
-      }
       ctx.save();
       ctx.lineCap = 'round';
       for (let i = 1; i < trail.length; i += 1) {
@@ -607,10 +591,11 @@ export class CourtRenderer {
         const p1 = projectBall(trail[i], toPx, scale, dpr);
         const ratio = i / (trail.length - 1);
         const st = trail[i].state;
-        // Soft outer glow on active shot flight
+        const apexBoost = st === 3 ? (1 + Math.min(0.65, (trail[i].z || 0) * 0.12)) : 1;
+        // Soft outer glow on active shot flight (width swells smoothly with shot-arc height)
         if (st === 3) {
           ctx.strokeStyle = `rgba(253, 224, 71, ${(0.10 + 0.24 * ratio).toFixed(2)})`;
-          ctx.lineWidth = Math.max(2.4 * dpr, 6.2 * dpr * ratio);
+          ctx.lineWidth = Math.max(2.4 * dpr, 5.4 * dpr * ratio * apexBoost);
           ctx.beginPath();
           ctx.moveTo(p0.x, p0.y);
           ctx.lineTo(p1.x, p1.y);
@@ -618,9 +603,9 @@ export class CourtRenderer {
         }
         const color = st === 4
           ? `rgba(254, 215, 170, ${(0.14 + 0.36 * ratio).toFixed(2)})`
-          : `rgba(251, 146, 60, ${(0.20 + 0.62 * ratio).toFixed(2)})`;
+          : `rgba(251, 146, 60, ${(0.22 + 0.62 * ratio).toFixed(2)})`;
         ctx.strokeStyle = color;
-        ctx.lineWidth = Math.max(1.2 * dpr, 3.2 * dpr * ratio);
+        ctx.lineWidth = Math.max(1.2 * dpr, 3.0 * dpr * ratio * apexBoost);
         ctx.beginPath();
         ctx.moveTo(p0.x, p0.y);
         ctx.lineTo(p1.x, p1.y);
@@ -672,9 +657,11 @@ export class CourtRenderer {
       drawBasketball3D(ctx, fxPx, fyPx, fxPx + shOff * 0.72, fyPx + shOff + 1.4 * dpr, passRad, shScale, false, dpr, ballSpin);
     } else {
       const { x: bxPx, y: liftY, groundY: byPx, radius: ballRad, shadowScale: shScale, dribble } = projectBall(ball, toPx, scale, dpr);
-      const zShiftX = Math.min(8 * dpr, ball.z * scale * 0.08);
+      const zPos = Math.max(0, ball.z);
+      const zShiftX = Math.min(16 * dpr, zPos * scale * 0.13);
+      const zShiftY = Math.min(18 * dpr, zPos * scale * 0.15);
       playerCircles.push({ x: bxPx, y: liftY, r: ballRad });
-      drawBasketball3D(ctx, bxPx, liftY, bxPx + zShiftX, byPx + 2 * dpr, ballRad, shScale, dribble, dpr, ballSpin);
+      drawBasketball3D(ctx, bxPx, liftY, bxPx + zShiftX, byPx + zShiftY + 2 * dpr, ballRad, shScale, dribble, dpr, ballSpin);
     }
 
     // Subtle rim net ripple & brief floating broadcast event callouts (+3, +2, AND-1, BLOCK, STEAL, OOB)

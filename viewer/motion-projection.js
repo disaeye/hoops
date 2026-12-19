@@ -246,11 +246,15 @@ export function ballTrailFor(history, current, next, alpha, frameNext = null) {
 // Screen-space projection for a 2D tactics board, not another physical coordinate.
 export function projectBall(ball, toPx, scale, dpr) {
   const [x, groundY] = toPx(ball.x, ball.y);
-  const lift = ball.z * scale * 0.72;
-  const margin = 12 * dpr;
+  // True top-down 2D projection: keep XY trajectory intuitive (straight toward rim with whisper-subtle
+  // overhead parallax <= 10px), expressing shot-arc height via perspective ball scale & shadow offset.
+  const zClamped = Math.max(0, ball.z);
+  const lift = Math.min(10 * dpr, zClamped * scale * 0.055);
+  const margin = 10 * dpr;
   const y = Math.max(Math.min(groundY, margin), groundY - lift);
-  const radius = Math.max(0.21 * scale, 3.7 * dpr) * (1 + Math.min(0.32, ball.z * 0.06));
-  const shadowScale = Math.max(0.42, 1 - ball.z * 0.12);
+  const baseRad = Math.max(0.21 * scale, 3.8 * dpr);
+  const radius = baseRad * (0.86 + Math.min(0.84, zClamped * 0.165));
+  const shadowScale = Math.max(0.36, 1 - zClamped * 0.125);
   return { x, y, groundY, radius, shadowScale, dribble: ball.state === DRIBBLE };
 }
 
