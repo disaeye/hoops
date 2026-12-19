@@ -328,4 +328,61 @@ resolveVisualSeparation(overlapPoses, [1.0, 1.0]);
 const sepDist = Math.hypot(overlapPoses[1].x - overlapPoses[0].x, overlapPoses[1].y - overlapPoses[0].y);
 assert.ok(sepDist >= 0.48, `Visual separation must push overlapping chest-to-chest players apart (>=0.48m), got ${sepDist}`);
 
-console.log('test_viewer3d_kinematics.mjs: ALL PASS (16/16 two-layer, M13 hand-ball coupling, cadence, IK & anti-clipping groups)');
+// 17. M14 No-Traveling Rule: moving ball-handler without GATHERED never cradles ball in two_hand mode
+const pRetreat = { ...pWireBase, roster_idx: 2, x_mm: 5000, y_mm: 0, vx_dm_s: -25, vy_dm_s: 0, visible_action: ACTION_IDS.DRIVE, public_flags: 0 };
+const poseRetreat = computePlayerPose(2, pRetreat, pRetreat, 0.5, { ownerSlot: 2, isDribble: true, rimX: 12.73, phase: 1, clockSec: 12.0 });
+assert.equal(poseRetreat.technique, 'retreat_dribble', 'Ungathered retreating drive must resolve retreat_dribble, not two-hand step_back_gather');
+assert.equal(poseRetreat.ballControl.mode, 'dribble', 'Retreating drive must stay in live dribble mode');
+
+const pCatchRun = { ...pWireBase, roster_idx: 2, x_mm: 4000, y_mm: 0, vx_dm_s: 36, vy_dm_s: 0, visible_action: ACTION_IDS.CATCH, public_flags: 0 };
+const poseCatchRun = computePlayerPose(2, pCatchRun, pCatchRun, 0.5, { ownerSlot: 2, isDribble: false, rimX: 12.73, phase: 1, clockSec: 12.1 });
+assert.equal(poseCatchRun.ballControl.mode, 'dribble', 'Fast-moving ball-handler in CATCH must dribble instead of cradling while running');
+
+const pSprintOwner = { ...pWireBase, roster_idx: 2, x_mm: 4000, y_mm: 0, vx_dm_s: 45, vy_dm_s: 0, visible_action: ACTION_IDS.SPRINT, public_flags: 0 };
+const poseSprintOwner = computePlayerPose(2, pSprintOwner, pSprintOwner, 0.5, { ownerSlot: 2, isDribble: false, rimX: 12.73, phase: 1, clockSec: 12.2 });
+assert.equal(poseSprintOwner.ballControl.mode, 'dribble', 'Sprinting ball-handler must dribble instead of traveling');
+
+// 18. M14 Continuous Stride Phase & Push-Dribble Forward Lead
+const trackerStride = new PlayerMotionTracker();
+let prevStride = -1;
+for (let k = 0; k < 20; k++) {
+  const vxDm = k < 10 ? 15 : 48;
+  const pMove = { ...pWireBase, roster_idx: 3, visible_action: ACTION_IDS.SPRINT, vx_dm_s: vxDm, vy_dm_s: 0 };
+  const pose = computePlayerPose(3, pMove, pMove, 0.0, { ownerSlot: -1, phase: 1, clockSec: 1.0 + k * 0.05, tracker: trackerStride });
+  if (prevStride >= 0) {
+    assert.ok(pose.stridePhase >= prevStride && pose.stridePhase - prevStride < 0.9, 'Stride phase must advance smoothly without snapping on speed jump');
+  }
+  prevStride = pose.stridePhase;
+}
+const couplerLead = new BallCoupler();
+const slowDribBall = couplerLead.update(
+  { x: 2.0, y: 0.0, z: 0.6, inFlight: false, spinRate: 4 },
+  { slot: 0, isOwner: true, speed: 0.5, technique: 'hesitation_dribble', ballControl: { mode: 'dribble', bounce01: 0.5, dribbleHandBlend: 1, dribbleFreq: 1.4 } },
+  mockSockets,
+  0.05,
+);
+const slowX = slowDribBall.x;
+const fastDribBall = couplerLead.update(
+  { x: 2.0, y: 0.0, z: 0.6, inFlight: false, spinRate: 8 },
+  { slot: 0, isOwner: true, speed: 5.0, technique: 'speed_burst_drive', ballControl: { mode: 'dribble', bounce01: 0.5, dribbleHandBlend: 1, dribbleFreq: 3.0 } },
+  mockSockets,
+  0.05,
+);
+assert.ok(fastDribBall.x > slowX + 0.10, `Fast burst dribble (${fastDribBall.x}) must push ball further ahead than slow dribble (${slowX})`);
+
+// P2 #4 coverage: stridePhase dt=0 idempotency, seek reset, and PASS follow-through
+const pIdleMove = { ...pWireBase, roster_idx: 3, visible_action: ACTION_IDS.SPRINT, vx_dm_s: 30, vy_dm_s: 0 };
+const spBefore = computePlayerPose(3, pIdleMove, pIdleMove, 0.0, { ownerSlot: -1, phase: 1, clockSec: 2.0, tracker: trackerStride }).stridePhase;
+const spSame = computePlayerPose(3, pIdleMove, pIdleMove, 0.0, { ownerSlot: -1, phase: 1, clockSec: 2.0, tracker: trackerStride }).stridePhase;
+assert.equal(spSame, spBefore, 'stridePhase must be idempotent when dt === 0');
+const spSeek = computePlayerPose(3, pIdleMove, pIdleMove, 0.0, { ownerSlot: -1, phase: 1, clockSec: 0.5, tracker: trackerStride }).stridePhase;
+assert.ok(spSeek >= 0 && spSeek < Math.PI * 2, 'stridePhase must reset cleanly on backward seek');
+
+const trackerPass = new PlayerMotionTracker();
+const pPass = { ...pWireBase, roster_idx: 6, visible_action: ACTION_IDS.PASS, vx_dm_s: 0, vy_dm_s: 0 };
+const pAfterPass = { ...pWireBase, roster_idx: 6, visible_action: ACTION_IDS.IDLE, vx_dm_s: 0, vy_dm_s: 0 };
+computePlayerPose(6, pPass, pPass, 0.0, { ownerSlot: 6, phase: 1, clockSec: 5.0, tracker: trackerPass });
+const posePassFollow = computePlayerPose(6, pAfterPass, pAfterPass, 0.0, { ownerSlot: -1, phase: 1, clockSec: 5.1, tracker: trackerPass });
+assert.ok(posePassFollow.rightHand.x > 0.35, `Pass follow-through must hold extended arm right after release, got ${posePassFollow.rightHand.x}`);
+
+console.log('test_viewer3d_kinematics.mjs: ALL PASS (18/18 two-layer, M13/M14 hand-ball coupling, no-traveling, cadence, stride & IK groups)');

@@ -270,8 +270,9 @@ export class BallCoupler {
         const hx = lerp(lH.x, rH.x, handT);
         const hy = lerp(lH.y, rH.y, handT);
         const hz = lerp(lH.z, rH.z, handT);
-        tx = hx + fwd.x * 0.055;
-        tz = hz + fwd.z * 0.055;
+        const pushLead = ownerPose.technique === 'retreat_dribble' ? 0.055 : clamp((ownerPose.speed || 0) * 0.042, 0.055, 0.22);
+        tx = hx + fwd.x * pushLead;
+        tz = hz + fwd.z * pushLead;
         // Exact floor (BALL_RADIUS) to active palm contact
         const palmBallY = Math.max(BALL_RADIUS + 0.12, hy - BALL_RADIUS * 0.78);
         ty = lerp(BALL_RADIUS, palmBallY, bc.bounce01);
@@ -517,6 +518,8 @@ export class PlayerMotionTracker {
       dribblePhase: 0, // continuous phase accumulator (prevents tempo-change snap)
       dribbleFreq: 1.85, // current smoothed dribble cadence (Hz)
       lastDribbleClockSec: -1,
+      stridePhase: 0,
+      lastStrideClockSec: -1,
       spinAccum: 0,
     };
   }
@@ -605,8 +608,24 @@ export class PlayerMotionTracker {
     }
     s.prevAirborne = airborne0;
 
+    // Continuous stride phase integration (zero phase snap on speed changes)
+    const speedNow = Math.hypot(vx, vy);
+    if (s.lastStrideClockSec < 0 || clockSec < s.lastStrideClockSec - 1e-4 || clockSec - s.lastStrideClockSec > 0.35) {
+      s.stridePhase = (slot * 1.7) % (Math.PI * 2);
+      s.lastStrideClockSec = clockSec;
+    } else {
+      const dtS = clamp(clockSec - s.lastStrideClockSec, 0, 0.25);
+      if (dtS > 1e-6) {
+        if (speedNow > 0.25 && !airborne0) {
+          s.stridePhase += (2.8 + speedNow * 2.15) * dtS;
+        }
+        s.lastStrideClockSec = clockSec;
+      }
+    }
+
     return {
       airborneSec: airborne0 && s.airborneStartSec >= 0 ? Math.max(0, clockSec - s.airborneStartSec) : -1,
+      stridePhase: s.stridePhase,
       landDecay: clamp(1 - (clockSec - s.lastLandSec) / 0.18, 0, 1),
       releaseDecay: clamp(1 - (clockSec - s.lastReleaseSec) / 0.24, 0, 1),
       lastReleaseAction: s.lastReleaseAction,
@@ -644,7 +663,7 @@ export class PlayerMotionTracker {
       targetFreq = 1.24 + clamp(speed * 0.08, 0, 0.22);
       apexHeight = 1.08;
       hangBias = 0.44;
-    } else if (technique === 'protect_dribble' || technique === 'power_backdown') {
+    } else if (technique === 'protect_dribble' || technique === 'retreat_dribble' || technique === 'power_backdown') {
       targetFreq = 1.65 + clamp(speed * 0.14, 0, 0.55);
       apexHeight = 0.90;
       hangBias = 0.26;
@@ -819,16 +838,16 @@ export function resolveMicroTechnique(action, flags, kin, context = {}) {
     }
     case ACTION_IDS.DRIVE: {
       if (contact && spinAccum > 1.25) return 'spin_move';
-      if (distRim < 4.5 && (latFlipCount >= 1 || Math.abs(latV) > 1.65)) return 'euro_step';
+      if ((gathered || distRim < 3.4) && distRim < 4.5 && (latFlipCount >= 1 || Math.abs(latV) > 1.65)) return 'euro_step';
       if (latFlipCount >= 1 || Math.abs(latV) > 1.45) return 'crossover';
-      if (velTowardRim < -1.1) return 'step_back_gather';
+      if (velTowardRim < -1.1) return gathered ? 'step_back_gather' : 'retreat_dribble';
       return 'speed_burst_drive';
     }
     case ACTION_IDS.DRIBBLE: {
-      if (gathered) return 'triple_threat_jab';
+      if (gathered && speed <= 1.05) return 'triple_threat_jab';
       if (contact) return 'protect_dribble';
       if (latFlipCount >= 1 || Math.abs(latV) > 1.35) return 'crossover';
-      if (velTowardRim < -1.0) return 'step_back_gather';
+      if (velTowardRim < -1.0) return gathered ? 'step_back_gather' : 'retreat_dribble';
       return 'hesitation_dribble';
     }
     case ACTION_IDS.POST_UP: {
@@ -842,6 +861,9 @@ export function resolveMicroTechnique(action, flags, kin, context = {}) {
       return speed > 3.0 ? 'skinny_fight_over' : 'under_trail';
     }
     case ACTION_IDS.CATCH: {
+      if (isOwner && !airborne && (context.isDribble || speed > 1.15)) {
+        return speed > 3.2 ? 'speed_burst_drive' : 'hesitation_dribble';
+      }
       return airborne ? 'aerial_catch' : 'catch_reach';
     }
     case ACTION_IDS.DEF_SLIDE: {
@@ -866,14 +888,16 @@ export function resolveMicroTechnique(action, flags, kin, context = {}) {
       return 'fallen_recovery';
     }
     case ACTION_IDS.SPRINT: {
+      if (isOwner && !airborne && !gathered) return 'speed_burst_drive';
       return 'sprint_cut';
     }
     case ACTION_IDS.JOG: {
+      if (isOwner && !airborne && !gathered) return speed > 3.0 ? 'speed_burst_drive' : 'hesitation_dribble';
       return 'jog_relocate';
     }
     default: {
-      if (isOwner && gathered) return 'triple_threat_jab';
-      if (isOwner) return 'hesitation_dribble';
+      if (isOwner && gathered && speed <= 1.05) return 'triple_threat_jab';
+      if (isOwner) return speed > 3.0 ? 'speed_burst_drive' : 'hesitation_dribble';
       if (phase === 1 && distRim < 11.5) return 'ready_to_shoot';
       return 'idle_relaxed';
     }
@@ -919,6 +943,7 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
   const landDecay = hist ? hist.landDecay : 0;
   const releaseDecay = hist ? hist.releaseDecay : 0;
   const dribbleHand = hist ? hist.dribbleHand : 1;
+  const stridePhase = hist ? hist.stridePhase : (clockSec * (3.2 + speed * 1.9) + slot * 1.7);
 
   // True engine-grounded parabolic jump elevation (never floats when airborne bit == 0!)
   // On takeoff transitions (!airborne0 && airborne1), use the target airborne action's curve for C0 continuity.
@@ -1175,10 +1200,21 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       torsoElevation = 0.82;
       leanForward = 0.18;
       torsoTwist = Math.sin(clockSec * 18.0) * 0.85;
-      rightHand = { x: 0.32, y: 1.06, z: 0.15 };
-      leftHand = { x: 0.32, y: 1.06, z: -0.15 };
       ringPulse = 0.65;
-      ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
+      if (gathered) {
+        rightHand = { x: 0.32, y: 1.06, z: 0.15 };
+        leftHand = { x: 0.32, y: 1.06, z: -0.15 };
+        ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
+      } else {
+        const drib = context.tracker
+          ? context.tracker.advanceDribble(slot, 'crossover', speed, clockSec)
+          : { dribblePhase: clockSec * 2.6 + slot * 0.3, dribbleFreq: 2.6, dribbleHandBlend: dribbleHand, hangBias: 0.10, apexHeight: 0.72 };
+        const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
+        const handY = lerp(0.56, drib.apexHeight + 0.14, wave.handFollow01);
+        rightHand = { x: 0.32, y: drib.dribbleHandBlend >= 0 ? handY : 1.04, z: 0.24 };
+        leftHand = { x: 0.32, y: drib.dribbleHandBlend < 0 ? handY : 1.04, z: -0.24 };
+        ballControl = { mode: 'dribble', bounce01: wave.bounce01, dribbleHandBlend: drib.dribbleHandBlend, dribbleFreq: drib.dribbleFreq };
+      }
       break;
     }
     case 'step_back_gather': {
@@ -1199,6 +1235,32 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       leftHand = { x: 0.34, y: 1.06 - jab, z: -0.15 };
       ringPulse = 0.45;
       ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
+      break;
+    }
+    case 'retreat_dribble': {
+      const drib = context.tracker
+        ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
+        : { dribblePhase: clockSec * 1.85 + slot * 0.3, dribbleFreq: 1.85, dribbleHandBlend: dribbleHand, hangBias: 0.26, apexHeight: 0.90 };
+      const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
+      const handY = lerp(0.56, drib.apexHeight + 0.14, wave.handFollow01);
+      const retSign = drib.dribbleHandBlend >= 0 ? 1 : -1;
+      torsoElevation = 0.80;
+      leanForward = -0.10; // Slight athletic backpedal balance
+      torsoTwist = 0.28 * retSign;
+      if (retSign >= 0) {
+        rightHand = { x: 0.28, y: handY, z: 0.32 };
+        leftHand = { x: 0.34, y: 1.12, z: -0.34 };
+      } else {
+        leftHand = { x: 0.28, y: handY, z: -0.32 };
+        rightHand = { x: 0.34, y: 1.12, z: 0.34 };
+      }
+      ringPulse = 0.50;
+      ballControl = {
+        mode: gathered ? 'two_hand' : 'dribble',
+        bounce01: wave.bounce01,
+        dribbleHandBlend: drib.dribbleHandBlend,
+        dribbleFreq: drib.dribbleFreq,
+      };
       break;
     }
     case 'protect_dribble': {
@@ -1406,9 +1468,8 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       break;
     }
     case 'sprint_cut': {
-      const freq = 6.2 + speed * 1.15;
-      const stride = Math.sin(clockSec * freq + slot * 1.7);
-      const bob = Math.abs(Math.cos(clockSec * freq + slot * 1.7)) * 0.06;
+      const stride = Math.sin(stridePhase);
+      const bob = Math.abs(Math.cos(stridePhase)) * 0.055;
       torsoElevation = 0.86 + bob;
       leanForward = clamp(0.16 + speed * 0.03, 0.16, 0.34);
       rightHand = { x: 0.22 + stride * 0.26, y: 1.00 - stride * 0.10, z: 0.30 };
@@ -1416,9 +1477,8 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       break;
     }
     case 'jog_relocate': {
-      const freq = 4.6 + speed * 0.9;
-      const stride = Math.sin(clockSec * freq + slot * 1.7);
-      const bob = Math.abs(Math.cos(clockSec * freq + slot * 1.7)) * 0.04;
+      const stride = Math.sin(stridePhase);
+      const bob = Math.abs(Math.cos(stridePhase)) * 0.038;
       torsoElevation = 0.90 + bob;
       leanForward = clamp(speed * 0.035, 0.04, 0.16);
       rightHand = { x: 0.18 + stride * 0.16, y: 1.02 - stride * 0.06, z: 0.28 };
@@ -1435,8 +1495,8 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
     }
     default: {
       if (speed > 0.6) {
-        const stride = Math.sin(clockSec * (4.5 + speed * 1.1) + slot * 1.7);
-        const bob = Math.abs(Math.cos(clockSec * (4.5 + speed * 1.1) + slot * 1.7)) * 0.05;
+        const stride = Math.sin(stridePhase);
+        const bob = Math.abs(Math.cos(stridePhase)) * 0.045;
         torsoElevation = 0.90 + bob;
         rightHand = { x: 0.18 + stride * 0.20, y: 1.02 - stride * 0.08, z: 0.30 };
         leftHand = { x: 0.18 - stride * 0.20, y: 1.02 + stride * 0.08, z: -0.30 };
@@ -1451,10 +1511,15 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
     leanForward += 0.06 * landDecay;
   }
 
-  // Subtle shooting follow-through wrist hold right after release
-  if (releaseDecay > 0 && hist && hist.lastReleaseAction === ACTION_IDS.JUMP_SHOT && !isOwner) {
-    rightHand.y = lerp(rightHand.y, 1.90, releaseDecay * 0.7);
-    rightHand.x = lerp(rightHand.x, 0.32, releaseDecay * 0.7);
+  // Shooting & passing follow-through hold right after release
+  if (releaseDecay > 0 && hist && !isOwner) {
+    if (hist.lastReleaseAction === ACTION_IDS.JUMP_SHOT) {
+      rightHand.y = lerp(rightHand.y, 1.92, releaseDecay * 0.72);
+      rightHand.x = lerp(rightHand.x, 0.34, releaseDecay * 0.72);
+    } else if (hist.lastReleaseAction === ACTION_IDS.PASS) {
+      rightHand.x = lerp(rightHand.x, 0.48, releaseDecay * 0.65);
+      leftHand.x = lerp(leftHand.x, 0.44, releaseDecay * 0.65);
+    }
   }
 
   // Physical contact micro-jolt feedback (excluding screen-recoil which already encodes it)
@@ -1481,7 +1546,18 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       technique === 'pocket_pass'
     ) {
       ballControl = { mode: 'right_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
-    } else if (context.isDribble && !gathered && action !== ACTION_IDS.JUMP_SHOT && action !== ACTION_IDS.LAYUP && action !== ACTION_IDS.DUNK && action !== ACTION_IDS.PASS) {
+    } else if (
+      (context.isDribble || (!airborne && speed > 1.05)) &&
+      !gathered &&
+      phase !== 6 &&
+      action !== ACTION_IDS.JUMP_SHOT &&
+      action !== ACTION_IDS.LAYUP &&
+      action !== ACTION_IDS.DUNK &&
+      action !== ACTION_IDS.PASS &&
+      action !== ACTION_IDS.REBOUND &&
+      action !== ACTION_IDS.DIVE &&
+      action !== ACTION_IDS.FALL
+    ) {
       const drib = context.tracker
         ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
         : { dribblePhase: clockSec * 1.9 + slot * 0.3, dribbleFreq: 1.9, dribbleHandBlend: dribbleHand, hangBias: 0.22, apexHeight: 0.90 };
@@ -1584,6 +1660,7 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
     leanForward,
     leanSide,
     torsoTwist,
+    stridePhase,
     rightHand,
     leftHand,
     ballControl,
@@ -1741,6 +1818,26 @@ export class StylizedJerseyRig {
       this.bodyPivot.add(m);
     }
 
+    // M14: Articulated athletic legs + sneakers (shorts thigh + skin shin + sneaker) in root space
+    const thighGeo = new THREE.CylinderGeometry(0.072, 0.056, 1.0, 8, 1, false);
+    const shinGeo = new THREE.CylinderGeometry(0.048, 0.038, 1.0, 8, 1, false);
+    const shoeGeo = new THREE.BoxGeometry(0.20, 0.07, 0.095);
+    this.shortsMat = new THREE.MeshStandardMaterial({ color: primary, roughness: 0.62, metalness: 0.04 });
+    this.shoeMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.45, metalness: 0.06 });
+    this.rightThigh = new THREE.Mesh(thighGeo, this.shortsMat);
+    this.rightShin = new THREE.Mesh(shinGeo, this.handMat);
+    this.rightShoe = new THREE.Mesh(shoeGeo, this.shoeMat);
+    this.leftThigh = new THREE.Mesh(thighGeo, this.shortsMat);
+    this.leftShin = new THREE.Mesh(shinGeo, this.handMat);
+    this.leftShoe = new THREE.Mesh(shoeGeo, this.shoeMat);
+    for (const m of [this.rightThigh, this.rightShin, this.rightShoe, this.leftThigh, this.leftShin, this.leftShoe]) {
+      m.castShadow = true;
+      this.root.add(m);
+    }
+    this._vHip = new THREE.Vector3();
+    this._vKnee = new THREE.Vector3();
+    this._vFoot = new THREE.Vector3();
+
     this._vShoulder = new THREE.Vector3();
     this._vElbow = new THREE.Vector3();
     this._vHand = new THREE.Vector3();
@@ -1781,6 +1878,7 @@ export class StylizedJerseyRig {
     this.ringMat.color.set(primary);
     this.arrowMat.color.set(accent);
     this.bandMat.color.set(accent);
+    if (this.shortsMat) this.shortsMat.color.set(primary);
   }
 
   _orientCylinder(mesh, pA, pB) {
@@ -1811,6 +1909,83 @@ export class StylizedJerseyRig {
     elbowMesh.position.copy(this._vElbow);
     this._orientCylinder(upperMesh, this._vShoulder, this._vElbow);
     this._orientCylinder(foreMesh, this._vElbow, this._vHand);
+  }
+
+  _updateLegPair(pose, hipY) {
+    const h = this.heightScale;
+    const w = this.widthScale;
+    const stride = Math.sin(pose.stridePhase || 0);
+    const spd01 = clamp((pose.speed || 0) / 4.8, 0, 1);
+    const isWideStance =
+      pose.technique === 'wide_wall_screen' ||
+      pose.technique === 'seal_boxout' ||
+      pose.technique === 'mirror_slide' ||
+      pose.technique === 'hand_in_face_pressure' ||
+      pose.technique === 'closeout_chop';
+    const stanceZ = (isWideStance ? 0.21 : 0.125) * w;
+
+    for (let side = -1; side <= 1; side += 2) {
+      const isRight = side > 0;
+      const thighMesh = isRight ? this.rightThigh : this.leftThigh;
+      const shinMesh = isRight ? this.rightShin : this.leftShin;
+      const shoeMesh = isRight ? this.rightShoe : this.leftShoe;
+
+      const legSign = isRight ? 1 : -1;
+      const swing = stride * legSign;
+      let footX = 0;
+      let footY = 0.038 + (pose.z || 0);
+      let footZ = stanceZ * legSign;
+      let kneeBiasX = 0.08;
+
+      if (pose.airborne) {
+        // Athletic mid-air leg pose: layup drives right knee up, fadeaway kicks lead leg, dunk tucks knees
+        const isLayup = pose.action === ACTION_IDS.LAYUP;
+        const isFade = pose.technique === 'fadeaway' || pose.technique === 'stepback_three';
+        if (isLayup && isRight) {
+          footX = 0.14;
+          footY = Math.max(0.18, (pose.z || 0) + 0.28 * h);
+          kneeBiasX = 0.26;
+        } else if (isFade && !isRight) {
+          footX = 0.24;
+          footY = Math.max(0.14, (pose.z || 0) + 0.14 * h);
+          kneeBiasX = 0.14;
+        } else {
+          footX = -0.10;
+          footY = Math.max(0.12, (pose.z || 0) + 0.18 * h);
+          kneeBiasX = 0.20;
+        }
+      }
+      let shoePitch = 0;
+      if (pose.airborne) {
+        shoePitch = -0.22;
+      }
+      if (!pose.airborne && spd01 > 0.08) {
+        const amp = (isWideStance ? 0.16 : 0.30) * spd01 * h;
+        footX = swing * amp;
+        // Planted stance shoe stays flat (rotZ=0, y=0.038 > 0.035 half-height); swing shoe lifts & tilts toe-up
+        const lift = Math.max(0, swing) * 0.15 * spd01 * h;
+        shoePitch = swing > 0 ? clamp(swing * 0.22 * spd01, 0, 0.24) : 0;
+        const rotClearance = shoePitch > 0 ? (0.10 * Math.sin(shoePitch) + 0.035 * Math.cos(shoePitch) - 0.035) : 0;
+        footY = 0.038 + lift + rotClearance;
+        kneeBiasX = 0.14 + Math.max(0, swing) * 0.10;
+      } else if (!pose.airborne) {
+        footX = isWideStance ? 0.04 * legSign : 0.02 * legSign;
+        kneeBiasX = isWideStance ? 0.12 : 0.06;
+      }
+
+      this._vHip.set(0, hipY, 0.115 * w * legSign);
+      this._vFoot.set(footX, footY, footZ);
+      const thighLen = Math.max(0.24, (hipY - (pose.z || 0)) * 0.54);
+      const shinLen = Math.max(0.24, (hipY - (pose.z || 0)) * 0.52);
+      // Knees always bend forward (+X) and slightly outward
+      this._vPole.set(kneeBiasX + 0.45, 0.10, legSign * (isWideStance ? 0.42 : 0.14));
+      solveTwoBoneArmIK(this._vHip, this._vFoot, thighLen, shinLen, this._vPole, this._vKnee);
+
+      this._orientCylinder(thighMesh, this._vHip, this._vKnee);
+      this._orientCylinder(shinMesh, this._vKnee, this._vFoot);
+      shoeMesh.position.set(this._vFoot.x + 0.04, this._vFoot.y, this._vFoot.z);
+      shoeMesh.rotation.z = shoePitch;
+    }
   }
 
   /**
@@ -1860,6 +2035,7 @@ export class StylizedJerseyRig {
 
     this._updateArmIK(this.rightUpperArm, this.rightElbow, this.rightForeArm, 0.28, b.rx, rLocalY, b.rz);
     this._updateArmIK(this.leftUpperArm, this.leftElbow, this.leftForeArm, -0.28, b.lx, lLocalY, b.lz);
+    this._updateLegPair(pose, baseY + pose.z + 0.04 * this.heightScale);
 
     const scale = pose.isOwner ? 1.14 : 1.0 + pose.ringPulse * 0.10;
     this.ring.scale.set(this.ringBaseScaleX * scale, 1, this.ringBaseScaleZ * scale);
