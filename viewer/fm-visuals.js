@@ -86,6 +86,45 @@ export function buildPassTrajectory(history, trail) {
 }
 
 /**
+ * Build a shooter-anchored trajectory for an active shot in flight:
+ * prepends the shooter's release position from the tick immediately preceding
+ * ball_state === 3 so the shot arc never starts detached in mid-air.
+ */
+export function buildShotTrajectory(history, trail) {
+  if (!Array.isArray(trail) || trail.length === 0) return [];
+  const out = [...trail];
+  const firstPt = out[0];
+  if (!firstPt || !Number.isFinite(firstPt.x) || !Number.isFinite(firstPt.y)) return out;
+  if (Array.isArray(history) && history.length >= 2) {
+    let idx = history.length - 1;
+    while (
+      idx > 0
+      && history[idx]
+      && history[idx - 1]
+      && history[idx].ball_state === 3
+      && history[idx - 1].tick === history[idx].tick - 1
+      && history[idx - 1].quarter === history[idx].quarter
+    ) {
+      idx -= 1;
+    }
+    const releaseFrame = history[idx];
+    if (releaseFrame && releaseFrame.ball_state !== 3 && releaseFrame.ball_owner_slot >= 0) {
+      const shooter = releaseFrame.players?.[releaseFrame.ball_owner_slot];
+      if (shooter && shooter.roster_idx !== 0xff && Number.isFinite(shooter.x_mm) && Number.isFinite(shooter.y_mm)) {
+        const rx = shooter.x_mm / 1000;
+        const ry = shooter.y_mm / 1000;
+        const rz = Math.max(1.8, (releaseFrame.ball_z_mm || 2100) / 1000);
+        const dist = Math.hypot(firstPt.x - rx, firstPt.y - ry);
+        if (dist > 0.12 && dist < 4.5) {
+          out.unshift({ x: rx, y: ry, z: rz, state: 3 });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Extract up to 2 recent completed pass links from consecutive history frames
  * (used only when Tactical Overlays are enabled).
  */
@@ -434,52 +473,82 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
     ctx.restore();
   }
 
-  // 5. Tier 2: Anisotropic Oriented-Shoulder Broadcast Athlete Disc (M12 body physics in 2D!)
+  // 5. Tier 2: Anisotropic Oriented-Shoulder Broadcast Athlete Disc (M12/M20 broadcast polish)
   ctx.save();
   ctx.translate(px, drawY);
   ctx.rotate(-ang);
 
-  const bodyFill = isFallen ? '#475569' : (isHome ? '#1D4ED8' : '#B91C1C');
   const shoulderFill = isFallen ? '#334155' : (isHome ? '#1E3A8A' : '#7F1D1D');
   const rimStroke = hasBall ? '#FDE047' : '#F8FAFC';
 
-  // Oriented athletic shoulders (wider laterally along +/-Y in local facing frame)
+  // Subtle ball-handler forearm reach toward held/dribbled ball (grounding hand-ball coupling)
+  if (hasBall && !isFallen) {
+    ctx.strokeStyle = isHome ? '#1E40AF' : '#991B1B';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = Math.max(2.6 * dpr, drawRad * 0.30);
+    ctx.beginPath();
+    ctx.moveTo(drawRad * 0.18, isAirborne ? 0 : drawRad * 0.62);
+    ctx.lineTo(drawRad * (isAirborne ? 0.88 : 1.02), isAirborne ? 0 : drawRad * 0.54);
+    ctx.stroke();
+  }
+
+  // Oriented athletic shoulders (dark subtle contour avoids double-white-ring clutter in traffic)
   if (!isFallen) {
     ctx.fillStyle = shoulderFill;
     ctx.beginPath();
     ctx.ellipse(-drawRad * 0.08, 0, drawRad * 0.74, drawRad * 1.18, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = rimStroke;
-    ctx.lineWidth = 1.35 * dpr;
+    ctx.strokeStyle = 'rgba(11, 14, 20, 0.56)';
+    ctx.lineWidth = 1.25 * dpr;
     ctx.stroke();
   }
 
-  // Core crisp jersey disc
-  ctx.fillStyle = bodyFill;
+  // Core crisp jersey disc with subtle studio 3D radial shading
+  const bodyGrad = ctx.createRadialGradient(
+    -drawRad * 0.30,
+    -drawRad * 0.30,
+    drawRad * 0.08,
+    0,
+    0,
+    drawRad,
+  );
+  if (isFallen) {
+    bodyGrad.addColorStop(0, '#64748B');
+    bodyGrad.addColorStop(1, '#334155');
+  } else if (isHome) {
+    bodyGrad.addColorStop(0, '#3B82F6');
+    bodyGrad.addColorStop(0.55, '#1D4ED8');
+    bodyGrad.addColorStop(1, '#1E3A8A');
+  } else {
+    bodyGrad.addColorStop(0, '#EF4444');
+    bodyGrad.addColorStop(0.55, '#B91C1C');
+    bodyGrad.addColorStop(1, '#7F1D1D');
+  }
+  ctx.fillStyle = bodyGrad;
   ctx.beginPath();
   ctx.arc(0, 0, drawRad, 0, Math.PI * 2);
   ctx.fill();
 
   // Subtle top-left studio rim sheen
-  ctx.strokeStyle = isHome ? 'rgba(191, 219, 254, 0.30)' : 'rgba(254, 202, 202, 0.28)';
-  ctx.lineWidth = 1.0 * dpr;
+  ctx.strokeStyle = isHome ? 'rgba(191, 219, 254, 0.28)' : 'rgba(254, 202, 202, 0.26)';
+  ctx.lineWidth = 0.95 * dpr;
   ctx.beginPath();
   ctx.arc(0, 0, drawRad * 0.82, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Crisp outer rim stroke
+  // Crisp outer rim stroke (exclusive to core jersey disc)
   ctx.strokeStyle = rimStroke;
-  ctx.lineWidth = (hasBall ? 2.2 : 1.7) * dpr;
+  ctx.lineWidth = (hasBall ? 2.2 : 1.65) * dpr;
   ctx.beginPath();
   ctx.arc(0, 0, drawRad, 0, Math.PI * 2);
   ctx.stroke();
 
   // Crisp Directional Facing Nose / Visor Arc
   ctx.lineCap = 'round';
-  ctx.strokeStyle = hasBall ? 'rgba(253, 224, 71, 0.96)' : 'rgba(248, 250, 252, 0.90)';
-  ctx.lineWidth = 2.4 * dpr;
+  ctx.strokeStyle = hasBall ? 'rgba(253, 224, 71, 0.96)' : 'rgba(248, 250, 252, 0.88)';
+  ctx.lineWidth = 2.3 * dpr;
   ctx.beginPath();
-  ctx.arc(0, 0, drawRad + 2.2 * dpr, -0.46, 0.46);
+  ctx.arc(0, 0, drawRad + 2.2 * dpr, -0.44, 0.44);
   ctx.stroke();
 
   ctx.restore();
@@ -507,12 +576,12 @@ export function heldBallScreenPos(ownerGeom, isAirborne, ballZ, scale, dpr, drib
   const rx = -fy;
   const ry = fx;
   const heightNorm = Math.max(0, Math.min(1, (ballZ - 0.12) / 0.98));
-  const fwdDist = isAirborne ? drawRad * 0.78 : drawRad * (0.90 + 0.14 * (1 - heightNorm));
-  const sideDist = isAirborne ? 0 : drawRad * (0.56 + 0.10 * Math.sin(dribblePhase));
+  const fwdDist = isAirborne ? drawRad * 0.92 : drawRad * (1.06 + 0.14 * (1 - heightNorm));
+  const sideDist = isAirborne ? 0 : drawRad * (0.58 + 0.08 * Math.sin(dribblePhase));
   const bxPx = px + fx * fwdDist + rx * sideDist;
   const byPx = drawY + fy * fwdDist + ry * sideDist;
-  const baseRad = Math.max(0.22 * scale, 4.0 * dpr);
-  const radius = baseRad * (0.82 + 0.28 * heightNorm);
+  const baseRad = Math.max(0.25 * scale, 4.5 * dpr);
+  const radius = baseRad * (0.84 + 0.28 * heightNorm);
   const shadowScale = 0.66 + 0.34 * (1 - heightNorm);
   const floorHit = !isAirborne && ballZ <= 0.30;
   return { bxPx, byPx, radius, shadowScale, heightNorm, floorHit };
@@ -600,6 +669,27 @@ export function drawPassFlight(ctx, rawTrail, history, passKind, toPx, scale, dp
     }
   }
 
+  // Leading velocity chevron on active passes so direction reads instantaneously
+  if (pts.length >= 2) {
+    const tip = pts[pts.length - 1];
+    const prev = pts[pts.length - 2];
+    const segD = Math.hypot(tip.x - prev.x, tip.y - prev.y);
+    if (segD > 4 * dpr) {
+      const pAng = Math.atan2(tip.y - prev.y, tip.x - prev.x);
+      const back = Math.min(segD * 0.35, 10 * dpr);
+      const ax = tip.x - Math.cos(pAng) * back;
+      const ay = tip.y - Math.sin(pAng) * back;
+      const wing = 5.2 * dpr;
+      ctx.strokeStyle = `rgba(${meta.accent}, 0.88)`;
+      ctx.lineWidth = 1.8 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(ax - Math.cos(pAng - 0.55) * wing, ay - Math.sin(pAng - 0.55) * wing);
+      ctx.lineTo(ax, ay);
+      ctx.lineTo(ax - Math.cos(pAng + 0.55) * wing, ay - Math.sin(pAng + 0.55) * wing);
+      ctx.stroke();
+    }
+  }
+
   ctx.restore();
 }
 
@@ -607,10 +697,14 @@ export function drawPassFlight(ctx, rawTrail, history, passKind, toPx, scale, dp
  * Draw crisp 3D-shaded NBA basketball with height-driven ground shadow and classic curved seams.
  */
 export function drawBasketball3D(ctx, bxPx, liftY, shadowX, shadowY, ballRad, shScale, dribble, dpr, spinAngle = 0) {
-  // Soft ground shadow (scales and fades with ball.z height)
-  ctx.fillStyle = `rgba(8, 11, 18, ${((dribble ? 0.46 : 0.38) * shScale).toFixed(2)})`;
+  // Dual-layer ground shadow (soft penumbra + dark core reads cleanly on both maple & dark slate paint)
+  ctx.fillStyle = `rgba(4, 7, 13, ${((dribble ? 0.24 : 0.22) * shScale).toFixed(2)})`;
   ctx.beginPath();
-  ctx.ellipse(shadowX, shadowY, ballRad * 0.98 * shScale, ballRad * 0.62 * shScale, 0, 0, Math.PI * 2);
+  ctx.ellipse(shadowX, shadowY, ballRad * 1.24 * shScale, ballRad * 0.78 * shScale, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = `rgba(4, 7, 13, ${((dribble ? 0.54 : 0.46) * shScale).toFixed(2)})`;
+  ctx.beginPath();
+  ctx.ellipse(shadowX, shadowY, ballRad * 0.94 * shScale, ballRad * 0.58 * shScale, 0, 0, Math.PI * 2);
   ctx.fill();
 
   // Warm orange radial body
@@ -651,8 +745,14 @@ export function drawBasketball3D(ctx, bxPx, liftY, shadowX, shadowY, ballRad, sh
   ctx.stroke();
   ctx.restore();
 
-  ctx.strokeStyle = '#431407';
-  ctx.lineWidth = 1.2 * dpr;
+  // Crisp specular glint for immediate broadcast legibility over red jerseys & dark paint
+  ctx.fillStyle = 'rgba(255, 247, 237, 0.52)';
+  ctx.beginPath();
+  ctx.arc(bxPx - ballRad * 0.32, liftY - ballRad * 0.32, ballRad * 0.20, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#2C0B02';
+  ctx.lineWidth = 1.35 * dpr;
   ctx.beginPath();
   ctx.arc(bxPx, liftY, ballRad, 0, Math.PI * 2);
   ctx.stroke();

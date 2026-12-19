@@ -7,6 +7,7 @@ import { displayPlayerName } from './display-name.js';
 import {
   HIGH_SIGNAL_ACTIONS,
   actionAccentColor,
+  buildShotTrajectory,
   drawBasketball3D,
   drawCourtRhythm,
   drawFmPlayer,
@@ -61,6 +62,20 @@ export function hitTestPlayerGeom(geoms, canvasX, canvasY, extraPadPx = 6) {
     }
   }
   return best;
+}
+
+/**
+ * Painter's Z-order for 2D top-down athletes:
+ * grounded off-ball (north-to-south by py) -> grounded ball-handler -> airborne athletes.
+ */
+export function sortPlayersForDraw(entries) {
+  return [...entries].sort((a, b) => {
+    const tierA = a.state.isAirborne ? 2 : (a.state.hasBall ? 1 : 0);
+    const tierB = b.state.isAirborne ? 2 : (b.state.hasBall ? 1 : 0);
+    if (tierA !== tierB) return tierA - tierB;
+    if (a.geom.py !== b.geom.py) return a.geom.py - b.geom.py;
+    return a.slot - b.slot;
+  });
 }
 
 export class CourtRenderer {
@@ -330,6 +345,7 @@ export class CourtRenderer {
     const reservedLabelAreas = [];
     const playerGeomBySlot = new Array(10).fill(null);
     const currentPlayerGeom = [];
+    const drawEntries = [];
     const samePhase = prevFrame?.tick === baseFrame.tick - 1 && prevFrame.quarter === baseFrame.quarter
       && prevFrame.game_phase === baseFrame.game_phase;
 
@@ -396,10 +412,10 @@ export class CourtRenderer {
         name: shortDisplayName(info, jersey),
       });
 
-      drawFmPlayer(
-        ctx,
+      drawEntries.push({
+        slot: s,
         geom,
-        {
+        state: {
           isHome,
           jersey,
           hasBall,
@@ -418,26 +434,10 @@ export class CourtRenderer {
           cutIntensity,
           tick: baseFrame.tick,
         },
-        dpr,
-        scale,
-        reduced,
-        showTactical,
-      );
-
-      if (this.selectedSlot === s) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(px, drawY, drawRad + 5.5 * dpr, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.32)';
-        ctx.lineWidth = 4.5 * dpr;
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(px, drawY, drawRad + 3.5 * dpr, 0, Math.PI * 2);
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.0 * dpr;
-        ctx.stroke();
-        ctx.restore();
-      }
+        debugStamina: (this.showDebug && debugFrame && debugFrame.player_debug[s])
+          ? debugFrame.player_debug[s].cum_stamina
+          : null,
+      });
 
       // 3-Tier Label Focus Hierarchy:
       // - Default Broadcast Mode: minimal surname ONLY for ball handler (plus brief shooter/passer/receiver)
@@ -500,15 +500,33 @@ export class CourtRenderer {
         }
       }
 
-      if (this.showDebug && debugFrame && debugFrame.player_debug[s]) {
-        const ds = debugFrame.player_debug[s];
-        const barW = rad * 2;
-        const bx0 = px - rad;
-        const by0 = drawY - drawRad - 7 * dpr;
+    }
+
+    for (const entry of sortPlayersForDraw(drawEntries)) {
+      const { slot: s, geom, state, debugStamina } = entry;
+      drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical);
+      if (this.selectedSlot === s) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(geom.px, geom.drawY, geom.drawRad + 5.5 * dpr, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.32)';
+        ctx.lineWidth = 4.5 * dpr;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(geom.px, geom.drawY, geom.drawRad + 3.5 * dpr, 0, Math.PI * 2);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.0 * dpr;
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (debugStamina !== null) {
+        const barW = geom.rad * 2;
+        const bx0 = geom.px - geom.rad;
+        const by0 = geom.drawY - geom.drawRad - 7 * dpr;
         ctx.fillStyle = 'rgba(15,23,42,0.85)';
         ctx.fillRect(bx0, by0, barW, 4 * dpr);
         ctx.fillStyle = '#22c55e';
-        ctx.fillRect(bx0, by0, barW * (ds.cum_stamina / 100), 4 * dpr);
+        ctx.fillRect(bx0, by0, barW * (debugStamina / 100), 4 * dpr);
       }
     }
 
@@ -583,35 +601,38 @@ export class CourtRenderer {
     if (ball.state === 2 && trail.length >= 1) {
       const activePassKind = resolvePassKind(trail, history, baseFrame.tick, this.passEvents);
       drawPassFlight(ctx, trail, history, activePassKind, toPx, scale, dpr, reduced);
-    } else if (trail.length > 1 && !reduced) {
-      ctx.save();
-      ctx.lineCap = 'round';
-      for (let i = 1; i < trail.length; i += 1) {
-        const p0 = projectBall(trail[i - 1], toPx, scale, dpr);
-        const p1 = projectBall(trail[i], toPx, scale, dpr);
-        const ratio = i / (trail.length - 1);
-        const st = trail[i].state;
-        const apexBoost = st === 3 ? (1 + Math.min(0.65, (trail[i].z || 0) * 0.12)) : 1;
-        // Soft outer glow on active shot flight (width swells smoothly with shot-arc height)
-        if (st === 3) {
-          ctx.strokeStyle = `rgba(253, 224, 71, ${(0.10 + 0.24 * ratio).toFixed(2)})`;
-          ctx.lineWidth = Math.max(2.4 * dpr, 5.4 * dpr * ratio * apexBoost);
+    } else if (trail.length >= 1 && !reduced) {
+      const activeTrail = ball.state === 3 ? buildShotTrajectory(history, trail) : trail;
+      if (activeTrail.length > 1) {
+        ctx.save();
+        ctx.lineCap = 'round';
+        for (let i = 1; i < activeTrail.length; i += 1) {
+          const p0 = projectBall(activeTrail[i - 1], toPx, scale, dpr);
+          const p1 = projectBall(activeTrail[i], toPx, scale, dpr);
+          const ratio = i / (activeTrail.length - 1);
+          const st = activeTrail[i].state;
+          const apexBoost = st === 3 ? (1 + Math.min(0.65, (activeTrail[i].z || 0) * 0.12)) : 1;
+          // Soft outer glow on active shot flight (width swells smoothly with shot-arc height)
+          if (st === 3) {
+            ctx.strokeStyle = `rgba(253, 224, 71, ${(0.11 + 0.25 * ratio).toFixed(2)})`;
+            ctx.lineWidth = Math.max(2.4 * dpr, 5.4 * dpr * ratio * apexBoost);
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+          }
+          const color = st === 4
+            ? `rgba(254, 215, 170, ${(0.20 + 0.44 * ratio).toFixed(2)})`
+            : `rgba(251, 146, 60, ${(0.22 + 0.62 * ratio).toFixed(2)})`;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = Math.max(1.3 * dpr, 3.0 * dpr * ratio * apexBoost);
           ctx.beginPath();
           ctx.moveTo(p0.x, p0.y);
           ctx.lineTo(p1.x, p1.y);
           ctx.stroke();
         }
-        const color = st === 4
-          ? `rgba(254, 215, 170, ${(0.14 + 0.36 * ratio).toFixed(2)})`
-          : `rgba(251, 146, 60, ${(0.22 + 0.62 * ratio).toFixed(2)})`;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = Math.max(1.2 * dpr, 3.0 * dpr * ratio * apexBoost);
-        ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
-        ctx.stroke();
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     // Reserve rim circles so labels never obscure baskets

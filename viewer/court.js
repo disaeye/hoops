@@ -128,6 +128,15 @@ function drawEnd(ctx, court) {
   ctx.lineTo(court.board, restricted);
   ctx.stroke();
 
+  // Elevated rim & backboard floor shadow cast onto paint (grounding 3.05m basket elevation)
+  ctx.fillStyle = 'rgba(4, 7, 13, 0.24)';
+  ctx.beginPath();
+  ctx.ellipse(court.rim + 0.16, 0.18, court.rimRadius * 1.12, court.rimRadius * 0.92, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(4, 7, 13, 0.34)';
+  ctx.lineWidth = 0.16;
+  line(ctx, court.board + 0.10, -court.boardWidth / 2 + 0.10, court.board + 0.10, court.boardWidth / 2 + 0.10);
+
   // Stanchion shadow & translucent glass backboard bar
   ctx.strokeStyle = 'rgba(11, 14, 20, 0.42)';
   ctx.lineWidth = 0.14;
@@ -228,15 +237,27 @@ export function drawCourt(ctx, court, ox, oy, scale) {
   ctx.fillStyle = spot;
   ctx.fillRect(-hx, -hy, court.length, court.width);
 
-  // Subtle matte center-court circle emblem
-  ctx.fillStyle = 'rgba(35, 48, 68, 0.22)';
+  // Refined matte center-court broadcast emblem (concentric slate crest + subtle basketball seam motif)
+  const outerR = court.circle - court.line / 2;
+  const innerR = court.innerCircle ?? court.circle * 0.34;
+  ctx.fillStyle = 'rgba(30, 41, 59, 0.26)';
   ctx.beginPath();
-  ctx.arc(0, 0, court.circle - court.line / 2, 0, Math.PI * 2);
+  ctx.arc(0, 0, outerR, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.fillStyle = 'rgba(35, 48, 68, 0.28)';
+  ctx.save();
   ctx.beginPath();
-  ctx.arc(0, 0, (court.innerCircle ?? court.circle * 0.34), 0, Math.PI * 2);
+  ctx.arc(0, 0, outerR - 0.08, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(243, 245, 248, 0.10)';
+  ctx.lineWidth = 0.045;
+  arc(ctx, -outerR * 0.92, 0, outerR * 0.84, -0.82, 0.82);
+  arc(ctx, outerR * 0.92, 0, outerR * 0.84, Math.PI - 0.82, Math.PI + 0.82);
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(30, 41, 59, 0.38)';
+  ctx.beginPath();
+  ctx.arc(0, 0, innerR, 0, Math.PI * 2);
   ctx.fill();
 
   // Outer boundary, half-court line, and center circles

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import {
+  buildShotTrajectory,
   drawBasketball3D,
   drawFmPlayer,
+  drawPassFlight,
   heldBallScreenPos,
 } from '../viewer/fm-visuals.js';
+import { sortPlayersForDraw } from '../viewer/renderer.js';
 
 function makeMock2dCtx() {
   const ops = [];
@@ -84,4 +87,40 @@ const ctxBallNan = makeMock2dCtx();
 drawBasketball3D(ctxBallNan, 210, 150, 212, 154, 7.5, 0.9, true, 1, NaN);
 assert.ok(!ctxBallNan.ops.includes('rotate'), 'Expected NaN spinAngle safely skipped');
 
-console.log('test_fm_visuals.mjs: ALL PASS (2D oriented shoulders, motion wake, airborne ring, screen/contest cues & spinning ball)');
+// 4. buildShotTrajectory anchors shot trail to shooter release position
+const shotHist = [
+  { tick: 100, ball_state: 0, ball_owner_slot: 2, ball_z_mm: 2150, players: [null, null, { roster_idx: 2, x_mm: 6000, y_mm: -2000 }] },
+  { tick: 101, ball_state: 3, ball_owner_slot: -1, ball_z_mm: 2900, players: [] },
+];
+const anchoredShot = buildShotTrajectory(shotHist, [{ x: 7.4, y: -1.5, z: 2.9, state: 3 }]);
+assert.equal(anchoredShot.length, 2, 'Expected shooter release point prepended to shot trail');
+assert.equal(anchoredShot[0].x, 6.0);
+assert.equal(anchoredShot[0].y, -2.0);
+// Null/undefined history & trail elements must never throw
+assert.equal(buildShotTrajectory([null, { tick: 2, ball_state: 3, ball_owner_slot: -1, players: [] }], [{ x: 1, y: 1, z: 2.5, state: 3 }]).length, 1);
+assert.equal(buildShotTrajectory(shotHist, [null]).length, 1);
+
+// 5. drawPassFlight renders leading velocity chevron cleanly
+const ctxPass = makeMock2dCtx();
+drawPassFlight(
+  ctxPass,
+  [{ x: 0, y: 0, z: 1.4, state: 2 }, { x: 4.0, y: 1.5, z: 1.5, state: 2 }],
+  [],
+  0,
+  (x, y) => [400 + x * 30, 300 - y * 30],
+  30,
+  1,
+  false,
+);
+assert.ok(ctxPass.ops.filter((o) => o === 'lineTo').length >= 3, 'Expected pass line + leading chevron wings');
+
+// 6. sortPlayersForDraw enforces grounded off-ball (by py) -> ball-handler -> airborne
+const sorted = sortPlayersForDraw([
+  { slot: 0, geom: { py: 220 }, state: { hasBall: false, isAirborne: true } },
+  { slot: 1, geom: { py: 300 }, state: { hasBall: false, isAirborne: false } },
+  { slot: 2, geom: { py: 180 }, state: { hasBall: true, isAirborne: false } },
+  { slot: 3, geom: { py: 120 }, state: { hasBall: false, isAirborne: false } },
+]);
+assert.deepEqual(sorted.map((e) => e.slot), [3, 1, 2, 0], 'Expected painter Z-order: grounded(py) -> handler -> airborne');
+
+console.log('test_fm_visuals.mjs: ALL PASS (M18-M20 broadcast 2D visuals, shot anchoring, pass chevron & Z-order)');
