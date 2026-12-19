@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { courtGeometry } from '../viewer/court.js';
 import {
   ACTION_IDS,
+  BALL_RADIUS,
+  BallCoupler,
   PUBLIC_FLAGS,
   PlayerMotionTracker,
   classifyShotArcStyle,
   computeBallKinematics,
   computePlayerPose,
+  evaluateDribbleWave,
   extractWireBall,
   lerpAngle,
+  resolveVisualSeparation,
+  solveTwoBoneArmIK,
 } from '../viewer/kinematics3d.js';
 
 // 1. courtGeometry('nba', null) contract used by Viewer3D
@@ -185,21 +190,19 @@ assert.equal(poseTomahawk.technique, 'one_hand_tomahawk');
 assert.ok(poseTomahawk.z > 0.55);
 
 // 8. Dribbling hand tracks physical bounce Z
-const poseDribLow = computePlayerPose(
+const wFloor = evaluateDribbleWave(0.5, 0.25);
+const wApex = evaluateDribbleWave(0.0, 0.25);
+assert.equal(wFloor.bounce01, 0, 'Dribble wave must touch exact floor (bounce01===0) at phase 0.5');
+assert.equal(wApex.bounce01, 1, 'Dribble wave must reach palm apex (bounce01===1) at phase 0.0');
+assert.ok(wApex.handFollow01 > wFloor.handFollow01 + 0.4, 'Dribbling hand must travel down on push and rise to apex');
+const poseDrib = computePlayerPose(
   0,
-  { ...pWireBase, visible_action: ACTION_IDS.DRIBBLE },
-  { ...pWireBase, visible_action: ACTION_IDS.DRIBBLE },
+  { ...pWireBase, visible_action: ACTION_IDS.DRIBBLE, vx_dm_s: 12 },
+  { ...pWireBase, visible_action: ACTION_IDS.DRIBBLE, vx_dm_s: 12 },
   0.5,
-  { ownerSlot: 0, ballZ: 0.20, isDribble: true, phase: 1, clockSec: 1.0 },
+  { ownerSlot: 0, ballZ: 0.6, isDribble: true, phase: 1, clockSec: 1.0 },
 );
-const poseDribHigh = computePlayerPose(
-  0,
-  { ...pWireBase, visible_action: ACTION_IDS.DRIBBLE },
-  { ...pWireBase, visible_action: ACTION_IDS.DRIBBLE },
-  0.5,
-  { ownerSlot: 0, ballZ: 0.95, isDribble: true, phase: 1, clockSec: 1.0 },
-);
-assert.ok(poseDribHigh.rightHand.y > poseDribLow.rightHand.y + 0.3, 'Dribbling hand must track physical bounce Z');
+assert.equal(poseDrib.ballControl.mode, 'dribble', 'Active DRIBBLE must emit dribble ballControl mode');
 
 // 9. Same-slot substitution must NOT lerp across the court between distinct roster_idx players
 const tracker = new PlayerMotionTracker();
@@ -247,4 +250,82 @@ const zDriveTakeoffEnd = computePlayerPose(9, pDriveG, pDunkA, 1.0, { ownerSlot:
 const zDunkMidStart = computePlayerPose(9, pDunkA, pDunkA, 0.0, { ownerSlot: 9, ballZ: 2.6, rimX: 12.73, phase: 1, clockSec: 30.100, tracker: trackerDriveDunk }).z;
 assert.ok(Math.abs(zDunkMidStart - zDriveTakeoffEnd) < 1e-4, `DRIVE->DUNK takeoff C0 continuity violated: ${zDriveTakeoffEnd} vs ${zDunkMidStart}`);
 
-console.log('test_viewer3d_kinematics.mjs: ALL PASS (11/11 two-layer & true-airborne groups)');
+// 12. M13 Variable-Tempo Dribble Cadence: slow hesitation (hang-time) vs rapid burst/crossover, zero phase snap
+const trackerTempo = new PlayerMotionTracker();
+const slowP = { ...pWireBase, roster_idx: 1, visible_action: ACTION_IDS.DRIBBLE, vx_dm_s: 8, vy_dm_s: 0 };
+const fastP = { ...pWireBase, roster_idx: 1, visible_action: ACTION_IDS.DRIVE, vx_dm_s: 52, vy_dm_s: 0 };
+let prevPhase = -1;
+let slowFreq = 0;
+let fastFreq = 0;
+for (let k = 0; k < 25; k++) {
+  const c = 1.0 + k * 0.05;
+  const pose = computePlayerPose(1, slowP, slowP, 0.0, { ownerSlot: 1, isDribble: true, phase: 1, clockSec: c, tracker: trackerTempo });
+  slowFreq = pose.ballControl.dribbleFreq;
+  const curPhase = trackerTempo.slots[1].dribblePhase;
+  if (prevPhase >= 0) {
+    assert.ok(curPhase >= prevPhase && curPhase - prevPhase < 0.25, 'Dribble phase must advance monotonically without snapping');
+  }
+  prevPhase = curPhase;
+}
+for (let k = 0; k < 25; k++) {
+  const c = 2.25 + k * 0.05;
+  const pose = computePlayerPose(1, fastP, fastP, 0.0, { ownerSlot: 1, isDribble: true, phase: 1, clockSec: c, tracker: trackerTempo });
+  fastFreq = pose.ballControl.dribbleFreq;
+  const curPhase = trackerTempo.slots[1].dribblePhase;
+  assert.ok(curPhase >= prevPhase && curPhase - prevPhase < 0.30, 'Tempo shift from slow to fast must preserve phase continuity');
+  prevPhase = curPhase;
+}
+assert.ok(fastFreq > slowFreq + 0.8, `Fast drive cadence (${fastFreq.toFixed(2)}Hz) must clearly exceed slow hesi (${slowFreq.toFixed(2)}Hz)`);
+// Higher hangBias produces longer palm dwell at u = 0.20 (near apex)
+assert.ok(
+  evaluateDribbleWave(0.20, 0.44).bounce01 > evaluateDribbleWave(0.20, 0.08).bounce01 + 0.05,
+  'Slow hesitation hangBias must hold ball higher near apex than rapid pound dribble',
+);
+
+// 13. M13 2-Bone Analytical Arm IK: exact segment lengths & zero NaN on extreme targets
+const sh = { x: 0, y: 0.64, z: 0.28 };
+const tgt = { x: 0.35, y: 0.90, z: 0.20 };
+const L1 = 0.32;
+const L2 = 0.30;
+const elbow = solveTwoBoneArmIK(sh, tgt, L1, L2, { x: -0.4, y: -0.3, z: 0.85 });
+const d1 = Math.hypot(elbow.x - sh.x, elbow.y - sh.y, elbow.z - sh.z);
+const d2 = Math.hypot(tgt.x - elbow.x, tgt.y - elbow.y, tgt.z - elbow.z);
+assert.ok(Math.abs(d1 - L1) < 1e-5, `Upper arm length mismatch: ${d1} vs ${L1}`);
+assert.ok(Math.abs(d2 - L2) < 1e-5, `Forearm length mismatch: ${d2} vs ${L2}`);
+const elbowFar = solveTwoBoneArmIK(sh, { x: 5.0, y: 5.0, z: 5.0 }, L1, L2, { x: 0, y: -1, z: 1 });
+assert.ok(Number.isFinite(elbowFar.x) && Number.isFinite(elbowFar.y) && Number.isFinite(elbowFar.z), 'Over-extended IK must remain finite');
+
+// 14. M13 World-Space Ball Reach IK on Rebound (hands aim at actual world ball side)
+const pRebReach = { ...pWireBase, roster_idx: 4, x_mm: 5000, y_mm: 0, facing_bin: 0, visible_action: ACTION_IDS.REBOUND, public_flags: PUBLIC_FLAGS.AIRBORNE };
+const poseRebLeft = computePlayerPose(4, pRebReach, pRebReach, 0.5, { ownerSlot: -1, ballX: 5.6, ballY: 0.5, ballZ: 2.3, phase: 1, clockSec: 5.0 });
+const poseRebRight = computePlayerPose(4, pRebReach, pRebReach, 0.5, { ownerSlot: -1, ballX: 5.6, ballY: -0.5, ballZ: 2.3, phase: 1, clockSec: 5.0 });
+assert.ok(poseRebRight.rightHand.z > poseRebLeft.rightHand.z + 0.3, 'Rebound Reach IK must steer hands toward actual ball lateral position');
+
+// 15. M13 BallCoupler: Hand-Socket Attachment, Chest Clearance & Smooth Release Blend
+const coupler = new BallCoupler();
+const mockSockets = {
+  right: { x: 2.20, y: 1.55, z: 0.14 },
+  left: { x: 2.20, y: 1.55, z: -0.14 },
+  torso: { x: 2.00, y: 1.10, z: 0.00 },
+  forward: { x: 1, y: 0, z: 0 },
+};
+const heldPose = { slot: 0, isOwner: true, technique: 'pump_fake_or_prep', ballControl: { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 } };
+const heldBall = coupler.update({ x: 2.0, y: 0.0, z: 1.0, inFlight: false, spinRate: 1 }, heldPose, mockSockets, 0.05);
+const heldX = heldBall.x;
+assert.equal(heldBall.coupled, true);
+assert.ok(heldX - mockSockets.torso.x >= 0.305, `Two-hand held ball must maintain chest clearance (>=0.31m), got ${heldX - mockSockets.torso.x}`);
+// Transition to ShotFlight must smoothly blend from hand socket (no instant jump to raw flight x=3.2)
+const rel1 = coupler.update({ x: 3.2, y: 0.0, z: 2.6, inFlight: true, spinRate: 10 }, null, null, 0.02);
+assert.equal(rel1.coupled, false);
+assert.ok(rel1.x > heldX && rel1.x < 3.0, `Release frame must smoothly blend from socket (${heldX}) toward flight (3.2), got ${rel1.x}`);
+
+// 16. M13 Elliptical Visual Separation prevents player-player torso & ring interpenetration
+const overlapPoses = [
+  { slot: 0, x: 0.0, y: 0.0, z: 0.0, facing: 0 },
+  { slot: 1, x: 0.25, y: 0.0, z: 0.0, facing: Math.PI },
+];
+resolveVisualSeparation(overlapPoses, [1.0, 1.0]);
+const sepDist = Math.hypot(overlapPoses[1].x - overlapPoses[0].x, overlapPoses[1].y - overlapPoses[0].y);
+assert.ok(sepDist >= 0.48, `Visual separation must push overlapping chest-to-chest players apart (>=0.48m), got ${sepDist}`);
+
+console.log('test_viewer3d_kinematics.mjs: ALL PASS (16/16 two-layer, M13 hand-ball coupling, cadence, IK & anti-clipping groups)');

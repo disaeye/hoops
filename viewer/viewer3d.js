@@ -1,12 +1,15 @@
 import * as THREE from './vendor/three.module.js';
 import { courtGeometry } from './court.js';
 import {
+  BALL_RADIUS,
+  BallCoupler,
   PlayerMotionTracker,
   StylizedJerseyRig,
   classifyShotArcStyle,
   computeBallKinematics,
   computePlayerPose,
   extractWireBall,
+  resolveVisualSeparation,
   clamp,
   lerp,
 } from './kinematics3d.js';
@@ -285,7 +288,7 @@ export class Viewer3D {
 
     this.ballTex = createBasketballTexture();
     this.ballMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.125, 20, 16),
+      new THREE.SphereGeometry(BALL_RADIUS, 20, 16),
       new THREE.MeshStandardMaterial({ map: this.ballTex, roughness: 0.48 }),
     );
     this.ballMesh.castShadow = true;
@@ -318,6 +321,11 @@ export class Viewer3D {
       this.scene.add(rig.root);
       this.rigs.push(rig);
     }
+
+    // M13: Hand-ball socket coupler & pre-allocated per-frame buffers (zero per-frame GC)
+    this.ballCoupler = new BallCoupler();
+    this._framePoses = new Array(10).fill(null);
+    this._slotWidthScales = new Float64Array(10);
   }
 
   setRule(ruleId) {
@@ -347,6 +355,7 @@ export class Viewer3D {
       this.trailLine.visible = false;
       this.lastClockSec = 0;
       this.motionTracker.reset();
+      this.ballCoupler?.reset();
       this._snapCamera = true;
     }
     this.geom = courtGeometry(this.ruleId, header);
@@ -409,6 +418,7 @@ export class Viewer3D {
       this.ensureCourt(header);
       this.resize();
       for (const rig of this.rigs) rig.root.visible = false;
+      this.ballCoupler.reset();
       this.ballMesh.visible = false;
       this.ballShadow.visible = false;
       if (this.trailCount > 0) {
@@ -449,6 +459,7 @@ export class Viewer3D {
     const timeDiscontinuity = rawDelta < -1e-4 || rawDelta > 0.25;
     if (timeDiscontinuity) {
       this.motionTracker.reset();
+      this.ballCoupler.reset();
       if (this.trailCount > 0) {
         this.trailCount = 0;
         this.trailGeo.setDrawRange(0, 0);
@@ -459,16 +470,6 @@ export class Viewer3D {
     this.lastClockSec = clockSec;
 
     const ballK = computeBallKinematics(first, next, alpha);
-    this.ballMesh.position.set(ballK.x, ballK.z, -ballK.y);
-    if (dt > 0) {
-      this.ballMesh.rotation.z -= ballK.spinRate * dt;
-      this.ballMesh.rotation.x += ballK.spinRate * 0.45 * dt;
-    }
-
-    const shadowScale = clamp(1.0 + ballK.z * 0.12, 1.0, 1.65);
-    this.ballShadow.position.set(ballK.x, 0.012, -ballK.y);
-    this.ballShadow.scale.set(shadowScale, shadowScale, 1);
-    this.ballShadow.material.opacity = clamp(0.42 - ballK.z * 0.065, 0.08, 0.42);
 
     // Track attacking possession side before shot-arc & player loop so backcourt rimX targets attacking basket
     if (first.possession_side === 0 || first.possession_side === 1) {
@@ -476,7 +477,75 @@ export class Viewer3D {
     }
     const attackRimX = (this.lastPossSide === 0 ? 1 : -1) * (this.geom.length / 2 - this.geom.rim);
 
-    // Shot-arc trajectory ribbon (pre-allocated Float32Array, color-coded by ShotForm)
+    // Pass 1: Compute all 10 player poses (with world-space ball Reach IK & variable-tempo dribble cadence)
+    for (let i = 0; i < 10; i++) {
+      const p0 = first.players?.[i];
+      const p1 = next.players?.[i] || p0;
+      const rig = this.rigs[i];
+      if (!rig || !p0 || p0.roster_idx === 0xff) {
+        if (rig) rig.root.visible = false;
+        this._framePoses[i] = null;
+        this._slotWidthScales[i] = 1.0;
+        continue;
+      }
+      rig.root.visible = true;
+      const teamIdx = p0.roster_idx < 15 ? 0 : 1;
+      const pal = TEAM_PALETTE[teamIdx];
+      const info = this.rosterByIdx.get(p0.roster_idx);
+      const jerseyCode = info?.jersey_number_code;
+      const jersey = jerseyCode === 100 ? '00' : Number.isInteger(jerseyCode) ? String(jerseyCode) : String((i % 5) + 1);
+      rig.setTeamStyle({ ...pal, jersey });
+
+      this._framePoses[i] = computePlayerPose(i, p0, p1, alpha, {
+        ownerSlot: ballK.ownerSlot,
+        ballX: ballK.x,
+        ballY: ballK.y,
+        ballZ: ballK.z,
+        ballVx: ballK.vx,
+        ballVy: ballK.vy,
+        ballVz: ballK.vz,
+        isDribble: ballK.isDribble,
+        phase: first.game_phase ?? 1,
+        clockSec,
+        rimX: attackRimX,
+        tracker: this.motionTracker,
+      });
+      this._slotWidthScales[i] = rig.widthScale;
+    }
+
+    // Pass 2: Read-only elliptical visual contact separation (eliminates torso & ground-ring interpenetration)
+    resolveVisualSeparation(this._framePoses, this._slotWidthScales);
+
+    // Pass 3: Update 3D player rigs with 2-bone analytical arm IK and identify ball owner
+    let ownerPose = null;
+    let ownerRig = null;
+    for (let i = 0; i < 10; i++) {
+      const pose = this._framePoses[i];
+      const rig = this.rigs[i];
+      if (!pose || !rig) continue;
+      rig.update(pose, dt);
+      if (pose.isOwner) {
+        ownerPose = pose;
+        ownerRig = rig;
+      }
+    }
+
+    // Pass 4: Couple ball directly to owner's 3D hand sockets (or smooth release/catch blend into flight)
+    const ownerSockets = ownerRig ? ownerRig.getHandWorldSockets() : null;
+    const coupledBall = this.ballCoupler.update(ballK, ownerPose, ownerSockets, dt);
+
+    this.ballMesh.position.set(coupledBall.x, coupledBall.y, coupledBall.z);
+    if (dt > 0) {
+      this.ballMesh.rotation.z -= coupledBall.spinRate * dt;
+      this.ballMesh.rotation.x += coupledBall.spinRate * 0.45 * dt;
+    }
+
+    const shadowScale = clamp(1.0 + coupledBall.y * 0.12, 1.0, 1.65);
+    this.ballShadow.position.set(coupledBall.x, 0.012, coupledBall.z);
+    this.ballShadow.scale.set(shadowScale, shadowScale, 1);
+    this.ballShadow.material.opacity = clamp(0.42 - coupledBall.y * 0.065, 0.08, 0.42);
+
+    // Shot-arc trajectory ribbon (starts smoothly from exact shooting hand release point)
     if (first.game_phase === 2 || ballK.state === 3) {
       const rimX = attackRimX;
       const b0 = extractWireBall(first);
@@ -489,9 +558,9 @@ export class Viewer3D {
           this.trailCount = MAX_TRAIL_POINTS - 1;
         }
         const off = this.trailCount * 3;
-        this.trailPositions[off] = ballK.x;
-        this.trailPositions[off + 1] = ballK.z;
-        this.trailPositions[off + 2] = -ballK.y;
+        this.trailPositions[off] = coupledBall.x;
+        this.trailPositions[off + 1] = coupledBall.y;
+        this.trailPositions[off + 2] = coupledBall.z;
         this.trailCount += 1;
         this.trailAttr.needsUpdate = true;
         this.trailGeo.setDrawRange(0, this.trailCount);
@@ -506,8 +575,8 @@ export class Viewer3D {
     // Rim & net spring animation (downward breakaway flex + swish ripple from playbackEffects)
     const fxList = Array.isArray(effects) ? effects : [];
     for (const h of this.hoops) {
-      const dRim = Math.hypot(ballK.x - h.rimX, ballK.y);
-      if (dRim < 0.42 && Math.abs(ballK.z - 3.048) < 0.36) {
+      const dRim = Math.hypot(coupledBall.x - h.rimX, -coupledBall.z);
+      if (dRim < 0.42 && Math.abs(coupledBall.y - 3.048) < 0.36) {
         h.flex = Math.max(h.flex, 0.18);
         h.netRipple = Math.max(h.netRipple, 1.0);
       }
@@ -520,39 +589,6 @@ export class Viewer3D {
       h.rimPivot.rotation.z = h.dir * h.flex;
       const netS = 1.0 + Math.sin(clockSec * 28) * h.netRipple * 0.14;
       h.netMesh.scale.set(netS, 1.0 - h.netRipple * 0.08, netS);
-    }
-
-    // Update all 10 player rigs from flat decodePlayerFrameSlotV1 slots
-    for (let i = 0; i < 10; i++) {
-      const p0 = first.players?.[i];
-      const p1 = next.players?.[i] || p0;
-      const rig = this.rigs[i];
-      if (!rig) continue;
-      if (!p0 || p0.roster_idx === 0xff) {
-        rig.root.visible = false;
-        continue;
-      }
-      rig.root.visible = true;
-      const teamIdx = p0.roster_idx < 15 ? 0 : 1;
-      const pal = TEAM_PALETTE[teamIdx];
-      const info = this.rosterByIdx.get(p0.roster_idx);
-      const jerseyCode = info?.jersey_number_code;
-      const jersey = jerseyCode === 100 ? '00' : Number.isInteger(jerseyCode) ? String(jerseyCode) : String((i % 5) + 1);
-      rig.setTeamStyle({ ...pal, jersey });
-
-      const pose = computePlayerPose(i, p0, p1, alpha, {
-        ownerSlot: ballK.ownerSlot,
-        ballZ: ballK.z,
-        ballVx: ballK.vx,
-        ballVy: ballK.vy,
-        ballVz: ballK.vz,
-        isDribble: ballK.isDribble,
-        phase: first.game_phase ?? 1,
-        clockSec,
-        rimX: attackRimX,
-        tracker: this.motionTracker,
-      });
-      rig.update(pose, dt);
     }
 
     // Smooth camera tracking (zero per-frame Vector3 allocations)

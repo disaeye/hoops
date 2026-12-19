@@ -37,6 +37,340 @@ export const PUBLIC_FLAGS = Object.freeze({
   CONTACT: 0x40,
 });
 
+export const BALL_RADIUS = 0.121; // Official NBA basketball radius (24.2cm diameter)
+
+/**
+ * Evaluate asymmetric variable-tempo dribble bounce wave.
+ * @param {number} phase Continuous accumulated dribble phase (1.0 = one full palm->floor->palm cycle)
+ * @param {number} hangBias Apex palm hang-time bias in [0, 0.55] (higher = longer hesitation pause at top)
+ * @returns {{ bounce01: number, handFollow01: number, phaseU: number, floorContact: boolean }}
+ */
+export function evaluateDribbleWave(phase, hangBias = 0.22) {
+  const u = ((phase % 1) + 1) % 1;
+  // d = 0 at floor impact (u = 0.5), d = 1 at palm apex (u = 0 or 1)
+  const d = Math.abs(2 * u - 1);
+  const hb = clamp(hangBias, 0, 0.55);
+  // Hang-time exponent shaping: low hangBias = crisp rapid pound, high hangBias = pronounced apex dwell
+  const dwellExp = lerp(1.25, 2.75, hb / 0.55);
+  const bounce01 = clamp(1 - Math.pow(1 - d, dwellExp), 0, 1);
+  // Hand stays in upper portion of arc, pushing down and rising to cushion the ball
+  const handFollow01 = 0.44 + 0.56 * bounce01;
+  return {
+    bounce01,
+    handFollow01,
+    phaseU: u,
+    floorContact: d < 0.09,
+  };
+}
+
+/**
+ * Exact 2-bone analytical arm IK (shoulder -> elbow -> hand) using law of cosines.
+ * Zero-NaN, clamped to anatomical reach, optional outElbow to avoid allocations.
+ */
+export function solveTwoBoneArmIK(shoulder, target, upperLen, foreLen, poleDir, outElbow = null) {
+  const dx = target.x - shoulder.x;
+  const dy = target.y - shoulder.y;
+  const dz = target.z - shoulder.z;
+  const rawDist = Math.hypot(dx, dy, dz);
+  const minD = Math.abs(upperLen - foreLen) + 0.015;
+  const maxD = upperLen + foreLen - 0.006;
+  const dist = clamp(rawDist, minD, maxD);
+
+  let ux = 0;
+  let uy = -1;
+  let uz = 0;
+  if (rawDist > 1e-5) {
+    ux = dx / rawDist;
+    uy = dy / rawDist;
+    uz = dz / rawDist;
+  }
+
+  const cosA = clamp((upperLen * upperLen + dist * dist - foreLen * foreLen) / (2 * upperLen * dist), -1, 1);
+  const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+
+  // Project poleDir perpendicular to shoulder->target axis u
+  const pDotU = poleDir.x * ux + poleDir.y * uy + poleDir.z * uz;
+  let bx = poleDir.x - pDotU * ux;
+  let by = poleDir.y - pDotU * uy;
+  let bz = poleDir.z - pDotU * uz;
+  let bLen = Math.hypot(bx, by, bz);
+  if (bLen < 1e-5) {
+    // Fallback perpendicular axis
+    const fx = Math.abs(uy) < 0.9 ? 0 : 1;
+    const fy = Math.abs(uy) < 0.9 ? 1 : 0;
+    const fz = 0;
+    bx = uy * fz - uz * fy;
+    by = uz * fx - ux * fz;
+    bz = ux * fy - uy * fx;
+    bLen = Math.hypot(bx, by, bz) || 1;
+  }
+  bx /= bLen;
+  by /= bLen;
+  bz /= bLen;
+
+  const ex = shoulder.x + ux * (upperLen * cosA) + bx * (upperLen * sinA);
+  const ey = shoulder.y + uy * (upperLen * cosA) + by * (upperLen * sinA);
+  const ez = shoulder.z + uz * (upperLen * cosA) + bz * (upperLen * sinA);
+
+  if (outElbow) {
+    outElbow.x = ex;
+    outElbow.y = ey;
+    outElbow.z = ez;
+    return outElbow;
+  }
+  return { x: ex, y: ey, z: ez };
+}
+
+/**
+ * Read-only visual anti-clipping separation pass across active 3D player poses.
+ * Uses oriented elliptical footprints matching PhysicalProfile chest-to-back vs shoulder width.
+ */
+const _SEP_DISP_X = new Float64Array(16);
+const _SEP_DISP_Y = new Float64Array(16);
+
+export function resolveVisualSeparation(poses, slotWidthScales = null) {
+  const n = poses.length;
+  if (n < 2) return poses;
+  const dispX = n <= _SEP_DISP_X.length ? _SEP_DISP_X.fill(0, 0, n) : new Float64Array(n);
+  const dispY = n <= _SEP_DISP_Y.length ? _SEP_DISP_Y.fill(0, 0, n) : new Float64Array(n);
+  const maxDisp = 0.15;
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < n; i++) {
+      const a = poses[i];
+      if (!a) continue;
+      const wA = slotWidthScales ? (slotWidthScales[i] ?? 1.0) : 1.0;
+      const rxA = 0.255 * wA;
+      const rzA = 0.345 * wA;
+      const cA = Math.cos(a.facing || 0);
+      const sA = Math.sin(a.facing || 0);
+
+      for (let j = i + 1; j < n; j++) {
+        const b = poses[j];
+        if (!b) continue;
+        // Skip vertical separation when one player is high above the other (e.g. dunk over grounded defender)
+        if (Math.abs((a.z || 0) - (b.z || 0)) > 0.75) continue;
+
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0.95) continue;
+
+        const nx = dist > 1e-4 ? dx / dist : 1;
+        const ny = dist > 1e-4 ? dy / dist : 0;
+
+        const wB = slotWidthScales ? (slotWidthScales[j] ?? 1.0) : 1.0;
+        const rxB = 0.255 * wB;
+        const rzB = 0.345 * wB;
+        const cB = Math.cos(b.facing || 0);
+        const sB = Math.sin(b.facing || 0);
+
+        // Oriented ellipse directional support radii along (nx, ny)
+        const locAx = nx * cA + ny * sA;
+        const locAz = -nx * sA + ny * cA;
+        const rA = Math.hypot(rxA * locAx, rzA * locAz);
+
+        const locBx = nx * cB + ny * sB;
+        const locBz = -nx * sB + ny * cB;
+        const rB = Math.hypot(rxB * locBx, rzB * locBz);
+
+        const minSep = rA + rB;
+        if (dist < minSep) {
+          const push = (minSep - dist) * 0.52;
+          const px = nx * push;
+          const py = ny * push;
+          // Apply symmetrically within per-player displacement cap
+          const newAx = dispX[i] - px;
+          const newAy = dispY[i] - py;
+          const lenA = Math.hypot(newAx, newAy);
+          if (lenA <= maxDisp) {
+            a.x -= px;
+            a.y -= py;
+            dispX[i] = newAx;
+            dispY[i] = newAy;
+          }
+          const newBx = dispX[j] + px;
+          const newBy = dispY[j] + py;
+          const lenB = Math.hypot(newBx, newBy);
+          if (lenB <= maxDisp) {
+            b.x += px;
+            b.y += py;
+            dispX[j] = newBx;
+            dispY[j] = newBy;
+          }
+        }
+      }
+    }
+  }
+  return poses;
+}
+
+/**
+ * Stateful zero-allocation Hand-Ball Socket Coupler with smooth Release & Catch blending.
+ * Operates in Three.js world space: (X = simX, Y = simZ, Z = -simY).
+ */
+export class BallCoupler {
+  constructor() {
+    this.initialized = false;
+    this.wasCoupled = false;
+    this.lastOwnerSlot = -1;
+    this.lastWorldX = 0;
+    this.lastWorldY = BALL_RADIUS;
+    this.lastWorldZ = 0;
+    this.blendTimer = 0;
+    this.blendDur = 0.10;
+    this.blendKind = 'none'; // 'release' | 'catch' | 'none'
+    this.blendFromX = 0;
+    this.blendFromY = BALL_RADIUS;
+    this.blendFromZ = 0;
+    this.out = { x: 0, y: BALL_RADIUS, z: 0, coupled: false, mode: 'flight', spinRate: 0 };
+  }
+
+  reset() {
+    this.initialized = false;
+    this.wasCoupled = false;
+    this.lastOwnerSlot = -1;
+    this.blendTimer = 0;
+    this.blendKind = 'none';
+  }
+
+  update(ballK, ownerPose, ownerSockets, dt = 0) {
+    const out = this.out;
+    const rawX = ballK.x;
+    const rawY = Math.max(BALL_RADIUS, ballK.z);
+    const rawZ = -ballK.y;
+
+    const discontinuous = !this.initialized || dt <= 0 || dt > 0.25;
+    if (discontinuous) {
+      this.blendTimer = 0;
+      this.blendKind = 'none';
+    }
+
+    const canCouple = Boolean(
+      ownerPose &&
+      ownerPose.isOwner &&
+      ownerSockets &&
+      !ballK.inFlight &&
+      ownerPose.ballControl &&
+      ownerPose.ballControl.mode !== 'none'
+    );
+
+    if (canCouple) {
+      const bc = ownerPose.ballControl;
+      const rH = ownerSockets.right;
+      const lH = ownerSockets.left;
+      const torso = ownerSockets.torso;
+      const fwd = ownerSockets.forward;
+      let tx = rawX;
+      let ty = rawY;
+      let tz = rawZ;
+
+      if (bc.mode === 'dribble') {
+        const handT = clamp((bc.dribbleHandBlend + 1) * 0.5, 0, 1);
+        const hx = lerp(lH.x, rH.x, handT);
+        const hy = lerp(lH.y, rH.y, handT);
+        const hz = lerp(lH.z, rH.z, handT);
+        tx = hx + fwd.x * 0.055;
+        tz = hz + fwd.z * 0.055;
+        // Exact floor (BALL_RADIUS) to active palm contact
+        const palmBallY = Math.max(BALL_RADIUS + 0.12, hy - BALL_RADIUS * 0.78);
+        ty = lerp(BALL_RADIUS, palmBallY, bc.bounce01);
+      } else if (bc.mode === 'two_hand') {
+        tx = (lH.x + rH.x) * 0.5 + fwd.x * 0.04;
+        ty = (lH.y + rH.y) * 0.5;
+        tz = (lH.z + rH.z) * 0.5 + fwd.z * 0.04;
+        // Prevent chest clipping for front-held balls
+        if (ownerPose.technique !== 'behind_the_back_pass' && torso) {
+          const relX = tx - torso.x;
+          const relZ = tz - torso.z;
+          const fwdProj = relX * fwd.x + relZ * fwd.z;
+          const minClear = 0.34;
+          if (fwdProj < minClear) {
+            const add = minClear - fwdProj;
+            tx += fwd.x * add;
+            tz += fwd.z * add;
+          }
+        }
+      } else if (bc.mode === 'right_hand') {
+        tx = rH.x + fwd.x * 0.045;
+        ty = rH.y + 0.06;
+        tz = rH.z + fwd.z * 0.045;
+      } else if (bc.mode === 'left_hand') {
+        tx = lH.x + fwd.x * 0.045;
+        ty = lH.y + 0.06;
+        tz = lH.z + fwd.z * 0.045;
+      }
+
+      ty = Math.max(BALL_RADIUS, ty);
+
+      // Smooth catch blend when transitioning from flight -> held (or owner change)
+      if (!discontinuous && (!this.wasCoupled || this.lastOwnerSlot !== ownerPose.slot)) {
+        this.blendKind = 'catch';
+        this.blendDur = 0.09;
+        this.blendTimer = this.blendDur;
+        this.blendFromX = this.lastWorldX;
+        this.blendFromY = this.lastWorldY;
+        this.blendFromZ = this.lastWorldZ;
+      }
+
+      if (this.blendKind === 'catch' && this.blendTimer > 0 && !discontinuous) {
+        this.blendTimer = Math.max(0, this.blendTimer - dt);
+        const u = 1 - this.blendTimer / this.blendDur;
+        const ease = u * u * (3 - 2 * u);
+        out.x = lerp(this.blendFromX, tx, ease);
+        out.y = Math.max(BALL_RADIUS, lerp(this.blendFromY, ty, ease));
+        out.z = lerp(this.blendFromZ, tz, ease);
+      } else {
+        out.x = tx;
+        out.y = ty;
+        out.z = tz;
+      }
+
+      out.coupled = true;
+      out.mode = bc.mode;
+      out.spinRate = bc.mode === 'dribble' ? clamp((bc.dribbleFreq || 2.0) * 3.8, 4, 14) : 1.0;
+      this.wasCoupled = true;
+      this.lastOwnerSlot = ownerPose.slot;
+    } else {
+      // Uncoupled: flight / loose / dead
+      if (!discontinuous && this.wasCoupled && ballK.inFlight) {
+        this.blendKind = 'release';
+        this.blendDur = 0.10;
+        this.blendTimer = this.blendDur;
+        this.blendFromX = this.lastWorldX;
+        this.blendFromY = this.lastWorldY;
+        this.blendFromZ = this.lastWorldZ;
+      }
+
+      if (this.blendKind === 'release' && this.blendTimer > 0 && !discontinuous) {
+        this.blendTimer = Math.max(0, this.blendTimer - dt);
+        const u = 1 - this.blendTimer / this.blendDur;
+        const ease = 1 - Math.pow(1 - u, 3);
+        out.x = lerp(this.blendFromX, rawX, ease);
+        out.y = Math.max(BALL_RADIUS, lerp(this.blendFromY, rawY, ease));
+        out.z = lerp(this.blendFromZ, rawZ, ease);
+      } else {
+        out.x = rawX;
+        out.y = rawY;
+        out.z = rawZ;
+      }
+
+      out.coupled = false;
+      out.mode = 'flight';
+      out.spinRate = ballK.spinRate;
+      this.wasCoupled = false;
+      this.lastOwnerSlot = -1;
+    }
+
+    this.initialized = true;
+    this.lastWorldX = out.x;
+    this.lastWorldY = out.y;
+    this.lastWorldZ = out.z;
+    return out;
+  }
+}
+
+
 // Position-baseline physical scale hints (PG -> C) when wire header omits explicit height/weight.
 const SLOT_BODY_PROFILE = Object.freeze([
   { heightScale: 0.94, widthScale: 0.93 }, // PG
@@ -179,6 +513,10 @@ export class PlayerMotionTracker {
       latFlipCount: 0,
       latFlipDecaySec: -10,
       dribbleHand: 1, // +1 right, -1 left
+      dribbleHandBlend: 1, // smooth [-1, +1] hand crossover blend
+      dribblePhase: 0, // continuous phase accumulator (prevents tempo-change snap)
+      dribbleFreq: 1.85, // current smoothed dribble cadence (Hz)
+      lastDribbleClockSec: -1,
       spinAccum: 0,
     };
   }
@@ -279,6 +617,74 @@ export class PlayerMotionTracker {
       prevVy: s.prevVy,
       prevAction: s.lastDistinctAction,
       latV,
+    };
+  }
+
+  /**
+   * Advance continuous variable-tempo dribble phase for `slot` without phase discontinuities.
+   */
+  advanceDribble(slot, technique, speed, clockSec) {
+    const s = this.slots[slot];
+    if (!s) {
+      return {
+        dribblePhase: clockSec * 1.85,
+        dribbleFreq: 1.85,
+        dribbleHandBlend: 1,
+        hangBias: 0.22,
+        apexHeight: 0.90,
+      };
+    }
+
+    // Target cadence (Hz), apex height (m), and palm hang-time bias by micro-technique & speed
+    let targetFreq = 1.45 + clamp(speed * 0.28, 0, 1.35);
+    let apexHeight = lerp(1.04, 0.72, clamp(speed / 5.5, 0, 1));
+    let hangBias = lerp(0.36, 0.12, clamp(speed / 5.5, 0, 1));
+
+    if (technique === 'hesitation_dribble') {
+      targetFreq = 1.24 + clamp(speed * 0.08, 0, 0.22);
+      apexHeight = 1.08;
+      hangBias = 0.44;
+    } else if (technique === 'protect_dribble' || technique === 'power_backdown') {
+      targetFreq = 1.65 + clamp(speed * 0.14, 0, 0.55);
+      apexHeight = 0.90;
+      hangBias = 0.26;
+    } else if (technique === 'crossover') {
+      targetFreq = 2.85 + clamp((speed - 2.0) * 0.14, 0, 0.45);
+      apexHeight = 0.66;
+      hangBias = 0.08;
+    } else if (technique === 'speed_burst_drive' || technique === 'euro_step') {
+      targetFreq = 2.60 + clamp((speed - 3.0) * 0.22, 0, 0.70);
+      apexHeight = 0.68;
+      hangBias = 0.10;
+    }
+
+    // Subtle organic human rhythm breathing (+/-7% slow modulation, deterministic per slot)
+    targetFreq *= 1.0 + 0.07 * Math.sin(clockSec * 0.95 + slot * 1.9);
+    targetFreq = clamp(targetFreq, 1.10, 3.40);
+
+    if (s.lastDribbleClockSec < 0 || clockSec < s.lastDribbleClockSec - 1e-4 || clockSec - s.lastDribbleClockSec > 0.35) {
+      s.dribbleFreq = targetFreq;
+      s.dribbleHandBlend = s.dribbleHand;
+      s.dribblePhase = ((clockSec * targetFreq + slot * 0.37) % 1 + 1) % 1;
+      s.lastDribbleClockSec = clockSec;
+    } else {
+      const dt = clamp(clockSec - s.lastDribbleClockSec, 0, 0.25);
+      if (dt > 1e-6) {
+        const kFreq = 1 - Math.exp(-7.5 * dt);
+        const kHand = 1 - Math.exp(-12.0 * dt);
+        s.dribbleFreq = lerp(s.dribbleFreq, targetFreq, kFreq);
+        s.dribbleHandBlend = lerp(s.dribbleHandBlend, s.dribbleHand, kHand);
+        s.dribblePhase += s.dribbleFreq * dt;
+        s.lastDribbleClockSec = clockSec;
+      }
+    }
+
+    return {
+      dribblePhase: s.dribblePhase,
+      dribbleFreq: s.dribbleFreq,
+      dribbleHandBlend: s.dribbleHandBlend,
+      hangBias,
+      apexHeight,
     };
   }
 }
@@ -553,6 +959,7 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
   let rightHand = { x: 0.22, y: 1.02, z: 0.28 };
   let leftHand = { x: 0.20, y: 1.02, z: -0.28 };
   let ringPulse = 0;
+  let ballControl = null;
 
   switch (technique) {
     // --- Shooting & Finishing ---
@@ -723,17 +1130,33 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       break;
     }
 
-    // --- Dribbling & Driving (7 Micro-Techniques) ---
+    // --- Dribbling & Driving (7 Micro-Techniques, Variable-Tempo Cadence) ---
     case 'crossover': {
-      const handY = clamp(ballZ + 0.12, 0.54, 1.08);
+      const drib = context.tracker
+        ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
+        : { dribblePhase: clockSec * 2.9 + slot * 0.3, dribbleFreq: 2.9, dribbleHandBlend: dribbleHand, hangBias: 0.08, apexHeight: 0.66 };
+      const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
+      const handY = lerp(0.56, drib.apexHeight + 0.16, wave.handFollow01);
       const cutSign = latV >= 0 ? -1 : 1;
+      const activeRight = drib.dribbleHandBlend >= 0;
       torsoElevation = 0.77;
       leanForward = 0.24;
       leanSide = cutSign * 0.24;
       torsoTwist = cutSign * 0.30;
-      rightHand = { x: 0.36, y: handY, z: 0.08 * cutSign };
-      leftHand = { x: 0.30, y: 1.02, z: -0.34 * cutSign };
+      if (activeRight) {
+        rightHand = { x: 0.38, y: handY, z: 0.12 };
+        leftHand = { x: 0.36, y: lerp(0.96, handY, 0.45), z: -0.26 };
+      } else {
+        leftHand = { x: 0.38, y: handY, z: -0.12 };
+        rightHand = { x: 0.36, y: lerp(0.96, handY, 0.45), z: 0.26 };
+      }
       ringPulse = 0.55;
+      ballControl = {
+        mode: gathered ? 'two_hand' : 'dribble',
+        bounce01: wave.bounce01,
+        dribbleHandBlend: drib.dribbleHandBlend,
+        dribbleFreq: drib.dribbleFreq,
+      };
       break;
     }
     case 'euro_step': {
@@ -742,26 +1165,29 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       leanForward = 0.22;
       leanSide = sway * 0.28;
       torsoTwist = sway * 0.36;
-      rightHand = { x: 0.30, y: 1.22, z: 0.24 * sway };
-      leftHand = { x: 0.26, y: 1.18, z: 0.02 * sway };
+      rightHand = { x: 0.34, y: 1.22, z: 0.24 * sway };
+      leftHand = { x: 0.32, y: 1.18, z: 0.02 * sway };
       ringPulse = 0.65;
+      ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
       break;
     }
     case 'spin_move': {
       torsoElevation = 0.82;
       leanForward = 0.18;
       torsoTwist = Math.sin(clockSec * 18.0) * 0.85;
-      rightHand = { x: 0.24, y: 1.04, z: 0.22 };
-      leftHand = { x: 0.20, y: 1.06, z: -0.22 };
+      rightHand = { x: 0.32, y: 1.06, z: 0.15 };
+      leftHand = { x: 0.32, y: 1.06, z: -0.15 };
       ringPulse = 0.65;
+      ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
       break;
     }
     case 'step_back_gather': {
       torsoElevation = 0.82;
       leanForward = -0.14;
-      rightHand = { x: 0.26, y: 1.26, z: 0.16 };
-      leftHand = { x: 0.26, y: 1.22, z: -0.16 };
+      rightHand = { x: 0.33, y: 1.26, z: 0.14 };
+      leftHand = { x: 0.33, y: 1.22, z: -0.14 };
       ringPulse = 0.60;
+      ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
       break;
     }
     case 'triple_threat_jab': {
@@ -769,48 +1195,85 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
       torsoElevation = 0.81;
       leanForward = 0.16;
       torsoTwist = jab * 2.5;
-      rightHand = { x: 0.30, y: 1.08 + jab, z: 0.18 };
-      leftHand = { x: 0.28, y: 1.06 - jab, z: -0.16 };
+      rightHand = { x: 0.34, y: 1.08 + jab, z: 0.15 };
+      leftHand = { x: 0.34, y: 1.06 - jab, z: -0.15 };
       ringPulse = 0.45;
+      ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
       break;
     }
     case 'protect_dribble': {
-      const handY = clamp(ballZ + 0.12, 0.56, 1.08);
+      const drib = context.tracker
+        ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
+        : { dribblePhase: clockSec * 1.85 + slot * 0.3, dribbleFreq: 1.85, dribbleHandBlend: 1, hangBias: 0.26, apexHeight: 0.90 };
+      const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
+      const handY = lerp(0.58, drib.apexHeight + 0.16, wave.handFollow01);
       torsoElevation = 0.80;
       leanForward = 0.18;
-      torsoTwist = 0.42;
-      rightHand = { x: 0.14, y: handY, z: 0.34 };
-      leftHand = { x: 0.36, y: 1.12, z: -0.36 }; // Off-arm shield
+      const protSign = drib.dribbleHandBlend >= 0 ? 1 : -1;
+      torsoTwist = 0.42 * protSign;
+      if (protSign >= 0) {
+        rightHand = { x: 0.22, y: handY, z: 0.34 };
+        leftHand = { x: 0.36, y: 1.12, z: -0.36 }; // Off-arm shield
+      } else {
+        leftHand = { x: 0.22, y: handY, z: -0.34 };
+        rightHand = { x: 0.36, y: 1.12, z: 0.36 }; // Off-arm shield
+      }
       ringPulse = 0.50;
+      ballControl = {
+        mode: gathered ? 'two_hand' : 'dribble',
+        bounce01: wave.bounce01,
+        dribbleHandBlend: drib.dribbleHandBlend,
+        dribbleFreq: drib.dribbleFreq,
+      };
       break;
     }
     case 'speed_burst_drive': {
-      const handY = clamp(ballZ + 0.12, 0.54, 1.12);
+      const drib = context.tracker
+        ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
+        : { dribblePhase: clockSec * 2.85 + slot * 0.3, dribbleFreq: 2.85, dribbleHandBlend: dribbleHand, hangBias: 0.10, apexHeight: 0.68 };
+      const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
+      const handY = lerp(0.54, drib.apexHeight + 0.16, wave.handFollow01);
       torsoElevation = 0.78;
       leanForward = 0.30;
-      torsoTwist = dribbleHand * 0.16;
-      if (dribbleHand >= 0) {
-        rightHand = { x: 0.38, y: handY, z: 0.30 };
+      torsoTwist = drib.dribbleHandBlend * 0.16;
+      if (drib.dribbleHandBlend >= 0) {
+        rightHand = { x: 0.40, y: handY, z: 0.30 };
         leftHand = { x: 0.28, y: 1.06, z: -0.38 };
       } else {
-        leftHand = { x: 0.38, y: handY, z: -0.30 };
+        leftHand = { x: 0.40, y: handY, z: -0.30 };
         rightHand = { x: 0.28, y: 1.06, z: 0.38 };
       }
       ringPulse = 0.55;
+      ballControl = {
+        mode: gathered ? 'two_hand' : 'dribble',
+        bounce01: wave.bounce01,
+        dribbleHandBlend: drib.dribbleHandBlend,
+        dribbleFreq: drib.dribbleFreq,
+      };
       break;
     }
     case 'hesitation_dribble': {
-      const handY = clamp(ballZ + 0.12, 0.58, 1.16);
-      torsoElevation = 0.86;
+      const drib = context.tracker
+        ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
+        : { dribblePhase: clockSec * 1.32 + slot * 0.3, dribbleFreq: 1.32, dribbleHandBlend: dribbleHand, hangBias: 0.44, apexHeight: 1.08 };
+      const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
+      const handY = lerp(0.62, drib.apexHeight + 0.14, wave.handFollow01);
+      torsoElevation = 0.86 + wave.bounce01 * 0.035; // Slight upright hesi sell at apex
       leanForward = 0.10;
-      if (dribbleHand >= 0) {
-        rightHand = { x: 0.32, y: handY, z: 0.28 };
-        leftHand = { x: 0.24, y: 1.04, z: -0.32 };
+      if (drib.dribbleHandBlend >= 0) {
+        rightHand = { x: 0.34, y: handY, z: 0.28 };
+        leftHand = { x: 0.24, y: 1.06, z: -0.32 };
       } else {
-        leftHand = { x: 0.32, y: handY, z: -0.28 };
-        rightHand = { x: 0.24, y: 1.04, z: 0.32 };
+        leftHand = { x: 0.34, y: handY, z: -0.28 };
+        rightHand = { x: 0.24, y: 1.06, z: 0.32 };
       }
       ringPulse = 0.45;
+      ballControl = {
+        mode: gathered ? 'two_hand' : 'dribble',
+        bounce01: wave.bounce01,
+        dribbleHandBlend: drib.dribbleHandBlend,
+        dribbleFreq: drib.dribbleFreq,
+      };
       break;
     }
 
@@ -1000,6 +1463,109 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
     leanSide += jolt;
   }
 
+  // Default ballControl descriptor for held / shot / pass / dunk / rebound states
+  if (!ballControl) {
+    if (!isOwner) {
+      ballControl = { mode: 'none', bounce01: 0, dribbleHandBlend: 1, dribbleFreq: 0 };
+    } else if (
+      technique === 'one_hand_tomahawk' ||
+      technique === 'windmill_fastbreak' ||
+      technique === 'finger_roll' ||
+      technique === 'floater_runner' ||
+      technique === 'euro_step_layup' ||
+      technique === 'acrobatic_contact_layup' ||
+      technique === 'reverse_layup' ||
+      technique === 'outlet_baseball_pass' ||
+      technique === 'behind_the_back_pass' ||
+      technique === 'no_look_pass' ||
+      technique === 'pocket_pass'
+    ) {
+      ballControl = { mode: 'right_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
+    } else if (context.isDribble && !gathered && action !== ACTION_IDS.JUMP_SHOT && action !== ACTION_IDS.LAYUP && action !== ACTION_IDS.DUNK && action !== ACTION_IDS.PASS) {
+      const drib = context.tracker
+        ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
+        : { dribblePhase: clockSec * 1.9 + slot * 0.3, dribbleFreq: 1.9, dribbleHandBlend: dribbleHand, hangBias: 0.22, apexHeight: 0.90 };
+      const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
+      const handY = lerp(0.58, drib.apexHeight + 0.14, wave.handFollow01);
+      if (drib.dribbleHandBlend >= 0) {
+        rightHand.x = Math.max(rightHand.x, 0.34);
+        rightHand.y = handY;
+      } else {
+        leftHand.x = Math.max(leftHand.x, 0.34);
+        leftHand.y = handY;
+      }
+      ballControl = {
+        mode: 'dribble',
+        bounce01: wave.bounce01,
+        dribbleHandBlend: drib.dribbleHandBlend,
+        dribbleFreq: drib.dribbleFreq,
+      };
+    } else {
+      // Ensure two-hand held postures cup the ball cleanly in front of the torso (zero chest clipping)
+      if (technique !== 'behind_the_back_pass') {
+        rightHand.x = Math.max(rightHand.x, 0.30);
+        leftHand.x = Math.max(leftHand.x, 0.30);
+      }
+      ballControl = { mode: 'two_hand', bounce01: 1, dribbleHandBlend: 1, dribbleFreq: 0 };
+    }
+  }
+
+  // World-space Ball Reach IK for rebounding, catching, and rim contests/blocks
+  if (Number.isFinite(context.ballX) && Number.isFinite(context.ballY)) {
+    const isTwoHandReach =
+      technique === 'two_hand_snatch' ||
+      technique === 'aerial_catch' ||
+      technique === 'catch_reach';
+    const isBlockReach =
+      technique === 'vertical_block_jump' ||
+      technique === 'chase_down_block' ||
+      technique === 'standing_contest';
+
+    if ((isTwoHandReach || isBlockReach) && !isOwner) {
+      const dxB = context.ballX - x;
+      const dyB = context.ballY - y;
+      const dist2d = Math.hypot(dxB, dyB);
+      const maxReachRange = isTwoHandReach ? 2.40 : 1.90;
+      if (dist2d < maxReachRange) {
+        // Transform Sim (dxB, dyB) into player-local (+X forward, +Z right)
+        const locX = dxB * cosF + dyB * sinF;
+        const locZ = dxB * sinF - dyB * cosF;
+        const locY = ballZ - jumpZ;
+        if (locX > -0.20) {
+          const shY = torsoElevation + 0.28;
+          let rx = locX;
+          let ry = locY - shY;
+          let rz = locZ;
+          const rLen = Math.hypot(rx, ry, rz);
+          const armMax = 0.72;
+          if (rLen > armMax) {
+            const sc = armMax / rLen;
+            rx *= sc;
+            ry *= sc;
+            rz *= sc;
+          }
+          const tx = clamp(rx, 0.14, 0.68);
+          const ty = clamp(shY + ry, 0.78, 2.38);
+          const tz = clamp(rz, -0.52, 0.52);
+          const w = isTwoHandReach ? 0.80 : 0.62;
+          if (isTwoHandReach) {
+            rightHand.x = lerp(rightHand.x, tx, w);
+            rightHand.y = lerp(rightHand.y, ty, w);
+            rightHand.z = lerp(rightHand.z, clamp(tz + BALL_RADIUS + 0.015, -0.45, 0.56), w);
+            leftHand.x = lerp(leftHand.x, tx, w);
+            leftHand.y = lerp(leftHand.y, ty, w);
+            leftHand.z = lerp(leftHand.z, clamp(tz - BALL_RADIUS - 0.015, -0.56, 0.45), w);
+          } else {
+            // Reach blocking hand toward shot trajectory
+            rightHand.x = lerp(rightHand.x, tx, w);
+            rightHand.y = lerp(rightHand.y, Math.max(ty, rightHand.y), w);
+            rightHand.z = lerp(rightHand.z, clamp(tz + 0.10, -0.35, 0.52), w);
+          }
+        }
+      }
+    }
+  }
+
   return {
     slot,
     x,
@@ -1020,6 +1586,7 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
     torsoTwist,
     rightHand,
     leftHand,
+    ballControl,
     ringPulse,
   };
 }
@@ -1073,7 +1640,8 @@ export class StylizedJerseyRig {
     this.heightScale = prof.heightScale;
     this.widthScale = prof.widthScale;
 
-    const ringGeo = new THREE.RingGeometry(0.32, 0.42, 28);
+    // Anisotropic elliptical ground ring aligned with PhysicalProfile chest-to-back vs shoulder width
+    const ringGeo = new THREE.RingGeometry(0.27, 0.35, 28);
     ringGeo.rotateX(-Math.PI / 2);
     this.ringMat = new THREE.MeshBasicMaterial({
       color: primary,
@@ -1083,6 +1651,9 @@ export class StylizedJerseyRig {
     });
     this.ring = new THREE.Mesh(ringGeo, this.ringMat);
     this.ring.position.y = 0.015;
+    this.ringBaseScaleX = 0.78 * this.widthScale;
+    this.ringBaseScaleZ = 1.04 * this.widthScale;
+    this.ring.scale.set(this.ringBaseScaleX, 1, this.ringBaseScaleZ);
     this.root.add(this.ring);
 
     // Planted screen wide-wall ground shield arc (visible only when public_flags & 0x02 is active)
@@ -1155,19 +1726,37 @@ export class StylizedJerseyRig {
     this.bodyPivot.add(this.rightHand);
     this.bodyPivot.add(this.leftHand);
 
-    // Lightweight shoulder-to-hand arm connectors so crossovers, passes, closeouts, and screens read clearly
-    const armGeo = new THREE.CylinderGeometry(0.044, 0.036, 1.0, 8, 1, false);
-    this.rightArm = new THREE.Mesh(armGeo, this.handMat);
-    this.leftArm = new THREE.Mesh(armGeo, this.handMat);
-    this.rightArm.castShadow = true;
-    this.leftArm.castShadow = true;
-    this.bodyPivot.add(this.rightArm);
-    this.bodyPivot.add(this.leftArm);
+    // 2-bone articulated arms (upper arm + elbow joint + forearm) driven by analytical arm IK
+    const upperArmGeo = new THREE.CylinderGeometry(0.046, 0.040, 1.0, 8, 1, false);
+    const foreArmGeo = new THREE.CylinderGeometry(0.038, 0.032, 1.0, 8, 1, false);
+    const elbowGeo = new THREE.SphereGeometry(0.042, 10, 8);
+    this.rightUpperArm = new THREE.Mesh(upperArmGeo, this.handMat);
+    this.rightForeArm = new THREE.Mesh(foreArmGeo, this.handMat);
+    this.rightElbow = new THREE.Mesh(elbowGeo, this.handMat);
+    this.leftUpperArm = new THREE.Mesh(upperArmGeo, this.handMat);
+    this.leftForeArm = new THREE.Mesh(foreArmGeo, this.handMat);
+    this.leftElbow = new THREE.Mesh(elbowGeo, this.handMat);
+    for (const m of [this.rightUpperArm, this.rightForeArm, this.rightElbow, this.leftUpperArm, this.leftForeArm, this.leftElbow]) {
+      m.castShadow = true;
+      this.bodyPivot.add(m);
+    }
 
     this._vShoulder = new THREE.Vector3();
+    this._vElbow = new THREE.Vector3();
     this._vHand = new THREE.Vector3();
+    this._vPole = new THREE.Vector3();
     this._vDir = new THREE.Vector3();
     this._vUp = new THREE.Vector3(0, 1, 0);
+    this._wRight = new THREE.Vector3();
+    this._wLeft = new THREE.Vector3();
+    this._wTorso = new THREE.Vector3();
+    this._wForward = new THREE.Vector3();
+    this._worldSockets = {
+      right: this._wRight,
+      left: this._wLeft,
+      torso: this._wTorso,
+      forward: this._wForward,
+    };
     this._blend = {
       initialized: false,
       torsoElevation: 0.92,
@@ -1194,20 +1783,47 @@ export class StylizedJerseyRig {
     this.bandMat.color.set(accent);
   }
 
-  _updateArmSegment(armMesh, shoulderZ, handX, handY, handZ) {
-    this._vShoulder.set(0, 0.64 * this.heightScale, shoulderZ * this.widthScale);
-    this._vHand.set(handX, handY, handZ);
-    this._vDir.subVectors(this._vHand, this._vShoulder);
+  _orientCylinder(mesh, pA, pB) {
+    this._vDir.subVectors(pB, pA);
     const len = this._vDir.length();
-    if (!(len >= 0.04)) {
-      armMesh.visible = false;
+    if (!(len >= 0.025)) {
+      mesh.visible = false;
       return;
     }
-    armMesh.visible = true;
-    armMesh.position.addVectors(this._vShoulder, this._vHand).multiplyScalar(0.5);
-    armMesh.scale.set(1, len, 1);
+    mesh.visible = true;
+    mesh.position.addVectors(pA, pB).multiplyScalar(0.5);
+    mesh.scale.set(1, len, 1);
     this._vDir.multiplyScalar(1 / len);
-    armMesh.quaternion.setFromUnitVectors(this._vUp, this._vDir);
+    mesh.quaternion.setFromUnitVectors(this._vUp, this._vDir);
+  }
+
+  _updateArmIK(upperMesh, elbowMesh, foreMesh, shoulderZ, handX, handY, handZ) {
+    this._vShoulder.set(0, 0.64 * this.heightScale, shoulderZ * this.widthScale);
+    this._vHand.set(handX, handY, handZ);
+    const upperLen = 0.32 * this.heightScale;
+    const foreLen = 0.30 * this.heightScale;
+    const sideSign = shoulderZ >= 0 ? 1 : -1;
+    // Smooth anatomical elbow pole: back & outward at waist, smoothly lifting forward overhead
+    const overheadT = clamp((handY - 0.65 * this.heightScale) / (0.35 * this.heightScale), 0, 1);
+    const overhead = lerp(-0.45, 0.35, overheadT);
+    this._vPole.set(overhead, -0.35, sideSign * 0.85);
+    solveTwoBoneArmIK(this._vShoulder, this._vHand, upperLen, foreLen, this._vPole, this._vElbow);
+    elbowMesh.position.copy(this._vElbow);
+    this._orientCylinder(upperMesh, this._vShoulder, this._vElbow);
+    this._orientCylinder(foreMesh, this._vElbow, this._vHand);
+  }
+
+  /**
+   * Extract exact Three.js world-space hand & torso socket positions after update().
+   */
+  getHandWorldSockets() {
+    this.root.updateMatrixWorld(true);
+    this.rightHand.getWorldPosition(this._wRight);
+    this.leftHand.getWorldPosition(this._wLeft);
+    this.torso.getWorldPosition(this._wTorso);
+    const f = this.root.rotation.y;
+    this._wForward.set(Math.cos(f), 0, -Math.sin(f));
+    return this._worldSockets;
   }
 
   /**
@@ -1242,11 +1858,11 @@ export class StylizedJerseyRig {
     this.rightHand.position.set(b.rx, rLocalY, b.rz);
     this.leftHand.position.set(b.lx, lLocalY, b.lz);
 
-    this._updateArmSegment(this.rightArm, 0.28, b.rx, rLocalY, b.rz);
-    this._updateArmSegment(this.leftArm, -0.28, b.lx, lLocalY, b.lz);
+    this._updateArmIK(this.rightUpperArm, this.rightElbow, this.rightForeArm, 0.28, b.rx, rLocalY, b.rz);
+    this._updateArmIK(this.leftUpperArm, this.leftElbow, this.leftForeArm, -0.28, b.lx, lLocalY, b.lz);
 
-    const scale = pose.isOwner ? 1.16 : 1.0 + pose.ringPulse * 0.12;
-    this.ring.scale.set(scale, 1, scale);
+    const scale = pose.isOwner ? 1.14 : 1.0 + pose.ringPulse * 0.10;
+    this.ring.scale.set(this.ringBaseScaleX * scale, 1, this.ringBaseScaleZ * scale);
     this.ringMat.opacity = pose.isOwner ? 0.95 : 0.65;
     this.screenShield.visible = Boolean(pose.plantedScreen);
   }
