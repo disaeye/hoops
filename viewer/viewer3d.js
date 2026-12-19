@@ -13,6 +13,11 @@ import {
   clamp,
   lerp,
 } from './kinematics3d.js';
+import {
+  GbaPixelSpriteRig,
+  createPixelBallTexture,
+  createPixelHardwoodCourtTexture,
+} from './gba_sprites.js';
 
 const TEAM_PALETTE = [
   { primary: '#1d4ed8', accent: '#93c5fd', text: '#ffffff' },
@@ -229,10 +234,13 @@ export class Viewer3D {
     this.canvas = canvas;
     this.ruleId = 'nba';
     this.cameraMode = 'broadcast3d';
+    this.renderStyle = 'gba'; // 'gba' (Route A HD-2D pixel sprites) | '3d' (StylizedJerseyRig)
     this.header = null;
     this.geom = null;
     this.rosterByIdx = new Map();
     this.rigs = [];
+    this.gbaRigs = [];
+    this._pixelBallPhase = 0;
     this.hoops = [];
     this.camTarget = new THREE.Vector3(0, 1.0, 0);
     this.camPos = new THREE.Vector3(0, 14.5, 22.0);
@@ -294,6 +302,18 @@ export class Viewer3D {
     this.ballMesh.castShadow = true;
     this.scene.add(this.ballMesh);
 
+    // M15: 4-frame 16-bit GBA pixel basketball billboard sprite
+    this.pixelBallTextures = [0, 1, 2, 3].map((idx) => createPixelBallTexture(THREE, idx));
+    this.pixelBallMat = new THREE.SpriteMaterial({
+      map: this.pixelBallTextures[0],
+      transparent: true,
+      alphaTest: 0.15,
+    });
+    this.pixelBallSprite = new THREE.Sprite(this.pixelBallMat);
+    this.pixelBallSprite.scale.set(0.32, 0.32, 1);
+    this.pixelBallSprite.visible = false;
+    this.scene.add(this.pixelBallSprite);
+
     this.ballShadow = new THREE.Mesh(
       new THREE.CircleGeometry(0.22, 18),
       new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.36 }),
@@ -317,9 +337,15 @@ export class Viewer3D {
     for (let slot = 0; slot < 10; slot++) {
       const teamIdx = slot < 5 ? 0 : 1;
       const pal = TEAM_PALETTE[teamIdx];
-      const rig = new StylizedJerseyRig(THREE, { ...pal, jersey: String((slot % 5) + 1), slotPos: slot % 5 });
-      this.scene.add(rig.root);
-      this.rigs.push(rig);
+      const rig3d = new StylizedJerseyRig(THREE, { ...pal, jersey: String((slot % 5) + 1), slotPos: slot % 5 });
+      rig3d.root.visible = false;
+      this.scene.add(rig3d.root);
+      this.rigs.push(rig3d);
+
+      const rigGba = new GbaPixelSpriteRig(THREE, { ...pal, jersey: String((slot % 5) + 1), slotPos: slot % 5 });
+      rigGba.root.visible = false;
+      this.scene.add(rigGba.root);
+      this.gbaRigs.push(rigGba);
     }
 
     // M13: Hand-ball socket coupler & pre-allocated per-frame buffers (zero per-frame GC)
@@ -333,6 +359,22 @@ export class Viewer3D {
       this.ruleId = ruleId;
       this._geomDirty = true;
     }
+  }
+
+  setRenderStyle(style) {
+    const next = style === '3d' ? '3d' : 'gba';
+    if (next !== this.renderStyle) {
+      this.renderStyle = next;
+      this._geomDirty = true;
+      for (const r of this.rigs) r.root.visible = false;
+      for (const g of this.gbaRigs) g.root.visible = false;
+      this.ballMesh.visible = false;
+      this.pixelBallSprite.visible = false;
+    }
+  }
+
+  setGbaSpriteSheet(sheet) {
+    for (const g of this.gbaRigs) g.setExternalSpriteSheet(sheet);
   }
 
   setCameraMode(mode) {
@@ -380,10 +422,16 @@ export class Viewer3D {
     }
     this.hoops = [];
 
-    const tex = createHardwoodCourtTexture(this.geom);
+    const tex = this.renderStyle === 'gba'
+      ? createPixelHardwoodCourtTexture(THREE, this.geom)
+      : createHardwoodCourtTexture(this.geom);
     this.courtMesh = new THREE.Mesh(
       new THREE.PlaneGeometry(this.geom.length, this.geom.width),
-      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.52, metalness: 0.06 }),
+      new THREE.MeshStandardMaterial({
+        map: tex,
+        roughness: this.renderStyle === 'gba' ? 0.78 : 0.52,
+        metalness: this.renderStyle === 'gba' ? 0.02 : 0.06,
+      }),
     );
     this.courtMesh.rotation.x = -Math.PI / 2;
     this.courtMesh.receiveShadow = true;
@@ -418,8 +466,10 @@ export class Viewer3D {
       this.ensureCourt(header);
       this.resize();
       for (const rig of this.rigs) rig.root.visible = false;
+      for (const rig of this.gbaRigs) rig.root.visible = false;
       this.ballCoupler.reset();
       this.ballMesh.visible = false;
+      this.pixelBallSprite.visible = false;
       this.ballShadow.visible = false;
       if (this.trailCount > 0) {
         this.trailCount = 0;
@@ -450,7 +500,9 @@ export class Viewer3D {
     }
     this.ensureCourt(header);
     this.resize();
-    this.ballMesh.visible = true;
+    const isGba = this.renderStyle === 'gba';
+    this.ballMesh.visible = !isGba;
+    this.pixelBallSprite.visible = isGba;
     this.ballShadow.visible = true;
 
     const next = second || first;
@@ -477,11 +529,17 @@ export class Viewer3D {
     }
     const attackRimX = (this.lastPossSide === 0 ? 1 : -1) * (this.geom.length / 2 - this.geom.rim);
 
+    const activeRigs = isGba ? this.gbaRigs : this.rigs;
+    const inactiveRigs = isGba ? this.rigs : this.gbaRigs;
+    for (let i = 0; i < 10; i++) {
+      if (inactiveRigs[i]) inactiveRigs[i].root.visible = false;
+    }
+
     // Pass 1: Compute all 10 player poses (with world-space ball Reach IK & variable-tempo dribble cadence)
     for (let i = 0; i < 10; i++) {
       const p0 = first.players?.[i];
       const p1 = next.players?.[i] || p0;
-      const rig = this.rigs[i];
+      const rig = activeRigs[i];
       if (!rig || !p0 || p0.roster_idx === 0xff) {
         if (rig) rig.root.visible = false;
         this._framePoses[i] = null;
@@ -494,7 +552,7 @@ export class Viewer3D {
       const info = this.rosterByIdx.get(p0.roster_idx);
       const jerseyCode = info?.jersey_number_code;
       const jersey = jerseyCode === 100 ? '00' : Number.isInteger(jerseyCode) ? String(jerseyCode) : String((i % 5) + 1);
-      rig.setTeamStyle({ ...pal, jersey });
+      rig.setTeamStyle({ ...pal, jersey, rosterIdx: p0.roster_idx });
 
       this._framePoses[i] = computePlayerPose(i, p0, p1, alpha, {
         ownerSlot: ballK.ownerSlot,
@@ -516,14 +574,45 @@ export class Viewer3D {
     // Pass 2: Read-only elliptical visual contact separation (eliminates torso & ground-ring interpenetration)
     resolveVisualSeparation(this._framePoses, this._slotWidthScales);
 
-    // Pass 3: Update 3D player rigs with 2-bone analytical arm IK and identify ball owner
+    // Update smooth camera target first so GBA billboards project cleanly relative to current camera position
+    if (this.cameraMode === 'broadcast3d') {
+      const targetX = clamp(ballK.x * 0.58, -7.8, 7.8);
+      const targetZ = clamp(-ballK.y * 0.25, -2.5, 2.5);
+      this._scratchTarget.set(targetX, 1.1, targetZ);
+      this._scratchPos.set(targetX * 0.82, 13.8, 21.5);
+      if (this._snapCamera) {
+        this.camTarget.copy(this._scratchTarget);
+        this.camPos.copy(this._scratchPos);
+        this._snapCamera = false;
+      } else {
+        this.camTarget.lerp(this._scratchTarget, 0.12);
+        this.camPos.lerp(this._scratchPos, 0.10);
+      }
+    } else {
+      const targetAngle = this.lastPossSide === 0 ? Math.PI : 0;
+      this.orbitAngle = this._snapCamera ? targetAngle : lerp(this.orbitAngle, targetAngle, 0.06);
+      const camX = Math.cos(this.orbitAngle) * 19.5;
+      const camZ = Math.sin(this.orbitAngle) * 14.0;
+      this._scratchPos.set(camX, 11.2, camZ);
+      this._scratchTarget.set(clamp(ballK.x * 0.55, -8, 8), 1.4, clamp(-ballK.y * 0.35, -3.5, 3.5));
+      if (this._snapCamera) {
+        this.camPos.copy(this._scratchPos);
+        this.camTarget.copy(this._scratchTarget);
+        this._snapCamera = false;
+      } else {
+        this.camPos.lerp(this._scratchPos, 0.08);
+        this.camTarget.lerp(this._scratchTarget, 0.12);
+      }
+    }
+
+    // Pass 3: Update active player rigs (GBA HD-2D sprites or 3D IK rigs) and identify ball owner
     let ownerPose = null;
     let ownerRig = null;
     for (let i = 0; i < 10; i++) {
       const pose = this._framePoses[i];
-      const rig = this.rigs[i];
+      const rig = activeRigs[i];
       if (!pose || !rig) continue;
-      rig.update(pose, dt);
+      rig.update(pose, dt, this.camPos);
       if (pose.isOwner) {
         ownerPose = pose;
         ownerRig = rig;
@@ -534,10 +623,21 @@ export class Viewer3D {
     const ownerSockets = ownerRig ? ownerRig.getHandWorldSockets() : null;
     const coupledBall = this.ballCoupler.update(ballK, ownerPose, ownerSockets, dt);
 
-    this.ballMesh.position.set(coupledBall.x, coupledBall.y, coupledBall.z);
-    if (dt > 0) {
-      this.ballMesh.rotation.z -= coupledBall.spinRate * dt;
-      this.ballMesh.rotation.x += coupledBall.spinRate * 0.45 * dt;
+    if (isGba) {
+      this.pixelBallSprite.position.set(coupledBall.x, coupledBall.y, coupledBall.z);
+      if (dt > 0) {
+        this._pixelBallPhase += coupledBall.spinRate * dt * 0.85;
+      }
+      const bFrame = Math.floor(((this._pixelBallPhase % 4) + 4) % 4);
+      if (this.pixelBallMat.map !== this.pixelBallTextures[bFrame]) {
+        this.pixelBallMat.map = this.pixelBallTextures[bFrame];
+      }
+    } else {
+      this.ballMesh.position.set(coupledBall.x, coupledBall.y, coupledBall.z);
+      if (dt > 0) {
+        this.ballMesh.rotation.z -= coupledBall.spinRate * dt;
+        this.ballMesh.rotation.x += coupledBall.spinRate * 0.45 * dt;
+      }
     }
 
     const shadowScale = clamp(1.0 + coupledBall.y * 0.12, 1.0, 1.65);
@@ -591,46 +691,25 @@ export class Viewer3D {
       h.netMesh.scale.set(netS, 1.0 - h.netRipple * 0.08, netS);
     }
 
-    // Smooth camera tracking (zero per-frame Vector3 allocations)
-    if (this.cameraMode === 'broadcast3d') {
-      const targetX = clamp(ballK.x * 0.58, -7.8, 7.8);
-      const targetZ = clamp(-ballK.y * 0.25, -2.5, 2.5);
-      this._scratchTarget.set(targetX, 1.1, targetZ);
-      this._scratchPos.set(targetX * 0.82, 13.8, 21.5);
-      if (this._snapCamera) {
-        this.camTarget.copy(this._scratchTarget);
-        this.camPos.copy(this._scratchPos);
-        this._snapCamera = false;
-      } else {
-        this.camTarget.lerp(this._scratchTarget, 0.12);
-        this.camPos.lerp(this._scratchPos, 0.10);
-      }
-    } else {
-      // 2K behind-the-offense camera: uses lastPossSide updated above, orbit along near sideline (+Z)
-      const targetAngle = this.lastPossSide === 0 ? Math.PI : 0; // Home (+X) -> camera at -X (PI); Away (-X) -> camera at +X (0)
-      this.orbitAngle = this._snapCamera ? targetAngle : lerp(this.orbitAngle, targetAngle, 0.06);
-      const camX = Math.cos(this.orbitAngle) * 19.5;
-      const camZ = Math.sin(this.orbitAngle) * 14.0; // Passes smoothly through +Z sideline, never over (0, 11.2, 0)
-      this._scratchPos.set(camX, 11.2, camZ);
-      this._scratchTarget.set(clamp(ballK.x * 0.55, -8, 8), 1.4, clamp(-ballK.y * 0.35, -3.5, 3.5));
-      if (this._snapCamera) {
-        this.camPos.copy(this._scratchPos);
-        this.camTarget.copy(this._scratchTarget);
-        this._snapCamera = false;
-      } else {
-        this.camPos.lerp(this._scratchPos, 0.08);
-        this.camTarget.lerp(this._scratchTarget, 0.12);
-      }
-    }
-
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camTarget);
     this.renderer.render(this.scene, this.camera);
   }
 
   dispose() {
-    for (const r of this.rigs) r.dispose();
+    for (const r of this.rigs) {
+      this.scene.remove(r.root);
+      r.dispose();
+    }
     this.rigs.length = 0;
+    for (const g of this.gbaRigs) {
+      this.scene.remove(g.root);
+      g.dispose();
+    }
+    this.gbaRigs.length = 0;
+    if (this.pixelBallMat) this.pixelBallMat.map = null;
+    for (const t of this.pixelBallTextures) t.dispose();
+    this.pixelBallTextures.length = 0;
     disposeObjectTree(this.scene);
     this.renderer.dispose();
   }
