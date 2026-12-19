@@ -59,7 +59,7 @@ assert.equal(dLow.dribFrame, 2);
 // Negative stridePhase safety
 const negRun = resolveGbaAnimState({ technique: 'sprint_cut', speed: 4.5, stridePhase: -2.5 });
 assert.equal(negRun.anim, 'sprint');
-assert.ok(negRun.frame >= 0 && negRun.frame <= 3);
+assert.ok(negRun.frame >= 0 && negRun.frame <= 5);
 
 // 4. Exhaustive pixel outline margin check (every painted pixel must stay inside [2, W-3] x [2, H-3])
 function makeMockCtx() {
@@ -93,17 +93,100 @@ function makeMockCtx() {
   };
 }
 const mockCtx = makeMockCtx();
-for (const anim of ['dunk_tomahawk', 'dunk_two_hand', 'layup', 'shoot', 'shoot_fade', 'block', 'rebound', 'dribble', 'screen']) {
+const ALL_ANIMS = [
+  'idle', 'sprint', 'jog', 'dribble', 'crossover', 'defend', 'post', 'screen', 'boxout',
+  'gather', 'pass', 'shoot', 'shoot_fade', 'layup', 'dunk_tomahawk', 'dunk_two_hand',
+  'block', 'rebound', 'recoil',
+];
+for (const anim of ALL_ANIMS) {
   for (const slotPos of [0, 2, 4]) {
     for (const dir of ['front', 'side', 'back']) {
-      renderGbaPlayerPixels(mockCtx, {
-        dir, flipX: false, animState: { anim, frame: 1, crouch: 0, lean: 1 }, slotPos, rosterSeed: slotPos,
-      });
-      const b = mockCtx.bounds();
-      assert.ok(b.minY >= 2 && b.maxY <= GBA_SPRITE_H - 3, `Outline margin violated vertically for ${anim}/slot${slotPos}/${dir}: [${b.minY}, ${b.maxY}]`);
-      assert.ok(b.minX >= 2 && b.maxX <= GBA_SPRITE_W - 3, `Outline margin violated horizontally for ${anim}/slot${slotPos}/${dir}: [${b.minX}, ${b.maxX}]`);
+      for (const flipX of [false, true]) {
+        for (const sf of [0, 3]) {
+          renderGbaPlayerPixels(mockCtx, {
+            dir, flipX, animState: { anim, frame: 1, strideFrame: sf, crouch: 0, leanFwd: 2, leanSide: 1, twist: 1 }, slotPos, rosterSeed: slotPos,
+          });
+          const b = mockCtx.bounds();
+          assert.ok(b.minY >= 2 && b.maxY <= GBA_SPRITE_H - 3, `Outline margin violated vertically for ${anim}/slot${slotPos}/${dir}/flip${flipX}: [${b.minY}, ${b.maxY}]`);
+          assert.ok(b.minX >= 2 && b.maxX <= GBA_SPRITE_W - 3, `Outline margin violated horizontally for ${anim}/slot${slotPos}/${dir}/flip${flipX}: [${b.minX}, ${b.maxX}]`);
+        }
+      }
     }
   }
 }
+
+// NaN / non-finite resilience check on direct renderGbaPlayerPixels call
+renderGbaPlayerPixels(mockCtx, {
+  dir: 'side', flipX: false, animState: { anim: 'sprint', frame: NaN, strideFrame: NaN, crouch: NaN, lean: NaN, leanFwd: NaN, leanSide: NaN, twist: NaN }, slotPos: 4, rosterSeed: 1,
+});
+const bNan = mockCtx.bounds();
+assert.ok(bNan.minY >= 2 && bNan.maxY <= GBA_SPRITE_H - 3 && bNan.minX >= 2 && bNan.maxX <= GBA_SPRITE_W - 3, `NaN input corrupted sprite bounds: ${JSON.stringify(bNan)}`);
+
+
+// 5. Biomechanical torso lean/twist quantization & visual articulation checks
+const sprintState = resolveGbaAnimState({
+  technique: 'sprint_cut',
+  speed: 5.5,
+  stridePhase: 0.4,
+  leanForward: 0.24,
+  leanSide: 0.14,
+  torsoTwist: 0.25,
+  torsoElevation: 0.86,
+});
+assert.equal(sprintState.anim, 'sprint');
+assert.ok(sprintState.leanFwd >= 2, `Expected forward torso lean on sprint, got ${sprintState.leanFwd}`);
+
+const fadeState = resolveGbaAnimState({
+  technique: 'fadeaway',
+  airborne: true,
+  leanForward: -0.22,
+  torsoTwist: 0.18,
+});
+assert.equal(fadeState.anim, 'shoot_fade');
+assert.ok(fadeState.leanFwd <= -2, `Expected backward torso lean on fadeaway, got ${fadeState.leanFwd}`);
+
+// Verify upper torso X-centroid actually shifts forward on sprint vs backward on fadeaway (not a rigid box!)
+function rowCentroidX(buf, yMin, yMax) {
+  let sumX = 0, cnt = 0;
+  for (let y = yMin; y <= yMax; y++) {
+    for (let x = 0; x < GBA_SPRITE_W; x++) {
+      if (buf[(y * GBA_SPRITE_W + x) * 4 + 3] > 0) {
+        sumX += x;
+        cnt++;
+      }
+    }
+  }
+  return cnt > 0 ? sumX / cnt : 0;
+}
+
+renderGbaPlayerPixels(mockCtx, {
+  dir: 'side', flipX: false, animState: { anim: 'sprint', frame: 0, strideFrame: 0, crouch: 2, leanFwd: 3, leanSide: 0, twist: 1 }, slotPos: 2, rosterSeed: 2,
+});
+const sprintTorsoX = rowCentroidX(mockCtx.getImageData().data, 16, 23);
+
+renderGbaPlayerPixels(mockCtx, {
+  dir: 'side', flipX: false, animState: { anim: 'shoot_fade', frame: 1, strideFrame: 0, crouch: 0, leanFwd: -3, leanSide: 0, twist: 1 }, slotPos: 2, rosterSeed: 2,
+});
+const fadeTorsoX = rowCentroidX(mockCtx.getImageData().data, 14, 21);
+assert.ok(sprintTorsoX - fadeTorsoX >= 2.5, `Expected clear torso lean shift between sprint (${sprintTorsoX.toFixed(2)}) and fadeaway (${fadeTorsoX.toFixed(2)})`);
+
+// Verify 6-frame articulated leg pixel geometry actually varies across stride frames
+const legHashes = new Set();
+for (let sf = 0; sf < 6; sf++) {
+  renderGbaPlayerPixels(mockCtx, {
+    dir: 'side', flipX: false, animState: { anim: 'sprint', frame: sf, strideFrame: sf, crouch: 2, leanFwd: 3, leanSide: 0, twist: sf < 3 ? 1 : -1 }, slotPos: 2, rosterSeed: 2,
+  });
+  const d = mockCtx.getImageData().data;
+  let sig = '';
+  for (let y = 28; y <= 41; y++) {
+    for (let x = 2; x <= 29; x++) {
+      sig += d[(y * GBA_SPRITE_W + x) * 4 + 3] > 0 ? '1' : '0';
+    }
+  }
+  legHashes.add(sig);
+  const b = mockCtx.bounds();
+  assert.ok(b.minY >= 2 && b.maxY <= GBA_SPRITE_H - 3 && b.minX >= 2 && b.maxX <= GBA_SPRITE_W - 3, `Sprint frame ${sf} outline margin violated`);
+}
+assert.ok(legHashes.size >= 5, `Expected at least 5 distinct articulated leg poses across 6-frame sprint, got ${legHashes.size}`);
 
 console.log('test_gba_sprites.mjs: ALL PASS (GBA HD-2D 4-dir projection, micro-technique mapping & pixel outline bounds)');

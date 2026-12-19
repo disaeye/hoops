@@ -92,15 +92,50 @@ export function resolveGbaAnimState(pose) {
   const tech = pose.technique || 'idle_relaxed';
   const speed = pose.speed || 0;
   const airborne = Boolean(pose.airborne);
-  const strideFrame = Math.floor((((pose.stridePhase || 0) / (Math.PI * 0.5)) % 4 + 4) % 4);
+  // 6-frame athletic GBA run/dribble cycle (0: extended, 1: absorb/down, 2: drive/pass, 3: opp extended, 4: opp down, 5: opp pass)
+  const strideFrame = Math.floor((((pose.stridePhase || 0) / (Math.PI / 3)) % 6 + 6) % 6);
   const bc = pose.ballControl || { mode: 'none', bounce01: 0, dribbleHandBlend: 1 };
   const dribFrame = bc.bounce01 > 0.72 ? 0 : bc.bounce01 > 0.36 ? 1 : 2; // 0=palm apex, 1=push, 2=low pound
+  const dribRight = (bc.dribbleHandBlend ?? 1) >= 0;
+
+  // Quantize continuous biomechanical torso angles from kinematics3d into crisp GBA integer pixel offsets
+  const rawLeanFwd = Number.isFinite(pose.leanForward) ? pose.leanForward : 0;
+  const rawLeanSide = Number.isFinite(pose.leanSide) ? pose.leanSide : 0;
+  const rawTwist = Number.isFinite(pose.torsoTwist) ? pose.torsoTwist : 0;
+  const rawElev = Number.isFinite(pose.torsoElevation) ? pose.torsoElevation : 0.92;
+
+  const qLeanFwd = (base) => clamp(Math.round(base + rawLeanFwd * 8), -3, 3);
+  const qLeanSide = (base) => clamp(Math.round(base + rawLeanSide * 8), -2, 2);
+  const qTwist = (base) => clamp(Math.round(base + rawTwist * 3.5), -2, 2);
+  const qCrouch = (base) => clamp(Math.round(base + clamp((0.92 - rawElev) * 14, -1, 2)), 0, 4);
 
   if (tech === 'one_hand_tomahawk' || tech === 'windmill_fastbreak') {
-    return { anim: 'dunk_tomahawk', frame: airborne ? 1 : 0, crouch: 0, lean: 1 };
+    return {
+      anim: 'dunk_tomahawk',
+      frame: airborne ? 1 : 0,
+      crouch: airborne ? 0 : 2,
+      lean: 2,
+      leanFwd: airborne ? 3 : 2,
+      leanSide: qLeanSide(0),
+      twist: airborne ? -2 : -1,
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (tech === 'two_hand_power_dunk' || tech === 'putback_dunk') {
-    return { anim: 'dunk_two_hand', frame: airborne ? 1 : 0, crouch: 0, lean: 1 };
+    return {
+      anim: 'dunk_two_hand',
+      frame: airborne ? 1 : 0,
+      crouch: airborne ? 0 : 2,
+      lean: 2,
+      leanFwd: airborne ? 3 : 2,
+      leanSide: qLeanSide(0),
+      twist: 0,
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (
     tech === 'finger_roll' ||
@@ -109,16 +144,62 @@ export function resolveGbaAnimState(pose) {
     tech === 'acrobatic_contact_layup' ||
     tech === 'floater_runner'
   ) {
-    return { anim: 'layup', frame: airborne ? 1 : 0, crouch: 0, lean: 1 };
+    const euroSway = tech === 'euro_step_layup' ? (strideFrame < 3 ? 2 : -2) : 0;
+    const revTwist = tech === 'reverse_layup' ? -2 : 1;
+    return {
+      anim: 'layup',
+      frame: airborne ? 1 : 0,
+      crouch: airborne ? 0 : 2,
+      lean: 2,
+      leanFwd: airborne ? 2 : 1,
+      leanSide: qLeanSide(euroSway),
+      twist: qTwist(revTwist),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (tech === 'fadeaway' || tech === 'stepback_three') {
-    return { anim: 'shoot_fade', frame: airborne ? 1 : 0, crouch: 0, lean: -1 };
+    return {
+      anim: 'shoot_fade',
+      frame: airborne ? 1 : 0,
+      crouch: airborne ? 0 : 2,
+      lean: -2,
+      leanFwd: airborne ? -3 : -2,
+      leanSide: qLeanSide(0),
+      twist: qTwist(1),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (tech === 'catch_and_shoot' || tech === 'pullup_jumper') {
-    return { anim: 'shoot', frame: airborne ? 1 : 0, crouch: 0, lean: 0 };
+    return {
+      anim: 'shoot',
+      frame: airborne ? 1 : 0,
+      crouch: airborne ? 0 : 2,
+      lean: 0,
+      leanFwd: airborne ? -1 : 1,
+      leanSide: qLeanSide(0),
+      twist: qTwist(0),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (tech === 'pump_fake_or_prep' || tech === 'free_throw_routine' || tech === 'step_back_gather' || tech === 'triple_threat_jab') {
-    return { anim: 'gather', frame: 0, crouch: 1, lean: 0 };
+    return {
+      anim: 'gather',
+      frame: 0,
+      crouch: qCrouch(2),
+      lean: 1,
+      leanFwd: qLeanFwd(1),
+      leanSide: qLeanSide(0),
+      twist: qTwist(0),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (
     tech === 'chest_pass' ||
@@ -129,60 +210,185 @@ export function resolveGbaAnimState(pose) {
     tech === 'behind_the_back_pass' ||
     tech === 'no_look_pass'
   ) {
-    return { anim: 'pass', frame: tech === 'bounce_pass' ? 1 : 0, crouch: tech === 'bounce_pass' ? 1 : 0, lean: 1 };
+    return {
+      anim: 'pass',
+      frame: tech === 'bounce_pass' ? 1 : 0,
+      crouch: tech === 'bounce_pass' ? 2 : 1,
+      lean: 2,
+      leanFwd: tech === 'bounce_pass' ? 3 : 2,
+      leanSide: qLeanSide(0),
+      twist: tech === 'behind_the_back_pass' || tech === 'no_look_pass' ? 2 : qTwist(1),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (tech === 'wide_wall_screen' || tech === 'slip_screen') {
-    return { anim: 'screen', frame: 0, crouch: 1, lean: 0 };
-  }
-  if (tech === 'seal_boxout') {
-    return { anim: 'boxout', frame: 0, crouch: 2, lean: 0 };
-  }
-  if (tech === 'vertical_block_jump' || tech === 'chase_down_block' || tech === 'standing_contest') {
-    return { anim: 'block', frame: airborne ? 1 : 0, crouch: 0, lean: 0 };
-  }
-  if (tech === 'two_hand_snatch' || tech === 'aerial_catch' || tech === 'one_hand_tip' || tech === 'catch_reach') {
-    return { anim: 'rebound', frame: airborne ? 1 : 0, crouch: airborne ? 0 : 1, lean: 0 };
-  }
-  if (tech === 'mirror_slide' || tech === 'hand_in_face_pressure' || tech === 'closeout_chop' || tech === 'flyby_overshoot') {
     return {
-      anim: 'defend',
-      frame: speed > 0.4 ? (strideFrame % 2) : 0,
+      anim: 'screen',
+      frame: 0,
       crouch: 2,
       lean: 0,
+      leanFwd: 1,
+      leanSide: 0,
+      twist: 0,
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
+  }
+  if (tech === 'seal_boxout') {
+    return {
+      anim: 'boxout',
+      frame: 0,
+      crouch: 3,
+      lean: -1,
+      leanFwd: 2,
+      leanSide: qLeanSide(0),
+      twist: qTwist(0),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
+  }
+  if (tech === 'vertical_block_jump' || tech === 'chase_down_block' || tech === 'standing_contest') {
+    return {
+      anim: 'block',
+      frame: airborne ? 1 : 0,
+      crouch: airborne ? 0 : 1,
+      lean: 0,
+      leanFwd: tech === 'chase_down_block' ? 2 : 0,
+      leanSide: qLeanSide(0),
+      twist: qTwist(0),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
+  }
+  if (tech === 'two_hand_snatch' || tech === 'aerial_catch' || tech === 'one_hand_tip' || tech === 'catch_reach') {
+    return {
+      anim: 'rebound',
+      frame: airborne ? 1 : 0,
+      crouch: airborne ? 0 : 2,
+      lean: 0,
+      leanFwd: airborne ? 1 : 1,
+      leanSide: qLeanSide(0),
+      twist: qTwist(0),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
+  }
+  if (tech === 'mirror_slide' || tech === 'hand_in_face_pressure' || tech === 'closeout_chop' || tech === 'flyby_overshoot') {
+    const slideShift = speed > 0.4 ? (strideFrame < 3 ? 1 : -1) : 0;
+    return {
+      anim: 'defend',
+      frame: speed > 0.4 ? (strideFrame % 3) : 0,
+      crouch: qCrouch(3),
+      lean: 1,
+      leanFwd: 2,
+      leanSide: qLeanSide(slideShift),
+      twist: qTwist(slideShift),
+      strideFrame,
+      dribFrame,
+      dribRight,
     };
   }
   if (tech === 'screen_hit_recoil') {
-    return { anim: 'recoil', frame: 0, crouch: 1, lean: -1 };
+    return {
+      anim: 'recoil',
+      frame: 0,
+      crouch: 2,
+      lean: -2,
+      leanFwd: -3,
+      leanSide: qLeanSide(0),
+      twist: -2,
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
   }
   if (tech === 'power_backdown' || tech === 'post_faceup') {
-    return { anim: 'post', frame: strideFrame % 2, crouch: 2, lean: 1 };
-  }
-  if (bc.mode === 'dribble' || tech === 'crossover' || tech === 'hesitation_dribble' || tech === 'protect_dribble' || tech === 'retreat_dribble' || tech === 'speed_burst_drive') {
+    const bump = strideFrame < 3 ? 1 : -1;
     return {
-      anim: tech === 'crossover' ? 'crossover' : 'dribble',
-      frame: (strideFrame % 2) * 3 + dribFrame,
-      crouch: tech === 'hesitation_dribble' ? 1 : 2,
-      lean: tech === 'retreat_dribble' ? -1 : 1,
+      anim: 'post',
+      frame: strideFrame % 3,
+      crouch: 3,
+      lean: 2,
+      leanFwd: 2,
+      leanSide: qLeanSide(bump),
+      twist: qTwist(bump * 2),
+      strideFrame,
+      dribFrame,
+      dribRight,
+    };
+  }
+  if (
+    bc.mode === 'dribble' ||
+    tech === 'crossover' ||
+    tech === 'hesitation_dribble' ||
+    tech === 'protect_dribble' ||
+    tech === 'retreat_dribble' ||
+    tech === 'speed_burst_drive'
+  ) {
+    const isCross = tech === 'crossover';
+    const isRetreat = tech === 'retreat_dribble';
+    const isHesi = tech === 'hesitation_dribble';
+    const handSign = dribRight ? 1 : -1;
+    const poundCrouch = dribFrame === 2 ? 1 : 0;
+    const baseLeanFwd = isRetreat ? -1 : isHesi ? 1 : (speed > 2.6 ? 3 : 2);
+    const baseLeanSide = isCross ? handSign * 2 : handSign * 1;
+    const baseTwist = isCross ? handSign * 2 : (strideFrame < 3 ? 1 : -1);
+    return {
+      anim: isCross ? 'crossover' : 'dribble',
+      frame: strideFrame * 3 + dribFrame,
+      crouch: qCrouch((isHesi ? 1 : 2) + poundCrouch),
+      lean: baseLeanFwd,
+      leanFwd: qLeanFwd(baseLeanFwd),
+      leanSide: qLeanSide(baseLeanSide),
+      twist: qTwist(baseTwist),
       dribFrame,
       strideFrame,
-      dribRight: bc.dribbleHandBlend >= 0,
+      dribRight,
     };
   }
   if (speed > 0.55) {
+    const isSprint = speed > 3.2;
+    const counterTwist = strideFrame < 3 ? 1 : -1;
+    const sway = (strideFrame === 1 || strideFrame === 2) ? 1 : (strideFrame === 4 || strideFrame === 5) ? -1 : 0;
     return {
-      anim: speed > 3.2 ? 'sprint' : 'jog',
+      anim: isSprint ? 'sprint' : 'jog',
       frame: strideFrame,
-      crouch: speed > 3.2 ? 1 : 0,
-      lean: speed > 3.2 ? 1 : 0,
+      crouch: qCrouch(isSprint ? 2 : 1),
+      lean: isSprint ? 2 : 1,
+      leanFwd: qLeanFwd(isSprint ? 3 : 1),
+      leanSide: qLeanSide(isSprint ? sway : 0),
+      twist: qTwist(isSprint ? counterTwist * 2 : counterTwist),
       strideFrame,
+      dribFrame,
+      dribRight,
     };
   }
-  return { anim: 'idle', frame: 0, crouch: 0, lean: 0, strideFrame: 0 };
+  return {
+    anim: 'idle',
+    frame: 0,
+    crouch: qCrouch(0),
+    lean: 0,
+    leanFwd: qLeanFwd(0),
+    leanSide: qLeanSide(0),
+    twist: qTwist(0),
+    strideFrame: 0,
+    dribFrame: 0,
+    dribRight,
+  };
 }
 
 /**
- * Draw a crisp 32x44 16-bit GBA pixel basketball player onto an offscreen canvas,
- * followed by a 4-neighbor 1px dark outline pass (#161220) for authentic handheld clarity.
+ * Draw a crisp 32x44 16-bit GBA pixel basketball player onto an offscreen canvas with:
+ * - Scanline-sheared leaning & twisting torso (shoulders vs pelvis decoupling)
+ * - Articulated 2-bone legs (hip -> knee -> ankle -> angled sneaker) with 6-frame gait
+ * - Articulated 2-bone arms (shoulder -> elbow -> hand)
+ * - Automatic 4-neighbor 1px dark outline pass (#161220) guaranteed inside [1, W-2] x [1, H-2]
  */
 export function renderGbaPlayerPixels(ctx, {
   dir = 'side',
@@ -205,15 +411,42 @@ export function renderGbaPlayerPixels(ctx, {
   const stature = GBA_SLOT_STATURE[slotPos % 5] || GBA_SLOT_STATURE[2];
 
   const jBase = primary;
-  const jDark = shadeHex(primary, 0.72);
+  const jDark = shadeHex(primary, 0.70);
   const jHi = shadeHex(primary, 1.24);
-  const sDark = shadeHex(primary, 0.64);
+  const sDark = shadeHex(primary, 0.58);
   const shoeMain = '#f8fafc';
   const shoeSole = '#94a3b8';
+  const sockCol = '#e2e8f0';
 
+  // Safe pixel helper: strictly clamps painted pixels inside [2, W-3] x [2, H-3]
+  // so the 4-neighbor 1px dark outline ALWAYS fits cleanly inside [1, W-2] x [1, H-2].
   const px = (x, y, w, h, col) => {
+    const x0 = clamp(Math.round(x), 2, W - 3);
+    const y0 = clamp(Math.round(y), 2, H - 3);
+    const x1 = clamp(Math.round(x) + Math.round(w), 2, W - 2);
+    const y1 = clamp(Math.round(y) + Math.round(h), 2, H - 2);
+    if (x1 <= x0 || y1 <= y0) return;
     ctx.fillStyle = col;
-    ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  };
+
+  // Rasterized articulated pixel limb segment from (x0, y0) to (x1, y1) with shading
+  const drawLimbSeg = (x0, y0, x1, y1, thick, col, hiCol = null) => {
+    const rx0 = Math.round(x0);
+    const ry0 = Math.round(y0);
+    const rx1 = Math.round(x1);
+    const ry1 = Math.round(y1);
+    const steps = Math.max(Math.abs(rx1 - rx0), Math.abs(ry1 - ry0), 1);
+    const half = Math.floor(thick / 2);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const cxP = Math.round(lerp(rx0, rx1, t));
+      const cyP = Math.round(lerp(ry0, ry1, t));
+      px(cxP - half, cyP - half, thick, thick, col);
+      if (hiCol && thick >= 3 && i > 0 && i < steps) {
+        px(cxP - half, cyP - half, 1, 1, hiCol);
+      }
+    }
   };
 
   ctx.save();
@@ -222,203 +455,449 @@ export function renderGbaPlayerPixels(ctx, {
     ctx.scale(-1, 1);
   }
 
-  const { anim, frame = 0, crouch = 0, lean = 0, dribFrame = 0, strideFrame = 0 } = animState;
+  const st = animState || {};
+  const finiteOr = (v, fb) => (Number.isFinite(v) ? v : fb);
+  const anim = typeof st.anim === 'string' ? st.anim : 'idle';
+  const frame = finiteOr(st.frame, 0);
+  const crouch = finiteOr(st.crouch, 0);
+  const lean = finiteOr(st.lean, 0);
+  const leanFwd = finiteOr(st.leanFwd, lean);
+  const leanSide = finiteOr(st.leanSide, 0);
+  const twist = finiteOr(st.twist, 0);
+  const dribFrame = finiteOr(st.dribFrame, 0);
+  const strideFrame = finiteOr(st.strideFrame, 0);
+  const dribRight = st.dribRight !== undefined ? Boolean(st.dribRight) : true;
+
+  const sf = ((Math.floor(strideFrame) % 6) + 6) % 6;
   const isAir =
-    (anim === 'dunk_tomahawk' || anim === 'dunk_two_hand' || anim === 'layup' || anim === 'shoot' || anim === 'shoot_fade' || anim === 'block' || anim === 'rebound') &&
+    (anim === 'dunk_tomahawk' ||
+      anim === 'dunk_two_hand' ||
+      anim === 'layup' ||
+      anim === 'shoot' ||
+      anim === 'shoot_fade' ||
+      anim === 'block' ||
+      anim === 'rebound') &&
     frame === 1;
+  const isRunLike = anim === 'sprint' || anim === 'jog' || anim === 'dribble' || anim === 'crossover';
 
-  // Vertical anchor (feet near y = 41 when grounded, lifted slightly when crouching/airborne)
-  const bob = (anim === 'sprint' || anim === 'jog' || anim === 'dribble' || anim === 'crossover')
-    ? (strideFrame % 2 === 1 ? -1 : 0)
-    : 0;
-  const baseY = 41 - (isAir ? 2 : 0) + bob;
-  const crouchPx = crouch;
-  const cx = 16 + (dir === 'side' ? lean : 0);
+  // Vertical gait bounce & athletic crouch compression
+  let bob = 0;
+  if (isRunLike) {
+    // 6-frame vertical rhythm: extended=up(-1), down/absorb=down(+1), passing=mid(0)
+    bob = (sf === 0 || sf === 3) ? -1 : (sf === 1 || sf === 4) ? 1 : 0;
+  } else if (anim === 'defend' || anim === 'post') {
+    bob = (sf % 3 === 1) ? 1 : 0;
+  }
 
-  const legH = stature.legH - crouchPx;
-  const hipY = baseY - legH;
-  const torsoH = 11;
+  const baseY = 41 - (isAir ? (slotPos >= 3 ? 1 : 2) : 0);
+  const crouchPx = clamp(crouch + (bob > 0 ? 1 : 0), 0, 4);
+  const legH = Math.max(9, stature.legH - crouchPx);
+  const hipY = baseY - legH + (bob < 0 ? -1 : 0);
+
+  // Pelvis vs Shoulder horizontal decoupling (true torso lean & lateral sway!)
+  const pelvisX = 16 + (dir === 'side' ? clamp(Math.round(leanFwd * 0.35), -1, 1) : clamp(Math.round(leanSide * 0.4), -1, 1));
+  const torsoShiftX = dir === 'side'
+    ? clamp(leanFwd, -3, 3)
+    : clamp(leanSide + (isRunLike ? (sf < 3 ? 1 : -1) : 0), -2, 2);
+  const shoulderX = clamp(pelvisX + torsoShiftX, 11, 21);
+
+  // Torso stretch when airborne / compression when crouched deeply
+  const torsoH = isAir ? (slotPos >= 3 ? 11 : 12) : (crouchPx >= 3 ? 10 : 11);
   const torsoW = dir === 'side' ? Math.max(7, stature.torsoW - 3) : stature.torsoW;
-  const torsoTop = hipY - torsoH;
-  const headY = torsoTop - 9;
+  const shoulderY = hipY - torsoH;
+  const headLeadX = dir === 'side' ? clamp(Math.round(torsoShiftX * 0.55), -2, 2) : clamp(Math.round(torsoShiftX * 0.5), -1, 1);
+  const headCx = clamp(shoulderX + headLeadX, 10, 22);
+  const headY = shoulderY - 8 + (crouchPx >= 3 ? 1 : 0);
 
-  // --- 1. LEGS & SNEAKERS ---
-  const drawLeg = (hipX, footX, footY, isBack) => {
+  // --- 1. ARTICULATED 2-BONE LEGS (HIP -> KNEE -> ANKLE -> SNEAKER) ---
+  const drawArticulatedLeg = (hipX, hipYPos, kneeX, kneeY, footX, footY, isBack, heelUp = false) => {
     const legSkin = isBack ? skin.shadow : skin.base;
+    const legHi = isBack ? null : skin.hi;
     const shortCol = isBack ? sDark : jDark;
-    const midX = Math.round((hipX + footX) * 0.5) + (dir === 'side' ? 1 : 0);
-    const midY = Math.round((hipY + footY) * 0.5);
-    // Shorts thigh
-    px(hipX - 2, hipY, 4, Math.max(3, midY - hipY + 1), shortCol);
-    // Shin
-    px(midX - 1, midY, 3, Math.max(3, footY - midY), legSkin);
-    // Sneaker
+    const shortHi = isBack ? null : jBase;
+
+    // Upper thigh (shorts) from hip -> knee (stops 1px above knee for crisp shorts hem)
+    const hemX = Math.round(lerp(hipX, kneeX, 0.78));
+    const hemY = Math.round(lerp(hipYPos, kneeY, 0.78));
+    drawLimbSeg(hipX, hipYPos, hemX, hemY, 4, shortCol, shortHi);
+    // Shorts hem accent trim on front leg
+    if (!isBack) {
+      px(hemX - 1, hemY + 1, 3, 1, accent);
+    }
+
+    // Knee + lower shin from knee -> ankle
+    drawLimbSeg(kneeX, kneeY, footX, footY - 2, 3, legSkin, legHi);
+    // Athletic crew sock above sneaker
+    px(footX - 1, footY - 3, 3, 2, isBack ? '#cbd5e1' : sockCol);
+
+    // Sneaker (angled slightly if heelUp during sprint push-off)
     const shoeW = dir === 'side' ? 5 : 4;
     const shoeX = dir === 'side' ? footX - 1 : footX - 2;
-    px(shoeX, footY - 2, shoeW, 2, shoeMain);
-    px(shoeX, footY, shoeW, 1, shoeSole);
-    px(shoeX + (dir === 'side' ? 2 : 1), footY - 2, 1, 1, accent);
+    if (dir === 'side' && heelUp) {
+      px(shoeX, footY - 2, 3, 2, shoeMain);
+      px(shoeX + 2, footY - 1, 3, 1, shoeMain);
+      px(shoeX + 1, footY, 4, 1, shoeSole);
+      px(shoeX + 2, footY - 2, 1, 1, accent);
+    } else {
+      px(shoeX, footY - 2, shoeW, 2, shoeMain);
+      px(shoeX, footY, shoeW, 1, shoeSole);
+      px(shoeX + (dir === 'side' ? 2 : 1), footY - 2, 1, 1, accent);
+    }
   };
 
-  let lFootX = cx - 3;
-  let rFootX = cx + 3;
+  // Compute left (back in side view) & right (front in side view) hip, knee, and foot joints
+  const hipSpread = dir === 'side' ? 1 : 3;
+  const hipTilt = isRunLike ? (sf < 3 ? 1 : -1) : 0;
+  const lHipX = pelvisX - hipSpread;
+  const rHipX = pelvisX + hipSpread;
+  const lHipY = hipY + (dir !== 'side' && hipTilt > 0 ? 1 : 0);
+  const rHipY = hipY + (dir !== 'side' && hipTilt < 0 ? 1 : 0);
+
+  let lFootX = pelvisX - 3;
+  let rFootX = pelvisX + 3;
   let lFootY = baseY;
   let rFootY = baseY;
+  let lKneeX = Math.round((lHipX + lFootX) * 0.5) + (dir === 'side' ? 2 : -1);
+  let rKneeX = Math.round((rHipX + rFootX) * 0.5) + (dir === 'side' ? 2 : 1);
+  let lKneeY = Math.round((lHipY + lFootY) * 0.5);
+  let rKneeY = Math.round((rHipY + rFootY) * 0.5);
+  let lHeelUp = false;
+  let rHeelUp = false;
 
   if (isAir) {
     if (anim === 'layup') {
-      lFootX = cx - 3; lFootY = baseY - 1;
-      rFootX = cx + 4; rFootY = baseY - 5; // Lead knee driven up
+      // Classic GBA layup: front knee driven high up, trail leg extended back-down
+      lFootX = pelvisX - 4; lFootY = baseY - 1;
+      lKneeX = pelvisX - 1; lKneeY = hipY + 5;
+      rKneeX = pelvisX + (dir === 'side' ? 5 : 4); rKneeY = hipY + 2;
+      rFootX = pelvisX + (dir === 'side' ? 2 : 3); rFootY = hipY + 6;
+      lHeelUp = true;
     } else if (anim === 'shoot_fade') {
-      lFootX = cx - 4; lFootY = baseY - 2;
-      rFootX = cx + 5; rFootY = baseY - 3; // Fadeaway kick-out
+      // Fadeaway kick-out: lead leg kicks forward while torso leans back
+      lFootX = pelvisX - 3; lFootY = baseY - 2;
+      lKneeX = pelvisX - 1; lKneeY = hipY + 5;
+      rKneeX = pelvisX + (dir === 'side' ? 4 : 3); rKneeY = hipY + 4;
+      rFootX = pelvisX + (dir === 'side' ? 7 : 5); rFootY = baseY - 3;
+    } else if (anim === 'dunk_tomahawk' || anim === 'dunk_two_hand') {
+      // Athletic mid-air dunk tuck: knees forward, feet tucked behind
+      lKneeX = pelvisX + (dir === 'side' ? 3 : -3); lKneeY = hipY + 4;
+      lFootX = pelvisX + (dir === 'side' ? -3 : -4); lFootY = hipY + 8;
+      rKneeX = pelvisX + (dir === 'side' ? 4 : 3); rKneeY = hipY + 3;
+      rFootX = pelvisX + (dir === 'side' ? -1 : 4); rFootY = hipY + 7;
+      lHeelUp = true; rHeelUp = true;
     } else {
-      lFootX = cx - 3; lFootY = baseY - 3;
-      rFootX = cx + 3; rFootY = baseY - 3; // Athletic tuck
+      // Jumper / block / rebound: balanced athletic air tuck
+      lKneeX = pelvisX + (dir === 'side' ? 2 : -3); lKneeY = hipY + 5;
+      lFootX = pelvisX + (dir === 'side' ? -1 : -3); lFootY = baseY - 3;
+      rKneeX = pelvisX + (dir === 'side' ? 3 : 3); rKneeY = hipY + 4;
+      rFootX = pelvisX + (dir === 'side' ? 1 : 3); rFootY = baseY - 3;
     }
-  } else if (anim === 'screen' || anim === 'boxout' || anim === 'defend') {
-    const spread = anim === 'screen' ? 5 : 4;
-    const shift = (anim === 'defend' && frame === 1) ? 1 : 0;
-    lFootX = cx - spread + shift;
-    rFootX = cx + spread + shift;
-  } else if (anim === 'sprint' || anim === 'jog' || anim === 'dribble' || anim === 'crossover' || anim === 'post') {
-    const amp = anim === 'sprint' ? 5 : anim === 'dribble' || anim === 'crossover' ? 4 : 3;
-    if (strideFrame === 0) {
-      lFootX = cx - amp; rFootX = cx + amp; rFootY = baseY - 2;
-    } else if (strideFrame === 1) {
-      lFootX = cx - 1; rFootX = cx + 1; lFootY = baseY - 1;
-    } else if (strideFrame === 2) {
-      lFootX = cx + amp; rFootX = cx - amp; lFootY = baseY - 2;
+  } else if (anim === 'screen' || anim === 'boxout' || anim === 'defend' || anim === 'post') {
+    // Wide, low bent-knee athletic stance (visible knee bend in all directions!)
+    const spread = anim === 'screen' || anim === 'defend' ? 5 : 4;
+    const slideOff = (anim === 'defend' || anim === 'post') ? ((sf % 3) - 1) : 0;
+    lFootX = pelvisX - spread + slideOff;
+    rFootX = pelvisX + spread + slideOff;
+    if (dir === 'side') {
+      lKneeX = lFootX + 3; lKneeY = Math.round((lHipY + lFootY) * 0.5) - 1;
+      rKneeX = rFootX + 2; rKneeY = Math.round((rHipY + rFootY) * 0.5) - 1;
     } else {
-      lFootX = cx + 1; rFootX = cx - 1; rFootY = baseY - 1;
+      // Outward bent knees in front/back defensive crouch
+      lKneeX = lFootX - 1; lKneeY = Math.round((lHipY + lFootY) * 0.5);
+      rKneeX = rFootX + 1; rKneeY = Math.round((rHipY + rFootY) * 0.5);
     }
+  } else if (anim === 'gather' || anim === 'pass' || anim === 'recoil') {
+    const spread = anim === 'pass' ? 5 : 4;
+    lFootX = pelvisX - spread;
+    rFootX = pelvisX + spread;
+    lKneeX = lFootX + (dir === 'side' ? 3 : -1);
+    rKneeX = rFootX + (dir === 'side' ? 2 : 1);
+    lKneeY = Math.round((lHipY + lFootY) * 0.5);
+    rKneeY = Math.round((rHipY + rFootY) * 0.5);
+    if (anim === 'pass') lHeelUp = true;
+  } else if (isRunLike) {
+    // 6-frame articulated athletic stride (distinct hip->knee->ankle geometry on every frame!)
+    const amp = anim === 'sprint' ? 6 : (anim === 'dribble' || anim === 'crossover') ? 5 : 4;
+    if (dir === 'side') {
+      if (sf === 0) {
+        // Right leg forward reach, left leg rear push-off
+        rFootX = pelvisX + amp; rFootY = baseY - 1;
+        rKneeX = pelvisX + Math.round(amp * 0.75); rKneeY = hipY + Math.round(legH * 0.45);
+        lFootX = pelvisX - amp; lFootY = baseY - 2; lHeelUp = true;
+        lKneeX = pelvisX - Math.round(amp * 0.3); lKneeY = hipY + Math.round(legH * 0.55);
+      } else if (sf === 1) {
+        // Right leg plants & absorbs weight (deep knee bend), left leg swings forward tucked
+        rFootX = pelvisX + 2; rFootY = baseY;
+        rKneeX = pelvisX + 4; rKneeY = hipY + Math.round(legH * 0.5);
+        lFootX = pelvisX - 3; lFootY = baseY - 3; lHeelUp = true;
+        lKneeX = pelvisX + 1; lKneeY = hipY + Math.round(legH * 0.4);
+      } else if (sf === 2) {
+        // Left knee drives high forward, right leg extends straight down-back
+        rFootX = pelvisX - 2; rFootY = baseY;
+        rKneeX = pelvisX; rKneeY = hipY + Math.round(legH * 0.5);
+        lKneeX = pelvisX + 4; lKneeY = hipY + Math.round(legH * 0.35);
+        lFootX = pelvisX + 1; lFootY = baseY - 4; lHeelUp = true;
+      } else if (sf === 3) {
+        // Left leg forward reach, right leg rear push-off
+        lFootX = pelvisX + amp; lFootY = baseY - 1;
+        lKneeX = pelvisX + Math.round(amp * 0.75); lKneeY = hipY + Math.round(legH * 0.45);
+        rFootX = pelvisX - amp; rFootY = baseY - 2; rHeelUp = true;
+        rKneeX = pelvisX - Math.round(amp * 0.3); rKneeY = hipY + Math.round(legH * 0.55);
+      } else if (sf === 4) {
+        // Left leg plants & absorbs weight, right leg swings forward tucked
+        lFootX = pelvisX + 2; lFootY = baseY;
+        lKneeX = pelvisX + 4; lKneeY = hipY + Math.round(legH * 0.5);
+        rFootX = pelvisX - 3; rFootY = baseY - 3; rHeelUp = true;
+        rKneeX = pelvisX + 1; rKneeY = hipY + Math.round(legH * 0.4);
+      } else {
+        // Right knee drives high forward, left leg extends straight down-back
+        lFootX = pelvisX - 2; lFootY = baseY;
+        lKneeX = pelvisX; lKneeY = hipY + Math.round(legH * 0.5);
+        rKneeX = pelvisX + 4; rKneeY = hipY + Math.round(legH * 0.35);
+        rFootX = pelvisX + 1; rFootY = baseY - 4; rHeelUp = true;
+      }
+    } else {
+      // Front / back 6-frame run: alternating knee lift + athletic lateral knee drive
+      const baseSp = anim === 'crossover' ? 4 : 3;
+      const rLift = (sf === 0 || sf === 5) ? 3 : (sf === 1) ? 1 : 0;
+      const lLift = (sf === 3 || sf === 2) ? 3 : (sf === 4) ? 1 : 0;
+      lFootX = pelvisX - baseSp - (lLift > 0 ? 1 : 0);
+      rFootX = pelvisX + baseSp + (rLift > 0 ? 1 : 0);
+      lFootY = baseY - lLift;
+      rFootY = baseY - rLift;
+      lKneeX = lFootX - (lLift > 0 ? 1 : 0);
+      rKneeX = rFootX + (rLift > 0 ? 1 : 0);
+      lKneeY = Math.round((lHipY + lFootY) * 0.5) - (lLift > 0 ? 1 : 0);
+      rKneeY = Math.round((rHipY + rFootY) * 0.5) - (rLift > 0 ? 1 : 0);
+    }
+  } else {
+    // Relaxed athletic idle (subtle knee flex, not stick-straight)
+    lFootX = pelvisX - 3;
+    rFootX = pelvisX + 3;
+    lKneeX = lFootX + (dir === 'side' ? 1 : 0);
+    rKneeX = rFootX + (dir === 'side' ? 1 : 0);
+    lKneeY = Math.round((lHipY + lFootY) * 0.5);
+    rKneeY = Math.round((rHipY + rFootY) * 0.5);
   }
 
-  drawLeg(cx - (dir === 'side' ? 1 : 2), lFootX, lFootY, true);
-  drawLeg(cx + (dir === 'side' ? 1 : 2), rFootX, rFootY, false);
+  drawArticulatedLeg(lHipX, lHipY, lKneeX, lKneeY, lFootX, lFootY, true, lHeelUp);
+  drawArticulatedLeg(rHipX, rHipY, rKneeX, rKneeY, rFootX, rFootY, false, rHeelUp);
 
-  // --- 2. BACK ARM (behind torso in side view) ---
-  const shY = torsoTop + 2;
-  const drawArm = (sx, sy, rawHx, rawHy, isBack) => {
-    // Clamp centers inside [3, W-4] x [3, H-4] so painted pixels stay in [2, W-3] x [2, H-3]
-    // guaranteeing a full 4-neighbor 1px dark outline within [1, W-2] x [1, H-2]
+  // --- 2. ARTICULATED 2-BONE ARMS (SHOULDER -> ELBOW -> HAND) ---
+  const shY = shoulderY + 2;
+  const drawArticulatedArm = (sx, sy, rawEx, rawEy, rawHx, rawHy, isBack) => {
+    const ex = clamp(Math.round(rawEx), 3, W - 4);
+    const ey = clamp(Math.round(rawEy), 3, H - 4);
     const hx = clamp(Math.round(rawHx), 3, W - 4);
     const hy = clamp(Math.round(rawHy), 3, H - 4);
     const col = isBack ? skin.shadow : skin.base;
-    const steps = Math.max(Math.abs(hx - sx), Math.abs(hy - sy), 1);
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const ax = clamp(Math.round(lerp(sx, hx, t)), 3, W - 4);
-      const ay = clamp(Math.round(lerp(sy, hy, t)), 3, H - 4);
-      px(ax - 1, ay - 1, 2, 2, col);
-    }
+    const hiCol = isBack ? null : skin.hi;
+    drawLimbSeg(sx, sy, ex, ey, 2, col, hiCol);
+    drawLimbSeg(ex, ey, hx, hy, 2, col, hiCol);
+    // Expressive pixel hand
     px(hx - 1, hy - 1, 3, 2, isBack ? skin.shadow : skin.hi);
   };
 
-  // Compute hand pixel coordinates by animation state
-  let rHx = cx + (dir === 'side' ? 5 : 6);
+  const lShX = dir === 'side' ? shoulderX - 1 : Math.round(shoulderX - torsoW / 2);
+  const rShX = dir === 'side' ? shoulderX + 1 : Math.round(shoulderX + torsoW / 2) - 1;
+
+  // Compute hand & elbow pixel coordinates anchored to the leaning shoulderX!
+  let rHx = shoulderX + (dir === 'side' ? 5 : 6);
   let rHy = shY + 6;
-  let lHx = cx + (dir === 'side' ? -3 : -6);
+  let lHx = shoulderX + (dir === 'side' ? -3 : -6);
   let lHy = shY + 6;
+  let rEx = Math.round((rShX + rHx) * 0.5) + (dir === 'side' ? -1 : 1);
+  let rEy = Math.round((shY + rHy) * 0.5) + 1;
+  let lEx = Math.round((lShX + lHx) * 0.5) + (dir === 'side' ? -1 : -1);
+  let lEy = Math.round((shY + lHy) * 0.5) + 1;
 
   if (anim === 'dunk_tomahawk') {
-    rHx = cx + (dir === 'side' ? -2 : 4);
+    rHx = shoulderX + (dir === 'side' ? -3 : 4);
     rHy = headY - 4;
-    lHx = cx + (dir === 'side' ? 4 : -6);
+    rEx = shoulderX + (dir === 'side' ? -4 : 6);
+    rEy = headY + 1;
+    lHx = shoulderX + (dir === 'side' ? 5 : -6);
     lHy = shY + 5;
+    lEx = shoulderX + (dir === 'side' ? 2 : -5);
+    lEy = shY + 3;
   } else if (anim === 'dunk_two_hand') {
-    rHx = cx + (dir === 'side' ? 4 : 3);
+    rHx = shoulderX + (dir === 'side' ? 5 : 3);
     rHy = headY - 4;
-    lHx = cx + (dir === 'side' ? 1 : -3);
+    rEx = shoulderX + (dir === 'side' ? 3 : 5);
+    rEy = headY;
+    lHx = shoulderX + (dir === 'side' ? 2 : -3);
     lHy = headY - 4;
+    lEx = shoulderX + (dir === 'side' ? 0 : -5);
+    lEy = headY;
   } else if (anim === 'layup') {
-    rHx = cx + (dir === 'side' ? 6 : 4);
+    rHx = shoulderX + (dir === 'side' ? 6 : 4);
     rHy = headY - 3;
-    lHx = cx + (dir === 'side' ? -2 : -5);
+    rEx = shoulderX + (dir === 'side' ? 4 : 5);
+    rEy = headY + 1;
+    lHx = shoulderX + (dir === 'side' ? -2 : -5);
     lHy = shY + 4;
+    lEx = shoulderX + (dir === 'side' ? -3 : -5);
+    lEy = shY + 2;
   } else if (anim === 'shoot' || anim === 'shoot_fade') {
-    rHx = cx + (dir === 'side' ? 4 : 3);
+    rHx = shoulderX + (dir === 'side' ? 4 : 3);
     rHy = headY - 3;
-    lHx = cx + (dir === 'side' ? 2 : -2);
+    rEx = shoulderX + (dir === 'side' ? 5 : 5);
+    rEy = headY + 2; // Classic 90-degree shooting elbow
+    lHx = shoulderX + (dir === 'side' ? 2 : -2);
     lHy = headY;
+    lEx = shoulderX + (dir === 'side' ? 1 : -4);
+    lEy = headY + 2;
   } else if (anim === 'gather') {
-    rHx = cx + (dir === 'side' ? 5 : 3);
+    rHx = shoulderX + (dir === 'side' ? 5 : 3);
     rHy = shY + 1;
-    lHx = cx + (dir === 'side' ? 4 : -3);
+    rEx = shoulderX + (dir === 'side' ? 2 : 5);
+    rEy = shY + 4;
+    lHx = shoulderX + (dir === 'side' ? 4 : -3);
     lHy = shY + 2;
+    lEx = shoulderX + (dir === 'side' ? 1 : -5);
+    lEy = shY + 4;
   } else if (anim === 'pass') {
-    rHx = cx + (dir === 'side' ? 8 : 4);
+    rHx = shoulderX + (dir === 'side' ? 8 : 4);
     rHy = shY + (frame === 1 ? 5 : 2);
-    lHx = cx + (dir === 'side' ? 7 : -4);
+    rEx = Math.round((rShX + rHx) * 0.5);
+    rEy = shY + (frame === 1 ? 3 : 2);
+    lHx = shoulderX + (dir === 'side' ? 7 : -4);
     lHy = shY + (frame === 1 ? 5 : 2);
+    lEx = Math.round((lShX + lHx) * 0.5);
+    lEy = shY + (frame === 1 ? 3 : 2);
   } else if (anim === 'dribble' || anim === 'crossover') {
     const pushY = dribFrame === 0 ? shY + 4 : dribFrame === 1 ? shY + 7 : shY + 9;
-    rHx = cx + (dir === 'side' ? 6 : (anim === 'crossover' ? 2 : 5));
-    rHy = pushY;
-    lHx = cx + (dir === 'side' ? -3 : -6);
-    lHy = shY + 4;
+    const dribSign = (dir !== 'side' && !dribRight) ? -1 : 1;
+    if (dribSign > 0) {
+      rHx = shoulderX + (dir === 'side' ? 6 : (anim === 'crossover' ? 2 : 6));
+      rHy = pushY;
+      rEx = shoulderX + (dir === 'side' ? 2 : 7);
+      rEy = shY + 3;
+      lHx = shoulderX + (dir === 'side' ? -3 : -6);
+      lHy = shY + 3;
+      lEx = shoulderX + (dir === 'side' ? -4 : -7);
+      lEy = shY + 2;
+    } else {
+      lHx = shoulderX - (anim === 'crossover' ? 2 : 6);
+      lHy = pushY;
+      lEx = shoulderX - 7;
+      lEy = shY + 3;
+      rHx = shoulderX + 6;
+      rHy = shY + 3;
+      rEx = shoulderX + 7;
+      rEy = shY + 2;
+    }
   } else if (anim === 'screen') {
-    // Arms crossed over chest
-    rHx = cx - 2; rHy = shY + 4;
-    lHx = cx + 2; lHy = shY + 4;
+    rHx = shoulderX - 2; rHy = shY + 4;
+    rEx = shoulderX + 4; rEy = shY + 4;
+    lHx = shoulderX + 2; lHy = shY + 4;
+    lEx = shoulderX - 4; lEy = shY + 4;
   } else if (anim === 'boxout' || anim === 'defend') {
-    rHx = cx + (dir === 'side' ? 6 : 7);
-    rHy = shY + (anim === 'defend' ? 1 : 4);
-    lHx = cx + (dir === 'side' ? -4 : -7);
+    const activeArm = (anim === 'defend' && sf % 3 === 1) ? -2 : 1;
+    rHx = shoulderX + (dir === 'side' ? 6 : 7);
+    rHy = shY + (anim === 'defend' ? activeArm : 4);
+    rEx = shoulderX + (dir === 'side' ? 3 : 6);
+    rEy = shY + 3;
+    lHx = shoulderX + (dir === 'side' ? -4 : -7);
     lHy = shY + 3;
+    lEx = shoulderX + (dir === 'side' ? -3 : -6);
+    lEy = shY + 4;
   } else if (anim === 'block' || anim === 'rebound') {
-    rHx = cx + (dir === 'side' ? 4 : 4);
+    rHx = shoulderX + (dir === 'side' ? 4 : 4);
     rHy = headY - 4;
-    lHx = cx + (dir === 'side' ? 1 : -4);
+    rEx = shoulderX + (dir === 'side' ? 3 : 5);
+    rEy = headY + 1;
+    lHx = shoulderX + (dir === 'side' ? 1 : -4);
     lHy = headY - 3;
+    lEx = shoulderX + (dir === 'side' ? 0 : -5);
+    lEy = headY + 1;
   } else if (anim === 'sprint' || anim === 'jog') {
-    const sw = (strideFrame % 2 === 0 ? 1 : -1) * (anim === 'sprint' ? 4 : 2);
-    rHx = cx + (dir === 'side' ? sw : 6);
-    rHy = shY + 5 - Math.abs(sw) * 0.4;
-    lHx = cx + (dir === 'side' ? -sw : -6);
-    lHy = shY + 5 - Math.abs(sw) * 0.4;
-  }
-
-  if (dir === 'side') {
-    drawArm(cx - 1, shY, lHx, lHy, true);
-  }
-
-  // --- 3. JERSEY TORSO & SHORTS WAISTBAND ---
-  const tLeft = Math.round(cx - torsoW / 2);
-  px(tLeft, torsoTop, torsoW, torsoH, jBase);
-  // Cel shading highlight & shadow
-  px(tLeft, torsoTop, 2, torsoH, jHi);
-  px(tLeft + torsoW - 2, torsoTop, 2, torsoH, jDark);
-  // Side accent stripes & collar
-  px(tLeft, torsoTop + 1, 1, torsoH - 2, accent);
-  px(tLeft + torsoW - 1, torsoTop + 1, 1, torsoH - 2, accent);
-  px(cx - 2, torsoTop, 4, 1, accent);
-  // Shorts waistband
-  px(tLeft - 1, hipY - 1, torsoW + 2, 3, jDark);
-  px(tLeft - 1, hipY - 1, torsoW + 2, 1, accent);
-
-  // Crisp 3x5 jersey number on front/back views
-  if (dir !== 'side') {
-    const numStr = String(jersey ?? '1').slice(-2);
-    const totalW = numStr.length * 4 - 1;
-    let nx = Math.round(cx - totalW / 2);
-    const ny = torsoTop + 3;
-    for (const ch of numStr) {
-      const glyph = DIGIT_3X5[ch];
-      if (!glyph) continue;
-      for (let ry = 0; ry < 5; ry++) {
-        for (let rx = 0; rx < 3; rx++) {
-          if (glyph[ry][rx] === '1') px(nx + rx, ny + ry, text);
-        }
-      }
-      nx += 4;
+    // True athletic opposite-arm pumping with bent elbows!
+    const swing = (sf === 0 ? -5 : sf === 1 ? -2 : sf === 2 ? 2 : sf === 3 ? 5 : sf === 4 ? 2 : -2) * (anim === 'sprint' ? 1 : 0.6);
+    if (dir === 'side') {
+      rHx = shoulderX + swing;
+      rHy = shY + 4 - Math.max(0, swing * 0.45);
+      rEx = shoulderX + Math.round(swing * 0.4) - 2;
+      rEy = shY + 5;
+      lHx = shoulderX - swing;
+      lHy = shY + 4 - Math.max(0, -swing * 0.45);
+      lEx = shoulderX - Math.round(swing * 0.4) - 2;
+      lEy = shY + 5;
+    } else {
+      const pump = Math.round(swing * 0.5);
+      rHx = shoulderX + 6;
+      rHy = shY + 4 - pump;
+      rEx = shoulderX + 6;
+      rEy = shY + 5;
+      lHx = shoulderX - 6;
+      lHy = shY + 4 + pump;
+      lEx = shoulderX - 6;
+      lEy = shY + 5;
     }
   }
 
-  // --- 4. HEAD, HAIR, HEADBAND & FACE ---
+  if (dir === 'side') {
+    drawArticulatedArm(lShX, shY, lEx, lEy, lHx, lHy, true);
+  }
+
+  // --- 3. SCANLINE-SHEARED LEANING & TWISTING JERSEY TORSO ---
+  const twistShift = dir === 'side' ? 0 : clamp(twist, -2, 2);
+  for (let row = 0; row < torsoH; row++) {
+    const t = row / Math.max(1, torsoH - 1);
+    const rowCx = Math.round(lerp(shoulderX, pelvisX, t));
+    // Athletic V-taper: chest slightly broader than waist
+    const taper = (dir !== 'side' && row >= torsoH - 3) ? 1 : 0;
+    const rowW = Math.max(6, torsoW - taper);
+    const rowLeft = Math.round(rowCx - rowW / 2);
+    const y = shoulderY + row;
+
+    // Base jersey row
+    px(rowLeft, y, rowW, 1, jBase);
+    // Twist-reactive cel shading (highlight shifts with shoulder twist)
+    const hiW = clamp(2 + (twistShift > 0 ? 1 : 0), 1, 3);
+    const dkW = clamp(2 + (twistShift < 0 ? 1 : 0), 1, 3);
+    px(rowLeft, y, hiW, 1, jHi);
+    px(rowLeft + rowW - dkW, y, dkW, 1, jDark);
+    // Side accent stripes follow torso lean curve!
+    if (row >= 1 && row <= torsoH - 2) {
+      px(rowLeft, y, 1, 1, accent);
+      px(rowLeft + rowW - 1, y, 1, 1, accent);
+    }
+  }
+  // Collar anchored to leaning shoulder center
+  px(shoulderX - 2 + Math.round(twistShift * 0.5), shoulderY, 4, 1, accent);
+
+  // Shorts waistband anchored to pelvisX (decoupled from leaning shoulders, flush in side profile)
+  const wbPad = dir === 'side' ? 0 : 1;
+  const pLeft = Math.round(pelvisX - torsoW / 2);
+  px(pLeft - wbPad, hipY - 1, torsoW + wbPad * 2, 3, jDark);
+  px(pLeft - wbPad, hipY - 1, torsoW + wbPad * 2, 1, accent);
+
+  // Crisp 3x5 jersey number following torso shear & twist on front/back views
+  if (dir !== 'side') {
+    const numStr = String(jersey ?? '1').slice(-2);
+    const totalW = numStr.length * 4 - 1;
+    const ny = shoulderY + 3;
+    for (let ry = 0; ry < 5; ry++) {
+      const tRow = (3 + ry) / Math.max(1, torsoH - 1);
+      const rowCx = Math.round(lerp(shoulderX, pelvisX, tRow)) + Math.round(twistShift * 0.6);
+      let nx = Math.round(rowCx - totalW / 2);
+      for (const ch of numStr) {
+        const glyph = DIGIT_3X5[ch];
+        if (!glyph) continue;
+        for (let rx = 0; rx < 3; rx++) {
+          if (glyph[ry][rx] === '1') px(nx + rx, ny + ry, 1, 1, text);
+        }
+        nx += 4;
+      }
+    }
+  }
+
+  // --- 4. NECK, HEAD, HAIR, HEADBAND & FACE (COUPLED TO LEANING SHOULDERS) ---
+  px(Math.round((shoulderX + headCx) * 0.5) - 1, shoulderY - 1, 3, 2, skin.shadow);
   const headW = 8;
   const headH = 8;
-  const hLeft = Math.round(cx - headW / 2);
+  const hLeft = Math.round(headCx - headW / 2);
   px(hLeft, headY, headW, headH, skin.base);
   px(hLeft, headY, 2, headH - 1, skin.hi);
   px(hLeft + headW - 2, headY + 1, 2, headH - 1, skin.shadow);
@@ -444,20 +923,21 @@ export function renderGbaPlayerPixels(ctx, {
   // Team accent headband
   px(hLeft, headY + 1, headW, 2, accent);
 
-  // Expressive GBA pixel eyes
+  // Expressive GBA pixel eyes (shifted slightly with twist/head lead)
   if (dir === 'front') {
-    px(cx - 2, headY + 4, 1, 2, '#14101c');
-    px(cx + 1, headY + 4, 1, 2, '#14101c');
+    const eyeOff = clamp(Math.round(twistShift * 0.5), -1, 1);
+    px(headCx - 2 + eyeOff, headY + 4, 1, 2, '#14101c');
+    px(headCx + 1 + eyeOff, headY + 4, 1, 2, '#14101c');
   } else if (dir === 'side') {
-    px(cx + 2, headY + 4, 1, 2, '#14101c');
+    px(headCx + 2, headY + 4, 1, 2, '#14101c');
   }
 
   // --- 5. FRONT ARM(S) ---
   if (dir !== 'side') {
-    drawArm(tLeft, shY, lHx, lHy, false);
-    drawArm(tLeft + torsoW - 1, shY, rHx, rHy, false);
+    drawArticulatedArm(lShX, shY, lEx, lEy, lHx, lHy, false);
+    drawArticulatedArm(rShX, shY, rEx, rEy, rHx, rHy, false);
   } else {
-    drawArm(cx + 1, shY, rHx, rHy, false);
+    drawArticulatedArm(rShX, shY, rEx, rEy, rHx, rHy, false);
   }
 
   ctx.restore();
@@ -806,7 +1286,7 @@ export class GbaPixelSpriteRig {
 
     const extImg = this.externalSheet && this.externalSheet.image;
     const extReady = Boolean(extImg && (!('complete' in extImg) || (extImg.complete && extImg.naturalWidth > 0)));
-    const frameKey = `${this.primary}|${this.jersey}|${this.rosterSeed}|${view.dir}|${view.flipX ? 1 : 0}|${animState.anim}|${animState.frame}|${extReady ? 'ext' : 'int'}`;
+    const frameKey = `${this.primary}|${this.jersey}|${this.rosterSeed}|${view.dir}|${view.flipX ? 1 : 0}|${animState.anim}|${animState.frame}|${animState.crouch}|${animState.leanFwd}|${animState.leanSide}|${animState.twist}|${animState.dribRight ? 1 : 0}|${extReady ? 'ext' : 'int'}`;
     if (frameKey !== this._lastFrameKey) {
       this._lastFrameKey = frameKey;
       if (extReady) {
