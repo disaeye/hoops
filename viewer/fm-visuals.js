@@ -298,36 +298,72 @@ export function drawCourtRhythm(ctx, court, baseFrame, history, effects, toPx, s
 export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical = false) {
   const { px, py, drawY, rad, drawRad, ang } = geom;
   const {
-    isHome, jersey, hasBall, isScreening, isAirborne,
-    inContact, contactAngle, landed, lift, alpha, action, tick,
+    isHome, jersey, hasBall, isScreening, isAirborne, isFinishing,
+    inContact, contactAngle, landed, lift, alpha, action, speedMps = 0, vx = 0, vy = 0, tick,
   } = state;
 
+  const isFallen = action === 19;
+
+  // 0. Subtle Sprint / Cut Motion Wake behind high-speed runners (broadcast momentum cue)
+  if (!reduced && !isAirborne && !isFallen && speedMps > 3.5) {
+    const moveAng = Math.atan2(-vy, vx);
+    const wakeInt = Math.min(1, (speedMps - 3.5) / 3.8);
+    const wakeCol = isHome ? '147, 197, 253' : '252, 165, 165';
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let k = 0; k < 2; k += 1) {
+      const dist = drawRad * (1.28 + k * 0.42) + wakeInt * 2.5 * dpr;
+      const aWake = (0.34 - k * 0.14) * wakeInt;
+      ctx.strokeStyle = `rgba(${wakeCol}, ${aWake.toFixed(2)})`;
+      ctx.lineWidth = (2.6 - k * 0.9) * dpr;
+      ctx.beginPath();
+      ctx.arc(px, drawY, dist, moveAng + Math.PI - 0.52, moveAng + Math.PI + 0.52);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   // 1. Ground contact shadow (separates & softens cleanly on jump elevation)
-  const liftNorm = Math.min(1, lift / 7.2);
+  const liftNorm = Math.min(1, lift / 9.5);
   const shadowOpacity = isAirborne
-    ? Math.max(0.14, 0.36 - liftNorm * 0.16)
+    ? Math.max(0.14, 0.38 - liftNorm * 0.18)
     : (landed && !reduced ? 0.34 + 0.10 * (1 - alpha) : 0.30);
-  const shadowOffX = (isAirborne ? 1.4 + liftNorm * 2.2 : 0.7) * dpr;
-  const shadowOffY = rad * (isAirborne ? 0.38 + liftNorm * 0.35 : 0.18);
-  const shadowRx = rad * (isAirborne ? Math.max(0.74, 0.96 - liftNorm * 0.18) : 0.96);
-  const shadowRy = rad * (isAirborne ? 0.48 : 0.62);
+  const shadowOffX = (isAirborne ? 1.6 + liftNorm * 3.4 : 0.7) * dpr;
+  const shadowOffY = rad * (isAirborne ? 0.42 + liftNorm * 0.52 : 0.18);
+  const shadowRx = rad * (isAirborne ? Math.max(0.70, 0.98 - liftNorm * 0.22) : 1.00);
+  const shadowRy = rad * (isAirborne ? 0.46 : 0.64);
   ctx.fillStyle = `rgba(8, 11, 18, ${shadowOpacity.toFixed(2)})`;
   ctx.beginPath();
   ctx.ellipse(px + shadowOffX, py + shadowOffY, shadowRx, shadowRy, 0, 0, Math.PI * 2);
   ctx.fill();
 
+  // 1b. Subtle airborne altitude ring (makes jump shots, dunks, blocks & rebounds pop off the floor)
+  if (isAirborne && !isFallen) {
+    const isOffAir = action === 10 || action === 11 || action === 12 || isFinishing || hasBall;
+    const airColor = isOffAir ? 'rgba(253, 224, 71, 0.46)' : 'rgba(125, 211, 252, 0.46)';
+    ctx.save();
+    ctx.strokeStyle = airColor;
+    ctx.lineWidth = 1.6 * dpr;
+    ctx.setLineDash([3.5 * dpr, 3 * dpr]);
+    ctx.beginPath();
+    ctx.arc(px, drawY, drawRad * 1.24, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
   // 2. Tier 1: Ball-handler subtle warm possession halo ring
   if (hasBall) {
-    const pulse = reduced ? 1.32 : 1.28 + 0.06 * Math.sin(tick * 0.55 + alpha * 0.55);
+    const pulse = reduced ? 1.34 : 1.30 + 0.06 * Math.sin(tick * 0.55 + alpha * 0.55);
     ctx.save();
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.24)';
-    ctx.lineWidth = 4.5 * dpr;
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.26)';
+    ctx.lineWidth = 4.6 * dpr;
     ctx.beginPath();
     ctx.arc(px, drawY, drawRad * pulse, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(253, 224, 71, 0.84)';
-    ctx.lineWidth = 1.8 * dpr;
+    ctx.strokeStyle = 'rgba(253, 224, 71, 0.88)';
+    ctx.lineWidth = 1.9 * dpr;
     ctx.beginPath();
     ctx.arc(px, drawY, drawRad * pulse, 0, Math.PI * 2);
     ctx.stroke();
@@ -337,16 +373,14 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
   // 3. Tier 3: Transient Directional Amber Contact Force Arc (driven strictly by public_flags & 0x40)
   if (inContact) {
     const cAng = Number.isFinite(contactAngle) ? contactAngle : -ang;
-    const arcR = drawRad + 3.4 * dpr;
+    const arcR = drawRad + 3.6 * dpr;
     ctx.save();
     ctx.lineCap = 'round';
-    // Soft amber outer glow
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.36)';
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.38)';
     ctx.lineWidth = 5.4 * dpr;
     ctx.beginPath();
     ctx.arc(px, drawY, arcR, cAng - 0.68, cAng + 0.68);
     ctx.stroke();
-    // Crisp glowing amber core arc
     ctx.strokeStyle = '#FBBF24';
     ctx.lineWidth = 2.3 * dpr;
     ctx.beginPath();
@@ -355,81 +389,107 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
     ctx.restore();
   }
 
-  // 4. Optional analytical action indicators (ONLY in Tactical Overlays mode)
-  if (showTactical) {
+  // 4. Broadcast-Clean Physical Action Cues (screens, closeouts/contests, post/box-out seals)
+  if (!isFallen && (isScreening || action === 14 || action === 15 || action === 17 || action === 5 || action === 16 || showTactical)) {
     ctx.save();
     ctx.translate(px, drawY);
     ctx.rotate(-ang);
     ctx.lineCap = 'round';
     if (isScreening) {
-      const barX = drawRad * 1.40;
-      const halfBar = drawRad * 1.15;
-      ctx.strokeStyle = 'rgba(250, 204, 21, 0.88)';
-      ctx.lineWidth = 2.4 * dpr;
+      // Crisp planted screen wall bracket directly across shoulders
+      const barX = drawRad * 1.24;
+      const halfBar = drawRad * 1.08;
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.34)';
+      ctx.lineWidth = 5.2 * dpr;
       ctx.beginPath();
-      ctx.moveTo(drawRad * 1.02, 0);
-      ctx.lineTo(barX, 0);
       ctx.moveTo(barX, -halfBar);
       ctx.lineTo(barX, halfBar);
       ctx.stroke();
+      ctx.strokeStyle = '#FACC15';
+      ctx.lineWidth = 2.4 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(barX, -halfBar);
+      ctx.lineTo(barX, halfBar);
+      ctx.stroke();
+    } else if (action === 14 || action === 15 || action === 17) {
+      // Closeout / Contest / Rebound twin reach arms extending forward from shoulders
+      const reachCol = action === 17 ? 'rgba(74, 222, 128, 0.86)' : 'rgba(248, 250, 252, 0.86)';
+      const reachLen = drawRad * (action === 17 ? 1.48 : 1.38);
+      ctx.strokeStyle = reachCol;
+      ctx.lineWidth = 2.2 * dpr;
+      for (const sgn of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(drawRad * 0.25, sgn * drawRad * 0.84);
+        ctx.lineTo(reachLen, sgn * drawRad * 0.56);
+        ctx.stroke();
+      }
     } else if (action === 5 || action === 16) {
+      // Post-up / Box-out rear seal arc
       ctx.strokeStyle = action === 5 ? 'rgba(251, 146, 60, 0.82)' : 'rgba(74, 222, 128, 0.78)';
       ctx.lineWidth = 2.2 * dpr;
       ctx.beginPath();
-      ctx.arc(0, 0, drawRad * 1.32, Math.PI - 0.82, Math.PI + 0.82);
-      ctx.stroke();
-    } else if (action === 14 || action === 15) {
-      ctx.strokeStyle = 'rgba(248, 113, 113, 0.82)';
-      ctx.lineWidth = 2.1 * dpr;
-      ctx.beginPath();
-      ctx.arc(0, 0, drawRad * 1.34, -0.72, 0.72);
+      ctx.arc(0, 0, drawRad * 1.26, Math.PI - 0.78, Math.PI + 0.78);
       ctx.stroke();
     }
     ctx.restore();
   }
 
-  // 5. Tier 2: Clean Top-Down Broadcast Athlete Disc
+  // 5. Tier 2: Anisotropic Oriented-Shoulder Broadcast Athlete Disc (M12 body physics in 2D!)
   ctx.save();
   ctx.translate(px, drawY);
   ctx.rotate(-ang);
 
-  const isFallen = action === 19;
-  // Preserve exact crisp #1D4ED8 (Home) and #B91C1C (Away) solid body fill
-  ctx.fillStyle = isFallen ? '#475569' : (isHome ? '#1D4ED8' : '#B91C1C');
+  const bodyFill = isFallen ? '#475569' : (isHome ? '#1D4ED8' : '#B91C1C');
+  const shoulderFill = isFallen ? '#334155' : (isHome ? '#1E3A8A' : '#7F1D1D');
+  const rimStroke = hasBall ? '#FDE047' : '#F8FAFC';
+
+  // Oriented athletic shoulders (wider laterally along +/-Y in local facing frame)
+  if (!isFallen) {
+    ctx.fillStyle = shoulderFill;
+    ctx.beginPath();
+    ctx.ellipse(-drawRad * 0.08, 0, drawRad * 0.74, drawRad * 1.18, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = rimStroke;
+    ctx.lineWidth = 1.35 * dpr;
+    ctx.stroke();
+  }
+
+  // Core crisp jersey disc
+  ctx.fillStyle = bodyFill;
   ctx.beginPath();
   ctx.arc(0, 0, drawRad, 0, Math.PI * 2);
   ctx.fill();
 
-  // Subtle top-left studio rim sheen (keeps solid center color clean & legible)
-  ctx.strokeStyle = isHome ? 'rgba(191, 219, 254, 0.28)' : 'rgba(254, 202, 202, 0.26)';
+  // Subtle top-left studio rim sheen
+  ctx.strokeStyle = isHome ? 'rgba(191, 219, 254, 0.30)' : 'rgba(254, 202, 202, 0.28)';
   ctx.lineWidth = 1.0 * dpr;
   ctx.beginPath();
   ctx.arc(0, 0, drawRad * 0.82, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Crisp white broadcast outer rim stroke (warm gold for ball handler)
-  ctx.strokeStyle = hasBall ? '#FDE047' : '#F8FAFC';
-  ctx.lineWidth = (hasBall ? 2.1 : 1.7) * dpr;
+  // Crisp outer rim stroke
+  ctx.strokeStyle = rimStroke;
+  ctx.lineWidth = (hasBall ? 2.2 : 1.7) * dpr;
   ctx.beginPath();
   ctx.arc(0, 0, drawRad, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Subtle Directional Shoulder Arc showing true facing orientation
+  // Crisp Directional Facing Nose / Visor Arc
   ctx.lineCap = 'round';
-  ctx.strokeStyle = hasBall ? 'rgba(253, 224, 71, 0.92)' : 'rgba(248, 250, 252, 0.84)';
-  ctx.lineWidth = 2.2 * dpr;
+  ctx.strokeStyle = hasBall ? 'rgba(253, 224, 71, 0.96)' : 'rgba(248, 250, 252, 0.90)';
+  ctx.lineWidth = 2.4 * dpr;
   ctx.beginPath();
-  ctx.arc(0, 0, drawRad + 2.3 * dpr, -0.56, 0.56);
+  ctx.arc(0, 0, drawRad + 2.2 * dpr, -0.46, 0.46);
   ctx.stroke();
 
   ctx.restore();
 
   // 6. Bold readable jersey number
   ctx.save();
-  ctx.font = `800 ${Math.max(8, Math.round(drawRad * 0.92))}px -apple-system, BlinkMacSystemFont, "Inter", sans-serif`;
+  ctx.font = `800 ${Math.max(8, Math.round(drawRad * 0.90))}px -apple-system, BlinkMacSystemFont, "Inter", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.46)';
   ctx.fillText(String(jersey), px + 0.5 * dpr, drawY + 1.0 * dpr);
   ctx.fillStyle = '#FFFFFF';
   ctx.fillText(String(jersey), px, drawY + 0.35 * dpr);
@@ -440,21 +500,22 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
  * Compute hand-anchored screen coordinates for a held / dribbled basketball,
  * reflecting dynamic dribble height z via scale and shadow offset.
  */
-export function heldBallScreenPos(ownerGeom, isAirborne, ballZ, scale, dpr) {
+export function heldBallScreenPos(ownerGeom, isAirborne, ballZ, scale, dpr, dribblePhase = 0) {
   const { px, drawY, drawRad, ang } = ownerGeom;
   const fx = Math.cos(ang);
   const fy = -Math.sin(ang);
   const rx = -fy;
   const ry = fx;
-  const fwdDist = isAirborne ? drawRad * 0.76 : drawRad * 0.86;
-  const sideDist = isAirborne ? 0 : drawRad * 0.44;
+  const heightNorm = Math.max(0, Math.min(1, (ballZ - 0.12) / 0.98));
+  const fwdDist = isAirborne ? drawRad * 0.78 : drawRad * (0.90 + 0.14 * (1 - heightNorm));
+  const sideDist = isAirborne ? 0 : drawRad * (0.56 + 0.10 * Math.sin(dribblePhase));
   const bxPx = px + fx * fwdDist + rx * sideDist;
   const byPx = drawY + fy * fwdDist + ry * sideDist;
-  const heightNorm = Math.max(0, Math.min(1, (ballZ - 0.12) / 0.98));
-  const baseRad = Math.max(0.21 * scale, 3.8 * dpr);
-  const radius = baseRad * (0.84 + 0.24 * heightNorm);
-  const shadowScale = 0.68 + 0.32 * (1 - heightNorm);
-  return { bxPx, byPx, radius, shadowScale, heightNorm };
+  const baseRad = Math.max(0.22 * scale, 4.0 * dpr);
+  const radius = baseRad * (0.82 + 0.28 * heightNorm);
+  const shadowScale = 0.66 + 0.34 * (1 - heightNorm);
+  const floorHit = !isAirborne && ballZ <= 0.30;
+  return { bxPx, byPx, radius, shadowScale, heightNorm, floorHit };
 }
 
 /**
@@ -545,11 +606,11 @@ export function drawPassFlight(ctx, rawTrail, history, passKind, toPx, scale, dp
 /**
  * Draw crisp 3D-shaded NBA basketball with height-driven ground shadow and classic curved seams.
  */
-export function drawBasketball3D(ctx, bxPx, liftY, shadowX, shadowY, ballRad, shScale, dribble, dpr) {
+export function drawBasketball3D(ctx, bxPx, liftY, shadowX, shadowY, ballRad, shScale, dribble, dpr, spinAngle = 0) {
   // Soft ground shadow (scales and fades with ball.z height)
   ctx.fillStyle = `rgba(8, 11, 18, ${((dribble ? 0.46 : 0.38) * shScale).toFixed(2)})`;
   ctx.beginPath();
-  ctx.ellipse(shadowX, shadowY, ballRad * 0.96 * shScale, ballRad * 0.60 * shScale, 0, 0, Math.PI * 2);
+  ctx.ellipse(shadowX, shadowY, ballRad * 0.98 * shScale, ballRad * 0.62 * shScale, 0, 0, Math.PI * 2);
   ctx.fill();
 
   // Warm orange radial body
@@ -561,31 +622,32 @@ export function drawBasketball3D(ctx, bxPx, liftY, shadowX, shadowY, ballRad, sh
     liftY,
     ballRad,
   );
-  grad.addColorStop(0, '#FDBA74');
-  grad.addColorStop(0.45, '#F97316');
+  grad.addColorStop(0, '#FED7AA');
+  grad.addColorStop(0.42, '#F97316');
   grad.addColorStop(1, '#9A3412');
   ctx.fillStyle = grad;
   ctx.beginPath();
   ctx.arc(bxPx, liftY, ballRad, 0, Math.PI * 2);
   ctx.fill();
 
-  // Classic basketball curved seams clipped inside sphere
+  // Classic basketball curved seams clipped inside sphere & rotating smoothly with spinAngle
   ctx.save();
   ctx.beginPath();
   ctx.arc(bxPx, liftY, ballRad, 0, Math.PI * 2);
   ctx.clip();
-  ctx.strokeStyle = 'rgba(67, 20, 7, 0.72)';
+  ctx.translate(bxPx, liftY);
+  if (Number.isFinite(spinAngle) && spinAngle !== 0) ctx.rotate(spinAngle);
+  ctx.strokeStyle = 'rgba(67, 20, 7, 0.76)';
   ctx.lineWidth = Math.max(0.75, 0.13 * ballRad);
   ctx.beginPath();
-  ctx.moveTo(bxPx - ballRad, liftY);
-  ctx.lineTo(bxPx + ballRad, liftY);
-  ctx.moveTo(bxPx, liftY - ballRad);
-  ctx.lineTo(bxPx, liftY + ballRad);
-  // Subtle curved side seam
-  ctx.arc(bxPx - ballRad * 0.95, liftY, ballRad * 0.72, -0.75, 0.75);
+  ctx.moveTo(-ballRad, 0);
+  ctx.lineTo(ballRad, 0);
+  ctx.moveTo(0, -ballRad);
+  ctx.lineTo(0, ballRad);
+  ctx.arc(-ballRad * 0.95, 0, ballRad * 0.72, -0.75, 0.75);
   ctx.stroke();
   ctx.beginPath();
-  ctx.arc(bxPx + ballRad * 0.95, liftY, ballRad * 0.72, Math.PI - 0.75, Math.PI + 0.75);
+  ctx.arc(ballRad * 0.95, 0, ballRad * 0.72, Math.PI - 0.75, Math.PI + 0.75);
   ctx.stroke();
   ctx.restore();
 
