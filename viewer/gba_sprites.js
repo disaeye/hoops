@@ -93,7 +93,8 @@ export function resolveGbaAnimState(pose) {
   const speed = pose.speed || 0;
   const airborne = Boolean(pose.airborne);
   // 6-frame athletic GBA run/dribble cycle (0: extended, 1: absorb/down, 2: drive/pass, 3: opp extended, 4: opp down, 5: opp pass)
-  const strideFrame = Math.floor((((pose.stridePhase || 0) / (Math.PI / 3)) % 6 + 6) % 6);
+  const rawStride = Number.isFinite(pose.stridePhase) ? pose.stridePhase : 0;
+  const strideFrame = Math.floor((((rawStride / (Math.PI / 3)) % 6) + 6) % 6);
   const bc = pose.ballControl || { mode: 'none', bounce01: 0, dribbleHandBlend: 1 };
   const dribFrame = bc.bounce01 > 0.72 ? 0 : bc.bounce01 > 0.36 ? 1 : 2; // 0=palm apex, 1=push, 2=low pound
   const dribRight = (bc.dribbleHandBlend ?? 1) >= 0;
@@ -353,16 +354,16 @@ export function resolveGbaAnimState(pose) {
     };
   }
   if (speed > 0.55) {
-    const isSprint = speed > 3.2;
+    const isSprint = speed > 3.0;
     const counterTwist = strideFrame < 3 ? 1 : -1;
     const sway = (strideFrame === 1 || strideFrame === 2) ? 1 : (strideFrame === 4 || strideFrame === 5) ? -1 : 0;
     return {
       anim: isSprint ? 'sprint' : 'jog',
       frame: strideFrame,
-      crouch: qCrouch(isSprint ? 2 : 1),
-      lean: isSprint ? 2 : 1,
-      leanFwd: qLeanFwd(isSprint ? 3 : 1),
-      leanSide: qLeanSide(isSprint ? sway : 0),
+      crouch: qCrouch(isSprint ? 2 : 2),
+      lean: isSprint ? 3 : 2,
+      leanFwd: qLeanFwd(isSprint ? 3 : 2),
+      leanSide: qLeanSide(sway),
       twist: qTwist(isSprint ? counterTwist * 2 : counterTwist),
       strideFrame,
       dribFrame,
@@ -617,7 +618,7 @@ export function renderGbaPlayerPixels(ctx, {
     if (anim === 'pass') lHeelUp = true;
   } else if (isRunLike) {
     // 6-frame articulated athletic stride (distinct hip->knee->ankle geometry on every frame!)
-    const amp = anim === 'sprint' ? 6 : (anim === 'dribble' || anim === 'crossover') ? 5 : 4;
+    const amp = anim === 'sprint' ? 6 : 5;
     if (dir === 'side') {
       if (sf === 0) {
         // Right leg forward reach, left leg rear push-off
@@ -657,18 +658,18 @@ export function renderGbaPlayerPixels(ctx, {
         rFootX = pelvisX + 1; rFootY = baseY - 4; rHeelUp = true;
       }
     } else {
-      // Front / back 6-frame run: alternating knee lift + athletic lateral knee drive
+      // Front / back 6-frame run: pronounced alternating high-knee lift & athletic stance drive (zero rail-skating)
       const baseSp = anim === 'crossover' ? 4 : 3;
-      const rLift = (sf === 0 || sf === 5) ? 3 : (sf === 1) ? 1 : 0;
-      const lLift = (sf === 3 || sf === 2) ? 3 : (sf === 4) ? 1 : 0;
-      lFootX = pelvisX - baseSp - (lLift > 0 ? 1 : 0);
-      rFootX = pelvisX + baseSp + (rLift > 0 ? 1 : 0);
+      const rLift = (sf === 0 || sf === 5) ? 4 : (sf === 1) ? 2 : 0;
+      const lLift = (sf === 3 || sf === 2) ? 4 : (sf === 4) ? 2 : 0;
+      lFootX = pelvisX - baseSp - (lLift >= 2 ? 1 : 0);
+      rFootX = pelvisX + baseSp + (rLift >= 2 ? 1 : 0);
       lFootY = baseY - lLift;
       rFootY = baseY - rLift;
-      lKneeX = lFootX - (lLift > 0 ? 1 : 0);
-      rKneeX = rFootX + (rLift > 0 ? 1 : 0);
-      lKneeY = Math.round((lHipY + lFootY) * 0.5) - (lLift > 0 ? 1 : 0);
-      rKneeY = Math.round((rHipY + rFootY) * 0.5) - (rLift > 0 ? 1 : 0);
+      lKneeX = lFootX - (lLift >= 2 ? 2 : 0);
+      rKneeX = rFootX + (rLift >= 2 ? 2 : 0);
+      lKneeY = Math.round((lHipY + lFootY) * 0.5) - (lLift >= 2 ? 2 : 0);
+      rKneeY = Math.round((rHipY + rFootY) * 0.5) - (rLift >= 2 ? 2 : 0);
     }
   } else {
     // Relaxed athletic idle (subtle knee flex, not stick-straight)
@@ -824,15 +825,15 @@ export function renderGbaPlayerPixels(ctx, {
       lEx = shoulderX - Math.round(swing * 0.4) - 2;
       lEy = shY + 5;
     } else {
-      const pump = Math.round(swing * 0.5);
-      rHx = shoulderX + 6;
+      const pump = Math.round(swing * 0.75);
+      rHx = shoulderX + (pump > 0 ? 5 : 7);
       rHy = shY + 4 - pump;
-      rEx = shoulderX + 6;
-      rEy = shY + 5;
-      lHx = shoulderX - 6;
+      rEx = shoulderX + 7;
+      rEy = shY + 5 - Math.round(pump * 0.4);
+      lHx = shoulderX - (pump < 0 ? 5 : 7);
       lHy = shY + 4 + pump;
-      lEx = shoulderX - 6;
-      lEy = shY + 5;
+      lEx = shoulderX - 7;
+      lEy = shY + 5 + Math.round(pump * 0.4);
     }
   }
 
@@ -1209,13 +1210,16 @@ export class GbaPixelSpriteRig {
     });
     this.sprite = new THREE.Sprite(this.spriteMat);
     this.sprite.center.set(0.5, 0.04); // Feet anchored directly on floor
-    this.spriteWorldH = 2.02 * this.heightScale;
-    this.spriteWorldW = this.spriteWorldH * (GBA_SPRITE_W / GBA_SPRITE_H);
+    this.spriteWorldH = 2.08 * this.heightScale;
+    this.spriteWorldW = this.spriteWorldH * (GBA_SPRITE_W / GBA_SPRITE_H) * 0.92;
     this.sprite.scale.set(this.spriteWorldW, this.spriteWorldH, 1);
     this.root.add(this.sprite);
 
     this._lastFrameKey = '';
     this._lastPose = null;
+    this._lastViewDir = 'side';
+    this._camDirX = 0;
+    this._camDirZ = 1;
     this._wRight = new THREE.Vector3();
     this._wLeft = new THREE.Vector3();
     this._wTorso = new THREE.Vector3();
@@ -1282,6 +1286,12 @@ export class GbaPixelSpriteRig {
     const camX = cameraPos ? cameraPos.x : worldX;
     const camZ = cameraPos ? cameraPos.z : worldZ + 18;
     const view = resolveSpriteViewDir(pose.facing || 0, camX, camZ, worldX, worldZ);
+    this._lastViewDir = view.dir;
+    const cDist = Math.hypot(camX - worldX, camZ - worldZ);
+    if (cDist > 1e-4) {
+      this._camDirX = (camX - worldX) / cDist;
+      this._camDirZ = (camZ - worldZ) / cDist;
+    }
     const animState = resolveGbaAnimState(pose);
 
     const extImg = this.externalSheet && this.externalSheet.image;
@@ -1349,8 +1359,16 @@ export class GbaPixelSpriteRig {
       );
     };
 
-    toWorld(this._wRight, pose.rightHand.x, pose.rightHand.y, pose.rightHand.z);
-    toWorld(this._wLeft, pose.leftHand.x, pose.leftHand.y, pose.leftHand.z);
+    const isDrib = pose.ballControl && pose.ballControl.mode === 'dribble';
+    // Prevent pixel basketball from depth-clipping into the flat billboard belly in front/back views
+    const latBoost = (isDrib && this._lastViewDir !== 'side') ? 0.16 : 0;
+    const depthNudge = this._lastViewDir === 'back' ? -0.14 : 0.16;
+    toWorld(this._wRight, pose.rightHand.x, pose.rightHand.y, pose.rightHand.z + latBoost);
+    toWorld(this._wLeft, pose.leftHand.x, pose.leftHand.y, pose.leftHand.z - latBoost);
+    this._wRight.x += this._camDirX * depthNudge;
+    this._wRight.z += this._camDirZ * depthNudge;
+    this._wLeft.x += this._camDirX * depthNudge;
+    this._wLeft.z += this._camDirZ * depthNudge;
     this._wTorso.set(wx, (pose.torsoElevation || 0.9) * h + jumpZ, wz);
     this._wForward.set(cosF, 0, -sinF);
     return this._worldSockets;

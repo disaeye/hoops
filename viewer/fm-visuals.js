@@ -194,7 +194,8 @@ export function drawCourtRhythm(ctx, court, baseFrame, history, effects, toPx, s
   const poss = baseFrame.possession_side;
   if (baseFrame.game_phase === 1 && (poss === 0 || poss === 1)) {
     const dir = poss === 0 ? 1 : -1;
-    const sc = baseFrame.shot_clock_ds ?? baseFrame.shot_clock_tenths ?? 0;
+    const rawSc = baseFrame.shot_clock_ds ?? baseFrame.shot_clock_tenths ?? 0;
+    const sc = rawSc < 0xfffe ? rawSc : 0;
     if (sc > 0 && sc <= 20) {
       const pulse = reduced ? 0.55 : 0.35 + 0.40 * Math.abs(Math.sin(baseFrame.tick * 0.85));
       const [bxPx, byTop] = toPx(dir * (hx + 0.14), hy);

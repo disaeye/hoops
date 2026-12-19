@@ -158,7 +158,7 @@ function createHoopAssembly(dir, halfL, rimOffsetM) {
   const rimX = dir * (halfL - rimOffsetM);
   const rimY = 3.048;
   const boardX = rimX + dir * 0.38;
-  const postX = dir * (halfL + 1.05);
+  const postX = dir * (halfL + 2.25);
 
   const postMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.4, metalness: 0.6 });
   const post = new THREE.Mesh(new THREE.BoxGeometry(0.32, 3.45, 0.32), postMat);
@@ -373,6 +373,10 @@ export class Viewer3D {
     }
   }
 
+  getFramePoses() {
+    return this._framePoses;
+  }
+
   setGbaSpriteSheet(sheet) {
     for (const g of this.gbaRigs) g.setExternalSpriteSheet(sheet);
   }
@@ -568,7 +572,7 @@ export class Viewer3D {
         rimX: attackRimX,
         tracker: this.motionTracker,
       });
-      this._slotWidthScales[i] = rig.widthScale;
+      this._slotWidthScales[i] = isGba ? rig.widthScale * 1.18 : rig.widthScale;
     }
 
     // Pass 2: Read-only elliptical visual contact separation (eliminates torso & ground-ring interpenetration)
@@ -576,10 +580,14 @@ export class Viewer3D {
 
     // Update smooth camera target first so GBA billboards project cleanly relative to current camera position
     if (this.cameraMode === 'broadcast3d') {
-      const targetX = clamp(ballK.x * 0.58, -7.8, 7.8);
-      const targetZ = clamp(-ballK.y * 0.25, -2.5, 2.5);
-      this._scratchTarget.set(targetX, 1.1, targetZ);
-      this._scratchPos.set(targetX * 0.82, 13.8, 21.5);
+      const targetX = isGba ? clamp(ballK.x * 0.72, -9.8, 9.8) : clamp(ballK.x * 0.58, -7.8, 7.8);
+      const targetZ = isGba ? clamp(-ballK.y * 0.35, -3.2, 3.2) : clamp(-ballK.y * 0.25, -2.5, 2.5);
+      this._scratchTarget.set(targetX, 1.15, targetZ);
+      if (isGba) {
+        this._scratchPos.set(targetX * 0.88, 9.8, 14.8);
+      } else {
+        this._scratchPos.set(targetX * 0.82, 13.8, 21.5);
+      }
       if (this._snapCamera) {
         this.camTarget.copy(this._scratchTarget);
         this.camPos.copy(this._scratchPos);

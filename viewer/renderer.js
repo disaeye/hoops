@@ -769,7 +769,7 @@ export function formatDiagnoseStages(record) {
         ['护框走廊人数', `${s1.rim_corridor_protectors ?? 0} / 油漆区 ${s1.paint_rim_protectors ?? 0}`],
         ['最近护框距筐', s1.nearest_rim_protector_dist_m != null ? fmtNum(s1.nearest_rim_protector_dist_m, 2, ' m') : '无'],
         ['防守人髋部滞后', fmtNum(s1.defender_hip_lag_rad, 2, ' rad')],
-        ['进攻时钟', s1.shot_clock_ds != null ? `${(s1.shot_clock_ds / 10).toFixed(1)} s` : '—'],
+        ['进攻时钟', (s1.shot_clock_ds != null && s1.shot_clock_ds < 0xfffe) ? `${(s1.shot_clock_ds / 10).toFixed(1)} s` : '—'],
       ],
     },
     {
