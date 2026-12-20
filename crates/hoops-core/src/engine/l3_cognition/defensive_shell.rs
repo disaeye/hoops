@@ -80,6 +80,90 @@ pub fn is_strong_side_y(ball_y: f64, target_y: f64) -> bool {
     target_y * ball_side_sign >= -0.35
 }
 
+/// 去中心化动态转换错位/停球对位解析（Stop Ball → Cross-Match，0-alloc、180° 对称）：
+/// 仅基于防守人自身 `WorldBelief` 与己方 `matchups`，当名义主防人明显落后于持球人或转换失位时，
+/// 由球-筐之间最近的防守人临时接管持球人（Stop Ball），原名义主防人对称交叉接管其原对位人，
+/// 杜绝多人追球或 4–7m 无人停球的转换高速公路。
+///
+/// 返回 `(effective_matchups, effective_on_ball_def_pos, is_cross_matched)`。
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_effective_matchups(
+    belief: &WorldBelief,
+    geom: &CourtGeometry,
+    off_idx: usize,
+    def_idx: usize,
+    rim_xy: (f64, f64),
+    matchups: &[u8; 5],
+    has_handler: bool,
+    handler_slot: usize,
+    handler_xy: [f64; 2],
+) -> ([u8; 5], Option<usize>, bool) {
+    let mut eff = *matchups;
+    if !has_handler || handler_slot >= 10 || handler_slot / 5 != off_idx {
+        return (eff, None, false);
+    }
+    let handler_pos = handler_slot % 5;
+    let mut nom_def_pos: Option<usize> = None;
+    for (d_pos, &m_off) in matchups.iter().enumerate() {
+        if usize::from(m_off).min(4) == handler_pos {
+            nom_def_pos = Some(d_pos);
+            break;
+        }
+    }
+    let Some(nom_pos) = nom_def_pos else {
+        return (eff, None, false);
+    };
+    let nom_slot = def_idx * 5 + nom_pos;
+    let handler_dist_rim = libm::hypot(rim_xy.0 - handler_xy[0], rim_xy.1 - handler_xy[1]);
+
+    let (nom_compromised, nom_dist_ball) = if !belief.actors[nom_slot].active {
+        (true, f64::INFINITY)
+    } else {
+        let nxy = belief.actors[nom_slot].pos_xy;
+        let nom_dist_rim = libm::hypot(rim_xy.0 - nxy[0], rim_xy.1 - nxy[1]);
+        let nom_d_ball = libm::hypot(handler_xy[0] - nxy[0], handler_xy[1] - nxy[1]);
+        let trailing_beaten = nom_dist_rim > handler_dist_rim + 0.45 && nom_d_ball > 2.15;
+        let transition_gap =
+            handler_dist_rim > geom.three_arc_radius_m + 1.2 && nom_d_ball > 2.95;
+        (trailing_beaten || transition_gap, nom_d_ball)
+    };
+
+    if !nom_compromised {
+        return (eff, Some(nom_pos), false);
+    }
+
+    // 在球与篮筐之间（或与球平齐）寻找距球显著更近的停球人（Stop Ball）
+    let mut stopper_pos: Option<usize> = None;
+    let mut best_score = f64::INFINITY;
+    let ideal_stop_rim = (handler_dist_rim - 1.35).max(1.35);
+    for d_pos in 0..5 {
+        if d_pos == nom_pos {
+            continue;
+        }
+        let d_slot = def_idx * 5 + d_pos;
+        if !belief.actors[d_slot].active {
+            continue;
+        }
+        let dxy = belief.actors[d_slot].pos_xy;
+        let d_rim = libm::hypot(rim_xy.0 - dxy[0], rim_xy.1 - dxy[1]);
+        let d_ball = libm::hypot(handler_xy[0] - dxy[0], handler_xy[1] - dxy[1]);
+        // 必须处于球前/球侧且比原主防人更近球（或处于合理可拦截距离内）
+        if d_rim <= handler_dist_rim + 0.45 && d_ball + 0.55 < nom_dist_ball && d_ball < 7.5 {
+            let stop_score = d_ball + libm::fabs(d_rim - ideal_stop_rim) * 0.25;
+            if stop_score + 1e-6 < best_score {
+                best_score = stop_score;
+                stopper_pos = Some(d_pos);
+            }
+        }
+    }
+
+    if let Some(sp) = stopper_pos {
+        eff.swap(nom_pos, sp);
+        return (eff, Some(sp), true);
+    }
+    (eff, Some(nom_pos), false)
+}
+
 /// 基于单名防守人自身的 `WorldBelief`、`CourtGeometry` 与己方 `matchups`，
 /// 去中心化计算其 `ShellAssignment`（0-alloc、Home/Away 严格对称）。
 #[allow(clippy::too_many_arguments)]
@@ -101,6 +185,59 @@ pub fn classify_defensive_shell(
     any_roller_visible: bool,
     _prev_role: Option<ShellRole>,
 ) -> ShellAssignment {
+    let (eff_matchups, eff_on_ball_pos, _) = resolve_effective_matchups(
+        belief,
+        geom,
+        off_idx,
+        def_idx,
+        rim_xy,
+        matchups,
+        has_handler,
+        handler_slot,
+        handler_xy,
+    );
+    classify_defensive_shell_resolved(
+        belief,
+        geom,
+        slot,
+        off_idx,
+        def_idx,
+        rim_xy,
+        attack_dir,
+        &eff_matchups,
+        eff_on_ball_pos,
+        def_roles,
+        off_three_attrs,
+        handler_xy,
+        has_handler,
+        handler_slot,
+        handler_is_driving,
+        any_roller_visible,
+        _prev_role,
+    )
+}
+
+/// 内部快速路径：接收已解析的 `(eff_matchups, eff_on_ball_pos)`，避免单名防守人单拍重复执行停球对位扫描。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_defensive_shell_resolved(
+    belief: &WorldBelief,
+    geom: &CourtGeometry,
+    slot: usize,
+    off_idx: usize,
+    def_idx: usize,
+    rim_xy: (f64, f64),
+    attack_dir: f64,
+    matchups: &[u8; 5],
+    eff_on_ball_pos: Option<usize>,
+    def_roles: &[DefensiveRole; 5],
+    off_three_attrs: &[f32; 5],
+    handler_xy: [f64; 2],
+    has_handler: bool,
+    handler_slot: usize,
+    handler_is_driving: bool,
+    any_roller_visible: bool,
+    _prev_role: Option<ShellRole>,
+) -> ShellAssignment {
     let pos_idx = slot % 5;
     let my_off_pos = usize::from(matchups[pos_idx]).min(4);
     let my_off_slot = off_idx * 5 + my_off_pos;
@@ -112,20 +249,13 @@ pub fn classify_defensive_shell(
     let handler_dist_rim = libm::hypot(rim_xy.0 - handler_xy[0], rim_xy.1 - handler_xy[1]);
     let perim_plane = (geom.three_arc_radius_m + 0.35).max(7.2);
     let handler_penetrating_perimeter =
-        (handler_is_driving && handler_dist_rim < perim_plane) || handler_dist_rim < 5.6;
-    // 检测第一道主防人是否已被持球人过掉（纯基于 WorldBelief 物理位置，180° 对称）
+        (handler_is_driving && handler_dist_rim < perim_plane) || handler_dist_rim < 5.8;
+    // 检测第一道有效主防人是否已被持球人过掉（纯基于 WorldBelief 物理位置，180° 对称）
     let mut handler_beat_primary = false;
-    if has_handler && handler_is_driving && handler_dist_rim < 7.2 {
-        let mut primary_def_slot: Option<usize> = None;
-        for (d_pos, &m_off) in matchups.iter().enumerate() {
-            let d_slot = def_idx * 5 + d_pos;
-            if belief.actors[d_slot].active
-                && off_idx * 5 + usize::from(m_off).min(4) == handler_slot
-            {
-                primary_def_slot = Some(d_slot);
-                break;
-            }
-        }
+    if has_handler && (handler_is_driving || handler_dist_rim < 5.2) && handler_dist_rim < 7.6 {
+        let primary_def_slot = eff_on_ball_pos
+            .map(|p| def_idx * 5 + p)
+            .filter(|&s| belief.actors[s].active);
         if let Some(pd_slot) = primary_def_slot {
             let pd_xy = belief.actors[pd_slot].pos_xy;
             let pd_d_rim = libm::hypot(rim_xy.0 - pd_xy[0], rim_xy.1 - pd_xy[1]);
@@ -135,9 +265,9 @@ pub fn classify_defensive_shell(
             }
         }
     }
-    let rim_help_triggered = (handler_dist_rim < 6.8 && handler_is_driving && handler_beat_primary)
-        || (handler_dist_rim < 5.2 && handler_is_driving)
-        || handler_dist_rim < 4.4
+    let rim_help_triggered = (handler_dist_rim < 7.2 && handler_is_driving && handler_beat_primary)
+        || (handler_dist_rim < 5.6 && handler_is_driving)
+        || handler_dist_rim < 4.8
         || any_roller_visible;
 
     if has_handler && handler_slot == my_off_slot {
@@ -686,5 +816,90 @@ mod tests {
             !xout_sniper.weak_side_xout_ready,
             "defender guarding >=0.82 sniper at >4.6m must not trigger weak_side_xout_ready"
         );
+    }
+
+    #[test]
+    fn m26_transition_stop_ball_cross_match_is_bijective_and_180_symmetric() {
+        let geom = nba_geom();
+        let home_rim = geom.rim_xy(1.0);
+        let away_rim = geom.rim_xy(-1.0);
+        let matchups = [0u8, 1, 2, 3, 4];
+
+        // Transition: handler (pos 0) pushes to (3.5, 0.5); nominal defender (pos 0) is beaten far behind (-4.0, 0.5).
+        // Defender pos 2 is directly ahead of the ball at (6.5, 0.6) -> must step up to Stop Ball (eff[2]=0),
+        // while trailing nominal defender pos 0 symmetrically swaps onto pos 2's man (eff[0]=2).
+        let off_pts = [
+            (3.5, 0.5),
+            (6.0, 5.5),
+            (7.5, -5.0),
+            (-2.0, 3.0),
+            (-3.0, -2.5),
+        ];
+        let def_pts = [
+            (-4.0, 0.5), // pos 0: nominal on-ball defender caught behind!
+            (8.5, 4.5),  // pos 1
+            (6.5, 0.6),  // pos 2: closest ahead of ball -> Stop Ball
+            (9.5, -1.5), // pos 3
+            (10.5, 0.5), // pos 4
+        ];
+        let mut b_home = WorldBelief::default();
+        let mut b_away = WorldBelief::default();
+        b_home.ball.owner_slot = 0;
+        b_away.ball.owner_slot = 5;
+        for i in 0..5 {
+            b_home.actors[i] = make_slot(off_pts[i].0, off_pts[i].1);
+            b_home.actors[5 + i] = make_slot(def_pts[i].0, def_pts[i].1);
+            b_away.actors[5 + i] = make_slot(-off_pts[i].0, -off_pts[i].1);
+            b_away.actors[i] = make_slot(-def_pts[i].0, -def_pts[i].1);
+        }
+        b_home.actors[0].has_ball = true;
+        b_away.actors[5].has_ball = true;
+
+        let (eff_h, onb_h, cross_h) = resolve_effective_matchups(
+            &b_home, &geom, 0, 1, home_rim, &matchups, true, 0, [3.5, 0.5],
+        );
+        let (eff_a, onb_a, cross_a) = resolve_effective_matchups(
+            &b_away, &geom, 1, 0, away_rim, &matchups, true, 5, [-3.5, -0.5],
+        );
+        assert!(cross_h && cross_a, "transition cross-match must trigger symmetrically");
+        assert_eq!(onb_h, Some(2));
+        assert_eq!(onb_a, Some(2));
+        assert_eq!(eff_h, eff_a, "180-degree rotated matchups must match identically");
+        assert_eq!(eff_h, [2, 1, 0, 3, 4], "bijective 2-cycle swap: stopper takes ball, trailing takes stopper's man");
+
+        // Verify classify_defensive_shell agrees: pos 2 is OnBall, pos 0 is NOT OnBall
+        let d2 = classify_defensive_shell(
+            &b_home, &geom, 7, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &[0.75; 5], [3.5, 0.5], true, 0, true, false, None,
+        );
+        let d0 = classify_defensive_shell(
+            &b_home, &geom, 5, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &[0.75; 5], [3.5, 0.5], true, 0, true, false, None,
+        );
+        assert_eq!(d2.role, ShellRole::OnBall);
+        assert_ne!(d0.role, ShellRole::OnBall);
+    }
+
+    #[test]
+    fn m26_nominal_defender_in_position_keeps_matchup_without_spurious_swap() {
+        let geom = nba_geom();
+        let home_rim = geom.rim_xy(1.0);
+        let matchups = [0u8, 1, 2, 3, 4];
+        let mut b = WorldBelief::default();
+        b.ball.owner_slot = 0;
+        b.actors[0] = make_slot(5.5, 1.0);
+        b.actors[5] = make_slot(6.6, 0.9); // nominal defender right in front (1.1m away, closer to rim)
+        for i in 1..5 {
+            b.actors[i] = make_slot(7.0 + i as f64 * 0.5, -3.0 + i as f64 * 1.5);
+            b.actors[5 + i] = make_slot(7.8 + i as f64 * 0.5, -2.5 + i as f64 * 1.5);
+        }
+        b.actors[0].has_ball = true;
+
+        let (eff, onb, cross) = resolve_effective_matchups(
+            &b, &geom, 0, 1, home_rim, &matchups, true, 0, [5.5, 1.0],
+        );
+        assert!(!cross);
+        assert_eq!(onb, Some(0));
+        assert_eq!(eff, matchups);
     }
 }

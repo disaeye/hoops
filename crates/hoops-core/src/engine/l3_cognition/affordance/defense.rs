@@ -4,7 +4,7 @@ use super::shared::{
     compute_paint_tap_out_xy, is_shooting_action_cue, DefenseCtx, HelpDecisionMetrics,
 };
 use super::{Affordance, AffordanceSet};
-use crate::engine::l3_cognition::defensive_shell::{classify_defensive_shell, ShellRole};
+use crate::engine::l3_cognition::defensive_shell::{classify_defensive_shell_resolved, resolve_effective_matchups, ShellRole};
 use crate::engine::l4_coach::coach_intent::DefensiveRole;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 use crate::engine::SimulationEngine;
@@ -198,8 +198,29 @@ impl SimulationEngine {
         let mem = &harness.memory;
         let pos_idx = slot % 5;
 
-        // 读取己方基础对位槽位（仅读己方 defense_plans[def_idx]，绝不读对手）
-        let my_off_pos = usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
+        let handler_slot = belief.ball.owner_slot as usize;
+        let has_handler =
+            handler_slot < 10 && handler_slot / 5 == off_idx && belief.actors[handler_slot].active;
+        let handler_xy = if has_handler {
+            belief.actors[handler_slot].pos_xy
+        } else {
+            belief.ball.pos_xy
+        };
+
+        // 读取己方基础对位槽位并执行去中心化转换停球/交叉对位（仅读自身 WorldBelief 与己方 defense_plans）
+        let base_matchups = self.state.defense_plans[def_idx].matchups();
+        let (eff_matchups, eff_on_ball_pos, _) = resolve_effective_matchups(
+            belief,
+            &self.geom,
+            off_idx,
+            def_idx,
+            rim_xy,
+            &base_matchups,
+            has_handler,
+            handler_slot,
+            handler_xy,
+        );
+        let my_off_pos = usize::from(eff_matchups[pos_idx]).min(4);
         let my_off_slot = off_idx * 5 + my_off_pos;
         let my_off_r = self.state.team_states[off_idx].active_lineup_slots[my_off_pos];
         let my_off_belief = &belief.actors[my_off_slot];
@@ -235,15 +256,7 @@ impl SimulationEngine {
         let base_shooter_gravity = (my_off_three * 0.78 + my_off_hot * 0.22).clamp(0.20, 1.0);
         let shooter_gravity = (base_shooter_gravity * range_factor).clamp(0.02, 1.0);
 
-        let handler_slot = belief.ball.owner_slot as usize;
-        let has_handler =
-            handler_slot < 10 && handler_slot / 5 == off_idx && belief.actors[handler_slot].active;
         let is_on_ball = has_handler && handler_slot == my_off_slot;
-        let handler_xy = if has_handler {
-            belief.actors[handler_slot].pos_xy
-        } else {
-            belief.ball.pos_xy
-        };
         let handler_is_driving = has_handler
             && (belief.actors[handler_slot].action_cue == PlayerActionState::Drive as u8
                 || belief.actors[handler_slot].signal_cue == PublicCue::AttackRim as u8);
@@ -275,7 +288,7 @@ impl SimulationEngine {
             }
         }
         // 去中心化动态防守壳层分类（纯基于 WorldBelief、CourtGeometry、公开球探属性与己方 matchups，0-alloc、Home/Away 对称）
-        let shell = classify_defensive_shell(
+        let shell = classify_defensive_shell_resolved(
             belief,
             &self.geom,
             slot,
@@ -283,7 +296,8 @@ impl SimulationEngine {
             def_idx,
             rim_xy,
             attack_dir,
-            &self.state.defense_plans[def_idx].matchups(),
+            &eff_matchups,
+            eff_on_ball_pos,
             &self.coach_intents[def_idx].def_roles,
             &off_three_attrs,
             handler_xy,
@@ -550,12 +564,21 @@ impl SimulationEngine {
         );
         let handler_gathered = my_off_belief.dribble_gathered;
         let bonus_cushion = if own_in_bonus && !handler_gathered { 0.14 } else { 0.0 };
+        let my_dist_rim_onb = libm::hypot(ctx.rim_xy.0 - ctx.my_xy[0], ctx.rim_xy.1 - ctx.my_xy[1]);
+        // 当主防人已被过掉或处于转换前场停球时，额外沿球-筐线向篮筐侧前瞻拦截角（避免追打持球人后臀）
+        let recovery_intercept = if !handler_gathered && my_dist_rim_onb > cur_to_rim - 0.05 {
+            ((my_dist_rim_onb - cur_to_rim + 0.35) * 0.55).clamp(0.25, 0.90)
+        } else if !handler_gathered && cur_to_rim > self.geom.three_arc_radius_m + 1.2 {
+            0.35
+        } else {
+            0.0
+        };
         let guard_gap = if handler_gathered {
             base_gap.min(0.84).clamp(0.75, 0.88)
         } else {
-            (base_gap + bonus_cushion).clamp(0.82, 2.35)
+            (base_gap + bonus_cushion + recovery_intercept).clamp(0.82, 2.65)
         }
-        .min(to_rim_len * 0.72);
+        .min(to_rim_len * 0.75);
         // M11 持球战术卡位（Shading）：沿垂直于 (ux, uy) 的边线切向施加偏移（底角不压缩护球距，且严格满足 180° 旋转对称）
         let (shade_x, shade_y) = if !handler_gathered && libm::fabs(ctx.my_off_xy[1]) > 2.2 {
             let side = if ctx.my_off_xy[1] >= 0.0 { 1.0 } else { -1.0 };
@@ -763,6 +786,22 @@ impl SimulationEngine {
             ctx.my_off_xy[0] + ux * off_gap * 0.78 + (to_ball_x / to_ball_len) * off_gap * 0.22,
             ctx.my_off_xy[1] + uy * off_gap * 0.78 + (to_ball_y / to_ball_len) * off_gap * 0.22,
         );
+        // 转换护筐原则（Protect Basket）：球尚在推进转换阶段且己方对位人远远拖在球后时，
+        // 已退防到前场的无球防守人优先保护禁区与球-筐走廊，绝不离开篮下跑去中场盯防拖尾非威胁点
+        let handler_dist_rim_ob = libm::hypot(
+            ctx.rim_xy.0 - ctx.handler_xy[0],
+            ctx.rim_xy.1 - ctx.handler_xy[1],
+        );
+        if handler_dist_rim_ob > self.geom.three_arc_radius_m + 1.5
+            && to_rim_len > handler_dist_rim_ob + 1.5
+        {
+            let paint_guard_x = ctx.rim_xy.0 - ctx.attack_dir * 3.0;
+            let paint_guard_y = (ctx.handler_xy[1] * 0.35 + ctx.my_off_xy[1] * 0.25).clamp(-3.2, 3.2);
+            let protect_pull = ((to_rim_len - handler_dist_rim_ob - 1.5) / 4.5).clamp(0.25, 0.78);
+            raw_sx = raw_sx * (1.0 - protect_pull) + paint_guard_x * protect_pull;
+            raw_sy = raw_sy * (1.0 - protect_pull) + paint_guard_y * protect_pull;
+        }
+
         // NailHelper 向罚球线钉子位收缩占位；LowMan 在弱侧向篮下中轴（"I"位）沉降预备护框（均受射手重力约束）
         if ctx.shell.role == ShellRole::NailHelper {
             let nail_scale = if ctx.handler_is_driving { 0.46 } else { 0.24 };
@@ -1077,22 +1116,22 @@ impl SimulationEngine {
                 guarding_called_screener
                     || ctx.my_off_slip_or_roll
                     || (metrics.rim_helpers_closer == 0
-                        && metrics.handler_dist_rim < 3.2
-                        && ctx.shell.handler_beat_primary)
+                        && metrics.handler_dist_rim < 4.2
+                        && (ctx.shell.handler_beat_primary || metrics.handler_dist_rim < 3.4))
             }
             ShellRole::StrongSideDeny => {
                 guarding_called_screener
                     || ctx.my_off_slip_or_roll
                     || (metrics.rim_helpers_closer == 0
-                        && metrics.handler_dist_rim < 2.4
+                        && metrics.handler_dist_rim < 3.0
                         && ctx.shell.handler_beat_primary)
             }
             ShellRole::WeakSidePerimeter => {
                 guarding_called_screener
                     || ctx.my_off_slip_or_roll
                     || (metrics.rim_helpers_closer == 0
-                        && metrics.handler_dist_rim < 2.6
-                        && ctx.shell.handler_beat_primary)
+                        && metrics.handler_dist_rim < 3.6
+                        && (ctx.shell.handler_beat_primary || metrics.handler_dist_rim < 3.0))
             }
             ShellRole::OnBall => false,
         };
@@ -1114,12 +1153,23 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let low_man_duty_bonus =
-                if ctx.shell.role == ShellRole::LowMan && ctx.shell.rim_help_triggered {
-                    0.10_f32
+            // 空门护筐真实 EPV 差值：篮下无人护筐时的空篮期望 (~1.38 PPP) 显著高于横传弱侧底角三分 (~0.96 PPP)，
+            // 持球人越接近篮筐且油漆区无更近协防人时，LowMan 与应急补位人的护筐边际收益连续上升。
+            let empty_paint_urgency = if metrics.rim_helpers_closer == 0
+                && (ctx.shell.rim_help_triggered || metrics.handler_dist_rim < 5.0)
+            {
+                let prox = ((5.8 - metrics.handler_dist_rim).clamp(0.0, 3.8) / 3.8) as f32;
+                let beat_boost = if ctx.shell.handler_beat_primary { 0.16_f32 } else { 0.0 };
+                if ctx.shell.role == ShellRole::LowMan {
+                    0.22 + prox * 0.36 + beat_boost
                 } else {
-                    0.0
-                };
+                    prox * 0.30 + beat_boost
+                }
+            } else if ctx.shell.role == ShellRole::LowMan && ctx.shell.rim_help_triggered {
+                0.12_f32
+            } else {
+                0.0
+            };
             let help_rim_benefit = 0.55
                 + metrics.threat_intensity * 0.52
                 + metrics.rim_reachability * 0.25
@@ -1127,17 +1177,20 @@ impl SimulationEngine {
                 + metrics.help_iq * 0.12
                 + pnr_drop_awareness
                 + roller_tag_awareness
-                + low_man_duty_bonus;
-            // 边际 EPV 权衡：当 LowMan 面对无人补防的直杀篮下且弱侧外线具备 X-Out 轮转条件时，
-            // 放空底角射手的真实边际敞口显著低于目送空篮上篮，折扣 leave_shooter_cost 使 LowMan 坚决顶上护框。
-            let help_leave_cost = if ctx.shell.role == ShellRole::LowMan
-                && metrics.rim_helpers_closer == 0
-                && ctx.shell.rim_help_triggered
+                + empty_paint_urgency;
+            // 边际 EPV 权衡：当 LowMan（或空门应急补位人）面对无人补防的直杀篮下时，
+            // 放空弱侧射手的真实边际敞口经横传风险与 X-Out 轮转折扣后低于目送空篮，坚决收缩护筐。
+            let help_leave_cost = if metrics.rim_helpers_closer == 0
+                && (ctx.shell.rim_help_triggered || metrics.handler_dist_rim < 4.8)
             {
-                if ctx.shell.weak_side_xout_ready {
-                    metrics.leave_shooter_cost * 0.40
+                if ctx.shell.role == ShellRole::LowMan {
+                    if ctx.shell.weak_side_xout_ready {
+                        metrics.leave_shooter_cost * 0.28
+                    } else {
+                        metrics.leave_shooter_cost * 0.42
+                    }
                 } else {
-                    metrics.leave_shooter_cost * 0.58
+                    metrics.leave_shooter_cost * 0.55
                 }
             } else {
                 metrics.leave_shooter_cost

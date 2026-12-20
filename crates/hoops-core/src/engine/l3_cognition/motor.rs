@@ -509,23 +509,24 @@ impl SimulationEngine {
                             let was_slide = self.state.players[usize::from(roster)].action_state
                                 == PlayerActionState::DefSlide;
                             let use_sprint = if h.intent.kind == IntentKind::GuardBall {
-                                // 主防持球人默认保持 DefSlide（正对持球人、中心视场高追踪增益），
-                                // 仅在真正被一步过掉（持球人更靠近篮筐）、拉开较大距离或退防转换时才转髋冲刺追防
+                                // 主防持球人：正对持球人且处于合理贴防半径内保持 DefSlide（维持 1v1 视觉追踪与横移对抗）；
+                                // 一旦被突破至身侧/身后（失去护筐身位优势）或距目标点/持球人拉开间隙，立即转髋冲刺回追/补防。
                                 let d_to_ball =
                                     libm::hypot(ball_xy[0] - my_xy[0], ball_xy[1] - my_xy[1]);
                                 let my_dist_rim =
                                     libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
+                                let rim_margin = ball_dist_rim - my_dist_rim;
                                 let beaten_to_rim =
-                                    ball_dist_rim + (if was_slide { 0.40 } else { 0.20 }) < my_dist_rim
-                                        && d_to_ball > 1.35;
-                                let thresh = if was_slide { 3.15 } else { 2.75 };
+                                    rim_margin < (if was_slide { -0.10 } else { 0.05 });
+                                let tgt_thresh = if was_slide { 1.85 } else { 1.45 };
+                                let ball_thresh = if was_slide { 2.35 } else { 1.95 };
                                 beaten_to_rim
-                                    || d_to_ball > thresh
-                                    || dist_to_tgt > 3.60
+                                    || dist_to_tgt > tgt_thresh
+                                    || d_to_ball > ball_thresh
                                     || ball_dist_rim > self.geom.half_length_m
                                     || self.state.team_states[team_idx].intentional_foul_mode
                             } else {
-                                let thresh = if was_slide { 1.95 } else { 1.55 };
+                                let thresh = if was_slide { 1.35 } else { 1.05 };
                                 dist_to_tgt > thresh
                                     || ball_dist_rim > self.geom.half_length_m
                                     || self.state.team_states[team_idx].intentional_foul_mode

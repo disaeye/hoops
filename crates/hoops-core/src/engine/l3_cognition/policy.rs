@@ -89,57 +89,11 @@ impl SimulationEngine {
         } else {
             false
         };
-        let is_on_ball_def = !is_offense
-            && self.state.ball.owner_slot.is_some_and(|os| {
-                let os_usize = usize::from(os);
-                if os_usize / 5 != off_idx {
-                    return false;
-                }
-                if usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx])
-                    == os_usize % 5
-                {
-                    return true;
-                }
-                // 结合自身 WorldBelief 判定物理最近主防人（与 kinematics.rs 口径一致，换防/错位瞬间不丢高响应频率）
-                let b = &self.player_harnesses[slot].belief;
-                if !b.actors[os_usize].active {
-                    return false;
-                }
-                let h_xy = b.actors[os_usize].pos_xy;
-                let my_xy = b.actors[slot].pos_xy;
-                let my_d = libm::hypot(h_xy[0] - my_xy[0], h_xy[1] - my_xy[1]);
-                if my_d > 4.0 {
-                    return false;
-                }
-                for d_pos in 0..5 {
-                    let ds = def_idx * 5 + d_pos;
-                    if ds != slot && b.actors[ds].active {
-                        let d = libm::hypot(
-                            h_xy[0] - b.actors[ds].pos_xy[0],
-                            h_xy[1] - b.actors[ds].pos_xy[1],
-                        );
-                        if d + 0.05 < my_d {
-                            return false;
-                        }
-                    }
-                }
-                true
-            });
         let def_3s_urgent = !is_offense
             && self.ruleset.clocks.defensive_3sec_enabled
             && self.state.players[usize::from(roster)].paint_timer_ds >= 12;
-        let ball_transition_urgent = {
-            let b = &self.player_harnesses[slot].belief.ball;
-            let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
-            let rim_xy = self.geom.rim_xy(attack_dir);
-            let ball_dist_rim = libm::hypot(rim_xy.0 - b.pos_xy[0], rim_xy.1 - b.pos_xy[1]);
-            ball_dist_rim > self.geom.half_length_m || b.in_flight
-        };
-        let def_urgent = !is_offense
-            && (is_on_ball_def
-                || def_3s_urgent
-                || self.player_harnesses[slot].belief.ball.in_flight
-                || ball_transition_urgent);
+        // 防守端不再人为硬编码多拍冻结节拍（人眼反应滞后已由连续一阶视觉追踪滤波与物理重心惯性自然涌现）
+        let def_urgent = !is_offense;
         let called_for_screen_urgent = is_offense
             && !is_handler
             && matches!(prev_kind, IntentKind::Relocate | IntentKind::HoldSpace)
