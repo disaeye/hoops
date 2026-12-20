@@ -534,7 +534,11 @@ pub(super) fn eval_belief_shot_epv(
         fatigue_penalty,
         rhythm_score,
         release_foul: false,
-        allow_release_block: min_def_d <= 0.85 && c_geom >= 0.35,
+        allow_release_block: if zone <= 1 {
+            min_def_d <= 0.85 && c_geom >= 0.35
+        } else {
+            min_def_d <= 0.68 && c_geom >= 0.48
+        },
         imbalance_logit_pen,
     };
     let probs = compute_shot_probabilities(

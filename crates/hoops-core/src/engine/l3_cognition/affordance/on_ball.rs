@@ -406,10 +406,17 @@ impl SimulationEngine {
                 _ => (0.0_f32, 0.0_f32),
             }
         };
-        // 干扰三分纪律惩罚（非压哨面对中等及以上扑防/贴防时优先突破、挡拆或传导）
-        let heavy_contest_three_pen =
+        // 干扰投篮纪律惩罚（非压哨面对中等及以上扑防/贴防时，三分与中距离对称抑制强拔，优先突破、挡拆或传导）
+        let heavy_contest_jumper_pen =
             if ctx.is_three && ctx.sc_ds > 50 && !is_airborne_ball && contest >= 0.18 {
                 ((contest - 0.18) * 0.65 + 0.14).min(0.52)
+            } else if !ctx.is_three
+                && !is_rim_finish
+                && ctx.sc_ds > 50
+                && !is_airborne_ball
+                && contest >= 0.30
+            {
+                ((contest - 0.30) * 0.60 + 0.12).min(0.45)
             } else {
                 0.0_f32
             };
@@ -435,7 +442,7 @@ impl SimulationEngine {
             + closeout_shoot_pen
             + clock_option_cost
             + role_shoot_risk
-            + heavy_contest_three_pen
+            + heavy_contest_jumper_pen
             + game_clock_shoot_risk
             + if ctx.dist_rim > self.geom.three_arc_radius_m + 1.10 {
                 0.24
@@ -729,8 +736,8 @@ impl SimulationEngine {
         let contain_pen = if frontcourt_contain {
             let d_fac = ((2.70 - ctx.corridor.nearest_def_d) / 1.85).clamp(0.25, 1.0) as f32;
             let align_fac = ((1.15 - lateral) / 1.15).clamp(0.15, 1.0) as f32;
-            let iso_relief = (speed_adv.max(0.0) * 0.18 + (mobility_mismatch - 0.14).max(0.0) * 0.34).min(0.14);
-            (d_fac * align_fac * 0.52 * empty_paint_relief - iso_relief).max(0.0) + stall_pen
+            let iso_relief = (speed_adv.max(0.0) * 0.20 + (mobility_mismatch - 0.10).max(0.0) * 0.36).min(0.16);
+            (d_fac * align_fac * 0.34 * empty_paint_relief - iso_relief).max(0.0) + stall_pen
         } else {
             stall_pen
         };
@@ -740,11 +747,11 @@ impl SimulationEngine {
             && ctx.nearby_screener_xy.is_none();
         let p_tov = (0.055
             + (1.0 - ctx.handle_attr) * 0.075
-            + if squared_up_wall { 0.13 } else { 0.0 }
+            + if squared_up_wall { 0.10 } else { 0.0 }
             + f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.13)
             .clamp(0.04, 0.44);
         let wall_cost = if !ctx.my_in_backcourt && ctx.nearby_screener_xy.is_none() {
-            ctx.no_adv_against_wall * 0.36 * empty_paint_relief
+            ctx.no_adv_against_wall * 0.24 * empty_paint_relief
                 + if ctx.dist_rim > self.geom.three_arc_radius_m + 1.2
                     && ctx.adv.def_set_index > 0.55
                 {
@@ -862,6 +869,13 @@ impl SimulationEngine {
             ) else {
                 continue;
             };
+            // 规则边界约束：绝不传球给已踩线出界或落点超出界内安全边距的队友（保留底角三分 0.35m 边线站位）
+            let safe_catch_bounds = self.geom.inbounds_nav_bounds_xy(0.55, 0.35);
+            if self.geom.is_out_of_bounds(ts.pos_xy[0], ts.pos_xy[1])
+                || safe_catch_bounds.violation(lead_xy[0], lead_xy[1]) > 0.0
+            {
+                continue;
+            }
             let pass_dist = libm::hypot(lead_xy[0] - ctx.my_xy[0], lead_xy[1] - ctx.my_xy[1]);
             let max_pass_dist = (self.geom.half_length_m * 1.45).max(16.5);
             if pass_dist < 1.6 || pass_dist > max_pass_dist {
@@ -1013,9 +1027,29 @@ impl SimulationEngine {
                     0.0
                 };
 
+            // 4) 前场安全传导延续价值（Ball-Movement Continuation EPV）：
+            // 球的飞行速度（14-16 m/s）远快于防守轮转速度（5-7 m/s），安全转移球可重置攻击角度、
+            // 牵动协防并创造二次突破/空位接球投窗口，避免持球人在单防墙前死停。
+            let safe_frontcourt_swing = !ctx.my_in_backcourt
+                && ctx.sc_ds > 45
+                && lead_xy[0] * ctx.attack_dir > 0.5
+                && min_lane_def >= 1.45
+                && pass_dist <= 11.5
+                && recent_return_pen == 0.0;
+            let epv_continuation = if safe_frontcourt_swing {
+                let swing_angle = libm::fabs(lead_xy[1] - ctx.my_xy[1]) > 2.6;
+                (0.84
+                    + t_open * 0.16
+                    + if swing_angle { 0.06 } else { 0.0 }
+                    + if ctx.no_adv_against_wall > 0.15 { 0.08 } else { 0.0 })
+                .min(1.06)
+            } else {
+                0.0
+            };
             let best_j_epv = epv_catch_and_shoot
                 .max(epv_closeout_drive)
-                .max(epv_roll_or_cut_finish);
+                .max(epv_roll_or_cut_finish)
+                .max(epv_continuation);
             let t_shoot_ev = (p_catch * best_j_epv - recent_return_pen - hot_potato_pen).max(0.05);
 
             let forward_gain = (lead_xy[0] - ctx.my_xy[0]) * ctx.attack_dir;
@@ -1338,7 +1372,7 @@ impl SimulationEngine {
             }
         }
         if let Some((s_slot, s_xy, s_score)) = best_screener {
-            // 真实挡拆发起 EPV（~0.92–1.04）：低于空位投篮/大空位传球/直杀篮下，等待超 1.2s 平滑衰减
+            // 真实挡拆发起 EPV（~0.92–1.04）：低于空位投篮/大空位传球/直杀篮下，等待超 0.8s 平滑衰减
             let pressure_need = ((1.75 - ctx.corridor.nearest_def_d) / 1.2).clamp(0.0, 1.0) as f32;
             let sag_screen_pen = ((ctx.corridor.nearest_def_d - 2.15).max(0.0) * 0.25).min(0.45) as f32;
             // 持球人外线投射威胁越高，挡拆惩罚绕下越有效；非射手优先突破/传球而非弧顶空要掩护
@@ -1348,7 +1382,8 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let screen_wait_cost = ((screen_wait_s - 1.2).max(0.0) * 0.22).min(0.55);
+            // 连续高幅衰减等待成本（上限 1.80）：若掩护迟迟未到，效用平滑跌破传导/保持/突破，自然流回 Read & React 而不死等
+            let screen_wait_cost = ((screen_wait_s - 0.8).max(0.0) * 0.55).min(1.80);
             let (concept_screen_ev, concept_screen_align) = if in_init_zone {
                 match coach.play_concept {
                     PlayConcept::HornsAction => (0.18_f32, 0.08_f32),
@@ -1380,7 +1415,7 @@ impl SimulationEngine {
                 expected_value: 0.86
                     + pressure_need * 0.14
                     + s_score.clamp(0.0, 0.9) * 0.10
-                    + ctx.no_adv_against_wall * 0.30
+                    + ctx.no_adv_against_wall * 0.16
                     + concept_screen_ev
                     + role_call_ev
                     - sag_screen_pen

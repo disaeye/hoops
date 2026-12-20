@@ -318,31 +318,38 @@ pub fn compute_shot_probabilities(
 
     let p_make_clean = sigmoid(eta_clean).clamp(0.03, 0.94);
 
+    let is_rim_or_paint = inp.zone <= 1 || matches!(inp.form, ShotForm::Dunk | ShotForm::Layup);
     // Immediate block/strip turnover probability (gated by allow_release_block while
-    // rim_protect_pen always uses full def_interior_attr and def_block_attr)
+    // rim_protect_pen always uses full def_interior_attr and def_block_attr).
+    // Physically differentiate rim/paint finishes rising into vertical shot-blockers
+    // from perimeter/mid-range jump shots released overhead.
     let p_blk_tov = if inp.allow_release_block {
-        ((0.008 + 0.075 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.22)
+        if is_rim_or_paint {
+            ((0.005 + 0.056 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.18)
+        } else {
+            ((0.001 + 0.014 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.05)
+        }
     } else {
         0.0
     };
 
-    // Foul given not blocked: wide-open jumpers (c_geom <= 0.06) have zero phantom foul contact,
-    // while rim/paint finishes & contested jumpers scale physically with defensive contact.
+    // Foul given not blocked: open/lightly-contested jumpers (c_geom <= 0.30) have zero phantom foul contact;
+    // rim/paint finishes carry genuine body-collision foul rates, whereas perimeter/mid-range
+    // jumpers only draw fouls on heavy physical intrusion into the shooter's space.
     let draw_foul = f64::from(attrs[AttrIdx::DrawFoul]) / 99.0;
     let p_foul_given_noblk = if inp.release_foul {
         1.0
     } else {
-        let is_rim_or_paint = inp.zone <= 1 || matches!(inp.form, ShotForm::Dunk | ShotForm::Layup);
         let contact_scale = if is_rim_or_paint {
-            0.18 + 0.95 * inp.c_geom
+            0.22 + 0.92 * inp.c_geom
         } else {
-            ((inp.c_geom - 0.06).max(0.0) * 1.25).min(1.15)
+            ((inp.c_geom - 0.30).max(0.0) * 0.55).min(0.45)
         };
         (tunables.referee.shooting_foul_contact_base
             * contact_scale
             * (0.65 + 0.7 * draw_foul)
             * (1.0 - 0.15 * (def_interior_attr / 99.0)))
-            .clamp(0.0, 0.45)
+            .clamp(0.0, 0.42)
     };
 
     let p_make_foul = sigmoid(eta_clean - 0.85).clamp(0.02, 0.72);

@@ -367,7 +367,11 @@ impl SimulationEngine {
             rhythm_score: owner.rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25,
             // 前摇期间已判定投篮犯规时，本次出手按犯规结算（Art. 15.1.5 / OBRI 15-7）。
             release_foul: windup_deferred_foul.is_some(),
-            allow_release_block: min_def_d <= 0.85 && c_geom >= 0.35,
+            allow_release_block: if zone <= 1 {
+                min_def_d <= 0.85 && c_geom >= 0.35
+            } else {
+                min_def_d <= 0.68 && c_geom >= 0.48
+            },
             imbalance_logit_pen: match (takeoff_snapshot, self.shot_kinematics.as_ref()) {
                 (Some(snap), Some(skc)) => {
                     crate::resolve::compute_imbalance_logit_pen(snap, form, is_catch_and_shoot, skc)
@@ -387,19 +391,16 @@ impl SimulationEngine {
             .footwork
             .release_tick = Some(self.state.sim_tick);
         {
-            // Check shooting foul BEFORE sampling ShotOutcome (uses ContactAndFoulRoll budget = 64)
-            let p_foul = if self.shot_kinematics.is_some() {
-                if zone == 0 {
-                    ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.50).clamp(0.0, 0.44)
-                } else {
-                    ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.24).clamp(0.0, 0.44)
-                }
-            } else if zone == 0 {
-                ((shot_probs.p_and1 + shot_probs.p_foul_miss) * 1.45).clamp(0.0, 0.42)
+            // Check shooting foul BEFORE sampling ShotOutcome (uses ContactAndFoulRoll budget = 64).
+            // Use the physical probability directly without artificial multipliers; perimeter jumpers
+            // only draw shooting fouls on genuine close-range physical intrusion.
+            let p_foul = (shot_probs.p_and1 + shot_probs.p_foul_miss).clamp(0.0, 0.35);
+            let foul_contact_possible = if zone <= 1 {
+                min_def_d < 1.65 && c_geom > 0.15
             } else {
-                (shot_probs.p_and1 + shot_probs.p_foul_miss).clamp(0.0, 0.42)
+                min_def_d < 1.20 && c_geom > 0.30
             };
-            if ((zone == 0 && min_def_d < 2.2) || (c_geom > 0.16 && min_def_d < 1.95))
+            if foul_contact_possible
                 && p_foul > 0.001
                 && windup_deferred_foul.is_none()
             {

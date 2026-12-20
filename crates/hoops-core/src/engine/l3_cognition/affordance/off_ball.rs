@@ -871,14 +871,22 @@ impl SimulationEngine {
             // 持球人具备外线投射威胁或主动要挡拆时，内线才上提设弧顶持球掩护（否则防守直接绕下堆禁区）
             let handler_screen_worthy =
                 h_three_attr >= 0.48 || (handler_calling_screen && observer_in_frontcourt);
+            let screen_cd = if called_me_for_screen { 10 } else { 18 };
             let own_screen_ready = harness.last_screen_end_tick == 0
-                || self.state.sim_tick >= harness.last_screen_end_tick.saturating_add(18);
+                || self.state.sim_tick >= harness.last_screen_end_tick.saturating_add(screen_cd);
+            let min_screen_dist = if called_me_for_screen
+                || harness.intent.kind == IntentKind::SetScreen
+            {
+                0.78
+            } else {
+                1.15
+            };
             if (4.8..=11.5).contains(&h_dist_rim)
                 && h_above_break
                 && h_def_d < max_h_def_d
                 && handler_screen_worthy
                 && own_screen_ready
-                && dist_to_handler > 1.35
+                && dist_to_handler > min_screen_dist
                 && dist_to_handler < max_screen_dist
                 && !another_screener
                 && eligible_screener

@@ -223,59 +223,82 @@ impl SimulationEngine {
                             .get(d_rank)
                             .map_or(70.0, |p| f64::from(p.attributes[AttrIdx::InteriorDefense]));
                         let contact_dist = libm::hypot(op.x_m - dp.x_m, op.y_m - dp.y_m);
-                        let p_shoot_foul = shooting_motion_foul_probability(
+                        let rim_xy = self.geom.rim_xy(attack_dir);
+                        let o_dist_rim = libm::hypot(op.x_m - rim_xy.0, op.y_m - rim_xy.1);
+                        let def_closing_v = if contact_dist > 1.0e-4 {
+                            (dp.vx_m_s * (op.x_m - dp.x_m) + dp.vy_m_s * (op.y_m - dp.y_m))
+                                / contact_dist
+                        } else {
+                            0.0
+                        };
+                        // Per-tick windup contact scaling: paint (<=3.6m) and close-cylinder (<0.92m)
+                        // retain reduced base rates (0.38/0.14) scaled by closing velocity; distant
+                        // perimeter contests (>=0.92m outside paint) are 0.0 and skip the RNG roll.
+                        let windup_scale = if o_dist_rim <= 3.6 {
+                            0.38 + (def_closing_v - 1.2).clamp(0.0, 2.5) * 0.14
+                        } else if contact_dist < 0.92 {
+                            0.14 + (def_closing_v - 1.5).clamp(0.0, 2.5) * 0.12
+                        } else {
+                            0.0
+                        };
+                        let p_shoot_foul = (shooting_motion_foul_probability(
                             self.tunables.referee.shooting_foul_contact_base,
                             draw_foul,
                             def_interior,
                             contact_dist,
-                        );
-                        let u = sample_u53_checked(
-                            self.philox_key,
-                            self.state.possession_id,
-                            self.state.possession_tick,
-                            &mut self.state.rng_sample_counters.0,
-                            d_cid,
-                            RngPurpose::ContactAndFoulRoll,
-                        )?;
-                        let has_custom_ref = self.decision_router.has_custom_referee_provider();
-                        let should_invoke_ref = self.decision_router.should_invoke(
-                            Self::policy_side(def_idx),
-                            crate::decision::DecisionKind::RefereeCall,
-                        );
-                        let in_gray_zone = has_custom_ref
-                            || (should_invoke_ref
-                                && p_shoot_foul > 0.04
-                                && u >= p_shoot_foul * 0.65
-                                && u <= p_shoot_foul * 1.35);
-                        let call_shoot_foul = if in_gray_zone {
-                            let view_conf = self.compute_referee_view_confidence(op.x_m, op.y_m);
-                            let intensity = (p_shoot_foul / 0.35).clamp(0.15, 0.95);
-                            let gz_ev = super::referee_decision::GrayZoneContactEvent::new(
-                                self.state.sim_tick,
-                                &self.referee_profile,
-                                super::referee_decision::GrayZoneKind::ShootingContact,
-                                or_idx,
-                                dr_idx,
-                                intensity,
-                                view_conf,
-                                def_idx,
+                        ) * windup_scale)
+                            .clamp(0.0, 0.30);
+                        if p_shoot_foul > 0.0 {
+                            let u = sample_u53_checked(
+                                self.philox_key,
+                                self.state.possession_id,
+                                self.state.possession_tick,
+                                &mut self.state.rng_sample_counters.0,
+                                d_cid,
+                                RngPurpose::ContactAndFoulRoll,
+                            )?;
+                            let has_custom_ref = self.decision_router.has_custom_referee_provider();
+                            let should_invoke_ref = self.decision_router.should_invoke(
+                                Self::policy_side(def_idx),
+                                crate::decision::DecisionKind::RefereeCall,
                             );
-                            let verdict = self.adjudicate_gray_zone(&gz_ev);
-                            if has_custom_ref {
-                                verdict == super::referee_decision::RefereeVerdict::ShootingFoul
+                            let in_gray_zone = has_custom_ref
+                                || (should_invoke_ref
+                                    && p_shoot_foul > 0.04
+                                    && u >= p_shoot_foul * 0.65
+                                    && u <= p_shoot_foul * 1.35);
+                            let call_shoot_foul = if in_gray_zone {
+                                let view_conf =
+                                    self.compute_referee_view_confidence(op.x_m, op.y_m);
+                                let intensity = (p_shoot_foul / 0.35).clamp(0.15, 0.95);
+                                let gz_ev = super::referee_decision::GrayZoneContactEvent::new(
+                                    self.state.sim_tick,
+                                    &self.referee_profile,
+                                    super::referee_decision::GrayZoneKind::ShootingContact,
+                                    or_idx,
+                                    dr_idx,
+                                    intensity,
+                                    view_conf,
+                                    def_idx,
+                                );
+                                let verdict = self.adjudicate_gray_zone(&gz_ev);
+                                if has_custom_ref {
+                                    verdict
+                                        == super::referee_decision::RefereeVerdict::ShootingFoul
+                                } else {
+                                    u < p_shoot_foul
+                                }
                             } else {
                                 u < p_shoot_foul
+                            };
+                            if call_shoot_foul {
+                                self.record_deferred_shooting_foul(
+                                    off_idx,
+                                    or_idx,
+                                    dr_idx,
+                                    (op.x_m, op.y_m),
+                                );
                             }
-                        } else {
-                            u < p_shoot_foul
-                        };
-                        if call_shoot_foul {
-                            self.record_deferred_shooting_foul(
-                                off_idx,
-                                or_idx,
-                                dr_idx,
-                                (op.x_m, op.y_m),
-                            );
                         }
                     }
                     // 投篮动作已启动且防守人未建立合法防守位置：不再判阻挡，
@@ -663,7 +686,7 @@ impl SimulationEngine {
                 let rel_spd = libm::hypot(op.vx_m_s - dp.vx_m_s, op.vy_m_s - dp.vy_m_s);
                 let sustained_offball = self.state.slot_contact_timer_ds[off_s] >= 3
                     && self.state.slot_contact_timer_ds[def_s] >= 3;
-                if rel_spd > 2.35 || (sustained_offball && rel_spd > 1.35) {
+                if rel_spd > 3.20 || (sustained_offball && rel_spd > 2.15) {
                     let has_lgp = dp
                         .lgp_established_tick
                         .is_some_and(|t| self.state.sim_tick.saturating_sub(t) >= 2);
@@ -720,7 +743,7 @@ impl SimulationEngine {
                             self.open_pending_ruling(rid, self.state.sim_tick, call, false);
                             return Ok(true);
                         }
-                    } else if !has_lgp && (rel_spd > 2.5 || sustained_offball) {
+                    } else if !has_lgp {
                         let u = sample_u53_checked(
                             self.philox_key,
                             self.state.possession_id,
@@ -736,11 +759,11 @@ impl SimulationEngine {
                             .get(d_rank)
                             .map_or(70.0, |p| f64::from(p.attributes[AttrIdx::PerimeterDefense]));
                         let fatigue = player_fatigue(&dp, &self.tunables);
-                        let p_hold = (0.006
-                            + (rel_spd - 1.35).max(0.0) * 0.0035
-                            + (1.0 - def_disc / 99.0) * 0.006
-                            + 0.005 * fatigue)
-                            .clamp(0.004, 0.018);
+                        let p_hold = (0.0012
+                            + (rel_spd - 2.15).max(0.0) * 0.0012
+                            + (1.0 - def_disc / 99.0) * 0.0018
+                            + 0.0012 * fatigue)
+                            .clamp(0.0008, 0.0045);
                         if u < p_hold {
                             let restart_sc = compute_shot_clock_reset(
                                 if self.state.ball_in_frontcourt {
