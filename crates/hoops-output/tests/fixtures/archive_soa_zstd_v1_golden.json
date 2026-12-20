@@ -684,9 +684,9 @@
           "roster_idx": 16,
           "visible_action": 1,
           "vx_dm_s": -8,
-          "vy_dm_s": 16,
-          "x_mm": 2006,
-          "y_mm": -2012
+          "vy_dm_s": 17,
+          "x_mm": 2004,
+          "y_mm": -2008
         },
         {
           "facing_bin": 161,
@@ -694,19 +694,19 @@
           "roster_idx": 17,
           "visible_action": 1,
           "vx_dm_s": -8,
-          "vy_dm_s": -16,
-          "x_mm": 2006,
-          "y_mm": 2012
+          "vy_dm_s": -17,
+          "x_mm": 2004,
+          "y_mm": 2008
         },
         {
           "facing_bin": 109,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 1,
-          "vx_dm_s": -13,
-          "vy_dm_s": -3,
-          "x_mm": 3428,
-          "y_mm": -1806
+          "vx_dm_s": -14,
+          "vy_dm_s": -4,
+          "x_mm": 3424,
+          "y_mm": -1807
         },
         {
           "facing_bin": 128,
@@ -801,30 +801,30 @@
           "public_flags": 0,
           "roster_idx": 16,
           "visible_action": 1,
-          "vx_dm_s": -4,
-          "vy_dm_s": 9,
-          "x_mm": 1962,
-          "y_mm": -1924
+          "vx_dm_s": -5,
+          "vy_dm_s": 10,
+          "x_mm": 1956,
+          "y_mm": -1912
         },
         {
           "facing_bin": 160,
           "public_flags": 0,
           "roster_idx": 17,
           "visible_action": 1,
-          "vx_dm_s": -4,
-          "vy_dm_s": -9,
-          "x_mm": 1962,
-          "y_mm": 1924
+          "vx_dm_s": -5,
+          "vy_dm_s": -10,
+          "x_mm": 1956,
+          "y_mm": 1912
         },
         {
           "facing_bin": 108,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 1,
-          "vx_dm_s": -7,
+          "vx_dm_s": -8,
           "vy_dm_s": -2,
-          "x_mm": 3356,
-          "y_mm": -1825
+          "x_mm": 3344,
+          "y_mm": -1828
         },
         {
           "facing_bin": 128,
@@ -920,9 +920,9 @@
           "roster_idx": 16,
           "visible_action": 0,
           "vx_dm_s": -2,
-          "vy_dm_s": 4,
-          "x_mm": 1944,
-          "y_mm": -1888
+          "vy_dm_s": 5,
+          "x_mm": 1932,
+          "y_mm": -1865
         },
         {
           "facing_bin": 160,
@@ -930,19 +930,19 @@
           "roster_idx": 17,
           "visible_action": 0,
           "vx_dm_s": -2,
-          "vy_dm_s": -4,
-          "x_mm": 1944,
-          "y_mm": 1888
+          "vy_dm_s": -5,
+          "x_mm": 1932,
+          "y_mm": 1865
         },
         {
           "facing_bin": 108,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 0,
-          "vx_dm_s": -1,
-          "vy_dm_s": 0,
-          "x_mm": 3343,
-          "y_mm": -1829
+          "vx_dm_s": -2,
+          "vy_dm_s": -1,
+          "x_mm": 3320,
+          "y_mm": -1835
         },
         {
           "facing_bin": 128,
@@ -1039,8 +1039,8 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1944,
-          "y_mm": -1888
+          "x_mm": 1932,
+          "y_mm": -1865
         },
         {
           "facing_bin": 159,
@@ -1049,18 +1049,18 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1944,
-          "y_mm": 1888
+          "x_mm": 1932,
+          "y_mm": 1865
         },
         {
-          "facing_bin": 108,
+          "facing_bin": 107,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 3343,
-          "y_mm": -1829
+          "x_mm": 3320,
+          "y_mm": -1835
         },
         {
           "facing_bin": 128,
@@ -1157,8 +1157,8 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1944,
-          "y_mm": -1888
+          "x_mm": 1932,
+          "y_mm": -1865
         },
         {
           "facing_bin": 159,
@@ -1167,18 +1167,18 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1944,
-          "y_mm": 1888
+          "x_mm": 1932,
+          "y_mm": 1865
         },
         {
-          "facing_bin": 108,
+          "facing_bin": 107,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 3343,
-          "y_mm": -1829
+          "x_mm": 3320,
+          "y_mm": -1835
         },
         {
           "facing_bin": 128,

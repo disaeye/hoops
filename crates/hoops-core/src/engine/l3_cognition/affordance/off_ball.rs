@@ -201,6 +201,50 @@ impl SimulationEngine {
             && my_def_d > (if was_cutting { 1.05 } else { 1.65 });
         let def_overplaying = my_def_d < 1.55
             && libm::hypot(my_def_xy[0] - rim_xy.0, my_def_xy[1] - rim_xy.1) > dist_rim + 0.25;
+        // 无球防守人径向动量读解（180° 对称）：供 V-Cut 外弹与反跑空切博弈使用
+        let (to_rim_ux, to_rim_uy) = if dist_rim > 0.2 {
+            ((rim_xy.0 - my_xy[0]) / dist_rim, (rim_xy.1 - my_xy[1]) / dist_rim)
+        } else {
+            (attack_dir, 0.0)
+        };
+        let def_v_rim = if my_def_slot != 0xFF && belief.actors[usize::from(my_def_slot)].active {
+            let ds = &belief.actors[usize::from(my_def_slot)];
+            ds.vel_xy[0] * to_rim_ux + ds.vel_xy[1] * to_rim_uy
+        } else {
+            0.0
+        };
+        let def_chasing_out = my_def_d < 2.2 && def_v_rim < -1.35;
+        // V-Cut 外弹：防守人重心正朝篮筐追防/顶防切入时，外线射手急停反弹出三分弧顶/翼侧制造接球空间（不抢占正在执行的挡拆掩护）
+        if harness.intent.kind != IntentKind::SetScreen
+            && coach.slot_roles[slot % 5] != OffensiveRole::RollBig
+            && three_attr >= 0.68
+            && (3.5..=8.6).contains(&dist_rim)
+            && my_def_d < 2.15
+            && def_v_rim > 1.35
+            && my_xy[0] * attack_dir > 0.2
+        {
+            let pop_r = self.geom.three_arc_radius_m + 0.35;
+            let (pop_x, pop_y) = nav_bounds.clamp(
+                rim_xy.0 - to_rim_ux * pop_r,
+                rim_xy.1 - to_rim_uy * pop_r,
+            );
+            let commit_scale = (((def_v_rim - 1.35) / 2.5) as f32).clamp(0.0, 1.0);
+            out.push(Affordance {
+                kind: IntentKind::PopOut,
+                target_slot: my_def_slot,
+                target_xy: [pop_x, pop_y],
+                expected_value: 0.70 + three_attr * 0.20 + commit_scale * 0.14,
+                spacing_value: 0.16,
+                coach_alignment: coach.spacing_bias * 0.14,
+                risk_cost: 0.06,
+                commit_ticks: 6,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED
+                    | abort_flags::ARRIVED_TARGET,
+            });
+        }
         // 检测队友是否正在为我设无球掩护（Pin-Down / Split / Flare）
         let mut offball_screen_xy: Option<[f64; 2]> = None;
         for p in 0..5 {
@@ -234,6 +278,7 @@ impl SimulationEngine {
             && (paint_crowd == 0 || offball_screen_xy.is_some())
             && (def_turned_head
                 || def_overplaying
+                || def_chasing_out
                 || offball_screen_xy.is_some()
                 || split_45_cut
                 || weak_side_drive_cut)
@@ -243,7 +288,13 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let backdoor_bonus = if def_overplaying { 0.35_f32 } else { 0.0 };
+            let backdoor_bonus = if def_overplaying {
+                0.35_f32
+            } else if def_chasing_out {
+                0.28_f32
+            } else {
+                0.0
+            };
             let tactical_cut_bonus = if offball_screen_xy.is_some() {
                 0.34_f32
             } else if split_45_cut {

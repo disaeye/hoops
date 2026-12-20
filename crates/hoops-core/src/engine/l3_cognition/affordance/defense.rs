@@ -515,9 +515,14 @@ impl SimulationEngine {
             ctx.rim_xy.0 - ctx.my_off_xy[0],
             ctx.rim_xy.1 - ctx.my_off_xy[1],
         );
-        // 速度提前量截线：持球人加速突破时，提前 0.25–0.32s 预判其突破轨迹并在篮筐侧正面迎胸截停
+        // 基于滤波观测速度的有限预判（受防守球商调节，变向时自然因视觉相位滞后而过冲）
+        let def_snap = &self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15];
+        let def_read = (0.5 * f64::from(def_snap.attributes[AttrIdx::PerimeterDefense])
+            + 0.5 * f64::from(def_snap.attributes[AttrIdx::HelpDefenseIq]))
+            / 99.0;
+        let max_lead = 0.14 + 0.08 * def_read.clamp(0.0, 1.0);
         let t_lead = if !handler_gathered_pre && h_spd > 1.2 {
-            (0.28_f64).min((cur_to_rim * 0.45) / (h_spd + 2.0))
+            max_lead.min((cur_to_rim * 0.40) / (h_spd + 2.0))
         } else {
             0.0
         };

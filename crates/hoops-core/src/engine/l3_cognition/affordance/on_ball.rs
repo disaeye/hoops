@@ -308,7 +308,35 @@ impl SimulationEngine {
             0.0_f32
         };
 
-        let ev = eval.epv_pts + cs_bonus + pullup_tendency_bias + zone_affinity_ev + airborne_must_shoot;
+        // 急停回拉（Snatch-Back / Pull-Up）：防守人转髋朝篮筐高速冲刺时，持球人利用其质心动量过冲急停干拔
+        let snatch_pullup_ev = if !is_rim_finish
+            && !is_catch_and_shoot
+            && ctx.dist_rim >= 3.2
+            && ctx.dist_rim <= self.geom.three_arc_radius_m + 0.85
+            && ctx.corridor.nearest_def_slot != 0xFF
+            && (ctx.three_attr.max(f32::from(snap.attributes[AttrIdx::MidRange]) / 99.0) >= 0.65)
+        {
+            let ds = &harness.belief.actors[usize::from(ctx.corridor.nearest_def_slot)];
+            let to_rim_len = ctx.dist_rim.max(0.2);
+            let ux = (ctx.rim_xy.0 - ctx.my_xy[0]) / to_rim_len;
+            let uy = (ctx.rim_xy.1 - ctx.my_xy[1]) / to_rim_len;
+            let def_v_rim = ds.vel_xy[0] * ux + ds.vel_xy[1] * uy;
+            let def_face_rim = libm::cos(ds.facing_rad) * ux + libm::sin(ds.facing_rad) * uy;
+            if ds.active && def_v_rim > 2.2 && def_face_rim > 0.45 {
+                let commit_strength = (((def_v_rim - 2.2) / 3.0) as f32).clamp(0.0, 1.0);
+                (0.06 + 0.08 * commit_strength) * (0.5 + 0.5 * ctx.handle_attr)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let ev = eval.epv_pts
+            + cs_bonus
+            + pullup_tendency_bias
+            + zone_affinity_ev
+            + snatch_pullup_ev
+            + airborne_must_shoot;
         // 局内记忆适应：若对手防挡拆频繁绕下，外线干拔收益上扬
         let under_adapt = if ctx.is_three && eff_def_d > 1.65 {
             mem.opp_pnr_under_ema * 0.22 + (mem.pnr_under_streak.min(4) as f32) * 0.04
@@ -482,9 +510,38 @@ impl SimulationEngine {
         } + ctx.closeout_blowby * 0.48)
             .min(0.75);
         let speed_adv = (ctx.speed_attr - def_speed) * 0.45 + (ctx.handle_attr - 0.68) * 0.20;
-        // 选择防守人空虚一侧的突破切入点，且靠近油漆区时直插篮下制造真实身体对抗
+        // 变向反切博弈（Counter-Drive / Crossover）：
+        // 通过自身视野观测主防人横向速度，若其重心正向一侧高速横移，主动反方向变向攻击其失衡侧
         let cross = rel_dx * uy - rel_dy * ux;
-        let side_sign = if cross >= 0.0 { 1.0 } else { -1.0 };
+        let def_v_lat = if ctx.corridor.nearest_def_slot != 0xFF {
+            let ds = &belief.actors[usize::from(ctx.corridor.nearest_def_slot)];
+            if ds.active {
+                ds.vel_xy[0] * (-uy) + ds.vel_xy[1] * ux
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let def_lat_committed = !ctx.my_in_backcourt
+            && ctx.dist_rim >= 3.4
+            && along > 0.15
+            && ctx.corridor.nearest_def_d < 2.85
+            && libm::fabs(def_v_lat) > 1.35;
+        let side_sign = if def_lat_committed {
+            if def_v_lat > 0.0 { -1.0 } else { 1.0 }
+        } else if cross >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let counter_cross_adv = if def_lat_committed {
+            (((libm::fabs(def_v_lat) - 1.35) / 2.6) as f32).clamp(0.0, 1.0)
+                * (0.14 + 0.14 * ctx.handle_attr)
+        } else {
+            0.0
+        };
+        let angle_adv = (angle_adv + counter_cross_adv).min(0.85);
         let drive_step = if ctx.my_in_backcourt || ctx.dist_rim > 11.0 {
             (ctx.dist_rim * 0.45).clamp(3.0, 6.0)
         } else {
@@ -494,6 +551,8 @@ impl SimulationEngine {
             0.35
         } else if ctx.my_in_backcourt {
             0.50
+        } else if def_lat_committed {
+            1.05
         } else {
             0.68
         };

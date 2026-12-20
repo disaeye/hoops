@@ -509,12 +509,19 @@ impl SimulationEngine {
                             let was_slide = self.state.players[usize::from(roster)].action_state
                                 == PlayerActionState::DefSlide;
                             let use_sprint = if h.intent.kind == IntentKind::GuardBall {
-                                // 主防持球人是否用滑步取决于与持球人的真实物理距离（而非速度前瞻截断点距离），加 0.30m 滞回消除动作抖动
+                                // 主防持球人默认保持 DefSlide（正对持球人、中心视场高追踪增益），
+                                // 仅在真正被一步过掉（持球人更靠近篮筐）、拉开较大距离或退防转换时才转髋冲刺追防
                                 let d_to_ball =
                                     libm::hypot(ball_xy[0] - my_xy[0], ball_xy[1] - my_xy[1]);
-                                let thresh = if was_slide { 2.55 } else { 2.25 };
-                                d_to_ball > thresh
-                                    || dist_to_tgt > 3.20
+                                let my_dist_rim =
+                                    libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
+                                let beaten_to_rim =
+                                    ball_dist_rim + (if was_slide { 0.40 } else { 0.20 }) < my_dist_rim
+                                        && d_to_ball > 1.35;
+                                let thresh = if was_slide { 3.15 } else { 2.75 };
+                                beaten_to_rim
+                                    || d_to_ball > thresh
+                                    || dist_to_tgt > 3.60
                                     || ball_dist_rim > self.geom.half_length_m
                                     || self.state.team_states[team_idx].intentional_foul_mode
                             } else {

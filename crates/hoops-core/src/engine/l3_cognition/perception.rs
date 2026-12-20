@@ -212,7 +212,9 @@ impl SimulationEngine {
             let snap = &self.teams[team_idx].players[usize::from(r) % 15];
             let vision_norm = f64::from(snap.attributes[AttrIdx::PassVision]) / 99.0;
             let help_iq_norm = f64::from(snap.attributes[AttrIdx::HelpDefenseIq]) / 99.0;
+            let perim_def_norm = f64::from(snap.attributes[AttrIdx::PerimeterDefense]) / 99.0;
             let iq = (0.5 * vision_norm + 0.5 * help_iq_norm).clamp(0.25, 1.0);
+            let tracking_awareness = (0.5 * help_iq_norm + 0.5 * perim_def_norm).clamp(0.25, 1.0);
 
             // 视野半角：基础 ~1.45 rad (83°)，高球商可扩展至 ~2.05 rad (117°)
             let half_fov_rad = 1.45 + 0.60 * iq;
@@ -308,9 +310,30 @@ impl SimulationEngine {
                     && (dist <= 1.85 || (ang_err <= half_fov_rad && dist <= 20.0 + 8.0 * iq));
 
                 if in_vision || is_fresh_belief {
+                    let prev_slot = &harness.belief.actors[target];
+                    let prev_vel = prev_slot.vel_xy;
+                    let observed_vel = if is_fresh_belief
+                        || !prev_slot.active
+                        || prev_slot.staleness_ticks > 0
+                    {
+                        pub_vel[target]
+                    } else {
+                        // 连续一阶视觉速度追踪滤波器（零硬编码延迟环）：
+                        // 匀速零稳态误差；变向/急停在视野中心与余光/转髋态下自然产生连续相位滞后
+                        let alpha = visual_velocity_tracking_alpha(
+                            ang_err,
+                            half_fov_rad,
+                            dist,
+                            tracking_awareness,
+                        );
+                        [
+                            prev_vel[0] + alpha * (pub_vel[target][0] - prev_vel[0]),
+                            prev_vel[1] + alpha * (pub_vel[target][1] - prev_vel[1]),
+                        ]
+                    };
                     harness.belief.actors[target] = BeliefSlot {
                         pos_xy: pub_pos[target],
-                        vel_xy: pub_vel[target],
+                        vel_xy: observed_vel,
                         facing_rad: pub_facing[target],
                         staleness_ticks: 0,
                         visible: in_vision,
@@ -549,6 +572,23 @@ impl SimulationEngine {
             }
         }
     }
+}
+
+
+/// 连续一阶视觉速度追踪增益 α ∈ [0.18, 0.72]（每 0.1s 拍）：
+/// 由视野偏心角（中心视场高增益、余光/转髋低增益）、观测距离与防守意识/球商连续决定。
+#[inline]
+pub(crate) fn visual_velocity_tracking_alpha(
+    ang_err_rad: f64,
+    half_fov_rad: f64,
+    dist_m: f64,
+    awareness_norm: f64,
+) -> f64 {
+    let ecc = (ang_err_rad / half_fov_rad.max(0.5)).clamp(0.0, 1.0);
+    let ecc_factor = 1.0 - 0.56 * ecc * ecc;
+    let dist_att = 1.0 - (dist_m / 24.0).clamp(0.0, 0.40);
+    let base_alpha = 0.44 + 0.24 * awareness_norm.clamp(0.0, 1.0);
+    (base_alpha * ecc_factor * dist_att).clamp(0.18, 0.72)
 }
 
 #[cfg(test)]

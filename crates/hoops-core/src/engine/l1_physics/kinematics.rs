@@ -969,15 +969,12 @@ impl SimulationEngine {
                 } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_drive {
-                    max_spd * 0.965
+                    max_spd * 0.97
                 } else if is_handler_probe {
                     max_spd * eff_speed_scale.min(0.60)
                 } else if is_on_ball_def_slot {
-                    if handler_is_driving {
-                        max_spd * 0.95 * eff_speed_scale.max(0.92)
-                    } else {
-                        max_spd * 0.96 * eff_speed_scale
-                    }
+                    // 真实遵守滑步/冲刺速度上限，绝不抬高 DefSlide 速度去强行锁死突破人
+                    max_spd * 0.94 * eff_speed_scale
                 } else {
                     max_spd * eff_speed_scale
                 };
@@ -986,15 +983,17 @@ impl SimulationEngine {
                 let def_agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
                 let drive_first_step_burst = is_drive
                     && p.burst_energy > 10.0
-                    && (cur_v < max_spd * 0.76
+                    && (cur_v < max_spd * 0.78
                         || self.state.play_screen_contact_ds[off_idx] > 0
                         || self.state.screen_ready_ticks[off_idx] > 0);
                 let max_acc = if drive_first_step_burst {
-                    (9.0 + acceleration * 3.2 + ball_handle * 1.6) * (1.0 - 0.18 * fatigue)
+                    (9.4 + acceleration * 3.4 + ball_handle * 1.8) * (1.0 - 0.18 * fatigue)
+                } else if is_drive {
+                    (8.4 + acceleration * 3.0 + ball_handle * 1.1) * (1.0 - 0.18 * fatigue)
                 } else if is_handler_probe {
                     5.6 + acceleration * 2.2
                 } else if is_on_ball_def_slot && handler_is_driving {
-                    (9.2 + acceleration * 3.2 + def_agility * 1.4) * (1.0 - 0.18 * fatigue)
+                    (8.2 + acceleration * 3.0 + def_agility * 1.2) * (1.0 - 0.18 * fatigue)
                 } else if is_on_ball_def_slot || eff_sprint_flag {
                     8.5 + acceleration * 3.0
                 } else {
@@ -1017,11 +1016,7 @@ impl SimulationEngine {
                 } else {
                     1.0
                 };
-                let facing_target_cos = if desired_norm > 1.0e-5 {
-                    (libm::cos(p.facing_rad) * dx + libm::sin(p.facing_rad) * dy) / desired_norm
-                } else {
-                    1.0
-                };
+
                 let closing_target_spd = if desired_norm > 1.0e-5 {
                     (p.vx_m_s * dx + p.vy_m_s * dy) / desired_norm
                 } else {
@@ -1048,31 +1043,8 @@ impl SimulationEngine {
                         player_nav_bounds.max_x = player_nav_bounds.max_x.min(-0.85);
                     }
                 }
-                // Defensive hip-flip / lateral momentum lag: genuine sharp direction reversal
-                // while moving fast induces physical lateral + turning inertia scaled by LateralAgility.
-                // Evaluated before NavigationVelocity::for_player so boundary stopping distance
-                // reflects the reduced lateral acceleration, and hip_lag >= 2 prevents consecutive-tick chaining.
-                let near_nav_boundary = p.x_m <= player_nav_bounds.min_x + 0.90
-                    || p.x_m >= player_nav_bounds.max_x - 0.90
-                    || p.y_m <= player_nav_bounds.min_y + 0.90
-                    || p.y_m >= player_nav_bounds.max_y - 0.90;
-                let def_hip_flip = !is_off
-                    && !airborne
-                    && !lane_exit_override
-                    && reentry.is_none()
-                    && !closeout_slide
-                    && p.contact_recovery_ticks == 0
-                    && !near_nav_boundary
-                    && desired_norm > 0.35
-                    && ((cur_v > 2.6 && vel_target_cos < -0.15)
-                        || (cur_v > 2.6 && facing_target_cos < -0.15 && vel_target_cos < 0.0));
-                if def_hip_flip {
-                    let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
-                    let hip_lag: u8 = if cur_v > 3.8 && agility < 0.72 { 3 } else { 2 };
-                    p.contact_recovery_ticks = p.contact_recovery_ticks.max(hip_lag);
-                    profile.lateral_acc *= 0.62 + 0.22 * agility;
-                    profile.lateral_cap *= 0.76 + 0.16 * agility;
-                }
+                // 连续转髋/朝向失配代价由 steer_player_velocity 内的各向异性朝向分解与连续动量重分配自然承担
+                let _ = lane_exit_override;
                 let navigation = physics::NavigationVelocity::for_player(
                     p,
                     player_nav_bounds,

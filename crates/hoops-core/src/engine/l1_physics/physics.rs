@@ -464,14 +464,20 @@ impl SimulationEngine {
             1.0
         };
         let near_boundary = navigation.is_near_boundary(p.x_m, p.y_m, 0.90, 0.90);
-        let hard_reversal =
-            !near_boundary && cur_spd > 2.6 && desired_spd > 0.5 && vel_align < 0.15;
-        let dv_lim = if hard_reversal && p.contact_recovery_ticks == 0 {
-            max_accel_m_s2 * 0.68 * 0.1
-        } else if is_braking {
-            max_accel_m_s2 * 1.08 * 0.1
+        // 连续重心动量-摩擦圆转向约束（无硬阈值阶跃）：
+        // 携带初速度急转/急停反跑时，地面反作用力须先抵消旧质心动量再建立新方向推力，
+        // 随速度载荷 mom_load 与转向需求 turn_demand 连续衰减有效转向加速度，自然产生变向惯性过冲。
+        let turn_demand = ((1.0 - vel_align) * 0.5).clamp(0.0, 1.0);
+        let mom_load = (cur_spd / 4.2).clamp(0.0, 1.0);
+        let redirect_pen = if !near_boundary && desired_spd > 0.35 {
+            1.0 - 0.42 * mom_load * turn_demand
         } else {
-            max_accel_m_s2 * 0.1
+            1.0
+        };
+        let dv_lim = if desired_spd <= 0.35 && is_braking {
+            max_accel_m_s2 * 1.02 * 0.1
+        } else {
+            max_accel_m_s2 * redirect_pen * 0.1
         };
         (p.vx_m_s, p.vy_m_s) = navigation.steer((p.vx_m_s, p.vy_m_s), (dvx, dvy), dv_lim);
         dist
@@ -894,33 +900,48 @@ impl SimulationEngine {
                         let n_hy = ny * sign;
                         let v_inward = (orig_v[h_ia].0 - orig_v[d_ia].0) * n_hx
                             + (orig_v[h_ia].1 - orig_v[d_ia].1) * n_hy;
+                        // 防守人躯干正对支撑度：胸口正对且站稳时形成强硬阻挡；高速横移/转髋追防失衡时支撑锐减
+                        let def_facing_cos = libm::cos(self.state.players[ride_r].facing_rad)
+                            * (-n_hx)
+                            + libm::sin(self.state.players[ride_r].facing_rad) * (-n_hy);
+                        let def_spd_sq =
+                            orig_v[d_ia].0 * orig_v[d_ia].0 + orig_v[d_ia].1 * orig_v[d_ia].1;
+                        let def_lat_spd = libm::fabs(orig_v[d_ia].0 * tx + orig_v[d_ia].1 * ty);
+                        let def_spd_brace = 1.0 - 0.20 * ((def_spd_sq - 9.0) / 16.0).clamp(0.0, 1.0);
+                        let def_stance_brace = ((def_facing_cos + 0.15) / 1.15).clamp(0.18, 1.0)
+                            * (1.0 - (def_lat_spd / 5.5).clamp(0.0, 0.55))
+                            * def_spd_brace;
                         if v_inward > 0.05 {
                             let def_perim =
                                 f64::from(d_snap.attributes[AttrIdx::PerimeterDefense]) / 99.0;
+                            let eff_def_share = def_share * def_stance_brace;
                             let wall_stop =
-                                (0.36 + 0.40 * def_share + 0.14 * def_perim).clamp(0.35, 0.84);
+                                (0.26 + 0.46 * eff_def_share + 0.14 * def_perim * def_stance_brace)
+                                    .clamp(0.28, 0.84);
                             let absorb_dv = v_inward * wall_stop * overlap_factor;
                             add_dv[h_ia].0 -= n_hx * absorb_dv;
                             add_dv[h_ia].1 -= n_hy * absorb_dv;
-                            // 防守人承受按质量比传递的轻微后坐，绝不被无条件吹飞
-                            let recoil_dv = v_inward * (1.0 - def_share) * 0.32 * overlap_factor;
+                            // 失衡防守人承受更大发力方肩撞胸口后坐，创造真实对抗空间
+                            let recoil_dv =
+                                v_inward * (1.0 - eff_def_share) * 0.38 * overlap_factor;
                             add_dv[d_ia].0 += n_hx * recoil_dv;
                             add_dv[d_ia].1 += n_hy * recoil_dv;
-                            damp_scale[h_ia] *= (1.0 - 0.34 * def_share).clamp(0.56, 0.88);
+                            damp_scale[h_ia] *= (1.0 - 0.34 * eff_def_share).clamp(0.58, 0.94);
                             self.state.players[h_r].burst_energy =
-                                (self.state.players[h_r].burst_energy - (0.6 + 0.9 * def_share))
+                                (self.state.players[h_r].burst_energy
+                                    - (0.5 + 0.9 * eff_def_share))
                                     .max(0.0);
                         }
                         let bump = 0.36 + h_adv.max(0.0) * 0.62;
                         let inv_sum = (pair_inv_a + pair_inv_b).max(1.0e-6);
-                        let dv_h = bump * (2.0 * h_inv / inv_sum);
-                        let dv_d = bump * (2.0 * d_inv / inv_sum);
+                        let dv_h = bump * (2.0 * h_inv / inv_sum) * (0.65 + 0.35 * def_stance_brace);
+                        let dv_d = bump * (2.0 * d_inv / inv_sum) * (1.30 - 0.30 * def_stance_brace);
                         add_dv[d_ia].0 += n_hx * dv_d;
                         add_dv[d_ia].1 += n_hy * dv_d;
                         add_dv[h_ia].0 -= n_hx * dv_h;
                         add_dv[h_ia].1 -= n_hy * dv_h;
-                        // 对抗恢复按对抗胜负双向施加，而非单方面惩罚防守人
-                        if h_adv > 0.12 {
+                        // 对抗恢复按对抗胜负与防守平衡态双向施加
+                        if h_adv > 0.04 || (v_inward > 1.2 && def_stance_brace < 0.58) {
                             self.state.players[ride_r].contact_recovery_ticks =
                                 self.state.players[ride_r]
                                     .contact_recovery_ticks
@@ -2961,13 +2982,14 @@ mod wave_b_tests {
             is_screen_or_dho: &is_screen_or_dho,
         });
 
-        assert!(
-            eng.state.players[def_r].contact_recovery_ticks >= 2,
-            "fast lateral reversal must trigger defensive hip-flip recovery lag >= 2 to prevent consecutive-tick chaining"
+        // M25: 无硬编码 hip_lag 计时器，急停反跑的动量过冲完全由连续摩擦圆与质心动量自然涌现
+        assert_eq!(
+            eng.state.players[def_r].contact_recovery_ticks, 0,
+            "continuous momentum redirection must not inject hardcoded contact_recovery_ticks"
         );
         assert!(
-            eng.state.players[def_r].vy_m_s > 2.4,
-            "lateral momentum must carry defender briefly past crossover, vy={}",
+            eng.state.players[def_r].vy_m_s > 2.8,
+            "continuous COM momentum must carry defender past crossover, vy={}",
             eng.state.players[def_r].vy_m_s
         );
 
@@ -3427,4 +3449,206 @@ mod wave_b_tests {
             "off-ball chuck must be 180-deg symmetric: +({vo_live_p},{vd_live_p}) vs -({vo_live_n},{vd_live_n})"
         );
     }
+
+    #[test]
+    fn m25_continuous_visual_velocity_filter_lags_reversal_and_respects_fov_eccentricity() {
+        use crate::engine::l3_cognition::perception::visual_velocity_tracking_alpha;
+
+        let half_fov = 1.85;
+        let alpha_fovea = visual_velocity_tracking_alpha(0.0, half_fov, 1.5, 0.85);
+        let alpha_periph = visual_velocity_tracking_alpha(1.4, half_fov, 1.5, 0.85);
+        let alpha_far = visual_velocity_tracking_alpha(0.0, half_fov, 12.0, 0.85);
+        let alpha_low_iq = visual_velocity_tracking_alpha(0.0, half_fov, 1.5, 0.35);
+
+        assert!(
+            alpha_fovea > alpha_periph + 0.10,
+            "foveal tracking gain ({alpha_fovea}) must exceed peripheral/hip-turned gain ({alpha_periph})"
+        );
+        assert!(alpha_fovea > alpha_far, "closer target must track faster than far target");
+        assert!(alpha_fovea > alpha_low_iq, "higher awareness must track faster");
+
+        // Constant velocity: zero steady-state error
+        let mut v_hat = [0.0_f64, 0.0_f64];
+        for _ in 0..40 {
+            v_hat[0] += alpha_fovea * (5.0 - v_hat[0]);
+        }
+        assert!((v_hat[0] - 5.0).abs() < 1e-4, "constant velocity must converge to zero steady-state error");
+
+        // Instant 180° crossover (+5 m/s -> -5 m/s): natural continuous phase lag without ring buffer
+        let mut v_fovea = 5.0_f64;
+        let mut v_periph = 5.0_f64;
+        v_fovea += alpha_fovea * (-5.0 - v_fovea);
+        v_periph += alpha_periph * (-5.0 - v_periph);
+        assert!(
+            v_fovea > -2.5 && v_fovea < 1.5,
+            "foveal 1-tick response to 180° crossover must show continuous phase lag, got {v_fovea}"
+        );
+        assert!(
+            v_periph > v_fovea + 1.0,
+            "hip-turned/peripheral observer must lag further behind reversal: periph={v_periph}, fovea={v_fovea}"
+        );
+    }
+
+    #[test]
+    fn m25_continuous_com_redirection_overshoots_below_old_cliff_and_is_symmetric() {
+        let mut p_fwd = PlayerRuntimeState {
+            x_m: 0.0,
+            y_m: 0.0,
+            vx_m_s: 2.0, // Below old 2.6 m/s cliff
+            vy_m_s: 0.0,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+
+        let mut p_rev = p_fwd;
+        let mut p_rev_180 = p_fwd;
+        p_rev_180.vx_m_s = -2.0;
+        p_rev_180.facing_rad = core::f64::consts::PI;
+
+        let profile = LocomotionProfile::from_tunables(&crate::tunables::PhysicsTunables::default());
+        let bounds = crate::engine::l1_physics::physics::PlayableBounds {
+            min_x: -14.0,
+            max_x: 14.0,
+            min_y: -7.5,
+            max_y: 7.5,
+        };
+        let nav_fwd = NavigationVelocity::for_player(&p_fwd, bounds, 9.0, &profile);
+        let nav_rev = NavigationVelocity::for_player(&p_rev, bounds, 9.0, &profile);
+        let nav_rev_180 = NavigationVelocity::for_player(&p_rev_180, bounds, 9.0, &profile);
+
+        // Straight-ahead acceleration vs 180° reversal at 2.0 m/s
+        SimulationEngine::steer_player_velocity(&mut p_fwd, 5.0, 0.0, 7.0, 9.0, &profile, nav_fwd);
+        SimulationEngine::steer_player_velocity(&mut p_rev, -5.0, 0.0, 7.0, 9.0, &profile, nav_rev);
+        SimulationEngine::steer_player_velocity(&mut p_rev_180, 5.0, 0.0, 7.0, 9.0, &profile, nav_rev_180);
+
+        let dv_fwd = (p_fwd.vx_m_s - 2.0).abs();
+        let dv_rev = (p_rev.vx_m_s - 2.0).abs();
+        assert!(
+            dv_rev < dv_fwd * 0.88,
+            "180° reversal at 2.0 m/s must incur continuous COM redirection penalty: dv_rev={dv_rev}, dv_fwd={dv_fwd}"
+        );
+        assert!(
+            p_rev.vx_m_s > 1.2,
+            "reversal at 2.0 m/s must still carry positive overshoot after 0.1s: vx={}",
+            p_rev.vx_m_s
+        );
+        assert!(
+            (p_rev.vx_m_s + p_rev_180.vx_m_s).abs() < 1e-9,
+            "180° mirrored COM redirection must be exact symmetric: {} vs {}",
+            p_rev.vx_m_s,
+            p_rev_180.vx_m_s
+        );
+    }
+
+    #[test]
+    fn m25_on_ball_crossover_creates_separation_against_equal_defender() {
+        let mut eng = make_engine(725);
+        eng.state.game_phase = GamePhase::LiveBall;
+        eng.state.possession_side = Some(CommandSide::Home);
+        eng.state.ball.owner_slot = Some(0);
+        eng.state.ball.ball_state = BallState::Dribble;
+
+        let off_r = eng.state.team_states[0].active_lineup_slots[0] as usize;
+        let def_r = eng.state.team_states[1].active_lineup_slots[0] as usize;
+        // Equalize key physical attributes by cloning off player's attributes into def player
+        let off_snap = eng.teams[0].players[off_r % 15].clone();
+        eng.teams[1].players[def_r % 15].attributes = off_snap.attributes;
+
+        // Place handler at (5.0, 0.0) driving right (+y) then crossing over left (-y)
+        // Defender starts directly in front at (6.2, 0.0) sliding +y at 2.8 m/s (committed to initial jab)
+        eng.state.players[off_r].x_m = 5.0;
+        eng.state.players[off_r].y_m = 0.0;
+        eng.state.players[off_r].vx_m_s = 1.5;
+        eng.state.players[off_r].vy_m_s = -1.2; // already planted and exploding left (-y)
+        eng.state.players[off_r].facing_rad = libm::atan2(-1.2, 1.5);
+        eng.state.players[off_r].action_state = PlayerActionState::Drive;
+        eng.state.players[off_r].action_timer_ds = 6;
+        eng.state.players[off_r].burst_energy = 100.0;
+
+        eng.state.players[def_r].x_m = 6.2;
+        eng.state.players[def_r].y_m = 0.1;
+        eng.state.players[def_r].vx_m_s = 0.2;
+        eng.state.players[def_r].vy_m_s = 2.8; // defender sliding right (+y)
+        eng.state.players[def_r].facing_rad = core::f64::consts::PI;
+        eng.state.players[def_r].action_state = PlayerActionState::DefSlide;
+        eng.state.players[def_r].burst_energy = 100.0;
+
+        eng.state.ball.position_m = [5.0, 0.0, 0.9];
+        // Pre-seed defender belief with handler's previous +y velocity (just before crossover)
+        eng.player_harnesses[5].belief.last_update_tick = 10;
+        eng.player_harnesses[5].belief.actors[0].active = true;
+        eng.player_harnesses[5].belief.actors[0].vel_xy = [1.5, 2.8];
+
+        let mut max_lat_sep = 0.0_f64;
+        for step in 0..5 {
+            eng.state.sim_tick = 11 + step;
+            eng.player_harnesses[0].motor.active = true;
+            eng.player_harnesses[0].motor.target_xy = [10.0, -3.0];
+            eng.player_harnesses[0].motor.speed_mode =
+                crate::engine::l3_cognition::harness::SpeedMode::Sprint;
+            eng.player_harnesses[0].motor.action_override = Some(PlayerActionState::Drive);
+
+            eng.update_all_player_beliefs();
+            // Defender tracks filtered velocity lead toward handler's predicted position
+            let h_b = eng.player_harnesses[5].belief.actors[0];
+            eng.player_harnesses[5].motor.active = true;
+            eng.player_harnesses[5].motor.target_xy = [
+                h_b.pos_xy[0] + h_b.vel_xy[0] * 0.18 + 0.9,
+                h_b.pos_xy[1] + h_b.vel_xy[1] * 0.18,
+            ];
+            eng.player_harnesses[5].motor.speed_mode =
+                crate::engine::l3_cognition::harness::SpeedMode::DefSlide;
+            eng.player_harnesses[5].motor.action_override = Some(PlayerActionState::DefSlide);
+
+            let plans = eng.compute_kinematic_plans(
+                crate::engine::l1_physics::kinematics::KinematicPlanContext {
+                    off_idx: 0,
+                    def_idx: 1,
+                    in_frontcourt: true,
+                    owner_slot_opt: Some(0),
+                    receiver_pos: None,
+                    attack_dir: 1.0,
+                    rim_xy: eng.geom.rim_xy(1.0),
+                },
+            );
+            let off_xy = [(eng.state.players[off_r].x_m, eng.state.players[off_r].y_m); 5];
+            let off_active = [true; 5];
+            let is_screen_or_dho = [false; 5];
+            let _ = eng.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
+                off_idx: 0,
+                def_idx: 1,
+                in_frontcourt: true,
+                handler_is_driving: true,
+                owner_slot_opt: Some(0),
+                receiver_pos: None,
+                ball_xy: (eng.state.players[off_r].x_m, eng.state.players[off_r].y_m),
+                attack_dir: 1.0,
+                rim_xy: eng.geom.rim_xy(1.0),
+                is_man_to_man: true,
+                off_xy: &off_xy,
+                off_active: &off_active,
+                plans: &plans.plans,
+                immediate_lane_exit: &plans.immediate_lane_exit,
+                must_exit_paint: &plans.must_exit_paint,
+                is_screen_or_dho: &is_screen_or_dho,
+            });
+            // Integrate positions 0.1s
+            eng.state.players[off_r].x_m += eng.state.players[off_r].vx_m_s * 0.1;
+            eng.state.players[off_r].y_m += eng.state.players[off_r].vy_m_s * 0.1;
+            eng.state.players[def_r].x_m += eng.state.players[def_r].vx_m_s * 0.1;
+            eng.state.players[def_r].y_m += eng.state.players[def_r].vy_m_s * 0.1;
+            eng.state.ball.position_m = [
+                eng.state.players[off_r].x_m,
+                eng.state.players[off_r].y_m,
+                0.9,
+            ];
+            let lat_sep = (eng.state.players[def_r].y_m - eng.state.players[off_r].y_m).abs();
+            max_lat_sep = max_lat_sep.max(lat_sep);
+        }
+        assert!(
+            max_lat_sep >= 0.85,
+            "equal-attribute crossover must generate >= 0.85m lateral separation within 0.5s, got {max_lat_sep:.3}m"
+        );
+    }
+
 }
