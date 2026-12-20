@@ -150,10 +150,10 @@
           "facing_bin": 0,
           "public_flags": 0,
           "roster_idx": 0,
-          "visible_action": 0,
-          "vx_dm_s": 0,
+          "visible_action": 1,
+          "vx_dm_s": 7,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2830,
           "y_mm": 0
         },
         {
@@ -200,10 +200,10 @@
           "facing_bin": 128,
           "public_flags": 0,
           "roster_idx": 15,
-          "visible_action": 0,
-          "vx_dm_s": 0,
+          "visible_action": 1,
+          "vx_dm_s": -7,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2830,
           "y_mm": 0
         },
         {
@@ -269,9 +269,9 @@
           "public_flags": 0,
           "roster_idx": 0,
           "visible_action": 0,
-          "vx_dm_s": 0,
+          "vx_dm_s": 3,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2804,
           "y_mm": 0
         },
         {
@@ -319,9 +319,9 @@
           "public_flags": 0,
           "roster_idx": 15,
           "visible_action": 0,
-          "vx_dm_s": 0,
+          "vx_dm_s": -3,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2804,
           "y_mm": 0
         },
         {
@@ -389,7 +389,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2800,
           "y_mm": 0
         },
         {
@@ -439,7 +439,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2800,
           "y_mm": 0
         },
         {
@@ -467,10 +467,10 @@
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 1,
-          "vx_dm_s": -22,
-          "vy_dm_s": -6,
-          "x_mm": 3765,
-          "y_mm": -1716
+          "vx_dm_s": -19,
+          "vy_dm_s": -5,
+          "x_mm": 3794,
+          "y_mm": -1708
         },
         {
           "facing_bin": 128,
@@ -507,7 +507,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2800,
           "y_mm": 0
         },
         {
@@ -557,7 +557,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2800,
           "y_mm": 0
         },
         {
@@ -565,30 +565,30 @@
           "public_flags": 0,
           "roster_idx": 16,
           "visible_action": 1,
-          "vx_dm_s": -12,
-          "vy_dm_s": 23,
-          "x_mm": 2086,
-          "y_mm": -2173
+          "vx_dm_s": -8,
+          "vy_dm_s": 15,
+          "x_mm": 2128,
+          "y_mm": -2257
         },
         {
           "facing_bin": 162,
           "public_flags": 0,
           "roster_idx": 17,
           "visible_action": 1,
-          "vx_dm_s": -12,
-          "vy_dm_s": -23,
-          "x_mm": 2086,
-          "y_mm": 2173
+          "vx_dm_s": -8,
+          "vy_dm_s": -15,
+          "x_mm": 2128,
+          "y_mm": 2257
         },
         {
           "facing_bin": 111,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 1,
-          "vx_dm_s": -21,
-          "vy_dm_s": -6,
-          "x_mm": 3559,
-          "y_mm": -1771
+          "vx_dm_s": -13,
+          "vy_dm_s": -3,
+          "x_mm": 3665,
+          "y_mm": -1743
         },
         {
           "facing_bin": 128,
@@ -625,7 +625,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2800,
           "y_mm": 0
         },
         {
@@ -675,7 +675,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2800,
           "y_mm": 0
         },
         {
@@ -683,30 +683,30 @@
           "public_flags": 0,
           "roster_idx": 16,
           "visible_action": 1,
-          "vx_dm_s": -8,
-          "vy_dm_s": 17,
-          "x_mm": 2004,
-          "y_mm": -2008
+          "vx_dm_s": -5,
+          "vy_dm_s": 10,
+          "x_mm": 2080,
+          "y_mm": -2159
         },
         {
           "facing_bin": 161,
           "public_flags": 0,
           "roster_idx": 17,
           "visible_action": 1,
-          "vx_dm_s": -8,
-          "vy_dm_s": -17,
-          "x_mm": 2004,
-          "y_mm": 2008
+          "vx_dm_s": -5,
+          "vy_dm_s": -10,
+          "x_mm": 2080,
+          "y_mm": 2159
         },
         {
-          "facing_bin": 109,
+          "facing_bin": 110,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 1,
-          "vx_dm_s": -14,
-          "vy_dm_s": -4,
-          "x_mm": 3424,
-          "y_mm": -1807
+          "vx_dm_s": -8,
+          "vy_dm_s": -2,
+          "x_mm": 3588,
+          "y_mm": -1763
         },
         {
           "facing_bin": 128,
@@ -743,7 +743,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2800,
           "y_mm": 0
         },
         {
@@ -793,38 +793,38 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2800,
           "y_mm": 0
         },
         {
-          "facing_bin": 96,
+          "facing_bin": 95,
           "public_flags": 0,
           "roster_idx": 16,
           "visible_action": 1,
-          "vx_dm_s": -5,
-          "vy_dm_s": 10,
-          "x_mm": 1956,
-          "y_mm": -1912
+          "vx_dm_s": -3,
+          "vy_dm_s": 5,
+          "x_mm": 2054,
+          "y_mm": -2108
         },
         {
-          "facing_bin": 160,
+          "facing_bin": 161,
           "public_flags": 0,
           "roster_idx": 17,
           "visible_action": 1,
-          "vx_dm_s": -5,
-          "vy_dm_s": -10,
-          "x_mm": 1956,
-          "y_mm": 1912
+          "vx_dm_s": -3,
+          "vy_dm_s": -5,
+          "x_mm": 2054,
+          "y_mm": 2108
         },
         {
-          "facing_bin": 108,
+          "facing_bin": 109,
           "public_flags": 0,
           "roster_idx": 18,
-          "visible_action": 1,
-          "vx_dm_s": -8,
-          "vy_dm_s": -2,
-          "x_mm": 3344,
-          "y_mm": -1828
+          "visible_action": 0,
+          "vx_dm_s": -3,
+          "vy_dm_s": -1,
+          "x_mm": 3555,
+          "y_mm": -1772
         },
         {
           "facing_bin": 128,
@@ -861,7 +861,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2800,
           "y_mm": 0
         },
         {
@@ -911,38 +911,38 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2800,
           "y_mm": 0
         },
         {
-          "facing_bin": 96,
+          "facing_bin": 95,
           "public_flags": 0,
           "roster_idx": 16,
           "visible_action": 0,
-          "vx_dm_s": -2,
-          "vy_dm_s": 5,
-          "x_mm": 1932,
-          "y_mm": -1865
+          "vx_dm_s": -1,
+          "vy_dm_s": 2,
+          "x_mm": 2046,
+          "y_mm": -2092
         },
         {
-          "facing_bin": 160,
+          "facing_bin": 161,
           "public_flags": 0,
           "roster_idx": 17,
           "visible_action": 0,
-          "vx_dm_s": -2,
-          "vy_dm_s": -5,
-          "x_mm": 1932,
-          "y_mm": 1865
+          "vx_dm_s": -1,
+          "vy_dm_s": -2,
+          "x_mm": 2046,
+          "y_mm": 2092
         },
         {
-          "facing_bin": 108,
+          "facing_bin": 109,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 0,
-          "vx_dm_s": -2,
-          "vy_dm_s": -1,
-          "x_mm": 3320,
-          "y_mm": -1835
+          "vx_dm_s": -1,
+          "vy_dm_s": 0,
+          "x_mm": 3547,
+          "y_mm": -1774
         },
         {
           "facing_bin": 128,
@@ -979,7 +979,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2800,
           "y_mm": 0
         },
         {
@@ -1009,8 +1009,8 @@
           "visible_action": 1,
           "vx_dm_s": 8,
           "vy_dm_s": -38,
-          "x_mm": -3722,
-          "y_mm": -568
+          "x_mm": -3720,
+          "y_mm": -576
         },
         {
           "facing_bin": 0,
@@ -1029,38 +1029,38 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2800,
           "y_mm": 0
         },
         {
-          "facing_bin": 97,
+          "facing_bin": 96,
           "public_flags": 0,
           "roster_idx": 16,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1932,
-          "y_mm": -1865
+          "x_mm": 2045,
+          "y_mm": -2089
         },
         {
-          "facing_bin": 159,
+          "facing_bin": 160,
           "public_flags": 0,
           "roster_idx": 17,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1932,
-          "y_mm": 1865
+          "x_mm": 2045,
+          "y_mm": 2089
         },
         {
-          "facing_bin": 107,
+          "facing_bin": 109,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 3320,
-          "y_mm": -1835
+          "x_mm": 3547,
+          "y_mm": -1774
         },
         {
           "facing_bin": 128,
@@ -1097,7 +1097,7 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": -2900,
+          "x_mm": -2800,
           "y_mm": 0
         },
         {
@@ -1126,9 +1126,9 @@
           "roster_idx": 3,
           "visible_action": 1,
           "vx_dm_s": 7,
-          "vy_dm_s": -33,
+          "vy_dm_s": -32,
           "x_mm": -3649,
-          "y_mm": -898
+          "y_mm": -899
         },
         {
           "facing_bin": 0,
@@ -1147,38 +1147,38 @@
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 2900,
+          "x_mm": 2800,
           "y_mm": 0
         },
         {
-          "facing_bin": 97,
+          "facing_bin": 96,
           "public_flags": 0,
           "roster_idx": 16,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1932,
-          "y_mm": -1865
+          "x_mm": 2045,
+          "y_mm": -2089
         },
         {
-          "facing_bin": 159,
+          "facing_bin": 160,
           "public_flags": 0,
           "roster_idx": 17,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 1932,
-          "y_mm": 1865
+          "x_mm": 2045,
+          "y_mm": 2089
         },
         {
-          "facing_bin": 107,
+          "facing_bin": 109,
           "public_flags": 0,
           "roster_idx": 18,
           "visible_action": 0,
           "vx_dm_s": 0,
           "vy_dm_s": 0,
-          "x_mm": 3320,
-          "y_mm": -1835
+          "x_mm": 3547,
+          "y_mm": -1774
         },
         {
           "facing_bin": 128,

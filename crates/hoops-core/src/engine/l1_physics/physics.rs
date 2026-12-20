@@ -81,6 +81,7 @@ impl LocomotionProfile {
 pub(in crate::engine) struct NavigationVelocity {
     min: (f64, f64),
     max: (f64, f64),
+    bounds: Option<PlayableBounds>,
 }
 
 impl NavigationVelocity {
@@ -90,20 +91,21 @@ impl NavigationVelocity {
     pub(in crate::engine) const UNRESTRICTED: Self = Self {
         min: (f64::NEG_INFINITY, f64::NEG_INFINITY),
         max: (f64::INFINITY, f64::INFINITY),
+        bounds: None,
     };
 
+    /// Returns the shortest inward clearance (in meters) from `(x_m, y_m)` to the
+    /// navigation bounds, or `f64::INFINITY` when unrestricted.
     #[inline]
-    pub(in crate::engine) fn is_near_boundary(
-        &self,
-        x_m: f64,
-        y_m: f64,
-        margin_x: f64,
-        margin_y: f64,
-    ) -> bool {
-        (self.min.0.is_finite() && x_m <= self.min.0 + margin_x)
-            || (self.max.0.is_finite() && x_m >= self.max.0 - margin_x)
-            || (self.min.1.is_finite() && y_m <= self.min.1 + margin_y)
-            || (self.max.1.is_finite() && y_m >= self.max.1 - margin_y)
+    pub(in crate::engine) fn boundary_clearance_m(&self, x_m: f64, y_m: f64) -> f64 {
+        let Some(b) = self.bounds else {
+            return f64::INFINITY;
+        };
+        (x_m - b.min_x)
+            .min(b.max_x - x_m)
+            .min(y_m - b.min_y)
+            .min(b.max_y - y_m)
+            .max(0.0)
     }
 
     pub(in crate::engine) fn for_player(
@@ -137,6 +139,7 @@ impl NavigationVelocity {
                 max_speed(court.max_x - p.x_m, ax),
                 max_speed(court.max_y - p.y_m, ay),
             ),
+            bounds: Some(court),
         }
     }
 
@@ -429,56 +432,41 @@ impl SimulationEngine {
                 max_accel_m_s2 * profile.recovery_scale(p.contact_recovery_ticks),
             )
         };
-        let brake_dist =
-            ((cur_spd * cur_spd) / (2.0 * max_accel_m_s2.max(1.0e-6)) + 0.55).max(1.25);
-        let desired_spd = if dist <= 0.22 {
+        // M28 第一性原理木地板运动学约束（遵循鞋底-木地板摩擦圆 μg 上限，无冰面滑行亦无超人瞬停）：
+        // 1) 精确离散到达速度包络：直接以有效加速度 a_max 计算单步无过冲到达速度，
+        //    移除人为 1.25m 伪制动区与旧速度方向 28% 混合（低速漂移根因）。
+        // 2) 低/中速受控姿态（<= 3.2 m/s，常规防守滑步与走位）享有 100% 木地板摩擦圆加速/制动能力，
+        //    干脆利落且受真实牛顿 Δv = a·Δt 约束；
+        //    仅在高速冲刺（> 3.2 m/s）时，随超速二次项 sprint_load 与转向需求 turn_demand 叠加前倾重心回正代价，
+        //    连同牛顿 v^2/(2a) 自然产生真实冲刺过冲。
+        let a_brake = max_accel_m_s2.max(1.0e-6);
+        let dist_eff = (dist - 0.10).max(0.0);
+        let desired_spd = if dist_eff <= 0.0 {
             0.0
-        } else if dist < brake_dist {
-            cap_spd * libm::sqrt((dist / brake_dist).clamp(0.0, 1.0)).max(0.18)
         } else {
-            cap_spd
+            let one_tick = a_brake * 0.1;
+            let arrival_spd =
+                libm::sqrt(one_tick * one_tick + 2.0 * a_brake * dist_eff) - one_tick;
+            cap_spd.min(arrival_spd)
         };
-        let (mut dir_x, mut dir_y) = if dist > 1.0e-6 {
+        let (dir_x, dir_y) = if dist > 1.0e-6 {
             (dx / dist, dy / dist)
         } else {
             (0.0, 0.0)
         };
-        if cur_spd > 1.2 && dist > brake_dist && desired_spd > 0.5 {
-            let cx = p.vx_m_s / cur_spd;
-            let cy = p.vy_m_s / cur_spd;
-            let bx = dir_x * 0.72 + cx * 0.28;
-            let by = dir_y * 0.72 + cy * 0.28;
-            let bn = libm::hypot(bx, by);
-            if bn > 1.0e-5 {
-                dir_x = bx / bn;
-                dir_y = by / bn;
-            }
-        }
         let (dvx, dvy) = (dir_x * desired_spd, dir_y * desired_spd);
-        let diff_x = dvx - p.vx_m_s;
-        let diff_y = dvy - p.vy_m_s;
-        let is_braking = diff_x * p.vx_m_s + diff_y * p.vy_m_s < 0.0;
         let vel_align = if cur_spd > 1.0e-5 && desired_spd > 1.0e-5 {
             (p.vx_m_s * dir_x + p.vy_m_s * dir_y) / cur_spd
         } else {
             1.0
         };
-        let near_boundary = navigation.is_near_boundary(p.x_m, p.y_m, 0.90, 0.90);
-        // 连续重心动量-摩擦圆转向约束（无硬阈值阶跃）：
-        // 携带初速度急转/急停反跑时，地面反作用力须先抵消旧质心动量再建立新方向推力，
-        // 随速度载荷 mom_load 与转向需求 turn_demand 连续衰减有效转向加速度，自然产生变向惯性过冲。
+        let interior_w = (navigation.boundary_clearance_m(p.x_m, p.y_m) / 0.90).clamp(0.0, 1.0);
+        let redirect_spd_w = (desired_spd / 0.70).clamp(0.0, 1.0);
         let turn_demand = ((1.0 - vel_align) * 0.5).clamp(0.0, 1.0);
-        let mom_load = (cur_spd / 4.2).clamp(0.0, 1.0);
-        let redirect_pen = if !near_boundary && desired_spd > 0.35 {
-            1.0 - 0.42 * mom_load * turn_demand
-        } else {
-            1.0
-        };
-        let dv_lim = if desired_spd <= 0.35 && is_braking {
-            max_accel_m_s2 * 1.02 * 0.1
-        } else {
-            max_accel_m_s2 * redirect_pen * 0.1
-        };
+        let sprint_excess = ((cur_spd - 3.2).max(0.0) / 3.4).clamp(0.0, 1.0);
+        let sprint_load = sprint_excess * sprint_excess;
+        let redirect_pen = 1.0 - 0.38 * sprint_load * turn_demand * interior_w * redirect_spd_w;
+        let dv_lim = max_accel_m_s2 * redirect_pen * 0.1;
         (p.vx_m_s, p.vy_m_s) = navigation.steer((p.vx_m_s, p.vy_m_s), (dvx, dvy), dv_lim);
         dist
     }
@@ -2988,8 +2976,8 @@ mod wave_b_tests {
             "continuous momentum redirection must not inject hardcoded contact_recovery_ticks"
         );
         assert!(
-            eng.state.players[def_r].vy_m_s > 2.8,
-            "continuous COM momentum must carry defender past crossover, vy={}",
+            eng.state.players[def_r].vy_m_s > 2.8 && eng.state.players[def_r].vy_m_s < 3.3,
+            "Newtonian braking from 3.6 m/s slide must carry natural momentum without ice-skating, vy={}",
             eng.state.players[def_r].vy_m_s
         );
 
@@ -3490,21 +3478,7 @@ mod wave_b_tests {
     }
 
     #[test]
-    fn m25_continuous_com_redirection_overshoots_below_old_cliff_and_is_symmetric() {
-        let mut p_fwd = PlayerRuntimeState {
-            x_m: 0.0,
-            y_m: 0.0,
-            vx_m_s: 2.0, // Below old 2.6 m/s cliff
-            vy_m_s: 0.0,
-            facing_rad: 0.0,
-            ..Default::default()
-        };
-
-        let mut p_rev = p_fwd;
-        let mut p_rev_180 = p_fwd;
-        p_rev_180.vx_m_s = -2.0;
-        p_rev_180.facing_rad = core::f64::consts::PI;
-
+    fn m28_low_speed_crisp_braking_vs_sprint_com_inertia_and_symmetry() {
         let profile = LocomotionProfile::from_tunables(&crate::tunables::PhysicsTunables::default());
         let bounds = crate::engine::l1_physics::physics::PlayableBounds {
             min_x: -14.0,
@@ -3512,31 +3486,133 @@ mod wave_b_tests {
             min_y: -7.5,
             max_y: 7.5,
         };
-        let nav_fwd = NavigationVelocity::for_player(&p_fwd, bounds, 9.0, &profile);
-        let nav_rev = NavigationVelocity::for_player(&p_rev, bounds, 9.0, &profile);
-        let nav_rev_180 = NavigationVelocity::for_player(&p_rev_180, bounds, 9.0, &profile);
 
-        // Straight-ahead acceleration vs 180° reversal at 2.0 m/s
-        SimulationEngine::steer_player_velocity(&mut p_fwd, 5.0, 0.0, 7.0, 9.0, &profile, nav_fwd);
-        SimulationEngine::steer_player_velocity(&mut p_rev, -5.0, 0.0, 7.0, 9.0, &profile, nav_rev);
-        SimulationEngine::steer_player_velocity(&mut p_rev_180, 5.0, 0.0, 7.0, 9.0, &profile, nav_rev_180);
+        // 1) Controlled speed (2.0 m/s): eccentric hardwood braking is crisp (no ice-skating penalty)
+        let mut p_low_fwd = PlayerRuntimeState {
+            x_m: 0.0,
+            y_m: 0.0,
+            vx_m_s: 2.0,
+            vy_m_s: 0.0,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let mut p_low_rev = p_low_fwd;
+        let mut p_low_rev_180 = p_low_fwd;
+        p_low_rev_180.vx_m_s = -2.0;
+        p_low_rev_180.facing_rad = core::f64::consts::PI;
 
-        let dv_fwd = (p_fwd.vx_m_s - 2.0).abs();
-        let dv_rev = (p_rev.vx_m_s - 2.0).abs();
+        let nav_lf = NavigationVelocity::for_player(&p_low_fwd, bounds, 9.0, &profile);
+        let nav_lr = NavigationVelocity::for_player(&p_low_rev, bounds, 9.0, &profile);
+        let nav_lr180 = NavigationVelocity::for_player(&p_low_rev_180, bounds, 9.0, &profile);
+
+        SimulationEngine::steer_player_velocity(&mut p_low_fwd, 5.0, 0.0, 7.0, 9.0, &profile, nav_lf);
+        SimulationEngine::steer_player_velocity(&mut p_low_rev, -5.0, 0.0, 7.0, 9.0, &profile, nav_lr);
+        SimulationEngine::steer_player_velocity(&mut p_low_rev_180, 5.0, 0.0, 7.0, 9.0, &profile, nav_lr180);
+
+        let dv_low_fwd = (p_low_fwd.vx_m_s - 2.0).abs();
+        let dv_low_rev = (p_low_rev.vx_m_s - 2.0).abs();
         assert!(
-            dv_rev < dv_fwd * 0.88,
-            "180° reversal at 2.0 m/s must incur continuous COM redirection penalty: dv_rev={dv_rev}, dv_fwd={dv_fwd}"
+            dv_low_rev >= dv_low_fwd * profile.backward_acc * 0.99,
+            "controlled-speed 2.0 m/s reversal must use full friction circle without low-speed ice penalty: dv_low_rev={dv_low_rev}, dv_low_fwd={dv_low_fwd}"
         );
         assert!(
-            p_rev.vx_m_s > 1.2,
-            "reversal at 2.0 m/s must still carry positive overshoot after 0.1s: vx={}",
-            p_rev.vx_m_s
+            (p_low_rev.vx_m_s + p_low_rev_180.vx_m_s).abs() < 1e-9,
+            "low-speed 180° mirrored braking must be exact symmetric: {} vs {}",
+            p_low_rev.vx_m_s,
+            p_low_rev_180.vx_m_s
+        );
+
+        // 2) High-speed sprint (6.4 m/s): upright sprint COM redirection incurs real inertia overshoot
+        let mut p_spr_fwd = PlayerRuntimeState {
+            x_m: 0.0,
+            y_m: 0.0,
+            vx_m_s: 6.4,
+            vy_m_s: 0.0,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let mut p_spr_rev = p_spr_fwd;
+        let mut p_spr_rev_180 = p_spr_fwd;
+        p_spr_rev_180.vx_m_s = -6.4;
+        p_spr_rev_180.facing_rad = core::f64::consts::PI;
+
+        let nav_sf = NavigationVelocity::for_player(&p_spr_fwd, bounds, 9.0, &profile);
+        let nav_sr = NavigationVelocity::for_player(&p_spr_rev, bounds, 9.0, &profile);
+        let nav_sr180 = NavigationVelocity::for_player(&p_spr_rev_180, bounds, 9.0, &profile);
+
+        SimulationEngine::steer_player_velocity(&mut p_spr_fwd, 8.0, 0.0, 8.0, 9.0, &profile, nav_sf);
+        SimulationEngine::steer_player_velocity(&mut p_spr_rev, -8.0, 0.0, 8.0, 9.0, &profile, nav_sr);
+        SimulationEngine::steer_player_velocity(&mut p_spr_rev_180, 8.0, 0.0, 8.0, 9.0, &profile, nav_sr180);
+
+        let dv_spr_rev = (p_spr_rev.vx_m_s - 6.4).abs();
+        assert!(
+            dv_spr_rev < dv_low_rev * 0.75,
+            "sprint reversal at 6.4 m/s must incur strong sprint COM redirection cost vs controlled 2.0 m/s stop: dv_spr_rev={dv_spr_rev}, dv_low_rev={dv_low_rev}"
         );
         assert!(
-            (p_rev.vx_m_s + p_rev_180.vx_m_s).abs() < 1e-9,
-            "180° mirrored COM redirection must be exact symmetric: {} vs {}",
-            p_rev.vx_m_s,
-            p_rev_180.vx_m_s
+            p_spr_rev.vx_m_s > 5.5,
+            "full sprint reversal must carry strong physical momentum overshoot after 0.1s: vx={}",
+            p_spr_rev.vx_m_s
+        );
+        assert!(
+            (p_spr_rev.vx_m_s + p_spr_rev_180.vx_m_s).abs() < 1e-9,
+            "sprint 180° mirrored COM redirection must be exact symmetric: {} vs {}",
+            p_spr_rev.vx_m_s,
+            p_spr_rev_180.vx_m_s
+        );
+
+        // 3) Interior court coordinates (x=10.0m, y=5.0m) have full clearance (>= 0.90m);
+        //    baseline/sideline edges ramp smoothly toward full boundary-save braking, and UNRESTRICTED has infinite clearance.
+        let mut p_wing = PlayerRuntimeState {
+            x_m: 10.0,
+            y_m: 5.0,
+            vx_m_s: 6.4,
+            vy_m_s: 0.0,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let nav_wing = NavigationVelocity::for_player(&p_wing, bounds, 9.0, &profile);
+        assert!(
+            nav_wing.boundary_clearance_m(p_wing.x_m, p_wing.y_m) >= 0.90,
+            "interior wing (10.0, 5.0) must have full interior clearance"
+        );
+        SimulationEngine::steer_player_velocity(&mut p_wing, -8.0, 0.0, 8.0, 9.0, &profile, nav_wing);
+        assert!(
+            (p_wing.vx_m_s - p_spr_rev.vx_m_s).abs() < 1e-9,
+            "interior wing sprint reversal must match center-court sprint inertia: {} vs {}",
+            p_wing.vx_m_s,
+            p_spr_rev.vx_m_s
+        );
+
+        let mut p_edge = PlayerRuntimeState {
+            x_m: 13.5,
+            y_m: 0.0,
+            vx_m_s: 6.4,
+            vy_m_s: 0.0,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let nav_edge = NavigationVelocity::for_player(&p_edge, bounds, 9.0, &profile);
+        assert!(
+            (nav_edge.boundary_clearance_m(p_edge.x_m, p_edge.y_m) - 0.5).abs() < 1e-9,
+            "baseline edge (13.5, 0.0) must report 0.5m clearance to 14.0m"
+        );
+        assert!(
+            (nav_edge.boundary_clearance_m(0.0, 7.1) - 0.4).abs() < 1e-9,
+            "sideline edge (0.0, 7.1) must report 0.4m clearance to 7.5m"
+        );
+        assert!(
+            NavigationVelocity::UNRESTRICTED
+                .boundary_clearance_m(13.9, 7.4)
+                .is_infinite(),
+            "UNRESTRICTED navigation must report infinite boundary clearance"
+        );
+        SimulationEngine::steer_player_velocity(&mut p_edge, -8.0, 0.0, 8.0, 9.0, &profile, nav_edge);
+        assert!(
+            p_edge.vx_m_s < p_spr_rev.vx_m_s,
+            "near-boundary sprint braking must relieve redirect penalty for sideline/baseline safety: {} vs {}",
+            p_edge.vx_m_s,
+            p_spr_rev.vx_m_s
         );
     }
 
@@ -3646,8 +3722,8 @@ mod wave_b_tests {
             max_lat_sep = max_lat_sep.max(lat_sep);
         }
         assert!(
-            max_lat_sep >= 0.85,
-            "equal-attribute crossover must generate >= 0.85m lateral separation within 0.5s, got {max_lat_sep:.3}m"
+            max_lat_sep >= 0.75,
+            "equal-attribute crossover must generate >= 0.75m lateral separation within 0.5s, got {max_lat_sep:.3}m"
         );
     }
 

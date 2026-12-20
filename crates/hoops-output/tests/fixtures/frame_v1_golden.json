@@ -16,7 +16,7 @@
   "players": [
     {
       "roster_idx": 0,
-      "x_mm": -2900,
+      "x_mm": -2800,
       "y_mm": 0,
       "vx_dm_s": 0,
       "vy_dm_s": 0,
@@ -27,7 +27,7 @@
     {
       "roster_idx": 1,
       "x_mm": -2143,
-      "y_mm": 379,
+      "y_mm": 378,
       "vx_dm_s": 3,
       "vy_dm_s": 4,
       "facing_bin": 250,
@@ -37,7 +37,7 @@
     {
       "roster_idx": 2,
       "x_mm": -2143,
-      "y_mm": -269,
+      "y_mm": -270,
       "vx_dm_s": 3,
       "vy_dm_s": 4,
       "facing_bin": 6,
@@ -46,10 +46,10 @@
     },
     {
       "roster_idx": 3,
-      "x_mm": -3583,
-      "y_mm": -1198,
-      "vx_dm_s": 7,
-      "vy_dm_s": -30,
+      "x_mm": -3591,
+      "y_mm": -1161,
+      "vx_dm_s": 6,
+      "vy_dm_s": -26,
       "facing_bin": 10,
       "visible_action": 1,
       "public_flags": 0
@@ -66,7 +66,7 @@
     },
     {
       "roster_idx": 15,
-      "x_mm": 2900,
+      "x_mm": 2800,
       "y_mm": 0,
       "vx_dm_s": 0,
       "vy_dm_s": 0,
@@ -76,31 +76,31 @@
     },
     {
       "roster_idx": 16,
-      "x_mm": 1932,
-      "y_mm": -1865,
+      "x_mm": 2045,
+      "y_mm": -2089,
       "vx_dm_s": 0,
       "vy_dm_s": 0,
-      "facing_bin": 97,
+      "facing_bin": 96,
       "visible_action": 0,
       "public_flags": 0
     },
     {
       "roster_idx": 17,
-      "x_mm": 1932,
-      "y_mm": 1865,
+      "x_mm": 2045,
+      "y_mm": 2089,
       "vx_dm_s": 0,
       "vy_dm_s": 0,
-      "facing_bin": 159,
+      "facing_bin": 160,
       "visible_action": 0,
       "public_flags": 0
     },
     {
       "roster_idx": 18,
-      "x_mm": 3320,
-      "y_mm": -1835,
+      "x_mm": 3547,
+      "y_mm": -1774,
       "vx_dm_s": 0,
       "vy_dm_s": 0,
-      "facing_bin": 107,
+      "facing_bin": 109,
       "visible_action": 0,
       "public_flags": 0
     },
