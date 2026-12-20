@@ -196,7 +196,9 @@ impl SimulationEngine {
 
         let ang_def_to_me = libm::atan2(my_xy[1] - my_def_xy[1], my_xy[0] - my_def_xy[0]);
         let def_look_away = libm::fabs(wrap_angle(my_def_facing - ang_def_to_me));
-        let def_turned_head = def_look_away > 1.32 && my_def_d > 1.45;
+        let was_cutting = harness.intent.kind == IntentKind::Cut;
+        let def_turned_head = def_look_away > (if was_cutting { 1.15 } else { 1.38 })
+            && my_def_d > (if was_cutting { 1.05 } else { 1.65 });
         let def_overplaying = my_def_d < 1.55
             && libm::hypot(my_def_xy[0] - rim_xy.0, my_def_xy[1] - rim_xy.1) > dist_rim + 0.25;
         // 检测队友是否正在为我设无球掩护（Pin-Down / Split / Flare）
@@ -603,9 +605,16 @@ impl SimulationEngine {
         }
         let is_holding_screen =
             self.state.players[usize::from(roster)].action_state == PlayerActionState::SetScreen;
-        let held_long_enough = harness.intent.elapsed_ticks >= 7;
         let is_offball_screen =
             was_screening && has_handler && harness.intent.target_slot != handler_slot as u8;
+        // 仅在真正站定掩护后累积有效停留时长（避免把 7m 外跑位接近时间算作站定）
+        let held_long_enough = if is_offball_screen {
+            is_holding_screen && harness.intent.elapsed_ticks >= 12
+        } else {
+            is_holding_screen
+                && (self.state.screen_ready_ticks[off_idx] >= 5
+                    || harness.intent.elapsed_ticks >= 14)
+        };
         let screen_contacted = self.state.play_screen_contact_ds[off_idx] >= 5
             || (is_holding_screen
                 && held_long_enough
@@ -613,13 +622,13 @@ impl SimulationEngine {
         let handler_used_or_left = !is_offball_screen
             && held_long_enough
             && ((handler_is_driving && dist_to_handler > 2.2)
-                || (is_holding_screen && dist_to_handler > 3.6));
-        let offball_screen_done = is_offball_screen && harness.intent.elapsed_ticks >= 9;
+                || (is_holding_screen && dist_to_handler > 3.8));
+        let offball_screen_done = is_offball_screen && held_long_enough;
         let screen_value_lost = !has_handler
             || (!is_offball_screen
                 && is_holding_screen
                 && held_long_enough
-                && (h_dist_rim < 4.2 || h_def_d > 2.55));
+                && (h_dist_rim < 4.2 || h_def_d > 2.75));
         let screen_completed = was_screening
             && (screen_contacted
                 || handler_used_or_left
@@ -893,13 +902,14 @@ impl SimulationEngine {
                     risk_cost: 0.08
                         + (dist_to_handler as f32 * 0.024)
                         + (clock_urgency - 0.45).max(0.0) * 0.40,
-                    commit_ticks: 12,
+                    commit_ticks: 14,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
                         | abort_flags::PASS_IN_FLIGHT
                         | abort_flags::SHOT_RELEASED,
                 });
-            } else if own_screen_ready
+            }
+            if own_screen_ready
                 && !handler_is_driving
                 && observer_in_frontcourt
                 && eligible_screener

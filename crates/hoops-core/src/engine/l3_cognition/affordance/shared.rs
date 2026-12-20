@@ -328,7 +328,11 @@ pub(super) fn compute_paint_tap_out_xy(
     attack_dir: f64,
 ) -> [f64; 2] {
     let clear_y = geom.paint_width_m * 0.5 + 1.25 + 0.70;
-    let side_y = if my_xy[1] >= 0.0 { clear_y } else { -clear_y };
+    let side_y = if my_xy[1] > 0.0 || (my_xy[1] == 0.0 && attack_dir > 0.0) {
+        clear_y
+    } else {
+        -clear_y
+    };
     let out_x = attack_dir * (geom.half_length_m - geom.paint_length_m - 2.00);
     let d_side = libm::fabs(side_y - my_xy[1]);
     let d_front = libm::fabs(out_x - my_xy[0]);

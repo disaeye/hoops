@@ -663,8 +663,8 @@ impl SimulationEngine {
     ) {
         let home_slots = self.state.team_states[0].active_lineup_slots;
         let away_slots = self.state.team_states[1].active_lineup_slots;
-        let rim_home = self.geom.rim_xy(1.0);
-        let rim_away = self.geom.rim_xy(-1.0);
+        let rim_home = self.geom.rim_xy(crate::rules::attack_direction(self.state.quarter, 0));
+        let rim_away = self.geom.rim_xy(crate::rules::attack_direction(self.state.quarter, 1));
         let mut riding = [false; 30];
         let mut orig_hip_ride = [0_u8; 30];
         for (dst, p) in orig_hip_ride.iter_mut().zip(self.state.players.iter()) {
@@ -841,9 +841,9 @@ impl SimulationEngine {
                         let new_vy = ty * slide + ny * rebound * sign;
                         add_dv[runner].0 += new_vx - rvx;
                         add_dv[runner].1 += new_vy - rvy;
-                        damp_scale[screen] *= 0.45 - 0.25 * setting;
-                        self.state.slot_contact_timer_ds[sa] = 4;
-                        self.state.slot_contact_timer_ds[sb] = 4;
+                        damp_scale[screen] = damp_scale[screen].min(0.45 - 0.25 * setting);
+                        self.state.slot_contact_timer_ds[sa] = self.state.slot_contact_timer_ds[sa].max(4);
+                        self.state.slot_contact_timer_ds[sb] = self.state.slot_contact_timer_ds[sb].max(4);
                         tangential_friction_applied = true;
                     };
                 if a_hits_screen {
@@ -946,8 +946,12 @@ impl SimulationEngine {
                                 * overlap_factor;
                             let rel_vt_att = (orig_v[h_ia].0 - orig_v[d_ia].0) * tx
                                 + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
-                            add_dv[h_ia].0 -= tx * rel_vt_att * mu_t;
-                            add_dv[h_ia].1 -= ty * rel_vt_att * mu_t;
+                            let dv_t = rel_vt_att * mu_t;
+                            add_dv[h_ia].0 -= tx * dv_t;
+                            add_dv[h_ia].1 -= ty * dv_t;
+                            let def_react = (d_inv / inv_sum).clamp(0.15, 0.45) * 0.45;
+                            add_dv[d_ia].0 += tx * dv_t * def_react;
+                            add_dv[d_ia].1 += ty * dv_t * def_react;
                             tangential_friction_applied = true;
                         }
                         if h_adv < -0.10 {
@@ -997,8 +1001,14 @@ impl SimulationEngine {
                         * overlap_factor;
                     let rel_vt_att = (orig_v[h_ia].0 - orig_v[d_ia].0) * tx
                         + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
-                    add_dv[h_ia].0 -= tx * rel_vt_att * mu_t;
-                    add_dv[h_ia].1 -= ty * rel_vt_att * mu_t;
+                    let dv_t = rel_vt_att * mu_t;
+                    add_dv[h_ia].0 -= tx * dv_t;
+                    add_dv[h_ia].1 -= ty * dv_t;
+                    let inv_sum_d = (pair_inv_a + pair_inv_b).max(1.0e-6);
+                    let d_inv_d = if d_ia == ia { pair_inv_a } else { pair_inv_b };
+                    let def_react = (d_inv_d / inv_sum_d).clamp(0.15, 0.45) * 0.45;
+                    add_dv[d_ia].0 += tx * dv_t * def_react;
+                    add_dv[d_ia].1 += ty * dv_t * def_react;
                     tangential_friction_applied = true;
                 }
 
@@ -1134,33 +1144,114 @@ impl SimulationEngine {
                     );
                 }
 
-                // General sustained opposing body contact tangential friction (180° symmetric)
-                if in_sustained_envelope
+                // Off-Ball Chuck / Seal / Swim-Through：无球跑动与无球顶防/卡位对抗（180° 对称）
+                let mut heavy_offball_contact = false;
+                if self.state.game_phase == GamePhase::LiveBall
+                    && in_sustained_envelope
                     && !tangential_friction_applied
                     && pa.z_m <= 0.02
                     && pb.z_m <= 0.02
                 {
+                    let owner_slot_u8 = self.state.ball.owner_slot;
+                    let off_team_opt = if self.state.ball.shot_ctx.is_none() {
+                        self.state.possession_side.and_then(|s| s.team_index())
+                    } else {
+                        None
+                    };
+                    let neither_is_owner = owner_slot_u8 != Some(sa as u8)
+                        && owner_slot_u8 != Some(sb as u8);
                     let (va_x, va_y) = orig_v[ia];
                     let (vb_x, vb_y) = orig_v[ib];
+                    let rel_vn = (va_x - vb_x) * nx + (va_y - vb_y) * ny;
                     let rel_vt = (va_x - vb_x) * tx + (va_y - vb_y) * ty;
-                    let mu_base = 0.12 * overlap_factor;
-                    let share_a = (lev_b / (lev_a + lev_b).max(1.0e-6)).clamp(0.25, 0.75);
-                    let share_b = 1.0 - share_a;
-                    add_dv[ia].0 -= tx * rel_vt * mu_base * share_a;
-                    add_dv[ia].1 -= ty * rel_vt * mu_base * share_a;
-                    add_dv[ib].0 += tx * rel_vt * mu_base * share_b;
-                    add_dv[ib].1 += ty * rel_vt * mu_base * share_b;
+                    if let Some(off_team) = off_team_opt.filter(|&ot| neither_is_owner && (((sa / 5) == ot) ^ ((sb / 5) == ot))) {
+                        let a_is_off = (sa / 5) == off_team;
+                        // 无球进攻人与无球防守人对抗：防守顶腰/卡切线 vs 进攻反摆脱/内线卡位
+                        let (o_i, d_i, o_r, d_r, o_snap, d_snap, o_lev, d_lev, sign_o_to_d) =
+                            if a_is_off {
+                                (ia, ib, ra as usize, rb as usize, snap_a, snap_b, lev_a, lev_b, 1.0)
+                            } else {
+                                (ib, ia, rb as usize, ra as usize, snap_b, snap_a, lev_b, lev_a, -1.0)
+                            };
+                        let n_od_x = nx * sign_o_to_d;
+                        let n_od_y = ny * sign_o_to_d;
+                        let v_cut_inward = (orig_v[o_i].0 - orig_v[d_i].0) * n_od_x
+                            + (orig_v[o_i].1 - orig_v[d_i].1) * n_od_y;
+                        let d_facing = self.state.players[d_r].facing_rad;
+                        let d_facing_cos =
+                            libm::cos(d_facing) * (-n_od_x) + libm::sin(d_facing) * (-n_od_y);
+                        let def_braced = d_facing_cos >= 0.30
+                            || self.state.players[d_r].lgp_established_tick.is_some();
+                        let def_share = (d_lev / (o_lev + d_lev).max(1.0e-6)).clamp(0.25, 0.78);
+                        if v_cut_inward > 0.15 {
+                            let chuck_wall = if def_braced {
+                                (0.28 + 0.36 * def_share).clamp(0.26, 0.68)
+                            } else {
+                                (0.16 + 0.22 * def_share).clamp(0.16, 0.42)
+                            };
+                            let absorb_dv = v_cut_inward * chuck_wall * overlap_factor;
+                            add_dv[o_i].0 -= n_od_x * absorb_dv;
+                            add_dv[o_i].1 -= n_od_y * absorb_dv;
+                            let recoil_dv =
+                                v_cut_inward * (1.0 - def_share) * 0.34 * overlap_factor;
+                            add_dv[d_i].0 += n_od_x * recoil_dv;
+                            add_dv[d_i].1 += n_od_y * recoil_dv;
+                            if def_braced && v_cut_inward > 1.2 {
+                                damp_scale[o_i] =
+                                    damp_scale[o_i].min((1.0 - 0.24 * def_share).clamp(0.68, 0.92));
+                                self.state.players[o_r].burst_energy =
+                                    (self.state.players[o_r].burst_energy - 0.35 * def_share)
+                                        .max(0.0);
+                                heavy_offball_contact = true;
+                            }
+                        }
+                        let def_str = f64::from(d_snap.attributes[AttrIdx::Strength]) / 99.0;
+                        let def_perim =
+                            f64::from(d_snap.attributes[AttrIdx::PerimeterDefense]) / 99.0;
+                        let att_agi = f64::from(o_snap.attributes[AttrIdx::LateralAgility]) / 99.0;
+                        let mu_offball = (0.16 + 0.14 * def_str + 0.12 * def_perim - 0.12 * att_agi)
+                            .clamp(0.10, 0.34)
+                            * overlap_factor;
+                        let rel_vt_o = (orig_v[o_i].0 - orig_v[d_i].0) * tx
+                            + (orig_v[o_i].1 - orig_v[d_i].1) * ty;
+                        add_dv[o_i].0 -= tx * rel_vt_o * mu_offball * def_share;
+                        add_dv[o_i].1 -= ty * rel_vt_o * mu_offball * def_share;
+                        add_dv[d_i].0 += tx * rel_vt_o * mu_offball * (1.0 - def_share);
+                        add_dv[d_i].1 += ty * rel_vt_o * mu_offball * (1.0 - def_share);
+                        if overlap_factor >= 0.55 || v_cut_inward > 1.25 {
+                            heavy_offball_contact = true;
+                        }
+                    } else {
+                        let mu_base = 0.12 * overlap_factor;
+                        let share_a = (lev_b / (lev_a + lev_b).max(1.0e-6)).clamp(0.25, 0.75);
+                        let share_b = 1.0 - share_a;
+                        add_dv[ia].0 -= tx * rel_vt * mu_base * share_a;
+                        add_dv[ia].1 -= ty * rel_vt * mu_base * share_a;
+                        add_dv[ib].0 += tx * rel_vt * mu_base * share_b;
+                        add_dv[ib].1 += ty * rel_vt * mu_base * share_b;
+                        if rel_vn.abs() > 1.4 || overlap_factor >= 0.65 {
+                            heavy_offball_contact = true;
+                        }
+                    }
                 }
 
-                // 接触后的平衡恢复：劣势方恢复更久
-                self.state.players[ra as usize].contact_recovery_ticks = self.state.players
-                    [ra as usize]
-                    .contact_recovery_ticks
-                    .max(rec_a);
-                self.state.players[rb as usize].contact_recovery_ticks = self.state.players
-                    [rb as usize]
-                    .contact_recovery_ticks
-                    .max(rec_b);
+                // 接触后的平衡恢复：仅实质对抗（掩护/突破/背打/卡位或重度无球冲撞）写入恢复帧，避免无球轻擦冻结滑步
+                if tangential_friction_applied
+                    || post_by_a
+                    || post_by_b
+                    || box_by_a
+                    || box_by_b
+                    || heavy_offball_contact
+                {
+                    self.state.players[ra as usize].contact_recovery_ticks = self.state.players
+                        [ra as usize]
+                        .contact_recovery_ticks
+                        .max(rec_a);
+                    self.state.players[rb as usize].contact_recovery_ticks = self.state.players
+                        [rb as usize]
+                        .contact_recovery_ticks
+                        .max(rec_b);
+                }
             }
         }
         for i in 0..actors.len() {
@@ -3206,5 +3297,134 @@ mod wave_b_tests {
         );
         assert_eq!(nav.clamp(fast_int.0, fast_int.1), fast_int);
         assert!(fast_int.1 <= nav.max_y + 1.0e-9);
+    }
+
+    #[test]
+    fn m24_halftime_post_contact_pushes_toward_swapped_q3_basket() {
+        let mut eng = make_engine(2401);
+        eng.state.quarter = 3; // Halftime swapped: Home attacks -x, Away attacks +x
+        eng.state.game_phase = GamePhase::LiveBall;
+        eng.state.possession_side = Some(CommandSide::Home);
+        let hr = usize::from(eng.state.team_states[0].active_lineup_slots[4]);
+        let ar = usize::from(eng.state.team_states[1].active_lineup_slots[4]);
+        let bounds = eng.geom.playable_bounds(0.30);
+        eng.state.players[hr].x_m = -8.0;
+        eng.state.players[hr].y_m = 0.0;
+        eng.state.players[hr].vx_m_s = -1.5;
+        eng.state.players[hr].vy_m_s = 0.0;
+        eng.state.players[hr].action_state = PlayerActionState::PostBackdown;
+        eng.state.players[ar].x_m = -8.55;
+        eng.state.players[ar].y_m = 0.0;
+        eng.state.players[ar].vx_m_s = 0.0;
+        eng.state.players[ar].vy_m_s = 0.0;
+        eng.state.players[ar].action_state = PlayerActionState::DefSlide;
+        eng.state.ball.owner_slot = Some(4);
+        let mut actors = vec![
+            CcdActor {
+                slot: 4,
+                canonical_actor_id: hr as u8,
+                x: -8.0,
+                y: 0.0,
+                vx: -1.5,
+                vy: 0.0,
+                radius: 0.32,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.30,
+                side_half_m: 0.36,
+                inv_mass: 1.0 / 110.0,
+                bounds,
+            },
+            CcdActor {
+                slot: 9,
+                canonical_actor_id: ar as u8,
+                x: -8.55,
+                y: 0.0,
+                vx: 0.0,
+                vy: 0.0,
+                radius: 0.32,
+                facing_x: 1.0,
+                facing_y: 0.0,
+                front_half_m: 0.30,
+                side_half_m: 0.36,
+                inv_mass: 1.0 / 105.0,
+                bounds,
+            },
+        ];
+        let mut actor_by_slot = [usize::MAX; 10];
+        actor_by_slot[4] = 0;
+        actor_by_slot[9] = 1;
+        eng.apply_physical_body_contact_mechanics(&actor_by_slot, &mut actors);
+        assert!(
+            actors[1].vx < -0.1,
+            "Q3 Home post backdown must push defender toward -x rim, got vx={}",
+            actors[1].vx
+        );
+    }
+
+    #[test]
+    fn m24_offball_chuck_slows_cutter_symmetrically_in_liveball_only() {
+        let run_case = |phase: GamePhase, flip: f64| -> (f64, f64) {
+            let mut eng = make_engine(2402);
+            eng.state.game_phase = phase;
+            eng.state.possession_side = Some(CommandSide::Home);
+            eng.teams[1].players[2] = eng.teams[0].players[2].clone();
+            eng.state.ball.owner_slot = Some(0);
+            let ro = usize::from(eng.state.team_states[0].active_lineup_slots[2]);
+            let rd = usize::from(eng.state.team_states[1].active_lineup_slots[2]);
+            eng.state.players[ro].facing_rad = if flip > 0.0 { 0.0 } else { std::f64::consts::PI };
+            eng.state.players[ro].action_state = PlayerActionState::Sprint;
+            eng.state.players[rd].facing_rad = if flip > 0.0 { std::f64::consts::PI } else { 0.0 };
+            eng.state.players[rd].action_state = PlayerActionState::DefSlide;
+            let bounds = eng.geom.playable_bounds(0.30);
+            let mut actors = vec![
+                CcdActor {
+                    slot: 2,
+                    canonical_actor_id: ro as u8,
+                    x: 4.0 * flip,
+                    y: 1.0 * flip,
+                    vx: 4.0 * flip,
+                    vy: 0.0,
+                    radius: 0.30,
+                    facing_x: flip,
+                    facing_y: 0.0,
+                    front_half_m: 0.27,
+                    side_half_m: 0.33,
+                    inv_mass: 1.0 / 95.0,
+                    bounds,
+                },
+                CcdActor {
+                    slot: 7,
+                    canonical_actor_id: rd as u8,
+                    x: 4.55 * flip,
+                    y: 1.0 * flip,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 0.30,
+                    facing_x: -flip,
+                    facing_y: 0.0,
+                    front_half_m: 0.27,
+                    side_half_m: 0.33,
+                    inv_mass: 1.0 / 95.0,
+                    bounds,
+                },
+            ];
+            let mut actor_by_slot = [usize::MAX; 10];
+            actor_by_slot[2] = 0;
+            actor_by_slot[7] = 1;
+            eng.apply_physical_body_contact_mechanics(&actor_by_slot, &mut actors);
+            (actors[0].vx, actors[1].vx)
+        };
+        let (vo_live_p, vd_live_p) = run_case(GamePhase::LiveBall, 1.0);
+        let (vo_live_n, vd_live_n) = run_case(GamePhase::LiveBall, -1.0);
+        let (vo_dead, _) = run_case(GamePhase::InboundSetup, 1.0);
+        assert!(
+            vo_live_p < vo_dead - 0.3,
+            "LiveBall off-ball chuck must slow cutter more than InboundSetup: live={vo_live_p}, dead={vo_dead}"
+        );
+        assert!(
+            (vo_live_p + vo_live_n).abs() < 1.0e-9 && (vd_live_p + vd_live_n).abs() < 1.0e-9,
+            "off-ball chuck must be 180-deg symmetric: +({vo_live_p},{vd_live_p}) vs -({vo_live_n},{vd_live_n})"
+        );
     }
 }

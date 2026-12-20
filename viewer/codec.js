@@ -184,7 +184,7 @@ export function decodeHps1Header(input, { expectEof = true } = {}) {
     throw new DecodeError('InvalidMagic', `expected HPS1, got ${magic}`);
   }
   const format_version = r.readU16();
-  if (format_version !== 1) {
+  if (format_version !== 1 && format_version !== 2) {
     throw new DecodeError('UnsupportedVersion', `unsupported HPS1 version ${format_version}`, {
       version: format_version,
     });
@@ -260,6 +260,40 @@ export function decodeHps1Header(input, { expectEof = true } = {}) {
       'PrivateDictInPublicStream',
       'private tactic/defense dictionaries found in PublicOnly HPS1 header',
     );
+  }
+  if (format_version >= 2) {
+    const p_len = r.readU8();
+    if (p_len > 30) {
+      throw new DecodeError('InvalidFieldValue', `roster_physical_len ${p_len} > 30`, {
+        field: 'Hps1Header.roster_physical_len',
+      });
+    }
+    const byIdx = new Map(roster.map((entry) => [entry.roster_idx, entry]));
+    const seenPhys = new Set();
+    for (let i = 0; i < p_len; i++) {
+      const roster_idx = r.readU8();
+      if (roster_idx >= roster_count || seenPhys.has(roster_idx)) {
+        throw new DecodeError(
+          'InvalidRosterIndex',
+          `roster_idx ${roster_idx} invalid or duplicate (roster_count=${roster_count})`,
+          { idx: roster_idx, roster_count },
+        );
+      }
+      seenPhys.add(roster_idx);
+      const height_cm = r.readU16();
+      const weight_kg = r.readU16() / 10;
+      const torso_depth_m = r.readU16() / 1000;
+      const shoulder_half_m = r.readU16() / 1000;
+      const screen_half_m = r.readU16() / 1000;
+      const entry = byIdx.get(roster_idx);
+      if (entry) {
+        entry.height_cm = height_cm;
+        entry.weight_kg = weight_kg;
+        entry.torso_depth_m = torso_depth_m;
+        entry.shoulder_half_m = shoulder_half_m;
+        entry.screen_half_m = screen_half_m;
+      }
+    }
   }
   if (expectEof) {
     r.ensureEof();

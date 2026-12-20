@@ -149,7 +149,21 @@ impl SimulationEngine {
         out: &mut AffordanceSet,
     ) {
         let own_paint_ds_early = self.state.players[usize::from(roster)].paint_timer_ds;
-        if self.ruleset.clocks.defensive_3sec_enabled && own_paint_ds_early >= 12 {
+        let off_idx_for_3s = if usize::from(roster) < 15 { 1 } else { 0 };
+        let closely_guarding_any = self.state.team_states[off_idx_for_3s]
+            .active_lineup_slots
+            .iter()
+            .any(|&or_idx| {
+                or_idx != ROSTER_IDX_NONE
+                    && libm::hypot(
+                        self.state.players[usize::from(or_idx)].x_m - my_xy[0],
+                        self.state.players[usize::from(or_idx)].y_m - my_xy[1],
+                    ) <= 1.05
+            });
+        if self.ruleset.clocks.defensive_3sec_enabled
+            && !closely_guarding_any
+            && own_paint_ds_early >= 14
+        {
             let tap_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
             out.push(Affordance {
                 kind: IntentKind::StuntRecover,
@@ -541,7 +555,9 @@ impl SimulationEngine {
         let (shade_x, shade_y) = if !handler_gathered && libm::fabs(ctx.my_off_xy[1]) > 2.2 {
             let side = if ctx.my_off_xy[1] >= 0.0 { 1.0 } else { -1.0 };
             let (tx, ty) = (ctx.attack_dir * side * -uy, ctx.attack_dir * side * ux);
-            let shade_mag = if coach.pnr_blitz_bias >= 0.55 || coach.perimeter_pressure >= 0.72 {
+            let shade_mag = if coach.pnr_blitz_bias >= 0.55
+                || (coach.perimeter_pressure >= 0.72 && coach.pnr_drop_bias < 0.52)
+            {
                 // 封中路迫边（Ice）：防守人向中轴切向偏半步
                 -0.26
             } else if coach.pnr_drop_bias >= 0.52 {
@@ -719,19 +735,19 @@ impl SimulationEngine {
         );
         let pass_flight_t = (dist_off_to_ball / 15.5).clamp(0.15, 0.65);
         let closeout_reach = pass_flight_t * 4.2;
-        let base_off_gap = 2.45
-            - f64::from(ctx.shooter_gravity) * 1.50
+        let base_off_gap = 2.12
+            - f64::from(ctx.shooter_gravity) * 1.38
             - f64::from(coach.perimeter_pressure) * 0.22
-            + (dist_off_to_ball * 0.05).min(0.50);
-        let pass_prox = ((8.5 - dist_off_to_ball) / 2.5).clamp(0.0, 1.0);
-        let grav_weight = ((f64::from(ctx.shooter_gravity) - 0.35) / 0.45).clamp(0.0, 1.0);
-        let tight_cap = (0.88 + closeout_reach * (1.0 - f64::from(ctx.shooter_gravity) * 0.72))
-            .clamp(0.88, 1.55);
+            + (dist_off_to_ball * 0.04).min(0.38);
+        let pass_prox = ((10.0 - dist_off_to_ball) / 3.0).clamp(0.0, 1.0);
+        let grav_weight = ((f64::from(ctx.shooter_gravity) - 0.32) / 0.45).clamp(0.0, 1.0);
+        let tight_cap = (0.85 + closeout_reach * (1.0 - f64::from(ctx.shooter_gravity) * 0.75))
+            .clamp(0.85, 1.45);
         let one_pass_blend = pass_prox * grav_weight;
-        let one_pass_cap = 2.85 * (1.0 - one_pass_blend) + tight_cap * one_pass_blend;
+        let one_pass_cap = 2.25 * (1.0 - one_pass_blend) + tight_cap * one_pass_blend;
         let off_gap = base_off_gap
             .min(one_pass_cap)
-            .clamp(0.85, 2.85)
+            .clamp(0.82, 2.25)
             .min(to_rim_len * 0.72);
         // 微微向球-筐方向偏置（帮助视野兼顾人与球）
         let to_ball_x = ctx.handler_xy[0] - ctx.my_off_xy[0];
@@ -750,13 +766,26 @@ impl SimulationEngine {
             raw_sx = raw_sx * (1.0 - nail_pull) + ctx.shell.nail_xy[0] * nail_pull;
             raw_sy = raw_sy * (1.0 - nail_pull) + ctx.shell.nail_xy[1] * nail_pull;
         } else if ctx.shell.role == ShellRole::LowMan && ctx.my_off_xy[0] * ctx.attack_dir > 1.0 {
-            // LowMan 在球位于翼侧/弧顶时提前向中轴“I”位沉降，确保突破破线后 <= 0.4s 物理可达护框
-            let ball_far = ((dist_off_to_ball - 3.8) / 4.2).clamp(0.28, 1.0);
-            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.68).clamp(0.20, 0.92);
-            let sink_pull = (ball_far * grav_relax * 0.72).clamp(0.12, 0.66);
+            // LowMan 仅在持球人实际突破时深度沉降，静态站位保持适度预沉以防底角射手过度放空
+            let ball_far = ((dist_off_to_ball - 3.8) / 4.2).clamp(0.24, 1.0);
+            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.72).clamp(0.16, 0.88);
+            let drive_mult = if ctx.handler_is_driving { 0.66 } else { 0.44 };
+            let sink_pull = (ball_far * grav_relax * drive_mult).clamp(0.10, 0.58);
             let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.05;
             raw_sx = raw_sx * (1.0 - sink_pull) + low_anchor_x * sink_pull;
-            raw_sy *= 1.0 - sink_pull * 0.88;
+            raw_sy *= 1.0 - sink_pull * 0.84;
+        }
+        // 无球主动顶防（Bump the Cutter）：对位进攻人高速空切冲筐时提前半步抢占切入线给予身体对抗
+        let off_b_cut = &belief.actors[ctx.my_off_slot];
+        if off_b_cut.active {
+            let cut_v_rim = off_b_cut.vel_xy[0] * ux + off_b_cut.vel_xy[1] * uy;
+            let d_me_to_off = libm::hypot(ctx.my_off_xy[0] - ctx.my_xy[0], ctx.my_off_xy[1] - ctx.my_xy[1]);
+            if cut_v_rim > 1.8 && d_me_to_off < 2.4 && to_rim_len > 2.0 {
+                let bump_x = ctx.my_off_xy[0] + off_b_cut.vel_xy[0] * 0.16;
+                let bump_y = ctx.my_off_xy[1] + off_b_cut.vel_xy[1] * 0.16;
+                raw_sx = raw_sx * 0.35 + bump_x * 0.65;
+                raw_sy = raw_sy * 0.35 + bump_y * 0.65;
+            }
         }
         // M11 防守壳层最小间距不变量：非夹击/非换防态时，若无球选位与己方协防队友落点 < 1.85m 则做温和排斥拉开
         let mut sep_x = 0.0_f64;

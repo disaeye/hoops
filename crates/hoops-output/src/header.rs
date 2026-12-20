@@ -5,7 +5,8 @@ use hoops_core::{
 use serde::{Deserialize, Serialize};
 
 pub const HPS1_MAGIC: [u8; 4] = *b"HPS1";
-pub const HPS1_VERSION: u16 = 1;
+pub const HPS1_VERSION_V1: u16 = 1;
+pub const HPS1_VERSION: u16 = 2;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +36,16 @@ pub struct Hps1RosterEntry {
     pub display_name: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hps1RosterPhysical {
+    pub roster_idx: u8,
+    pub height_cm: u16,
+    pub weight_kg_x10: u16,
+    pub torso_depth_mm: u16,
+    pub shoulder_half_mm: u16,
+    pub screen_half_mm: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hps1Header {
     pub format_version: u16,
@@ -49,31 +60,41 @@ pub struct Hps1Header {
     pub roster: Vec<Hps1RosterEntry>,
     pub play_dict: Vec<(u16, String)>,
     pub def_dict: Vec<(u16, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roster_physical: Vec<Hps1RosterPhysical>,
 }
 
 impl Hps1Header {
     pub fn from_init_spec(spec: &MatchInitSpecV2, visibility: StreamVisibility) -> Self {
         let mut roster = Vec::with_capacity(30);
+        let mut roster_physical = Vec::with_capacity(30);
+        let to_phys = |roster_idx: u8, phys: &hoops_core::PhysicalProfile| Hps1RosterPhysical {
+            roster_idx,
+            height_cm: phys.height_cm.round().clamp(140.0, 260.0) as u16,
+            weight_kg_x10: (phys.weight_kg * 10.0).round().clamp(450.0, 2200.0) as u16,
+            torso_depth_mm: (phys.torso_depth_half_m() * 1000.0).round().clamp(180.0, 450.0) as u16,
+            shoulder_half_mm: (phys.shoulder_half_width_m() * 1000.0).round().clamp(200.0, 550.0) as u16,
+            screen_half_mm: (phys.screen_half_width_m() * 1000.0).round().clamp(250.0, 650.0) as u16,
+        };
         for (rank, p) in spec.home_team.players.iter().enumerate().take(15) {
+            let r_idx = rank as u8;
             roster.push(Hps1RosterEntry {
-                roster_idx: rank as u8,
+                roster_idx: r_idx,
                 jersey_number_code: p.jersey_number_code,
                 player_id: p.player_id.clone(),
                 display_name: p.display_name.clone(),
             });
+            roster_physical.push(to_phys(r_idx, &p.physical));
         }
-        // Pad home to 15 slots if fewer? Or keep packed <=30 with explicit roster_idx 0..15 / 15..30!
-        // Use canonical fixed 30 entries (with roster_idx = 0..30) or actual players?
-        // Using exact 30 entries keeps roster_idx == vec index directly! Wait: let's store actual active players sorted by roster_idx, and allow indexing by roster_idx.
-        // Better: pad inactive slots with empty sentinel? No, validate_id_string forbids empty! Store actual active players (rank + team*15), and let header.roster store (0..Nhome, 15..15+Naway) OR store only active! Notice PublicFrameV1 has `roster_count: u8 = 30`, so player indices 15..27 are < 30!
-        // Let's keep `roster_count = 30` when both teams fit 0..30, and for `roster` store present entries sorted by `roster_idx`.
         for (rank, p) in spec.away_team.players.iter().enumerate().take(15) {
+            let r_idx = (15 + rank) as u8;
             roster.push(Hps1RosterEntry {
-                roster_idx: (15 + rank) as u8,
+                roster_idx: r_idx,
                 jersey_number_code: p.jersey_number_code,
                 player_id: p.player_id.clone(),
                 display_name: p.display_name.clone(),
             });
+            roster_physical.push(to_phys(r_idx, &p.physical));
         }
 
         let (play_dict, def_dict) = match visibility {
@@ -110,6 +131,7 @@ impl Hps1Header {
             roster,
             play_dict,
             def_dict,
+            roster_physical,
         }
     }
 
@@ -150,6 +172,17 @@ impl CanonicalLeBytes for Hps1Header {
         }
         self.play_dict.write_canonical_le(out);
         self.def_dict.write_canonical_le(out);
+        if self.format_version >= HPS1_VERSION {
+            (self.roster_physical.len() as u8).write_canonical_le(out);
+            for rp in &self.roster_physical {
+                rp.roster_idx.write_canonical_le(out);
+                rp.height_cm.write_canonical_le(out);
+                rp.weight_kg_x10.write_canonical_le(out);
+                rp.torso_depth_mm.write_canonical_le(out);
+                rp.shoulder_half_mm.write_canonical_le(out);
+                rp.screen_half_mm.write_canonical_le(out);
+            }
+        }
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
@@ -158,7 +191,7 @@ impl CanonicalLeBytes for Hps1Header {
             return Err(DecodeError::InvalidMagic);
         }
         let format_version = u16::read_canonical_le(reader)?;
-        if format_version != HPS1_VERSION {
+        if format_version != HPS1_VERSION_V1 && format_version != HPS1_VERSION {
             return Err(DecodeError::UnsupportedVersion {
                 version: format_version,
             });
@@ -226,6 +259,43 @@ impl CanonicalLeBytes for Hps1Header {
             return Err(DecodeError::PrivateDictInPublicStream);
         }
 
+        let mut roster_physical = Vec::new();
+        if format_version >= HPS1_VERSION {
+            let p_len = reader.read_u8()? as usize;
+            if p_len > 30 {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "Hps1Header.roster_physical_len",
+                });
+            }
+            roster_physical.reserve(p_len);
+            let mut seen_phys = 0u32;
+            for _ in 0..p_len {
+                let roster_idx = reader.read_u8()?;
+                if roster_idx >= roster_count || (roster_idx < 32 && (seen_phys & (1u32 << roster_idx)) != 0) {
+                    return Err(DecodeError::InvalidRosterIndex {
+                        idx: roster_idx,
+                        roster_count,
+                    });
+                }
+                if roster_idx < 32 {
+                    seen_phys |= 1u32 << roster_idx;
+                }
+                let height_cm = u16::read_canonical_le(reader)?;
+                let weight_kg_x10 = u16::read_canonical_le(reader)?;
+                let torso_depth_mm = u16::read_canonical_le(reader)?;
+                let shoulder_half_mm = u16::read_canonical_le(reader)?;
+                let screen_half_mm = u16::read_canonical_le(reader)?;
+                roster_physical.push(Hps1RosterPhysical {
+                    roster_idx,
+                    height_cm,
+                    weight_kg_x10,
+                    torso_depth_mm,
+                    shoulder_half_mm,
+                    screen_half_mm,
+                });
+            }
+        }
+
         Ok(Self {
             format_version,
             stream_visibility,
@@ -239,6 +309,73 @@ impl CanonicalLeBytes for Hps1Header {
             roster,
             play_dict,
             def_dict,
+            roster_physical,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hps1_v2_roundtrips_roster_physical_and_decodes_v1_backwards_compat() {
+        let mut h = Hps1Header {
+            format_version: HPS1_VERSION,
+            stream_visibility: StreamVisibility::PublicOnly,
+            roster_count: 30,
+            frame_size_bytes: 124,
+            debug_frame_size_bytes: 0,
+            court_length_mm: 28651,
+            court_width_mm: 15240,
+            home_team_id: "home".to_string(),
+            away_team_id: "away".to_string(),
+            roster: vec![
+                Hps1RosterEntry {
+                    roster_idx: 0,
+                    jersey_number_code: 4,
+                    player_id: "p0".to_string(),
+                    display_name: "Guard".to_string(),
+                },
+                Hps1RosterEntry {
+                    roster_idx: 15,
+                    jersey_number_code: 15,
+                    player_id: "p15".to_string(),
+                    display_name: "Center".to_string(),
+                },
+            ],
+            play_dict: vec![],
+            def_dict: vec![],
+            roster_physical: vec![
+                Hps1RosterPhysical {
+                    roster_idx: 0,
+                    height_cm: 188,
+                    weight_kg_x10: 860,
+                    torso_depth_mm: 248,
+                    shoulder_half_mm: 295,
+                    screen_half_mm: 375,
+                },
+                Hps1RosterPhysical {
+                    roster_idx: 15,
+                    height_cm: 213,
+                    weight_kg_x10: 1250,
+                    torso_depth_mm: 308,
+                    shoulder_half_mm: 405,
+                    screen_half_mm: 480,
+                },
+            ],
+        };
+        let encoded_v2 = h.to_bytes();
+        let decoded_v2 = Hps1Header::from_bytes(&encoded_v2).unwrap();
+        assert_eq!(decoded_v2, h);
+
+        // Simulate a v1 header payload (no trailing roster_physical section)
+        h.format_version = HPS1_VERSION_V1;
+        h.roster_physical.clear();
+        let encoded_v1 = h.to_bytes();
+        let decoded_v1 = Hps1Header::from_bytes(&encoded_v1).unwrap();
+        assert_eq!(decoded_v1.format_version, HPS1_VERSION_V1);
+        assert!(decoded_v1.roster_physical.is_empty());
+        assert_eq!(decoded_v1.roster.len(), 2);
     }
 }

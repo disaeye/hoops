@@ -210,6 +210,19 @@ impl SimulationEngine {
             return (plan, false);
         }
         let off_idx = 1 - def_idx;
+        let closely_guarding_any = self.state.team_states[off_idx]
+            .active_lineup_slots
+            .iter()
+            .any(|&or_idx| {
+                or_idx != ROSTER_IDX_NONE
+                    && libm::hypot(
+                        self.state.players[usize::from(or_idx)].x_m - p.x_m,
+                        self.state.players[usize::from(or_idx)].y_m - p.y_m,
+                    ) <= 1.05
+            });
+        if closely_guarding_any {
+            return (plan, false);
+        }
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let (ex, ey) =
@@ -241,34 +254,71 @@ impl SimulationEngine {
             off_active,
         } = ctx;
         let mut active_ball_screen: Option<(usize, usize)> = None;
-        let offball_screens_buf = [OffBallScreen {
+        let mut offball_screens_buf = [OffBallScreen {
             screener_pos: 0,
             cutter_pos: 0,
             screener_xy: (0.0, 0.0),
         }; MAX_CONCURRENT_OFFBALL_SCREENS];
-        if in_frontcourt
-            && handler_perim_ok
-            && self.screen_has_live_handler(off_idx, handler_pos_idx)
-        {
+        let mut offball_screen_count = 0usize;
+        let has_live_handler =
+            handler_perim_ok && self.screen_has_live_handler(off_idx, handler_pos_idx);
+        let handler_slot_opt = handler_pos_opt.map(|hp| (off_idx * 5 + hp) as u8);
+        let handler_xy_opt = handler_pos_opt.and_then(|hp| {
+            let hr = self.state.team_states[off_idx].active_lineup_slots[hp];
+            (hr != ROSTER_IDX_NONE).then(|| {
+                let p = &self.state.players[usize::from(hr)];
+                (p.x_m, p.y_m)
+            })
+        });
+        if in_frontcourt {
             for (pos, &active) in off_active.iter().enumerate() {
                 if !active || handler_pos_opt == Some(pos) {
                     continue;
                 }
                 let slot = off_idx * 5 + pos;
                 let h = &self.player_harnesses[slot];
-                if h.motor.holding_screen
-                    || h.motor.action_override == Some(PlayerActionState::SetScreen)
-                    || h.motor.avoidance_exempt
+                let is_screen_intent =
+                    h.intent.kind == crate::engine::l3_cognition::harness::IntentKind::SetScreen;
+                let is_screening_motor = h.motor.holding_screen
+                    || h.motor.action_override == Some(PlayerActionState::SetScreen);
+                if !is_screen_intent && !is_screening_motor {
+                    continue;
+                }
+                let sr = self.state.team_states[off_idx].active_lineup_slots[pos];
+                if sr == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let sp = &self.state.players[usize::from(sr)];
+                let tgt_slot = h.intent.target_slot;
+                let targets_handler = handler_slot_opt.is_some_and(|hs| tgt_slot == hs);
+                let near_handler = handler_xy_opt
+                    .is_some_and(|(hx, hy)| libm::hypot(sp.x_m - hx, sp.y_m - hy) <= 3.6);
+                let targets_offball = usize::from(tgt_slot) < 10
+                    && usize::from(tgt_slot) / 5 == off_idx
+                    && usize::from(tgt_slot) % 5 != pos
+                    && !targets_handler;
+                if has_live_handler
+                    && active_ball_screen.is_none()
+                    && (targets_handler || (!targets_offball && near_handler))
                 {
                     active_ball_screen = Some((pos, handler_pos_idx));
-                    break;
+                } else if targets_offball && offball_screen_count < MAX_CONCURRENT_OFFBALL_SCREENS {
+                    let cutter_pos = usize::from(tgt_slot) % 5;
+                    if off_active[cutter_pos] {
+                        offball_screens_buf[offball_screen_count] = OffBallScreen {
+                            screener_pos: pos,
+                            cutter_pos,
+                            screener_xy: (sp.x_m, sp.y_m),
+                        };
+                        offball_screen_count += 1;
+                    }
                 }
             }
         }
         ResolvedScreens {
             active_ball_screen,
             offball_screens_buf,
-            offball_screen_count: 0,
+            offball_screen_count,
             nearby_screen: active_ball_screen,
         }
     }
@@ -573,6 +623,7 @@ impl SimulationEngine {
                             self.ruleset.clocks.defensive_3sec_enabled && p.paint_timer_ds >= 23u16;
                         if lane_exit_override
                             || urgent_lane_exit
+                            || eff_sprint_flag
                             || desired_action == Some(PlayerActionState::NavScreen)
                             || !p.help_target_valid
                         {
@@ -596,13 +647,14 @@ impl SimulationEngine {
                                     as u8;
                                 p.help_reaction_timer_ds = d_ticks;
                             }
-                            if p.help_reaction_timer_ds > 1 {
+                            if p.help_reaction_timer_ds > 0 {
                                 p.help_reaction_timer_ds -= 1;
-                                eff_tx = p.help_committed_xy[0];
-                                eff_ty = p.help_committed_xy[1];
-                            } else {
-                                p.help_reaction_timer_ds = 0;
-                                p.help_committed_xy = [base_tx, base_ty];
+                                if p.help_reaction_timer_ds > 0 {
+                                    eff_tx = p.help_committed_xy[0];
+                                    eff_ty = p.help_committed_xy[1];
+                                } else {
+                                    p.help_committed_xy = [base_tx, base_ty];
+                                }
                             }
                         } else {
                             p.help_committed_xy = [base_tx, base_ty];
@@ -1179,8 +1231,6 @@ impl SimulationEngine {
                         } else {
                             PlayerActionState::Idle
                         }
-                    } else if is_on_ball_def_slot && dist > 1.35 && cur_spd > 2.2 {
-                        PlayerActionState::Closeout
                     } else if (eff_sprint_flag && cur_spd > max_spd * 0.72)
                         || cur_spd > max_spd * 0.80
                     {

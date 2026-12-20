@@ -97,6 +97,8 @@ impl SimulationEngine {
             }
         }
 
+        self.assign_team_matchups_for_defense(team_idx);
+        self.assign_team_matchups_for_defense(1 - team_idx);
         self.refresh_coach_intents();
         self.push_event(GameRecordEventPayload::SubstitutionApplied {
             team_side: team_idx as u8,

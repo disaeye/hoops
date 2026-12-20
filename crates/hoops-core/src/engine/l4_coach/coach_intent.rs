@@ -1077,12 +1077,12 @@ impl SimulationEngine {
         let gameplan = self.defenses.get(&plan.gameplan_id());
         let (pnr_drop_bias, pnr_switch_bias, pnr_blitz_bias) =
             match self.audit_defensive_coverage(team_idx) {
-                PnrCoverageKind::Switch => (0.15_f32, 0.80_f32, 0.15_f32),
+                PnrCoverageKind::Switch => (0.12_f32, 0.76_f32, 0.12_f32),
                 PnrCoverageKind::Blitz | PnrCoverageKind::HighShowAndRecover => {
-                    (0.15_f32, 0.20_f32, 0.78_f32)
+                    (0.12_f32, 0.18_f32, 0.70_f32)
                 }
-                PnrCoverageKind::Ice => (0.65_f32, 0.20_f32, 0.25_f32),
-                PnrCoverageKind::Drop => (0.75_f32, 0.20_f32, 0.15_f32),
+                PnrCoverageKind::Ice => (0.58_f32, 0.18_f32, 0.24_f32),
+                PnrCoverageKind::Drop => (0.72_f32, 0.18_f32, 0.10_f32),
             };
         let (rim_protect_priority, perimeter_pressure, help_aggressiveness) = if let Some(gp) =
             gameplan

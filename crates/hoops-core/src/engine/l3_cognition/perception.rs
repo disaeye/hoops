@@ -86,7 +86,14 @@ pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize)
         && usize::from(h.intent.target_slot) / 5 == team_idx
         && engine.state.ball.owner_slot != Some(h.intent.target_slot)
     {
-        return (PublicCue::OffBallScreen as u8, h.intent.target_slot);
+        let d_to_scr_tgt =
+            libm::hypot(p.x_m - h.intent.target_xy[0], p.y_m - h.intent.target_xy[1]);
+        if h.motor.holding_screen
+            || p.action_state == PlayerActionState::SetScreen
+            || d_to_scr_tgt <= 2.4
+        {
+            return (PublicCue::OffBallScreen as u8, h.intent.target_slot);
+        }
     }
 
     if h.intent.kind == IntentKind::Cut {

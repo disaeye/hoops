@@ -402,7 +402,7 @@ impl SimulationEngine {
             0.0
         };
         let shoot_risk = eval.p_blk_tov * 1.15
-            + contest * if is_rim_finish { 0.14 } else { 0.24 }
+            + contest * if is_rim_finish { 0.06 } else { 0.10 }
             + wall_contested_shoot_cost
             + closeout_shoot_pen
             + clock_option_cost

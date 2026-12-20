@@ -707,30 +707,27 @@ impl SimulationEngine {
                 && (switched_def_mask & (1u8 << pos_idx)) == 0
             {
                 let target_off_pos = usize::from(h.intent.target_slot) % 5;
-                let swap_info = {
-                    let matchups = self.state.defense_plans[team_idx].matchups_mut();
-                    if matchups[pos_idx] as usize != target_off_pos {
-                        matchups
-                            .iter()
-                            .position(|&m| usize::from(m) == target_off_pos)
-                            .and_then(|other_def| {
-                                if (switched_def_mask & (1u8 << other_def)) != 0 {
-                                    None
-                                } else {
-                                    matchups.swap(pos_idx, other_def);
-                                    Some((other_def, usize::from(matchups[other_def])))
-                                }
-                            })
-                    } else {
-                        None
-                    }
-                };
+                let def_lineup = self.state.team_states[team_idx].active_lineup_slots;
+                let off_lineup = self.state.team_states[off_idx].active_lineup_slots;
+                let swap_info = self.state.defense_plans[team_idx].try_switch_matchup(
+                    pos_idx,
+                    target_off_pos,
+                    switched_def_mask,
+                    def_lineup,
+                    off_lineup,
+                );
                 if let Some((other_def, other_new_off_pos)) = swap_info {
                     switched_def_mask |= (1u8 << pos_idx) | (1u8 << other_def);
                     let other_slot = team_idx * 5 + other_def;
                     let other_new_off_slot = (off_idx * 5 + other_new_off_pos) as u8;
                     let other_h = &mut self.player_harnesses[other_slot];
                     other_h.next_decision_tick = self.state.sim_tick;
+                    other_h.intent.kind = if self.state.ball.owner_slot == Some(other_new_off_slot)
+                    {
+                        IntentKind::GuardBall
+                    } else {
+                        IntentKind::DenyPass
+                    };
                     other_h.intent.commit_ticks = 0;
                     other_h.intent.target_slot = other_new_off_slot;
                     other_h.intent.arrived_signaled = false;

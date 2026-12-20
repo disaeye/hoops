@@ -584,6 +584,9 @@ impl PlayerHarness {
         self.next_decision_tick = current_tick;
         self.last_possession_id = possession_id;
         self.lane_was_open = true;
+        self.prev_shell_role = 0xFF;
+        self.drive_stall_ticks = 0;
+        self.last_screen_end_tick = 0;
     }
 }
 

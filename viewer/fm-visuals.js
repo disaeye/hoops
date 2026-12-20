@@ -335,7 +335,9 @@ export function drawCourtRhythm(ctx, court, baseFrame, history, effects, toPx, s
  * - Optional analytical action indicators ONLY when showTactical is true
  */
 export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical = false) {
-  const { px, py, drawY, rad, drawRad, ang } = geom;
+  const { px, py, drawY, rad, drawRad, frontHalfPx, sideHalfPx, ang } = geom;
+  const shFront = Number.isFinite(frontHalfPx) ? frontHalfPx : drawRad * 0.78;
+  const shSide = Number.isFinite(sideHalfPx) ? sideHalfPx : drawRad * 1.18;
   const {
     isHome, jersey, hasBall, isScreening, isAirborne, isFinishing,
     inContact, contactAngle, landed, lift, alpha, action, speedMps = 0, vx = 0, vy = 0, tick,
@@ -492,11 +494,11 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
     ctx.stroke();
   }
 
-  // Oriented athletic shoulders (dark subtle contour avoids double-white-ring clutter in traffic)
+  // Oriented athletic shoulders (1:1 physical torso depth × shoulder width, action-modulated)
   if (!isFallen) {
     ctx.fillStyle = shoulderFill;
     ctx.beginPath();
-    ctx.ellipse(-drawRad * 0.08, 0, drawRad * 0.74, drawRad * 1.18, 0, 0, Math.PI * 2);
+    ctx.ellipse(-shFront * 0.06, 0, shFront, shSide, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = 'rgba(11, 14, 20, 0.56)';
     ctx.lineWidth = 1.25 * dpr;

@@ -360,7 +360,6 @@ export class CourtRenderer {
       const { slot: s, p, xm, ym, ang, vx, vy, speedMps, cutIntensity } = item;
       const isHome = p.roster_idx < 15;
       const [px, py] = toPx(xm, ym);
-      const rad = Math.max(0.41 * scale, (compact ? 6.5 : 8.5) * dpr);
       const hasBall = baseFrame.ball_owner_slot === s;
       const isScreening = p.visible_action === 6 || (p.public_flags & 0x02) !== 0;
       const isAirborne = (p.public_flags & 0x04) !== 0;
@@ -369,8 +368,33 @@ export class CourtRenderer {
       const prevPlayer = samePhase ? prevFrame.players[s] : null;
       const lift = playerLift(p, prevPlayer, t, reduced);
       const drawY = py - lift * dpr;
-      const drawRad = isAirborne ? rad * (isFinishing ? 1.15 : 1.09) : rad;
       const info = this.rosterMap.get(p.roster_idx);
+      const baseDepthM = info?.torso_depth_m ?? 0.270;
+      const baseShoulderM = info?.shoulder_half_m ?? 0.330;
+      const screenHalfM = info?.screen_half_m ?? 0.415;
+      let frontM = baseDepthM;
+      let sideM = baseShoulderM;
+      if (isAirborne) {
+        sideM = baseShoulderM * 0.94;
+      } else if (isScreening) {
+        sideM = screenHalfM;
+      } else if (p.visible_action === 16) {
+        frontM = baseDepthM + 0.015;
+        sideM = screenHalfM;
+      } else if (p.visible_action === 5) {
+        frontM = baseDepthM + 0.02;
+        sideM = Math.min(screenHalfM, baseShoulderM + 0.035);
+      } else if (p.visible_action === 7) {
+        frontM = baseDepthM * 0.90;
+        sideM = Math.max(baseDepthM, baseShoulderM * 0.84);
+      } else if (p.visible_action === 3) {
+        sideM = Math.max(baseDepthM, baseShoulderM * 0.90);
+      }
+      const airScale = isAirborne ? (isFinishing ? 1.13 : 1.08) : 1.0;
+      const frontHalfPx = Math.max(frontM * scale, (compact ? 4.8 : 6.2) * dpr) * airScale;
+      const sideHalfPx = Math.max(sideM * scale, (compact ? 5.8 : 7.6) * dpr) * airScale;
+      const rad = Math.max(baseDepthM * scale, (compact ? 4.8 : 6.2) * dpr);
+      const drawRad = rad * airScale;
       const jersey = info?.jersey_number_code === 100 ? '00' : (info?.jersey_number_code ?? p.roster_idx);
       const landed = !isAirborne && prevPlayer?.roster_idx === p.roster_idx && (prevPlayer.public_flags & 4);
 
@@ -396,7 +420,7 @@ export class CourtRenderer {
         }
       }
 
-      const geom = { px, py, drawY, rad, drawRad, ang, isAirborne };
+      const geom = { px, py, drawY, rad, drawRad, frontHalfPx, sideHalfPx, ang, isAirborne };
       playerGeomBySlot[s] = geom;
       playerCircles.push({ x: px, y: drawY, r: drawRad });
       currentPlayerGeom.push({

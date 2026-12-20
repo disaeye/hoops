@@ -219,8 +219,9 @@ pub fn classify_defensive_shell(
         let rim_vy = rim_xy.1 - d_xy[1];
         let rim_dist = libm::hypot(rim_vx, rim_vy);
         let closing_rim_v = (ds.vel_xy[0] * rim_vx + ds.vel_xy[1] * rim_vy) / rim_dist.max(0.2);
-        let hyst_low_bonus = if closing_rim_v > 0.8 {
-            -0.22
+        // 纯公开运动学/位置滞回：已向篮筐沉降或已驻守油漆区低位协防区者获得稳定加权（5 人共识，杜绝双 LowMan 分裂）
+        let hyst_low_bonus = if closing_rim_v > 0.8 || (rim_dist < 4.4 && (off_weak[d_pos] || d < 3.5)) {
+            -0.25
         } else {
             0.0
         };
@@ -243,14 +244,14 @@ pub fn classify_defensive_shell(
     let mut low_man_collapsed = false;
     let mut vacated_low_man_off_xy = None;
     if let Some(lm_pos) = low_man_pos {
-        if lm_pos != pos_idx {
-            let lm_slot = def_idx * 5 + lm_pos;
-            let lm_xy = belief.actors[lm_slot].pos_xy;
-            let lm_d_rim = libm::hypot(rim_xy.0 - lm_xy[0], rim_xy.1 - lm_xy[1]);
-            let lm_off_xy = off_xy_by_def[lm_pos];
-            let lm_off_gap = libm::hypot(lm_xy[0] - lm_off_xy[0], lm_xy[1] - lm_off_xy[1]);
-            if lm_d_rim < 3.65 && lm_off_gap > 2.0 {
-                low_man_collapsed = true;
+        let lm_slot = def_idx * 5 + lm_pos;
+        let lm_xy = belief.actors[lm_slot].pos_xy;
+        let lm_d_rim = libm::hypot(rim_xy.0 - lm_xy[0], rim_xy.1 - lm_xy[1]);
+        let lm_off_xy = off_xy_by_def[lm_pos];
+        let lm_off_gap = libm::hypot(lm_xy[0] - lm_off_xy[0], lm_xy[1] - lm_off_xy[1]);
+        if lm_d_rim < 3.65 && lm_off_gap > 2.0 {
+            low_man_collapsed = true;
+            if lm_pos != pos_idx {
                 vacated_low_man_off_xy = Some(lm_off_xy);
             }
         }
@@ -294,8 +295,8 @@ pub fn classify_defensive_shell(
         let nail_vy = nail_xy[1] - d_xy[1];
         let nail_dist = libm::hypot(nail_vx, nail_vy);
         let closing_nail_v = (ds.vel_xy[0] * nail_vx + ds.vel_xy[1] * nail_vy) / nail_dist.max(0.2);
-        let hyst_nail_bonus = if closing_nail_v > 0.8 {
-            -0.20
+        let hyst_nail_bonus = if closing_nail_v > 0.8 || nail_dist < 2.8 {
+            -0.22
         } else {
             0.0
         };
@@ -340,7 +341,11 @@ pub fn classify_defensive_shell(
             let d_slot = def_idx * 5 + d_pos;
             let d_xy = belief.actors[d_slot].pos_xy;
             let dist_to_lm_off = libm::hypot(d_xy[0] - lm_off_xy[0], d_xy[1] - lm_off_xy[1]);
-            if (off_weak[d_pos] || ball_centered) && dist_to_lm_off < 6.2 {
+            let my_o_three = off_three_attrs[usize::from(matchups[d_pos]).min(4)];
+            // 若该弱侧轮转队友正在锁防精英射手且距离较远，不视其为免费 X-Out 轮转就位
+            if (off_weak[d_pos] || ball_centered)
+                && dist_to_lm_off < if my_o_three >= 0.82 { 4.6 } else { 5.8 }
+            {
                 weak_side_xout_ready = true;
                 break;
             }
@@ -634,5 +639,52 @@ mod tests {
         assert!(d3.handler_beat_primary, "primary defender behind handler must flag handler_beat_primary");
         assert_eq!(d3.role, ShellRole::LowMan, "rim-closing weak-side defender must elect LowMan");
         assert_ne!(d4.role, ShellRole::LowMan, "peer defender must agree on single LowMan (100% consensus)");
+    }
+
+    #[test]
+    fn m24_low_man_collapsed_visible_to_self_and_sniper_xout_tightened() {
+        let geom = CourtGeometry::from_rules(&RuleSet::nba_default().court);
+        let home_rim = geom.rim_xy(1.0);
+        let mut b = WorldBelief::default();
+        let off_pts = [
+            [7.5, 2.2],   // handler driving
+            [11.0, 6.2],  // strong corner
+            [6.5, -2.5],  // weak wing
+            [12.0, -6.2], // weak corner sniper
+            [9.2, 5.2],   // strong wing
+        ];
+        // LowMan (slot 8) collapsed near rim; XOut defender (slot 7) at 5.2m from rim
+        let def_pts = [
+            [6.4, 2.1],   // primary beat
+            [10.8, 5.2],
+            [8.2, -3.5],  // slot 7: 5.2m from rim, guarding sniper
+            [11.6, -0.9], // slot 8: LowMan collapsed right by rim (closest weak-side)
+            [9.8, 3.2],   // slot 9: strong-side helper
+        ];
+        for i in 0..5 {
+            b.actors[i].active = true;
+            b.actors[i].pos_xy = off_pts[i];
+            b.actors[5 + i].active = true;
+            b.actors[5 + i].pos_xy = def_pts[i];
+        }
+        let matchups = [0u8, 1, 2, 3, 4];
+        let off_threes_sniper = [0.75, 0.75, 0.90, 0.55, 0.85];
+        let low_man_self = classify_defensive_shell(
+            &b, &geom, 8, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &off_threes_sniper, [7.5, 2.2], true, 0, true, false, None,
+        );
+        assert_eq!(low_man_self.role, ShellRole::LowMan);
+        assert!(
+            low_man_self.low_man_collapsed,
+            "LowMan itself must observe low_man_collapsed=true when collapsed near rim"
+        );
+        let xout_sniper = classify_defensive_shell(
+            &b, &geom, 7, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &off_threes_sniper, [7.5, 2.2], true, 0, true, false, None,
+        );
+        assert!(
+            !xout_sniper.weak_side_xout_ready,
+            "defender guarding >=0.82 sniper at >4.6m must not trigger weak_side_xout_ready"
+        );
     }
 }

@@ -169,10 +169,12 @@ impl SimulationEngine {
                 + self.teams[def_idx].players[usize::from(roster) % 15]
                     .physical
                     .collision_radius_m();
-            // 投篮人主动跳向防守人（水平速度指向防守人）时属进攻方责任，不判侵犯
-            let toward = (defender.x_m - shooter.x_m) * shooter.vx_m_s
-                + (defender.y_m - shooter.y_m) * shooter.vy_m_s;
-            let shooter_jumping_into = speed_sq > 0.25 && toward / libm::sqrt(speed_sq) > 0.0;
+            // 投篮人明显主动跳向防守人时属进攻方责任，不判侵犯
+            let sep_d = libm::hypot(defender.x_m - shooter.x_m, defender.y_m - shooter.y_m).max(0.05);
+            let toward = ((defender.x_m - shooter.x_m) * shooter.vx_m_s
+                + (defender.y_m - shooter.y_m) * shooter.vy_m_s)
+                / sep_d;
+            let shooter_jumping_into = speed_sq > 0.36 && toward / libm::sqrt(speed_sq) > 0.35;
             if crate::physics::projectile::landing_zone_intrusion(
                 landing,
                 [defender.x_m, defender.y_m],
@@ -212,11 +214,19 @@ impl SimulationEngine {
         self.state.oob_is_endline = false;
         let rid = self.state.next_ruling_id;
         self.state.next_ruling_id += 1;
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let is_three = self.geom.is_three_pointer(ox, oy, attack_dir);
         let call = RuleCallSnapshot {
-            rule_code: RuleCode::FOUL_BLOCKING,
+            rule_code: RuleCode::FOUL_SHOOTING,
             offending_side: def_side,
             offender_roster_idx: offender_r,
             victim_roster_idx: Some(shooter_r),
+            points_if_made: if is_three { 3 } else { 2 },
+            ft_count: if is_three { 3 } else { 2 },
+            is_shooting_foul: true,
+            in_shooting_motion_before_whistle: true,
+            foul_occurred_after_shooting_motion_started: true,
+            whistle_after_shooting_motion_started: true,
             ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
             interruption_spot: InboundSpot::NearestToInterruption,
             stoppage_sideline_side: CourtSideLine::from_y_m(oy),

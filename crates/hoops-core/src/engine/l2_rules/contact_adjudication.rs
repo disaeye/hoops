@@ -158,6 +158,9 @@ impl SimulationEngine {
                 continue;
             }
             let d_rank = (dr as usize).saturating_sub(def_idx * 15);
+            if sorted_len >= MAX_CONTACT_PAIRS_PER_TICK {
+                break;
+            }
             let d_cid = canonical_actor_id(self.canonical_team_ids[def_idx], d_rank);
             sorted[sorted_len] = (off_s, def_s, d_cid);
             sorted_len += 1;
@@ -644,6 +647,132 @@ impl SimulationEngine {
                         };
                         self.open_pending_ruling(rid, self.state.sim_tick, call, false);
                         return Ok(true);
+                    }
+                }
+            } else if owner_slot_opt.is_some()
+                && owner_slot_opt != Some(off_s as u8)
+                && self.state.ball.shot_ctx.is_none()
+                && op.action_state != PlayerActionState::SetScreen
+                && op.action_state != PlayerActionState::BoxOut
+                && dp.action_state != PlayerActionState::BoxOut
+                && op.z_m <= 0.02
+                && dp.z_m <= 0.02
+                && self.state.game_phase == GamePhase::LiveBall
+            {
+                // 3. Off-ball contact adjudication: illegal chucking/holding (defense) vs push-off (offense)
+                let rel_spd = libm::hypot(op.vx_m_s - dp.vx_m_s, op.vy_m_s - dp.vy_m_s);
+                let sustained_offball = self.state.slot_contact_timer_ds[off_s] >= 3
+                    && self.state.slot_contact_timer_ds[def_s] >= 3;
+                if rel_spd > 2.35 || (sustained_offball && rel_spd > 1.35) {
+                    let has_lgp = dp
+                        .lgp_established_tick
+                        .is_some_and(|t| self.state.sim_tick.saturating_sub(t) >= 2);
+                    let dx = dp.x_m - op.x_m;
+                    let dy = dp.y_m - op.y_m;
+                    let d_len = libm::hypot(dx, dy).max(0.05);
+                    let closing_v = ((op.vx_m_s - dp.vx_m_s) * dx + (op.vy_m_s - dp.vy_m_s) * dy)
+                        / d_len;
+                    if has_lgp && o_spd > 3.2 && closing_v > 2.0 {
+                        let u = sample_u53_checked(
+                            self.philox_key,
+                            self.state.possession_id,
+                            self.state.possession_tick,
+                            &mut self.state.rng_sample_counters.0,
+                            d_cid,
+                            RngPurpose::ContactAndFoulRoll,
+                        )?;
+                        // 无球进攻人高速强推已建立合法位置的防守人 -> 进攻推人犯规
+                        let p_pushoff = (0.005 + (closing_v - 2.0) * 0.0045).clamp(0.005, 0.016);
+                        if u < p_pushoff {
+                            self.record_defense_possession_outcome(def_idx, off_idx, 0);
+                            self.push_event(GameRecordEventPayload::TurnoverCommitted {
+                                offender_roster_idx: or_idx,
+                                team_side: off_idx as u8,
+                                turnover_rule_code: RuleCode::FOUL_CHARGE as u16,
+                                stealer_roster_idx: 0xFF,
+                                is_live_steal: 0,
+                            });
+                            self.state.oob_spot_xy = [op.x_m, op.y_m];
+                            self.state.oob_is_endline = false;
+                            let rid = self.state.next_ruling_id;
+                            self.state.next_ruling_id += 1;
+                            let call = RuleCallSnapshot {
+                                rule_code: RuleCode::FOUL_CHARGE,
+                                offending_side: off_side,
+                                offender_roster_idx: or_idx,
+                                victim_roster_idx: Some(dr_idx),
+                                ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
+                                interruption_spot: InboundSpot::NearestToInterruption,
+                                stoppage_sideline_side: CourtSideLine::from_y_m(op.y_m),
+                                restart_shot_clock_ds: compute_shot_clock_reset(
+                                    if (op.x_m * (-attack_dir)) > 0.0 {
+                                        ShotClockScenario::TurnoverOpponentToOwnFrontcourt
+                                    } else {
+                                        ShotClockScenario::TurnoverOpponentToOwnBackcourt
+                                    },
+                                    self.state.shot_clock_ds,
+                                    self.state.game_clock_ds,
+                                    &self.ruleset,
+                                ),
+                                foul_category: 0,
+                                ..RuleCallSnapshot::default()
+                            };
+                            self.open_pending_ruling(rid, self.state.sim_tick, call, false);
+                            return Ok(true);
+                        }
+                    } else if !has_lgp && (rel_spd > 2.5 || sustained_offball) {
+                        let u = sample_u53_checked(
+                            self.philox_key,
+                            self.state.possession_id,
+                            self.state.possession_tick,
+                            &mut self.state.rng_sample_counters.0,
+                            d_cid,
+                            RngPurpose::ContactAndFoulRoll,
+                        )?;
+                        // 无球防守人未站稳持续拉拽或非法顶撞切入者 -> 无球拉人/阻挡犯规
+                        let d_rank = (dr_idx as usize).saturating_sub(def_idx * 15);
+                        let def_disc = self.teams[def_idx]
+                            .players
+                            .get(d_rank)
+                            .map_or(70.0, |p| f64::from(p.attributes[AttrIdx::PerimeterDefense]));
+                        let fatigue = player_fatigue(&dp, &self.tunables);
+                        let p_hold = (0.006
+                            + (rel_spd - 1.35).max(0.0) * 0.0035
+                            + (1.0 - def_disc / 99.0) * 0.006
+                            + 0.005 * fatigue)
+                            .clamp(0.004, 0.018);
+                        if u < p_hold {
+                            let restart_sc = compute_shot_clock_reset(
+                                if self.state.ball_in_frontcourt {
+                                    ShotClockScenario::OffenseFrontcourtNonShotDefFoul
+                                } else {
+                                    ShotClockScenario::OffenseBackcourtRetain {
+                                        is_foul_or_kick: true,
+                                    }
+                                },
+                                self.state.shot_clock_ds,
+                                self.state.game_clock_ds,
+                                &self.ruleset,
+                            );
+                            self.state.oob_spot_xy = [op.x_m, op.y_m];
+                            self.state.oob_is_endline = false;
+                            let rid = self.state.next_ruling_id;
+                            self.state.next_ruling_id += 1;
+                            let call = RuleCallSnapshot {
+                                rule_code: RuleCode::FOUL_AWAY_FROM_PLAY,
+                                offending_side: def_side,
+                                offender_roster_idx: dr_idx,
+                                victim_roster_idx: Some(or_idx),
+                                ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
+                                interruption_spot: InboundSpot::NearestToInterruption,
+                                stoppage_sideline_side: CourtSideLine::from_y_m(op.y_m),
+                                restart_shot_clock_ds: restart_sc,
+                                foul_category: 0,
+                                ..RuleCallSnapshot::default()
+                            };
+                            self.open_pending_ruling(rid, self.state.sim_tick, call, false);
+                            return Ok(true);
+                        }
                     }
                 }
             }
