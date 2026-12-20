@@ -326,13 +326,20 @@ pub fn compute_shot_probabilities(
         0.0
     };
 
-    // Foul given not blocked
+    // Foul given not blocked: wide-open jumpers (c_geom <= 0.06) have zero phantom foul contact,
+    // while rim/paint finishes & contested jumpers scale physically with defensive contact.
     let draw_foul = f64::from(attrs[AttrIdx::DrawFoul]) / 99.0;
     let p_foul_given_noblk = if inp.release_foul {
         1.0
     } else {
+        let is_rim_or_paint = inp.zone <= 1 || matches!(inp.form, ShotForm::Dunk | ShotForm::Layup);
+        let contact_scale = if is_rim_or_paint {
+            0.18 + 0.95 * inp.c_geom
+        } else {
+            ((inp.c_geom - 0.06).max(0.0) * 1.25).min(1.15)
+        };
         (tunables.referee.shooting_foul_contact_base
-            * (0.4 + 0.8 * inp.c_geom)
+            * contact_scale
             * (0.65 + 0.7 * draw_foul)
             * (1.0 - 0.15 * (def_interior_attr / 99.0)))
             .clamp(0.0, 0.45)
@@ -605,4 +612,66 @@ pub fn compute_live_onball_steal_and_foul_prob(
         .clamp(0.15, 1.10);
     let p_foul = (attempt_rate * 0.42 * foul_ratio).clamp(0.0, 0.025);
     (p_steal, p_foul)
+}
+
+#[cfg(test)]
+mod m22_foul_discipline_tests {
+    use super::*;
+    use crate::config_ir::RuleSet;
+
+    #[test]
+    fn wide_open_jumper_has_zero_phantom_foul_while_contested_draws_foul() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut shooter = spec.home_team.players[0].clone();
+        shooter.attributes[AttrIdx::ThreePoint] = 88;
+        shooter.attributes[AttrIdx::DrawFoul] = 85;
+        let tunables = EngineTunables::default();
+
+        let base = ShotEvalInputs {
+            form: ShotForm::Jumper,
+            weak_hand_finish: false,
+            clutch: false,
+            assist_quality: 0.5,
+            zone: 3,
+            is_three: true,
+            dist_to_rim_m: 7.4,
+            is_catch_and_shoot: true,
+            c_geom: 0.0,
+            backboard_angle_factor: 0.0,
+            fatigue_penalty: 0.0,
+            rhythm_score: 0.0,
+            release_foul: false,
+            allow_release_block: false,
+            imbalance_logit_pen: 0.0,
+        };
+        let open_eval = compute_shot_probabilities(&shooter, &tunables, &[], base, 70.0, 65.0);
+        let open_foul = open_eval.p_and1 + open_eval.p_foul_miss;
+        assert_eq!(
+            open_foul, 0.0,
+            "wide-open 3PT jumper (c_geom=0) must not have phantom shooting fouls"
+        );
+
+        let contested_eval = compute_shot_probabilities(
+            &shooter,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.65,
+                ..base
+            },
+            70.0,
+            65.0,
+        );
+        let contested_foul = contested_eval.p_and1 + contested_eval.p_foul_miss;
+        assert!(
+            contested_foul > 0.02,
+            "heavily contested jumper should retain realistic foul probability (got {contested_foul})"
+        );
+    }
 }

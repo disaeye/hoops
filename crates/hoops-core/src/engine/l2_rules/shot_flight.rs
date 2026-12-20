@@ -682,6 +682,16 @@ impl SimulationEngine {
                 self.state.scoring_run_pts[shooter_team_idx].saturating_add(points);
             self.state.scoring_run_pts[1 - shooter_team_idx] = 0;
             self.record_defense_possession_outcome(1 - shooter_team_idx, shooter_team_idx, points);
+            // Realistic nylon-net drag on made basket: damp horizontal shot velocity aggressively
+            // and drop briskly downward through the net cylinder instead of rocketing past the baseline.
+            let horiz_keep = match outcome {
+                IntendedOutcomeClass::Swish => 0.14,
+                _ => 0.22,
+            };
+            self.state.ball.velocity_m_s[0] *= horiz_keep;
+            self.state.ball.velocity_m_s[1] *= horiz_keep;
+            self.state.ball.velocity_m_s[2] =
+                self.state.ball.velocity_m_s[2].clamp(-3.1, -1.7);
             self.state.ball.ball_state = BallState::Loose;
             self.state.ball_fx_flags |= 0x10;
             self.state.ball_fx_timer_ds = 6;

@@ -405,7 +405,7 @@ impl SimulationEngine {
                 lane_positions_active,
             );
 
-            // Release FT on tick 12: sample outcome & launch 0.7s parabolic arc toward rim
+            // Release FT on tick 12: sample outcome & launch dynamic flight_s (0.72..0.96s) parabolic arc toward rim
             let rank = (shooter_idx as usize) % 15;
             let ft_attr = self.teams[team_idx]
                 .players
@@ -422,8 +422,14 @@ impl SimulationEngine {
                 RngPurpose::ShotOutcome,
             )?;
             self.state.ft_pending_made = u < p_make;
-            let z0 = 2.25;
-            let flight_s = 0.7;
+            let height_m = if shooter_idx != ROSTER_IDX_NONE {
+                self.teams[team_idx].players[usize::from(shooter_idx) % 15].physical.height_cm / 100.0
+            } else {
+                2.00
+            };
+            let z0 = (height_m * 1.13).clamp(2.05, 2.55);
+            let ft_dist = libm::fabs(rim_xy.0 - (ft_x + attack_dir * 0.25));
+            let flight_s = (0.44 + 0.10 * ft_dist - 0.06 * (z0 - 2.25)).clamp(0.72, 0.96);
             let miss_off = if self.state.ft_pending_made {
                 0.0
             } else {

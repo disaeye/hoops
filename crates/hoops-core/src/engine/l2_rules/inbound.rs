@@ -106,12 +106,15 @@ impl SimulationEngine {
             self.state.ball.velocity_m_s = [0.0, 0.0, 0.0];
             return true;
         }
-        let frac = max_step_m / dist;
+        // Distance-proportional smooth toss/roll speed (no jarring fixed 9.5 m/s magnet snap)
+        let horiz_d = libm::hypot(dx, dy);
+        let step_m = (dist * 0.42).clamp(0.28_f64.min(max_step_m), max_step_m);
+        let frac = (step_m / dist).min(1.0);
         let nx = cur[0] + dx * frac;
         let ny = cur[1] + dy * frac;
-        // Subtle pass arc while transferring horizontally
-        let arc_z = if libm::hypot(dx, dy) > 1.0 { 0.14 } else { 0.0 };
-        let nz = (cur[2] + dz * frac + arc_z * frac).clamp(0.15, 2.4);
+        // Subtle gentle chest-toss arc proportional to remaining horizontal distance
+        let arc_z = if horiz_d > 0.8 { (horiz_d * 0.045).min(0.18) } else { 0.0 };
+        let nz = (cur[2] + dz * frac + arc_z * frac).clamp(0.15, 2.2);
         self.state.ball.position_m = [nx, ny, nz];
         self.state.ball.velocity_m_s = [
             (nx - cur[0]) / 0.1,
@@ -453,6 +456,16 @@ impl SimulationEngine {
             self.state.ball.owner_slot = None;
             self.state.ball.last_passer_roster_idx = None;
             self.advance_ball_with_floor();
+            // Soft baseline/stanchion containment on NetDrop so post-make ball settles naturally under rim
+            let max_x = self.geom.half_length_m + 0.65;
+            if libm::fabs(self.state.ball.position_m[0]) > max_x {
+                self.state.ball.position_m[0] = self.state.ball.position_m[0].clamp(-max_x, max_x);
+                self.state.ball.velocity_m_s[0] *= -0.25;
+            }
+            if self.state.ball.position_m[2] <= crate::model::BALL_RADIUS_M + 0.04 {
+                self.state.ball.velocity_m_s[0] *= 0.72;
+                self.state.ball.velocity_m_s[1] *= 0.72;
+            }
             let _ = self.step_inbound_approach_kinematics(
                 team_idx,
                 def_idx,
@@ -798,7 +811,24 @@ impl SimulationEngine {
             self.state.inbound_pass_target_m[0] - self.state.inbound_pass_start_m[0],
             self.state.inbound_pass_target_m[1] - self.state.inbound_pass_start_m[1],
         );
-        let total_flight = ((pass_dist / 1.35).round().clamp(3.0, 5.0)) as u8;
+        let inb_pass_skill = if inb_roster != ROSTER_IDX_NONE {
+            let psnap = &self.teams[team_idx].players[usize::from(inb_roster) % 15];
+            (0.65 * f64::from(psnap.attributes[crate::AttrIdx::PassAccuracy])
+                + 0.35 * f64::from(psnap.attributes[crate::AttrIdx::Strength]))
+                / 99.0
+        } else {
+            0.65
+        };
+        let inb_dur_s = crate::physics::pass::dynamic_duration_s(
+            crate::physics::pass::CHEST,
+            self.state.inbound_pass_start_m,
+            self.state.inbound_pass_target_m,
+            inb_pass_skill,
+            0.20,
+            if pass_dist > 8.0 { 0.55 } else { 0.25 },
+            self.tunables.physics.pass_speed_min_max,
+        );
+        let total_flight = (inb_dur_s * 10.0).round().clamp(2.0, 12.0) as u8;
         let duration_s = f64::from(total_flight.max(1)) * 0.1;
         let frac = (self.state.inbound_stage_ticks as f64 / total_flight.max(1) as f64).min(1.0);
         let prev_ball_pos = self.state.ball.position_m;

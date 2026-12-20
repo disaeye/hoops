@@ -567,21 +567,24 @@ impl SimulationEngine {
         };
 
         if screen_completed {
-            // 掩护接触或持球人绕出后立刻顺下（Roll）或外弹（PopOut）
-            if paint_crowd == 0 {
+            // 掩护接触或持球人绕出后立刻顺下（Roll）或外弹（PopOut）：
+            // 允许禁区 <=1 名护框者时依然顺下冲击篮筐/短顺下，而非被迫全员外弹三分
+            if paint_crowd <= 1 {
                 let roll_y = if my_xy[1] >= 0.0 { 1.35 } else { -1.35 };
                 let (rx, ry) = nav_bounds.clamp(rim_xy.0 - attack_dir * 1.65, roll_y);
                 let roll_target = [rx, ry];
+                let crowd_pen = if paint_crowd == 1 { -0.08_f32 } else { 0.0_f32 };
                 out.push(Affordance {
                     kind: IntentKind::Cut,
                     target_slot: 0xFF,
                     target_xy: roll_target,
-                    expected_value: 1.12
+                    expected_value: 1.14
                         + fin_attr * 0.26
                         + (1.0 - three_attr) * 0.14
                         + roll_pref * 0.18
+                        + crowd_pen
                         + match my_role {
-                            OffensiveRole::RollBig => 0.16_f32,
+                            OffensiveRole::RollBig => 0.18_f32,
                             OffensiveRole::PopStretchBig => -0.10_f32,
                             _ => 0.0_f32,
                         },
@@ -723,11 +726,24 @@ impl SimulationEngine {
             let eligible_screener = is_good_screener
                 || role_is_screener
                 || (called_me_for_screen && observer_in_frontcourt);
+            let h_r = self.state.team_states[off_idx].active_lineup_slots[handler_slot % 5];
+            let h_three_attr = if h_r != ROSTER_IDX_NONE {
+                f32::from(
+                    self.teams[off_idx].players[usize::from(h_r) % 15].attributes
+                        [AttrIdx::ThreePoint],
+                ) / 99.0
+            } else {
+                0.50
+            };
             let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
             let h_above_break = (rim_xy.0 - handler_xy[0]) * attack_dir >= break_dx_from_rim;
+            // 持球人具备外线投射威胁或主动要挡拆时，内线才上提设弧顶持球掩护（否则防守直接绕下堆禁区）
+            let handler_screen_worthy =
+                h_three_attr >= 0.48 || (handler_calling_screen && observer_in_frontcourt);
             if (4.8..=11.5).contains(&h_dist_rim)
                 && h_above_break
                 && h_def_d < max_h_def_d
+                && handler_screen_worthy
                 && self.state.play_screen_contact_ds[off_idx] == 0
                 && dist_to_handler > 1.40
                 && dist_to_handler < max_screen_dist

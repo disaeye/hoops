@@ -143,8 +143,8 @@ impl ShotBasket {
                     IntendedOutcomeClass::Airball => 0.43,
                     _ => 0.0,
                 };
-                let vz: f64 = -1.60;
                 let fall = (from[2] - self.rim_z).max(0.02);
+                let vz: f64 = -(1.45 + 0.55 * fall.clamp(0.0, 0.80));
                 let time = (vz + libm::sqrt(vz * vz + 2.0 * GRAVITY_M_S2 * fall)) / GRAVITY_M_S2;
                 return [
                     (self.rim_xy.0 + edge * direction.0 - from[0]) / time,
@@ -175,13 +175,23 @@ impl ShotBasket {
 
             _ => {}
         }
-        // Standard Jumper / long-range arc
-        let flight_s = if d <= 1.3 {
-            0.32
-        } else if d <= 2.3 {
+        // Continuous distance-responsive ballistic hang time (smooth ramps across rim->layup->jumper, uncapped for deep 3PT/heaves)
+        let flight_s = if d <= 1.22 {
+            (0.30 + 0.02 * d).clamp(0.30, 0.33)
+        } else if d < 1.48 {
+            let t = (d - 1.22) / 0.26;
+            let a = 0.30 + 0.02 * 1.22;
+            let b = 0.52 + 0.04 * 1.48;
+            a + (b - a) * t
+        } else if d <= 2.25 {
             0.52 + 0.04 * d
+        } else if d < 2.55 {
+            let t = (d - 2.25) / 0.30;
+            let a = 0.52 + 0.04 * 2.25;
+            let b = 0.68 + 0.082 * 2.55;
+            a + (b - a) * t
         } else {
-            (0.68 + 0.082 * d).clamp(0.75, 1.42)
+            (0.68 + 0.082 * d).clamp(0.75, 1.95)
         };
         self.launch_velocity_with_miss_u(from, outcome, flight_s, rim_miss_u)
     }

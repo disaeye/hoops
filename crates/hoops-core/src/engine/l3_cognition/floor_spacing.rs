@@ -502,8 +502,8 @@ fn refine_tactical_spot(
             attack_dir,
             geom.three_arc_radius_m + 1.4,
         );
-        let three_bonus = if is_three && three_attr >= 0.65 {
-            0.35
+        let three_bonus = if is_three && three_attr >= 0.72 {
+            0.18
         } else {
             0.0
         };

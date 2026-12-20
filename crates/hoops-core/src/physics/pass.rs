@@ -26,16 +26,70 @@ pub fn lob_flight_ticks(start: [f64; 3], target: [f64; 3]) -> u16 {
     ((rise_s + fall_s) * 10.0).round().clamp(8.0, 20.0) as u16
 }
 
-/// 在未显式传入飞行时长时，依据传球类型与距离推导物理一致的默认飞行秒数。
-pub fn default_duration_s(kind: u8, start: [f64; 3], target: [f64; 3]) -> f64 {
+/// 依据传球类型、距离、传球人能力、通道压迫度与紧迫度解算物理可变传球速率（m/s）。
+pub fn dynamic_pass_speed_mps(
+    kind: u8,
+    dist_m: f64,
+    pass_skill: f64,
+    lane_risk: f64,
+    urgency: f64,
+    speed_min_max: [f64; 2],
+) -> f64 {
+    let min_v = speed_min_max[0].max(6.0);
+    let max_v = speed_min_max[1].max(min_v + 1.0);
+    let skill = pass_skill.clamp(0.0, 1.0);
+    let risk = lane_risk.clamp(0.0, 1.0);
+    let urg = urgency.clamp(0.0, 1.0);
+    // 短距离轻传更柔和，中远距离及紧迫/高传球能力传球显著提速
+    let dist_u = ((dist_m - 2.2) / 11.0).clamp(0.0, 1.0);
+    let base_u = (0.18 + 0.44 * dist_u + 0.22 * skill + 0.10 * risk + 0.10 * urg).clamp(0.0, 1.0);
+    let chest_v = min_v + (max_v - min_v) * base_u;
+    match kind {
+        HANDOFF => (chest_v * 0.58).clamp(5.5, 9.5),
+        LOB => (chest_v * 0.64).clamp(6.5, (max_v * 0.68).max(6.5)),
+        BOUNCE => (chest_v * 0.80).clamp(8.0, (max_v * 0.85).max(8.0)),
+        OUTLET => (chest_v * 1.08).clamp((min_v + 1.5).min(max_v), max_v),
+        _ => chest_v,
+    }
+}
+
+/// 依据动态速率推导物理一致的飞行秒数（与 `dynamic_pass_speed_mps` 严格一致）。
+pub fn dynamic_duration_s(
+    kind: u8,
+    start: [f64; 3],
+    target: [f64; 3],
+    pass_skill: f64,
+    lane_risk: f64,
+    urgency: f64,
+    speed_min_max: [f64; 2],
+) -> f64 {
     let dist = libm::hypot(target[0] - start[0], target[1] - start[1]);
     match kind {
-        HANDOFF => 0.2,
-        LOB => f64::from(lob_flight_ticks(start, target)) * 0.1,
-        BOUNCE => (dist / 11.5).clamp(0.3, 1.4),
-        OUTLET => (dist / 15.0).clamp(0.4, 2.0),
-        _ => (dist / 14.0).clamp(0.2, 1.5),
+        HANDOFF => (dist / dynamic_pass_speed_mps(HANDOFF, dist, pass_skill, lane_risk, urgency, speed_min_max))
+            .clamp(0.15, 0.30),
+        LOB => {
+            let base = f64::from(lob_flight_ticks(start, target)) * 0.1;
+            let skill_scale = 1.06 - 0.12 * pass_skill.clamp(0.0, 1.0) - 0.04 * urgency.clamp(0.0, 1.0);
+            (base * skill_scale).clamp(0.7, 2.0)
+        }
+        BOUNCE => {
+            let v = dynamic_pass_speed_mps(BOUNCE, dist, pass_skill, lane_risk, urgency, speed_min_max);
+            (dist / v).clamp(0.25, 1.5)
+        }
+        OUTLET => {
+            let v = dynamic_pass_speed_mps(OUTLET, dist, pass_skill, lane_risk, urgency, speed_min_max);
+            (dist / v).clamp(0.35, 2.0)
+        }
+        _ => {
+            let v = dynamic_pass_speed_mps(CHEST, dist, pass_skill, lane_risk, urgency, speed_min_max);
+            (dist / v).clamp(0.20, 1.6)
+        }
     }
+}
+
+/// 在未显式传入飞行时长时，依据传球类型与距离推导物理一致的默认飞行秒数。
+pub fn default_duration_s(kind: u8, start: [f64; 3], target: [f64; 3]) -> f64 {
+    dynamic_duration_s(kind, start, target, 0.65, 0.25, 0.20, [11.0, 18.5])
 }
 
 /// 真实重力约束下的传球三维位置：
@@ -470,5 +524,23 @@ mod tests {
             catch_loss_probability(75, 10.0, 3.0, true)
                 > catch_loss_probability(75, 10.0, 3.0, false)
         );
+    }
+
+    #[test]
+    fn dynamic_pass_speed_varies_with_context_and_respects_bounds() {
+        let bounds = [11.0, 18.5];
+        let short_slow = dynamic_pass_speed_mps(CHEST, 3.0, 0.55, 0.0, 0.0, bounds);
+        let long_urgent = dynamic_pass_speed_mps(OUTLET, 16.0, 0.92, 0.35, 0.90, bounds);
+        let handoff = dynamic_pass_speed_mps(HANDOFF, 2.0, 0.80, 0.0, 0.0, bounds);
+        let chest_same = dynamic_pass_speed_mps(CHEST, 9.0, 0.80, 0.2, 0.2, bounds);
+        let lob = dynamic_pass_speed_mps(LOB, 9.0, 0.80, 0.2, 0.2, bounds);
+        assert!(short_slow < long_urgent, "long urgent outlet ({long_urgent}) must be faster than short chest pass ({short_slow})");
+        assert!(handoff < short_slow, "handoff ({handoff}) must be slower than chest pass ({short_slow})");
+        assert!(lob < chest_same, "lob ({lob}) must be slower than chest pass ({chest_same}) at identical inputs");
+        assert!(long_urgent <= bounds[1] + 1.0e-6, "speed must respect upper bound");
+
+        let d_short = dynamic_duration_s(CHEST, [0.0, 0.0, 1.4], [3.0, 0.0, 1.4], 0.65, 0.0, 0.0, bounds);
+        let d_long = dynamic_duration_s(OUTLET, [0.0, 0.0, 1.4], [16.0, 0.0, 1.4], 0.90, 0.2, 0.8, bounds);
+        assert!(d_short < d_long, "longer pass must take more flight time ({d_short} vs {d_long})");
     }
 }

@@ -1215,8 +1215,16 @@ impl SimulationEngine {
         let pass_skill = (0.65 * f64::from(passer_snap.attributes[AttrIdx::PassAccuracy])
             + 0.35 * f64::from(passer_snap.attributes[AttrIdx::Strength]))
             / 99.0;
-        let speed_mult = 0.88 + 0.24 * pass_skill;
-        let pass_speed_mps = 14.0 * speed_mult;
+        let sc_urg = ((60.0 - f64::from(self.state.shot_clock_ds.unwrap_or(240).min(240))) / 60.0).clamp(0.0, 1.0);
+        let raw_init_dist = libm::hypot(rx - px, ry - py).max(0.5);
+        let pass_speed_mps = crate::physics::pass::dynamic_pass_speed_mps(
+            crate::physics::pass::CHEST,
+            raw_init_dist,
+            pass_skill,
+            0.25,
+            sc_urg,
+            self.tunables.physics.pass_speed_min_max,
+        );
         let target_cue = self.player_harnesses[usize::from(passer_slot_u8)]
             .belief
             .actors[usize::from(target_slot_u8)]
@@ -1290,15 +1298,36 @@ impl SimulationEngine {
             passer_rim_dist_m,
         );
 
+        // 以最终判定的 pass_kind 与 lane_risk 重算提前量，保证 lead_xy 与飞行时长严格一致
+        let actual_pass_speed_mps = crate::physics::pass::dynamic_pass_speed_mps(
+            pass_kind,
+            dist,
+            pass_skill,
+            lane_risk,
+            sc_urg,
+            self.tunables.physics.pass_speed_min_max,
+        );
+        let lead_xy = feasibility::solve_intercept_xy(
+            &self.geom,
+            [px, py],
+            [rx, ry],
+            [rvx, rvy],
+            actual_pass_speed_mps,
+            lead_factor,
+        )
+        .unwrap_or(lead_xy);
         let start_pos_m = [px, py, 1.35];
         let target_pos_m = [lead_xy[0], lead_xy[1], 1.30];
-        let flight_ticks = if pass_kind == crate::physics::pass::LOB {
-            crate::physics::pass::lob_flight_ticks(start_pos_m, target_pos_m)
-        } else {
-            let base_dur =
-                crate::physics::pass::default_duration_s(pass_kind, start_pos_m, target_pos_m);
-            ((base_dur / speed_mult) * 10.0).ceil().clamp(2.0, 18.0) as u16
-        };
+        let dyn_dur = crate::physics::pass::dynamic_duration_s(
+            pass_kind,
+            start_pos_m,
+            target_pos_m,
+            pass_skill,
+            lane_risk,
+            sc_urg,
+            self.tunables.physics.pass_speed_min_max,
+        );
+        let flight_ticks = (dyn_dur * 10.0).round().clamp(2.0, 20.0) as u16;
         let dur_s = f64::from(flight_ticks) * 0.1;
         let init_vel =
             crate::physics::pass::velocity(pass_kind, start_pos_m, target_pos_m, 0.0, dur_s);
