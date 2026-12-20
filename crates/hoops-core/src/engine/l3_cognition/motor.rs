@@ -227,6 +227,94 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
     }
 }
 
+/// 无球防守「见球见人（Ball-You-Man）」开步朝向与失视主动回头确认（Active Perception）：
+/// 严格在有限视野锥物理约束下运作（零全知偷读，严格 180° 对称）：
+/// - 己方对位人失视（`!visible && staleness_ticks >= 2`）时主动转头回扫对位方向/盲区半空间，根除“对着球守幽灵”；
+/// - 对位人可见时朝向「球-人加权角平分线」（球与人近 180° 共线时向场内开胸站位），使球与对位人同时落在视野锥内。
+fn off_ball_def_face_target(
+    my_xy: [f64; 2],
+    ball_xy: [f64; 2],
+    man_b: Option<&crate::engine::l3_cognition::harness::BeliefSlot>,
+) -> [f64; 2] {
+    let Some(mb) = man_b else {
+        return ball_xy;
+    };
+    if !mb.active {
+        return ball_xy;
+    }
+    let bx_raw = ball_xy[0] - my_xy[0];
+    let by_raw = ball_xy[1] - my_xy[1];
+    let b_len = libm::hypot(bx_raw, by_raw);
+    let mx_raw = mb.pos_xy[0] - my_xy[0];
+    let my_raw = mb.pos_xy[1] - my_xy[1];
+    let m_len = libm::hypot(mx_raw, my_raw);
+    if !b_len.is_finite() || !m_len.is_finite() {
+        return ball_xy;
+    }
+
+    // 1. 失视主动回头确认（POMDP Active Perception）
+    if !mb.visible && mb.staleness_ticks >= 2 {
+        if mb.staleness_ticks < 6 && m_len > 0.25 {
+            return mb.pos_xy;
+        }
+        // 对位人已离开旧记忆点：向背离持球方向（盲区半空间）快速扫视重捕
+        if b_len > 0.15 {
+            let ubx = bx_raw / b_len;
+            let uby = by_raw / b_len;
+            if mb.staleness_ticks < 9 {
+                let mut px = -uby;
+                let mut py = ubx;
+                let ref_x = if m_len > 0.25 { mx_raw } else { -my_xy[0] };
+                let ref_y = if m_len > 0.25 { my_raw } else { -my_xy[1] };
+                if px * ref_x + py * ref_y < 0.0 {
+                    px = -px;
+                    py = -py;
+                }
+                return [my_xy[0] + px * 3.0, my_xy[1] + py * 3.0];
+            }
+            return [my_xy[0] - ubx * 3.0, my_xy[1] - uby * 3.0];
+        }
+        return mb.pos_xy;
+    }
+
+    // 2. 见球见人（Ball-You-Man）开步站位：朝向球与对位人的加权角平分线
+    if b_len < 0.08 {
+        return if m_len >= 0.08 { mb.pos_xy } else { ball_xy };
+    }
+    if m_len < 0.08 {
+        return ball_xy;
+    }
+    let ubx = bx_raw / b_len;
+    let uby = by_raw / b_len;
+    let umx = mx_raw / m_len;
+    let umy = my_raw / m_len;
+    let bis_x = 0.45 * ubx + 0.55 * umx;
+    let bis_y = 0.45 * uby + 0.55 * umy;
+    let bis_len = libm::hypot(bis_x, bis_y);
+    if bis_len >= 0.18 {
+        [
+            my_xy[0] + (bis_x / bis_len) * 3.0,
+            my_xy[1] + (bis_y / bis_len) * 3.0,
+        ]
+    } else {
+        // 球与对位人近 180° 共线：法向优先朝向对位人所在半平面（确保 err_man <= 90° 且 err_ball = 90°），
+        // 严格共线退化时向场内中心侧开胸站位（严格 180° 旋转对称）
+        let mut px = -uby;
+        let mut py = ubx;
+        let dot_m = px * umx + py * umy;
+        let ref_dot = if libm::fabs(dot_m) > 1.0e-4 {
+            dot_m
+        } else {
+            px * (-my_xy[0]) + py * (-my_xy[1])
+        };
+        if ref_dot < 0.0 {
+            px = -px;
+            py = -py;
+        }
+        [my_xy[0] + px * 3.0, my_xy[1] + py * 3.0]
+    }
+}
+
 impl SimulationEngine {
     #[inline]
     fn backfill_diagnostic_execution(
@@ -531,6 +619,24 @@ impl SimulationEngine {
                                     || ball_dist_rim > self.geom.half_length_m
                                     || self.state.team_states[team_idx].intentional_foul_mode
                             };
+                            let face_tgt = if h.intent.kind == IntentKind::DenyPass {
+                                let man_b = if h.intent.target_slot < 10 {
+                                    Some(&h.belief.actors[usize::from(h.intent.target_slot)])
+                                } else {
+                                    None
+                                };
+                                let lost_man = man_b
+                                    .is_some_and(|mb| mb.active && !mb.visible && mb.staleness_ticks >= 2);
+                                if !lost_man && use_sprint && dist_to_tgt > 2.2 {
+                                    [tx, ty]
+                                } else {
+                                    off_ball_def_face_target(my_xy, ball_xy, man_b)
+                                }
+                            } else if use_sprint && dist_to_tgt > 2.2 {
+                                [tx, ty]
+                            } else {
+                                ball_xy
+                            };
                             (
                                 if use_sprint {
                                     SpeedMode::Sprint
@@ -545,11 +651,7 @@ impl SimulationEngine {
                                     PlayerActionState::DefSlide
                                 }),
                                 false,
-                                if use_sprint && dist_to_tgt > 2.2 {
-                                    [tx, ty]
-                                } else {
-                                    ball_xy
-                                },
+                                face_tgt,
                             )
                         }
                         IntentKind::ContestShot | IntentKind::RotateCloseout => (
@@ -568,16 +670,28 @@ impl SimulationEngine {
                             false,
                             ball_xy,
                         ),
-                        IntentKind::StuntRecover => (
-                            if dist_to_tgt > 1.15 {
-                                SpeedMode::Sprint
+                        IntentKind::StuntRecover => {
+                            let face_tgt = if h.intent.target_slot < 10 {
+                                off_ball_def_face_target(
+                                    my_xy,
+                                    ball_xy,
+                                    Some(&h.belief.actors[usize::from(h.intent.target_slot)]),
+                                )
                             } else {
-                                SpeedMode::DefSlide
-                            },
-                            Some(PlayerActionState::DefSlide),
-                            false,
-                            ball_xy,
-                        ),
+                                // 三秒区 tap-out（target_slot == 0xFF，含投篮飞行中）保持盯球
+                                ball_xy
+                            };
+                            (
+                                if dist_to_tgt > 1.15 {
+                                    SpeedMode::Sprint
+                                } else {
+                                    SpeedMode::DefSlide
+                                },
+                                Some(PlayerActionState::DefSlide),
+                                false,
+                                face_tgt,
+                            )
+                        }
                         IntentKind::FightOverScreen | IntentKind::GoUnderScreen => {
                             // 挤过掩护近身时主动收肩（朝向与掩护人法线平行），用较薄胸背面对掩护人穿越窄缝
                             let mut nav_face = ball_xy;
@@ -2046,5 +2160,78 @@ mod potential_field_tests {
                 && proj_xy[1] <= bounds.max_y,
             "projected target must stay strictly inbounds: {proj_xy:?} vs {bounds:?}"
         );
+    }
+
+    #[test]
+    fn test_off_ball_def_face_target_ball_you_man_keeps_both_in_fov_when_collinear() {
+        let my_xy = [13.35, -2.72];
+        let ball_xy = [13.05, 6.80];
+        let mut man = make_actor(12.35, -7.22, 0.0, 0.0);
+        man.visible = true;
+        man.staleness_ticks = 0;
+
+        let tgt = off_ball_def_face_target(my_xy, ball_xy, Some(&man));
+        let facing = libm::atan2(tgt[1] - my_xy[1], tgt[0] - my_xy[0]);
+        let ang_ball = libm::atan2(ball_xy[1] - my_xy[1], ball_xy[0] - my_xy[0]);
+        let ang_man = libm::atan2(man.pos_xy[1] - my_xy[1], man.pos_xy[0] - my_xy[0]);
+        let wrap = |a: f64| {
+            let mut d = a % (2.0 * core::f64::consts::PI);
+            if d > core::f64::consts::PI {
+                d -= 2.0 * core::f64::consts::PI;
+            } else if d < -core::f64::consts::PI {
+                d += 2.0 * core::f64::consts::PI;
+            }
+            libm::fabs(d)
+        };
+        let err_ball = wrap(ang_ball - facing);
+        let err_man = wrap(ang_man - facing);
+        // Both ball and man must stay well inside minimum half_fov_rad (~1.60 rad)
+        assert!(err_ball < 1.58, "ball err {err_ball} must be inside FOV");
+        assert!(err_man < 1.58, "man err {err_man} must be inside FOV");
+    }
+
+    #[test]
+    fn test_off_ball_def_face_target_active_perception_scans_when_man_lost() {
+        let my_xy = [13.35, -2.72];
+        let ball_xy = [13.05, 6.80];
+        let mut man = make_actor(12.35, -7.22, 0.0, 0.0);
+        man.visible = false;
+        man.staleness_ticks = 3;
+
+        let tgt = off_ball_def_face_target(my_xy, ball_xy, Some(&man));
+        assert_eq!(tgt, man.pos_xy, "must immediately check last-known matchup position");
+
+        man.staleness_ticks = 10;
+        let sweep = off_ball_def_face_target(my_xy, ball_xy, Some(&man));
+        // Should look away from the ball into the unseen hemisphere
+        let dot_ball = (sweep[0] - my_xy[0]) * (ball_xy[0] - my_xy[0])
+            + (sweep[1] - my_xy[1]) * (ball_xy[1] - my_xy[1]);
+        assert!(dot_ball < 0.0, "deep stale scan must sweep opposite the ball");
+    }
+
+    #[test]
+    fn test_off_ball_def_face_target_180_deg_symmetric() {
+        let my_h = [12.8, -2.5];
+        let ball_h = [12.5, 6.5];
+        let mut man_h = make_actor(12.0, -7.0, 0.0, 0.0);
+        man_h.visible = true;
+
+        let my_a = [-my_h[0], -my_h[1]];
+        let ball_a = [-ball_h[0], -ball_h[1]];
+        let mut man_a = make_actor(-man_h.pos_xy[0], -man_h.pos_xy[1], 0.0, 0.0);
+        man_a.visible = true;
+
+        for stale in [0u16, 3, 7, 10] {
+            man_h.staleness_ticks = stale;
+            man_a.staleness_ticks = stale;
+            man_h.visible = stale == 0;
+            man_a.visible = stale == 0;
+            let th = off_ball_def_face_target(my_h, ball_h, Some(&man_h));
+            let ta = off_ball_def_face_target(my_a, ball_a, Some(&man_a));
+            assert!(
+                (th[0] + ta[0]).abs() < 1e-9 && (th[1] + ta[1]).abs() < 1e-9,
+                "stale={stale} must be 180-deg symmetric: h={th:?}, a={ta:?}"
+            );
+        }
     }
 }

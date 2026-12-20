@@ -142,6 +142,7 @@ pub(super) struct DefenseCtx {
     pub my_off_slip_or_roll: bool,
     pub any_roller_visible: bool,
     pub handler_is_shooting: bool,
+    pub eff_matchups: [u8; 5],
     pub shell: ShellAssignment,
 }
 

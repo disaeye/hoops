@@ -122,7 +122,7 @@ pub fn resolve_effective_matchups(
         let nxy = belief.actors[nom_slot].pos_xy;
         let nom_dist_rim = libm::hypot(rim_xy.0 - nxy[0], rim_xy.1 - nxy[1]);
         let nom_d_ball = libm::hypot(handler_xy[0] - nxy[0], handler_xy[1] - nxy[1]);
-        let trailing_beaten = nom_dist_rim > handler_dist_rim + 0.45 && nom_d_ball > 2.15;
+        let trailing_beaten = nom_dist_rim > handler_dist_rim + 1.35 && nom_d_ball > 3.10;
         let transition_gap =
             handler_dist_rim > geom.three_arc_radius_m + 1.2 && nom_d_ball > 2.95;
         (trailing_beaten || transition_gap, nom_d_ball)
@@ -901,5 +901,52 @@ mod tests {
         assert!(!cross);
         assert_eq!(onb, Some(0));
         assert_eq!(eff, matchups);
+    }
+
+    #[test]
+    fn m27_halfcourt_minor_trail_does_not_trigger_ephemeral_cross_match() {
+        let geom = nba_geom();
+        let rim_xy = geom.rim_xy(1.0);
+        let matchups = [0, 1, 2, 3, 4];
+
+        // Half-court handler at 5.5m from rim; nominal defender only 0.65m behind & 2.3m away -> no swap
+        let mut b = WorldBelief::default();
+        b.actors[0] = make_slot(rim_xy.0 - 5.5, 1.0);
+        b.actors[0].has_ball = true;
+        b.actors[1] = make_slot(rim_xy.0 - 4.0, -4.5);
+        b.actors[5] = make_slot(rim_xy.0 - 6.15, 3.2);
+        b.actors[6] = make_slot(rim_xy.0 - 4.8, 0.4);
+        let (eff_minor, onb_minor, swapped_minor) = resolve_effective_matchups(
+            &b,
+            &geom,
+            0,
+            1,
+            rim_xy,
+            &matchups,
+            true,
+            0,
+            b.actors[0].pos_xy,
+        );
+        assert!(!swapped_minor, "minor half-court trail must not swap");
+        assert_eq!(eff_minor, matchups);
+        assert_eq!(onb_minor, Some(0));
+
+        // Severe blow-by: nominal defender > 1.35m behind AND > 3.10m from ball -> stopper steps up
+        b.actors[5] = make_slot(rim_xy.0 - 7.5, 3.8);
+        let (eff_severe, onb_severe, swapped_severe) = resolve_effective_matchups(
+            &b,
+            &geom,
+            0,
+            1,
+            rim_xy,
+            &matchups,
+            true,
+            0,
+            b.actors[0].pos_xy,
+        );
+        assert!(swapped_severe, "severe blow-by must trigger cross-match");
+        assert_eq!(onb_severe, Some(1));
+        assert_eq!(eff_severe[1], 0);
+        assert_eq!(eff_severe[0], 1);
     }
 }
