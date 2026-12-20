@@ -81,6 +81,14 @@ pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize)
     let attack_dir = crate::rules::attack_direction(engine.state.quarter, team_idx);
     let rim_xy = engine.geom.rim_xy(attack_dir);
 
+    if h.intent.kind == IntentKind::SetScreen
+        && h.intent.target_slot < 10
+        && usize::from(h.intent.target_slot) / 5 == team_idx
+        && engine.state.ball.owner_slot != Some(h.intent.target_slot)
+    {
+        return (PublicCue::OffBallScreen as u8, h.intent.target_slot);
+    }
+
     if h.intent.kind == IntentKind::Cut {
         // 掩护后顺下/拆出（target_slot == 0xFF 或掩护接触余温期内冲筐）-> SlipOrRoll；常规空切要球 -> CallForBall
         let to_rim_x = rim_xy.0 - p.x_m;

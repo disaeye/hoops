@@ -92,22 +92,34 @@ impl AffordanceSet {
 impl SimulationEngine {
     /// 为场上槽位 `slot`（`0..10`）从其自身 `WorldBelief`、`GameMemory` 与己方 `CoachIntent`
     /// 提取此刻所有敞开的真实篮球机会。
+    #[cfg(test)]
     pub(in crate::engine) fn extract_affordances(
         &self,
         slot: usize,
         off_idx: usize,
         def_idx: usize,
     ) -> AffordanceSet {
+        self.extract_affordances_with_shell(slot, off_idx, def_idx).0
+    }
+
+    /// 提取机会并返回防守端本次分类得到的 `ShellRole`（避免 `policy.rs` 重复分类与提前覆写 `prev_shell_role`）。
+    pub(in crate::engine) fn extract_affordances_with_shell(
+        &self,
+        slot: usize,
+        off_idx: usize,
+        def_idx: usize,
+    ) -> (AffordanceSet, Option<u8>) {
         let mut set = AffordanceSet::default();
         let team_idx = slot / 5;
         let pos_idx = slot % 5;
         let roster = self.state.team_states[team_idx].active_lineup_slots[pos_idx];
         if roster == ROSTER_IDX_NONE {
-            return set;
+            return (set, None);
         }
         let is_offense = team_idx == off_idx;
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
+        let mut def_shell_role: Option<u8> = None;
 
         if is_offense {
             let is_handler = self.state.ball.owner_slot == Some(slot as u8);
@@ -121,7 +133,7 @@ impl SimulationEngine {
                 );
             }
         } else {
-            self.extract_defense_affordances(
+            def_shell_role = self.extract_defense_affordances(
                 slot, roster, off_idx, def_idx, attack_dir, rim_xy, &mut set,
             );
         }
@@ -130,6 +142,6 @@ impl SimulationEngine {
             let (cx, cy) = safe_bounds.clamp(item.target_xy[0], item.target_xy[1]);
             item.target_xy = [cx, cy];
         }
-        set
+        (set, def_shell_role)
     }
 }

@@ -498,10 +498,31 @@ impl SimulationEngine {
             0.68
         };
         let (mut drive_tx, mut drive_ty) = if let Some(sxy) = ctx.nearby_screener_xy {
-            // 绕掩护肩部切入并立刻拉开与掩护人间距
-            let sx_dir = if sxy[1] >= ctx.my_xy[1] { 1.0 } else { -1.0 };
-            ctx.nav_bounds
-                .clamp(sxy[0] + ux * 2.8, sxy[1] + sx_dir * 0.85)
+            // 挡拆 Use vs Reject 几何博弈（180° 对称）：
+            // 若单防人提前封堵/冰封掩护侧，直接反向拒绝掩护（Reject）直插空虚侧；
+            // 否则紧贴掩护人外侧肩膀（~1.15m 擦肩）绕过，把追防人挂上掩护墙。
+            let scr_cross = (sxy[0] - ctx.my_xy[0]) * uy - (sxy[1] - ctx.my_xy[1]) * ux;
+            let scr_side = if scr_cross > 1.0e-6 {
+                1.0
+            } else if scr_cross < -1.0e-6 {
+                -1.0
+            } else {
+                1.0
+            };
+            let def_overplaying_screen = (cross * scr_side) > 0.35 && lateral > 0.35;
+            if def_overplaying_screen {
+                // Reject：(-uy, ux) * scr_side 指向远离掩护人一侧，直接反切空虚侧
+                ctx.nav_bounds.clamp(
+                    ctx.my_xy[0] + ux * 3.4 - uy * scr_side * 1.15,
+                    ctx.my_xy[1] + uy * 3.4 + ux * scr_side * 1.15,
+                )
+            } else {
+                // Use：(-uy, ux) * (-scr_side) 指向掩护人外侧肩部，擦肩绕过将追防人挂上掩护墙
+                ctx.nav_bounds.clamp(
+                    sxy[0] + ux * 2.8 - uy * (-scr_side) * 0.95,
+                    sxy[1] + uy * 2.8 + ux * (-scr_side) * 0.95,
+                )
+            }
         } else if ctx.dist_rim < 3.4 {
             // 已突入油漆区：直杀篮下完成终结或制造真实身体对抗犯规
             ctx.nav_bounds.clamp(
@@ -643,13 +664,16 @@ impl SimulationEngine {
         } else {
             1.0_f32
         };
+        let stall_pen = (f32::from(self.player_harnesses[ctx.slot].drive_stall_ticks) / 3.0)
+            .clamp(0.0, 1.0)
+            * 0.28;
         let contain_pen = if frontcourt_contain {
             let d_fac = ((2.70 - ctx.corridor.nearest_def_d) / 1.85).clamp(0.25, 1.0) as f32;
             let align_fac = ((1.15 - lateral) / 1.15).clamp(0.15, 1.0) as f32;
-            let iso_relief = (speed_adv.max(0.0) * 0.22 + (mobility_mismatch - 0.12).max(0.0) * 0.40).min(0.16);
-            (d_fac * align_fac * 0.36 * empty_paint_relief - iso_relief).max(0.0)
+            let iso_relief = (speed_adv.max(0.0) * 0.18 + (mobility_mismatch - 0.14).max(0.0) * 0.34).min(0.14);
+            (d_fac * align_fac * 0.52 * empty_paint_relief - iso_relief).max(0.0) + stall_pen
         } else {
-            0.0
+            stall_pen
         };
         let squared_up_wall = path_blockers >= 1
             && lateral < 0.85
@@ -902,12 +926,20 @@ impl SimulationEngine {
             let tov_cost = p_tov * epv_opp_transition;
 
             let ticks_since_catch = ctx.pass_age;
-            let recent_return_pen =
-                if self.state.ball.last_passer_roster_idx == Some(tr) && ticks_since_catch <= 14 {
-                    0.32_f32
+            let receiver_gained_adv =
+                expected_catch_def_d > 2.35 || epv_roll_or_cut_finish >= 1.15;
+            let recent_return_pen = if self.state.ball.last_passer_roster_idx == Some(tr)
+                && ticks_since_catch <= 30
+                && !receiver_gained_adv
+            {
+                if ticks_since_catch <= 14 {
+                    0.38_f32
                 } else {
-                    0.0
-                };
+                    0.24_f32
+                }
+            } else {
+                0.0
+            };
             let genuine_extra_look = (t_is_three
                 && t_dist_rim <= extra_look_three_max
                 && expected_catch_def_d > 1.95
@@ -951,17 +983,18 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let lateral_swing = libm::fabs(lead_xy[1] - ctx.my_xy[1]) > 2.4;
+            let lateral_swing = libm::fabs(lead_xy[1] - ctx.my_xy[1]) > 2.8
+                && (lead_xy[1] * ctx.my_xy[1] < 0.0 || libm::fabs(lead_xy[1] - ctx.my_xy[1]) > 4.2);
             let reversal_adv_bonus = if ctx.dist_rim > 4.5
                 && ctx.dist_rim <= 9.0
                 && ctx.no_adv_against_wall > 0.12
                 && lead_xy[0] * ctx.attack_dir > 0.5
                 && min_lane_def > 1.45
                 && recent_return_pen == 0.0
-                && (t_open > 0.20 || lateral_swing)
+                && (t_open > 0.25 || lateral_swing)
             {
                 ctx.no_adv_against_wall
-                    * (0.14 + t_open * 0.20 + if lateral_swing { 0.08 } else { 0.0 })
+                    * (0.10 + t_open * 0.18 + if lateral_swing { 0.08 } else { 0.0 })
             } else {
                 0.0
             };
@@ -1063,6 +1096,31 @@ impl SimulationEngine {
             } else {
                 0.0
             };
+            // 战术概念发起喂球奖励（SplitAction 喂肘区 HighPostHub；PostIso/FourOutOneIn 喂低位大个）
+            let concept_entry_bonus = if !ctx.my_in_backcourt
+                && min_lane_def > 1.05
+                && recent_return_pen == 0.0
+            {
+                match coach.play_concept {
+                    PlayConcept::SplitAction
+                        if target_role == OffensiveRole::HighPostHub
+                            && (3.2..=6.8).contains(&t_dist_rim) =>
+                    {
+                        0.18_f32
+                    }
+                    PlayConcept::PostIso | PlayConcept::FourOutOneIn
+                        if matches!(
+                            target_role,
+                            OffensiveRole::RollBig | OffensiveRole::HighPostHub
+                        ) && t_dist_rim <= 4.8 =>
+                    {
+                        0.14_f32
+                    }
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
             let escape_bonus = if ctx.corridor.close_def_count >= 2 {
                 0.22
             } else {
@@ -1070,6 +1128,7 @@ impl SimulationEngine {
             } + advance_pass_bonus
                 + reversal_adv_bonus
                 + role_pass_bonus
+                + concept_entry_bonus
                 + corner_outlet_bonus
                 + post_mismatch_entry_bonus
                 + mem.double_team_freq_ema * 0.06;
@@ -1170,7 +1229,8 @@ impl SimulationEngine {
             || !above_break
             || !(4.8..=10.5).contains(&ctx.dist_rim)
             || ctx.corridor.nearest_def_d >= screen_concept_def_gate
-            || (ctx.three_attr < 0.48 && ctx.corridor.nearest_def_d > 1.80)
+            || ctx.three_attr < 0.44
+            || (ctx.three_attr < 0.50 && ctx.corridor.nearest_def_d > 1.35)
             || ctx.sc_ds <= 50
             || ctx.nearby_screener_xy.is_some()
         {
@@ -1232,12 +1292,12 @@ impl SimulationEngine {
             let screen_wait_cost = ((screen_wait_s - 1.2).max(0.0) * 0.22).min(0.55);
             let (concept_screen_ev, concept_screen_align) = if in_init_zone {
                 match coach.play_concept {
-                    PlayConcept::HornsAction => (0.16_f32, 0.08_f32),
-                    PlayConcept::HighPnrSpread => (0.13_f32, 0.07_f32),
-                    PlayConcept::SplitAction => (0.09_f32, 0.06_f32),
-                    PlayConcept::FourOutOneIn => (0.06_f32, 0.04_f32),
+                    PlayConcept::HornsAction => (0.18_f32, 0.08_f32),
+                    PlayConcept::HighPnrSpread => (0.16_f32, 0.07_f32),
+                    PlayConcept::SplitAction => (0.10_f32, 0.06_f32),
+                    PlayConcept::FourOutOneIn => (0.08_f32, 0.05_f32),
+                    PlayConcept::FiveOutMotion => (0.06_f32, 0.04_f32),
                     PlayConcept::PostIso => (0.03_f32, 0.02_f32),
-                    PlayConcept::FiveOutMotion => (0.02_f32, 0.02_f32),
                 }
             } else {
                 (0.0_f32, 0.0_f32)
@@ -1258,7 +1318,7 @@ impl SimulationEngine {
                     );
                     [cx, cy]
                 },
-                expected_value: 0.90
+                expected_value: 0.86
                     + pressure_need * 0.14
                     + s_score.clamp(0.0, 0.9) * 0.10
                     + ctx.no_adv_against_wall * 0.30
@@ -1341,7 +1401,7 @@ impl SimulationEngine {
                 + if backcourt_recovery_walkup { 0.16 * (1.0 - coach.pace_bias * 0.5) } else { 0.0 }
                 - (ctx.adv.clock_urgency - 0.30).max(0.0) * 0.65
         } else {
-            0.88 + clock_patience * 0.14 + ctx.no_adv_against_wall * 0.18 + recovery_bonus * 0.45
+            0.80 + clock_patience * 0.12 + ctx.no_adv_against_wall * 0.14 + recovery_bonus * 0.45
                 - (ctx.adv.clock_urgency - 0.20).max(0.0) * 0.72
         };
         let hold_elapsed_s = if harness.intent.kind == IntentKind::Hold {

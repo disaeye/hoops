@@ -917,30 +917,32 @@ impl SimulationEngine {
                 } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_drive {
-                    max_spd * 0.99
+                    max_spd * 0.965
                 } else if is_handler_probe {
                     max_spd * eff_speed_scale.min(0.60)
                 } else if is_on_ball_def_slot {
-                    let base_def_spd = if handler_is_driving {
-                        max_spd * 0.87
+                    if handler_is_driving {
+                        max_spd * 0.95 * eff_speed_scale.max(0.92)
                     } else {
-                        max_spd * 0.96
-                    };
-                    base_def_spd * eff_speed_scale
+                        max_spd * 0.96 * eff_speed_scale
+                    }
                 } else {
                     max_spd * eff_speed_scale
                 };
                 let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
                 let ball_handle = f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
+                let def_agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
                 let drive_first_step_burst = is_drive
                     && p.burst_energy > 10.0
-                    && (cur_v < max_spd * 0.78
+                    && (cur_v < max_spd * 0.76
                         || self.state.play_screen_contact_ds[off_idx] > 0
                         || self.state.screen_ready_ticks[off_idx] > 0);
                 let max_acc = if drive_first_step_burst {
-                    (9.6 + acceleration * 3.4 + ball_handle * 1.8) * (1.0 - 0.18 * fatigue)
+                    (9.0 + acceleration * 3.2 + ball_handle * 1.6) * (1.0 - 0.18 * fatigue)
                 } else if is_handler_probe {
                     5.6 + acceleration * 2.2
+                } else if is_on_ball_def_slot && handler_is_driving {
+                    (9.2 + acceleration * 3.2 + def_agility * 1.4) * (1.0 - 0.18 * fatigue)
                 } else if is_on_ball_def_slot || eff_sprint_flag {
                     8.5 + acceleration * 3.0
                 } else {
@@ -968,11 +970,16 @@ impl SimulationEngine {
                 } else {
                     1.0
                 };
+                let closing_target_spd = if desired_norm > 1.0e-5 {
+                    (p.vx_m_s * dx + p.vy_m_s * dy) / desired_norm
+                } else {
+                    0.0
+                };
                 let closeout_slide = !is_off
                     && ((is_closeout
-                        && dist_to_ball <= 2.05
+                        && desired_norm <= 2.15
                         && cur_v > 3.3
-                        && closing_ball_spd > 2.5)
+                        && closing_target_spd > 2.4)
                         || (is_on_ball_def_slot
                             && dist_to_ball <= 2.30
                             && cur_v > 3.2

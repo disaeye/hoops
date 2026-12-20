@@ -251,7 +251,7 @@ pub fn assign_floor_slot_for_off_ball(
     handler_xy: [f64; 2],
     handler_is_driving: bool,
 ) -> FloorAssignment {
-    let all_slots = compute_floor_topology(
+    let mut all_slots = compute_floor_topology(
         geom,
         concept,
         attack_dir,
@@ -260,6 +260,36 @@ pub fn assign_floor_slot_for_off_ball(
         handler_xy,
         handler_is_driving,
     );
+    // 挡拆/背打激活时的弱侧提上（Shake & Lift）：拉开顺下与低位空间、创造弱侧跨场传球角（180° 严格对称）
+    let screen_or_post_active = !handler_is_driving
+        && (0..5).any(|p| {
+            let s = off_idx * 5 + p;
+            belief.actors[s].active
+                && matches!(
+                    crate::enums::PlayerActionState::from_u8(belief.actors[s].action_cue),
+                    Some(
+                        crate::enums::PlayerActionState::SetScreen
+                            | crate::enums::PlayerActionState::PostBackdown
+                    )
+                )
+        });
+    if screen_or_post_active {
+        for fs in &mut all_slots {
+            match fs.kind {
+                SlotKind::WeakCorner => {
+                    let (lx, ly) =
+                        nav_bounds.clamp(fs.xy[0] - attack_dir * 1.15, fs.xy[1] * 0.96);
+                    fs.xy = [lx, ly];
+                }
+                SlotKind::WeakWing => {
+                    let (lx, ly) =
+                        nav_bounds.clamp(fs.xy[0] - attack_dir * 0.45, fs.xy[1] * 0.82);
+                    fs.xy = [lx, ly];
+                }
+                _ => {}
+            }
+        }
+    }
 
     // 若有合法己方持球人则以其为锚点；传球飞行/无主球时按距 handler_xy 最近的活跃己方球员确定锚点（平局取最小 pos，严格保持 180° 对称）
     let anchor_pos_opt = if has_handler

@@ -42,6 +42,8 @@ pub enum PublicCue {
     AttackRim = 3,
     /// 掩护人拆出顺下/假掩护切向篮筐
     SlipOrRoll = 4,
+    /// 无球掩护人给射手/队友设无球掩护（Pin-Down / Flare / Split）
+    OffBallScreen = 5,
 }
 
 impl PublicCue {
@@ -52,6 +54,7 @@ impl PublicCue {
             2 => Self::CallForBall,
             3 => Self::AttackRim,
             4 => Self::SlipOrRoll,
+            5 => Self::OffBallScreen,
             _ => Self::None,
         }
     }
@@ -534,6 +537,12 @@ pub struct PlayerHarness {
     pub last_possession_id: u32,
     /// 上一拍突破通道是否已打开（用于 DEFENDER_OPENED_LANE 上升沿门控，避免常规放投时每拍触发）
     pub lane_was_open: bool,
+    /// 上一拍防守壳层角色（`ShellRole as u8`，无历史时为 `0xFF`），用于跨拍迟滞防角色抖动
+    pub prev_shell_role: u8,
+    /// 持球突破连续遭遇身体阻滞停顿拍数（用于驱动突停再决策或逼停合球）
+    pub drive_stall_ticks: u8,
+    /// 上次结束设掩护的拍号（用于单人掩护冷却，支持单回合多次掩护/二次挡拆）
+    pub last_screen_end_tick: u32,
 }
 
 impl Default for PlayerHarness {
@@ -547,6 +556,9 @@ impl Default for PlayerHarness {
             next_decision_tick: 0,
             last_possession_id: 0,
             lane_was_open: true,
+            prev_shell_role: 0xFF,
+            drive_stall_ticks: 0,
+            last_screen_end_tick: 0,
         }
     }
 }
@@ -799,6 +811,9 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
         next_decision_tick,
         last_possession_id,
         lane_was_open: (motor_flags & 32) != 0,
+        prev_shell_role: 0xFF,
+        drive_stall_ticks: 0,
+        last_screen_end_tick: 0,
     })
 }
 
@@ -810,6 +825,12 @@ pub(crate) fn write_plh1_tlv(harnesses: &[PlayerHarness; 10], out: &mut Vec<u8>)
     let payload_start = out.len();
     for h in harnesses {
         write_player_harness(h, out);
+    }
+    // 尾部扩展字段（向后兼容历史 PLH1 快照）
+    for h in harnesses {
+        h.prev_shell_role.write_canonical_le(out);
+        h.drive_stall_ticks.write_canonical_le(out);
+        h.last_screen_end_tick.write_canonical_le(out);
     }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
@@ -835,6 +856,13 @@ pub(crate) fn read_plh1_tlv_opt(
     let mut harnesses = [PlayerHarness::default(); 10];
     for h in &mut harnesses {
         *h = read_player_harness(&mut sub)?;
+    }
+    if sub.remaining() > 0 {
+        for h in &mut harnesses {
+            h.prev_shell_role = u8::read_canonical_le(&mut sub)?;
+            h.drive_stall_ticks = u8::read_canonical_le(&mut sub)?;
+            h.last_screen_end_tick = u32::read_canonical_le(&mut sub)?;
+        }
     }
     sub.ensure_eof()?;
     Ok(Some(harnesses))
@@ -993,7 +1021,8 @@ mod tests {
         assert_eq!(PublicCue::from_u8(2), PublicCue::CallForBall);
         assert_eq!(PublicCue::from_u8(3), PublicCue::AttackRim);
         assert_eq!(PublicCue::from_u8(4), PublicCue::SlipOrRoll);
-        assert_eq!(PublicCue::from_u8(5), PublicCue::None);
+        assert_eq!(PublicCue::from_u8(5), PublicCue::OffBallScreen);
+        assert_eq!(PublicCue::from_u8(6), PublicCue::None);
         assert_eq!(PublicCue::from_u8(0xFF), PublicCue::None);
     }
 
@@ -1351,5 +1380,23 @@ mod tests {
             l_meet,
             m_meet
         );
+    }
+
+    #[test]
+    fn plh1_tlv_roundtrip_preserves_m23_harness_fields() {
+        let mut arr = [PlayerHarness::default(); 10];
+        arr[2].prev_shell_role = 3;
+        arr[2].drive_stall_ticks = 4;
+        arr[2].last_screen_end_tick = 12345;
+        let mut buf = Vec::new();
+        write_plh1_tlv(&arr, &mut buf);
+        let mut reader = CanonicalReader::new(&buf);
+        let decoded = read_plh1_tlv_opt(&mut reader)
+            .expect("decode PLH1")
+            .expect("present PLH1");
+        reader.ensure_eof().expect("eof");
+        assert_eq!(decoded[2].prev_shell_role, 3);
+        assert_eq!(decoded[2].drive_stall_ticks, 4);
+        assert_eq!(decoded[2].last_screen_end_tick, 12345);
     }
 }

@@ -23,7 +23,7 @@ impl SimulationEngine {
         attack_dir: f64,
         rim_xy: (f64, f64),
         out: &mut AffordanceSet,
-    ) {
+    ) -> Option<u8> {
         let belief = &self.player_harnesses[slot].belief;
         let my_xy = belief.actors[slot].pos_xy;
         let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
@@ -32,7 +32,7 @@ impl SimulationEngine {
         if self.try_push_defense_rebound_box_out(
             slot, roster, off_idx, def_idx, attack_dir, rim_xy, my_xy, nav_bounds, out,
         ) {
-            return;
+            return None;
         }
 
         // 自身 NBA 防守三秒退防意识：油漆区计时 >= 1.2s 时主动提出最近点 tap-out 选项重置计时
@@ -51,14 +51,16 @@ impl SimulationEngine {
         // 2. 传球飞行中：射线投影接球人无人看守且本防守人是负责响应者时触发 RotateCloseout
         self.push_defense_pass_flight_closeout(&ctx, out);
 
+        let shell_role_u8 = ctx.shell.role as u8;
         // 3. 持球主防逻辑（GuardBall + 挡拆应对：FightOverScreen / GoUnderScreen / SwitchAssign）
         if ctx.is_on_ball {
             self.push_defense_on_ball_and_pnr(&ctx, out);
-            return;
+            return Some(shell_role_u8);
         }
 
         // 4. 无球防守逻辑：贴防/锁射手 + 掩护人换防 + X-Out 轮转 + 壳层分工协防博弈
         self.push_defense_off_ball_shell(&ctx, out);
+        Some(shell_role_u8)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -275,6 +277,7 @@ impl SimulationEngine {
             handler_slot,
             handler_is_driving,
             any_roller_visible,
+            ShellRole::from_u8(harness.prev_shell_role),
         );
 
         DefenseCtx {
@@ -492,8 +495,22 @@ impl SimulationEngine {
         let coach = &self.coach_intents[ctx.def_idx];
         let my_off_belief = &belief.actors[ctx.my_off_slot];
 
-        let to_rim_x = ctx.rim_xy.0 - ctx.my_off_xy[0];
-        let to_rim_y = ctx.rim_xy.1 - ctx.my_off_xy[1];
+        let handler_gathered_pre = my_off_belief.dribble_gathered;
+        let h_spd = libm::hypot(my_off_belief.vel_xy[0], my_off_belief.vel_xy[1]);
+        let cur_to_rim = libm::hypot(
+            ctx.rim_xy.0 - ctx.my_off_xy[0],
+            ctx.rim_xy.1 - ctx.my_off_xy[1],
+        );
+        // 速度提前量截线：持球人加速突破时，提前 0.25–0.32s 预判其突破轨迹并在篮筐侧正面迎胸截停
+        let t_lead = if !handler_gathered_pre && h_spd > 1.2 {
+            (0.28_f64).min((cur_to_rim * 0.45) / (h_spd + 2.0))
+        } else {
+            0.0
+        };
+        let lead_off_x = ctx.my_off_xy[0] + my_off_belief.vel_xy[0] * t_lead;
+        let lead_off_y = ctx.my_off_xy[1] + my_off_belief.vel_xy[1] * t_lead;
+        let to_rim_x = ctx.rim_xy.0 - lead_off_x;
+        let to_rim_y = ctx.rim_xy.1 - lead_off_y;
         let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
         let ux = to_rim_x / to_rim_len;
         let uy = to_rim_y / to_rim_len;
@@ -538,8 +555,8 @@ impl SimulationEngine {
             (0.0, 0.0)
         };
         let (gx, gy) = ctx.nav_bounds.clamp(
-            ctx.my_off_xy[0] + ux * guard_gap + shade_x,
-            ctx.my_off_xy[1] + uy * guard_gap + shade_y,
+            lead_off_x + ux * guard_gap + shade_x,
+            lead_off_y + uy * guard_gap + shade_y,
         );
         let guard_xy = [gx, gy];
         // 先检测持球人身边是否有进攻掩护者（仅通过 WorldBelief 可见姿态与位置）
@@ -591,7 +608,7 @@ impl SimulationEngine {
             spacing_value: 0.10,
             coach_alignment: coach.perimeter_pressure * 0.10,
             risk_cost: 0.05 + screen_collision_risk,
-            commit_ticks: 5,
+            commit_ticks: 6,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::SHOT_WINDUP
@@ -727,7 +744,9 @@ impl SimulationEngine {
         );
         // NailHelper 向罚球线钉子位收缩占位；LowMan 在弱侧向篮下中轴（"I"位）沉降预备护框（均受射手重力约束）
         if ctx.shell.role == ShellRole::NailHelper {
-            let nail_pull = (1.0 - f64::from(ctx.shooter_gravity) * 0.65).clamp(0.08, 0.35) * 0.32;
+            let nail_scale = if ctx.handler_is_driving { 0.46 } else { 0.24 };
+            let nail_pull =
+                (1.0 - f64::from(ctx.shooter_gravity) * 0.70).clamp(0.14, 0.58) * nail_scale;
             raw_sx = raw_sx * (1.0 - nail_pull) + ctx.shell.nail_xy[0] * nail_pull;
             raw_sy = raw_sy * (1.0 - nail_pull) + ctx.shell.nail_xy[1] * nail_pull;
         } else if ctx.shell.role == ShellRole::LowMan && ctx.my_off_xy[0] * ctx.attack_dir > 1.0 {
@@ -798,7 +817,7 @@ impl SimulationEngine {
             spacing_value: 0.10,
             coach_alignment: coach.perimeter_pressure * 0.14,
             risk_cost: 0.04,
-            commit_ticks: 4,
+            commit_ticks: 7,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::HANDLER_DRIVING
@@ -873,28 +892,43 @@ impl SimulationEngine {
             }
         }
 
-        // X-Out 轮转：仅当 WeakSidePerimeter 观测到 LowMan 已收缩护框且放空弱侧底角/外线时触发
-        if ctx.shell.role == ShellRole::WeakSidePerimeter && ctx.shell.low_man_collapsed {
+        // X-Out 轮转与二线补位（Help the Helper）：
+        // WeakSidePerimeter 优先一防二劈分弱侧底角与翼侧；若无更近弱侧外线，NailHelper 同步下沉补防底角
+        if matches!(
+            ctx.shell.role,
+            ShellRole::WeakSidePerimeter | ShellRole::NailHelper
+        ) && ctx.shell.low_man_collapsed
+        {
             if let Some(vac_xy) = ctx.shell.vacated_low_man_off_xy {
-                let (rx, ry) = ctx.nav_bounds.clamp(
-                    ctx.my_off_xy[0] * 0.45 + vac_xy[0] * 0.55,
-                    ctx.my_off_xy[1] * 0.45 + vac_xy[1] * 0.55,
-                );
-                out.push(Affordance {
-                    kind: IntentKind::RotateCloseout,
-                    target_slot: 0xFF,
-                    target_xy: [rx, ry],
-                    expected_value: 0.86 + coach.help_aggressiveness * 0.16,
-                    spacing_value: 0.16,
-                    coach_alignment: coach.help_aggressiveness * 0.14,
-                    risk_cost: ctx.shooter_gravity * ctx.shooter_gravity * 0.35,
-                    commit_ticks: 4,
-                    abort_mask: abort_flags::POSSESSION_CHANGED
-                        | abort_flags::BALL_OWNER_CHANGED
-                        | abort_flags::PASS_IN_FLIGHT
-                        | abort_flags::SHOT_RELEASED
-                        | abort_flags::ARRIVED_TARGET,
-                });
+                let d_to_vac = libm::hypot(ctx.my_xy[0] - vac_xy[0], ctx.my_xy[1] - vac_xy[1]);
+                let xout_eligible = ctx.shell.role == ShellRole::WeakSidePerimeter
+                    || d_to_vac < 6.8;
+                if xout_eligible {
+                    let (rx, ry) = ctx.nav_bounds.clamp(
+                        ctx.my_off_xy[0] * 0.44 + vac_xy[0] * 0.56,
+                        ctx.my_off_xy[1] * 0.44 + vac_xy[1] * 0.56,
+                    );
+                    let role_xout_boost = if ctx.shell.role == ShellRole::WeakSidePerimeter {
+                        0.10_f32
+                    } else {
+                        0.0
+                    };
+                    out.push(Affordance {
+                        kind: IntentKind::RotateCloseout,
+                        target_slot: 0xFF,
+                        target_xy: [rx, ry],
+                        expected_value: 1.08 + role_xout_boost + coach.help_aggressiveness * 0.18,
+                        spacing_value: 0.18,
+                        coach_alignment: coach.help_aggressiveness * 0.16,
+                        risk_cost: ctx.shooter_gravity * ctx.shooter_gravity * 0.18,
+                        commit_ticks: 6,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT
+                            | abort_flags::SHOT_RELEASED
+                            | abort_flags::ARRIVED_TARGET,
+                    });
+                }
             }
         }
 
@@ -1000,22 +1034,31 @@ impl SimulationEngine {
         //    强侧一传位与弱侧外线射手盯防者严守外线纪律，不盲目收缩油漆区。
         let allow_help_rim = match ctx.shell.role {
             ShellRole::LowMan => {
-                ctx.shell.rim_help_triggered || guarding_called_screener || ctx.my_off_slip_or_roll
+                ctx.shell.rim_help_triggered
+                    || ctx.shell.handler_beat_primary
+                    || guarding_called_screener
+                    || ctx.my_off_slip_or_roll
             }
             ShellRole::NailHelper => {
                 guarding_called_screener
                     || ctx.my_off_slip_or_roll
-                    || (metrics.rim_helpers_closer == 0 && metrics.handler_dist_rim < 4.0)
+                    || (metrics.rim_helpers_closer == 0
+                        && metrics.handler_dist_rim < 3.2
+                        && ctx.shell.handler_beat_primary)
             }
             ShellRole::StrongSideDeny => {
                 guarding_called_screener
                     || ctx.my_off_slip_or_roll
-                    || (metrics.rim_helpers_closer == 0 && metrics.handler_dist_rim < 2.8)
+                    || (metrics.rim_helpers_closer == 0
+                        && metrics.handler_dist_rim < 2.4
+                        && ctx.shell.handler_beat_primary)
             }
             ShellRole::WeakSidePerimeter => {
                 guarding_called_screener
                     || ctx.my_off_slip_or_roll
-                    || (metrics.rim_helpers_closer == 0 && metrics.handler_dist_rim < 3.2)
+                    || (metrics.rim_helpers_closer == 0
+                        && metrics.handler_dist_rim < 2.6
+                        && ctx.shell.handler_beat_primary)
             }
             ShellRole::OnBall => false,
         };
@@ -1077,7 +1120,7 @@ impl SimulationEngine {
                     + mem.foul_trouble_caution * 0.12
                     + metrics.def_3s_risk
                     + metrics.help_dup_pen,
-                commit_ticks: 4,
+                commit_ticks: 6,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT
@@ -1143,7 +1186,7 @@ impl SimulationEngine {
                 spacing_value: 0.12,
                 coach_alignment: coach.help_aggressiveness * 0.16,
                 risk_cost: metrics.leave_shooter_cost * 0.42,
-                commit_ticks: 3,
+                commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT

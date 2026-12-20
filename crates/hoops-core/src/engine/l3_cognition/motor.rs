@@ -100,13 +100,18 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             && !is_ball_handler
             && tb.has_ball
             && intent_kind != IntentKind::SetScreen;
+        let is_defense = team_idx != off_idx;
         let space_radius = if is_non_screen_offball_to_handler {
             2.95
+        } else if is_defense {
+            1.35
         } else {
             PERSONAL_SPACE_RADIUS_M
         };
         let strong_radius = if is_non_screen_offball_to_handler {
             2.15
+        } else if is_defense {
+            0.95
         } else {
             STRONG_REPULSION_M
         };
@@ -304,7 +309,7 @@ impl SimulationEngine {
                 h.intent.target_xy[1] - my_xy[1],
             );
             let holding_screen_pre =
-                h.intent.kind == IntentKind::SetScreen && raw_dist_to_tgt <= 0.85;
+                h.intent.kind == IntentKind::SetScreen && raw_dist_to_tgt <= 1.25;
             let is_rebound_scramble = self.state.game_phase == GamePhase::ReboundScramble;
             let team_attack_dir = if team_idx == off_idx {
                 attack_dir
@@ -428,7 +433,7 @@ impl SimulationEngine {
                             )
                         }
                         IntentKind::SetScreen => {
-                            if dist_to_tgt <= 0.85 {
+                            if dist_to_tgt <= 1.25 {
                                 // 面向持球人的追防者，使宽肩横轴垂直横亘在追防路径上，最大化各向异性物理阻挡面
                                 let tgt_xy = if usize::from(h.intent.target_slot) < 10
                                     && h.belief.actors[usize::from(h.intent.target_slot)].active
@@ -501,9 +506,23 @@ impl SimulationEngine {
                         IntentKind::GuardBall | IntentKind::DenyPass => {
                             let ball_dist_rim =
                                 libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
-                            let use_sprint = dist_to_tgt > 1.15
-                                || ball_dist_rim > self.geom.half_length_m
-                                || self.state.team_states[team_idx].intentional_foul_mode;
+                            let was_slide = self.state.players[usize::from(roster)].action_state
+                                == PlayerActionState::DefSlide;
+                            let use_sprint = if h.intent.kind == IntentKind::GuardBall {
+                                // 主防持球人是否用滑步取决于与持球人的真实物理距离（而非速度前瞻截断点距离），加 0.30m 滞回消除动作抖动
+                                let d_to_ball =
+                                    libm::hypot(ball_xy[0] - my_xy[0], ball_xy[1] - my_xy[1]);
+                                let thresh = if was_slide { 2.55 } else { 2.25 };
+                                d_to_ball > thresh
+                                    || dist_to_tgt > 3.20
+                                    || ball_dist_rim > self.geom.half_length_m
+                                    || self.state.team_states[team_idx].intentional_foul_mode
+                            } else {
+                                let thresh = if was_slide { 1.95 } else { 1.55 };
+                                dist_to_tgt > thresh
+                                    || ball_dist_rim > self.geom.half_length_m
+                                    || self.state.team_states[team_idx].intentional_foul_mode
+                            };
                             (
                                 if use_sprint {
                                     SpeedMode::Sprint
@@ -518,7 +537,7 @@ impl SimulationEngine {
                                     PlayerActionState::DefSlide
                                 }),
                                 false,
-                                if use_sprint && dist_to_tgt > 1.5 {
+                                if use_sprint && dist_to_tgt > 2.2 {
                                     [tx, ty]
                                 } else {
                                     ball_xy
@@ -1117,6 +1136,34 @@ impl SimulationEngine {
                 if shooter.footwork.dribble_status == DribbleStatus::Gathered {
                     self.backfill_diagnostic_execution(slot, None, Some("gathered_cannot_dribble"));
                     return Ok(());
+                }
+                let to_rim_x = rim_xy.0 - shooter.x_m;
+                let to_rim_y = rim_xy.1 - shooter.y_m;
+                let to_rim_d = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+                let rim_prog_v = (shooter.vx_m_s * to_rim_x + shooter.vy_m_s * to_rim_y) / to_rim_d;
+                let in_body_contact = self.state.slot_contact_timer_ds[slot] > 0;
+                if in_body_contact && rim_prog_v < 1.85 && to_rim_d > 2.0 {
+                    self.player_harnesses[slot].drive_stall_ticks =
+                        self.player_harnesses[slot].drive_stall_ticks.saturating_add(1);
+                } else {
+                    self.player_harnesses[slot].drive_stall_ticks = 0;
+                }
+                let stall_t = self.player_harnesses[slot].drive_stall_ticks;
+                if stall_t >= 3 {
+                    // 突破被防守人胸口顶住停滞：立刻解锁重决策（分球/呼掩护/背打/撤步）
+                    self.player_harnesses[slot].intent.commit_ticks = 0;
+                    self.player_harnesses[slot].next_decision_tick = self.state.sim_tick;
+                    let handle_n = f32::from(
+                        self.teams[off_idx].players[usize::from(owner_r) % 15].attributes
+                            [AttrIdx::BallHandle],
+                    ) / 99.0;
+                    if stall_t >= 5 && handle_n < 0.78 {
+                        shooter.footwork.dribble_status = DribbleStatus::Gathered;
+                        shooter.action_state = PlayerActionState::Idle;
+                        self.player_harnesses[slot].drive_stall_ticks = 0;
+                        self.sync_ball_with_owner();
+                        return Ok(());
+                    }
                 }
                 let initiating_drive = shooter.action_state != PlayerActionState::Drive;
                 shooter.action_state = PlayerActionState::Drive;

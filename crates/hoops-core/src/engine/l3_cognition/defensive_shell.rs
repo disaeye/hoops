@@ -12,17 +12,32 @@ use crate::physics::CourtGeometry;
 
 /// 去中心化防守壳层角色（0-alloc, `Copy`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ShellRole {
     /// 主防持球人
-    OnBall,
+    OnBall = 0,
     /// 强侧（球侧）一传位紧逼/拒传防守人：保持强侧纪律，不被打穿绝不盲目收缩篮下
-    StrongSideDeny,
+    StrongSideDeny = 1,
     /// 弱侧高位/罚球线钉子位（Nail）协防人：仅在持球人实际突破外线平面朝钉子位/油漆区攻击时触发假协防回撤
-    NailHelper,
+    NailHelper = 2,
     /// 弱侧最深护框协防人（Low Man）：在突破深入（`handler_dist_rim < 6.2m`）或顺下切入时承担首要 `HelpRim` / 顶顺下职责
-    LowMan,
+    LowMan = 3,
     /// 弱侧非 LowMan 外线防守人：稳守射手，仅在 LowMan 已收缩护框（X-Out 轮转）或传球飞向己方防区无人看守队友时执行 `RotateCloseout`
-    WeakSidePerimeter,
+    WeakSidePerimeter = 4,
+}
+
+impl ShellRole {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::OnBall),
+            1 => Some(Self::StrongSideDeny),
+            2 => Some(Self::NailHelper),
+            3 => Some(Self::LowMan),
+            4 => Some(Self::WeakSidePerimeter),
+            _ => None,
+        }
+    }
 }
 
 /// 单名防守人从自身 `WorldBelief` 推导出的壳层态势上下文（0-alloc, `Copy`）。
@@ -31,11 +46,13 @@ pub struct ShellAssignment {
     pub role: ShellRole,
     /// 罚球线钉子位（Nail）坐标（动态适配 NBA/FIBA 与攻防方向）
     pub nail_xy: [f64; 2],
-    /// 弱侧 LowMan 是否已收缩护框（距篮筐 < 2.85m），用于驱动弱侧外线 X-Out 轮转
+    /// 弱侧 LowMan 是否已收缩护框（距篮筐 < 3.65m 且脱离原对位 > 2.0m），用于驱动弱侧外线 X-Out 轮转
     pub low_man_collapsed: bool,
     /// 持球人是否正在越过外线平面向钉子位/油漆区施压突破
     pub handler_penetrating_perimeter: bool,
-    /// 是否达到 LowMan 护框/顶顺下触发条件（突破深入 < 6.2m 或可见顺下者）
+    /// 持球人是否已实质过掉主防人（主防人落后于篮筐侧或失位 > 1.75m）
+    pub handler_beat_primary: bool,
+    /// 是否达到 LowMan 护框/顶顺下触发条件（突破深入 < 6.8m / 已过主防人 / 可见顺下者）
     pub rim_help_triggered: bool,
     /// 若 LowMan 已收缩护框，记录其被放空的弱侧进攻人对位坐标（用于 X-Out 轮转参考）
     pub vacated_low_man_off_xy: Option<[f64; 2]>,
@@ -82,6 +99,7 @@ pub fn classify_defensive_shell(
     handler_slot: usize,
     handler_is_driving: bool,
     any_roller_visible: bool,
+    _prev_role: Option<ShellRole>,
 ) -> ShellAssignment {
     let pos_idx = slot % 5;
     let my_off_pos = usize::from(matchups[pos_idx]).min(4);
@@ -95,8 +113,31 @@ pub fn classify_defensive_shell(
     let perim_plane = (geom.three_arc_radius_m + 0.35).max(7.2);
     let handler_penetrating_perimeter =
         (handler_is_driving && handler_dist_rim < perim_plane) || handler_dist_rim < 5.6;
-    let rim_help_triggered = (handler_dist_rim < 6.8 && handler_is_driving)
-        || handler_dist_rim < 5.2
+    // 检测第一道主防人是否已被持球人过掉（纯基于 WorldBelief 物理位置，180° 对称）
+    let mut handler_beat_primary = false;
+    if has_handler && handler_is_driving && handler_dist_rim < 7.2 {
+        let mut primary_def_slot: Option<usize> = None;
+        for (d_pos, &m_off) in matchups.iter().enumerate() {
+            let d_slot = def_idx * 5 + d_pos;
+            if belief.actors[d_slot].active
+                && off_idx * 5 + usize::from(m_off).min(4) == handler_slot
+            {
+                primary_def_slot = Some(d_slot);
+                break;
+            }
+        }
+        if let Some(pd_slot) = primary_def_slot {
+            let pd_xy = belief.actors[pd_slot].pos_xy;
+            let pd_d_rim = libm::hypot(rim_xy.0 - pd_xy[0], rim_xy.1 - pd_xy[1]);
+            let pd_gap = libm::hypot(pd_xy[0] - handler_xy[0], pd_xy[1] - handler_xy[1]);
+            if pd_d_rim > handler_dist_rim - 0.15 || pd_gap > 1.75 {
+                handler_beat_primary = true;
+            }
+        }
+    }
+    let rim_help_triggered = (handler_dist_rim < 6.8 && handler_is_driving && handler_beat_primary)
+        || (handler_dist_rim < 5.2 && handler_is_driving)
+        || handler_dist_rim < 4.4
         || any_roller_visible;
 
     if has_handler && handler_slot == my_off_slot {
@@ -105,6 +146,7 @@ pub fn classify_defensive_shell(
             nail_xy,
             low_man_collapsed: false,
             handler_penetrating_perimeter,
+            handler_beat_primary,
             rim_help_triggered,
             vacated_low_man_off_xy: None,
             weak_side_xout_ready: false,
@@ -170,6 +212,18 @@ pub fn classify_defensive_shell(
         } else {
             0.0
         };
+        // 纯公开运动学滞回（所有 5 名防守人计算完全一致，杜绝双 LowMan 分裂）：已向篮筐沉降或已站住油漆区中轴者获得 -0.22 稳定加权
+        let ds = &belief.actors[def_idx * 5 + d_pos];
+        let d_xy = ds.pos_xy;
+        let rim_vx = rim_xy.0 - d_xy[0];
+        let rim_vy = rim_xy.1 - d_xy[1];
+        let rim_dist = libm::hypot(rim_vx, rim_vy);
+        let closing_rim_v = (ds.vel_xy[0] * rim_vx + ds.vel_xy[1] * rim_vy) / rim_dist.max(0.2);
+        let hyst_low_bonus = if closing_rim_v > 0.8 {
+            -0.22
+        } else {
+            0.0
+        };
         let reach_score = (if d < 3.5 {
             // 油漆区/扣篮位对位天然最近护框，弱侧微小优先打破平局
             d - if off_weak[d_pos] { 0.25 } else { 0.0 }
@@ -178,7 +232,7 @@ pub fn classify_defensive_shell(
             d + 4.5
         } else {
             d
-        }) + role_low_bias + gravity_help_bias;
+        }) + role_low_bias + gravity_help_bias + hyst_low_bonus;
         if reach_score + 0.05 < low_man_score {
             low_man_score = reach_score;
             low_man_pos = Some(d_pos);
@@ -195,7 +249,7 @@ pub fn classify_defensive_shell(
             let lm_d_rim = libm::hypot(rim_xy.0 - lm_xy[0], rim_xy.1 - lm_xy[1]);
             let lm_off_xy = off_xy_by_def[lm_pos];
             let lm_off_gap = libm::hypot(lm_xy[0] - lm_off_xy[0], lm_xy[1] - lm_off_xy[1]);
-            if lm_d_rim < 2.85 && lm_off_gap > 2.4 {
+            if lm_d_rim < 3.65 && lm_off_gap > 2.0 {
                 low_man_collapsed = true;
                 vacated_low_man_off_xy = Some(lm_off_xy);
             }
@@ -234,8 +288,21 @@ pub fn classify_defensive_shell(
         } else {
             0.0
         };
-        let d_nail =
-            libm::hypot(oxy[0] - nail_xy[0], oxy[1] - nail_xy[1]) + role_nail_bias + nail_gravity_bias;
+        let ds = &belief.actors[def_idx * 5 + d_pos];
+        let d_xy = ds.pos_xy;
+        let nail_vx = nail_xy[0] - d_xy[0];
+        let nail_vy = nail_xy[1] - d_xy[1];
+        let nail_dist = libm::hypot(nail_vx, nail_vy);
+        let closing_nail_v = (ds.vel_xy[0] * nail_vx + ds.vel_xy[1] * nail_vy) / nail_dist.max(0.2);
+        let hyst_nail_bonus = if closing_nail_v > 0.8 {
+            -0.20
+        } else {
+            0.0
+        };
+        let d_nail = libm::hypot(oxy[0] - nail_xy[0], oxy[1] - nail_xy[1])
+            + role_nail_bias
+            + nail_gravity_bias
+            + hyst_nail_bonus;
         if d_nail + 0.05 < best_nail_d {
             best_nail_d = d_nail;
             nail_pos = Some(d_pos);
@@ -285,6 +352,7 @@ pub fn classify_defensive_shell(
         nail_xy,
         low_man_collapsed,
         handler_penetrating_perimeter,
+        handler_beat_primary,
         rim_help_triggered,
         vacated_low_man_off_xy,
         weak_side_xout_ready,
@@ -388,6 +456,7 @@ mod tests {
                 0,
                 false,
                 false,
+                None,
             );
             let home_def = classify_defensive_shell(
                 &b_away_off,
@@ -405,6 +474,7 @@ mod tests {
                 5,
                 false,
                 false,
+                None,
             );
             assert_eq!(away_def.role, exp_role, "away defender pos {pos} mismatch");
             assert_eq!(
@@ -469,6 +539,7 @@ mod tests {
             0,
             true,
             false,
+            None,
         );
         let home_d4 = classify_defensive_shell(
             &b_away,
@@ -486,6 +557,7 @@ mod tests {
             5,
             true,
             false,
+            None,
         );
         assert_eq!(away_d4.role, ShellRole::LowMan);
         assert_eq!(home_d4.role, ShellRole::LowMan);
@@ -516,13 +588,51 @@ mod tests {
 
         let d3 = classify_defensive_shell(
             &b, &geom, 8, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes, [6.0, 4.2], true, 0, true, false,
+            &off_threes, [6.0, 4.2], true, 0, true, false, None,
         );
         let d4 = classify_defensive_shell(
             &b, &geom, 9, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes, [6.0, 4.2], true, 0, true, false,
+            &off_threes, [6.0, 4.2], true, 0, true, false, None,
         );
         assert_eq!(d4.role, ShellRole::LowMan, "Non-shooter defender must absorb LowMan help duty");
         assert_ne!(d3.role, ShellRole::LowMan, "Elite corner sniper defender must stay home");
+    }
+
+    #[test]
+    fn shell_role_hysteresis_and_handler_beat_primary_detection() {
+        let geom = nba_geom();
+        let home_rim = geom.rim_xy(1.0);
+        let matchups = [0u8, 1, 2, 3, 4];
+        let off_pts = [
+            (7.5, 2.2),   // handler driving toward rim
+            (11.0, 6.0),  // strong corner
+            (6.0, 4.5),   // strong wing
+            (10.5, -5.2), // weak corner
+            (10.2, -4.8), // weak dunker/slot
+        ];
+        let mut b = WorldBelief::default();
+        b.ball.owner_slot = 0;
+        for (i, &(ox, oy)) in off_pts.iter().enumerate() {
+            b.actors[i] = make_slot(ox, oy);
+            b.actors[5 + i] = make_slot(ox + 0.8, oy * 0.85);
+        }
+        b.actors[0].has_ball = true;
+        // Put primary defender (slot 5) BEHIND the driving handler -> handler_beat_primary must trigger
+        b.actors[5] = make_slot(6.2, 2.3);
+        let off_threes = [0.80, 0.78, 0.75, 0.76, 0.76];
+
+        // Give defender 8 (pos 3) velocity moving toward rim -> public kinematic hysteresis elects pos 3 identically for all defenders
+        b.actors[8].vel_xy = [1.5, 1.5];
+        let d3 = classify_defensive_shell(
+            &b, &geom, 8, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &off_threes, [7.5, 2.2], true, 0, true, false, None,
+        );
+        let d4 = classify_defensive_shell(
+            &b, &geom, 9, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
+            &off_threes, [7.5, 2.2], true, 0, true, false, None,
+        );
+        assert!(d3.handler_beat_primary, "primary defender behind handler must flag handler_beat_primary");
+        assert_eq!(d3.role, ShellRole::LowMan, "rim-closing weak-side defender must elect LowMan");
+        assert_ne!(d4.role, ShellRole::LowMan, "peer defender must agree on single LowMan (100% consensus)");
     }
 }

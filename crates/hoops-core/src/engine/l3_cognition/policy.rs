@@ -4,9 +4,9 @@
 //! - 接入只读 5 阶段 `DecisionDiagnosticProbe`（关闭时 0 分配）。
 
 use crate::decision::{DecisionKind, LegalAction};
+use crate::engine::l3_cognition::defensive_shell::classify_defensive_shell;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::affordance::{Affordance, AffordanceSet};
-use crate::engine::l3_cognition::defensive_shell::classify_defensive_shell;
 use crate::engine::l3_cognition::harness::{ActiveIntent, IntentKind, PublicCue};
 use crate::engine::probes::decision_diagnostic_probe::{
     DecisionDiagnosticConfig, DecisionDiagnosticProbe, DecisionDiagnosticRecord,
@@ -57,7 +57,13 @@ impl SimulationEngine {
             || (is_offense && !is_handler && !prev_kind.is_off_ball())
             || (!is_offense && !prev_kind.is_defense());
 
-        let offball_crowded = if is_offense && !is_handler && prev_kind != IntentKind::SetScreen {
+        let offball_crowded = if is_offense
+            && !is_handler
+            && !matches!(
+                prev_kind,
+                IntentKind::SetScreen | IntentKind::Cut | IntentKind::PopOut
+            )
+        {
             let b = &self.player_harnesses[slot].belief;
             let my_xy = b.actors[slot].pos_xy;
             let mut min_m = 99.0_f64;
@@ -127,14 +133,25 @@ impl SimulationEngine {
             let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
             let rim_xy = self.geom.rim_xy(attack_dir);
             let ball_dist_rim = libm::hypot(rim_xy.0 - b.pos_xy[0], rim_xy.1 - b.pos_xy[1]);
-            let ball_spd = libm::hypot(b.vel_xy[0], b.vel_xy[1]);
-            ball_dist_rim > self.geom.half_length_m || ball_spd > 3.5
+            ball_dist_rim > self.geom.half_length_m || b.in_flight
         };
         let def_urgent = !is_offense
             && (is_on_ball_def
                 || def_3s_urgent
                 || self.player_harnesses[slot].belief.ball.in_flight
                 || ball_transition_urgent);
+        let called_for_screen_urgent = is_offense
+            && !is_handler
+            && matches!(prev_kind, IntentKind::Relocate | IntentKind::HoldSpace)
+            && {
+                let b = &self.player_harnesses[slot].belief;
+                let hs = b.ball.owner_slot as usize;
+                hs < 10
+                    && hs / 5 == off_idx
+                    && b.actors[hs].active
+                    && b.actors[hs].signal_cue == PublicCue::CallScreen as u8
+                    && b.actors[hs].signal_target_slot == slot as u8
+            };
 
         let my_xy_now = self.player_harnesses[slot].belief.actors[slot].pos_xy;
         let txy_now = self.player_harnesses[slot].intent.target_xy;
@@ -144,6 +161,7 @@ impl SimulationEngine {
             && !domain_changed
             && !offball_crowded
             && !def_urgent
+            && !called_for_screen_urgent
             && sim_tick < self.player_harnesses[slot].next_decision_tick
             && (dist_tgt_now > 0.45
                 || self.player_harnesses[slot].intent.elapsed_ticks
@@ -157,17 +175,22 @@ impl SimulationEngine {
             return;
         }
 
-        let affordances = self.extract_affordances(slot, off_idx, def_idx);
+        let (affordances, computed_shell_role) =
+            self.extract_affordances_with_shell(slot, off_idx, def_idx);
+        if let Some(sr_u8) = computed_shell_role {
+            self.player_harnesses[slot].prev_shell_role = sr_u8;
+        }
         if affordances.len == 0 {
             return;
         }
 
         let in_commit = !domain_changed
             && !def_3s_urgent
+            && !called_for_screen_urgent
             && !(offball_crowded
                 && (prev_kind == IntentKind::HoldSpace
                     || (prev_kind == IntentKind::Relocate
-                        && self.player_harnesses[slot].intent.elapsed_ticks >= 2)))
+                        && self.player_harnesses[slot].intent.elapsed_ticks >= 4)))
             && self.player_harnesses[slot].intent.elapsed_ticks
                 < self.player_harnesses[slot].intent.commit_ticks;
 
@@ -440,6 +463,12 @@ impl SimulationEngine {
         };
 
         let h = &mut self.player_harnesses[slot];
+        if prev_intent.kind == IntentKind::SetScreen && chosen.kind != IntentKind::SetScreen {
+            h.last_screen_end_tick = sim_tick;
+        }
+        if prev_intent.kind == IntentKind::Drive && chosen.kind != IntentKind::Drive {
+            h.drive_stall_ticks = 0;
+        }
         let same_kind = !domain_changed && chosen.kind == prev_intent.kind;
         let target_shifted = libm::hypot(
             final_target[0] - prev_intent.target_xy[0],
@@ -715,6 +744,7 @@ impl SimulationEngine {
                 handler_slot_idx,
                 handler_is_driving,
                 any_roller_visible,
+                crate::engine::l3_cognition::defensive_shell::ShellRole::from_u8(h.prev_shell_role),
             );
             Some(format!("{:?}", shell.role))
         } else {

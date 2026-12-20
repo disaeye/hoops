@@ -877,31 +877,62 @@ impl SimulationEngine {
                         let ride = orig_hip_ride[ride_r];
                         let first_contact = !riding[ride_r];
                         riding[ride_r] = true;
-                        let mut bump = 0.55 + h_adv.max(0.0) * 0.90 + f64::from(ride) * 0.06;
-                        let mut rec = ride_rec.max(2);
+                        // 持续顶防不再在 hip_ride_max 后反常弹飞防守人，仅维持饱和骑髋计数
                         if first_contact {
-                            if f64::from(ride) >= hip_ride_max {
-                                bump *= 1.6;
-                                rec = rec.max(4);
-                                self.state.players[ride_r].hip_ride_ticks = 0;
-                            } else {
-                                self.state.players[ride_r].hip_ride_ticks = ride.saturating_add(1);
-                            }
+                            let max_ride = (hip_ride_max.round().clamp(1.0, 20.0)) as u8;
+                            self.state.players[ride_r].hip_ride_ticks =
+                                ride.saturating_add(1).min(max_ride);
                         }
-                        let inv_sum = (pair_inv_a + pair_inv_b).max(1.0e-6);
-                        let (h_inv, d_inv) = if h_ia == ia {
-                            (pair_inv_a, pair_inv_b)
+                        let (h_inv, d_inv, h_lev, d_lev) = if h_ia == ia {
+                            (pair_inv_a, pair_inv_b, lev_a, lev_b)
                         } else {
-                            (pair_inv_b, pair_inv_a)
+                            (pair_inv_b, pair_inv_a, lev_b, lev_a)
                         };
+                        let def_share = (d_lev / (h_lev + d_lev).max(1.0e-4)).clamp(0.28, 0.78);
+                        // 物理胸口法向阻滞：当突破人正向冲入防守人躯干时，按双方杠杆率吸收突破人法向速度
+                        let n_hx = nx * sign;
+                        let n_hy = ny * sign;
+                        let v_inward = (orig_v[h_ia].0 - orig_v[d_ia].0) * n_hx
+                            + (orig_v[h_ia].1 - orig_v[d_ia].1) * n_hy;
+                        if v_inward > 0.05 {
+                            let def_perim =
+                                f64::from(d_snap.attributes[AttrIdx::PerimeterDefense]) / 99.0;
+                            let wall_stop =
+                                (0.36 + 0.40 * def_share + 0.14 * def_perim).clamp(0.35, 0.84);
+                            let absorb_dv = v_inward * wall_stop * overlap_factor;
+                            add_dv[h_ia].0 -= n_hx * absorb_dv;
+                            add_dv[h_ia].1 -= n_hy * absorb_dv;
+                            // 防守人承受按质量比传递的轻微后坐，绝不被无条件吹飞
+                            let recoil_dv = v_inward * (1.0 - def_share) * 0.32 * overlap_factor;
+                            add_dv[d_ia].0 += n_hx * recoil_dv;
+                            add_dv[d_ia].1 += n_hy * recoil_dv;
+                            damp_scale[h_ia] *= (1.0 - 0.34 * def_share).clamp(0.56, 0.88);
+                            self.state.players[h_r].burst_energy =
+                                (self.state.players[h_r].burst_energy - (0.6 + 0.9 * def_share))
+                                    .max(0.0);
+                        }
+                        let bump = 0.36 + h_adv.max(0.0) * 0.62;
+                        let inv_sum = (pair_inv_a + pair_inv_b).max(1.0e-6);
                         let dv_h = bump * (2.0 * h_inv / inv_sum);
                         let dv_d = bump * (2.0 * d_inv / inv_sum);
-                        add_dv[d_ia].0 += nx * dv_d * sign;
-                        add_dv[d_ia].1 += ny * dv_d * sign;
-                        add_dv[h_ia].0 -= nx * dv_h * sign;
-                        add_dv[h_ia].1 -= ny * dv_h * sign;
-                        self.state.players[ride_r].contact_recovery_ticks =
-                            self.state.players[ride_r].contact_recovery_ticks.max(rec);
+                        add_dv[d_ia].0 += n_hx * dv_d;
+                        add_dv[d_ia].1 += n_hy * dv_d;
+                        add_dv[h_ia].0 -= n_hx * dv_h;
+                        add_dv[h_ia].1 -= n_hy * dv_h;
+                        // 对抗恢复按对抗胜负双向施加，而非单方面惩罚防守人
+                        if h_adv > 0.12 {
+                            self.state.players[ride_r].contact_recovery_ticks =
+                                self.state.players[ride_r]
+                                    .contact_recovery_ticks
+                                    .max(ride_rec.max(2));
+                        } else {
+                            self.state.players[h_r].contact_recovery_ticks =
+                                self.state.players[h_r].contact_recovery_ticks.max(2);
+                            if h_adv < -0.10 {
+                                self.state.players[h_r].contact_recovery_ticks =
+                                    self.state.players[h_r].contact_recovery_ticks.max(3);
+                            }
+                        }
                         if in_sustained_envelope {
                             let def_fric = 0.45
                                 * (f64::from(d_snap.attributes[AttrIdx::Strength]) / 99.0)
@@ -911,7 +942,7 @@ impl SimulationEngine {
                             let att_slip = 0.45
                                 * (f64::from(h_snap.attributes[AttrIdx::Strength]) / 99.0)
                                 + 0.55 * (f64::from(h_snap.attributes[AttrIdx::BallHandle]) / 99.0);
-                            let mu_t = (0.16 + 0.24 * def_fric - 0.14 * att_slip).clamp(0.08, 0.36)
+                            let mu_t = (0.22 + 0.28 * def_fric - 0.14 * att_slip).clamp(0.12, 0.44)
                                 * overlap_factor;
                             let rel_vt_att = (orig_v[h_ia].0 - orig_v[d_ia].0) * tx
                                 + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
@@ -920,9 +951,9 @@ impl SimulationEngine {
                             tangential_friction_applied = true;
                         }
                         if h_adv < -0.10 {
-                            damp_scale[h_ia] *= 0.74;
+                            damp_scale[h_ia] *= 0.72;
                             self.state.players[h_r].burst_energy =
-                                (self.state.players[h_r].burst_energy - 0.8).max(0.0);
+                                (self.state.players[h_r].burst_energy - 0.9).max(0.0);
                         }
                     };
                 if drive_a || drive_b {

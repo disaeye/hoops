@@ -199,10 +199,42 @@ impl SimulationEngine {
         let def_turned_head = def_look_away > 1.32 && my_def_d > 1.45;
         let def_overplaying = my_def_d < 1.55
             && libm::hypot(my_def_xy[0] - rim_xy.0, my_def_xy[1] - rim_xy.1) > dist_rim + 0.25;
+        // 检测队友是否正在为我设无球掩护（Pin-Down / Split / Flare）
+        let mut offball_screen_xy: Option<[f64; 2]> = None;
+        for p in 0..5 {
+            let s = off_idx * 5 + p;
+            if s == slot || !belief.actors[s].active {
+                continue;
+            }
+            let ts = &belief.actors[s];
+            if ts.signal_cue == PublicCue::OffBallScreen as u8 && ts.signal_target_slot == slot as u8
+            {
+                offball_screen_xy = Some(ts.pos_xy);
+                break;
+            }
+        }
+        let h_dist_rim_cut = libm::hypot(rim_xy.0 - handler_xy[0], rim_xy.1 - handler_xy[1]);
+        let handler_in_post_or_elbow = has_handler
+            && (belief.actors[handler_slot].action_cue == PlayerActionState::PostBackdown as u8
+                || (coach.slot_roles[handler_slot % 5] == OffensiveRole::HighPostHub
+                    && (3.0..=6.8).contains(&h_dist_rim_cut)));
+        let split_45_cut = handler_in_post_or_elbow
+            && my_xy[0] * attack_dir > 0.5
+            && (4.2..=8.8).contains(&dist_rim)
+            && my_def_d > 1.25;
+        let weak_side_drive_cut = has_handler
+            && handler_is_driving
+            && h_dist_rim_cut < 5.6
+            && (my_xy[1] * handler_xy[1] < -0.5)
+            && my_def_d > 1.85;
         if dist_rim > 2.6
             && dist_rim < 9.5
-            && paint_crowd == 0
-            && (def_turned_head || def_overplaying)
+            && (paint_crowd == 0 || offball_screen_xy.is_some())
+            && (def_turned_head
+                || def_overplaying
+                || offball_screen_xy.is_some()
+                || split_45_cut
+                || weak_side_drive_cut)
         {
             let head_bonus = if def_turned_head {
                 ((def_look_away - 1.0) as f32 * 0.36).clamp(0.15, 0.55)
@@ -210,25 +242,51 @@ impl SimulationEngine {
                 0.0
             };
             let backdoor_bonus = if def_overplaying { 0.35_f32 } else { 0.0 };
-            let (cut_x, cut_y) = nav_bounds.clamp(
-                rim_xy.0 - attack_dir * 1.45,
-                (my_xy[1] * 0.22).clamp(-1.8, 1.8),
-            );
+            let tactical_cut_bonus = if offball_screen_xy.is_some() {
+                0.34_f32
+            } else if split_45_cut {
+                0.24_f32
+            } else if weak_side_drive_cut {
+                0.22_f32
+            } else {
+                0.0
+            };
+            let (cut_x, cut_y) = if let Some(sxy) = offball_screen_xy {
+                // 绕无球掩护兜出：强三分射手兜向三分弧顶/翼侧接球投，终结型切向篮筐
+                if three_attr >= 0.74 {
+                    let y_sgn = if sxy[1] > 1.0e-6 { 1.0 } else if sxy[1] < -1.0e-6 { -1.0 } else { attack_dir };
+                    nav_bounds.clamp(
+                        rim_xy.0 - attack_dir * (self.geom.three_arc_radius_m + 0.35),
+                        (sxy[1] - y_sgn * 1.35).clamp(-nav_bounds.max_y + 0.6, nav_bounds.max_y - 0.6),
+                    )
+                } else {
+                    nav_bounds.clamp(
+                        rim_xy.0 - attack_dir * 1.55,
+                        (sxy[1] * 0.30).clamp(-1.8, 1.8),
+                    )
+                }
+            } else {
+                nav_bounds.clamp(
+                    rim_xy.0 - attack_dir * 1.45,
+                    (my_xy[1] * 0.22).clamp(-1.8, 1.8),
+                )
+            };
             let cut_target = [cut_x, cut_y];
             out.push(Affordance {
                 kind: IntentKind::Cut,
                 target_slot: my_def_slot,
                 target_xy: cut_target,
-                expected_value: 0.68
+                expected_value: 0.70
                     + fin_attr * 0.26
                     + speed_attr * 0.14
                     + head_bonus
                     + backdoor_bonus
+                    + tactical_cut_bonus
                     + (1.0 - adv.rim_protection_index) * 0.16,
-                spacing_value: 0.10,
-                coach_alignment: coach.paint_attack_bias * 0.10,
-                risk_cost: 0.12,
-                commit_ticks: 6,
+                spacing_value: 0.12,
+                coach_alignment: coach.paint_attack_bias * 0.12,
+                risk_cost: 0.10,
+                commit_ticks: 7,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT
@@ -545,15 +603,28 @@ impl SimulationEngine {
         }
         let is_holding_screen =
             self.state.players[usize::from(roster)].action_state == PlayerActionState::SetScreen;
-        let screen_contacted = self.state.play_screen_contact_ds[off_idx] >= 2
+        let held_long_enough = harness.intent.elapsed_ticks >= 7;
+        let is_offball_screen =
+            was_screening && has_handler && harness.intent.target_slot != handler_slot as u8;
+        let screen_contacted = self.state.play_screen_contact_ds[off_idx] >= 5
             || (is_holding_screen
+                && held_long_enough
                 && self.state.players[usize::from(roster)].contact_recovery_ticks > 0);
-        let handler_used_or_left = (handler_is_driving && dist_to_handler > 1.8)
-            || (is_holding_screen && dist_to_handler > 3.2);
-        let screen_value_lost =
-            !has_handler || (is_holding_screen && (h_dist_rim < 4.5 || h_def_d > 2.35));
-        let screen_completed =
-            was_screening && (screen_contacted || handler_used_or_left || screen_value_lost);
+        let handler_used_or_left = !is_offball_screen
+            && held_long_enough
+            && ((handler_is_driving && dist_to_handler > 2.2)
+                || (is_holding_screen && dist_to_handler > 3.6));
+        let offball_screen_done = is_offball_screen && harness.intent.elapsed_ticks >= 9;
+        let screen_value_lost = !has_handler
+            || (!is_offball_screen
+                && is_holding_screen
+                && held_long_enough
+                && (h_dist_rim < 4.2 || h_def_d > 2.55));
+        let screen_completed = was_screening
+            && (screen_contacted
+                || handler_used_or_left
+                || offball_screen_done
+                || screen_value_lost);
 
         // 动态 PopOut 目标点：基于 self.geom.three_arc_radius_m 与球员自身三分射程动态计算
         let pop_r =
@@ -740,12 +811,14 @@ impl SimulationEngine {
             // 持球人具备外线投射威胁或主动要挡拆时，内线才上提设弧顶持球掩护（否则防守直接绕下堆禁区）
             let handler_screen_worthy =
                 h_three_attr >= 0.48 || (handler_calling_screen && observer_in_frontcourt);
+            let own_screen_ready = harness.last_screen_end_tick == 0
+                || self.state.sim_tick >= harness.last_screen_end_tick.saturating_add(18);
             if (4.8..=11.5).contains(&h_dist_rim)
                 && h_above_break
                 && h_def_d < max_h_def_d
                 && handler_screen_worthy
-                && self.state.play_screen_contact_ds[off_idx] == 0
-                && dist_to_handler > 1.40
+                && own_screen_ready
+                && dist_to_handler > 1.35
                 && dist_to_handler < max_screen_dist
                 && !another_screener
                 && eligible_screener
@@ -820,13 +893,105 @@ impl SimulationEngine {
                     risk_cost: 0.08
                         + (dist_to_handler as f32 * 0.024)
                         + (clock_urgency - 0.45).max(0.0) * 0.40,
-                    commit_ticks: 7,
+                    commit_ticks: 12,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
                         | abort_flags::PASS_IN_FLIGHT
-                        | abort_flags::SHOT_RELEASED
-                        | abort_flags::SCREEN_CONTACT,
+                        | abort_flags::SHOT_RELEASED,
                 });
+            } else if own_screen_ready
+                && !handler_is_driving
+                && observer_in_frontcourt
+                && eligible_screener
+                && !another_screener
+                && h_dist_rim < 9.2
+                && h_def_d < 2.45
+                && (coach.play_concept == PlayConcept::SplitAction
+                    || (h_three_attr >= 0.48
+                        && matches!(
+                            coach.play_concept,
+                            PlayConcept::HornsAction | PlayConcept::FiveOutMotion
+                        )))
+            {
+                // 一等公民无球掩护（Pin-Down / Flare / Split Screen）：
+                // 为被紧盯的无球射手（MovementShooter / CornerSpacer）设立物理掩护墙
+                let mut best_offball_target: Option<(u8, [f64; 2], f32)> = None;
+                for p in 0..5 {
+                    let s = off_idx * 5 + p;
+                    if s == slot || s == handler_slot || !belief.actors[s].active {
+                        continue;
+                    }
+                    let t_role = coach.slot_roles[p];
+                    if !matches!(
+                        t_role,
+                        OffensiveRole::MovementShooter | OffensiveRole::CornerSpacer
+                    ) {
+                        continue;
+                    }
+                    let t_xy = belief.actors[s].pos_xy;
+                    if t_xy[0] * attack_dir <= 0.5 {
+                        continue;
+                    }
+                    let d_me_t = libm::hypot(t_xy[0] - my_xy[0], t_xy[1] - my_xy[1]);
+                    if !(1.5..=6.2).contains(&d_me_t) {
+                        continue;
+                    }
+                    // 找该射手的最近防守人
+                    let mut td_d = 99.0_f64;
+                    let mut td_xy = t_xy;
+                    for dp in 0..5 {
+                        let ds_slot = def_idx * 5 + dp;
+                        if !belief.actors[ds_slot].active {
+                            continue;
+                        }
+                        let dd = libm::hypot(
+                            belief.actors[ds_slot].pos_xy[0] - t_xy[0],
+                            belief.actors[ds_slot].pos_xy[1] - t_xy[1],
+                        );
+                        if dd < td_d {
+                            td_d = dd;
+                            td_xy = belief.actors[ds_slot].pos_xy;
+                        }
+                    }
+                    if td_d < 2.25 {
+                        let score = (2.25 - td_d) as f32 * 0.25
+                            + if t_role == OffensiveRole::MovementShooter { 0.14 } else { 0.04 }
+                            - (d_me_t as f32 * 0.03);
+                        if best_offball_target.is_none_or(|b| score > b.2) {
+                            let (ax, ay) = nav_bounds.clamp(
+                                td_xy[0] * 0.65 + t_xy[0] * 0.35,
+                                td_xy[1] * 0.65 + t_xy[1] * 0.35,
+                            );
+                            best_offball_target = Some((s as u8, [ax, ay], score));
+                        }
+                    }
+                }
+                if let Some((sh_slot, scr_xy, sh_score)) = best_offball_target {
+                    let hub_holding =
+                        coach.slot_roles[handler_slot % 5] == OffensiveRole::HighPostHub
+                            && (3.0..=6.8).contains(&h_dist_rim);
+                    let concept_obs_bonus = match coach.play_concept {
+                        PlayConcept::SplitAction => {
+                            if hub_holding { 0.32_f32 } else { 0.20_f32 }
+                        }
+                        PlayConcept::HornsAction | PlayConcept::FiveOutMotion => 0.14_f32,
+                        _ => 0.04_f32,
+                    };
+                    out.push(Affordance {
+                        kind: IntentKind::SetScreen,
+                        target_slot: sh_slot,
+                        target_xy: scr_xy,
+                        expected_value: 0.78 + my_scr_q * 0.35 + sh_score + concept_obs_bonus,
+                        spacing_value: 0.16,
+                        coach_alignment: coach.screen_bias * 0.18,
+                        risk_cost: 0.08 + (clock_urgency - 0.50).max(0.0) * 0.35,
+                        commit_ticks: 10,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT
+                            | abort_flags::SHOT_RELEASED,
+                    });
+                }
             }
         }
 
