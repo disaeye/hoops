@@ -266,7 +266,7 @@ fn slice_override_after_net_drop_preserves_the_pair() {
         .accept_slice_command(
             IngressCommand {
                 client_request_id: 1,
-                apply_at_tick: Some(engine.state.sim_tick + 42), // Stop cleanly right after throw-in before next possession whistle
+                apply_at_tick: Some(engine.state.sim_tick + 42),
                 phase: CommandPhase::PreTick,
                 side,
                 payload: CommandPayload::Player(PlayerCoachCommand::ForfeitMatch),

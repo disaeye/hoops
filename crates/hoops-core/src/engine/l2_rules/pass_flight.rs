@@ -342,7 +342,8 @@ impl SimulationEngine {
                         reach_m,
                         &self.tunables,
                     );
-                    let scale = 1.0 / (pass.total_flight_ticks.max(1) as f64);
+                    // 物理暴露时间：防守人仅在球穿越其臂展窗口的 2..6 拍内可触球，不因长传总飞行拍数长而反比例稀释断球率
+                    let scale = 1.0 / (pass.total_flight_ticks.clamp(2, 6) as f64);
                     let (clean_mult, clean_cap, defl_mult, defl_cap) = (14.0, 0.42, 16.0, 0.44);
                     let pt_clean = if can_reach {
                         (p_clean * scale * clean_mult).min(clean_cap)
@@ -625,7 +626,13 @@ impl SimulationEngine {
                 nearest_defender_distance,
                 pass.will_bobble,
             );
-            let loss_prob = base_loss_prob;
+            let pass_dist_m = libm::hypot(
+                pass.target_pos_m[0] - pass.start_pos_m[0],
+                pass.target_pos_m[1] - pass.start_pos_m[1],
+            );
+            let long_pass_disp = (((pass_dist_m - 11.0).max(0.0) / 12.0) * 0.08).min(0.09)
+                * (1.0 - f64::from(hands.min(99)) / 125.0);
+            let loss_prob = (base_loss_prob + long_pass_disp).clamp(0.0, 0.85);
             if u_bob < loss_prob {
                 self.intent.pre_catch_scan[off_idx] = None;
                 self.state.ball.ball_state = BallState::Loose;

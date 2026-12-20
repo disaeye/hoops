@@ -317,7 +317,15 @@ impl SimulationEngine {
                     .players
                     .get(o_rank)
                     .map_or(70.0, |p| f64::from(p.attributes[AttrIdx::ScreenSetting]));
-                let p_ill = (0.025 * (1.25 - scr_attr / 99.0)).clamp(0.008, 0.036);
+                // 规则约束（NBA Rule 12B §III）：掩护人移动超 0.75 m/s 发生身体碰撞须按超速与撞击强度吹罚移动掩护
+                let excess_spd = (o_spd - 0.75).max(0.0);
+                let impact_spd = libm::hypot(op.vx_m_s - dp.vx_m_s, op.vy_m_s - dp.vy_m_s);
+                let speed_factor = (0.03
+                    + excess_spd * 0.22
+                    + (impact_spd - 1.2).max(0.0) * 0.06)
+                    .clamp(0.03, 0.72);
+                let skill_scale = (1.28 - scr_attr / 99.0 * 0.45).clamp(0.75, 1.25);
+                let p_ill = (speed_factor * skill_scale).clamp(0.025, 0.78);
                 let u = sample_u53_checked(
                     self.philox_key,
                     self.state.possession_id,

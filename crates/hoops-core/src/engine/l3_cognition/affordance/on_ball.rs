@@ -73,9 +73,9 @@ impl SimulationEngine {
             let dr = self.state.team_states[def_idx].active_lineup_slots[d_pos];
             if dr != ROSTER_IDX_NONE {
                 let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
-                // 以标准外线臂展(~1.03m)和肩半宽(~0.28m)为基准，长臂宽肩防守者扩展真实走廊封堵宽度
+                // 以标准外线臂展(~1.03m)和肩半宽(~0.25m)为基准，长臂宽肩防守者扩展真实走廊封堵宽度
                 *bonus = ((d_snap.physical.reach_radius_m() - 1.03) * 0.55
-                    + (d_snap.physical.shoulder_half_width_m() - 0.28) * 0.80)
+                    + (d_snap.physical.shoulder_half_width_m() - 0.25) * 0.80)
                     .clamp(-0.12, 0.24);
             }
         }
@@ -859,12 +859,14 @@ impl SimulationEngine {
             let raw_pass_dist = libm::hypot(ts.pos_xy[0] - ctx.my_xy[0], ts.pos_xy[1] - ctx.my_xy[1]);
             let dist_decay = (1.0 - ((raw_pass_dist - 8.5).max(0.0) / 14.0) * 0.55).clamp(0.45, 1.0);
             let lead_factor = raw_lead * dist_decay;
+            let init_eff_speed =
+                (pass_speed_mps * crate::physics::pass::long_pass_drag_factor(raw_pass_dist)).max(9.5);
             let Some(lead_xy) = feasibility::solve_intercept_xy(
                 &self.geom,
                 ctx.my_xy,
                 ts.pos_xy,
                 ts.vel_xy,
-                pass_speed_mps,
+                init_eff_speed,
                 lead_factor,
             ) else {
                 continue;
@@ -896,7 +898,9 @@ impl SimulationEngine {
             // 1-Step Bellman 物理传球 EPV（平滑扑防时间物理，废除 0.86 硬崖与非物理通胀）：
             // EPV_pass(j) = P(catch) * max(EPV_catch_and_shoot(j), EPV_closeout_drive(j), EPV_roll_or_cut_finish(j))
             //               - P(tov) * EPV_opp_transition
-            let pass_flight_t = (pass_dist / pass_speed_mps).clamp(0.10, 0.85);
+            let eff_pass_speed =
+                (pass_speed_mps * crate::physics::pass::long_pass_drag_factor(pass_dist)).max(9.5);
+            let pass_flight_t = (pass_dist / eff_pass_speed).clamp(0.10, 1.65);
             let closeout_travel = (pass_flight_t - 0.12).max(0.0) * 3.6;
             let expected_catch_def_d = (target_nearest_def - closeout_travel).max(0.45);
             let t_contest = ((2.30 - expected_catch_def_d) / 1.75).clamp(0.0, 1.0) as f32;
@@ -991,7 +995,7 @@ impl SimulationEngine {
                 0.06 - ctx.pass_attr * 0.02
             } else {
                 0.015
-            } + (pass_dist as f32 * 0.007).min(0.10)
+            } + (pass_dist as f32 * 0.007 + (pass_dist as f32 - 10.0).max(0.0) * 0.022).min(0.32)
                 + lob_flight_risk)
             .clamp(0.015, 0.72);
             let p_catch = 1.0 - p_tov;

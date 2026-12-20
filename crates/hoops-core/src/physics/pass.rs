@@ -26,6 +26,11 @@ pub fn lob_flight_ticks(start: [f64; 3], target: [f64; 3]) -> u16 {
     ((rise_s + fall_s) * 10.0).round().clamp(8.0, 20.0) as u16
 }
 
+/// 空气阻力与越过防线的抛物线仰角约束：超 9m 长传平均水平速率随距离自然衰减，形成更高弧线而非平直激光炮。
+pub fn long_pass_drag_factor(dist_m: f64) -> f64 {
+    (1.0 - ((dist_m - 9.0).max(0.0) / 18.0) * 0.24).clamp(0.74, 1.0)
+}
+
 /// 依据传球类型、距离、传球人能力、通道压迫度与紧迫度解算物理可变传球速率（m/s）。
 pub fn dynamic_pass_speed_mps(
     kind: u8,
@@ -43,12 +48,13 @@ pub fn dynamic_pass_speed_mps(
     // 短距离轻传更柔和，中远距离及紧迫/高传球能力传球显著提速
     let dist_u = ((dist_m - 2.2) / 11.0).clamp(0.0, 1.0);
     let base_u = (0.18 + 0.44 * dist_u + 0.22 * skill + 0.10 * risk + 0.10 * urg).clamp(0.0, 1.0);
-    let chest_v = min_v + (max_v - min_v) * base_u;
+    let long_drag = long_pass_drag_factor(dist_m);
+    let chest_v = (min_v + (max_v - min_v) * base_u) * long_drag;
     match kind {
         HANDOFF => (chest_v * 0.58).clamp(5.5, 9.5),
         LOB => (chest_v * 0.64).clamp(6.5, (max_v * 0.68).max(6.5)),
         BOUNCE => (chest_v * 0.80).clamp(8.0, (max_v * 0.85).max(8.0)),
-        OUTLET => (chest_v * 1.08).clamp((min_v + 1.5).min(max_v), max_v),
+        OUTLET => (chest_v * 0.96).clamp(min_v, (max_v * 0.82).max(min_v + 1.0)),
         _ => chest_v,
     }
 }
@@ -78,11 +84,11 @@ pub fn dynamic_duration_s(
         }
         OUTLET => {
             let v = dynamic_pass_speed_mps(OUTLET, dist, pass_skill, lane_risk, urgency, speed_min_max);
-            (dist / v).clamp(0.35, 2.0)
+            (dist / v).clamp(0.35, 2.2)
         }
         _ => {
             let v = dynamic_pass_speed_mps(CHEST, dist, pass_skill, lane_risk, urgency, speed_min_max);
-            (dist / v).clamp(0.20, 1.6)
+            (dist / v).clamp(0.20, 1.8)
         }
     }
 }

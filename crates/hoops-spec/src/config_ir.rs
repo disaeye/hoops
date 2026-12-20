@@ -911,37 +911,37 @@ pub struct PhysicalProfile {
 }
 
 impl PhysicalProfile {
-    /// Unified isotropic body radius (aligned with sagittal/coronal torso mean; PG ~0.255m, SF ~0.295m, C ~0.340m).
+    /// Unified isotropic body radius (aligned with sagittal/coronal torso mean; PG ~0.205m, SF ~0.235m, C ~0.265m).
     pub fn collision_radius_m(&self) -> f64 {
-        (0.255
-            + (self.weight_kg - 84.0) * 0.0016
-            + (self.height_cm - 188.0) * 0.0011)
-            .clamp(0.235, 0.365)
+        (0.205
+            + (self.weight_kg - 84.0) * 0.0011
+            + (self.height_cm - 188.0) * 0.0008)
+            .clamp(0.190, 0.275)
     }
 
     /// Sagittal (chest-to-back athletic stance) half-thickness along the player's facing axis.
     pub fn torso_depth_half_m(&self) -> f64 {
-        (0.245
-            + (self.weight_kg - 84.0) * 0.0012
-            + (self.height_cm - 188.0) * 0.0005)
-            .clamp(0.230, 0.315)
+        (0.145
+            + (self.weight_kg - 84.0) * 0.0009
+            + (self.height_cm - 188.0) * 0.0004)
+            .clamp(0.135, 0.195)
     }
 
     /// Coronal (shoulder-to-shoulder) half-width perpendicular to the player's facing axis.
     pub fn shoulder_half_width_m(&self) -> f64 {
-        (0.290
-            + (self.height_cm - 188.0) * 0.0015
-            + (self.wingspan_cm - 196.0) * 0.0009
-            + (self.weight_kg - 84.0) * 0.0014)
-            .clamp(0.270, 0.405)
+        (0.245
+            + (self.height_cm - 188.0) * 0.0012
+            + (self.wingspan_cm - 196.0) * 0.0007
+            + (self.weight_kg - 84.0) * 0.0009)
+            .clamp(0.225, 0.315)
     }
 
     /// Wide planted stance half-width (SetScreen / BoxOut) perpendicular to facing.
     pub fn screen_half_width_m(&self) -> f64 {
         (self.shoulder_half_width_m()
-            + 0.075
-            + ((self.weight_kg - 84.0) * 0.0009).clamp(0.0, 0.040))
-            .clamp(0.350, 0.480)
+            + 0.055
+            + ((self.weight_kg - 84.0) * 0.0007).clamp(0.0, 0.030))
+            .clamp(0.285, 0.385)
     }
 
     pub fn shot_release_base_z_m(&self) -> f64 {

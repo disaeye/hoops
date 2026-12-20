@@ -72,7 +72,7 @@ impl Hps1Header {
             roster_idx,
             height_cm: phys.height_cm.round().clamp(140.0, 260.0) as u16,
             weight_kg_x10: (phys.weight_kg * 10.0).round().clamp(450.0, 2200.0) as u16,
-            torso_depth_mm: (phys.torso_depth_half_m() * 1000.0).round().clamp(180.0, 450.0) as u16,
+            torso_depth_mm: (phys.torso_depth_half_m() * 1000.0).round().clamp(120.0, 450.0) as u16,
             shoulder_half_mm: (phys.shoulder_half_width_m() * 1000.0).round().clamp(200.0, 550.0) as u16,
             screen_half_mm: (phys.screen_half_width_m() * 1000.0).round().clamp(250.0, 650.0) as u16,
         };

@@ -252,7 +252,7 @@ export function projectBall(ball, toPx, scale, dpr) {
   const lift = Math.min(10 * dpr, zClamped * scale * 0.055);
   const margin = 10 * dpr;
   const y = Math.max(Math.min(groundY, margin), groundY - lift);
-  const baseRad = Math.max(0.21 * scale, 3.8 * dpr);
+  const baseRad = Math.max(0.145 * scale, 3.2 * dpr);
   const radius = baseRad * (0.86 + Math.min(0.84, zClamped * 0.165));
   const shadowScale = Math.max(0.36, 1 - zClamped * 0.125);
   return { x, y, groundY, radius, shadowScale, dribble: ball.state === DRIBBLE };

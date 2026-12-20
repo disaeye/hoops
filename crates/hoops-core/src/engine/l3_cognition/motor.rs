@@ -396,8 +396,8 @@ impl SimulationEngine {
                 h.intent.target_xy[0] - my_xy[0],
                 h.intent.target_xy[1] - my_xy[1],
             );
-            let holding_screen_pre =
-                h.intent.kind == IntentKind::SetScreen && raw_dist_to_tgt <= 1.25;
+            let holding_screen_pre = h.intent.kind == IntentKind::SetScreen
+                && (raw_dist_to_tgt <= 0.70 || (h.motor.holding_screen && raw_dist_to_tgt <= 1.15));
             let is_rebound_scramble = self.state.game_phase == GamePhase::ReboundScramble;
             let team_attack_dir = if team_idx == off_idx {
                 attack_dir
@@ -521,7 +521,11 @@ impl SimulationEngine {
                             )
                         }
                         IntentKind::SetScreen => {
-                            if dist_to_tgt <= 1.25 {
+                            let sp_ref = &self.state.players[usize::from(roster)];
+                            let cur_spd = libm::hypot(sp_ref.vx_m_s, sp_ref.vy_m_s);
+                            let in_plant_zone = dist_to_tgt <= 0.70
+                                || (h.motor.holding_screen && dist_to_tgt <= 1.15);
+                            if in_plant_zone {
                                 // 面向持球人的追防者，使宽肩横轴垂直横亘在追防路径上，最大化各向异性物理阻挡面
                                 let tgt_xy = if usize::from(h.intent.target_slot) < 10
                                     && h.belief.actors[usize::from(h.intent.target_slot)].active
@@ -547,11 +551,25 @@ impl SimulationEngine {
                                         chase_xy = ds.pos_xy;
                                     }
                                 }
+                                // 物理约束：先急停减速至 L2 合法静立阈值（<=0.75 m/s）再架设掩护姿态，避免移动掩护犯规
+                                let planted_stance = cur_spd <= 0.75;
                                 (
                                     SpeedMode::HoldGround,
-                                    Some(PlayerActionState::SetScreen),
-                                    true,
+                                    if planted_stance {
+                                        Some(PlayerActionState::SetScreen)
+                                    } else {
+                                        None
+                                    },
+                                    planted_stance,
                                     chase_xy,
+                                )
+                            } else if dist_to_tgt <= 1.85 {
+                                // 接近掩护点前主动降速可控进位，模拟真实内线急停站稳
+                                (
+                                    SpeedMode::Jog,
+                                    Some(PlayerActionState::Jog),
+                                    false,
+                                    [tx, ty],
                                 )
                             } else {
                                 (
@@ -780,8 +798,15 @@ impl SimulationEngine {
                 }
             };
 
+            let final_target_xy = if h.intent.kind == IntentKind::SetScreen
+                && speed_mode == SpeedMode::HoldGround
+            {
+                my_xy
+            } else {
+                [tx, ty]
+            };
             self.player_harnesses[slot].motor = MotorCommand {
-                target_xy: [tx, ty],
+                target_xy: final_target_xy,
                 speed_mode,
                 facing_rad,
                 active: true,
@@ -1493,7 +1518,7 @@ impl SimulationEngine {
             sc_urg,
             self.tunables.physics.pass_speed_min_max,
         );
-        let flight_ticks = (dyn_dur * 10.0).round().clamp(2.0, 20.0) as u16;
+        let flight_ticks = (dyn_dur * 10.0).round().clamp(2.0, 22.0) as u16;
         let dur_s = f64::from(flight_ticks) * 0.1;
         let init_vel =
             crate::physics::pass::velocity(pass_kind, start_pos_m, target_pos_m, 0.0, dur_s);

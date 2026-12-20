@@ -3002,7 +3002,7 @@ fn nba_l2m_frontcourt_inbound_backcourt_exception_is_limited_to_eligible_cases()
         engine.state.players[receiver].vx_m_s = 0.0;
         engine.state.players[receiver].vy_m_s = 0.0;
         engine.state.inbound_pass_target_m = [sign * -6.0, 0.0, 1.25];
-        engine.state.inbound_stage_ticks = 5;
+        engine.state.inbound_stage_ticks = 11;
         let status = engine.step(&mut sink);
         assert!(matches!(
             status,

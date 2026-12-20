@@ -1108,7 +1108,7 @@
           "vx_dm_s": 3,
           "vy_dm_s": 3,
           "x_mm": -2176,
-          "y_mm": 339
+          "y_mm": 278
         },
         {
           "facing_bin": 9,
@@ -1118,7 +1118,7 @@
           "vx_dm_s": 3,
           "vy_dm_s": 3,
           "x_mm": -2176,
-          "y_mm": -306
+          "y_mm": -254
         },
         {
           "facing_bin": 6,
@@ -1360,193 +1360,193 @@
       {
         "height_cm": 193,
         "roster_idx": 0,
-        "screen_half_mm": 398,
-        "shoulder_half_mm": 315,
-        "torso_depth_mm": 258,
+        "screen_half_mm": 324,
+        "shoulder_half_mm": 263,
+        "torso_depth_mm": 155,
         "weight_kg_x10": 930
       },
       {
         "height_cm": 193,
         "roster_idx": 1,
-        "screen_half_mm": 383,
-        "shoulder_half_mm": 307,
-        "torso_depth_mm": 250,
+        "screen_half_mm": 314,
+        "shoulder_half_mm": 258,
+        "torso_depth_mm": 149,
         "weight_kg_x10": 860
       },
       {
         "height_cm": 198,
         "roster_idx": 2,
-        "screen_half_mm": 434,
-        "shoulder_half_mm": 344,
-        "torso_depth_mm": 270,
+        "screen_half_mm": 351,
+        "shoulder_half_mm": 284,
+        "torso_depth_mm": 164,
         "weight_kg_x10": 1010
       },
       {
         "height_cm": 203,
         "roster_idx": 3,
-        "screen_half_mm": 426,
-        "shoulder_half_mm": 341,
-        "torso_depth_mm": 266,
+        "screen_half_mm": 346,
+        "shoulder_half_mm": 283,
+        "torso_depth_mm": 161,
         "weight_kg_x10": 950
       },
       {
         "height_cm": 218,
         "roster_idx": 4,
-        "screen_half_mm": 480,
-        "shoulder_half_mm": 400,
-        "torso_depth_mm": 290,
+        "screen_half_mm": 385,
+        "shoulder_half_mm": 315,
+        "torso_depth_mm": 180,
         "weight_kg_x10": 1090
       },
       {
         "height_cm": 185,
         "roster_idx": 5,
-        "screen_half_mm": 367,
-        "shoulder_half_mm": 288,
-        "torso_depth_mm": 248,
+        "screen_half_mm": 301,
+        "shoulder_half_mm": 243,
+        "torso_depth_mm": 147,
         "weight_kg_x10": 880
       },
       {
         "height_cm": 201,
         "roster_idx": 6,
-        "screen_half_mm": 426,
-        "shoulder_half_mm": 338,
-        "torso_depth_mm": 268,
+        "screen_half_mm": 345,
+        "shoulder_half_mm": 280,
+        "torso_depth_mm": 163,
         "weight_kg_x10": 980
       },
       {
         "height_cm": 206,
         "roster_idx": 7,
-        "screen_half_mm": 468,
-        "shoulder_half_mm": 370,
-        "torso_depth_mm": 284,
+        "screen_half_mm": 376,
+        "shoulder_half_mm": 303,
+        "torso_depth_mm": 175,
         "weight_kg_x10": 1090
       },
       {
         "height_cm": 218,
         "roster_idx": 8,
-        "screen_half_mm": 480,
-        "shoulder_half_mm": 403,
-        "torso_depth_mm": 295,
+        "screen_half_mm": 385,
+        "shoulder_half_mm": 315,
+        "torso_depth_mm": 183,
         "weight_kg_x10": 1130
       },
       {
         "height_cm": 203,
         "roster_idx": 9,
-        "screen_half_mm": 469,
-        "shoulder_half_mm": 370,
-        "torso_depth_mm": 285,
+        "screen_half_mm": 377,
+        "shoulder_half_mm": 303,
+        "torso_depth_mm": 175,
         "weight_kg_x10": 1110
       },
       {
         "height_cm": 201,
         "roster_idx": 10,
-        "screen_half_mm": 425,
-        "shoulder_half_mm": 340,
-        "torso_depth_mm": 265,
+        "screen_half_mm": 345,
+        "shoulder_half_mm": 282,
+        "torso_depth_mm": 160,
         "weight_kg_x10": 950
       },
       {
         "height_cm": 213,
         "roster_idx": 11,
-        "screen_half_mm": 480,
-        "shoulder_half_mm": 392,
-        "torso_depth_mm": 291,
+        "screen_half_mm": 385,
+        "shoulder_half_mm": 315,
+        "torso_depth_mm": 180,
         "weight_kg_x10": 1120
       },
       {
         "height_cm": 193,
         "roster_idx": 15,
-        "screen_half_mm": 408,
-        "shoulder_half_mm": 321,
-        "torso_depth_mm": 264,
+        "screen_half_mm": 331,
+        "shoulder_half_mm": 266,
+        "torso_depth_mm": 160,
         "weight_kg_x10": 980
       },
       {
         "height_cm": 196,
         "roster_idx": 16,
-        "screen_half_mm": 404,
-        "shoulder_half_mm": 321,
-        "torso_depth_mm": 260,
+        "screen_half_mm": 329,
+        "shoulder_half_mm": 268,
+        "torso_depth_mm": 156,
         "weight_kg_x10": 930
       },
       {
         "height_cm": 208,
         "roster_idx": 17,
-        "screen_half_mm": 445,
-        "shoulder_half_mm": 356,
-        "torso_depth_mm": 273,
+        "screen_half_mm": 360,
+        "shoulder_half_mm": 294,
+        "torso_depth_mm": 167,
         "weight_kg_x10": 990
       },
       {
         "height_cm": 203,
         "roster_idx": 18,
-        "screen_half_mm": 456,
-        "shoulder_half_mm": 360,
-        "torso_depth_mm": 280,
+        "screen_half_mm": 367,
+        "shoulder_half_mm": 296,
+        "torso_depth_mm": 172,
         "weight_kg_x10": 1070
       },
       {
         "height_cm": 211,
         "roster_idx": 19,
-        "screen_half_mm": 480,
-        "shoulder_half_mm": 405,
-        "torso_depth_mm": 311,
+        "screen_half_mm": 385,
+        "shoulder_half_mm": 315,
+        "torso_depth_mm": 195,
         "weight_kg_x10": 1290
       },
       {
         "height_cm": 188,
         "roster_idx": 20,
-        "screen_half_mm": 403,
-        "shoulder_half_mm": 319,
-        "torso_depth_mm": 257,
+        "screen_half_mm": 328,
+        "shoulder_half_mm": 266,
+        "torso_depth_mm": 154,
         "weight_kg_x10": 940
       },
       {
         "height_cm": 198,
         "roster_idx": 21,
-        "screen_half_mm": 420,
-        "shoulder_half_mm": 330,
-        "torso_depth_mm": 269,
+        "screen_half_mm": 340,
+        "shoulder_half_mm": 274,
+        "torso_depth_mm": 163,
         "weight_kg_x10": 1000
       },
       {
         "height_cm": 201,
         "roster_idx": 22,
-        "screen_half_mm": 418,
-        "shoulder_half_mm": 336,
-        "torso_depth_mm": 260,
+        "screen_half_mm": 340,
+        "shoulder_half_mm": 280,
+        "torso_depth_mm": 157,
         "weight_kg_x10": 910
       },
       {
         "height_cm": 211,
         "roster_idx": 23,
-        "screen_half_mm": 480,
-        "shoulder_half_mm": 405,
-        "torso_depth_mm": 300,
+        "screen_half_mm": 385,
+        "shoulder_half_mm": 315,
+        "torso_depth_mm": 187,
         "weight_kg_x10": 1200
       },
       {
         "height_cm": 198,
         "roster_idx": 24,
-        "screen_half_mm": 392,
-        "shoulder_half_mm": 317,
-        "torso_depth_mm": 248,
+        "screen_half_mm": 322,
+        "shoulder_half_mm": 267,
+        "torso_depth_mm": 147,
         "weight_kg_x10": 820
       },
       {
         "height_cm": 206,
         "roster_idx": 25,
-        "screen_half_mm": 469,
-        "shoulder_half_mm": 372,
-        "torso_depth_mm": 284,
+        "screen_half_mm": 377,
+        "shoulder_half_mm": 305,
+        "torso_depth_mm": 175,
         "weight_kg_x10": 1090
       },
       {
         "height_cm": 198,
         "roster_idx": 26,
-        "screen_half_mm": 410,
-        "shoulder_half_mm": 327,
-        "torso_depth_mm": 261,
+        "screen_half_mm": 333,
+        "shoulder_half_mm": 272,
+        "torso_depth_mm": 157,
         "weight_kg_x10": 930
       }
     ],

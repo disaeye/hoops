@@ -582,7 +582,7 @@ export function heldBallScreenPos(ownerGeom, isAirborne, ballZ, scale, dpr, drib
   const sideDist = isAirborne ? 0 : drawRad * (0.58 + 0.08 * Math.sin(dribblePhase));
   const bxPx = px + fx * fwdDist + rx * sideDist;
   const byPx = drawY + fy * fwdDist + ry * sideDist;
-  const baseRad = Math.max(0.25 * scale, 4.5 * dpr);
+  const baseRad = Math.max(0.145 * scale, 3.2 * dpr); // ~1.2x physical ball radius (0.1213m) for broadcast legibility
   const radius = baseRad * (0.84 + 0.28 * heightNorm);
   const shadowScale = 0.66 + 0.34 * (1 - heightNorm);
   const floorHit = !isAirborne && ballZ <= 0.30;

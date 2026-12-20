@@ -369,9 +369,9 @@ export class CourtRenderer {
       const lift = playerLift(p, prevPlayer, t, reduced);
       const drawY = py - lift * dpr;
       const info = this.rosterMap.get(p.roster_idx);
-      const baseDepthM = info?.torso_depth_m ?? 0.270;
-      const baseShoulderM = info?.shoulder_half_m ?? 0.330;
-      const screenHalfM = info?.screen_half_m ?? 0.415;
+      const baseDepthM = info?.torso_depth_m ?? 0.165;
+      const baseShoulderM = info?.shoulder_half_m ?? 0.265;
+      const screenHalfM = info?.screen_half_m ?? 0.330;
       let frontM = baseDepthM;
       let sideM = baseShoulderM;
       if (isAirborne) {
@@ -391,9 +391,9 @@ export class CourtRenderer {
         sideM = Math.max(baseDepthM, baseShoulderM * 0.90);
       }
       const airScale = isAirborne ? (isFinishing ? 1.13 : 1.08) : 1.0;
-      const frontHalfPx = Math.max(frontM * scale, (compact ? 4.8 : 6.2) * dpr) * airScale;
-      const sideHalfPx = Math.max(sideM * scale, (compact ? 5.8 : 7.6) * dpr) * airScale;
-      const rad = Math.max(baseDepthM * scale, (compact ? 4.8 : 6.2) * dpr);
+      const frontHalfPx = Math.max(frontM * scale, (compact ? 3.8 : 4.8) * dpr) * airScale;
+      const sideHalfPx = Math.max(sideM * scale, (compact ? 5.0 : 6.4) * dpr) * airScale;
+      const rad = Math.max((baseDepthM * 0.55 + baseShoulderM * 0.45) * scale, (compact ? 4.4 : 5.6) * dpr);
       const drawRad = rad * airScale;
       const jersey = info?.jersey_number_code === 100 ? '00' : (info?.jersey_number_code ?? p.roster_idx);
       const landed = !isAirborne && prevPlayer?.roster_idx === p.roster_idx && (prevPlayer.public_flags & 4);
@@ -695,7 +695,7 @@ export class CourtRenderer {
     } else if (ball.state === 2) {
       const [fxPx, fyPx] = toPx(ball.x, ball.y);
       const zClamped = Math.max(0, Math.min(4.5, ball.z));
-      const passRad = Math.max(0.22 * scale, 4.0 * dpr) * (0.86 + Math.min(0.40, zClamped * 0.11));
+      const passRad = Math.max(0.145 * scale, 3.2 * dpr) * (0.86 + Math.min(0.40, zClamped * 0.11));
       const shOff = zClamped * scale * 0.20;
       const shScale = Math.max(0.44, 1 - zClamped * 0.13);
       playerCircles.push({ x: fxPx, y: fyPx, r: passRad });

@@ -27,20 +27,20 @@
     {
       "roster_idx": 1,
       "x_mm": -2143,
-      "y_mm": 378,
+      "y_mm": 320,
       "vx_dm_s": 3,
       "vy_dm_s": 4,
-      "facing_bin": 250,
+      "facing_bin": 251,
       "visible_action": 0,
       "public_flags": 0
     },
     {
       "roster_idx": 2,
       "x_mm": -2143,
-      "y_mm": -270,
+      "y_mm": -220,
       "vx_dm_s": 3,
       "vy_dm_s": 4,
-      "facing_bin": 6,
+      "facing_bin": 5,
       "visible_action": 1,
       "public_flags": 0
     },
