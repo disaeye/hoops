@@ -468,7 +468,8 @@ impl SimulationEngine {
         }
 
         let my_d_est = libm::hypot(target_xy[0] - ctx.my_xy[0], target_xy[1] - ctx.my_xy[1]);
-        if my_d_est < 6.0 {
+        // 覆盖油漆区护筐位向弱侧底角/翼侧长传（~7.0–9.5m）的飞行期提前扑防，避免收缩 LowMan 被 6m 截断而原地不动
+        if my_d_est < 10.5 {
             let mut min_other_def_to_target = 99.0_f64;
             let mut closer_closeout_mate = false;
             for d_pos in 0..5 {
@@ -507,7 +508,7 @@ impl SimulationEngine {
                     kind: IntentKind::RotateCloseout,
                     target_slot: est_recv_slot.map_or(0xFF, |s| s as u8),
                     target_xy,
-                    expected_value: BASE_POSS_EPV * 0.85 + (6.0 - my_d_est as f32) * 0.06,
+                    expected_value: BASE_POSS_EPV * 0.85 + (10.5 - my_d_est as f32).max(0.0) * 0.035,
                     spacing_value: 0.0,
                     coach_alignment: 0.0,
                     risk_cost: 0.06,
@@ -1330,14 +1331,22 @@ impl SimulationEngine {
                 + empty_paint_urgency;
             // 边际 EPV 权衡：当 LowMan（或空门应急补位人）面对无人补防的直杀篮下时，
             // 放空弱侧射手的真实边际敞口经横传风险与 X-Out 轮转折扣后低于目送空篮，坚决收缩护筐。
+            // 连续应急斜坡：主防失位或持球人逼近篮下 3.0m 时完全启动护筐折扣；
+            // 主防未失位且球在 4.0m 外时保持高放空代价，避免为夹击已被控制的突破手而白放底角顶级射手，同时消除 3.2m 边界跳变。
+            let emergency_blend = if ctx.shell.handler_beat_primary {
+                1.0_f32
+            } else {
+                ((4.0 - metrics.handler_dist_rim) / 1.0).clamp(0.0, 1.0) as f32
+            };
             let help_leave_cost = if metrics.rim_helpers_closer == 0 && ctx.shell.rim_help_triggered
             {
                 if ctx.shell.role == ShellRole::LowMan {
-                    if ctx.shell.weak_side_xout_ready {
-                        metrics.leave_shooter_cost * 0.22
+                    let (emerg_m, contain_m) = if ctx.shell.weak_side_xout_ready {
+                        (0.22_f32, 0.62_f32)
                     } else {
-                        metrics.leave_shooter_cost * 0.32
-                    }
+                        (0.32_f32, 0.78_f32)
+                    };
+                    metrics.leave_shooter_cost * (contain_m + (emerg_m - contain_m) * emergency_blend)
                 } else {
                     metrics.leave_shooter_cost * 0.42
                 }

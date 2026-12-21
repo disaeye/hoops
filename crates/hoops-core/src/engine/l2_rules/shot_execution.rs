@@ -692,8 +692,13 @@ impl SimulationEngine {
                 self.state.players[owner_r as usize].vz_m_s =
                     2.2 + (shooter_vert_attr / 99.0) * 1.35;
             }
+            let def_under_rim_cylinder = nearest_def_r != ROSTER_IDX_NONE && {
+                let dp = &self.state.players[nearest_def_r as usize];
+                dp.z_m <= 0.01 && libm::hypot(dp.x_m - rim_xy.0, dp.y_m - rim_xy.1) < 0.72
+            };
             if min_def_d <= 2.15
                 && nearest_def_r != ROSTER_IDX_NONE
+                && !def_under_rim_cylinder
                 && self.choose_contest(def_idx, nearest_def_r, execution_hooks::ShotCue::Released)
             {
                 let dp = &mut self.state.players[nearest_def_r as usize];

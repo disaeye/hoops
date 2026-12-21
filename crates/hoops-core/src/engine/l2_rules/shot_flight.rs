@@ -68,12 +68,12 @@ impl SimulationEngine {
         let mut start_hands: [Option<ShotHandStart>; 5] = [None; 5];
         if elapsed_ticks >= 2 && sctx.deferred_foul_call.is_none() {
             let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
-            // 防守阅读球飞行轨迹：仅在球仍上升且未碰筐/未碰板时发起新的飞行中起跳封盖；
-            // 已下落或已碰板/碰筐的投篮不再由地面球员盲目起跳送干扰球违例（已提前起跳的晚到干扰仍由 L2 物理裁决）。
+            // 防守阅读球飞行轨迹：仅在球未碰筐/未碰板且尚未高速下坠（vz >= -1.0）时发起新的飞行中起跳封盖，
+            // 且站位处于篮筐正下方圆柱体内（< 0.72m）的地面防守人不再垂直起跳白送篮筐干扰违例。
             if libm::hypot(ball_xy.0 - rim_xy.0, ball_xy.1 - rim_xy.1) <= 2.6
                 && !sctx.rim_touched
                 && sctx.backboard_contact == BackboardContact::None
-                && self.state.ball.velocity_m_s[2] > 0.0
+                && self.state.ball.velocity_m_s[2] >= -1.0
             {
                 for roster in self.state.team_states[def_idx].active_lineup_slots {
                     if roster == ROSTER_IDX_NONE {
@@ -81,6 +81,7 @@ impl SimulationEngine {
                     }
                     let player = &self.state.players[usize::from(roster)];
                     if player.z_m <= 0.01
+                        && libm::hypot(player.x_m - rim_xy.0, player.y_m - rim_xy.1) >= 0.72
                         && libm::hypot(player.x_m - ball_xy.0, player.y_m - ball_xy.1) <= 1.25
                         && self.choose_contest(def_idx, roster, execution_hooks::ShotCue::InFlight)
                     {
