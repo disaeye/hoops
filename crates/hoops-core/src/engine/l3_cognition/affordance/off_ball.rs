@@ -3,7 +3,7 @@
 //! 严格与 `on_ball.rs` 共享同一客观货币（预期得分 `pts`）：
 //! - `expected_value`: 前向推演的球队期望得分贡献（基于 `BASE_POSS_EPV`、`BASE_OREB_RATE`、`clock_reset_value` 与 `eval_belief_shot_epv`）。
 //! - `spacing_value`: 恒为 `0.0`（空间价值已内化于目标位置的预期投篮/传球 EPV 与走廊遮挡折损）。
-//! - `coach_alignment`: 恒为 `0.0`（无角色/战术名义硬编码加分，阵型由 4! 几何互斥槽位与物理能力自然涌现）。
+//! - `coach_alignment`: 除 `Relocate` 偏离自身 4! 互斥槽位（`> 2.40m`）且目标点实质拉近槽位时的团队阵型对齐约束（`0.22..=0.62`，弥补单人 `eval_spot_epv` 未计入的球队级拉开收益）外，恒为 `0.0`。
 //! - `risk_cost`: 严格表示物理/规则层面可量化的失误、时间消耗或退防失分风险（单位：分）。
 
 use super::shared::{
@@ -1636,7 +1636,8 @@ impl SimulationEngine {
         ];
 
         let mut best_spot = candidate_spots[0];
-        let mut best_spot_val = f32::NEG_INFINITY;
+        let mut best_spot_sel_score = f32::NEG_INFINITY;
+        let mut best_spot_raw_val = f32::NEG_INFINITY;
         let move_rate = if spacing.my_in_backcourt {
             0.015_f32
         } else {
@@ -1660,11 +1661,13 @@ impl SimulationEngine {
             let move_cost = (libm::hypot(a_xy[0] - my_xy[0], a_xy[1] - my_xy[1]) as f32
                 * (move_rate * 0.72))
                 .min(move_cap * 0.75);
-            // 仅赋予几何互斥防撞车一致性偏好（远小于真实空位 EPV 差异）
-            let deconflict_bias = if a_idx == 0 { 0.24_f32 } else { 0.16_f32 };
-            let net = val + deconflict_bias - move_cost;
-            if net > best_spot_val {
-                best_spot_val = net;
+            // 球队级互斥槽位锚点仅用于候选点选择，不泄漏进单一货币 EPV
+            let raw_val = val - move_cost;
+            let deconflict_bias = if a_idx == 0 { 0.62_f32 } else { 0.44_f32 };
+            let sel_score = raw_val + deconflict_bias;
+            if sel_score > best_spot_sel_score {
+                best_spot_sel_score = sel_score;
+                best_spot_raw_val = raw_val;
                 best_spot = a_xy;
             }
         }
@@ -1674,9 +1677,14 @@ impl SimulationEngine {
                 * move_rate)
                 .min(move_cap);
             let lateral_cost = libm::fabs(c_xy[1] - my_xy[1]) as f32 * lateral_rate;
-            let net = val - move_cost - lateral_cost;
-            if net > best_spot_val {
-                best_spot_val = net;
+            // 候选微调点偏离自身互斥槽位过远时施加平滑锚点回拉（仅用于点位选择）
+            let d_from_assigned = libm::hypot(c_xy[0] - assigned_xy[0], c_xy[1] - assigned_xy[1]);
+            let slot_drift_pen = (((d_from_assigned - 3.6).max(0.0) as f32) * 0.14).min(0.65);
+            let raw_val = val - move_cost - lateral_cost;
+            let sel_score = raw_val - slot_drift_pen;
+            if sel_score > best_spot_sel_score {
+                best_spot_sel_score = sel_score;
+                best_spot_raw_val = raw_val;
                 best_spot = c_xy;
             }
         }
@@ -1714,19 +1722,32 @@ impl SimulationEngine {
             || spacing.need_separate
             || spacing.cur_in_drive_lane
             || spacing.in_bad_midrange
-            || (dist_to_assigned > 4.60 && spacing.cur_min_mate < 4.20)
-            || best_spot_val > spacing.cur_spot_val + 0.18
+            || dist_to_assigned > 2.60
+            || best_spot_raw_val > spacing.cur_spot_val + if dist_to_assigned <= 2.2 { 0.38 } else { 0.22 }
         {
             // 刚完成掩护分离时，掩护人与持球人天然相距较近，避免 Relocate 劫持 Roll / PopOut
             let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
             let move_risk = 0.03 + screen_defer;
+            // 战术槽位对齐激励仅在远离自身互斥槽位且目标点真正拉近槽位距离时生效，不污染 expected_value
+            let d_best_to_assigned =
+                libm::hypot(best_spot[0] - assigned_xy[0], best_spot[1] - assigned_xy[1]);
+            let slot_align_bonus = if !spacing.my_in_backcourt
+                && !screen_completed
+                && dist_to_assigned > 2.40
+                && d_best_to_assigned + 0.35 < dist_to_assigned
+            {
+                let progress = ((dist_to_assigned - d_best_to_assigned) / 2.6).clamp(0.0, 1.0);
+                (0.22_f32 + progress as f32 * 0.40).min(0.62)
+            } else {
+                0.0_f32
+            };
             out.push(Affordance {
                 kind: IntentKind::Relocate,
                 target_slot: 0xFF,
                 target_xy: best_spot,
-                expected_value: hold_base + best_spot_val.clamp(-0.60, 0.65),
+                expected_value: hold_base + best_spot_raw_val.clamp(-0.60, 0.65),
                 spacing_value: 0.0,
-                coach_alignment: 0.0,
+                coach_alignment: slot_align_bonus,
                 risk_cost: move_risk,
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED

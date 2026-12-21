@@ -780,20 +780,23 @@ impl SimulationEngine {
         );
         let pass_flight_t = (dist_off_to_ball / 15.5).clamp(0.15, 0.65);
         let closeout_reach = pass_flight_t * 4.2;
+        // 球-你-人（Ball-You-Man）弱侧安全间隙：离球越远、传球飞行越久且对位投手引力越弱，防守人可安全沉入协防三角
+        let weak_grav_scale = (1.0 - f64::from(ctx.shooter_gravity) * 0.52).clamp(0.42, 1.0);
+        let weak_side_gap = (((dist_off_to_ball - 4.8).max(0.0) * 0.20) * weak_grav_scale).min(1.20);
         let base_off_gap = 2.12
-            - f64::from(ctx.shooter_gravity) * 1.38
+            - f64::from(ctx.shooter_gravity) * 1.28
             - f64::from(coach.perimeter_pressure) * 0.22
-            + (dist_off_to_ball * 0.04).min(0.38);
-        let pass_prox = ((10.0 - dist_off_to_ball) / 3.0).clamp(0.0, 1.0);
+            + weak_side_gap;
+        let pass_prox = ((8.5 - dist_off_to_ball) / 3.0).clamp(0.0, 1.0);
         let grav_weight = ((f64::from(ctx.shooter_gravity) - 0.32) / 0.45).clamp(0.0, 1.0);
-        let tight_cap = (0.85 + closeout_reach * (1.0 - f64::from(ctx.shooter_gravity) * 0.75))
-            .clamp(0.85, 1.45);
+        let tight_cap = (0.90 + closeout_reach * (1.0 - f64::from(ctx.shooter_gravity) * 0.72))
+            .clamp(0.90, 1.60);
         let one_pass_blend = pass_prox * grav_weight;
-        let one_pass_cap = 2.25 * (1.0 - one_pass_blend) + tight_cap * one_pass_blend;
+        let one_pass_cap = 3.15 * (1.0 - one_pass_blend) + tight_cap * one_pass_blend;
         let off_gap = base_off_gap
             .min(one_pass_cap)
-            .clamp(0.82, 2.25)
-            .min(to_rim_len * 0.72);
+            .clamp(0.88, 3.15)
+            .min(to_rim_len * 0.74);
         // 微微向球-筐方向偏置（帮助视野兼顾人与球）
         let to_ball_x = ctx.handler_xy[0] - ctx.my_off_xy[0];
         let to_ball_y = ctx.handler_xy[1] - ctx.my_off_xy[1];
@@ -831,34 +834,36 @@ impl SimulationEngine {
         // 并按 1.0 - trans_ramp 连续过渡，消除转换/半场边界处的目标跳变与双重拉拽）
         let halfcourt_blend = 1.0 - trans_ramp;
         if ctx.shell.role == ShellRole::NailHelper {
-            let nail_scale = if ctx.handler_is_driving { 0.42 } else { 0.18 };
-            let nail_pull = (1.0 - f64::from(ctx.shooter_gravity) * 0.68).clamp(0.12, 0.48)
+            let nail_scale = if ctx.handler_is_driving { 0.50 } else { 0.26 };
+            let nail_pull = (1.0 - f64::from(ctx.shooter_gravity) * 0.62).clamp(0.16, 0.56)
                 * nail_scale
                 * halfcourt_blend;
             raw_sx = raw_sx * (1.0 - nail_pull) + ctx.shell.nail_xy[0] * nail_pull;
             raw_sy = raw_sy * (1.0 - nail_pull) + ctx.shell.nail_xy[1] * nail_pull;
         } else if ctx.shell.role == ShellRole::LowMan && ctx.my_off_xy[0] * ctx.attack_dir > 1.0 {
-            let ball_far = ((dist_off_to_ball - 3.6) / 4.2).clamp(0.22, 1.0);
-            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.48).clamp(0.38, 0.88);
-            let drive_mult = if ctx.handler_is_driving { 0.76 } else { 0.50 };
+            let ball_far = ((dist_off_to_ball - 3.6) / 4.2).clamp(0.28, 1.0);
+            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.44).clamp(0.42, 0.90);
+            let drive_mult = if ctx.handler_is_driving { 0.84 } else { 0.60 };
             let frontcourt_ramp = ((ctx.my_off_xy[0] * ctx.attack_dir - 1.0) / 1.5).clamp(0.0, 1.0);
-            let sink_pull = (ball_far * grav_relax * drive_mult).clamp(0.18, 0.66)
+            let sink_pull = (ball_far * grav_relax * drive_mult).clamp(0.22, 0.72)
                 * halfcourt_blend
                 * frontcourt_ramp;
-            let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.05;
+            let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.10;
             raw_sx = raw_sx * (1.0 - sink_pull) + low_anchor_x * sink_pull;
-            raw_sy *= 1.0 - sink_pull * 0.78;
+            raw_sy *= 1.0 - sink_pull * 0.80;
         }
-        // 半场无球最大安全脱离半径约束（由真实传球飞行时间与扑防可达距离决定：
-        // LowMan 在弱侧二传位保留护筐三角 <= 3.30–4.35m，其余外线防守者紧锁射手 <= 1.50–2.55m）
+        // 半场无球最大安全脱离半径约束（随距球距离与射手引力连续缩放）：
+        // 强侧紧锁射手 1.55–2.55m，弱侧二传位受扑防可达距离约束 2.65–3.50m，LowMan 护筐三角 3.90–4.85m
         if halfcourt_blend > 0.0 {
-            let base_leash = (2.55 - f64::from(ctx.shooter_gravity) * 1.05).clamp(1.50, 2.55);
+            let base_leash = (2.55 - f64::from(ctx.shooter_gravity) * 1.00).clamp(1.55, 2.55);
+            let far_ramp = ((dist_off_to_ball - 5.2) / 4.0).clamp(0.0, 1.0);
             let max_help_leash = if ctx.shell.role == ShellRole::LowMan {
-                let low_far_ramp = ((dist_off_to_ball - 4.0) / 2.0).clamp(0.0, 1.0);
-                let low_leash = (4.35 - f64::from(ctx.shooter_gravity) * 0.95).clamp(3.30, 4.35);
+                let low_far_ramp = ((dist_off_to_ball - 4.0) / 2.2).clamp(0.0, 1.0);
+                let low_leash = (4.85 - f64::from(ctx.shooter_gravity) * 0.95).clamp(3.90, 4.85);
                 base_leash + (low_leash - base_leash) * low_far_ramp
             } else {
-                base_leash
+                let weak_leash = (3.50 - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.65, 3.50);
+                base_leash + (weak_leash - base_leash) * far_ramp
             };
             let dx_off = raw_sx - ctx.my_off_xy[0];
             let dy_off = raw_sy - ctx.my_off_xy[1];
