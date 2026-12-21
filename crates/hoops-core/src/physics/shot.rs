@@ -611,12 +611,14 @@ pub fn wedged_between_ball_and_rebounder(
 }
 
 /// 球和腾空手部受相同重力，相对运动在每个水平运动段上为直线。
+pub(crate) const HAND_CONTACT_EXTRA_RADIUS_M: f64 = 0.11;
+
 pub(crate) fn hand_contact_time(
     offset: [f64; 3],
     velocity: [f64; 3],
     duration_s: f64,
 ) -> Option<f64> {
-    let radius = BALL_RADIUS_M + 0.11;
+    let radius = BALL_RADIUS_M + HAND_CONTACT_EXTRA_RADIUS_M;
     let c = offset.iter().map(|x| x * x).sum::<f64>() - radius * radius;
     let b = offset.iter().zip(velocity).map(|(r, v)| r * v).sum::<f64>();
     if c <= 0.0 {
@@ -700,7 +702,7 @@ mod tests {
 
     #[test]
     fn hand_contact_time_returns_first_sphere_intersection() {
-        let radius = BALL_RADIUS_M + 0.11;
+        let radius = BALL_RADIUS_M + HAND_CONTACT_EXTRA_RADIUS_M;
         let offset = [0.5, 0.0, 0.0];
         let velocity = [-4.0, 0.0, 0.0];
         let contact = hand_contact_time(offset, velocity, 0.1).unwrap();
@@ -719,7 +721,7 @@ mod tests {
 
     #[test]
     fn hand_contact_uses_three_dimensional_reach_and_vertical_closing_speed() {
-        let radius = BALL_RADIUS_M + 0.11;
+        let radius = BALL_RADIUS_M + HAND_CONTACT_EXTRA_RADIUS_M;
         let height_offset = 0.5;
         let vertical_velocity = -4.0;
         let contact = hand_contact_time(
@@ -750,8 +752,13 @@ mod tests {
             )
         });
         assert_eq!(step.terminal, ShotTerminal::Contact);
-        assert!((step.elapsed_s - (0.5 - BALL_RADIUS_M - 0.11) / 4.0).abs() < 1.0e-12);
-        assert!((position[0] - (0.5 - BALL_RADIUS_M - 0.11)).abs() < 1.0e-12);
+        assert!(
+            (step.elapsed_s - (0.5 - BALL_RADIUS_M - HAND_CONTACT_EXTRA_RADIUS_M) / 4.0).abs()
+                < 1.0e-12
+        );
+        assert!(
+            (position[0] - (0.5 - BALL_RADIUS_M - HAND_CONTACT_EXTRA_RADIUS_M)).abs() < 1.0e-12
+        );
     }
 
     #[test]

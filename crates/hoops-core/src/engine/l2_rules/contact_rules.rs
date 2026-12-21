@@ -691,9 +691,11 @@ mod shot_contact_tests {
         };
         let mut grounded = before_landing;
         grounded.position[2] = 1.0 + 0.25 * GRAVITY_M_S2;
-        let contact = shot_hand_contacts(grounded, &[Some(track), None, None, None, None])[0];
+        let contact =
+            shot_hand_contacts(grounded, &[Some(track), None, None, None, None], None)[0];
         assert!(contact.is_none());
-        let contacts = shot_hand_contacts(before_landing, &[Some(track), None, None, None, None]);
+        let contacts =
+            shot_hand_contacts(before_landing, &[Some(track), None, None, None, None], None);
         let (time, slot, roster) = contacts[0].unwrap();
         assert!(time > 0.0 && time < before_landing.duration_s);
         assert_eq!((slot, roster), (5, 15));
@@ -704,7 +706,8 @@ mod shot_contact_tests {
             GRAVITY_M_S2,
         );
         assert!(
-            shot_hand_contacts(before_landing, &[Some(track), None, None, None, None])[0].is_none()
+            shot_hand_contacts(before_landing, &[Some(track), None, None, None, None], None)[0]
+                .is_none()
         );
     }
 
@@ -720,6 +723,61 @@ mod shot_contact_tests {
         assert_eq!(
             reflect_ball_from_hand([0.0; 3], [0.0; 3], [0.0; 3]),
             [0.0; 3],
+        );
+    }
+
+    #[test]
+    fn trailing_blocker_cannot_reach_through_shooter_torso_but_high_or_front_can() {
+        // Shooter at (1.0, 0.0), ball released ahead at (1.30, 0.0, 3.10) moving toward rim (+x).
+        // Trailing guard at (0.55, 0.0) facing +x with hand at (0.90, 0.0, 3.10) tries to reach through shooter.
+        let segment = ShotSegment {
+            position: [1.30, 0.0, 3.10],
+            velocity: [1.5, 0.0, 0.4],
+            start_s: 0.0,
+            duration_s: 0.1,
+            board: BackboardContact::None,
+            rim_touched: false,
+        };
+        let trailing_guard = ShotHandTrack {
+            slot: 5,
+            roster: 15,
+            start: [1.20, 0.0, 3.10], // body at x=0.85, hand reaches +0.35 to x=1.20
+            end: [1.35, 0.0, 3.12],
+            player_z: 0.50,
+            player_vz: 0.2,
+            standing_reach_m: 2.60,
+            facing_start_rad: 0.0,
+            facing_end_rad: 0.0,
+            airborne: true,
+        };
+        // Same-height airborne shooter (head_z = 2.85m, so blocker hand_z 3.10m < head_z + 0.35m).
+        let shooter_body = Some(([1.0, 0.0], 0.25, 2.85));
+        assert!(
+            shot_hand_contacts(segment, &[Some(trailing_guard), None, None, None, None], shooter_body)[0].is_none(),
+            "trailing guard at similar height must not block through shooter torso"
+        );
+        // Front-facing rim protector standing in front of the ball at x=1.95 (facing -x, hand at x=1.60)
+        // is NOT occluded by shooter_body and cleanly blocks the shot:
+        let front_blocker = ShotHandTrack {
+            slot: 6,
+            roster: 16,
+            start: [1.60, 0.0, 3.12],
+            end: [1.45, 0.0, 3.15],
+            player_z: 0.50,
+            player_vz: 0.2,
+            standing_reach_m: 2.62,
+            facing_start_rad: core::f64::consts::PI,
+            facing_end_rad: core::f64::consts::PI,
+            airborne: true,
+        };
+        assert!(
+            shot_hand_contacts(segment, &[None, Some(front_blocker), None, None, None], shooter_body)[1].is_some(),
+            "front-facing rim protector must not be occluded by shooter torso behind the ball"
+        );
+        // Tall shot-blocker reaching >= 0.35m over shooter head_z (3.10 >= 2.60 + 0.35) CAN block:
+        let short_shooter = Some(([1.0, 0.0], 0.25, 2.60));
+        assert!(
+            shot_hand_contacts(segment, &[Some(trailing_guard), None, None, None, None], short_shooter)[0].is_some()
         );
     }
 }

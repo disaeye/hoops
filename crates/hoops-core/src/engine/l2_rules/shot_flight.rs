@@ -167,13 +167,23 @@ impl SimulationEngine {
                 airborne: started_airborne,
             });
         }
+        let shooter_occlusion = {
+            let sh_p = &self.state.players[usize::from(sctx.shooter_roster_idx)];
+            let sh_rank = usize::from(sctx.shooter_roster_idx).saturating_sub(shooter_team_idx * 15);
+            let sh_snap = &self.teams[shooter_team_idx].players[sh_rank];
+            Some((
+                [sh_p.x_m, sh_p.y_m],
+                sh_snap.physical.collision_radius_m(),
+                sh_snap.physical.height_cm * 0.01 + sh_p.z_m,
+            ))
+        };
         let mut flight_touch: Option<(u8, u8, FlightTouchOutcome, f64)> = None;
         let flight = basket.sweep(
             &mut self.state.ball.position_m,
             &mut self.state.ball.velocity_m_s,
             sctx.rim_touched,
             |segment| {
-                let mut contacts = shot_hand_contacts(segment, &hand_tracks);
+                let mut contacts = shot_hand_contacts(segment, &hand_tracks, shooter_occlusion);
                 let mut first_legal_touch = None;
                 for _ in 0..5 {
                     let mut earliest = None;

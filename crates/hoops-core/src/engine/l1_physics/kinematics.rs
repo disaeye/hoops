@@ -963,22 +963,21 @@ impl SimulationEngine {
                     && !eff_sprint_flag
                     && !must_exit_paint[p_pos]
                     && reentry.is_none();
+                let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
+                let ball_handle = f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
                 let cap_spd = if use_skc_ground_prep {
                     cur_v
                 } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_drive {
-                    max_spd * 0.88
+                    // 运球冲刺受拍球步频与控球几何约束，显著低于空手冲刺（0.74–0.80× max_spd）
+                    max_spd * (0.74 + 0.06 * ball_handle)
                 } else if is_handler_probe {
                     max_spd * eff_speed_scale.min(0.56)
-                } else if is_on_ball_def_slot {
-                    // 真实遵守滑步/冲刺速度上限，绝不抬高 DefSlide 速度去强行锁死突破人
-                    max_spd * 0.88 * eff_speed_scale
                 } else {
+                    // 空手防守回追享有完整 max_spd * eff_speed_scale，滑步横移/后撤由各向异性包络自然约束，不叠加 0.88 二次折损
                     max_spd * eff_speed_scale
                 };
-                let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
-                let ball_handle = f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
                 let def_agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
                 let drive_first_step_burst = is_drive
                     && p.burst_energy > 10.0

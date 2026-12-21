@@ -83,9 +83,43 @@ pub(in crate::engine) fn reflect_ball_from_hand(
     core::array::from_fn(|i| ball_velocity[i] - 1.35 * relative_normal_speed * normal[i])
 }
 
+/// 出手人躯干几何遮挡信息：`([x_m, y_m], torso_radius_m, head_z_m)`，防止身后追防手穿背/穿胸封盖。
+pub(in crate::engine) type ShooterTorsoOcclusion = ([f64; 2], f64, f64);
+
+fn blocked_by_shooter_torso(
+    blocker_body_xy: [f64; 2],
+    ball_xy: [f64; 2],
+    hand_z: f64,
+    shooter_body: ShooterTorsoOcclusion,
+) -> bool {
+    let (sh_xy, torso_r, head_z) = shooter_body;
+    // 封盖手明显高出出手人头顶 0.35m 以上（如高大护筐手高空罩帽）时不受躯干遮挡
+    if hand_z >= head_z + 0.35 {
+        return false;
+    }
+    let bx = ball_xy[0] - blocker_body_xy[0];
+    let by = ball_xy[1] - blocker_body_xy[1];
+    let len_sq = bx * bx + by * by;
+    if len_sq <= 1.0e-6 {
+        return false;
+    }
+    let sx = sh_xy[0] - blocker_body_xy[0];
+    let sy = sh_xy[1] - blocker_body_xy[1];
+    let t = (sx * bx + sy * by) / len_sq;
+    // 只有出手人躯干严格位于封盖者与球之间（0 < t < 1）才构成穿人遮挡
+    if t <= 0.05 || t >= 0.95 {
+        return false;
+    }
+    let cx = blocker_body_xy[0] + t * bx;
+    let cy = blocker_body_xy[1] + t * by;
+    let perp_d = libm::hypot(sh_xy[0] - cx, sh_xy[1] - cy);
+    perp_d < torso_r * 0.90
+}
+
 pub(in crate::engine) fn shot_hand_contacts(
     segment: ShotSegment,
     tracks: &[Option<ShotHandTrack>; 5],
+    shooter_body: Option<ShooterTorsoOcclusion>,
 ) -> [Option<(f64, u8, u8)>; 5] {
     let mut contacts = [None; 5];
     for track in tracks.iter().flatten() {
@@ -130,7 +164,8 @@ pub(in crate::engine) fn shot_hand_contacts(
             let distance_sq = (0..3)
                 .map(|i| (offset[i] + relative_velocity[i] * time).powi(2))
                 .sum::<f64>();
-            let contact_radius = crate::model::BALL_RADIUS_M + 0.11;
+            let contact_radius =
+                crate::model::BALL_RADIUS_M + crate::physics::shot::HAND_CONTACT_EXTRA_RADIUS_M;
             if distance_sq > contact_radius * contact_radius {
                 continue;
             }
@@ -149,6 +184,12 @@ pub(in crate::engine) fn shot_hand_contacts(
             < -0.12
         {
             continue;
+        }
+        if let Some(sh_body) = shooter_body {
+            let (hand_at_contact, _) = shot_hand_state_at(*track, segment.start_s + time);
+            if blocked_by_shooter_torso(hand_center, ball_at_contact, hand_at_contact[2], sh_body) {
+                continue;
+            }
         }
         contacts[usize::from(track.slot % 5)] = Some((time, track.slot, track.roster));
     }

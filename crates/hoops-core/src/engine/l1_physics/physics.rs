@@ -899,37 +899,57 @@ impl SimulationEngine {
                         let def_stance_brace = ((def_facing_cos + 0.15) / 1.15).clamp(0.18, 1.0)
                             * (1.0 - (def_lat_spd / 5.5).clamp(0.0, 0.55))
                             * def_spd_brace;
+                        let front_lgp = self.state.players[ride_r].lgp_established_tick.is_some()
+                            && def_facing_cos >= 0.65;
                         if v_inward > 0.05 {
                             let def_perim =
                                 f64::from(d_snap.attributes[AttrIdx::PerimeterDefense]) / 99.0;
                             let eff_def_share = def_share * def_stance_brace;
-                            let wall_stop =
+                            let wall_stop = if front_lgp {
+                                // 正面站稳 LGP 胸口对抗：鞋底静摩擦吸收绝大部分法向冲撞速度，禁止直线推土机倒推防守人
+                                (0.58 + 0.32 * eff_def_share + 0.12 * def_perim * def_stance_brace)
+                                    .clamp(0.62, 0.95)
+                            } else {
                                 (0.26 + 0.46 * eff_def_share + 0.14 * def_perim * def_stance_brace)
-                                    .clamp(0.28, 0.84);
+                                    .clamp(0.28, 0.84)
+                            };
                             let absorb_dv = v_inward * wall_stop * overlap_factor;
                             add_dv[h_ia].0 -= n_hx * absorb_dv;
                             add_dv[h_ia].1 -= n_hy * absorb_dv;
-                            // 失衡防守人承受更大发力方肩撞胸口后坐，创造真实对抗空间
+                            // 失衡防守人承受更大发力方肩撞胸口后坐，正面站稳 LGP 防守人仅小幅后坐
+                            let recoil_mult = if front_lgp { 0.14 } else { 0.38 };
                             let recoil_dv =
-                                v_inward * (1.0 - eff_def_share) * 0.38 * overlap_factor;
+                                v_inward * (1.0 - eff_def_share) * recoil_mult * overlap_factor;
                             add_dv[d_ia].0 += n_hx * recoil_dv;
                             add_dv[d_ia].1 += n_hy * recoil_dv;
-                            damp_scale[h_ia] *= (1.0 - 0.34 * eff_def_share).clamp(0.58, 0.94);
+                            let damp_k = if front_lgp { 0.52 } else { 0.34 };
+                            let damp_lo = if front_lgp { 0.42 } else { 0.58 };
+                            damp_scale[h_ia] *= (1.0 - damp_k * eff_def_share).clamp(damp_lo, 0.94);
+                            let burst_drain = if front_lgp {
+                                2.5 + 3.5 * eff_def_share
+                            } else {
+                                0.5 + 0.9 * eff_def_share
+                            };
                             self.state.players[h_r].burst_energy =
-                                (self.state.players[h_r].burst_energy
-                                    - (0.5 + 0.9 * eff_def_share))
-                                    .max(0.0);
+                                (self.state.players[h_r].burst_energy - burst_drain).max(0.0);
                         }
                         let bump = 0.36 + h_adv.max(0.0) * 0.62;
                         let inv_sum = (pair_inv_a + pair_inv_b).max(1.0e-6);
                         let dv_h = bump * (2.0 * h_inv / inv_sum) * (0.65 + 0.35 * def_stance_brace);
-                        let dv_d = bump * (2.0 * d_inv / inv_sum) * (1.30 - 0.30 * def_stance_brace);
+                        let dv_d_scale = if front_lgp { 0.55 } else { 1.0 };
+                        let dv_d = bump
+                            * (2.0 * d_inv / inv_sum)
+                            * (1.30 - 0.30 * def_stance_brace)
+                            * dv_d_scale;
                         add_dv[d_ia].0 += n_hx * dv_d;
                         add_dv[d_ia].1 += n_hy * dv_d;
                         add_dv[h_ia].0 -= n_hx * dv_h;
                         add_dv[h_ia].1 -= n_hy * dv_h;
                         // 对抗恢复按对抗胜负与防守平衡态双向施加
-                        if h_adv > 0.04 || (v_inward > 1.2 && def_stance_brace < 0.58) {
+                        if front_lgp && h_adv <= 0.12 {
+                            self.state.players[h_r].contact_recovery_ticks =
+                                self.state.players[h_r].contact_recovery_ticks.max(3);
+                        } else if h_adv > 0.04 || (v_inward > 1.2 && def_stance_brace < 0.58) {
                             self.state.players[ride_r].contact_recovery_ticks =
                                 self.state.players[ride_r]
                                     .contact_recovery_ticks

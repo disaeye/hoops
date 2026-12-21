@@ -7,6 +7,7 @@ use crate::{CompiledPlayerSnapshot, PlayerRuntimeState};
 
 const DUNK_REACH_M: f64 = 0.90;
 const DUNK_FORWARD_HAND_M: f64 = 0.36;
+const LAYUP_FORWARD_HAND_M: f64 = 0.30;
 const DUNK_CLEARANCE_M: f64 = 0.02;
 
 fn release_height(shooter: &CompiledPlayerSnapshot, lift: f64, form: ShotForm) -> f64 {
@@ -95,10 +96,10 @@ pub(in crate::engine) fn field_goal_release(
 ) -> [f64; 3] {
     let (dx, dy) = (rim.0 - p.x_m, rim.1 - p.y_m);
     let d = libm::hypot(dx, dy);
-    let hand = if form == ShotForm::Dunk {
-        DUNK_FORWARD_HAND_M.min(d * 0.68)
-    } else {
-        0.0
+    let hand = match form {
+        ShotForm::Dunk => DUNK_FORWARD_HAND_M.min(d * 0.68),
+        ShotForm::Layup => LAYUP_FORWARD_HAND_M.min(d * 0.60),
+        _ => 0.0,
     };
     let f = hand / d.max(1.0e-6);
     [
