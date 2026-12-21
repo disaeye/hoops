@@ -2,8 +2,7 @@
 
 use super::shared::{
     clock_reset_value, eval_belief_shot_epv, pass_lead_factor, scan_pass_lane, scan_rim_corridor,
-    BASE_OREB_RATE,
-    OnBallCtx,
+    OnBallCtx, BASE_OREB_RATE,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
@@ -49,7 +48,15 @@ impl SimulationEngine {
         let belief = &harness.belief;
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
         let my_xy = belief.actors[slot].pos_xy;
-        let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let mut nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        if self.state.ball_in_frontcourt {
+            // 已建立前场球权后，中线成为与边线/底线等价的硬规则边界（回场违例约束）
+            if attack_dir > 0.0 {
+                nav_bounds.min_x = nav_bounds.min_x.max(0.50);
+            } else {
+                nav_bounds.max_x = nav_bounds.max_x.min(-0.50);
+            }
+        }
         let dist_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
         let my_in_backcourt = my_xy[0] * attack_dir <= 0.65 || self.state.backcourt_8s_timer_ds > 0;
         let bc_urgency = if my_in_backcourt {
@@ -491,10 +498,9 @@ impl SimulationEngine {
                 }
             }
             let stop_dist = (min_blk_proj - 0.85).max(0.0);
-            let (sx, sy) = ctx.nav_bounds.clamp(
-                ctx.my_xy[0] + ux * stop_dist,
-                ctx.my_xy[1] + uy * stop_dist,
-            );
+            let (sx, sy) = ctx
+                .nav_bounds
+                .clamp(ctx.my_xy[0] + ux * stop_dist, ctx.my_xy[1] + uy * stop_dist);
             proj_end_x = sx;
             proj_end_y = sy;
         }
@@ -592,15 +598,11 @@ impl SimulationEngine {
             / 99.0;
         let pass_speed_mps = 14.0 * (0.88 + 0.24 * pass_skill_f64);
         let mut best_passes: [Option<Affordance>; 2] = [None, None];
-        let last_passer_slot = self
-            .state
-            .ball
-            .last_passer_roster_idx
-            .and_then(|r| {
-                (0..5)
-                    .find(|&p| self.state.team_states[ctx.off_idx].active_lineup_slots[p] == r)
-                    .map(|p| ctx.off_idx * 5 + p)
-            });
+        let last_passer_slot = self.state.ball.last_passer_roster_idx.and_then(|r| {
+            (0..5)
+                .find(|&p| self.state.team_states[ctx.off_idx].active_lineup_slots[p] == r)
+                .map(|p| ctx.off_idx * 5 + p)
+        });
 
         for t_pos in 0..5 {
             let t_slot = ctx.off_idx * 5 + t_pos;
@@ -640,13 +642,25 @@ impl SimulationEngine {
             {
                 continue;
             }
+            if self.state.ball_in_frontcourt
+                && (ts.pos_xy[0] * ctx.attack_dir <= 0.35 || lead_xy[0] * ctx.attack_dir <= 0.35)
+            {
+                // 已建立前场球权后严禁向后场回传（回场违例直接失误，EPV = 0）
+                continue;
+            }
             let pass_dist = libm::hypot(lead_xy[0] - ctx.my_xy[0], lead_xy[1] - ctx.my_xy[1]);
             if pass_dist < 1.6 || pass_dist > 18.5 {
                 continue;
             }
             let est_direct_dt = (pass_dist / eff_speed).clamp(0.18, 1.15);
-            let (raw_lane_def, target_nearest_def) =
-                scan_pass_lane(belief, ctx.def_idx, ctx.my_xy, lead_xy, pass_dist, est_direct_dt);
+            let (raw_lane_def, target_nearest_def) = scan_pass_lane(
+                belief,
+                ctx.def_idx,
+                ctx.my_xy,
+                lead_xy,
+                pass_dist,
+                est_direct_dt,
+            );
             let is_lob_est = raw_lane_def < 1.30 && pass_dist >= 6.5;
             let dt_flight = if is_lob_est {
                 // 高吊彩虹球受重力抛物线约束，真实空中飞行达 1.0–1.5s
@@ -655,7 +669,15 @@ impl SimulationEngine {
                 est_direct_dt
             };
             let min_lane_def = if is_lob_est {
-                scan_pass_lane(belief, ctx.def_idx, ctx.my_xy, lead_xy, pass_dist, dt_flight).0
+                scan_pass_lane(
+                    belief,
+                    ctx.def_idx,
+                    ctx.my_xy,
+                    lead_xy,
+                    pass_dist,
+                    dt_flight,
+                )
+                .0
             } else {
                 raw_lane_def
             };
@@ -733,7 +755,8 @@ impl SimulationEngine {
                 0.055 - ctx.pass_attr * 0.02
             } else {
                 0.015
-            } + (pass_dist as f32 * 0.006 + (pass_dist as f32 - 10.0).max(0.0) * 0.020)
+            } + (pass_dist as f32 * 0.006
+                + (pass_dist as f32 - 10.0).max(0.0) * 0.020)
                 .min(0.30))
             .clamp(0.015, 0.72);
 
@@ -838,8 +861,15 @@ impl SimulationEngine {
 
         let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
         let above_break = (ctx.rim_xy.0 - ctx.my_xy[0]) * ctx.attack_dir >= break_dx_from_rim;
+        // 战术概念门控：PostIso 与 FiveOutMotion 以低位单打/五外突分为主，仅在阵地真正停滞或后段进攻时间才改叫挡拆
+        let concept_stalled_ok = !matches!(
+            coach.play_concept,
+            PlayConcept::PostIso | PlayConcept::FiveOutMotion
+        ) || ctx.no_adv_against_wall > 0.55
+            || ctx.sc_ds < 90;
         if ctx.is_gathered
             || !above_break
+            || !concept_stalled_ok
             || !(4.8..=10.5).contains(&ctx.dist_rim)
             || ctx.corridor.nearest_def_d >= 2.85
             || ctx.three_attr < 0.44
@@ -863,8 +893,24 @@ impl SimulationEngine {
             let t_h = t_snap.physical.height_cm as f32;
             let s_pos = belief.actors[t_slot].pos_xy;
             let td = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
+            let t_role = coach.slot_roles[t_pos];
+            // 严禁把底角牵制射手拖出底角去打无意义高位掩护
+            if matches!(
+                t_role,
+                crate::engine::l4_coach::coach_intent::OffensiveRole::CornerSpacer
+            ) {
+                continue;
+            }
             if td < 7.5 && (t_h >= 200.0 || t_str >= 0.72) {
-                let s_score = t_str * 0.40 + ((t_h - 190.0) / 30.0).clamp(0.0, 0.45) - (td as f32 * 0.04);
+                let role_scr_bonus = match t_role {
+                    crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
+                    | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig
+                    | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub => 0.20_f32,
+                    _ => 0.0_f32,
+                };
+                let s_score =
+                    t_str * 0.40 + ((t_h - 190.0) / 30.0).clamp(0.0, 0.45) + role_scr_bonus
+                        - (td as f32 * 0.04);
                 if best_screener.is_none_or(|b| s_score > b.2) {
                     best_screener = Some((t_slot as u8, s_pos, s_score));
                 }
@@ -940,7 +986,8 @@ impl SimulationEngine {
             let (hx, hy) = ctx.nav_bounds.clamp(init_x, init_y);
             [hx, hy]
         } else {
-            ctx.my_xy
+            let (hx, hy) = ctx.nav_bounds.clamp(ctx.my_xy[0], ctx.my_xy[1]);
+            [hx, hy]
         };
 
         let hold_elapsed_s = if harness.intent.kind == IntentKind::Hold {
@@ -953,7 +1000,9 @@ impl SimulationEngine {
         } else {
             ((hold_elapsed_s - 0.8).max(0.0) * 0.16).min(0.60)
         };
-        let sc_after_ds = ctx.sc_ds.saturating_sub(if advancing_to_init_zone { 12 } else { 8 });
+        let sc_after_ds = ctx
+            .sc_ds
+            .saturating_sub(if advancing_to_init_zone { 12 } else { 8 });
         let base_v = clock_reset_value(sc_after_ds);
         let hold_ev = if advancing_to_init_zone {
             // 受控推进过半场：高于盲目远距离Logo强投，低于真正的快攻上篮/大空位三分
@@ -970,7 +1019,9 @@ impl SimulationEngine {
             spacing_value: 0.0,
             coach_alignment: 0.0,
             risk_cost: if ctx.is_gathered { 0.18 } else { 0.0 }
-                + if harness.intent.kind == IntentKind::CallScreen || ctx.nearby_screener_xy.is_some() {
+                + if harness.intent.kind == IntentKind::CallScreen
+                    || ctx.nearby_screener_xy.is_some()
+                {
                     // 掩护人落位时会带入其对位防守人，不应误判为包夹逼迫持球人提前强投
                     0.0
                 } else {

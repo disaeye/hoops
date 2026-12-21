@@ -170,7 +170,9 @@ impl SimulationEngine {
                 kind: IntentKind::StuntRecover,
                 target_slot: 0xFF,
                 target_xy: tap_xy,
-                expected_value: 0.78 + BASE_POSS_EPV * 0.85 + (f32::from(own_paint_ds_early) - 12.0) * 0.08,
+                expected_value: 0.78
+                    + BASE_POSS_EPV * 0.85
+                    + (f32::from(own_paint_ds_early) - 12.0) * 0.08,
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: 0.02,
@@ -707,7 +709,9 @@ impl SimulationEngine {
                 kind: IntentKind::GoUnderScreen,
                 target_slot: ctx.my_off_slot as u8,
                 target_xy: under_xy,
-                expected_value: BASE_POSS_EPV * 0.76 + (1.0 - ctx.shooter_gravity) * 0.48 + screen_cue_readiness,
+                expected_value: BASE_POSS_EPV * 0.76
+                    + (1.0 - ctx.shooter_gravity) * 0.48
+                    + screen_cue_readiness,
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: ctx.shooter_gravity * 0.30,
@@ -736,6 +740,7 @@ impl SimulationEngine {
                     }
                 });
             let my_d_to_scr = libm::hypot(ctx.my_xy[0] - scr_xy[0], ctx.my_xy[1] - scr_xy[1]);
+            let switch_ev_boost = (coach.pnr_switch_bias - 0.35).clamp(-0.15, 0.30) * 0.45;
             if scr_d_to_h < 2.3 && my_d_to_scr < 2.7 && scr_def_close {
                 out.push(Affordance {
                     kind: IntentKind::SwitchAssign,
@@ -746,9 +751,11 @@ impl SimulationEngine {
                             .clamp(scr_xy[0] + ux * 0.95, scr_xy[1] + uy * 0.95);
                         [sx, sy]
                     },
-                    expected_value: BASE_POSS_EPV * 0.80 + ctx.shooter_gravity * 0.24 + screen_cue_readiness,
+                    expected_value: BASE_POSS_EPV * 0.80
+                        + ctx.shooter_gravity * 0.24
+                        + screen_cue_readiness,
                     spacing_value: 0.0,
-                    coach_alignment: 0.0,
+                    coach_alignment: switch_ev_boost,
                     risk_cost: 0.08,
                     commit_ticks: 5,
                     abort_mask: abort_flags::POSSESSION_CHANGED
@@ -782,7 +789,8 @@ impl SimulationEngine {
         let closeout_reach = pass_flight_t * 4.2;
         // 球-你-人（Ball-You-Man）弱侧安全间隙：离球越远、传球飞行越久且对位投手引力越弱，防守人可安全沉入协防三角
         let weak_grav_scale = (1.0 - f64::from(ctx.shooter_gravity) * 0.52).clamp(0.42, 1.0);
-        let weak_side_gap = (((dist_off_to_ball - 4.8).max(0.0) * 0.20) * weak_grav_scale).min(1.20);
+        let weak_side_gap =
+            (((dist_off_to_ball - 4.8).max(0.0) * 0.20) * weak_grav_scale).min(1.20);
         let base_off_gap = 2.12
             - f64::from(ctx.shooter_gravity) * 1.28
             - f64::from(coach.perimeter_pressure) * 0.22
@@ -833,36 +841,43 @@ impl SimulationEngine {
         // NailHelper 向罚球线钉子位适度内收；LowMan 在弱侧二传位建立真实护筐三角（受跨场传球飞行时间约束，
         // 并按 1.0 - trans_ramp 连续过渡，消除转换/半场边界处的目标跳变与双重拉拽）
         let halfcourt_blend = 1.0 - trans_ramp;
+        let help_agg_scale = 0.85 + f64::from(coach.help_aggressiveness) * 0.30;
         if ctx.shell.role == ShellRole::NailHelper {
-            let nail_scale = if ctx.handler_is_driving { 0.50 } else { 0.26 };
-            let nail_pull = (1.0 - f64::from(ctx.shooter_gravity) * 0.62).clamp(0.16, 0.56)
+            // 罚球线钉子位收口：即使持球人尚未突入三分线，也站在弱侧肘区/钉子走廊封锁中路突破（受射手引力与扑防时间约束）
+            let nail_scale = if ctx.handler_is_driving { 0.72 } else { 0.48 };
+            let nail_pull = ((1.0 - f64::from(ctx.shooter_gravity) * 0.42).clamp(0.32, 0.76)
                 * nail_scale
+                * help_agg_scale)
+                .clamp(0.0, 0.72)
                 * halfcourt_blend;
             raw_sx = raw_sx * (1.0 - nail_pull) + ctx.shell.nail_xy[0] * nail_pull;
             raw_sy = raw_sy * (1.0 - nail_pull) + ctx.shell.nail_xy[1] * nail_pull;
         } else if ctx.shell.role == ShellRole::LowMan && ctx.my_off_xy[0] * ctx.attack_dir > 1.0 {
-            let ball_far = ((dist_off_to_ball - 3.6) / 4.2).clamp(0.28, 1.0);
-            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.44).clamp(0.42, 0.90);
-            let drive_mult = if ctx.handler_is_driving { 0.84 } else { 0.60 };
+            let ball_far = ((dist_off_to_ball - 3.6) / 4.2).clamp(0.32, 1.0);
+            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.38).clamp(0.46, 0.92);
+            let drive_mult = if ctx.handler_is_driving { 0.90 } else { 0.68 };
             let frontcourt_ramp = ((ctx.my_off_xy[0] * ctx.attack_dir - 1.0) / 1.5).clamp(0.0, 1.0);
-            let sink_pull = (ball_far * grav_relax * drive_mult).clamp(0.22, 0.72)
+            let sink_pull = (ball_far * grav_relax * drive_mult * help_agg_scale).clamp(0.26, 0.78)
                 * halfcourt_blend
                 * frontcourt_ramp;
-            let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.10;
+            let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.25;
             raw_sx = raw_sx * (1.0 - sink_pull) + low_anchor_x * sink_pull;
             raw_sy *= 1.0 - sink_pull * 0.80;
         }
         // 半场无球最大安全脱离半径约束（随距球距离与射手引力连续缩放）：
-        // 强侧紧锁射手 1.55–2.55m，弱侧二传位受扑防可达距离约束 2.65–3.50m，LowMan 护筐三角 3.90–4.85m
+        // 强侧紧锁射手 1.55–2.55m，NailHelper/弱侧二传位 2.85–3.75m，LowMan 护筐三角 4.20–5.20m
         if halfcourt_blend > 0.0 {
             let base_leash = (2.55 - f64::from(ctx.shooter_gravity) * 1.00).clamp(1.55, 2.55);
-            let far_ramp = ((dist_off_to_ball - 5.2) / 4.0).clamp(0.0, 1.0);
+            let far_ramp = ((dist_off_to_ball - 5.0) / 3.8).clamp(0.0, 1.0);
             let max_help_leash = if ctx.shell.role == ShellRole::LowMan {
-                let low_far_ramp = ((dist_off_to_ball - 4.0) / 2.2).clamp(0.0, 1.0);
-                let low_leash = (4.85 - f64::from(ctx.shooter_gravity) * 0.95).clamp(3.90, 4.85);
+                let low_far_ramp = ((dist_off_to_ball - 3.8) / 2.2).clamp(0.0, 1.0);
+                let low_leash = (5.20 - f64::from(ctx.shooter_gravity) * 1.00).clamp(4.20, 5.20);
                 base_leash + (low_leash - base_leash) * low_far_ramp
+            } else if ctx.shell.role == ShellRole::NailHelper {
+                let nail_leash = (3.75 - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.85, 3.75);
+                base_leash + (nail_leash - base_leash) * far_ramp.max(0.55)
             } else {
-                let weak_leash = (3.50 - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.65, 3.50);
+                let weak_leash = (3.40 - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.55, 3.40);
                 base_leash + (weak_leash - base_leash) * far_ramp
             };
             let dx_off = raw_sx - ctx.my_off_xy[0];
@@ -875,6 +890,12 @@ impl SimulationEngine {
                 raw_sx = raw_sx * (1.0 - halfcourt_blend) + clamped_x * halfcourt_blend;
                 raw_sy = raw_sy * (1.0 - halfcourt_blend) + clamped_y * halfcourt_blend;
             }
+        }
+        // 回场规则约束（NBA Rule 10 Sec IX）：球权已进入前场后，进攻方不可合法回传后场；
+        // 若对位人（或视野外过期信念）滞留对方后场，防守人固守己方前场护筐/钉子位，绝不反向奔回对方后场追防无威胁点
+        if self.state.ball_in_frontcourt && ctx.my_off_xy[0] * ctx.attack_dir < 0.5 {
+            raw_sx = ctx.rim_xy.0 - ctx.attack_dir * 3.80;
+            raw_sy = (ctx.handler_xy[1] * 0.25).clamp(-2.2, 2.2);
         }
         // 无球主动顶防（Bump the Cutter）：对位进攻人高速空切冲筐时提前半步抢占切入线给予身体对抗
         let off_b_cut = &belief.actors[ctx.my_off_slot];
@@ -989,13 +1010,14 @@ impl SimulationEngine {
                 ctx.handler_xy[0] + (h_to_rim_x / h_to_rim_len) * 0.95,
                 ctx.handler_xy[1] + (h_to_rim_y / h_to_rim_len) * 0.95,
             );
+            let switch_ev_boost_ob = (coach.pnr_switch_bias - 0.35).clamp(-0.15, 0.30) * 0.45;
             out.push(Affordance {
                 kind: IntentKind::SwitchAssign,
                 target_slot: ctx.handler_slot as u8,
                 target_xy: [swx, swy],
                 expected_value: BASE_POSS_EPV * 0.82,
                 spacing_value: 0.0,
-                coach_alignment: 0.0,
+                coach_alignment: switch_ev_boost_ob,
                 risk_cost: 0.10,
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1242,11 +1264,7 @@ impl SimulationEngine {
                 (ctx.handler_xy[1] * drop_y_scale).clamp(-2.4, 2.4),
             );
             let help_rim_xy = [hrx, hry];
-            let pnr_drop_awareness = if guarding_called_screener {
-                0.18
-            } else {
-                0.0
-            };
+            let pnr_drop_awareness = if guarding_called_screener { 0.18 } else { 0.0 };
             let roller_tag_awareness = if ctx.my_off_slip_or_roll {
                 0.16_f32
             } else if ctx.any_roller_visible {
@@ -1383,8 +1401,7 @@ impl SimulationEngine {
                 + metrics.threat_intensity * 0.34
                 + metrics.help_iq * 0.14
                 + pnr_hedge_awareness;
-            let stunt_leave_cost =
-                metrics.leave_shooter_cost * (0.22 - 0.10 * screener_set_ramp);
+            let stunt_leave_cost = metrics.leave_shooter_cost * (0.22 - 0.10 * screener_set_ramp);
             out.push(Affordance {
                 kind: IntentKind::StuntRecover,
                 target_slot: ctx.my_off_slot as u8,

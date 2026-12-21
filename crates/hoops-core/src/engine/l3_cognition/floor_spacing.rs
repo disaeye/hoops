@@ -128,7 +128,12 @@ pub fn compute_floor_topology(
 
     // 突破时的动态 Drift & Lift 偏移：强侧底角沉底、强侧翼上提、弧顶略向弱侧释放传球角
     let (top_theta, sw_theta, ww_theta, sc_dx) = if handler_is_driving {
-        (weak_sign * 0.22, strong_sign * 0.68, weak_sign * 0.88, (corner_dx - 0.30).max(0.25))
+        (
+            weak_sign * 0.22,
+            strong_sign * 0.68,
+            weak_sign * 0.88,
+            (corner_dx - 0.30).max(0.25),
+        )
     } else {
         (0.0, strong_sign * 0.78, weak_sign * 0.78, corner_dx)
     };
@@ -170,15 +175,11 @@ pub fn compute_floor_topology(
         PlayConcept::FiveOutMotion | PlayConcept::HighPnrSpread => {
             [top, strong_wing, weak_wing, strong_corner, weak_corner]
         }
-        PlayConcept::HornsAction => {
-            [top, strong_elbow, weak_elbow, strong_corner, weak_corner]
-        }
+        PlayConcept::HornsAction => [top, strong_elbow, weak_elbow, strong_corner, weak_corner],
         PlayConcept::FourOutOneIn | PlayConcept::PostIso => {
             [top, strong_wing, weak_wing, weak_corner, weak_dunker]
         }
-        PlayConcept::SplitAction => {
-            [top, strong_elbow, weak_wing, strong_corner, weak_corner]
-        }
+        PlayConcept::SplitAction => [top, strong_elbow, weak_wing, strong_corner, weak_corner],
     }
 }
 
@@ -274,17 +275,35 @@ pub fn assign_floor_slot_for_off_ball(
                 )
         });
     if screen_or_post_active {
+        let lift_arc_r = geom.three_arc_radius_m + 0.48;
+        let lift_corner_y = (geom.corner_three_dist_m + 0.22)
+            .min(geom.half_width_m - 0.55)
+            .min(nav_bounds.max_y);
         for fs in &mut all_slots {
             match fs.kind {
                 SlotKind::WeakCorner => {
-                    let (lx, ly) =
-                        nav_bounds.clamp(fs.xy[0] - attack_dir * 1.15, fs.xy[1] * 0.96);
+                    // 严格保持在底角三分线外（绝不向内缩放 y 踩进长两分）
+                    let sign_y = if fs.xy[1] >= 0.0 { 1.0 } else { -1.0 };
+                    let (lx, ly) = nav_bounds.clamp(
+                        fs.xy[0] - attack_dir * 0.75,
+                        sign_y * lift_corner_y.max(libm::fabs(fs.xy[1])),
+                    );
                     fs.xy = [lx, ly];
                 }
                 SlotKind::WeakWing => {
-                    let (lx, ly) =
-                        nav_bounds.clamp(fs.xy[0] - attack_dir * 0.45, fs.xy[1] * 0.82);
-                    fs.xy = [lx, ly];
+                    // 沿三分弧切向上提，硬约束保持在三分线外（>= arc_r）
+                    let sign_y = if fs.xy[1] >= 0.0 { 1.0 } else { -1.0 };
+                    let theta = sign_y * 0.62;
+                    let (lx, ly) = nav_bounds.clamp(
+                        rim_xy.0 - attack_dir * lift_arc_r * libm::cos(theta),
+                        lift_arc_r * libm::sin(theta),
+                    );
+                    let lx_fc = if attack_dir > 0.0 {
+                        lx.max(1.2)
+                    } else {
+                        lx.min(-1.2)
+                    };
+                    fs.xy = [lx_fc, ly];
                 }
                 _ => {}
             }
@@ -292,28 +311,26 @@ pub fn assign_floor_slot_for_off_ball(
     }
 
     // 若有合法己方持球人则以其为锚点；传球飞行/无主球时按距 handler_xy 最近的活跃己方球员确定锚点（平局取最小 pos，严格保持 180° 对称）
-    let anchor_pos_opt = if has_handler
-        && handler_slot / 5 == off_idx
-        && belief.actors[handler_slot].active
-    {
-        Some(handler_slot % 5)
-    } else {
-        let mut best_pos: Option<usize> = None;
-        let mut best_d = f64::INFINITY;
-        for pos in 0..5 {
-            let p_slot = off_idx * 5 + pos;
-            if !belief.actors[p_slot].active {
-                continue;
+    let anchor_pos_opt =
+        if has_handler && handler_slot / 5 == off_idx && belief.actors[handler_slot].active {
+            Some(handler_slot % 5)
+        } else {
+            let mut best_pos: Option<usize> = None;
+            let mut best_d = f64::INFINITY;
+            for pos in 0..5 {
+                let p_slot = off_idx * 5 + pos;
+                if !belief.actors[p_slot].active {
+                    continue;
+                }
+                let p_xy = belief.actors[p_slot].pos_xy;
+                let d = libm::hypot(p_xy[0] - handler_xy[0], p_xy[1] - handler_xy[1]);
+                if d + 1e-6 < best_d {
+                    best_d = d;
+                    best_pos = Some(pos);
+                }
             }
-            let p_xy = belief.actors[p_slot].pos_xy;
-            let d = libm::hypot(p_xy[0] - handler_xy[0], p_xy[1] - handler_xy[1]);
-            if d + 1e-6 < best_d {
-                best_d = d;
-                best_pos = Some(pos);
-            }
-        }
-        best_pos
-    };
+            best_pos
+        };
 
     let mut off_ball_positions = [0usize; 4];
     let mut ob_count = 0usize;
@@ -375,8 +392,9 @@ pub fn assign_floor_slot_for_off_ball(
                     }
                 }
             }
-            ob_cost_5[i][s_idx] = dist * 0.85
-                + role_slot_affinity_cost(role, three_a, fs.kind)
+            // 战术角色亲和度为主导，距离代价用于左右镜像与空位补位（Fill & Replace）裁定，防止就近距离每帧洗牌打乱战术分工
+            ob_cost_5[i][s_idx] = dist * 0.38
+                + role_slot_affinity_cost(role, three_a, fs.kind) * 1.35
                 + cross_side_pen
                 + handler_cross_pen;
         }
@@ -538,7 +556,8 @@ fn refine_tactical_spot(
             0.0
         };
         let stay_bias = if ci == 0 { 0.08 } else { 0.0 };
-        let score = min_lane_clear.min(2.2) * 0.55 + min_def_dist.min(3.5) * 0.35 + three_bonus + stay_bias;
+        let score =
+            min_lane_clear.min(2.2) * 0.55 + min_def_dist.min(3.5) * 0.35 + three_bonus + stay_bias;
         if score > best_score {
             best_score = score;
             best_xy = c_xy;
@@ -566,7 +585,8 @@ mod tests {
             let bounds = geom.inbounds_nav_bounds_xy(0.85, 0.42);
             let rim = geom.rim_xy(1.0);
             for concept in PlayConcept::ALL {
-                let slots = compute_floor_topology(&geom, concept, 1.0, rim, bounds, [4.5, 1.5], false);
+                let slots =
+                    compute_floor_topology(&geom, concept, 1.0, rim, bounds, [4.5, 1.5], false);
                 for i in 0..5 {
                     for j in (i + 1)..5 {
                         let d = libm::hypot(
@@ -629,8 +649,14 @@ mod tests {
                 home_pos[0],
                 false,
             );
-            assert_ne!(res.slot_idx, res.handler_floor_idx, "Off-ball slot collided with handler");
-            assert!(!assigned_indices[res.slot_idx], "Duplicate off-ball slot assigned");
+            assert_ne!(
+                res.slot_idx, res.handler_floor_idx,
+                "Off-ball slot collided with handler"
+            );
+            assert!(
+                !assigned_indices[res.slot_idx],
+                "Duplicate off-ball slot assigned"
+            );
             assigned_indices[res.slot_idx] = true;
             *home_target = res.tactical_xy;
         }
@@ -713,7 +739,11 @@ mod tests {
                 [5.5, 1.0],
                 false,
             );
-            assert!(!seen[res.slot_idx], "Duplicate slot {} under !has_handler", res.slot_idx);
+            assert!(
+                !seen[res.slot_idx],
+                "Duplicate slot {} under !has_handler",
+                res.slot_idx
+            );
             seen[res.slot_idx] = true;
         }
 
@@ -743,8 +773,111 @@ mod tests {
                 false,
             );
             assert_ne!(res.slot_idx, res.handler_floor_idx);
-            assert!(!seen4[res.slot_idx], "Duplicate slot {} under shorthanded 4v5", res.slot_idx);
+            assert!(
+                !seen4[res.slot_idx],
+                "Duplicate slot {} under shorthanded 4v5",
+                res.slot_idx
+            );
             seen4[res.slot_idx] = true;
+        }
+    }
+
+    #[test]
+    fn m45_shake_and_lift_preserves_three_point_arc_and_180_symmetry() {
+        let geom = nba_geom();
+        let bounds = geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let rim_h = geom.rim_xy(1.0);
+        let rim_a = geom.rim_xy(-1.0);
+        let roles = [
+            OffensiveRole::PrimaryInitiator,
+            OffensiveRole::MovementShooter,
+            OffensiveRole::CornerSpacer,
+            OffensiveRole::PopStretchBig,
+            OffensiveRole::RollBig,
+        ];
+        let threes = [0.84, 0.88, 0.86, 0.78, 0.40];
+        let home_pos = [
+            [5.5, 2.2],
+            [6.4, -4.5],
+            [11.8, -6.8],
+            [11.6, 6.7],
+            [6.8, 1.5],
+        ];
+        let mut b_home = WorldBelief::default();
+        let mut b_away = WorldBelief::default();
+        for (i, &pos) in home_pos.iter().enumerate() {
+            b_home.actors[i].active = true;
+            b_home.actors[i].pos_xy = pos;
+            b_home.actors[i].has_ball = i == 0;
+            if i == 4 {
+                b_home.actors[i].action_cue = crate::enums::PlayerActionState::SetScreen as u8;
+            }
+            b_away.actors[5 + i].active = true;
+            b_away.actors[5 + i].pos_xy = [-pos[0], -pos[1]];
+            b_away.actors[5 + i].has_ball = i == 0;
+            if i == 4 {
+                b_away.actors[5 + i].action_cue = crate::enums::PlayerActionState::SetScreen as u8;
+            }
+        }
+        for concept in [
+            PlayConcept::HighPnrSpread,
+            PlayConcept::FourOutOneIn,
+            PlayConcept::FiveOutMotion,
+            PlayConcept::PostIso,
+        ] {
+            for pos_idx in 1..5 {
+                let a_h = assign_floor_slot_for_off_ball(
+                    &b_home,
+                    &geom,
+                    concept,
+                    &roles,
+                    &threes,
+                    pos_idx,
+                    0,
+                    1,
+                    1.0,
+                    rim_h,
+                    bounds,
+                    0,
+                    true,
+                    home_pos[0],
+                    false,
+                );
+                let a_a = assign_floor_slot_for_off_ball(
+                    &b_away,
+                    &geom,
+                    concept,
+                    &roles,
+                    &threes,
+                    5 + pos_idx,
+                    1,
+                    0,
+                    -1.0,
+                    rim_a,
+                    bounds,
+                    5,
+                    true,
+                    [-home_pos[0][0], -home_pos[0][1]],
+                    false,
+                );
+                let sh = a_h.assigned_slot;
+                let sa = a_a.assigned_slot;
+                assert_eq!(sh.kind, sa.kind);
+                assert!(
+                    (sh.xy[0] + sa.xy[0]).abs() < 1e-6 && (sh.xy[1] + sa.xy[1]).abs() < 1e-6,
+                    "Shake & Lift assignment must be 180-deg symmetric for {concept:?} pos={pos_idx}: h={:?} a={:?}",
+                    sh.xy,
+                    sa.xy
+                );
+                if matches!(sh.kind, SlotKind::WeakCorner | SlotKind::WeakWing) {
+                    assert!(
+                        geom.is_three_pointer(sh.xy[0], sh.xy[1], 1.0),
+                        "Shake & Lift {:?} must stay strictly outside 3PT line for {concept:?}: xy={:?}",
+                        sh.kind,
+                        sh.xy
+                    );
+                }
+            }
         }
     }
 }

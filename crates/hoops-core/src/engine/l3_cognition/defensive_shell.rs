@@ -324,20 +324,21 @@ pub(super) fn classify_defensive_shell_resolved(
             continue;
         }
         let d = off_dist_rim[d_pos];
+        // 壳层几何优先：角色标签仅在同侧（弱侧）内部打破平局，绝不反客为主把强侧外线拉成 LowMan
         let role_low_bias = match def_roles[d_pos] {
-            DefensiveRole::RimAnchor => -1.40,
-            DefensiveRole::Roamer => -0.85,
-            DefensiveRole::OffBallChaser => 2.40,
-            DefensiveRole::PoaStopper => 0.65,
+            DefensiveRole::RimAnchor => -0.60,
+            DefensiveRole::Roamer => -0.45,
+            DefensiveRole::OffBallChaser => 0.90,
+            DefensiveRole::PoaStopper => 0.35,
             DefensiveRole::SwitchWing => 0.0,
         };
         // M11 防守选位博弈（"放谁协防"）：公开球探三分威胁越高越应 Stay Home，非射手对位优先充当自由协防人
         let o_pos_for_d = usize::from(matchups[d_pos]).min(4);
         let o_three = off_three_attrs[o_pos_for_d];
         let gravity_help_bias = if o_three >= 0.78 {
-            1.65
+            0.85
         } else if o_three < 0.58 {
-            -1.35
+            -0.90
         } else {
             0.0
         };
@@ -354,12 +355,12 @@ pub(super) fn classify_defensive_shell_resolved(
             } else {
                 0.0
             };
-        let reach_score = (if d < 3.5 {
-            // 油漆区/扣篮位对位天然最近护框，弱侧微小优先打破平局
-            d - if off_weak[d_pos] { 0.25 } else { 0.0 }
+        let reach_score = (if d < 2.85 {
+            // 仅真正贴近篮筐/扣篮位（< 2.85m）的内线对位允许强侧直接胜任护框 LowMan，弱侧仍优先
+            d - if off_weak[d_pos] { 0.45 } else { 0.0 }
         } else if any_weak && !off_weak[d_pos] {
-            // 外线强侧对位仅在无弱侧外线与油漆区护框者时才兜底
-            d + 4.5
+            // 任何非贴筐强侧对位绝不抢占弱侧底角 LowMan 职责
+            d + 6.5
         } else {
             d
         }) + role_low_bias

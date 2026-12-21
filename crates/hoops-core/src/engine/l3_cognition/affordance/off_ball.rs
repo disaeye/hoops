@@ -3,7 +3,7 @@
 //! 严格与 `on_ball.rs` 共享同一客观货币（预期得分 `pts`）：
 //! - `expected_value`: 前向推演的球队期望得分贡献（基于 `BASE_POSS_EPV`、`BASE_OREB_RATE`、`clock_reset_value` 与 `eval_belief_shot_epv`）。
 //! - `spacing_value`: 恒为 `0.0`（空间价值已内化于目标位置的预期投篮/传球 EPV 与走廊遮挡折损）。
-//! - `coach_alignment`: 除 `Relocate` 偏离自身 4! 互斥槽位（`> 2.40m`）且目标点实质拉近槽位时的团队阵型对齐约束（`0.22..=0.62`，弥补单人 `eval_spot_epv` 未计入的球队级拉开收益）外，恒为 `0.0`。
+//! - `coach_alignment`: 恒为 `0.0`（无角色/战术名义硬编码加分，阵型由战术槽位几何约束与全队空间外部性 EPV 自然涌现）。
 //! - `risk_cost`: 严格表示物理/规则层面可量化的失误、时间消耗或退防失分风险（单位：分）。
 
 use super::shared::{
@@ -227,8 +227,12 @@ impl SimulationEngine {
         let run_speed = 4.2 + f64::from(speed_attr) * 1.4;
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
-        let my_fatigue = crate::rotation::player_fatigue(&self.state.players[usize::from(roster)], &self.tunables);
-        let my_rhythm = self.state.players[usize::from(roster)].rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25;
+        let my_fatigue = crate::rotation::player_fatigue(
+            &self.state.players[usize::from(roster)],
+            &self.tunables,
+        );
+        let my_rhythm = self.state.players[usize::from(roster)].rhythm_score
+            + self.state.team_states[off_idx].team_momentum * 0.25;
 
         // V-Cut 外弹：防守人重心正朝篮筐追防时，射手反弹出三分弧顶，直接用目标点 C&S EPV 竞价
         if harness.intent.kind != IntentKind::SetScreen
@@ -267,9 +271,11 @@ impl SimulationEngine {
                 0.12,
                 false,
             );
-            let p_miss = (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
-                .clamp(0.0, 1.0);
-            let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
+            let p_miss =
+                (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
+                    .clamp(0.0, 1.0);
+            let oreb_ev =
+                p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
             let commit_adv = (((def_v_rim - 1.35) / 2.5) as f32).clamp(0.0, 1.0) * 0.12;
             out.push(Affordance {
                 kind: IntentKind::PopOut,
@@ -359,12 +365,12 @@ impl SimulationEngine {
             let sc_after_ds = sc_ds.saturating_sub((dt_cut * 10.0) as u16);
             let facing_cut = libm::atan2(rim_xy.1 - cut_y, rim_xy.0 - cut_x);
             // 当防守人失位/视线偏离/绕无球掩护时，防守闭合延迟增大（物理窗口效应，而非硬编码加分）
-            let effective_horizon = if def_turned_head || def_overplaying || offball_screen_xy.is_some()
-            {
-                (dt_cut * 0.55).clamp(0.18, 0.50)
-            } else {
-                dt_cut
-            };
+            let effective_horizon =
+                if def_turned_head || def_overplaying || offball_screen_xy.is_some() {
+                    (dt_cut * 0.55).clamp(0.18, 0.50)
+                } else {
+                    dt_cut
+                };
             let eval = eval_belief_shot_epv(
                 &self.geom,
                 &self.tunables,
@@ -387,9 +393,11 @@ impl SimulationEngine {
                 0.12,
                 false,
             );
-            let p_miss = (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
-                .clamp(0.0, 1.0);
-            let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
+            let p_miss =
+                (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
+                    .clamp(0.0, 1.0);
+            let oreb_ev =
+                p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
             let crowd_risk = if offball_screen_xy.is_some() {
                 0.06
             } else {
@@ -605,8 +613,8 @@ impl SimulationEngine {
         let rim_anchor =
             (blk_attr * 0.55 + ((height_cm - 190.0) / 30.0).clamp(0.0, 1.0) * 0.45).clamp(0.0, 1.0);
         let back_dist_factor = ((dist_rim - 3.6).max(0.0) as f32 / 5.5).clamp(0.0, 1.0);
-        let p_prevent_transition = (0.20 + back_dist_factor * 0.28 + (1.0 - glass_skill) * 0.16)
-            .clamp(0.10, 0.72);
+        let p_prevent_transition =
+            (0.20 + back_dist_factor * 0.28 + (1.0 - glass_skill) * 0.16).clamp(0.10, 0.72);
         let back_ev = p_prevent_transition * BASE_POSS_EPV;
 
         let raw_back_x =
@@ -692,7 +700,8 @@ impl SimulationEngine {
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
         let run_speed = 4.2 + f64::from(speed_attr) * 1.4;
-        let my_rhythm = self.state.players[usize::from(roster)].rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25;
+        let my_rhythm = self.state.players[usize::from(roster)].rhythm_score
+            + self.state.team_states[off_idx].team_momentum * 0.25;
 
         let was_screening = harness.intent.kind == IntentKind::SetScreen;
         let dist_to_handler = libm::hypot(handler_xy[0] - my_xy[0], handler_xy[1] - my_xy[1]);
@@ -765,7 +774,8 @@ impl SimulationEngine {
                     continue;
                 }
                 if has_handler {
-                    let dh = libm::hypot(ds.pos_xy[0] - handler_xy[0], ds.pos_xy[1] - handler_xy[1]);
+                    let dh =
+                        libm::hypot(ds.pos_xy[0] - handler_xy[0], ds.pos_xy[1] - handler_xy[1]);
                     if dh < d1_on_ball {
                         d2_on_ball = d1_on_ball;
                         d1_on_ball = dh;
@@ -829,12 +839,13 @@ impl SimulationEngine {
                     false,
                     dt_roll * 0.65,
                     my_fatigue,
-                my_rhythm,
-                0.12,
-                false,
+                    my_rhythm,
+                    0.12,
+                    false,
                 );
-                let p_miss = (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
-                    .clamp(0.0, 1.0);
+                let p_miss =
+                    (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
+                        .clamp(0.0, 1.0);
                 let oreb_ev =
                     p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
                 // 夹击时短顺下制造 4 打 3 传导期望（以真实基础回合值的一小部分体现）
@@ -909,15 +920,21 @@ impl SimulationEngine {
                 attack_dir,
                 true,
                 false,
-                if defense_dropping { dt_pop * 0.45 } else { dt_pop },
+                if defense_dropping {
+                    dt_pop * 0.45
+                } else {
+                    dt_pop
+                },
                 my_fatigue,
                 my_rhythm,
                 0.12,
                 false,
             );
-            let p_miss = (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
-                .clamp(0.0, 1.0);
-            let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
+            let p_miss =
+                (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
+                    .clamp(0.0, 1.0);
+            let oreb_ev =
+                p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
             out.push(Affordance {
                 kind: IntentKind::PopOut,
                 target_slot: 0xFF,
@@ -1074,8 +1091,8 @@ impl SimulationEngine {
                     + no_adv_against_wall * 0.22)
                     .min(0.40)
                     + call_ev;
-                let travel_risk = (dist_to_handler as f32 * 0.022)
-                    + (clock_urgency - 0.45).max(0.0) * 0.35;
+                let travel_risk =
+                    (dist_to_handler as f32 * 0.022) + (clock_urgency - 0.45).max(0.0) * 0.35;
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
@@ -1145,8 +1162,7 @@ impl SimulationEngine {
                     }
                     if td_d < 2.25 {
                         let tightness = ((2.25 - td_d) as f32 / 1.5).clamp(0.0, 1.0);
-                        let gain = tightness * (t_three - 0.55).max(0.05) * 0.42
-                            + my_scr_q * 0.14
+                        let gain = tightness * (t_three - 0.55).max(0.05) * 0.42 + my_scr_q * 0.14
                             - (d_me_t as f32 * 0.025);
                         if best_offball_target.is_none_or(|b| gain > b.2) {
                             let dx_dt = td_xy[0] - t_xy[0];
@@ -1252,12 +1268,13 @@ impl SimulationEngine {
                     false,
                     dt_pop,
                     my_fatigue,
-                my_rhythm,
-                0.12,
-                false,
+                    my_rhythm,
+                    0.12,
+                    false,
                 );
-                let p_miss = (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
-                    .clamp(0.0, 1.0);
+                let p_miss =
+                    (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
+                        .clamp(0.0, 1.0);
                 let oreb_ev =
                     p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
                 out.push(Affordance {
@@ -1313,7 +1330,8 @@ impl SimulationEngine {
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
         let handler_in_corner = has_handler && is_in_corner_trap(&self.geom, handler_xy);
         let run_speed = 4.2 + f64::from(speed_attr) * 1.4;
-        let my_rhythm = self.state.players[usize::from(roster)].rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25;
+        let my_rhythm = self.state.players[usize::from(roster)].rhythm_score
+            + self.state.team_states[off_idx].team_momentum * 0.25;
 
         let h_to_rim_x = rim_xy.0 - handler_xy[0];
         let h_to_rim_y = rim_xy.1 - handler_xy[1];
@@ -1408,8 +1426,9 @@ impl SimulationEngine {
             // 全队单一货币 EPV = p_touch * 个人接球出手期望增益 + (1 - p_touch) * 拉开防守人的牵制力外部性
             // （零角色表、零战术名义分：三分射手把防守人拉出协防半径显著抬高持球人突破 EPV；非射手在三分线牵制力趋近 0）
             let shot_threat = if c_in_backcourt {
-                -0.65 - ((c_dist_rim - (self.geom.three_arc_radius_m + 1.45)).max(0.0) as f32 * 0.025)
-                    .min(0.35)
+                -0.65
+                    - ((c_dist_rim - (self.geom.three_arc_radius_m + 1.45)).max(0.0) as f32 * 0.025)
+                        .min(0.35)
             } else {
                 let facing = libm::atan2(rim_xy.1 - cand_xy[1], rim_xy.0 - cand_xy[0]);
                 let dt_spot = (my_d_to_spot / run_speed).clamp(0.0, 0.55);
@@ -1447,9 +1466,48 @@ impl SimulationEngine {
                 } else {
                     (mid_attr - 0.65).clamp(0.0, 0.35)
                 };
-                let drive_mult = if handler_is_driving { 1.35_f32 } else { 1.0_f32 };
+                let drive_mult = if handler_is_driving {
+                    1.35_f32
+                } else {
+                    1.0_f32
+                };
+                // 球队级物理空间外部性：
+                // 1) 同侧堆叠折损：若同半边（|y|>1.2m）已有 >=2 名队友，单个协防人即可一防二，牵制力急剧衰减；
+                // 2) 底角深度拉伸：合法底角三分点拉长弱侧 LowMan 扑防距离至 ~5.5m，显著抬高持球人突破/顺下期望。
+                let mut same_half_mates = 0u8;
+                if libm::fabs(cand_xy[1]) > 1.2 {
+                    for t_pos in 0..5 {
+                        let t_slot = off_idx * 5 + t_pos;
+                        if t_slot == slot || !belief.actors[t_slot].active {
+                            continue;
+                        }
+                        let txy = belief.actors[t_slot].pos_xy;
+                        if txy[0] * attack_dir > 0.0
+                            && libm::fabs(txy[1]) > 1.2
+                            && txy[1] * cand_xy[1] > 0.0
+                        {
+                            same_half_mates += 1;
+                        }
+                    }
+                }
+                let lateral_balance_scale = if same_half_mates >= 3 {
+                    0.35_f32
+                } else if same_half_mates == 2 {
+                    0.68_f32
+                } else {
+                    1.0_f32
+                };
+                let dist_baseline = (self.geom.half_length_m - cand_xy[0] * attack_dir).max(0.0);
+                let corner_stretch =
+                    if is_three_spot && dist_baseline <= 4.3 && libm::fabs(cand_xy[1]) >= 6.4 {
+                        0.18_f32 * gravity_strength
+                    } else {
+                        0.0_f32
+                    };
                 let gravity_ext_epv = if pull_out >= 0.0 {
-                    pull_out * gravity_strength * 0.62 * drive_mult
+                    (pull_out * gravity_strength * 0.62 + corner_stretch)
+                        * drive_mult
+                        * lateral_balance_scale
                 } else {
                     // 站进协防半径内会把自己的防守人带入禁区，损毁持球人突破终结期望
                     pull_out * 0.58 * drive_mult
@@ -1574,7 +1632,7 @@ impl SimulationEngine {
             need_separate: cur_min_mate < OFF_BALL_SEPARATE_NEED_M,
             in_bad_midrange: !my_in_backcourt
                 && dist_rim > 2.6
-                && dist_rim < (self.geom.three_arc_radius_m - 0.55)
+                && !self.geom.is_three_pointer(my_xy[0], my_xy[1], attack_dir)
                 && three_attr >= 0.66,
         };
 
@@ -1663,7 +1721,7 @@ impl SimulationEngine {
                 .min(move_cap * 0.75);
             // 球队级互斥槽位锚点仅用于候选点选择，不泄漏进单一货币 EPV
             let raw_val = val - move_cost;
-            let deconflict_bias = if a_idx == 0 { 0.62_f32 } else { 0.44_f32 };
+            let deconflict_bias = if a_idx == 0 { 0.34_f32 } else { 0.22_f32 };
             let sel_score = raw_val + deconflict_bias;
             if sel_score > best_spot_sel_score {
                 best_spot_sel_score = sel_score;
@@ -1717,37 +1775,29 @@ impl SimulationEngine {
 
         // 单一货币 Relocate vs HoldSpace 竞争（均为 base_v + spot_epv_delta - cost）
         let sc_hold_feasible = sc_ds >= 20;
-        let hold_base = if sc_hold_feasible { base_v } else { base_v * 0.85 };
+        let hold_base = if sc_hold_feasible {
+            base_v
+        } else {
+            base_v * 0.85
+        };
         if spacing.my_in_backcourt
             || spacing.need_separate
             || spacing.cur_in_drive_lane
             || spacing.in_bad_midrange
             || dist_to_assigned > 2.60
-            || best_spot_raw_val > spacing.cur_spot_val + if dist_to_assigned <= 2.2 { 0.38 } else { 0.22 }
+            || best_spot_raw_val
+                > spacing.cur_spot_val + if dist_to_assigned <= 2.2 { 0.38 } else { 0.22 }
         {
             // 刚完成掩护分离时，掩护人与持球人天然相距较近，避免 Relocate 劫持 Roll / PopOut
             let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
             let move_risk = 0.03 + screen_defer;
-            // 战术槽位对齐激励仅在远离自身互斥槽位且目标点真正拉近槽位距离时生效，不污染 expected_value
-            let d_best_to_assigned =
-                libm::hypot(best_spot[0] - assigned_xy[0], best_spot[1] - assigned_xy[1]);
-            let slot_align_bonus = if !spacing.my_in_backcourt
-                && !screen_completed
-                && dist_to_assigned > 2.40
-                && d_best_to_assigned + 0.35 < dist_to_assigned
-            {
-                let progress = ((dist_to_assigned - d_best_to_assigned) / 2.6).clamp(0.0, 1.0);
-                (0.22_f32 + progress as f32 * 0.40).min(0.62)
-            } else {
-                0.0_f32
-            };
             out.push(Affordance {
                 kind: IntentKind::Relocate,
                 target_slot: 0xFF,
                 target_xy: best_spot,
                 expected_value: hold_base + best_spot_raw_val.clamp(-0.60, 0.65),
                 spacing_value: 0.0,
-                coach_alignment: slot_align_bonus,
+                coach_alignment: 0.0,
                 risk_cost: move_risk,
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED

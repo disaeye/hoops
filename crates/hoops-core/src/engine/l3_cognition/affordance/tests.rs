@@ -563,8 +563,8 @@ mod m8_architecture_tests {
     use super::super::*;
     use crate::config_ir::RuleSet;
     use crate::enums::{CommandSide, GamePhase, PlayerActionState};
-    use crate::{OffensiveRole, PlayConcept};
     use crate::model::NullSimSink;
+    use crate::{OffensiveRole, PlayConcept};
     use hoops_spec::AttrIdx;
 
     fn make_live_engine(seed: u64) -> SimulationEngine {
@@ -899,7 +899,6 @@ mod m8_architecture_tests {
     }
 }
 
-
 mod m9_m10_architecture_tests {
     use super::super::*;
     use crate::config_ir::RuleSet;
@@ -957,10 +956,18 @@ mod m9_m10_architecture_tests {
             attack_dir: 1.0,
         };
         let from = [9.73, 0.0, 2.35];
-        let v_floater =
-            basket.launch_field_goal_with_miss_u(from, IntendedOutcomeClass::Swish, ShotForm::Floater, 0.0);
-        let v_jumper =
-            basket.launch_field_goal_with_miss_u(from, IntendedOutcomeClass::Swish, ShotForm::Jumper, 0.0);
+        let v_floater = basket.launch_field_goal_with_miss_u(
+            from,
+            IntendedOutcomeClass::Swish,
+            ShotForm::Floater,
+            0.0,
+        );
+        let v_jumper = basket.launch_field_goal_with_miss_u(
+            from,
+            IntendedOutcomeClass::Swish,
+            ShotForm::Jumper,
+            0.0,
+        );
         assert!(
             v_floater[2] > v_jumper[2] + 0.45,
             "Floater vz ({:.3}) must significantly exceed Jumper vz ({:.3})",
@@ -1082,6 +1089,130 @@ mod m9_m10_architecture_tests {
             "Bonus + speed mismatch must raise Drive EV: base={:.3} boost={:.3}",
             base_drive_ev,
             boost_drive_ev
+        );
+    }
+
+    #[test]
+    fn m45_frontcourt_backcourt_rule_boundary_is_symmetric_and_blocks_backcourt_pass() {
+        for (off_idx, attack_dir) in [(0usize, 1.0_f64), (1usize, -1.0_f64)] {
+            let def_idx = 1 - off_idx;
+            let mut engine = make_live_engine(945 + off_idx as u64);
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            engine.state.backcourt_8s_timer_ds = 0;
+            let h_slot = off_idx * 5;
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+            let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+            let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+            let off_coords = [
+                (attack_dir * 0.25, 0.2),
+                (-attack_dir * 2.5, 1.2),
+                (attack_dir * 6.5, 4.5),
+                (attack_dir * 9.5, -6.8),
+                (attack_dir * 7.5, -2.0),
+            ];
+            for (i, (x, y)) in off_coords.into_iter().enumerate() {
+                let p = &mut engine.state.players[usize::from(off_lineup[i])];
+                p.x_m = x;
+                p.y_m = y;
+                p.vx_m_s = 0.0;
+                p.vy_m_s = 0.0;
+                p.facing_rad = if attack_dir > 0.0 {
+                    0.0
+                } else {
+                    core::f64::consts::PI
+                };
+            }
+            for (i, (x, y)) in off_coords.into_iter().enumerate() {
+                let p = &mut engine.state.players[usize::from(def_lineup[i])];
+                p.x_m = x + attack_dir * 1.4;
+                p.y_m = y * 0.7;
+                p.vx_m_s = 0.0;
+                p.vy_m_s = 0.0;
+            }
+            engine.state.sim_tick += 1;
+            engine.update_all_player_beliefs();
+            let set = engine.extract_affordances(h_slot, off_idx, def_idx);
+            let backcourt_mate_slot = (off_idx * 5 + 1) as u8;
+            for a in set.as_slice() {
+                if a.kind == IntentKind::Pass {
+                    assert_ne!(
+                        a.target_slot, backcourt_mate_slot,
+                        "frontcourt handler (off_idx={off_idx}) must never pass into backcourt"
+                    );
+                    assert!(
+                        a.target_xy[0] * attack_dir > 0.35,
+                        "frontcourt pass landing must stay in frontcourt: {:?}",
+                        a.target_xy
+                    );
+                }
+                if matches!(a.kind, IntentKind::Hold | IntentKind::Drive) {
+                    assert!(
+                        a.target_xy[0] * attack_dir >= 0.49,
+                        "frontcourt {:?} target must respect midcourt rule boundary: {:?}",
+                        a.kind,
+                        a.target_xy
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m45_corner_spacing_does_not_penalize_center_axis_teammate() {
+        let mut engine = make_live_engine(946);
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.ball.owner_slot = Some(0);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let h_coords = [
+            (5.5, 0.20),
+            (12.0, 6.85),
+            (6.0, -4.2),
+            (11.8, -6.85),
+            (9.0, -1.8),
+        ];
+        for (i, (x, y)) in h_coords.into_iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+        for (i, (x, y)) in h_coords.into_iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = x + 1.1;
+            p.y_m = y * 0.85;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+        engine.state.sim_tick += 1;
+        engine.update_all_player_beliefs();
+        let s1 = engine.extract_affordances(1, 0, 1);
+        let v_with_center_mate = s1
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::HoldSpace)
+            .expect("HoldSpace with y=+0.20")
+            .expected_value;
+        engine.state.players[usize::from(h[0])].y_m = -0.20;
+        engine.state.sim_tick += 1;
+        engine.update_all_player_beliefs();
+        let s2 = engine.extract_affordances(1, 0, 1);
+        let v_with_neg_center_mate = s2
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::HoldSpace)
+            .expect("HoldSpace with y=-0.20")
+            .expected_value;
+        assert!(
+            (v_with_center_mate - v_with_neg_center_mate).abs() < 0.05,
+            "corner EPV must not suffer false same-half penalty from center-axis teammate (y=+0.20 vs -0.20): {v_with_center_mate:.4} vs {v_with_neg_center_mate:.4}"
         );
     }
 }
