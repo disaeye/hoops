@@ -392,7 +392,7 @@ impl SimulationEngine {
                 let max_decel = {
                     let rank = usize::from(r).saturating_sub(team_idx * 15);
                     let snap = &self.teams[team_idx].players[rank];
-                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8
+                    4.8 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.0
                 };
                 let (mut tx, mut ty) = if motor.active {
                     let ([px, py], _) = feasibility::project_nav_target(
@@ -623,7 +623,6 @@ impl SimulationEngine {
                             self.ruleset.clocks.defensive_3sec_enabled && p.paint_timer_ds >= 23u16;
                         if lane_exit_override
                             || urgent_lane_exit
-                            || eff_sprint_flag
                             || desired_action == Some(PlayerActionState::NavScreen)
                             || !p.help_target_valid
                         {
@@ -643,7 +642,7 @@ impl SimulationEngine {
                                 let d_ticks = ((max_d as f64)
                                     - help_iq * ((max_d.saturating_sub(min_d)) as f64))
                                     .round()
-                                    .clamp(1.0, 4.0)
+                                    .clamp(1.0, 6.0)
                                     as u8;
                                 p.help_reaction_timer_ds = d_ticks;
                             }
@@ -790,7 +789,7 @@ impl SimulationEngine {
                             (raw_ax, raw_ay)
                         };
                         let avoid_decel =
-                            6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                            4.8 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.0;
                         let ([mut cx, cy], _) = feasibility::project_nav_target(
                             &self.geom,
                             [px, py],
@@ -969,12 +968,12 @@ impl SimulationEngine {
                 } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_drive {
-                    max_spd * 0.97
+                    max_spd * 0.88
                 } else if is_handler_probe {
-                    max_spd * eff_speed_scale.min(0.60)
+                    max_spd * eff_speed_scale.min(0.56)
                 } else if is_on_ball_def_slot {
                     // 真实遵守滑步/冲刺速度上限，绝不抬高 DefSlide 速度去强行锁死突破人
-                    max_spd * 0.94 * eff_speed_scale
+                    max_spd * 0.88 * eff_speed_scale
                 } else {
                     max_spd * eff_speed_scale
                 };
@@ -987,17 +986,17 @@ impl SimulationEngine {
                         || self.state.play_screen_contact_ds[off_idx] > 0
                         || self.state.screen_ready_ticks[off_idx] > 0);
                 let max_acc = if drive_first_step_burst {
-                    (9.4 + acceleration * 3.4 + ball_handle * 1.8) * (1.0 - 0.18 * fatigue)
+                    (5.8 + acceleration * 2.0 + ball_handle * 1.0) * (1.0 - 0.18 * fatigue)
                 } else if is_drive {
-                    (8.4 + acceleration * 3.0 + ball_handle * 1.1) * (1.0 - 0.18 * fatigue)
+                    (5.0 + acceleration * 1.8 + ball_handle * 0.6) * (1.0 - 0.18 * fatigue)
                 } else if is_handler_probe {
-                    5.6 + acceleration * 2.2
+                    3.8 + acceleration * 1.4
                 } else if is_on_ball_def_slot && handler_is_driving {
-                    (8.2 + acceleration * 3.0 + def_agility * 1.2) * (1.0 - 0.18 * fatigue)
+                    (4.6 + acceleration * 1.8 + def_agility * 0.8) * (1.0 - 0.18 * fatigue)
                 } else if is_on_ball_def_slot || eff_sprint_flag {
-                    8.5 + acceleration * 3.0
+                    4.8 + acceleration * 1.8
                 } else {
-                    6.4 + acceleration * 3.0
+                    3.8 + acceleration * 1.6
                 };
                 let mut profile = locomotion.for_player(snap);
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;

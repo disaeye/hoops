@@ -472,9 +472,9 @@ impl SpeedMode {
     pub const fn tempo_scale(self) -> f64 {
         match self {
             Self::Idle | Self::HoldGround => 0.0,
-            Self::Jog => 0.56,
-            Self::DefSlide => 0.80,
-            Self::Closeout => 0.94,
+            Self::Jog => 0.48,
+            Self::DefSlide => 0.70,
+            Self::Closeout => 0.86,
             Self::Sprint => 1.0,
         }
     }

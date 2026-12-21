@@ -467,12 +467,41 @@ impl SimulationEngine {
                         IntentKind::Shoot => {
                             (SpeedMode::HoldGround, None, false, [rim_xy.0, rim_xy.1])
                         }
-                        IntentKind::Drive => (
-                            SpeedMode::Sprint,
-                            Some(PlayerActionState::Drive),
-                            false,
-                            [tx, ty],
-                        ),
+                        IntentKind::Drive => {
+                            let in_backcourt = my_xy[0] * attack_dir <= 0.65;
+                            let mut def_ahead = 0u8;
+                            let mut nearest_bc_def = f64::INFINITY;
+                            if in_backcourt {
+                                let opp_team = 1 - team_idx;
+                                for d_pos in 0..5 {
+                                    let ds = &h.belief.actors[opp_team * 5 + d_pos];
+                                    if !ds.active {
+                                        continue;
+                                    }
+                                    if (ds.pos_xy[0] - my_xy[0]) * attack_dir > -1.0 {
+                                        def_ahead += 1;
+                                    }
+                                    let d = libm::hypot(ds.pos_xy[0] - my_xy[0], ds.pos_xy[1] - my_xy[1]);
+                                    if d < nearest_bc_def {
+                                        nearest_bc_def = d;
+                                    }
+                                }
+                            }
+                            let routine_bringup = in_backcourt
+                                && def_ahead >= 2
+                                && nearest_bc_def > 2.2
+                                && self.state.backcourt_8s_timer_ds < 32;
+                            if routine_bringup {
+                                (SpeedMode::Jog, None, false, [tx, ty])
+                            } else {
+                                (
+                                    SpeedMode::Sprint,
+                                    Some(PlayerActionState::Drive),
+                                    false,
+                                    [tx, ty],
+                                )
+                            }
+                        }
                         IntentKind::PostUp => (
                             SpeedMode::DefSlide,
                             Some(PlayerActionState::PostBackdown),
@@ -506,7 +535,7 @@ impl SimulationEngine {
                         IntentKind::PopOut | IntentKind::Relocate => {
                             let p_burst = self.state.players[usize::from(roster)].burst_energy;
                             let sc_urgent = self.state.shot_clock_ds.is_some_and(|s| s <= 70);
-                            let use_sprint = (dist_to_tgt > 2.2 && p_burst > 25.0) || (sc_urgent && dist_to_tgt > 1.5);
+                            let use_sprint = (dist_to_tgt > 5.0 && p_burst > 30.0) || (sc_urgent && dist_to_tgt > 2.0);
                             (
                                 if use_sprint {
                                     SpeedMode::Sprint
@@ -563,7 +592,7 @@ impl SimulationEngine {
                                     planted_stance,
                                     chase_xy,
                                 )
-                            } else if dist_to_tgt <= 1.85 {
+                            } else if dist_to_tgt <= 3.50 {
                                 // 接近掩护点前主动降速可控进位，模拟真实内线急停站稳
                                 (
                                     SpeedMode::Jog,
@@ -586,16 +615,32 @@ impl SimulationEngine {
                             false,
                             [rim_xy.0, rim_xy.1],
                         ),
-                        IntentKind::TransitionBack => (
-                            SpeedMode::Sprint,
-                            Some(PlayerActionState::Sprint),
-                            false,
-                            [tx, ty],
-                        ),
+                        IntentKind::TransitionBack => {
+                            let my_d_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
+                            let ball_d_rim = libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
+                            let behind_ball = my_d_rim > ball_d_rim - 1.5;
+                            let need_sprint = behind_ball || dist_to_tgt > 3.5;
+                            (
+                                if need_sprint {
+                                    SpeedMode::Sprint
+                                } else if dist_to_tgt > 0.60 {
+                                    SpeedMode::Jog
+                                } else {
+                                    SpeedMode::HoldGround
+                                },
+                                if need_sprint {
+                                    Some(PlayerActionState::Sprint)
+                                } else if dist_to_tgt > 0.60 {
+                                    Some(PlayerActionState::Jog)
+                                } else {
+                                    None
+                                },
+                                false,
+                                [tx, ty],
+                            )
+                        }
                         IntentKind::HoldSpace => {
-                            if pot_perturbed && dist_to_tgt > 0.70 {
-                                (SpeedMode::Sprint, None, false, ball_xy)
-                            } else if pot_perturbed && dist_to_tgt > 0.20 {
+                            if pot_perturbed && dist_to_tgt > 0.25 {
                                 (SpeedMode::Jog, None, false, ball_xy)
                             } else {
                                 // 稳脚待投：零伪摆动！
@@ -626,15 +671,21 @@ impl SimulationEngine {
                                     rim_margin < (if was_slide { -0.10 } else { 0.05 });
                                 let tgt_thresh = if was_slide { 1.85 } else { 1.45 };
                                 let ball_thresh = if was_slide { 2.35 } else { 1.95 };
+                                let bc_chase = ball_dist_rim > self.geom.half_length_m
+                                    && (my_dist_rim > ball_dist_rim - 1.2 || dist_to_tgt > 2.2);
                                 beaten_to_rim
                                     || dist_to_tgt > tgt_thresh
                                     || d_to_ball > ball_thresh
-                                    || ball_dist_rim > self.geom.half_length_m
+                                    || bc_chase
                                     || self.state.team_states[team_idx].intentional_foul_mode
                             } else {
-                                let thresh = if was_slide { 1.35 } else { 1.05 };
-                                dist_to_tgt > thresh
-                                    || ball_dist_rim > self.geom.half_length_m
+                                let my_dist_rim =
+                                    libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
+                                let thresh = if was_slide { 2.60 } else { 2.20 };
+                                let bc_chase = ball_dist_rim > self.geom.half_length_m
+                                    && (my_dist_rim > ball_dist_rim - 1.2 || dist_to_tgt > 2.2);
+                                (ball_dist_rim <= self.geom.half_length_m && dist_to_tgt > thresh)
+                                    || bc_chase
                                     || self.state.team_states[team_idx].intentional_foul_mode
                             };
                             let face_tgt = if h.intent.kind == IntentKind::DenyPass {
@@ -679,8 +730,8 @@ impl SimulationEngine {
                             [tx, ty],
                         ),
                         IntentKind::HelpRim => (
-                            if dist_to_tgt > 1.15 {
-                                SpeedMode::Sprint
+                            if dist_to_tgt > 2.60 {
+                                SpeedMode::Closeout
                             } else {
                                 SpeedMode::DefSlide
                             },
@@ -700,8 +751,8 @@ impl SimulationEngine {
                                 ball_xy
                             };
                             (
-                                if dist_to_tgt > 1.15 {
-                                    SpeedMode::Sprint
+                                if dist_to_tgt > 2.60 {
+                                    SpeedMode::Closeout
                                 } else {
                                     SpeedMode::DefSlide
                                 },
