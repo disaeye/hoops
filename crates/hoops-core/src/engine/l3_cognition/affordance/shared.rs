@@ -249,10 +249,17 @@ pub(super) fn scan_pass_lane(
         let vx = ds.pos_xy[0] - my_xy[0];
         let vy = ds.pos_xy[1] - my_xy[1];
         let proj = vx * pux + vy * puy;
-        if proj > 0.5 && proj < pass_dist - 0.4 {
-            let perp = libm::fabs(vx * puy - vy * pux);
-            if perp < min_lane_def {
-                min_lane_def = perp;
+        if proj > 0.45 && proj < pass_dist - 0.4 {
+            let raw_perp = libm::fabs(vx * puy - vy * pux);
+            // 传球出手 1.35m 内球飞行不足 0.09s（远低于人眼反应时），贴防持球人的主防无法横移截断，
+            // 只有传球路线正穿其胸膛（raw_perp < 0.35m）才构成真实阻挡。
+            let eff_perp = if proj < 1.35 {
+                raw_perp + 0.55
+            } else {
+                raw_perp
+            };
+            if eff_perp < min_lane_def {
+                min_lane_def = eff_perp;
             }
         }
     }
@@ -567,5 +574,28 @@ pub(super) fn eval_belief_shot_epv(
         imbalance_pen: imbalance_logit_pen as f32,
         epv_pts: epv_pts as f32,
         form,
+    }
+}
+
+#[cfg(test)]
+mod pass_lane_tests {
+    use super::*;
+
+    #[test]
+    fn close_on_ball_defender_does_not_falsely_block_angled_kickout_while_mid_lane_defender_does() {
+        let mut belief = WorldBelief::default();
+        // Close-in defender at proj = 0.85m, perp = 0.50m from passer (release zone < 1.35m)
+        belief.actors[5].active = true;
+        belief.actors[5].pos_xy = [0.85, 0.50];
+        let (close_lane_d, _) = scan_pass_lane(&belief, 1, [0.0, 0.0], [6.0, 0.0], 6.0);
+        assert!(
+            close_lane_d >= 1.0,
+            "angled kickout past close-in on-ball defender should not trigger <0.9m 50% steal (got {close_lane_d:.2})"
+        );
+
+        // Mid-lane defender at proj = 3.0m, perp = 0.50m (full reaction window)
+        belief.actors[5].pos_xy = [3.0, 0.50];
+        let (mid_lane_d, _) = scan_pass_lane(&belief, 1, [0.0, 0.0], [6.0, 0.0], 6.0);
+        assert!((mid_lane_d - 0.50).abs() < 1e-6);
     }
 }

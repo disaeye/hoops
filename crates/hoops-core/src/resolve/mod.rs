@@ -279,8 +279,7 @@ pub fn compute_shot_probabilities(
         && inp.c_geom > 0.30
     {
         let prot = 0.55 * (def_interior_attr / 99.0) + 0.45 * (def_block_attr / 99.0);
-        let prot_excess = (prot - 0.60).max(0.0);
-        (inp.c_geom - 0.30) * (1.25 * prot_excess)
+        (inp.c_geom - 0.30) * (0.15 + 0.45 * prot)
     } else {
         0.0
     };
@@ -341,7 +340,7 @@ pub fn compute_shot_probabilities(
         1.0
     } else {
         let contact_scale = if is_rim_or_paint {
-            0.22 + 0.92 * inp.c_geom
+            0.20 + 0.72 * inp.c_geom
         } else {
             ((inp.c_geom - 0.30).max(0.0) * 0.55).min(0.45)
         };

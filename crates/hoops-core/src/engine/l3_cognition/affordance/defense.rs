@@ -933,7 +933,7 @@ impl SimulationEngine {
         }
 
         // 留守外线锁射手（DenyPass / StayHome）：纯按射手三分期望威胁计价，零角色表
-        let stay_value = BASE_POSS_EPV * 0.58 + ctx.shooter_gravity * 0.58;
+        let stay_value = BASE_POSS_EPV * 0.55 + ctx.shooter_gravity * 0.42;
         out.push(Affordance {
             kind: IntentKind::DenyPass,
             target_slot: ctx.my_off_slot as u8,
@@ -1120,9 +1120,14 @@ impl SimulationEngine {
         // 去中心化护框协防去重（仅读 WorldBelief，不偷读队友意图）：
         // 若已有更近队友处于护框位或正向篮筐收缩，显著衰减自身 HelpRim 效用，根除多人扎堆油漆区
         let mut rim_helpers_closer = 0u8;
+        let handler_off_pos = ctx.handler_slot % 5;
         for d_pos in 0..5 {
             let d_slot = ctx.def_idx * 5 + d_pos;
-            if d_slot == ctx.slot || !belief.actors[d_slot].active {
+            if d_slot == ctx.slot
+                || !belief.actors[d_slot].active
+                || (ctx.has_handler
+                    && usize::from(ctx.eff_matchups[d_pos]).min(4) == handler_off_pos)
+            {
                 continue;
             }
             let ds = &belief.actors[d_slot];
@@ -1278,16 +1283,16 @@ impl SimulationEngine {
             {
                 if ctx.shell.role == ShellRole::LowMan {
                     if ctx.shell.weak_side_xout_ready {
-                        metrics.leave_shooter_cost * 0.28
+                        metrics.leave_shooter_cost * 0.22
                     } else {
-                        metrics.leave_shooter_cost * 0.42
+                        metrics.leave_shooter_cost * 0.32
                     }
                 } else {
-                    metrics.leave_shooter_cost * 0.55
+                    metrics.leave_shooter_cost * 0.42
                 }
             } else {
                 // 对位掩护人正在定桩设障而非底角等球投三分，执行 Drop 沉退时的外线放空边际代价随可见度连续折扣
-                metrics.leave_shooter_cost * (1.0 - 0.55 * screener_set_ramp)
+                metrics.leave_shooter_cost * (0.65 - 0.40 * screener_set_ramp)
             };
             out.push(Affordance {
                 kind: IntentKind::HelpRim,
@@ -1374,7 +1379,7 @@ impl SimulationEngine {
                 + metrics.help_iq * 0.14
                 + pnr_hedge_awareness;
             let stunt_leave_cost =
-                metrics.leave_shooter_cost * (0.42 - 0.16 * screener_set_ramp);
+                metrics.leave_shooter_cost * (0.22 - 0.10 * screener_set_ramp);
             out.push(Affordance {
                 kind: IntentKind::StuntRecover,
                 target_slot: ctx.my_off_slot as u8,

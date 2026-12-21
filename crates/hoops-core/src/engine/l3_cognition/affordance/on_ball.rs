@@ -685,7 +685,9 @@ impl SimulationEngine {
             };
 
             // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值
-            let t_reset_ev = if !t_in_backcourt && target_nearest_def > 1.35 {
+            let t_reset_ev = if !t_in_backcourt && target_nearest_def > 1.80 {
+                clock_reset_value(sc_after_ds)
+            } else if !t_in_backcourt && target_nearest_def > 1.35 {
                 clock_reset_value(sc_after_ds) * 0.96
             } else if t_in_backcourt {
                 // 后场回传仅作为避险过渡，价值随 8 秒紧迫度下降

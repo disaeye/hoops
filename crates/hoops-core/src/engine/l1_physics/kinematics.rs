@@ -18,10 +18,10 @@ use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::state::PlayerRuntimeState;
 
 /// Deciseconds per physical dribble bounce at 10Hz by movement rhythm:
-/// explosive drive / pressured speed (0.3s), normal jog/advance (0.5s), slow probe (0.7s).
-pub(in crate::engine) const DRIBBLE_CADENCE_EXPLOSIVE_DS: u8 = 3;
-pub(in crate::engine) const DRIBBLE_CADENCE_NORMAL_DS: u8 = 5;
-pub(in crate::engine) const DRIBBLE_CADENCE_PROBE_DS: u8 = 7;
+/// explosive drive / pressured speed (0.6s), normal jog/advance (0.7s), slow probe (0.9s).
+pub(in crate::engine) const DRIBBLE_CADENCE_EXPLOSIVE_DS: u8 = 6;
+pub(in crate::engine) const DRIBBLE_CADENCE_NORMAL_DS: u8 = 7;
+pub(in crate::engine) const DRIBBLE_CADENCE_PROBE_DS: u8 = 9;
 
 /// Physically modulated dribble bounce cadence (in deciseconds at 10Hz) from action,
 /// horizontal speed, and immediate defensive pressure.
@@ -1280,8 +1280,8 @@ mod dribble_cadence_tests {
         begin_live_dribble(&mut p);
         assert_eq!(p.dribbles_since_catch, 1);
 
-        // 10 ticks of normal-jog moving dribble (1.0s, cadence = 5 ds) completes 2 additional bounces -> total 3.
-        for _ in 0..10 {
+        // 14 ticks of normal-jog moving dribble (1.4s, cadence = 7 ds) completes 2 additional bounces -> total 3.
+        for _ in 0..14 {
             advance_dribble_cadence(&mut p, BallState::Dribble, 3.2, false);
         }
         assert_eq!(p.dribbles_since_catch, 3);
@@ -1300,9 +1300,9 @@ mod dribble_cadence_tests {
         begin_live_dribble(&mut p);
         assert_eq!(p.dribbles_since_catch, 1);
 
-        // Stationary slow-probe live dribbling (speed = 0.2, unpressured) uses 7 ds cadence:
-        // 14 ticks completes 2 additional bounces -> total 3.
-        for _ in 0..14 {
+        // Stationary slow-probe live dribbling (speed = 0.2, unpressured) uses 9 ds cadence:
+        // 18 ticks completes 2 additional bounces -> total 3.
+        for _ in 0..18 {
             advance_dribble_cadence(&mut p, BallState::Dribble, 0.2, false);
         }
         assert_eq!(p.dribbles_since_catch, 3);
@@ -1334,22 +1334,22 @@ mod dribble_cadence_tests {
             DRIBBLE_CADENCE_EXPLOSIVE_DS
         );
 
-        let run_15_ticks = |action: PlayerActionState, speed: f64, pressured: bool| {
+        let run_24_ticks = |action: PlayerActionState, speed: f64, pressured: bool| {
             let mut p = PlayerRuntimeState::default();
             p.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
             p.action_state = action;
             begin_live_dribble(&mut p);
-            for _ in 0..15 {
+            for _ in 0..24 {
                 advance_dribble_cadence(&mut p, BallState::Dribble, speed, pressured);
             }
             p.dribbles_since_catch
         };
-        let drive_bounces = run_15_ticks(PlayerActionState::Drive, 5.0, false);
-        let jog_bounces = run_15_ticks(PlayerActionState::Dribble, 3.0, false);
-        let probe_bounces = run_15_ticks(PlayerActionState::Dribble, 0.8, false);
-        assert_eq!(drive_bounces, 6); // 1 + 15/3
-        assert_eq!(jog_bounces, 4); // 1 + 15/5
-        assert_eq!(probe_bounces, 3); // 1 + 15/7
+        let drive_bounces = run_24_ticks(PlayerActionState::Drive, 5.0, false);
+        let jog_bounces = run_24_ticks(PlayerActionState::Dribble, 3.0, false);
+        let probe_bounces = run_24_ticks(PlayerActionState::Dribble, 0.8, false);
+        assert_eq!(drive_bounces, 5); // 1 + 24/6
+        assert_eq!(jog_bounces, 4); // 1 + 24/7
+        assert_eq!(probe_bounces, 3); // 1 + 24/9
         assert!(drive_bounces > jog_bounces && jog_bounces > probe_bounces);
     }
 }
