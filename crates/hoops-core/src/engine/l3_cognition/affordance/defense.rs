@@ -2,13 +2,13 @@
 
 use super::shared::{
     compute_paint_tap_out_xy, is_shooting_action_cue, DefenseCtx, HelpDecisionMetrics,
+    BASE_POSS_EPV,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l3_cognition::defensive_shell::{
     classify_defensive_shell_resolved, resolve_effective_matchups, ShellRole,
 };
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
-use crate::engine::l4_coach::coach_intent::DefensiveRole;
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use crate::physics::PlayableBounds;
@@ -84,7 +84,6 @@ impl SimulationEngine {
         {
             return false;
         }
-        let coach = &self.coach_intents[def_idx];
         let pos_idx = slot % 5;
         let my_off_pos = usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
         let my_off_slot = off_idx * 5 + my_off_pos;
@@ -106,14 +105,14 @@ impl SimulationEngine {
             kind: IntentKind::BoxOut,
             target_slot: my_off_slot as u8,
             target_xy: box_xy,
-            expected_value: 1.05,
-            spacing_value: 0.10,
-            coach_alignment: coach.rim_protect_priority * 0.12,
+            expected_value: BASE_POSS_EPV,
+            spacing_value: 0.0,
+            coach_alignment: 0.0,
             risk_cost: if self.ruleset.clocks.defensive_3sec_enabled
                 && belief.ball.is_shot
                 && own_paint_ds_box >= 18
             {
-                0.85
+                0.78 + BASE_POSS_EPV * 0.50
             } else {
                 0.04
             },
@@ -129,9 +128,9 @@ impl SimulationEngine {
                 kind: IntentKind::StuntRecover,
                 target_slot: 0xFF,
                 target_xy: tap_xy,
-                expected_value: 1.45,
-                spacing_value: 0.10,
-                coach_alignment: 0.08,
+                expected_value: 0.78 + BASE_POSS_EPV,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
                 risk_cost: 0.02,
                 commit_ticks: 2,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -171,9 +170,9 @@ impl SimulationEngine {
                 kind: IntentKind::StuntRecover,
                 target_slot: 0xFF,
                 target_xy: tap_xy,
-                expected_value: 1.38 + (f32::from(own_paint_ds_early) - 12.0) * 0.10,
-                spacing_value: 0.10,
-                coach_alignment: 0.08,
+                expected_value: 0.78 + BASE_POSS_EPV * 0.85 + (f32::from(own_paint_ds_early) - 12.0) * 0.08,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
                 risk_cost: 0.02,
                 commit_ticks: 2,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -344,7 +343,6 @@ impl SimulationEngine {
         let harness = &self.player_harnesses[ctx.slot];
         let belief = &harness.belief;
         let mem = &harness.memory;
-        let coach = &self.coach_intents[ctx.def_idx];
         let my_off_belief = &belief.actors[ctx.my_off_slot];
 
         let my_off_shooting =
@@ -376,9 +374,9 @@ impl SimulationEngine {
                     kind: IntentKind::ContestShot,
                     target_slot: ctx.my_off_slot as u8,
                     target_xy: contest_xy,
-                    expected_value: 1.25 - mem.foul_trouble_caution * 0.25,
-                    spacing_value: 0.10,
-                    coach_alignment: coach.perimeter_pressure * 0.15,
+                    expected_value: BASE_POSS_EPV + 0.24 - mem.foul_trouble_caution * 0.18,
+                    spacing_value: 0.0,
+                    coach_alignment: 0.0,
                     risk_cost: mem.foul_trouble_caution * 0.22,
                     commit_ticks: 3,
                     abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::SHOT_RELEASED,
@@ -414,10 +412,10 @@ impl SimulationEngine {
                 kind: IntentKind::GuardBall,
                 target_slot: target_off_slot as u8,
                 target_xy: txy,
-                expected_value: 2.40,
-                spacing_value: 0.10,
-                coach_alignment: 0.60,
-                risk_cost: 0.01,
+                expected_value: BASE_POSS_EPV * 2.0,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
+                risk_cost: 0.0,
                 commit_ticks: 2,
                 abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
             });
@@ -426,7 +424,6 @@ impl SimulationEngine {
 
     fn push_defense_pass_flight_closeout(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
         let belief = &self.player_harnesses[ctx.slot].belief;
-        let coach = &self.coach_intents[ctx.def_idx];
         if !(belief.ball.in_flight && !belief.ball.is_shot) {
             return;
         }
@@ -508,10 +505,10 @@ impl SimulationEngine {
                     kind: IntentKind::RotateCloseout,
                     target_slot: est_recv_slot.map_or(0xFF, |s| s as u8),
                     target_xy,
-                    expected_value: 0.96 + (6.0 - my_d_est as f32) * 0.07,
-                    spacing_value: 0.12,
-                    coach_alignment: coach.perimeter_pressure * 0.12,
-                    risk_cost: 0.08,
+                    expected_value: BASE_POSS_EPV * 0.85 + (6.0 - my_d_est as f32) * 0.06,
+                    spacing_value: 0.0,
+                    coach_alignment: 0.0,
+                    risk_cost: 0.06,
                     commit_ticks: 4,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
@@ -654,9 +651,9 @@ impl SimulationEngine {
             kind: IntentKind::GuardBall,
             target_slot: ctx.my_off_slot as u8,
             target_xy: guard_xy,
-            expected_value: 0.95,
-            spacing_value: 0.10,
-            coach_alignment: coach.perimeter_pressure * 0.10,
+            expected_value: BASE_POSS_EPV * 0.86,
+            spacing_value: 0.0,
+            coach_alignment: 0.0,
             risk_cost: 0.05 + screen_collision_risk,
             commit_ticks: 6,
             abort_mask: abort_flags::POSSESSION_CHANGED
@@ -688,25 +685,17 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let my_def_role = coach.def_roles[ctx.slot % 5];
-            let poa_over_bonus = match my_def_role {
-                DefensiveRole::PoaStopper => 0.14_f32,
-                DefensiveRole::OffBallChaser => 0.10_f32,
-                DefensiveRole::RimAnchor => -0.14_f32,
-                _ => 0.0,
-            };
-            // 射手重力高 -> 挤过或换防；弱射手 -> 绕下更优
+            // 射手重力高 -> 挤过或换防；弱射手 -> 绕下更优（纯 EPV 权衡，零角色表）
             out.push(Affordance {
                 kind: IntentKind::FightOverScreen,
                 target_slot: ctx.my_off_slot as u8,
                 target_xy: over_xy,
-                expected_value: 0.84
-                    + ctx.shooter_gravity * 0.45
-                    + screen_cue_readiness
-                    + poa_over_bonus,
-                spacing_value: 0.08,
-                coach_alignment: coach.perimeter_pressure * 0.25 + coach.pnr_blitz_bias * 0.15,
-                risk_cost: 0.12 + if own_in_bonus { 0.05 } else { 0.0 },
+                expected_value: BASE_POSS_EPV * 0.78
+                    + ctx.shooter_gravity * 0.44
+                    + screen_cue_readiness,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
+                risk_cost: 0.10 + if own_in_bonus { 0.06 } else { 0.0 },
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -718,10 +707,10 @@ impl SimulationEngine {
                 kind: IntentKind::GoUnderScreen,
                 target_slot: ctx.my_off_slot as u8,
                 target_xy: under_xy,
-                expected_value: 0.82 + (1.0 - ctx.shooter_gravity) * 0.50 + screen_cue_readiness,
-                spacing_value: 0.10,
-                coach_alignment: coach.pnr_drop_bias * 0.34,
-                risk_cost: ctx.shooter_gravity * 0.24,
+                expected_value: BASE_POSS_EPV * 0.76 + (1.0 - ctx.shooter_gravity) * 0.48 + screen_cue_readiness,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
+                risk_cost: ctx.shooter_gravity * 0.30,
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -757,10 +746,10 @@ impl SimulationEngine {
                             .clamp(scr_xy[0] + ux * 0.95, scr_xy[1] + uy * 0.95);
                         [sx, sy]
                     },
-                    expected_value: 0.86 + ctx.shooter_gravity * 0.22 + screen_cue_readiness,
-                    spacing_value: 0.14,
-                    coach_alignment: coach.pnr_switch_bias * 0.40,
-                    risk_cost: 0.10,
+                    expected_value: BASE_POSS_EPV * 0.80 + ctx.shooter_gravity * 0.24 + screen_cue_readiness,
+                    spacing_value: 0.0,
+                    coach_alignment: 0.0,
+                    risk_cost: 0.08,
                     commit_ticks: 5,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
@@ -943,21 +932,15 @@ impl SimulationEngine {
             stay_xy[1] = side_y;
         }
 
-        let my_def_role = coach.def_roles[ctx.slot % 5];
-        let role_stay_bonus = match my_def_role {
-            DefensiveRole::OffBallChaser => 0.20_f32,
-            DefensiveRole::Roamer if ctx.shooter_gravity < 0.55 => -0.10_f32,
-            _ => 0.0,
-        };
-        // 留守外线锁射手（DenyPass / StayHome）：对位强射手或 OffBallChaser 时价值极高！
-        let stay_value = 0.62 + ctx.shooter_gravity * 0.56 + role_stay_bonus;
+        // 留守外线锁射手（DenyPass / StayHome）：纯按射手三分期望威胁计价，零角色表
+        let stay_value = BASE_POSS_EPV * 0.58 + ctx.shooter_gravity * 0.58;
         out.push(Affordance {
             kind: IntentKind::DenyPass,
             target_slot: ctx.my_off_slot as u8,
             target_xy: stay_xy,
             expected_value: stay_value,
-            spacing_value: 0.10,
-            coach_alignment: coach.perimeter_pressure * 0.14,
+            spacing_value: 0.0,
+            coach_alignment: 0.0,
             risk_cost: 0.04,
             commit_ticks: 7,
             abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1005,10 +988,10 @@ impl SimulationEngine {
                 kind: IntentKind::SwitchAssign,
                 target_slot: ctx.handler_slot as u8,
                 target_xy: [swx, swy],
-                expected_value: 0.84 + coach.pnr_switch_bias * 0.22,
-                spacing_value: 0.12,
-                coach_alignment: coach.pnr_switch_bias * 0.36,
-                risk_cost: 0.12,
+                expected_value: BASE_POSS_EPV * 0.82,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
+                risk_cost: 0.10,
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -1020,7 +1003,6 @@ impl SimulationEngine {
         // M9-D DeadDribble 停球紧逼/短夹击：持球人合球失去运球能力时，邻近非追防锁防守人上抢夹击切传球线
         if ctx.has_handler
             && belief.actors[ctx.handler_slot].dribble_gathered
-            && my_def_role != DefensiveRole::OffBallChaser
             && ctx.shooter_gravity < 0.72
         {
             let d_me_to_h = libm::hypot(
@@ -1036,10 +1018,10 @@ impl SimulationEngine {
                     kind: IntentKind::GuardBall,
                     target_slot: ctx.handler_slot as u8,
                     target_xy: [tx, ty],
-                    expected_value: 1.04 + coach.perimeter_pressure * 0.14,
-                    spacing_value: 0.10,
-                    coach_alignment: coach.help_aggressiveness * 0.18,
-                    risk_cost: 0.10 + ctx.shooter_gravity * 0.24,
+                    expected_value: BASE_POSS_EPV * 0.94,
+                    spacing_value: 0.0,
+                    coach_alignment: 0.0,
+                    risk_cost: 0.08 + ctx.shooter_gravity * 0.24,
                     commit_ticks: 3,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
@@ -1065,18 +1047,13 @@ impl SimulationEngine {
                         ctx.my_off_xy[0] * 0.44 + vac_xy[0] * 0.56,
                         ctx.my_off_xy[1] * 0.44 + vac_xy[1] * 0.56,
                     );
-                    let role_xout_boost = if ctx.shell.role == ShellRole::WeakSidePerimeter {
-                        0.10_f32
-                    } else {
-                        0.0
-                    };
                     out.push(Affordance {
                         kind: IntentKind::RotateCloseout,
                         target_slot: 0xFF,
                         target_xy: [rx, ry],
-                        expected_value: 1.08 + role_xout_boost + coach.help_aggressiveness * 0.18,
-                        spacing_value: 0.18,
-                        coach_alignment: coach.help_aggressiveness * 0.16,
+                        expected_value: BASE_POSS_EPV * 0.96,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.0,
                         risk_cost: ctx.shooter_gravity * ctx.shooter_gravity * 0.18,
                         commit_ticks: 6,
                         abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1256,7 +1233,7 @@ impl SimulationEngine {
             );
             let help_rim_xy = [hrx, hry];
             let pnr_drop_awareness = if guarding_called_screener {
-                0.14 + coach.pnr_drop_bias * 0.24
+                0.18
             } else {
                 0.0
             };
@@ -1317,9 +1294,8 @@ impl SimulationEngine {
                 target_slot: ctx.handler_slot as u8,
                 target_xy: help_rim_xy,
                 expected_value: help_rim_benefit,
-                spacing_value: 0.08,
-                coach_alignment: coach.rim_protect_priority * 0.24
-                    + coach.help_aggressiveness * 0.14,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
                 risk_cost: help_leave_cost
                     + mem.foul_trouble_caution * 0.12
                     + metrics.def_3s_risk
@@ -1387,7 +1363,7 @@ impl SimulationEngine {
             };
             let stunt_xy = [stx, sty];
             let pnr_hedge_awareness = if guarding_called_screener {
-                0.14 + coach.pnr_blitz_bias * 0.28
+                0.18
             } else if ctx.any_roller_visible {
                 0.06_f32
             } else {
@@ -1404,8 +1380,8 @@ impl SimulationEngine {
                 target_slot: ctx.my_off_slot as u8,
                 target_xy: stunt_xy,
                 expected_value: stunt_benefit,
-                spacing_value: 0.12,
-                coach_alignment: coach.help_aggressiveness * 0.16,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
                 risk_cost: stunt_leave_cost,
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
