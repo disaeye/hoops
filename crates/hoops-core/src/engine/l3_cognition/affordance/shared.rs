@@ -101,6 +101,7 @@ pub(super) struct OnBallCtx {
     pub closeout_blowby: f32,
     pub is_gathered: bool,
     pub nearby_screener_xy: Option<[f64; 2]>,
+    pub approaching_screener: bool,
     pub my_role: OffensiveRole,
     pub zone_weights: [f32; 5],
 }

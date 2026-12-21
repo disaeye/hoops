@@ -134,19 +134,36 @@ impl SimulationEngine {
             .footwork
             .dribble_status
             == crate::enums::DribbleStatus::Gathered;
-        // 检查附近是否有队友正在设掩护（通过公开姿态可见）
+        // 检查附近是否有队友正在设掩护或正上提接近设掩护（仅通过公开姿态与速度可见，双人联合承诺）
         let mut nearby_screener_xy: Option<[f64; 2]> = None;
+        let mut approaching_screener = false;
         for t_pos in 0..5 {
             let t_slot = off_idx * 5 + t_pos;
             if t_slot == slot || !belief.actors[t_slot].active {
                 continue;
             }
             let ts = &belief.actors[t_slot];
-            if ts.action_cue == PlayerActionState::SetScreen as u8
-                && libm::hypot(ts.pos_xy[0] - my_xy[0], ts.pos_xy[1] - my_xy[1]) < 3.2
-            {
+            let td = libm::hypot(ts.pos_xy[0] - my_xy[0], ts.pos_xy[1] - my_xy[1]);
+            if ts.action_cue == PlayerActionState::SetScreen as u8 && td < 3.2 {
                 nearby_screener_xy = Some(ts.pos_xy);
+                approaching_screener = true;
                 break;
+            }
+            if !my_in_backcourt && (1.3..=5.4).contains(&td) {
+                let approach_v = ((my_xy[0] - ts.pos_xy[0]) * ts.vel_xy[0]
+                    + (my_xy[1] - ts.pos_xy[1]) * ts.vel_xy[1])
+                    / td;
+                if approach_v > 0.85 {
+                    let tr = self.state.team_states[off_idx].active_lineup_slots[t_pos];
+                    if tr != ROSTER_IDX_NONE {
+                        let t_snap = &self.teams[off_idx].players[usize::from(tr) % 15];
+                        if t_snap.physical.height_cm >= 198.0
+                            || f32::from(t_snap.attributes[AttrIdx::Strength]) >= 70.0
+                        {
+                            approaching_screener = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -183,6 +200,7 @@ impl SimulationEngine {
             closeout_blowby,
             is_gathered,
             nearby_screener_xy,
+            approaching_screener,
             my_role: self.coach_intents[off_idx].slot_roles[slot % 5],
             zone_weights: [
                 snap.tendencies.zone_weights[0] as f32,
@@ -263,10 +281,9 @@ impl SimulationEngine {
             && p_self.footwork.gather_tick == Some(self.state.ball.last_pass_completed_tick)
             && u32::from(p_self.action_timer_ds).saturating_add(ctx.pass_age) >= 8;
         let is_cs_rhythm = is_catch_and_shoot
-            && eff_def_d > 1.90
-            && ctx.def_closing_v < 2.4
-            && ((ctx.is_three && ctx.three_attr >= 0.66)
-                || (is_planted_catch && ctx.dist_rim <= 8.0));
+            && ctx.def_closing_v < 3.0
+            && ((ctx.is_three && ctx.three_attr >= 0.62 && eff_def_d >= 1.35)
+                || (is_planted_catch && ctx.dist_rim <= 8.0 && eff_def_d > 1.75));
         let pullup_tendency_bias = (0.50 - snap.tendencies.drive_vs_pullup as f32) * 0.22
             + (0.50 - snap.tendencies.pass_vs_shoot as f32) * 0.14;
         // Avoid double-counting assist_quality already embedded in eval_belief_shot_epv
@@ -328,8 +345,15 @@ impl SimulationEngine {
         } else {
             0.0
         };
+        // 执行耗时物理优势：接球即投(~0.35s)保留当前空位，而运球突破(~1.2s)期间防守人可回防 5-6m
+        let cs_exec_adv = if is_cs_rhythm && ctx.is_three && eff_def_d >= 1.35 && contest < 0.24 {
+            0.06 + (((eff_def_d - 1.35) / 1.4).clamp(0.0, 1.0) as f32) * 0.16
+        } else {
+            0.0_f32
+        };
         let ev = eval.epv_pts
             + cs_bonus
+            + cs_exec_adv
             + pullup_tendency_bias
             + zone_affinity_ev
             + snatch_pullup_ev
@@ -345,12 +369,11 @@ impl SimulationEngine {
         // 早攻期权成本（单真值源 EPV 缺口 + 阵地战组织期权）：
         // 仅无护框空篮与大空位接球投三分零早攻惩罚；阵地早攻急停/中投/强投需支付真实继续回合组织成本
         let open_rim_layup = is_rim_finish && ctx.corridor.shoot_corridor_protectors == 0;
-        // 仅进攻时钟进入常规窗口或真正完全无人扑防的大空位高射手才免除早攻耐心成本
+        // 空位接球即投三分（NBA Open 4ft=1.22m / Wide Open 6ft=1.83m）在任何时钟下均已实现高期望优势，零耐心等待成本
         let wide_open_cs_three = is_cs_rhythm
-            && ctx.three_attr >= 0.72
-            && contest < 0.08
-            && eff_def_d > 3.10
-            && ctx.sc_ds <= 165;
+            && ctx.three_attr >= 0.62
+            && contest < 0.20
+            && eff_def_d >= 1.50;
         let clock_frac = ((f32::from(ctx.sc_ds) - 60.0) / 180.0).clamp(0.0, 1.0);
         let epv_shortfall = (1.22 - eval.epv_pts).clamp(0.0, 0.75);
         let clock_option_cost = if is_airborne_ball || open_rim_layup || wide_open_cs_three {
@@ -408,11 +431,12 @@ impl SimulationEngine {
                 ((contest - 0.18) * 0.65 + 0.14).min(0.52)
             } else if !ctx.is_three
                 && !is_rim_finish
-                && ctx.sc_ds > 50
+                && ctx.sc_ds > 40
                 && !is_airborne_ball
-                && contest >= 0.30
+                && (contest >= 0.24 || (ctx.dist_rim >= 5.2 && contest >= 0.10))
             {
-                ((contest - 0.30) * 0.60 + 0.12).min(0.45)
+                let long_two_pen = if ctx.dist_rim >= 5.2 { 0.16_f32 } else { 0.0_f32 };
+                (((contest - 0.22).max(0.0) * 0.65) + 0.12 + long_two_pen).min(0.55)
             } else {
                 0.0_f32
             };
@@ -830,10 +854,43 @@ impl SimulationEngine {
         } else {
             0.0_f32
         };
+        // 执行耗时防线恢复成本：外线无掩护强突已落位护框阵地，突破耗时内协防可收拢封堵
+        let drive_help_recovery_cost = if !ctx.my_in_backcourt
+            && ctx.dist_rim > 4.2
+            && ctx.nearby_screener_xy.is_none()
+            && ctx.closeout_blowby < 0.25
+            && ctx.corridor.paint_rim_protectors >= 1
+        {
+            ctx.adv.rim_protection_index * 0.12
+        } else {
+            0.0_f32
+        };
+        // 遭遇双人合围/夹击时继续运球硬冲风险激增（应自然转入 4 打 3 分球）
+        let double_team_drive_pen = if !ctx.my_in_backcourt
+            && ctx.dist_rim > 2.6
+            && ctx.corridor.close_def_count >= 2
+        {
+            0.22_f32
+        } else {
+            0.0_f32
+        };
+        // 双人掩护联合承诺：队友正在上提设掩护且防线已落位、剩余时间物理足够(>=3.8s)时，等待掩护成形而非提前硬撞墙
+        let wait_for_screen_pen = if ctx.approaching_screener
+            && ctx.nearby_screener_xy.is_none()
+            && ctx.no_adv_against_wall > 0.10
+            && ctx.sc_ds >= 38
+        {
+            0.20_f32
+        } else {
+            0.0_f32
+        };
         let drive_risk = p_tov * 1.05
             + contain_pen
             + wall_cost
             + early_set_drive_pen
+            + drive_help_recovery_cost
+            + double_team_drive_pen
+            + wait_for_screen_pen
             + role_drive_risk
             + corner_trap_risk;
         out.push(Affordance {
@@ -1060,7 +1117,12 @@ impl SimulationEngine {
             // 4) 前场安全传导延续价值（Ball-Movement Continuation EPV）：
             // 球的飞行速度（14-16 m/s）远快于防守轮转速度（5-7 m/s），安全转移球可重置攻击角度、
             // 牵动协防并创造二次突破/空位接球投窗口，避免持球人在单防墙前死停。
+            let waiting_on_screen = ctx.approaching_screener
+                && ctx.nearby_screener_xy.is_none()
+                && ctx.no_adv_against_wall > 0.10
+                && ctx.sc_ds >= 38;
             let safe_frontcourt_swing = !ctx.my_in_backcourt
+                && !waiting_on_screen
                 && ctx.sc_ds > 45
                 && lead_xy[0] * ctx.attack_dir > 0.5
                 && min_lane_def >= 1.45
@@ -1112,7 +1174,8 @@ impl SimulationEngine {
             };
             let lateral_swing = libm::fabs(lead_xy[1] - ctx.my_xy[1]) > 2.8
                 && (lead_xy[1] * ctx.my_xy[1] < 0.0 || libm::fabs(lead_xy[1] - ctx.my_xy[1]) > 4.2);
-            let reversal_adv_bonus = if ctx.dist_rim > 4.5
+            let reversal_adv_bonus = if !waiting_on_screen
+                && ctx.dist_rim > 4.5
                 && ctx.dist_rim <= 9.0
                 && ctx.no_adv_against_wall > 0.12
                 && lead_xy[0] * ctx.attack_dir > 0.5
@@ -1170,6 +1233,28 @@ impl SimulationEngine {
                     0.14_f32
                 }
                 _ => 0.0,
+            };
+            // 2-on-1 协防压缩收益转移（Drive-and-Kick / Dump-Off）：
+            // 持球人吸引双人合围或突破压缩护框后，传向无阻挡的空位射手或篮下切入者直接兑现人数优势
+            let help_compression = if ctx.corridor.close_def_count >= 2 {
+                1.0_f32
+            } else if harness.intent.kind == IntentKind::Drive
+                && ctx.dist_rim < 5.8
+                && ctx.corridor.paint_rim_protectors >= 1
+            {
+                0.80_f32
+            } else {
+                0.0_f32
+            };
+            let collapse_kick_bonus = if help_compression > 0.0
+                && !ctx.my_in_backcourt
+                && min_lane_def >= 1.15
+                && ((t_is_three && target_nearest_def >= 1.85)
+                    || (t_dist_rim < 3.6 && target_nearest_def >= 1.55))
+            {
+                help_compression * (0.14 + t_open * 0.14)
+            } else {
+                0.0_f32
             };
             // M10-B: 双向错位喂球——发现低位大个子背打/卡位小个子时，优先送出高价值喂球
             let mut post_mismatch_entry_bonus = 0.0_f32;
@@ -1265,6 +1350,7 @@ impl SimulationEngine {
                 + advance_pass_bonus
                 + reversal_adv_bonus
                 + role_pass_bonus
+                + collapse_kick_bonus
                 + concept_entry_bonus
                 + corner_outlet_bonus
                 + post_mismatch_entry_bonus
@@ -1368,7 +1454,7 @@ impl SimulationEngine {
             || ctx.corridor.nearest_def_d >= screen_concept_def_gate
             || ctx.three_attr < 0.44
             || (ctx.three_attr < 0.50 && ctx.corridor.nearest_def_d > 1.35)
-            || ctx.sc_ds <= 50
+            || ctx.sc_ds < 38
             || ctx.nearby_screener_xy.is_some()
         {
             return;
@@ -1461,6 +1547,7 @@ impl SimulationEngine {
                     + pressure_need * 0.14
                     + s_score.clamp(0.0, 0.9) * 0.10
                     + ctx.no_adv_against_wall * 0.24
+                    + if ctx.approaching_screener { 0.18 } else { 0.0 }
                     + concept_screen_ev
                     + role_call_ev
                     - sag_screen_pen

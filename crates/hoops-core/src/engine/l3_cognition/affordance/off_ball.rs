@@ -197,8 +197,8 @@ impl SimulationEngine {
         let ang_def_to_me = libm::atan2(my_xy[1] - my_def_xy[1], my_xy[0] - my_def_xy[0]);
         let def_look_away = libm::fabs(wrap_angle(my_def_facing - ang_def_to_me));
         let was_cutting = harness.intent.kind == IntentKind::Cut;
-        let def_turned_head = def_look_away > (if was_cutting { 1.15 } else { 1.38 })
-            && my_def_d > (if was_cutting { 1.05 } else { 1.65 });
+        let def_turned_head = def_look_away > (if was_cutting { 1.05 } else { 1.18 })
+            && my_def_d > (if was_cutting { 1.05 } else { 1.45 });
         let def_overplaying = my_def_d < 1.55
             && libm::hypot(my_def_xy[0] - rim_xy.0, my_def_xy[1] - rim_xy.1) > dist_rim + 0.25;
         // 无球防守人径向动量读解（180° 对称）：供 V-Cut 外弹与反跑空切博弈使用
@@ -277,7 +277,7 @@ impl SimulationEngine {
             && my_def_d > 1.85;
         if dist_rim > 2.6
             && dist_rim < 9.5
-            && (paint_crowd == 0 || offball_screen_xy.is_some())
+            && (paint_crowd <= 1 || offball_screen_xy.is_some())
             && (def_turned_head
                 || def_overplaying
                 || def_chasing_out
@@ -917,14 +917,14 @@ impl SimulationEngine {
                             || (libm::fabs(f64::from(t_scr_q - my_scr_q)) <= 0.04 && s < slot)))
             });
             let max_h_def_d = if handler_calling_screen && observer_in_frontcourt {
-                2.65
+                2.75
             } else if matches!(
                 coach.play_concept,
                 PlayConcept::HighPnrSpread | PlayConcept::HornsAction
             ) {
-                1.95
+                2.45
             } else {
-                1.55
+                2.25
             };
             let role_is_screener = matches!(
                 my_role,
@@ -957,7 +957,9 @@ impl SimulationEngine {
                 } else {
                     1.15
                 };
-            if (4.8..=11.5).contains(&h_dist_rim)
+            let screen_time_feasible = self.state.shot_clock_ds.unwrap_or(240) >= 38;
+            if screen_time_feasible
+                && (4.8..=11.5).contains(&h_dist_rim)
                 && h_above_break
                 && h_def_d < max_h_def_d
                 && handler_screen_worthy
@@ -1001,10 +1003,11 @@ impl SimulationEngine {
                     0.0
                 };
                 let concept_screen_bonus = match coach.play_concept {
-                    PlayConcept::HighPnrSpread | PlayConcept::HornsAction => 0.16_f32,
-                    PlayConcept::SplitAction => 0.06_f32,
-                    PlayConcept::FourOutOneIn => -0.06_f32,
-                    PlayConcept::FiveOutMotion | PlayConcept::PostIso => -0.14_f32,
+                    PlayConcept::HighPnrSpread | PlayConcept::HornsAction => 0.18_f32,
+                    PlayConcept::SplitAction => 0.08_f32,
+                    PlayConcept::FiveOutMotion => 0.04_f32,
+                    PlayConcept::FourOutOneIn => 0.02_f32,
+                    PlayConcept::PostIso => -0.10_f32,
                 };
                 let call_screen_align_boost = if observer_in_frontcourt && handler_calling_screen {
                     0.08_f32
@@ -1015,12 +1018,12 @@ impl SimulationEngine {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
                     target_xy: [screen_x, screen_y],
-                    expected_value: 0.72
-                        + pressure_factor * 0.36
-                        + big_factor * 0.72
+                    expected_value: 0.84
+                        + pressure_factor * 0.34
+                        + big_factor * 0.68
                         + call_screen_ev_boost
                         + concept_screen_bonus
-                        + no_adv_against_wall * 0.18
+                        + no_adv_against_wall * 0.30
                         + match my_role {
                             OffensiveRole::RollBig => 0.14_f32,
                             OffensiveRole::PopStretchBig => 0.12_f32,
@@ -1543,8 +1546,44 @@ impl SimulationEngine {
             } else {
                 -0.14_f32
             };
+            // 突破随动几何（一防二应力）：持球人突破或压入中近距离时，自动惩罚传球线被防守人遮挡的落点，
+            // 奖励无遮挡且拉开协防角度的空位（自然涌现 Corner Drift / Wing Lift / Dunker-Spot）
+            let drive_reaction_adj = if has_handler
+                && !c_in_backcourt
+                && d_handler > 2.2
+                && (handler_is_driving || h_to_rim_len < 6.0)
+            {
+                let pl_ux = (cand_xy[0] - handler_xy[0]) / d_handler;
+                let pl_uy = (cand_xy[1] - handler_xy[1]) / d_handler;
+                let mut min_lane_def_spot = 99.0_f64;
+                for d_pos in 0..5 {
+                    let d_slot = def_idx * 5 + d_pos;
+                    let ds = &belief.actors[d_slot];
+                    if !ds.active {
+                        continue;
+                    }
+                    let vx = ds.pos_xy[0] - handler_xy[0];
+                    let vy = ds.pos_xy[1] - handler_xy[1];
+                    let proj = vx * pl_ux + vy * pl_uy;
+                    if proj > 0.6 && proj < d_handler - 0.4 {
+                        let perp = libm::fabs(vx * pl_uy - vy * pl_ux);
+                        if perp < min_lane_def_spot {
+                            min_lane_def_spot = perp;
+                        }
+                    }
+                }
+                if min_lane_def_spot < 0.95 {
+                    -0.18_f32
+                } else if min_lane_def_spot >= 1.55 && min_def_at_spot >= 1.85 {
+                    0.18_f32
+                } else {
+                    0.0_f32
+                }
+            } else {
+                0.0_f32
+            };
             (
-                role_fit + open_bonus + pass_window
+                role_fit + open_bonus + pass_window + drive_reaction_adj
                     - crowd_pen
                     - claimed_pen
                     - path_cross_pen
