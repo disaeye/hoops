@@ -397,7 +397,7 @@ impl SimulationEngine {
                 h.intent.target_xy[1] - my_xy[1],
             );
             let holding_screen_pre = h.intent.kind == IntentKind::SetScreen
-                && (raw_dist_to_tgt <= 0.70 || (h.motor.holding_screen && raw_dist_to_tgt <= 1.15));
+                && (raw_dist_to_tgt <= 0.88 || (h.motor.holding_screen && raw_dist_to_tgt <= 1.25));
             let is_rebound_scramble = self.state.game_phase == GamePhase::ReboundScramble;
             let team_attack_dir = if team_idx == off_idx {
                 attack_dir
@@ -523,8 +523,8 @@ impl SimulationEngine {
                         IntentKind::SetScreen => {
                             let sp_ref = &self.state.players[usize::from(roster)];
                             let cur_spd = libm::hypot(sp_ref.vx_m_s, sp_ref.vy_m_s);
-                            let in_plant_zone = dist_to_tgt <= 0.70
-                                || (h.motor.holding_screen && dist_to_tgt <= 1.15);
+                            let in_plant_zone = dist_to_tgt <= 0.88
+                                || (h.motor.holding_screen && dist_to_tgt <= 1.25);
                             if in_plant_zone {
                                 // 面向持球人的追防者，使宽肩横轴垂直横亘在追防路径上，最大化各向异性物理阻挡面
                                 let tgt_xy = if usize::from(h.intent.target_slot) < 10

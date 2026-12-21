@@ -961,7 +961,7 @@ impl SimulationEngine {
                     risk_cost: 0.08
                         + (dist_to_handler as f32 * 0.024)
                         + (clock_urgency - 0.45).max(0.0) * 0.40,
-                    commit_ticks: 14,
+                    commit_ticks: 22,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
                         | abort_flags::PASS_IN_FLIGHT

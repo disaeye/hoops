@@ -20,7 +20,7 @@ pub enum ShellRole {
     StrongSideDeny = 1,
     /// 弱侧高位/罚球线钉子位（Nail）协防人：仅在持球人实际突破外线平面朝钉子位/油漆区攻击时触发假协防回撤
     NailHelper = 2,
-    /// 弱侧最深护框协防人（Low Man）：在突破深入（`handler_dist_rim < 6.2m`）或顺下切入时承担首要 `HelpRim` / 顶顺下职责
+    /// 弱侧最深护框协防人（Low Man）：在突破深入（`handler_dist_rim < 6.8m driving (or < 8.0m driving with primary beaten / < 5.0m static)`）或顺下切入时承担首要 `HelpRim` / 顶顺下职责
     LowMan = 3,
     /// 弱侧非 LowMan 外线防守人：稳守射手，仅在 LowMan 已收缩护框（X-Out 轮转）或传球飞向己方防区无人看守队友时执行 `RotateCloseout`
     WeakSidePerimeter = 4,
@@ -52,7 +52,7 @@ pub struct ShellAssignment {
     pub handler_penetrating_perimeter: bool,
     /// 持球人是否已实质过掉主防人（主防人落后于篮筐侧或失位 > 1.75m）
     pub handler_beat_primary: bool,
-    /// 是否达到 LowMan 护框/顶顺下触发条件（突破深入 < 6.8m / 已过主防人 / 可见顺下者）
+    /// 是否达到 LowMan 护框/顶顺下触发条件（突破深入 < 6.8m / 突破过掉主防人且 < 8.0m / 静态深入 < 5.0m / 可见顺下者）
     pub rim_help_triggered: bool,
     /// 若 LowMan 已收缩护框，记录其被放空的弱侧进攻人对位坐标（用于 X-Out 轮转参考）
     pub vacated_low_man_off_xy: Option<[f64; 2]>,
@@ -123,8 +123,7 @@ pub fn resolve_effective_matchups(
         let nom_dist_rim = libm::hypot(rim_xy.0 - nxy[0], rim_xy.1 - nxy[1]);
         let nom_d_ball = libm::hypot(handler_xy[0] - nxy[0], handler_xy[1] - nxy[1]);
         let trailing_beaten = nom_dist_rim > handler_dist_rim + 1.35 && nom_d_ball > 3.10;
-        let transition_gap =
-            handler_dist_rim > geom.three_arc_radius_m + 1.2 && nom_d_ball > 2.95;
+        let transition_gap = handler_dist_rim > geom.three_arc_radius_m + 1.2 && nom_d_ball > 2.95;
         (trailing_beaten || transition_gap, nom_d_ball)
     };
 
@@ -252,7 +251,7 @@ pub(super) fn classify_defensive_shell_resolved(
         (handler_is_driving && handler_dist_rim < perim_plane) || handler_dist_rim < 5.8;
     // 检测第一道有效主防人是否已被持球人过掉（纯基于 WorldBelief 物理位置，180° 对称）
     let mut handler_beat_primary = false;
-    if has_handler && (handler_is_driving || handler_dist_rim < 5.2) && handler_dist_rim < 7.6 {
+    if has_handler && (handler_is_driving || handler_dist_rim < 5.2) && handler_dist_rim < 8.0 {
         let primary_def_slot = eff_on_ball_pos
             .map(|p| def_idx * 5 + p)
             .filter(|&s| belief.actors[s].active);
@@ -265,9 +264,9 @@ pub(super) fn classify_defensive_shell_resolved(
             }
         }
     }
-    let rim_help_triggered = (handler_dist_rim < 7.2 && handler_is_driving && handler_beat_primary)
-        || (handler_dist_rim < 5.6 && handler_is_driving)
-        || handler_dist_rim < 4.8
+    let rim_help_triggered = (handler_dist_rim < 8.0 && handler_is_driving && handler_beat_primary)
+        || (handler_dist_rim < 6.8 && handler_is_driving)
+        || handler_dist_rim < 5.0
         || any_roller_visible;
 
     if has_handler && handler_slot == my_off_slot {
@@ -342,7 +341,6 @@ pub(super) fn classify_defensive_shell_resolved(
         } else {
             0.0
         };
-        // 纯公开运动学滞回（所有 5 名防守人计算完全一致，杜绝双 LowMan 分裂）：已向篮筐沉降或已站住油漆区中轴者获得 -0.22 稳定加权
         let ds = &belief.actors[def_idx * 5 + d_pos];
         let d_xy = ds.pos_xy;
         let rim_vx = rim_xy.0 - d_xy[0];
@@ -350,11 +348,12 @@ pub(super) fn classify_defensive_shell_resolved(
         let rim_dist = libm::hypot(rim_vx, rim_vy);
         let closing_rim_v = (ds.vel_xy[0] * rim_vx + ds.vel_xy[1] * rim_vy) / rim_dist.max(0.2);
         // 纯公开运动学/位置滞回：已向篮筐沉降或已驻守油漆区低位协防区者获得稳定加权（5 人共识，杜绝双 LowMan 分裂）
-        let hyst_low_bonus = if closing_rim_v > 0.8 || (rim_dist < 4.4 && (off_weak[d_pos] || d < 3.5)) {
-            -0.25
-        } else {
-            0.0
-        };
+        let hyst_low_bonus =
+            if closing_rim_v > 0.8 || (rim_dist < 4.4 && (off_weak[d_pos] || d < 3.5)) {
+                -0.25
+            } else {
+                0.0
+            };
         let reach_score = (if d < 3.5 {
             // 油漆区/扣篮位对位天然最近护框，弱侧微小优先打破平局
             d - if off_weak[d_pos] { 0.25 } else { 0.0 }
@@ -363,7 +362,9 @@ pub(super) fn classify_defensive_shell_resolved(
             d + 4.5
         } else {
             d
-        }) + role_low_bias + gravity_help_bias + hyst_low_bonus;
+        }) + role_low_bias
+            + gravity_help_bias
+            + hyst_low_bonus;
         if reach_score + 0.05 < low_man_score {
             low_man_score = reach_score;
             low_man_pos = Some(d_pos);
@@ -722,15 +723,51 @@ mod tests {
         let off_threes = [0.80, 0.78, 0.75, 0.90, 0.45];
 
         let d3 = classify_defensive_shell(
-            &b, &geom, 8, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes, [6.0, 4.2], true, 0, true, false, None,
+            &b,
+            &geom,
+            8,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &off_threes,
+            [6.0, 4.2],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
         let d4 = classify_defensive_shell(
-            &b, &geom, 9, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes, [6.0, 4.2], true, 0, true, false, None,
+            &b,
+            &geom,
+            9,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &off_threes,
+            [6.0, 4.2],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
-        assert_eq!(d4.role, ShellRole::LowMan, "Non-shooter defender must absorb LowMan help duty");
-        assert_ne!(d3.role, ShellRole::LowMan, "Elite corner sniper defender must stay home");
+        assert_eq!(
+            d4.role,
+            ShellRole::LowMan,
+            "Non-shooter defender must absorb LowMan help duty"
+        );
+        assert_ne!(
+            d3.role,
+            ShellRole::LowMan,
+            "Elite corner sniper defender must stay home"
+        );
     }
 
     #[test]
@@ -759,16 +796,55 @@ mod tests {
         // Give defender 8 (pos 3) velocity moving toward rim -> public kinematic hysteresis elects pos 3 identically for all defenders
         b.actors[8].vel_xy = [1.5, 1.5];
         let d3 = classify_defensive_shell(
-            &b, &geom, 8, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes, [7.5, 2.2], true, 0, true, false, None,
+            &b,
+            &geom,
+            8,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &off_threes,
+            [7.5, 2.2],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
         let d4 = classify_defensive_shell(
-            &b, &geom, 9, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes, [7.5, 2.2], true, 0, true, false, None,
+            &b,
+            &geom,
+            9,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &off_threes,
+            [7.5, 2.2],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
-        assert!(d3.handler_beat_primary, "primary defender behind handler must flag handler_beat_primary");
-        assert_eq!(d3.role, ShellRole::LowMan, "rim-closing weak-side defender must elect LowMan");
-        assert_ne!(d4.role, ShellRole::LowMan, "peer defender must agree on single LowMan (100% consensus)");
+        assert!(
+            d3.handler_beat_primary,
+            "primary defender behind handler must flag handler_beat_primary"
+        );
+        assert_eq!(
+            d3.role,
+            ShellRole::LowMan,
+            "rim-closing weak-side defender must elect LowMan"
+        );
+        assert_ne!(
+            d4.role,
+            ShellRole::LowMan,
+            "peer defender must agree on single LowMan (100% consensus)"
+        );
     }
 
     #[test]
@@ -785,7 +861,7 @@ mod tests {
         ];
         // LowMan (slot 8) collapsed near rim; XOut defender (slot 7) at 5.2m from rim
         let def_pts = [
-            [6.4, 2.1],   // primary beat
+            [6.4, 2.1], // primary beat
             [10.8, 5.2],
             [8.2, -3.5],  // slot 7: 5.2m from rim, guarding sniper
             [11.6, -0.9], // slot 8: LowMan collapsed right by rim (closest weak-side)
@@ -800,8 +876,22 @@ mod tests {
         let matchups = [0u8, 1, 2, 3, 4];
         let off_threes_sniper = [0.75, 0.75, 0.90, 0.55, 0.85];
         let low_man_self = classify_defensive_shell(
-            &b, &geom, 8, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes_sniper, [7.5, 2.2], true, 0, true, false, None,
+            &b,
+            &geom,
+            8,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &off_threes_sniper,
+            [7.5, 2.2],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
         assert_eq!(low_man_self.role, ShellRole::LowMan);
         assert!(
@@ -809,8 +899,22 @@ mod tests {
             "LowMan itself must observe low_man_collapsed=true when collapsed near rim"
         );
         let xout_sniper = classify_defensive_shell(
-            &b, &geom, 7, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &off_threes_sniper, [7.5, 2.2], true, 0, true, false, None,
+            &b,
+            &geom,
+            7,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &off_threes_sniper,
+            [7.5, 2.2],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
         assert!(
             !xout_sniper.weak_side_xout_ready,
@@ -856,25 +960,79 @@ mod tests {
         b_away.actors[5].has_ball = true;
 
         let (eff_h, onb_h, cross_h) = resolve_effective_matchups(
-            &b_home, &geom, 0, 1, home_rim, &matchups, true, 0, [3.5, 0.5],
+            &b_home,
+            &geom,
+            0,
+            1,
+            home_rim,
+            &matchups,
+            true,
+            0,
+            [3.5, 0.5],
         );
         let (eff_a, onb_a, cross_a) = resolve_effective_matchups(
-            &b_away, &geom, 1, 0, away_rim, &matchups, true, 5, [-3.5, -0.5],
+            &b_away,
+            &geom,
+            1,
+            0,
+            away_rim,
+            &matchups,
+            true,
+            5,
+            [-3.5, -0.5],
         );
-        assert!(cross_h && cross_a, "transition cross-match must trigger symmetrically");
+        assert!(
+            cross_h && cross_a,
+            "transition cross-match must trigger symmetrically"
+        );
         assert_eq!(onb_h, Some(2));
         assert_eq!(onb_a, Some(2));
-        assert_eq!(eff_h, eff_a, "180-degree rotated matchups must match identically");
-        assert_eq!(eff_h, [2, 1, 0, 3, 4], "bijective 2-cycle swap: stopper takes ball, trailing takes stopper's man");
+        assert_eq!(
+            eff_h, eff_a,
+            "180-degree rotated matchups must match identically"
+        );
+        assert_eq!(
+            eff_h,
+            [2, 1, 0, 3, 4],
+            "bijective 2-cycle swap: stopper takes ball, trailing takes stopper's man"
+        );
 
         // Verify classify_defensive_shell agrees: pos 2 is OnBall, pos 0 is NOT OnBall
         let d2 = classify_defensive_shell(
-            &b_home, &geom, 7, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &[0.75; 5], [3.5, 0.5], true, 0, true, false, None,
+            &b_home,
+            &geom,
+            7,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &[0.75; 5],
+            [3.5, 0.5],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
         let d0 = classify_defensive_shell(
-            &b_home, &geom, 5, 0, 1, home_rim, 1.0, &matchups, &[DefensiveRole::SwitchWing; 5],
-            &[0.75; 5], [3.5, 0.5], true, 0, true, false, None,
+            &b_home,
+            &geom,
+            5,
+            0,
+            1,
+            home_rim,
+            1.0,
+            &matchups,
+            &[DefensiveRole::SwitchWing; 5],
+            &[0.75; 5],
+            [3.5, 0.5],
+            true,
+            0,
+            true,
+            false,
+            None,
         );
         assert_eq!(d2.role, ShellRole::OnBall);
         assert_ne!(d0.role, ShellRole::OnBall);
@@ -895,9 +1053,8 @@ mod tests {
         }
         b.actors[0].has_ball = true;
 
-        let (eff, onb, cross) = resolve_effective_matchups(
-            &b, &geom, 0, 1, home_rim, &matchups, true, 0, [5.5, 1.0],
-        );
+        let (eff, onb, cross) =
+            resolve_effective_matchups(&b, &geom, 0, 1, home_rim, &matchups, true, 0, [5.5, 1.0]);
         assert!(!cross);
         assert_eq!(onb, Some(0));
         assert_eq!(eff, matchups);

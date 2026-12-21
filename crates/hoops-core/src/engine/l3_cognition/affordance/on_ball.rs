@@ -657,7 +657,9 @@ impl SimulationEngine {
         }
         // 1-Step Bellman 纯物理延续 EPV（与 Shoot / Pass 同量纲，零叠加伪通胀）：
         // 使用可达油漆区护框者与前进走廊阻挡者的联合阻力（避免同一防守人重复扣减），并温和化三分线起手距离折损。
-        let dist_factor = (1.0 - ((ctx.dist_rim - 2.6).max(0.0) as f32) * 0.036).clamp(0.68, 1.0);
+        let dist_slope = 0.044 - ctx.closeout_blowby.clamp(0.0, 1.0) * 0.014;
+        let dist_factor =
+            (1.0 - ((ctx.dist_rim - 2.6).max(0.0) as f32) * dist_slope).clamp(0.64, 1.0);
         let primary_obs = f32::from(ctx.corridor.paint_rim_protectors.max(path_blockers)).min(2.0);
         let secondary_obs = f32::from(ctx.corridor.paint_rim_protectors.min(path_blockers)).min(1.0);
         let p_finish_make = (0.40 + ctx.fin_attr * 0.22 + angle_adv * 0.24 + speed_adv * 0.18
@@ -695,13 +697,15 @@ impl SimulationEngine {
             + bonus_attack_ev
             + speed_mismatch_hunt_ev;
         // 仅在突入中近距且外线有拉开射手时计入真实突分延续期权价值，以及掩护/后场8秒推进价值
-        let kickout_creation_ev =
-            if spaced_shooters >= 1 && ctx.dist_rim < 5.5 && ctx.corridor.paint_rim_protectors >= 1
-            {
-                0.06_f32
-            } else {
-                0.0
-            };
+        let kickout_creation_ev = if spaced_shooters >= 1
+            && ctx.dist_rim >= 3.6
+            && ctx.dist_rim < 5.8
+            && ctx.corridor.paint_rim_protectors >= 1
+        {
+            0.04_f32
+        } else {
+            0.0
+        };
         let screen_bonus = if ctx.nearby_screener_xy.is_some() {
             0.14_f32
         } else {
@@ -726,7 +730,7 @@ impl SimulationEngine {
             && ctx.closeout_blowby < 0.22
             && ctx.nearby_screener_xy.is_none();
         let empty_paint_relief = if ctx.corridor.paint_rim_protectors == 0 {
-            0.70_f32
+            0.85_f32
         } else {
             1.0_f32
         };
