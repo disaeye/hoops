@@ -1405,7 +1405,8 @@ impl SimulationEngine {
             let c_dist_rim = libm::hypot(rim_xy.0 - cand_xy[0], rim_xy.1 - cand_xy[1]);
             let d_handler = libm::hypot(handler_xy[0] - cand_xy[0], handler_xy[1] - cand_xy[1]);
 
-            // 该站位上的真实投篮期望（相对于 BASE_POSS_EPV 的物理威胁）
+            // 全队单一货币 EPV = p_touch * 个人接球出手期望增益 + (1 - p_touch) * 拉开防守人的牵制力外部性
+            // （零角色表、零战术名义分：三分射手把防守人拉出协防半径显著抬高持球人突破 EPV；非射手在三分线牵制力趋近 0）
             let shot_threat = if c_in_backcourt {
                 -0.65 - ((c_dist_rim - (self.geom.three_arc_radius_m + 1.45)).max(0.0) as f32 * 0.025)
                     .min(0.35)
@@ -1430,11 +1431,31 @@ impl SimulationEngine {
                     false,
                     (dt_spot + 0.34).min(0.85),
                     my_fatigue,
-                my_rhythm,
-                0.12,
-                false,
+                    my_rhythm,
+                    0.12,
+                    false,
                 );
-                eval.epv_pts - BASE_POSS_EPV
+                let own_shot_delta = eval.epv_pts - BASE_POSS_EPV;
+                let help_ref = (self.geom.paint_length_m - self.geom.rim_offset_m + 0.65).max(4.4);
+                let pull_out = ((c_dist_rim - help_ref) / 2.8).clamp(-0.75, 1.0) as f32;
+                let is_three_spot = self
+                    .geom
+                    .is_three_pointer(cand_xy[0], cand_xy[1], attack_dir);
+                let mid_attr = f32::from(snap.attributes[AttrIdx::MidRange]) / 99.0;
+                let gravity_strength = if is_three_spot {
+                    ((three_attr - 0.50) / 0.36).clamp(0.0, 1.0)
+                } else {
+                    (mid_attr - 0.65).clamp(0.0, 0.35)
+                };
+                let drive_mult = if handler_is_driving { 1.35_f32 } else { 1.0_f32 };
+                let gravity_ext_epv = if pull_out >= 0.0 {
+                    pull_out * gravity_strength * 0.62 * drive_mult
+                } else {
+                    // 站进协防半径内会把自己的防守人带入禁区，损毁持球人突破终结期望
+                    pull_out * 0.58 * drive_mult
+                };
+                let p_touch = 0.28_f32;
+                p_touch * own_shot_delta + (1.0 - p_touch) * gravity_ext_epv
             };
 
             // 传球走廊可达性（阴影遮挡 & 底角受困接应）
