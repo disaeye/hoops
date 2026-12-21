@@ -230,6 +230,7 @@ pub(super) fn scan_pass_lane(
     my_xy: [f64; 2],
     lead_xy: [f64; 2],
     pass_dist: f64,
+    flight_time_s: f64,
 ) -> (f64, f64) {
     let mut min_lane_def = 99.0_f64;
     let mut target_nearest_def = 99.0_f64;
@@ -256,7 +257,9 @@ pub(super) fn scan_pass_lane(
             let eff_perp = if proj < 1.35 {
                 raw_perp + 0.55
             } else {
-                raw_perp
+                // 慢速高吊/长传飞行期间防守人可横移跨步断球：随飞行时间动态扩展截断带宽
+                let lane_shift = ((flight_time_s - 0.35).max(0.0) * 1.15).min(0.85);
+                (raw_perp - lane_shift).max(0.0)
             };
             if eff_perp < min_lane_def {
                 min_lane_def = eff_perp;
@@ -459,12 +462,15 @@ pub(super) fn eval_belief_shot_epv(
             primary_def_int = f64::from(d_snap.attributes[AttrIdx::InteriorDefense]);
             primary_def_blk = f64::from(d_snap.attributes[AttrIdx::Block]);
         }
-        let hand_z = d_snap.physical.standing_reach_cm * 0.01
-            + if ds.action_cue == PlayerActionState::ContestJump as u8 {
-                0.22
-            } else {
-                0.0
-            };
+        let jump_reach = if ds.action_cue == PlayerActionState::ContestJump as u8 {
+            0.22
+        } else if dist_rim > 3.0 && d_eff < 2.2 && horizon >= 0.25 {
+            // 预测 0.34–0.48s+ 出手窗口内近身扑防者的起跳封盖高度，避免假定防守人静止不起跳
+            (0.28 * ((2.2 - d_eff) / 1.4)).clamp(0.0, 0.28)
+        } else {
+            0.0
+        };
+        let hand_z = d_snap.physical.standing_reach_cm * 0.01 + jump_reach;
         let mut pressure = shot_contest_3d((dx_eff, dy_eff), release_z, hand_z, ds.facing_rad);
         if shot_kinematics.is_some() {
             let assess = assess_defender_contest_kinematics(
@@ -587,7 +593,7 @@ mod pass_lane_tests {
         // Close-in defender at proj = 0.85m, perp = 0.50m from passer (release zone < 1.35m)
         belief.actors[5].active = true;
         belief.actors[5].pos_xy = [0.85, 0.50];
-        let (close_lane_d, _) = scan_pass_lane(&belief, 1, [0.0, 0.0], [6.0, 0.0], 6.0);
+        let (close_lane_d, _) = scan_pass_lane(&belief, 1, [0.0, 0.0], [6.0, 0.0], 6.0, 0.40);
         assert!(
             close_lane_d >= 1.0,
             "angled kickout past close-in on-ball defender should not trigger <0.9m 50% steal (got {close_lane_d:.2})"
@@ -595,7 +601,7 @@ mod pass_lane_tests {
 
         // Mid-lane defender at proj = 3.0m, perp = 0.50m (full reaction window)
         belief.actors[5].pos_xy = [3.0, 0.50];
-        let (mid_lane_d, _) = scan_pass_lane(&belief, 1, [0.0, 0.0], [6.0, 0.0], 6.0);
+        let (mid_lane_d, _) = scan_pass_lane(&belief, 1, [0.0, 0.0], [6.0, 0.0], 6.0, 0.35);
         assert!((mid_lane_d - 0.50).abs() < 1e-6);
     }
 }

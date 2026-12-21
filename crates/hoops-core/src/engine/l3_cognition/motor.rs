@@ -490,7 +490,7 @@ impl SimulationEngine {
                             let routine_bringup = in_backcourt
                                 && def_ahead >= 2
                                 && nearest_bc_def > 2.2
-                                && self.state.backcourt_8s_timer_ds < 32;
+                                && self.state.backcourt_8s_timer_ds < 50;
                             if routine_bringup {
                                 (SpeedMode::Jog, None, false, [tx, ty])
                             } else {

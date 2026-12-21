@@ -254,7 +254,15 @@ impl SimulationEngine {
         // 未命中（不含被帽失误与犯规）后的前场篮板二次进攻期望得分
         let p_miss = (1.0 - eval.p_clean_make - eval.p_and1 - eval.p_foul_miss - eval.p_blk_tov)
             .clamp(0.0, 1.0);
-        let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(ctx.sc_ds) * 0.55;
+        let oreb_dist_scale = if ctx.dist_rim <= 3.2 {
+            1.0_f32
+        } else if ctx.dist_rim >= self.geom.three_arc_radius_m - 0.15 {
+            0.62_f32
+        } else {
+            0.78_f32
+        };
+        let oreb_ev =
+            p_miss * BASE_OREB_RATE * oreb_dist_scale * clock_reset_value(ctx.sc_ds) * 0.55;
         let total_epv = eval.epv_pts + oreb_ev + airborne_must_shoot;
 
         out.push(Affordance {
@@ -636,9 +644,21 @@ impl SimulationEngine {
             if pass_dist < 1.6 || pass_dist > 18.5 {
                 continue;
             }
-            let (min_lane_def, target_nearest_def) =
-                scan_pass_lane(belief, ctx.def_idx, ctx.my_xy, lead_xy, pass_dist);
-            let dt_flight = (pass_dist / eff_speed).clamp(0.18, 0.85);
+            let est_direct_dt = (pass_dist / eff_speed).clamp(0.18, 1.15);
+            let (raw_lane_def, target_nearest_def) =
+                scan_pass_lane(belief, ctx.def_idx, ctx.my_xy, lead_xy, pass_dist, est_direct_dt);
+            let is_lob_est = raw_lane_def < 1.30 && pass_dist >= 6.5;
+            let dt_flight = if is_lob_est {
+                // 高吊彩虹球受重力抛物线约束，真实空中飞行达 1.0–1.5s
+                (0.75 + pass_dist * 0.055).clamp(0.95, 1.55)
+            } else {
+                est_direct_dt
+            };
+            let min_lane_def = if is_lob_est {
+                scan_pass_lane(belief, ctx.def_idx, ctx.my_xy, lead_xy, pass_dist, dt_flight).0
+            } else {
+                raw_lane_def
+            };
             let sc_after_ds = ctx.sc_ds.saturating_sub((dt_flight * 10.0) as u16);
 
             // 物理可行性：接球时进攻时间必须足够出手
@@ -669,7 +689,7 @@ impl SimulationEngine {
                     ctx.attack_dir,
                     true,
                     false,
-                    (dt_flight + 0.34).min(0.85),
+                    (dt_flight + 0.34).min(1.85),
                     0.0,
                     0.0,
                     0.12,
@@ -681,7 +701,15 @@ impl SimulationEngine {
                     - t_eval.p_foul_miss
                     - t_eval.p_blk_tov)
                     .clamp(0.0, 1.0);
-                t_eval.epv_pts + p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * 0.55
+                let t_oreb_scale = if t_dist_rim <= 3.2 {
+                    1.0_f32
+                } else if t_dist_rim >= self.geom.three_arc_radius_m - 0.15 {
+                    0.62_f32
+                } else {
+                    0.78_f32
+                };
+                t_eval.epv_pts
+                    + p_miss * BASE_OREB_RATE * t_oreb_scale * clock_reset_value(sc_after_ds) * 0.55
             };
 
             // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值
@@ -717,8 +745,18 @@ impl SimulationEngine {
             };
             let staleness_pen = (f32::from(ts.staleness_ticks) * 0.03).min(0.30);
             let best_after_catch = t_shoot_epv.max(t_reset_ev);
-            let pass_net_ev =
-                ((1.0 - p_steal) * best_after_catch - same_sender_decay - staleness_pen).max(0.0);
+            let recv_speed = libm::hypot(ts.vel_xy[0], ts.vel_xy[1]);
+            let p_catch_loss = crate::physics::pass::long_pass_catch_loss_extra(
+                pass_dist,
+                snap.attributes[AttrIdx::PassAccuracy],
+                t_snap.attributes[AttrIdx::HandsCatch],
+                recv_speed,
+                is_lob_est,
+            ) as f32;
+            let pass_net_ev = ((1.0 - p_steal) * (1.0 - p_catch_loss) * best_after_catch
+                - same_sender_decay
+                - staleness_pen)
+                .max(0.0);
 
             let cand = Affordance {
                 kind: IntentKind::Pass,
@@ -839,7 +877,7 @@ impl SimulationEngine {
                 0.0
             };
             // 物理等待成本：掩护人迟迟未落位时，期望收益随消耗时间自然衰减
-            let screen_wait_cost = ((screen_wait_s - 0.8).max(0.0) * 0.45).min(1.20);
+            let screen_wait_cost = ((screen_wait_s - 1.5).max(0.0) * 0.28).min(1.00);
             let sc_after_ds = ctx.sc_ds.saturating_sub(20);
             let base_v = clock_reset_value(sc_after_ds);
             // 挡拆分离收益：防线已落位（无直接优势）且掩护者就近时，创造优势的期望增益
@@ -880,8 +918,8 @@ impl SimulationEngine {
         let init_r = (self.geom.three_arc_radius_m + 0.65).clamp(7.2, 8.4);
         let backcourt_recovery_walkup = !ctx.is_gathered
             && ctx.my_in_backcourt
-            && self.state.backcourt_8s_timer_ds <= 45
-            && ctx.adv.def_set_index > 0.35
+            && self.state.backcourt_8s_timer_ds <= 52
+            && ctx.adv.def_set_index > 0.25
             && ctx.corridor.close_def_count == 0;
         let advancing_to_init_zone = backcourt_recovery_walkup
             || (!ctx.is_gathered
@@ -932,7 +970,12 @@ impl SimulationEngine {
             spacing_value: 0.0,
             coach_alignment: 0.0,
             risk_cost: if ctx.is_gathered { 0.18 } else { 0.0 }
-                + f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.25
+                + if harness.intent.kind == IntentKind::CallScreen || ctx.nearby_screener_xy.is_some() {
+                    // 掩护人落位时会带入其对位防守人，不应误判为包夹逼迫持球人提前强投
+                    0.0
+                } else {
+                    f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.25
+                }
                 + if backcourt_recovery_walkup {
                     0.0
                 } else {

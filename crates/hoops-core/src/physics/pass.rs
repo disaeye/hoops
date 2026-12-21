@@ -393,6 +393,33 @@ pub fn catch_loss_probability(
     .clamp(0.0, 0.85)
 }
 
+/// Physical extra catch-loss / bobble probability for long, high-arc, or moving-target passes.
+/// Shared single source of truth between L2 execution (`pass_flight.rs`) and L3 evaluation (`on_ball.rs`).
+pub fn long_pass_catch_loss_extra(
+    pass_dist_m: f64,
+    passer_accuracy: u8,
+    receiver_hands: u8,
+    receiver_speed_m_s: f64,
+    is_lob: bool,
+) -> f64 {
+    let dist_excess = ((pass_dist_m - 6.5).max(0.0) / 14.0).clamp(0.0, 1.5);
+    let passer_err = 1.0 - f64::from(passer_accuracy.min(99)) / 120.0;
+    let recv_err = 1.0 - f64::from(receiver_hands.min(99)) / 120.0;
+    let disp_loss = dist_excess * (0.045 + 0.14 * passer_err + 0.16 * recv_err);
+    let move_stress = ((receiver_speed_m_s - 2.0).max(0.0) / 5.0).clamp(0.0, 1.0);
+    let move_loss = if pass_dist_m > 6.5 {
+        move_stress * dist_excess.min(1.0) * (0.03 + 0.06 * recv_err)
+    } else {
+        0.0
+    };
+    let lob_loss = if is_lob {
+        0.035 + 0.04 * dist_excess.min(1.0)
+    } else {
+        0.0
+    };
+    (disp_loss + move_loss + lob_loss).clamp(0.0, 0.40)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +575,16 @@ mod tests {
         let d_short = dynamic_duration_s(CHEST, [0.0, 0.0, 1.4], [3.0, 0.0, 1.4], 0.65, 0.0, 0.0, bounds);
         let d_long = dynamic_duration_s(OUTLET, [0.0, 0.0, 1.4], [16.0, 0.0, 1.4], 0.90, 0.2, 0.8, bounds);
         assert!(d_short < d_long, "longer pass must take more flight time ({d_short} vs {d_long})");
+    }
+    #[test]
+    fn long_pass_catch_loss_scales_with_distance_accuracy_hands_speed_and_lob() {
+        let short = long_pass_catch_loss_extra(5.0, 80, 80, 1.0, false);
+        let mid_skip = long_pass_catch_loss_extra(10.0, 80, 80, 1.0, false);
+        let long_lob = long_pass_catch_loss_extra(13.0, 70, 65, 4.5, true);
+        let elite_catch = long_pass_catch_loss_extra(13.0, 95, 95, 1.0, false);
+        assert_eq!(short, 0.0);
+        assert!(mid_skip > short);
+        assert!(long_lob > elite_catch);
+        assert!(long_lob > mid_skip);
     }
 }

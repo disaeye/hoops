@@ -253,7 +253,7 @@ pub fn compute_shot_probabilities(
         }],
     );
     let a_contested = f64::from(attrs[AttrIdx::ContestedShot]);
-    let r_range = 6.5 + (f64::from(attrs[AttrIdx::ShotRange]) / 99.0) * 3.5;
+    let r_range = 6.8 + (f64::from(attrs[AttrIdx::ShotRange]) / 99.0) * 1.4;
 
     let bias_idx = match inp.zone {
         0 => 0,

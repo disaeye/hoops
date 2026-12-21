@@ -630,8 +630,23 @@ impl SimulationEngine {
                 pass.target_pos_m[0] - pass.start_pos_m[0],
                 pass.target_pos_m[1] - pass.start_pos_m[1],
             );
-            let long_pass_disp = (((pass_dist_m - 11.0).max(0.0) / 12.0) * 0.08).min(0.09)
-                * (1.0 - f64::from(hands.min(99)) / 125.0);
+            let passer_team = usize::from(pass.passer_slot.raw()) / 5;
+            let passer_rank = usize::from(pass_r) % 15;
+            let passer_acc = if pass_r != ROSTER_IDX_NONE {
+                self.teams[passer_team].players[passer_rank].attributes[AttrIdx::PassAccuracy]
+            } else {
+                75
+            };
+            let recv_p = &self.state.players[usize::from(recv_r)];
+            let recv_speed = libm::hypot(recv_p.vx_m_s, recv_p.vy_m_s);
+            let is_lob = pass.pass_kind == crate::physics::pass::LOB;
+            let long_pass_disp = crate::physics::pass::long_pass_catch_loss_extra(
+                pass_dist_m,
+                passer_acc,
+                hands,
+                recv_speed,
+                is_lob,
+            );
             let loss_prob = (base_loss_prob + long_pass_disp).clamp(0.0, 0.85);
             if u_bob < loss_prob {
                 self.intent.pre_catch_scan[off_idx] = None;
