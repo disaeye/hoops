@@ -405,7 +405,7 @@ pub(super) fn eval_belief_shot_epv(
     let mut min_def_d = 99.0_f64;
     let mut primary_def_int = 70.0_f64;
     let mut primary_def_blk = 65.0_f64;
-    let horizon = windup_horizon_s.clamp(0.0, 0.85);
+    let horizon = windup_horizon_s.clamp(0.0, 1.25);
     for (d_pos, &dr) in def_lineup_slots.iter().enumerate() {
         let d_slot = def_idx * 5 + d_pos;
         let ds = &belief.actors[d_slot];

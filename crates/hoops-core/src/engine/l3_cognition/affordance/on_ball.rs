@@ -228,8 +228,15 @@ impl SimulationEngine {
         let fatigue_penalty = crate::rotation::player_fatigue(p_self, &self.tunables);
         let rhythm_score =
             p_self.rhythm_score + self.state.team_states[ctx.off_idx].team_momentum * 0.25;
-        // 真实出手耗时：接球即投 0.34s；持球起跳干拔/抛投 0.48s（防守人可多闭合 ~0.14s）
-        let release_horizon_s = if is_catch_and_shoot { 0.34 } else { 0.48 };
+        // 真实决策到球离手耗时（含认知帧 + GroundPrep + AirRise）：
+        // 篮下终结起跳即出手 ~0.40s；外线接球即投 ~0.46s；持球干拔/急停 ~0.54s
+        let release_horizon_s = if ctx.dist_rim <= 2.6 {
+            0.40
+        } else if is_catch_and_shoot {
+            0.46
+        } else {
+            0.54
+        };
 
         let eval = eval_belief_shot_epv(
             &self.geom,
@@ -688,7 +695,7 @@ impl SimulationEngine {
                 continue;
             }
 
-            // 前推 t + dt_flight + 0.34s：评估接球人立即接球出手的真实 L2 期望得分
+            // 前推 t + dt_flight + (0.40s 篮下 / 0.46s 外线)，上限 1.25s：评估接球出手的真实 L2 期望得分
             let t_dist_rim = libm::hypot(ctx.rim_xy.0 - lead_xy[0], ctx.rim_xy.1 - lead_xy[1]);
             let t_in_backcourt = lead_xy[0] * ctx.attack_dir <= 0.5;
             let pass_three_max = (self.geom.three_arc_radius_m + 1.8).max(8.8);
@@ -711,7 +718,7 @@ impl SimulationEngine {
                     ctx.attack_dir,
                     true,
                     false,
-                    (dt_flight + 0.34).min(1.85),
+                    (dt_flight + if t_dist_rim <= 2.6 { 0.40 } else { 0.46 }).min(1.25),
                     0.0,
                     0.0,
                     0.12,
@@ -734,7 +741,7 @@ impl SimulationEngine {
                     + p_miss * BASE_OREB_RATE * t_oreb_scale * clock_reset_value(sc_after_ds) * 0.55
             };
 
-            // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值
+            // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（严格守恒 <= BASE_POSS_EPV）
             let t_reset_ev = if !t_in_backcourt && target_nearest_def > 1.80 {
                 clock_reset_value(sc_after_ds)
             } else if !t_in_backcourt && target_nearest_def > 1.35 {
@@ -927,10 +934,10 @@ impl SimulationEngine {
             let sc_after_ds = ctx.sc_ds.saturating_sub(20);
             let base_v = clock_reset_value(sc_after_ds);
             // 挡拆分离收益：防线已落位（无直接优势）且掩护者就近时，创造优势的期望增益
-            let gain = (s_score.clamp(0.0, 0.8) * 0.14
-                + ctx.no_adv_against_wall * 0.18
-                + if ctx.approaching_screener { 0.10 } else { 0.0 })
-            .min(0.32);
+            let gain = (s_score.clamp(0.0, 0.8) * 0.10
+                + ctx.no_adv_against_wall * 0.12
+                + if ctx.approaching_screener { 0.06 } else { 0.0 })
+            .min(0.20);
             let call_ev = (base_v + gain - screen_wait_cost).max(0.0);
 
             out.push(Affordance {
@@ -998,7 +1005,8 @@ impl SimulationEngine {
         let hold_stagnation_cost = if advancing_to_init_zone {
             0.0
         } else {
-            ((hold_elapsed_s - 0.8).max(0.0) * 0.16).min(0.60)
+            // 阵地试探/等待二次无球掩护的物理合理窗口（1.2s 内不惩罚，超期后以 0.16/s 平滑衰减）
+            ((hold_elapsed_s - 1.2).max(0.0) * 0.16).min(0.55)
         };
         let sc_after_ds = ctx
             .sc_ds
@@ -1008,7 +1016,7 @@ impl SimulationEngine {
             // 受控推进过半场：高于盲目远距离Logo强投，低于真正的快攻上篮/大空位三分
             (base_v + 0.08).max(0.0)
         } else {
-            (base_v * 0.90 - hold_stagnation_cost).max(0.0)
+            (base_v * 0.91 - hold_stagnation_cost).max(0.0)
         };
 
         out.push(Affordance {

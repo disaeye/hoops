@@ -126,8 +126,8 @@ fn compiled_defense_strategy_reaches_the_init_spec_and_the_engine() {
         "the domino rotation must compile from the TOML"
     );
     assert_eq!(strategy.opponent_adjustments.len(), 4);
-    assert_eq!(strategy.closing_lineup_ranks, Some([0, 5, 6, 7, 8]));
-    assert_eq!(strategy.stagger_groups, vec![[0, 1], [5, 6]]);
+    assert_eq!(strategy.closing_lineup_ranks, Some([0, 1, 2, 3, 4]));
+    assert_eq!(strategy.stagger_groups, vec![[0, 4], [2, 3]]);
     assert!(strategy.sideline_trap_enabled);
     assert_eq!(strategy.possession_platoons, vec![[1, 6]]);
     assert_eq!(
@@ -168,8 +168,8 @@ fn compiled_defense_strategy_reaches_the_init_spec_and_the_engine() {
     let decoded_strategy = decoded.defense_strategy.as_ref().unwrap().teams[1]
         .as_ref()
         .unwrap();
-    assert_eq!(decoded_strategy.closing_lineup_ranks, Some([0, 5, 6, 7, 8]));
-    assert_eq!(decoded_strategy.stagger_groups, vec![[0, 1], [5, 6]]);
+    assert_eq!(decoded_strategy.closing_lineup_ranks, Some([0, 1, 2, 3, 4]));
+    assert_eq!(decoded_strategy.stagger_groups, vec![[0, 4], [2, 3]]);
     assert!(decoded_strategy.sideline_trap_enabled);
     assert_eq!(decoded_strategy.possession_platoons, vec![[1, 6]]);
     assert!(decoded_strategy

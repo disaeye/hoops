@@ -24,8 +24,8 @@ full_court_press_clutch = false
 # adjustments react to the *observed* opponent lineup only.
 [tactics.defense_strategy]
 domino_rotation = [1, 2, 3, 4, 0]
-closing_lineup_ranks = [0, 5, 6, 7, 8]
-stagger_groups = [[0, 1], [5, 6]]
+closing_lineup_ranks = [0, 1, 2, 3, 4]
+stagger_groups = [[0, 4], [2, 3]]
 sideline_trap_enabled = true
 # 攻防换人: rank 1 (shooter) on offense, rank 6 (stopper) on defense in the clutch.
 possession_platoons = [[1, 6]]
@@ -65,16 +65,16 @@ end_game_clock_ds = 3600
 target_lineup_ranks = [0, 1, 2, 3, 4]
 
 [[tactics.rotation_script.stints]]
-quarter_mask = 15
-start_game_clock_ds = 3600
-end_game_clock_ds = 1200
-target_lineup_ranks = [5, 6, 2, 7, 8]
-
-[[tactics.rotation_script.stints]]
 quarter_mask = 8
 start_game_clock_ds = 2400
 end_game_clock_ds = 0
 target_lineup_ranks = [0, 1, 2, 3, 4]
+
+[[tactics.rotation_script.stints]]
+quarter_mask = 15
+start_game_clock_ds = 3600
+end_game_clock_ds = 1200
+target_lineup_ranks = [0, 6, 2, 7, 8]
 
 [[players]]
 player_id = "den_p01"

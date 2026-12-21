@@ -279,7 +279,10 @@ pub fn compute_shot_probabilities(
         && inp.c_geom > 0.30
     {
         let prot = 0.55 * (def_interior_attr / 99.0) + 0.45 * (def_block_attr / 99.0);
-        (inp.c_geom - 0.30) * (0.15 + 0.45 * prot)
+        let linear = (inp.c_geom - 0.30) * (0.20 + 0.50 * prot);
+        // 强力封堵墙（c_geom > 0.45）非线性压缩篮下强上命中率，避免顶人硬上反超轻度干扰
+        let heavy_wall = (inp.c_geom - 0.45).max(0.0);
+        linear + heavy_wall * heavy_wall * (0.65 + 0.75 * prot)
     } else {
         0.0
     };
@@ -340,7 +343,7 @@ pub fn compute_shot_probabilities(
         1.0
     } else {
         let contact_scale = if is_rim_or_paint {
-            0.20 + 0.72 * inp.c_geom
+            0.20 + 0.55 * inp.c_geom.min(0.75)
         } else {
             ((inp.c_geom - 0.30).max(0.0) * 0.55).min(0.45)
         };
@@ -678,6 +681,89 @@ mod m22_foul_discipline_tests {
         assert!(
             contested_foul > 0.02,
             "heavily contested jumper should retain realistic foul probability (got {contested_foul})"
+        );
+    }
+
+    #[test]
+    fn m46_heavy_rim_wall_contest_reduces_make_prob_monotonically_and_caps_foul_subsidy() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut finisher = spec.home_team.players[0].clone();
+        finisher.attributes[AttrIdx::Layup] = 88;
+        finisher.attributes[AttrIdx::ContestedShot] = 86;
+        finisher.attributes[AttrIdx::DrawFoul] = 85;
+        let tunables = EngineTunables::default();
+
+        let base = ShotEvalInputs {
+            form: ShotForm::Layup,
+            weak_hand_finish: false,
+            clutch: false,
+            assist_quality: 0.2,
+            zone: 0,
+            is_three: false,
+            dist_to_rim_m: 1.1,
+            is_catch_and_shoot: false,
+            c_geom: 0.25,
+            backboard_angle_factor: 0.0,
+            fatigue_penalty: 0.0,
+            rhythm_score: 0.0,
+            release_foul: false,
+            allow_release_block: false,
+            imbalance_logit_pen: 0.0,
+        };
+        let light = compute_shot_probabilities(&finisher, &tunables, &[], base, 88.0, 88.0);
+        let tight = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs { c_geom: 0.55, ..base },
+            88.0,
+            88.0,
+        );
+        let wall_75 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs { c_geom: 0.75, ..base },
+            88.0,
+            88.0,
+        );
+        let wall_95 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs { c_geom: 0.95, ..base },
+            88.0,
+            88.0,
+        );
+        assert!(
+            light.p_make_clean > tight.p_make_clean + 0.06
+                && tight.p_make_clean > wall_95.p_make_clean + 0.10,
+            "rim make probability must decrease sharply into heavy rim wall: light={:.3}, tight={:.3}, wall95={:.3}",
+            light.p_make_clean,
+            tight.p_make_clean,
+            wall_95.p_make_clean
+        );
+        // Continuity check across c_geom = 0.30 and 0.45 thresholds
+        let below_30 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.299, ..base }, 88.0, 88.0);
+        let above_30 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.301, ..base }, 88.0, 88.0);
+        let below_45 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.449, ..base }, 88.0, 88.0);
+        let above_45 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.451, ..base }, 88.0, 88.0);
+        assert!(
+            (below_30.p_make_clean - above_30.p_make_clean).abs() < 0.01
+                && (below_45.p_make_clean - above_45.p_make_clean).abs() < 0.01,
+            "rim_protect_pen must be continuous across 0.30 and 0.45 boundaries"
+        );
+        let foul_75 = wall_75.p_and1 + wall_75.p_foul_miss;
+        let foul_95 = wall_95.p_and1 + wall_95.p_foul_miss;
+        assert!(
+            (foul_95 - foul_75).abs() < 1.0e-6,
+            "extreme rim wall (c_geom > 0.75) must not add extra foul subsidy: foul75={foul_75:.4}, foul95={foul_95:.4}"
         );
     }
 }
