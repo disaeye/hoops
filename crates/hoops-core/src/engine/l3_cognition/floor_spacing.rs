@@ -121,10 +121,10 @@ pub fn compute_floor_topology(
         .min(geom.half_width_m - 0.55)
         .min(nav_bounds.max_y);
     let corner_dx = (geom.corner_break_dx() * 0.22).clamp(0.55, 0.95);
-    let elbow_dx = (geom.paint_length_m - geom.rim_offset_m + 0.45).max(3.95);
-    let elbow_y = (geom.paint_width_m * 0.5 + 0.45).min(nav_bounds.max_y - 0.8);
-    let dunk_dx = (geom.restricted_area_radius_m + 0.40).max(1.65);
-    let dunk_y = (geom.paint_width_m * 0.5 + 0.45).min(nav_bounds.max_y - 0.8);
+    let elbow_dx = (geom.paint_length_m - geom.rim_offset_m + 0.25).max(3.85);
+    let elbow_y = (geom.paint_width_m * 0.5 + 0.20).min(nav_bounds.max_y - 0.8);
+    let dunk_dx = (geom.restricted_area_radius_m + 0.35).max(1.55);
+    let dunk_y = (geom.paint_width_m * 0.5 + 0.18).min(nav_bounds.max_y - 0.8);
 
     // 突破时的动态 Drift & Lift 偏移：强侧底角沉底、强侧翼上提、弧顶略向弱侧释放传球角
     let (top_theta, sw_theta, ww_theta, sc_dx) = if handler_is_driving {

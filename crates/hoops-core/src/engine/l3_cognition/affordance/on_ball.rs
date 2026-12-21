@@ -361,11 +361,11 @@ impl SimulationEngine {
             clock_frac * (0.20 + epv_shortfall * 0.35)
         } else {
             let early_set_extra = if ctx.is_three && !is_cs_rhythm {
-                0.20_f32
-            } else if !ctx.is_three && ctx.dist_rim >= 3.85 {
                 0.24_f32
+            } else if !ctx.is_three && ctx.dist_rim >= 3.85 {
+                0.30_f32
             } else {
-                0.08_f32
+                0.12_f32
             };
             clock_frac
                 * (0.60 + 0.40 * ctx.adv.def_set_index)
@@ -819,8 +819,23 @@ impl SimulationEngine {
             }
             _ => (0.0_f32, 0.0_f32),
         };
-        let drive_risk =
-            p_tov * 1.05 + contain_pen + wall_cost + role_drive_risk + corner_trap_risk;
+        let early_set_drive_pen = if !ctx.my_in_backcourt
+            && ctx.nearby_screener_xy.is_none()
+            && ctx.closeout_blowby < 0.25
+            && ctx.adv.def_set_index > 0.50
+            && ctx.sc_ds > 95
+        {
+            let early_frac = ((f32::from(ctx.sc_ds) - 95.0) / 145.0).clamp(0.0, 1.0);
+            early_frac * ctx.adv.def_set_index * (1.0 - ctx.adv.on_ball_advantage) * 0.34
+        } else {
+            0.0_f32
+        };
+        let drive_risk = p_tov * 1.05
+            + contain_pen
+            + wall_cost
+            + early_set_drive_pen
+            + role_drive_risk
+            + corner_trap_risk;
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
@@ -1053,15 +1068,15 @@ impl SimulationEngine {
                 && recent_return_pen == 0.0;
             let epv_continuation = if safe_frontcourt_swing {
                 let swing_angle = libm::fabs(lead_xy[1] - ctx.my_xy[1]) > 2.6;
-                (0.84
+                (0.86
                     + t_open * 0.16
-                    + if swing_angle { 0.06 } else { 0.0 }
+                    + if swing_angle { 0.08 } else { 0.0 }
                     + if ctx.no_adv_against_wall > 0.15 {
-                        0.08
+                        0.10
                     } else {
                         0.0
                     })
-                .min(1.06)
+                .min(1.14)
             } else {
                 0.0
             };
@@ -1106,7 +1121,7 @@ impl SimulationEngine {
                 && (t_open > 0.25 || lateral_swing)
             {
                 ctx.no_adv_against_wall
-                    * (0.16 + t_open * 0.20 + if lateral_swing { 0.10 } else { 0.0 })
+                    * (0.24 + t_open * 0.20 + if lateral_swing { 0.14 } else { 0.0 })
             } else {
                 0.0
             };
@@ -1144,7 +1159,7 @@ impl SimulationEngine {
                 // 主控/副攻强化向空位三分射手的突分
                 OffensiveRole::PrimaryInitiator | OffensiveRole::SecondaryCreator
                     if t_is_three
-                        && t_open > 0.25
+                        && t_open > 0.22
                         && matches!(
                             target_role,
                             OffensiveRole::MovementShooter
@@ -1152,7 +1167,7 @@ impl SimulationEngine {
                                 | OffensiveRole::PopStretchBig
                         ) =>
                 {
-                    0.08_f32
+                    0.14_f32
                 }
                 _ => 0.0,
             };
@@ -1442,10 +1457,10 @@ impl SimulationEngine {
                     );
                     [cx, cy]
                 },
-                expected_value: 0.78
+                expected_value: 0.88
                     + pressure_need * 0.14
                     + s_score.clamp(0.0, 0.9) * 0.10
-                    + ctx.no_adv_against_wall * 0.16
+                    + ctx.no_adv_against_wall * 0.24
                     + concept_screen_ev
                     + role_call_ev
                     - sag_screen_pen
@@ -1531,8 +1546,8 @@ impl SimulationEngine {
                     }
                     - (ctx.adv.clock_urgency - 0.30).max(0.0) * 0.65
             } else {
-                0.80 + clock_patience * 0.12
-                    + ctx.no_adv_against_wall * 0.14
+                0.80 + clock_patience * 0.18
+                    + ctx.no_adv_against_wall * 0.20
                     + recovery_bonus * 0.45
                     - (ctx.adv.clock_urgency - 0.20).max(0.0) * 0.72
             };
@@ -1544,7 +1559,7 @@ impl SimulationEngine {
         let hold_stagnation_cost = if advancing_to_init_zone {
             0.0
         } else {
-            ((hold_elapsed_s - 0.5).max(0.0) * 0.14).min(0.55)
+            ((hold_elapsed_s - 0.9).max(0.0) * 0.14).min(0.55)
         };
         out.push(Affordance {
             kind: IntentKind::Hold,

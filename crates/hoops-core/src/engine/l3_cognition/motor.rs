@@ -535,10 +535,26 @@ impl SimulationEngine {
                         IntentKind::PopOut | IntentKind::Relocate => {
                             let p_burst = self.state.players[usize::from(roster)].burst_energy;
                             let sc_urgent = self.state.shot_clock_ds.is_some_and(|s| s <= 70);
-                            let use_sprint = (dist_to_tgt > 5.0 && p_burst > 30.0) || (sc_urgent && dist_to_tgt > 2.0);
+                            let mut min_mate_d = 99.0_f64;
+                            for m_pos in 0..5 {
+                                let m_slot = team_idx * 5 + m_pos;
+                                if m_slot == slot || !h.belief.actors[m_slot].active {
+                                    continue;
+                                }
+                                let mp = h.belief.actors[m_slot].pos_xy;
+                                let d = libm::hypot(mp[0] - my_xy[0], mp[1] - my_xy[1]);
+                                if d < min_mate_d {
+                                    min_mate_d = d;
+                                }
+                            }
+                            let use_sprint = (dist_to_tgt > 5.0 && p_burst > 30.0)
+                                || (sc_urgent && dist_to_tgt > 2.0);
+                            let clearing_crowd = min_mate_d < 2.50 && dist_to_tgt > 1.20;
                             (
                                 if use_sprint {
                                     SpeedMode::Sprint
+                                } else if clearing_crowd {
+                                    SpeedMode::Closeout
                                 } else if dist_to_tgt > 0.40 {
                                     SpeedMode::Jog
                                 } else {

@@ -280,7 +280,7 @@ pub fn compute_shot_probabilities(
     {
         let prot = 0.55 * (def_interior_attr / 99.0) + 0.45 * (def_block_attr / 99.0);
         let prot_excess = (prot - 0.60).max(0.0);
-        (inp.c_geom - 0.30) * (1.80 * prot_excess)
+        (inp.c_geom - 0.30) * (1.25 * prot_excess)
     } else {
         0.0
     };

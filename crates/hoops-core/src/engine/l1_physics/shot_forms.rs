@@ -12,9 +12,9 @@ const DUNK_CLEARANCE_M: f64 = 0.02;
 fn release_height(shooter: &CompiledPlayerSnapshot, lift: f64, form: ShotForm) -> f64 {
     let upper_finish = match form {
         ShotForm::Dunk => 0.22,
-        ShotForm::Layup => 0.10,
-        ShotForm::Floater => 0.15,
-        ShotForm::Jumper => 0.0,
+        ShotForm::Layup => 0.20,
+        ShotForm::Floater => 0.24,
+        ShotForm::Jumper => 0.12,
     };
     shooter.physical.shot_release_base_z_m() + lift + upper_finish
 }

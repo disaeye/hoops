@@ -92,16 +92,16 @@ impl SimulationEngine {
                 }
             }
         }
-        // 手-球扫掠覆盖离手后的飞行：篮下/油漆区终结（<= 4.5m，与 shot_execution zone <= 1 对齐）在离手首拍即建手轨以判定起跳封盖（ISS-004）；
-        // 外线/中距离跳投在离手瞬间已由 L2 `p_blk_tov` 按物理概率裁决封盖，首拍（elapsed_ticks <= 1）不重复以静态手球体确定性硬截，
+        // 手-球扫掠覆盖离手后的飞行：5.5m 内两分终结/近中投（含 ISS-004 5.0m 判例）在离手首拍建手轨以判定已腾空防守人的起跳封盖；
+        // 三分与 >5.5m 远投在离手瞬间已由 L2 `p_blk_tov` 按物理概率裁决封盖，首拍（elapsed_ticks <= 1）不重复以静态手球体确定性硬截，
         // 且不与第 2 拍起的 InFlight 补防起跳窗口（elapsed_ticks >= 2）重叠。
         let ball_dist_rim_xy = libm::hypot(
             self.state.ball.position_m[0] - rim_xy.0,
             self.state.ball.position_m[1] - rim_xy.1,
         );
-        let skip_jumper_release_hand_sweep =
-            elapsed_ticks <= 1 && (sctx.shot_value == 3 || ball_dist_rim_xy > 4.5);
-        if sctx.deferred_foul_call.is_none() && !skip_jumper_release_hand_sweep {
+        let skip_perimeter_release_hand_sweep =
+            elapsed_ticks <= 1 && (sctx.shot_value == 3 || ball_dist_rim_xy > 5.5);
+        if sctx.deferred_foul_call.is_none() && !skip_perimeter_release_hand_sweep {
             for (p_pos, start_hand) in start_hands.iter_mut().enumerate() {
                 let roster = self.state.team_states[def_idx].active_lineup_slots[p_pos];
                 if roster == ROSTER_IDX_NONE {
@@ -122,7 +122,7 @@ impl SimulationEngine {
                     player.z_m,
                     player.vz_m_s,
                     player.facing_rad,
-                    player.z_m > 0.05 || player.vz_m_s > 0.05,
+                    player.z_m > 0.05 || (elapsed_ticks >= 2 && player.vz_m_s > 0.05),
                 ));
             }
         }

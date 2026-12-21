@@ -711,14 +711,14 @@ impl SimulationEngine {
                         if d_m < min_mate_d {
                             min_mate_d = d_m;
                         }
-                        // 纯物理个人空间/防贴死尺度（<= 1.45m）；球场 Spacing 100% 由 L3 连续空间效用决定
+                        // 纯物理个人空间/防贴死尺度（<= 1.85m）；球场 Spacing 100% 由 L3 连续空间效用决定
                         let screen_pair = is_screen_or_dho[p_pos] && is_screen_or_dho[k];
                         let sep_r = if screen_pair {
                             0.95
                         } else if is_handler {
-                            1.25
+                            1.65
                         } else {
-                            1.45
+                            1.85
                         };
                         let sideline_thresh = (self.geom.half_width_m - 2.6).max(1.5);
                         let baseline_thresh = (self.geom.half_length_m - 2.5).max(3.0);
@@ -780,7 +780,7 @@ impl SimulationEngine {
                     if avoid_mag > 0.05 {
                         let raw_ax = eff_tx + avoid_x;
                         let raw_ay = eff_ty + avoid_y;
-                        let (adj_x, adj_y) = if !is_handler && min_mate_d < 1.15 {
+                        let (adj_x, adj_y) = if !is_handler && min_mate_d < 1.45 {
                             (
                                 px + (raw_ax - px) * 0.35 + avoid_x * 0.85,
                                 py + (raw_ay - py) * 0.35 + avoid_y * 0.85,
@@ -814,7 +814,7 @@ impl SimulationEngine {
                             eff_tx = cx;
                             eff_ty = cy;
                         }
-                        let pen = ((1.45 - min_mate_d) / 0.65).clamp(0.0, 1.0);
+                        let pen = ((1.85 - min_mate_d) / 0.85).clamp(0.0, 1.0);
                         if pen > 0.0 {
                             eff_speed_scale = eff_speed_scale.max(0.60 + 0.25 * pen);
                         }
