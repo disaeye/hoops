@@ -275,8 +275,18 @@ impl SimulationEngine {
         } else {
             0.78_f32
         };
-        let oreb_ev =
-            p_miss * BASE_OREB_RATE * oreb_dist_scale * clock_reset_value(ctx.sc_ds) * 0.55;
+        // 篮下被贴防/护筐人卡死时，投丢后的前场篮板并不是无代价“自抢红利”
+        let contest_reb_damp = if ctx.dist_rim <= 3.2 {
+            ((ctx.corridor.nearest_def_d as f32 - 0.55) / 1.45).clamp(0.25, 1.0)
+        } else {
+            1.0_f32
+        };
+        let oreb_ev = p_miss
+            * BASE_OREB_RATE
+            * oreb_dist_scale
+            * contest_reb_damp
+            * clock_reset_value(ctx.sc_ds)
+            * 0.55;
         let total_epv = eval.epv_pts + oreb_ev + airborne_must_shoot;
 
         out.push(Affordance {

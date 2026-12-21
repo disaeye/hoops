@@ -346,16 +346,24 @@ fn configured_primary_handler_receives_dead_ball_inbound() {
             post_made_last_ft: false,
         });
         engine.state.inbound_pass_start_m = [-14.0, -5.0, 1.45];
+        let exp_p = &engine.state.players[usize::from(expected)];
+        engine.state.inbound_pass_target_m = [exp_p.x_m, exp_p.y_m, 1.25];
         engine.state.ball.last_team_control_side = Some(CommandSide::Away);
 
-        let status = engine.step(&mut sink);
-        assert!(
-            matches!(
-                status,
-                StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-            ),
-            "{status:?}"
-        );
+        let mut status = StepStatus::TickCompleted { tick: 0 };
+        for _ in 0..12 {
+            status = engine.step(&mut sink);
+            assert!(
+                matches!(
+                    status,
+                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
+                ),
+                "{status:?}"
+            );
+            if engine.state.inbound_context.is_none() {
+                break;
+            }
+        }
         let handler = sink.events.iter().find_map(|event| match event.payload {
             GameRecordEventPayload::PossessionEstablished {
                 handler_roster_idx,
@@ -1066,6 +1074,11 @@ fn handler_walks_the_ball_up_after_a_restart_but_pushes_in_transition() {
         let (mut engine, mut sink) = p16_live_scene(spec, (-9.0, 0.0), PlayerActionState::Dribble);
         engine.state.ball_in_frontcourt = false;
         engine.state.transition_window_ds[0] = transition_window;
+        // Defender drops back toward midcourt after a restart rather than starting
+        // 1.0m glued to the handler's chest in the backcourt (where an immediate
+        // live-ball steal interrupts the walk-up probe before it starts).
+        engine.state.players[15].x_m = -4.0;
+        engine.state.players[15].y_m = 0.0;
         // This probe is about the handler's own movement. Teammates sit on the
         // baseline where a pass to them is rejected as unsafe, so an outlet pass
         // cannot replace the walk-up this test measures.

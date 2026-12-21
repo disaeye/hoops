@@ -525,6 +525,21 @@ impl SimulationEngine {
                 } else {
                     w
                 };
+                // Biomechanics: a shooter still in active follow-through right after a rim
+                // bounce (0.1-0.3s) cannot instantly out-jump ready rebounders for their own miss.
+                let w = if from_rim_or_ft
+                    && self.state.scramble_ticks <= 3
+                    && matches!(
+                        p.action_state,
+                        PlayerActionState::ShootJumper
+                            | PlayerActionState::Layup
+                            | PlayerActionState::Dunk
+                    )
+                {
+                    w * 0.45
+                } else {
+                    w
+                };
                 // Physical box-out advantage is already modeled by `boxout_disadv` inside
                 // `compute_rebound_weight` plus defender box-out geometry; do not apply
                 // an artificial unboxed-out offensive rebound suppression multiplier.
