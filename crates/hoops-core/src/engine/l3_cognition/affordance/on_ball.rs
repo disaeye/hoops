@@ -205,7 +205,7 @@ impl SimulationEngine {
 
     fn push_on_ball_shoot(&self, ctx: &OnBallCtx, out: &mut AffordanceSet) {
         // 1. Shoot（单货币物理前向推演）：
-        //    直接复用 L2 resolve::compute_shot_probabilities 计算真实出手耗时（接球即投 ~0.34s vs 干拔 ~0.48s）
+        //    直接复用 L2 resolve::compute_shot_probabilities 计算真实出手耗时（篮下 ~0.40s / 接球即投 ~0.46s / 持球干拔 ~0.54s）
         //    下的期望得分（含命中、加罚、犯规罚球与前场篮板二次进攻续值）。
         //    无任何启发式加减分补丁：三分 3 分 vs 长两分 2 分、空位 vs 干扰、非射手低命中率全部由规则与物理直接定价。
         if ctx.my_in_backcourt || ctx.dist_rim > ctx.max_shoot_range {
@@ -747,8 +747,18 @@ impl SimulationEngine {
                 } else {
                     0.78_f32
                 };
+                let t_contest_reb_damp = if t_dist_rim <= 3.2 {
+                    ((target_nearest_def as f32 - 0.55) / 1.45).clamp(0.25, 1.0)
+                } else {
+                    1.0_f32
+                };
                 t_eval.epv_pts
-                    + p_miss * BASE_OREB_RATE * t_oreb_scale * clock_reset_value(sc_after_ds) * 0.55
+                    + p_miss
+                        * BASE_OREB_RATE
+                        * t_oreb_scale
+                        * t_contest_reb_damp
+                        * clock_reset_value(sc_after_ds)
+                        * 0.55
             };
 
             // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（严格守恒 <= BASE_POSS_EPV）

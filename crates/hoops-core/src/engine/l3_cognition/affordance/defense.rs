@@ -774,7 +774,7 @@ impl SimulationEngine {
         let my_off_belief = &belief.actors[ctx.my_off_slot];
 
         // 4. 无球防守“阅读进攻”闭环：每名无球防守人均基于自身 WorldBelief 中的对位速度与防守球商
-        //    前瞻预判对位人的跑位/外弹/底角拉空趋势（高球商/清晰视野预判 ~0.28s，低球商/视野过期退化为 ~0.10s），
+        //    前瞻预判对位人的跑位/外弹/底角拉空趋势（高球商/清晰视野最高预判 0.30s，低球商 0.10s，视野过期 staleness_ticks>=4 时退化为 0.0s），
         //    避免无掩护状态下因只追历史坐标而无端失位。
         let def_snap_ob = &self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15];
         let def_read_iq = (0.55 * f64::from(def_snap_ob.attributes[AttrIdx::HelpDefenseIq])
@@ -847,16 +847,17 @@ impl SimulationEngine {
             let paint_guard_x = ctx.rim_xy.0 - ctx.attack_dir * 2.65;
             let paint_guard_y =
                 (ctx.handler_xy[1] * 0.35 + ctx.my_off_xy[1] * 0.18).clamp(-2.4, 2.4);
-            let matchup_ahead_in_range =
-                to_rim_len <= self.geom.three_arc_radius_m + 1.2 && to_rim_len < handler_dist_rim_ob;
             let protect_pull = if ctx.shell.role == ShellRole::LowMan {
                 // 转换护筐仍须尊重已提前落位三分线内的射手：
-                // 拖尾/非射手 -> 优先保护篮筐；已先期落位三分线的射手 -> 按射手引力收紧外线对位，避免第一脚传球白送底角空位三分。
-                let shooter_home_scale = if matchup_ahead_in_range {
-                    (1.0 - f64::from(ctx.shooter_gravity) * 0.72).clamp(0.22, 1.0)
-                } else {
-                    1.0
-                };
+                // 拖尾/非射手 -> 优先保护篮筐；球已推进至前场附近且射手已先期落位三分线 -> 平滑按射手引力收紧外线对位，避免阶跃跳变或后场推进误放空篮下。
+                let ahead_range_ramp =
+                    ((self.geom.three_arc_radius_m + 1.8 - to_rim_len) / 1.8).clamp(0.0, 1.0);
+                let ahead_of_ball_ramp = ((handler_dist_rim_ob - to_rim_len) / 1.5).clamp(0.0, 1.0);
+                let ball_fc_ramp = ((14.5 - handler_dist_rim_ob) / 3.0).clamp(0.0, 1.0);
+                let shooter_home_factor = ahead_range_ramp * ahead_of_ball_ramp * ball_fc_ramp;
+                let shooter_home_target =
+                    (1.0 - f64::from(ctx.shooter_gravity) * 0.72).clamp(0.22, 1.0);
+                let shooter_home_scale = 1.0 + (shooter_home_target - 1.0) * shooter_home_factor;
                 0.76 * trans_ramp * shooter_home_scale
             } else {
                 ((to_rim_len - handler_dist_rim_ob - 1.5) / 4.5).clamp(0.0, 0.80) * trans_ramp
@@ -907,20 +908,20 @@ impl SimulationEngine {
                 let weak_leash = (3.40 - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.55, 3.40);
                 base_leash + (weak_leash - base_leash) * far_ramp
             };
-            let dx_off = raw_sx - ctx.my_off_xy[0];
-            let dy_off = raw_sy - ctx.my_off_xy[1];
+            let dx_off = raw_sx - off_lead_x;
+            let dy_off = raw_sy - off_lead_y;
             let d_off = libm::hypot(dx_off, dy_off);
             if d_off > max_help_leash {
                 let scale = max_help_leash / d_off;
-                let clamped_x = ctx.my_off_xy[0] + dx_off * scale;
-                let clamped_y = ctx.my_off_xy[1] + dy_off * scale;
+                let clamped_x = off_lead_x + dx_off * scale;
+                let clamped_y = off_lead_y + dy_off * scale;
                 raw_sx = raw_sx * (1.0 - halfcourt_blend) + clamped_x * halfcourt_blend;
                 raw_sy = raw_sy * (1.0 - halfcourt_blend) + clamped_y * halfcourt_blend;
             }
         }
         // 回场规则约束（NBA Rule 10 Sec IX）：球权已进入前场后，进攻方不可合法回传后场；
         // 若对位人（或视野外过期信念）滞留对方后场，防守人固守己方前场护筐/钉子位，绝不反向奔回对方后场追防无威胁点
-        if self.state.ball_in_frontcourt && ctx.my_off_xy[0] * ctx.attack_dir < 0.5 {
+        if self.state.ball_in_frontcourt && off_lead_x * ctx.attack_dir < 0.5 {
             raw_sx = ctx.rim_xy.0 - ctx.attack_dir * 3.80;
             raw_sy = (ctx.handler_xy[1] * 0.25).clamp(-2.2, 2.2);
         }
@@ -928,13 +929,13 @@ impl SimulationEngine {
         let off_b_cut = &belief.actors[ctx.my_off_slot];
         if off_b_cut.active {
             let cut_v_rim = off_b_cut.vel_xy[0] * ux + off_b_cut.vel_xy[1] * uy;
-            let d_me_to_off = libm::hypot(
-                ctx.my_off_xy[0] - ctx.my_xy[0],
-                ctx.my_off_xy[1] - ctx.my_xy[1],
-            );
+            let d_me_to_off = libm::hypot(off_lead_x - ctx.my_xy[0], off_lead_y - ctx.my_xy[1]);
             if cut_v_rim > 1.8 && d_me_to_off < 2.4 && to_rim_len > 2.0 {
-                let bump_x = ctx.my_off_xy[0] + off_b_cut.vel_xy[0] * 0.16;
-                let bump_y = ctx.my_off_xy[1] + off_b_cut.vel_xy[1] * 0.16;
+                let extra_lead = (0.16 - off_t_lead).max(0.0);
+                let (bump_x, bump_y) = ctx.nav_bounds.clamp(
+                    off_lead_x + off_b_cut.vel_xy[0] * extra_lead,
+                    off_lead_y + off_b_cut.vel_xy[1] * extra_lead,
+                );
                 raw_sx = raw_sx * 0.35 + bump_x * 0.65;
                 raw_sy = raw_sy * 0.35 + bump_y * 0.65;
             }

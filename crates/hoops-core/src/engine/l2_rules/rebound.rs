@@ -525,10 +525,12 @@ impl SimulationEngine {
                 } else {
                     w
                 };
-                // Biomechanics: a shooter still in active follow-through right after a rim
-                // bounce (0.1-0.3s) cannot instantly out-jump ready rebounders for their own miss.
+                // Biomechanics: the shooter still in active follow-through right after a rim
+                // bounce (first ~0.3-0.5s scramble window) cannot instantly out-jump ready rebounders.
+                let is_last_shooter = is_off && self.state.ball.last_touched_by_slot == Some(slot);
                 let w = if from_rim_or_ft
-                    && self.state.scramble_ticks <= 3
+                    && is_last_shooter
+                    && self.state.scramble_ticks <= 5
                     && matches!(
                         p.action_state,
                         PlayerActionState::ShootJumper

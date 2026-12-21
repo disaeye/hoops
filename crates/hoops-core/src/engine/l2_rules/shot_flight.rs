@@ -68,8 +68,12 @@ impl SimulationEngine {
         let mut start_hands: [Option<ShotHandStart>; 5] = [None; 5];
         if elapsed_ticks >= 2 && sctx.deferred_foul_call.is_none() {
             let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
+            // 防守阅读球飞行轨迹：仅在球仍上升且未碰筐/未碰板时发起新的飞行中起跳封盖；
+            // 已下落或已碰板/碰筐的投篮不再由地面球员盲目起跳送干扰球违例（已提前起跳的晚到干扰仍由 L2 物理裁决）。
             if libm::hypot(ball_xy.0 - rim_xy.0, ball_xy.1 - rim_xy.1) <= 2.6
-                && self.state.ball.velocity_m_s[2] >= -1.0
+                && !sctx.rim_touched
+                && sctx.backboard_contact == BackboardContact::None
+                && self.state.ball.velocity_m_s[2] > 0.0
             {
                 for roster in self.state.team_states[def_idx].active_lineup_slots {
                     if roster == ROSTER_IDX_NONE {
