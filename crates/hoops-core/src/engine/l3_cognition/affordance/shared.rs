@@ -7,7 +7,6 @@ use crate::engine::l2_rules::shot_execution::shot_contest_3d;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::defensive_shell::ShellAssignment;
 use crate::engine::l3_cognition::harness::PublicCue;
-use crate::engine::l4_coach::coach_intent::OffensiveRole;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use crate::physics::{CourtGeometry, PlayableBounds};
 use crate::resolve::{
@@ -17,6 +16,25 @@ use crate::resolve::{
 use crate::tunables::EngineTunables;
 use crate::{TakeoffKinematicsSnapshot, WorldBelief};
 use hoops_spec::AttrIdx;
+
+/// 联盟基准半场回合期望得分（单位：分，用于 OREB 重置与回合延续的唯一客观货币锚点）。
+pub(super) const BASE_POSS_EPV: f32 = 1.16;
+
+/// 基准前场篮板率（用于将投篮未进的二次进攻机会折算为期望得分，单位：概率）。
+pub(super) const BASE_OREB_RATE: f32 = 0.25;
+
+/// 剩余进攻时间下继续回合（重置进攻）的物理可行期望价值（单位：分，0-alloc）。
+/// 时间充裕（>=11s）时约等于 BASE_POSS_EPV；随时间逼近 0 平滑归零，自然过滤超时不可行动作。
+#[inline]
+pub(super) fn clock_reset_value(sc_ds: u16) -> f32 {
+    if sc_ds <= 12 {
+        0.0
+    } else if sc_ds >= 110 {
+        BASE_POSS_EPV
+    } else {
+        BASE_POSS_EPV * ((f32::from(sc_ds) - 12.0) / 98.0)
+    }
+}
 
 /// 根据接球人速度、切向篮筐分量与公开协同手势，计算物理拦截提前量系数（0-alloc、确定性）。
 /// - 静止定点射手（speed < 1.0 m/s）：返回 `0.0`（零过冲，直入投篮口袋）。
@@ -59,10 +77,6 @@ pub(super) struct RimCorridorScan {
     pub nearest_def_slot: u8,
     pub nearest_def_xy: [f64; 2],
     pub nearest_def_vel: [f64; 2],
-    pub nearest_front_def_d: f64,
-    pub shoot_corridor_protectors: u8,
-    pub paint_rim_protectors: u8,
-    pub corridor_contest: f32,
     pub close_def_count: u8,
 }
 
@@ -82,13 +96,10 @@ pub(super) struct OnBallCtx {
     pub bc_urgency: f32,
     pub sc_ds: u16,
     pub max_shoot_range: f64,
-    pub is_three: bool,
     pub adv: AdvantageState,
-    pub urgency: f32,
     pub no_adv_against_wall: f32,
     pub corridor: RimCorridorScan,
     pub three_attr: f32,
-    pub fin_attr: f32,
     pub speed_attr: f32,
     pub handle_attr: f32,
     pub pass_attr: f32,
@@ -97,13 +108,10 @@ pub(super) struct OnBallCtx {
     pub ft_pct: f32,
     pub height_cm: f32,
     pub pass_age: u32,
-    pub def_closing_v: f64,
     pub closeout_blowby: f32,
     pub is_gathered: bool,
     pub nearby_screener_xy: Option<[f64; 2]>,
     pub approaching_screener: bool,
-    pub my_role: OffensiveRole,
-    pub zone_weights: [f32; 5],
 }
 
 /// 无球进攻空间势场评估摘要（0-alloc, `Copy`）。
@@ -181,10 +189,6 @@ pub(super) fn scan_rim_corridor(
     let mut nearest_def_slot = 0xFF_u8;
     let mut nearest_def_xy = [rim_xy.0, rim_xy.1];
     let mut nearest_def_vel = [0.0_f64, 0.0_f64];
-    let mut nearest_front_def_d = 99.0_f64;
-    let mut shoot_corridor_protectors = 0u8;
-    let mut paint_rim_protectors = 0u8;
-    let mut corridor_contest = 0.0_f32;
     let mut close_def_count = 0u8;
     for (d_pos, &reach_bonus) in def_reach_bonus_m.iter().enumerate() {
         let d_slot = def_idx * 5 + d_pos;
@@ -195,8 +199,6 @@ pub(super) fn scan_rim_corridor(
         let dx = ds.pos_xy[0] - my_xy[0];
         let dy = ds.pos_xy[1] - my_xy[1];
         let d = libm::hypot(dx, dy);
-        let proj = dx * rim_ux + dy * rim_uy;
-        let perp = libm::fabs(dx * rim_uy - dy * rim_ux);
         if d < nearest_def_d {
             nearest_def_d = d;
             nearest_def_slot = d_slot as u8;
@@ -204,30 +206,8 @@ pub(super) fn scan_rim_corridor(
             nearest_def_vel = ds.vel_xy;
         }
         // 前向有效干扰距离：落后在持球人身后的追防者不产生正面护框压迫
-        let front_eff_d = if proj >= -0.15 { d } else { d + 0.95 };
-        if front_eff_d < nearest_front_def_d {
-            nearest_front_def_d = front_eff_d;
-        }
         if d < 1.85 + reach_bonus * 0.65 {
             close_def_count += 1;
-        }
-        let d_rim = libm::hypot(ds.pos_xy[0] - rim_xy.0, ds.pos_xy[1] - rim_xy.1);
-        // 1) 即时篮下出手护框走廊：纳入防守人真实臂展与肩宽带来的横向压迫扩展
-        let corridor_half_w = (if dist_rim < 2.6 { 1.30 } else { 1.55 }) + reach_bonus;
-        let in_rim_corridor =
-            d_rim < 2.8 && proj > 0.05 && proj < dist_rim + 0.55 && perp < corridor_half_w;
-        let tight_front_contest = dist_rim < 2.6 && d < 1.30 && proj > -0.05 && perp < 1.00;
-        if in_rim_corridor || tight_front_contest {
-            shoot_corridor_protectors += 1;
-            let prox_c = ((2.20 - d.min(d_rim)) / 1.60).clamp(0.25, 1.0) as f32;
-            let lat_c = ((corridor_half_w - perp) / corridor_half_w).clamp(0.25, 1.0) as f32;
-            corridor_contest = corridor_contest.max(prox_c * (0.55 + 0.45 * lat_c));
-        }
-        // 2) 外线突破油漆区护框威慑：已在篮下护框圈（d_rim < 2.8m）或能在突破到达前协防拦截篮筐
-        let reachable_rim_help =
-            d_rim < 2.8 || (d_rim < 4.2 && proj > -0.2 && (d_rim / 6.5) < (dist_rim / 7.2));
-        if reachable_rim_help {
-            paint_rim_protectors += 1;
         }
     }
 
@@ -238,10 +218,6 @@ pub(super) fn scan_rim_corridor(
         nearest_def_slot,
         nearest_def_xy,
         nearest_def_vel,
-        nearest_front_def_d,
-        shoot_corridor_protectors,
-        paint_rim_protectors,
-        corridor_contest,
         close_def_count,
     }
 }
@@ -433,8 +409,23 @@ pub(super) fn eval_belief_shot_epv(
         let dx0 = ox - ds.pos_xy[0];
         let dy0 = oy - ds.pos_xy[1];
         let d0 = libm::hypot(dx0, dy0);
-        let pred_x = ds.pos_xy[0] + ds.vel_xy[0] * horizon * 0.65;
-        let pred_y = ds.pos_xy[1] + ds.vel_xy[1] * horizon * 0.65;
+        // 真实防守闭合推演：扣除人类反应延迟(0.22s)后，防守人按自身速度/横移主动向出手点闭合，
+        // 避免静止防守人在突破/干拔前推窗口(>0.35s)内被误判为“冻结木桩”。
+        let def_spd = (f64::from(d_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 1.4
+            + (f64::from(d_snap.attributes[AttrIdx::LateralAgility]) / 99.0) * 0.8
+            + 3.0;
+        let dt_react_close = (horizon - 0.22).max(0.0);
+        let mom_x = ds.pos_xy[0] + ds.vel_xy[0] * horizon.min(0.22) * 0.65;
+        let mom_y = ds.pos_xy[1] + ds.vel_xy[1] * horizon.min(0.22) * 0.65;
+        let mdx = ox - mom_x;
+        let mdy = oy - mom_y;
+        let md = libm::hypot(mdx, mdy);
+        let close_step = (def_spd * dt_react_close).min((md - 0.42).max(0.0));
+        let (pred_x, pred_y) = if md > 1.0e-4 && close_step > 0.0 {
+            (mom_x + (mdx / md) * close_step, mom_y + (mdy / md) * close_step)
+        } else {
+            (mom_x, mom_y)
+        };
         let pdx = ox - pred_x;
         let pdy = oy - pred_y;
         let d_pred = libm::hypot(pdx, pdy);
@@ -553,9 +544,18 @@ pub(super) fn eval_belief_shot_epv(
     let pts = if is_three { 3.0 } else { 2.0 };
     let ft_pct =
         (0.55 + f64::from(shooter_snap.attributes[AttrIdx::FreeThrow]) / 99.0 * 0.38).clamp(0.55, 0.93);
-    let epv_pts = probs.p_clean_make * pts
-        + probs.p_and1 * (pts + ft_pct)
-        + probs.p_foul_miss * (pts * ft_pct);
+    // L2 飞行阶段封盖折扣（物理对齐）：
+    // resolve::compute_shot_probabilities 仅含出手瞬间 p_blk_tov，未含 shot_flight.rs 在篮下执行的起跳封盖风险。
+    // 实测近筐重度干扰下飞行被帽率随 c_geom 线性上升，将其纳入 L3 单真值源期望得分以避免高估强上。
+    let p_flight_blk = if dist_rim <= 3.2 && c_geom > 0.20 {
+        ((c_geom - 0.20) * 0.28).clamp(0.0, 0.24)
+    } else {
+        0.0
+    };
+    let epv_pts = (1.0 - p_flight_blk)
+        * (probs.p_clean_make * pts
+            + probs.p_and1 * (pts + ft_pct)
+            + probs.p_foul_miss * (pts * ft_pct));
 
     BeliefShotEval {
         p_make_clean: probs.p_make_clean as f32,
