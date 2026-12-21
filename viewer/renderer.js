@@ -647,13 +647,21 @@ export class CourtRenderer {
           }
           const color = st === 4
             ? `rgba(254, 215, 170, ${(0.20 + 0.44 * ratio).toFixed(2)})`
-            : `rgba(251, 146, 60, ${(0.22 + 0.62 * ratio).toFixed(2)})`;
+            : `rgba(251, 146, 60, ${(0.24 + 0.66 * ratio).toFixed(2)})`;
           ctx.strokeStyle = color;
           ctx.lineWidth = Math.max(1.3 * dpr, 3.0 * dpr * ratio * apexBoost);
           ctx.beginPath();
           ctx.moveTo(p0.x, p0.y);
           ctx.lineTo(p1.x, p1.y);
           ctx.stroke();
+          if (st === 3 && ratio > 0.35) {
+            ctx.strokeStyle = `rgba(255, 251, 235, ${(0.18 + 0.50 * ratio).toFixed(2)})`;
+            ctx.lineWidth = Math.max(0.9 * dpr, 1.45 * dpr * ratio);
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+          }
         }
         ctx.restore();
       }
@@ -695,11 +703,13 @@ export class CourtRenderer {
     } else if (ball.state === 2) {
       const [fxPx, fyPx] = toPx(ball.x, ball.y);
       const zClamped = Math.max(0, Math.min(4.5, ball.z));
-      const passRad = Math.max(0.145 * scale, 3.2 * dpr) * (0.86 + Math.min(0.40, zClamped * 0.11));
-      const shOff = zClamped * scale * 0.20;
+      const passLift = Math.max(0, zClamped - 0.8) * scale * 0.16;
+      const passY = fyPx - passLift;
+      const passRad = Math.max(0.145 * scale, 3.2 * dpr) * (0.86 + Math.min(0.42, zClamped * 0.11));
+      const shOff = zClamped * scale * 0.14;
       const shScale = Math.max(0.44, 1 - zClamped * 0.13);
-      playerCircles.push({ x: fxPx, y: fyPx, r: passRad });
-      drawBasketball3D(ctx, fxPx, fyPx, fxPx + shOff * 0.72, fyPx + shOff + 1.4 * dpr, passRad, shScale, false, dpr, ballSpin);
+      playerCircles.push({ x: fxPx, y: passY, r: passRad });
+      drawBasketball3D(ctx, fxPx, passY, fxPx + shOff * 0.55, fyPx + shOff * 0.65 + 1.4 * dpr, passRad, shScale, false, dpr, ballSpin);
     } else {
       const { x: bxPx, y: liftY, groundY: byPx, radius: ballRad, shadowScale: shScale, dribble } = projectBall(ball, toPx, scale, dpr);
       const zPos = Math.max(0, ball.z);

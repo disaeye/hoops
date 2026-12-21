@@ -393,18 +393,28 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
     ctx.restore();
   }
 
-  // 2. Tier 1: Ball-handler subtle warm possession halo ring
+  // 2. Tier 1: Ball-handler soft floor spotlight + crisp dual possession halo
   if (hasBall) {
-    const pulse = reduced ? 1.34 : 1.30 + 0.06 * Math.sin(tick * 0.55 + alpha * 0.55);
+    const pulse = reduced ? 1.34 : 1.30 + 0.055 * Math.sin(tick * 0.55 + alpha * 0.55);
     ctx.save();
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.26)';
-    ctx.lineWidth = 4.6 * dpr;
+    const spotR = drawRad * 2.15;
+    const floorGlow = ctx.createRadialGradient(px, py, drawRad * 0.45, px, py, spotR);
+    floorGlow.addColorStop(0, 'rgba(250, 204, 21, 0.22)');
+    floorGlow.addColorStop(0.6, 'rgba(250, 204, 21, 0.08)');
+    floorGlow.addColorStop(1, 'rgba(250, 204, 21, 0)');
+    ctx.fillStyle = floorGlow;
+    ctx.beginPath();
+    ctx.arc(px, py, spotR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.28)';
+    ctx.lineWidth = 4.4 * dpr;
     ctx.beginPath();
     ctx.arc(px, drawY, drawRad * pulse, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(253, 224, 71, 0.88)';
-    ctx.lineWidth = 1.9 * dpr;
+    ctx.strokeStyle = 'rgba(254, 240, 138, 0.94)';
+    ctx.lineWidth = 1.8 * dpr;
     ctx.beginPath();
     ctx.arc(px, drawY, drawRad * pulse, 0, Math.PI * 2);
     ctx.stroke();
@@ -480,28 +490,51 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
   ctx.translate(px, drawY);
   ctx.rotate(-ang);
 
-  const shoulderFill = isFallen ? '#334155' : (isHome ? '#1E3A8A' : '#7F1D1D');
-  const rimStroke = hasBall ? '#FDE047' : '#F8FAFC';
+  const rimStroke = hasBall ? '#FEF08A' : '#F8FAFC';
 
   // Subtle ball-handler forearm reach toward held/dribbled ball (grounding hand-ball coupling)
   if (hasBall && !isFallen) {
-    ctx.strokeStyle = isHome ? '#1E40AF' : '#991B1B';
+    ctx.strokeStyle = isHome ? '#2563EB' : '#DC2626';
     ctx.lineCap = 'round';
-    ctx.lineWidth = Math.max(2.6 * dpr, drawRad * 0.30);
+    ctx.lineWidth = Math.max(2.4 * dpr, drawRad * 0.28);
     ctx.beginPath();
-    ctx.moveTo(drawRad * 0.18, isAirborne ? 0 : drawRad * 0.62);
-    ctx.lineTo(drawRad * (isAirborne ? 0.88 : 1.02), isAirborne ? 0 : drawRad * 0.54);
+    ctx.moveTo(drawRad * 0.18, isAirborne ? 0 : drawRad * 0.60);
+    ctx.lineTo(drawRad * (isAirborne ? 0.88 : 1.02), isAirborne ? 0 : drawRad * 0.52);
     ctx.stroke();
   }
 
-  // Oriented athletic shoulders (1:1 physical torso depth × shoulder width, action-modulated)
-  if (!isFallen) {
-    ctx.fillStyle = shoulderFill;
+  // Subtle shooting release flare ahead of shooter during jumper / layup / dunk
+  if (!isFallen && (action === 10 || action === 11 || action === 12)) {
+    ctx.strokeStyle = action === 12 ? 'rgba(250, 204, 21, 0.88)' : 'rgba(253, 224, 71, 0.70)';
+    ctx.lineWidth = 2.0 * dpr;
+    ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.ellipse(-shFront * 0.06, 0, shFront, shSide, 0, 0, Math.PI * 2);
+    ctx.arc(0, 0, drawRad * 1.42, -0.52, 0.52);
+    ctx.stroke();
+  }
+
+  // Oriented athletic shoulders (1:1 physical torso depth × shoulder width, crisp contrast over paint)
+  if (!isFallen) {
+    if (typeof ctx.createLinearGradient === 'function') {
+      const shGrad = ctx.createLinearGradient(-shFront, 0, shFront, 0);
+      if (isHome) {
+        shGrad.addColorStop(0, '#172554');
+        shGrad.addColorStop(0.55, '#1D4ED8');
+        shGrad.addColorStop(1, '#3B82F6');
+      } else {
+        shGrad.addColorStop(0, '#450A0A');
+        shGrad.addColorStop(0.55, '#B91C1C');
+        shGrad.addColorStop(1, '#EF4444');
+      }
+      ctx.fillStyle = shGrad;
+    } else {
+      ctx.fillStyle = isHome ? '#1E3A8A' : '#7F1D1D';
+    }
+    ctx.beginPath();
+    ctx.ellipse(-shFront * 0.05, 0, shFront, shSide, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(11, 14, 20, 0.56)';
-    ctx.lineWidth = 1.25 * dpr;
+    ctx.strokeStyle = hasBall ? 'rgba(254, 240, 138, 0.70)' : 'rgba(248, 250, 252, 0.44)';
+    ctx.lineWidth = 1.15 * dpr;
     ctx.stroke();
   }
 
@@ -545,25 +578,30 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
   ctx.arc(0, 0, drawRad, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Crisp Directional Facing Nose / Visor Arc
+  // Crisp Directional Facing Nose / Visor Arc (snug to front shoulder)
   ctx.lineCap = 'round';
-  ctx.strokeStyle = hasBall ? 'rgba(253, 224, 71, 0.96)' : 'rgba(248, 250, 252, 0.88)';
-  ctx.lineWidth = 2.3 * dpr;
+  ctx.strokeStyle = hasBall ? 'rgba(254, 240, 138, 0.98)' : 'rgba(248, 250, 252, 0.90)';
+  ctx.lineWidth = 2.1 * dpr;
   ctx.beginPath();
-  ctx.arc(0, 0, drawRad + 2.2 * dpr, -0.44, 0.44);
+  ctx.arc(0, 0, drawRad + 1.6 * dpr, -0.42, 0.42);
   ctx.stroke();
 
   ctx.restore();
 
-  // 6. Bold readable jersey number
+  // 6. Razor-sharp outlined jersey number
   ctx.save();
-  ctx.font = `800 ${Math.max(8, Math.round(drawRad * 0.90))}px -apple-system, BlinkMacSystemFont, "Inter", sans-serif`;
+  const numPx = Math.max(8, Math.round(drawRad * 0.96));
+  ctx.font = `800 ${numPx}px -apple-system, BlinkMacSystemFont, "Inter", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.46)';
-  ctx.fillText(String(jersey), px + 0.5 * dpr, drawY + 1.0 * dpr);
+  if (typeof ctx.strokeText === 'function') {
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(7, 11, 18, 0.78)';
+    ctx.lineWidth = Math.max(1.8 * dpr, drawRad * 0.24);
+    ctx.strokeText(String(jersey), px, drawY + 0.4 * dpr);
+  }
   ctx.fillStyle = '#FFFFFF';
-  ctx.fillText(String(jersey), px, drawY + 0.35 * dpr);
+  ctx.fillText(String(jersey), px, drawY + 0.4 * dpr);
   ctx.restore();
 }
 
@@ -600,9 +638,13 @@ export function drawPassFlight(ctx, rawTrail, history, passKind, toPx, scale, dp
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
+  let maxZ = 0;
   const pts = trail.map((pt) => {
-    const [x, y] = toPx(pt.x, pt.y);
-    return { x, y, z: pt.z };
+    const [gx, gy] = toPx(pt.x, pt.y);
+    const zClamped = Math.max(0, Math.min(4.5, pt.z || 0));
+    if (zClamped > maxZ) maxZ = zClamped;
+    const lift = Math.max(0, zClamped - 0.8) * scale * 0.16;
+    return { x: gx, y: gy - lift, gx, gy, z: zClamped };
   });
 
   if (passKind === 5) {
@@ -618,14 +660,14 @@ export function drawPassFlight(ctx, rawTrail, history, passKind, toPx, scale, dp
     return;
   }
 
-  // Lob (2): subtle straight ground shadow path so elevated arc reads clearly
-  if (passKind === 2) {
-    ctx.strokeStyle = 'rgba(11, 14, 20, 0.22)';
+  // Elevated pass (lob or high outlet > 1.65m): ground-shadow trace anchors true 2.5D height
+  if (passKind === 2 || maxZ > 1.65) {
+    ctx.strokeStyle = 'rgba(8, 12, 20, 0.24)';
     ctx.lineWidth = 1.6 * dpr;
     ctx.setLineDash([3 * dpr, 4 * dpr]);
     ctx.beginPath();
-    ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.moveTo(pts[0].gx, pts[0].gy);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].gx, pts[i].gy);
     ctx.stroke();
     ctx.setLineDash([]);
   }
@@ -633,16 +675,25 @@ export function drawPassFlight(ctx, rawTrail, history, passKind, toPx, scale, dp
   const dash = passKind === 1
     ? [5 * dpr, 4 * dpr]
     : passKind === 2
-      ? [2.5 * dpr, 4 * dpr]
+      ? [3 * dpr, 4 * dpr]
       : [];
-  const coreWidth = passKind === 3 ? 2.8 : 2.1;
+  const coreWidth = passKind === 3 ? 2.6 : 2.0;
 
   ctx.setLineDash(dash);
   for (let i = 1; i < pts.length; i += 1) {
     const a = pts[i - 1];
     const b = pts[i];
     const ratio = i / (pts.length - 1);
-    ctx.strokeStyle = `rgba(${meta.color}, ${(0.18 + 0.56 * ratio).toFixed(2)})`;
+    // Soft luminous outer ribbon
+    ctx.strokeStyle = `rgba(${meta.accent}, ${(0.08 + 0.20 * ratio).toFixed(2)})`;
+    ctx.lineWidth = Math.max(2.2 * dpr, (coreWidth + 2.4) * dpr * (0.4 + 0.6 * ratio));
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+
+    // Crisp pass core
+    ctx.strokeStyle = `rgba(${meta.color}, ${(0.22 + 0.62 * ratio).toFixed(2)})`;
     ctx.lineWidth = Math.max(1.1 * dpr, coreWidth * dpr * (0.4 + 0.6 * ratio));
     ctx.beginPath();
     ctx.moveTo(a.x, a.y);
