@@ -773,17 +773,35 @@ impl SimulationEngine {
         let coach = &self.coach_intents[ctx.def_idx];
         let my_off_belief = &belief.actors[ctx.my_off_slot];
 
-        // 4. 无球防守逻辑：贴防/锁射手 vs 面对突破的三选一真实博弈（HelpRim vs StuntRecover vs DenyPass/StayHome）
-        let to_rim_x = ctx.rim_xy.0 - ctx.my_off_xy[0];
-        let to_rim_y = ctx.rim_xy.1 - ctx.my_off_xy[1];
+        // 4. 无球防守“阅读进攻”闭环：每名无球防守人均基于自身 WorldBelief 中的对位速度与防守球商
+        //    前瞻预判对位人的跑位/外弹/底角拉空趋势（高球商/清晰视野预判 ~0.28s，低球商/视野过期退化为 ~0.10s），
+        //    避免无掩护状态下因只追历史坐标而无端失位。
+        let def_snap_ob = &self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15];
+        let def_read_iq = (0.55 * f64::from(def_snap_ob.attributes[AttrIdx::HelpDefenseIq])
+            + 0.45 * f64::from(def_snap_ob.attributes[AttrIdx::PerimeterDefense]))
+            / 99.0;
+        let off_fresh = (1.0 - f64::from(my_off_belief.staleness_ticks) * 0.25).clamp(0.0, 1.0);
+        let off_spd = libm::hypot(my_off_belief.vel_xy[0], my_off_belief.vel_xy[1]);
+        let off_t_lead = if my_off_belief.active && off_spd > 0.6 {
+            (0.10 + 0.20 * def_read_iq.clamp(0.0, 1.0)) * off_fresh
+        } else {
+            0.0
+        };
+        let (off_lead_x, off_lead_y) = ctx.nav_bounds.clamp(
+            ctx.my_off_xy[0] + my_off_belief.vel_xy[0] * off_t_lead,
+            ctx.my_off_xy[1] + my_off_belief.vel_xy[1] * off_t_lead,
+        );
+
+        let to_rim_x = ctx.rim_xy.0 - off_lead_x;
+        let to_rim_y = ctx.rim_xy.1 - off_lead_y;
         let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
         let ux = to_rim_x / to_rim_len;
         let uy = to_rim_y / to_rim_len;
 
         // 基础无球站位：由传球飞行时间 × 防守扑防可达距离反推强侧一传位三分射手最大安全间距，避免 1.89–2.45m 放空
         let dist_off_to_ball = libm::hypot(
-            ctx.my_off_xy[0] - ctx.handler_xy[0],
-            ctx.my_off_xy[1] - ctx.handler_xy[1],
+            off_lead_x - ctx.handler_xy[0],
+            off_lead_y - ctx.handler_xy[1],
         );
         let pass_flight_t = (dist_off_to_ball / 15.5).clamp(0.15, 0.65);
         let closeout_reach = pass_flight_t * 4.2;
@@ -806,13 +824,13 @@ impl SimulationEngine {
             .clamp(0.88, 3.15)
             .min(to_rim_len * 0.74);
         // 微微向球-筐方向偏置（帮助视野兼顾人与球）
-        let to_ball_x = ctx.handler_xy[0] - ctx.my_off_xy[0];
-        let to_ball_y = ctx.handler_xy[1] - ctx.my_off_xy[1];
+        let to_ball_x = ctx.handler_xy[0] - off_lead_x;
+        let to_ball_y = ctx.handler_xy[1] - off_lead_y;
         let to_ball_len = libm::hypot(to_ball_x, to_ball_y).max(0.2);
         let own_paint_ds = self.state.players[usize::from(ctx.roster)].paint_timer_ds;
         let (mut raw_sx, mut raw_sy) = (
-            ctx.my_off_xy[0] + ux * off_gap * 0.78 + (to_ball_x / to_ball_len) * off_gap * 0.22,
-            ctx.my_off_xy[1] + uy * off_gap * 0.78 + (to_ball_y / to_ball_len) * off_gap * 0.22,
+            off_lead_x + ux * off_gap * 0.78 + (to_ball_x / to_ball_len) * off_gap * 0.22,
+            off_lead_y + uy * off_gap * 0.78 + (to_ball_y / to_ball_len) * off_gap * 0.22,
         );
         // 转换护筐原则（Protect Basket）：球尚在推进转换阶段且己方对位人远远拖在球后时，
         // 已退防到前场的无球防守人优先保护禁区与球-筐走廊，绝不离开篮下跑去中场盯防拖尾非威胁点
@@ -829,8 +847,17 @@ impl SimulationEngine {
             let paint_guard_x = ctx.rim_xy.0 - ctx.attack_dir * 2.65;
             let paint_guard_y =
                 (ctx.handler_xy[1] * 0.35 + ctx.my_off_xy[1] * 0.18).clamp(-2.4, 2.4);
+            let matchup_ahead_in_range =
+                to_rim_len <= self.geom.three_arc_radius_m + 1.2 && to_rim_len < handler_dist_rim_ob;
             let protect_pull = if ctx.shell.role == ShellRole::LowMan {
-                0.76 * trans_ramp
+                // 转换护筐仍须尊重已提前落位三分线内的射手：
+                // 拖尾/非射手 -> 优先保护篮筐；已先期落位三分线的射手 -> 按射手引力收紧外线对位，避免第一脚传球白送底角空位三分。
+                let shooter_home_scale = if matchup_ahead_in_range {
+                    (1.0 - f64::from(ctx.shooter_gravity) * 0.72).clamp(0.22, 1.0)
+                } else {
+                    1.0
+                };
+                0.76 * trans_ramp * shooter_home_scale
             } else {
                 ((to_rim_len - handler_dist_rim_ob - 1.5) / 4.5).clamp(0.0, 0.80) * trans_ramp
             };
