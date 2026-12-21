@@ -852,8 +852,7 @@ impl SimulationEngine {
             let ball_far = ((dist_off_to_ball - 3.6) / 4.2).clamp(0.22, 1.0);
             let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.48).clamp(0.38, 0.88);
             let drive_mult = if ctx.handler_is_driving { 0.76 } else { 0.50 };
-            let frontcourt_ramp =
-                ((ctx.my_off_xy[0] * ctx.attack_dir - 1.0) / 1.5).clamp(0.0, 1.0);
+            let frontcourt_ramp = ((ctx.my_off_xy[0] * ctx.attack_dir - 1.0) / 1.5).clamp(0.0, 1.0);
             let sink_pull = (ball_far * grav_relax * drive_mult).clamp(0.18, 0.66)
                 * halfcourt_blend
                 * frontcourt_ramp;
@@ -1220,14 +1219,44 @@ impl SimulationEngine {
             }
             ShellRole::OnBall => false,
         };
+        let my_off_actor = &self.player_harnesses[ctx.slot].belief.actors[ctx.my_off_slot];
+        let screener_set_ramp = if guarding_called_screener
+            && my_off_actor.active
+            && my_off_actor.action_cue == PlayerActionState::SetScreen as u8
+        {
+            (1.0 - f32::from(my_off_actor.staleness_ticks) * 0.25).clamp(0.0, 1.0)
+        } else {
+            0.0_f32
+        };
         if allow_help_rim {
+            // 真实挡拆 Drop 沉退站位（C⁰ 连续、180° 对称）：
+            // 对位掩护大个时按持球人距筐距离、Drop 偏置与掩护人顺下距筐进度平滑构建 [1.65m, 3.65m] Drop 口袋，
+            // 兼顾干扰急停中投/抛投与保护顺下扣篮；持球人深入或掩护人顺下逼近篮筐时连续回缩至 1.65m 护筐位。
+            let my_off_dist_rim = libm::hypot(
+                ctx.rim_xy.0 - ctx.my_off_xy[0],
+                ctx.rim_xy.1 - ctx.my_off_xy[1],
+            );
+            let roll_retract_ramp = if ctx.my_off_slip_or_roll {
+                ((my_off_dist_rim - 3.0) / 2.2).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let drop_blend = if guarding_called_screener {
+                let perim_ramp = ((metrics.handler_dist_rim - 4.2) / 3.5).clamp(0.0, 1.0);
+                let drop_scale = ((f64::from(coach.pnr_drop_bias) - 0.25) / 0.45).clamp(0.0, 1.0);
+                perim_ramp * drop_scale * roll_retract_ramp
+            } else {
+                0.0
+            };
+            let drop_pocket_depth = 1.65 + drop_blend * 2.00;
+            let drop_y_scale = 0.35 + 0.13 * drop_blend;
             let (hrx, hry) = ctx.nav_bounds.clamp(
-                ctx.rim_xy.0 - ctx.attack_dir * 1.65,
-                (ctx.handler_xy[1] * 0.35).clamp(-2.2, 2.2),
+                ctx.rim_xy.0 - ctx.attack_dir * drop_pocket_depth,
+                (ctx.handler_xy[1] * drop_y_scale).clamp(-2.4, 2.4),
             );
             let help_rim_xy = [hrx, hry];
             let pnr_drop_awareness = if guarding_called_screener {
-                0.08 + coach.pnr_drop_bias * 0.14
+                0.14 + coach.pnr_drop_bias * 0.24
             } else {
                 0.0
             };
@@ -1280,7 +1309,8 @@ impl SimulationEngine {
                     metrics.leave_shooter_cost * 0.55
                 }
             } else {
-                metrics.leave_shooter_cost
+                // 对位掩护人正在定桩设障而非底角等球投三分，执行 Drop 沉退时的外线放空边际代价随可见度连续折扣
+                metrics.leave_shooter_cost * (1.0 - 0.55 * screener_set_ramp)
             };
             out.push(Affordance {
                 kind: IntentKind::HelpRim,
@@ -1334,6 +1364,21 @@ impl SimulationEngine {
                         + ctx.shell.nail_xy[1] * 0.35
                         + ctx.handler_xy[1] * 0.20,
                 )
+            } else if guarding_called_screener {
+                // 挡拆高延误/夹击（High Show / Blitz）：随 pnr_blitz_bias 平滑前顶至掩护上沿（持球人近筐侧 1.05m），
+                // 真正延误持球人出球并迫使短顺下，而非滞留在掩护人身后
+                let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
+                let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
+                let h_to_rim_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
+                let hedge_x = ctx.handler_xy[0] + (h_to_rim_x / h_to_rim_len) * 1.05;
+                let hedge_y = ctx.handler_xy[1] + (h_to_rim_y / h_to_rim_len) * 1.05;
+                let soft_x = ctx.my_off_xy[0] * 0.55 + ctx.handler_xy[0] * 0.45;
+                let soft_y = ctx.my_off_xy[1] * 0.55 + ctx.handler_xy[1] * 0.45;
+                let blitz_ramp = ((f64::from(coach.pnr_blitz_bias) - 0.30) / 0.40).clamp(0.0, 1.0);
+                ctx.nav_bounds.clamp(
+                    soft_x * (1.0 - blitz_ramp) + hedge_x * blitz_ramp,
+                    soft_y * (1.0 - blitz_ramp) + hedge_y * blitz_ramp,
+                )
             } else {
                 ctx.nav_bounds.clamp(
                     ctx.my_off_xy[0] * 0.55 + ctx.handler_xy[0] * 0.45,
@@ -1342,7 +1387,7 @@ impl SimulationEngine {
             };
             let stunt_xy = [stx, sty];
             let pnr_hedge_awareness = if guarding_called_screener {
-                0.10 + coach.pnr_blitz_bias * 0.14
+                0.14 + coach.pnr_blitz_bias * 0.28
             } else if ctx.any_roller_visible {
                 0.06_f32
             } else {
@@ -1352,6 +1397,8 @@ impl SimulationEngine {
                 + metrics.threat_intensity * 0.34
                 + metrics.help_iq * 0.14
                 + pnr_hedge_awareness;
+            let stunt_leave_cost =
+                metrics.leave_shooter_cost * (0.42 - 0.16 * screener_set_ramp);
             out.push(Affordance {
                 kind: IntentKind::StuntRecover,
                 target_slot: ctx.my_off_slot as u8,
@@ -1359,7 +1406,7 @@ impl SimulationEngine {
                 expected_value: stunt_benefit,
                 spacing_value: 0.12,
                 coach_alignment: coach.help_aggressiveness * 0.16,
-                risk_cost: metrics.leave_shooter_cost * 0.42,
+                risk_cost: stunt_leave_cost,
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
