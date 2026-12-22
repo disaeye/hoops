@@ -609,8 +609,11 @@ impl SimulationEngine {
             lead_off_y + uy * guard_gap + shade_y,
         );
         let guard_xy = [gx, gy];
-        // 先检测持球人身边是否有进攻掩护者（仅通过 WorldBelief 可见姿态与位置）
+        // 先检测持球人身边是否有真实掩护者（仅通过 WorldBelief 可见姿态、呼叫信号与阻挡几何）
         let mut screen_xy_opt: Option<(u8, [f64; 2])> = None;
+        let to_h_x = ctx.my_off_xy[0] - ctx.my_xy[0];
+        let to_h_y = ctx.my_off_xy[1] - ctx.my_xy[1];
+        let d_me_to_h = libm::hypot(to_h_x, to_h_y);
         for o_pos in 0..5 {
             let o_slot = ctx.off_idx * 5 + o_pos;
             if o_slot == ctx.my_off_slot || !belief.actors[o_slot].active {
@@ -623,22 +626,26 @@ impl SimulationEngine {
             );
             let d_to_me = libm::hypot(os.pos_xy[0] - ctx.my_xy[0], os.pos_xy[1] - ctx.my_xy[1]);
             let o_spd = libm::hypot(os.vel_xy[0], os.vel_xy[1]);
-            let closing_to_h = if d_to_h > 0.2 {
-                ((ctx.my_off_xy[0] - os.pos_xy[0]) * os.vel_xy[0]
-                    + (ctx.my_off_xy[1] - os.pos_xy[1]) * os.vel_xy[1])
-                    / d_to_h
-            } else {
-                0.0
-            };
-            // Screen Call 提前预警：掩护人向持球人高速靠近时提前 0.5–0.8s 识别
-            let called_screener_approaching = (ctx.handler_calling_screen
+            // 1. 显式掩护姿态（SetScreen）且确实位于持球人/主防人近区（避免远端无球掩护误触发持球绕掩护）
+            let active_set_screen =
+                os.action_cue == PlayerActionState::SetScreen as u8 && d_to_h < 3.6 && d_to_me < 4.2;
+            // 2. 持球人显式呼叫该队友上来掩护（CallScreen），仅在掩护人逼近近身区间时启动绕掩护准备
+            let called_screener_approaching = ctx.handler_calling_screen
                 && ctx.handler_screen_target == o_slot as u8
-                && d_to_h < 4.4)
-                || (!handler_gathered && d_to_h < 3.0 && closing_to_h > 1.35 && d_to_me < 2.6);
-            let setting_screen = os.action_cue == PlayerActionState::SetScreen as u8
-                || (d_to_h < 2.1 && d_to_me < 1.35 && o_spd < 2.2)
-                || called_screener_approaching;
-            if d_to_h < 4.4 && setting_screen {
+                && d_to_h < 2.3
+                && d_to_me < 2.8;
+            // 3. 非呼叫式临时身体挡人（brush screen）：仅当静止站定的进攻队友物理上位于主防人与持球人连线之间
+            let planted_in_path =
+                if d_to_h < 1.8 && d_to_me < 1.35 && o_spd < 1.0 && d_me_to_h > 0.3 {
+                    let rel_x = os.pos_xy[0] - ctx.my_xy[0];
+                    let rel_y = os.pos_xy[1] - ctx.my_xy[1];
+                    let proj = (rel_x * to_h_x + rel_y * to_h_y) / d_me_to_h;
+                    let perp = libm::fabs(rel_x * to_h_y - rel_y * to_h_x) / d_me_to_h;
+                    proj > 0.10 && proj < d_me_to_h + 0.25 && perp < 0.72
+                } else {
+                    false
+                };
+            if active_set_screen || called_screener_approaching || planted_in_path {
                 screen_xy_opt = Some((o_slot as u8, os.pos_xy));
                 break;
             }

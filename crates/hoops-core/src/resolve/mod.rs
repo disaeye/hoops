@@ -610,16 +610,16 @@ pub fn compute_live_onball_steal_and_foul_prob(
         (0.55 + 0.85 * def_steal + 0.35 * def_perim - 0.65 * handle - 0.25 * strength)
             .clamp(0.20, 1.60);
     let attempt_rate = tunables.resolution.steal_hazard_base
-        * 0.75
+        * 0.68
         * prox
         * (0.65 + 0.70 * gamble)
         * caution_scale
         * exposure;
 
-    let p_steal = (attempt_rate * skill_ratio).clamp(0.0, 0.05);
+    let p_steal = (attempt_rate * skill_ratio).clamp(0.0, 0.045);
     let foul_ratio = (0.35 + 0.50 * gamble + 0.40 * handle - 0.35 * def_perim - 0.25 * def_steal)
         .clamp(0.15, 1.10);
-    let p_foul = (attempt_rate * 0.42 * foul_ratio).clamp(0.0, 0.025);
+    let p_foul = (attempt_rate * 0.50 * foul_ratio).clamp(0.0, 0.025);
     (p_steal, p_foul)
 }
 

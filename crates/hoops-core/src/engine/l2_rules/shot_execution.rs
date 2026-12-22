@@ -1005,7 +1005,7 @@ impl SimulationEngine {
             )
         };
 
-        let mut best_def: Option<(u8, u8, f64, f64)> = None;
+        let mut best_def: Option<(u8, u8, f64, f64, f64)> = None;
         let mut close_defs: u8 = 0;
         for d_pos in 0..5 {
             let dr = self.state.team_states[def_idx].active_lineup_slots[d_pos];
@@ -1020,13 +1020,18 @@ impl SimulationEngine {
             if d < 1.65 {
                 close_defs = close_defs.saturating_add(1);
             }
+            // 正在绕掩护挤过（NavScreen）时重心与手臂忙于摆脱掩护，无法顺手干净切球
+            if dp.action_state == PlayerActionState::NavScreen {
+                continue;
+            }
             let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
+            // 考虑双方躯干半径与持球护球偏移，中心距超过约 0.95–1.32m 时无法直接切到护球运球
             let reach_m =
-                (1.10 + 0.30 * (d_snap.physical.wingspan_cm - 195.0) / 35.0).clamp(1.00, 1.45);
+                (1.02 + 0.25 * (d_snap.physical.wingspan_cm - 195.0) / 35.0).clamp(0.95, 1.32);
             if d > reach_m {
                 continue;
             }
-            // 防守人必须基本面向持球人才能切球
+            // 防守人必须较正面向持球人运球平面（<= ~66°）才能发起干净切球
             let to_hx = ox - dp.x_m;
             let to_hy = oy - dp.y_m;
             let cos_f = if d > 1.0e-4 {
@@ -1034,15 +1039,17 @@ impl SimulationEngine {
             } else {
                 1.0
             };
-            if cos_f < 0.25 {
+            if cos_f < 0.40 {
                 continue;
             }
+            let def_spd = libm::hypot(dp.vx_m_s, dp.vy_m_s);
+            let def_balance = (1.0 - (def_spd - 2.5).max(0.0) / 3.5).clamp(0.25, 1.0);
             let d_slot = (def_idx * 5 + d_pos) as u8;
-            if best_def.is_none_or(|(_, _, bd, _)| d < bd) {
-                best_def = Some((d_slot, dr, d, reach_m));
+            if best_def.is_none_or(|(_, _, bd, _, _)| d < bd) {
+                best_def = Some((d_slot, dr, d, reach_m, def_balance));
             }
         }
-        let Some((d_slot, dr, d, reach_m)) = best_def else {
+        let Some((d_slot, dr, d, reach_m, def_balance)) = best_def else {
             return Ok(false);
         };
 
@@ -1053,7 +1060,7 @@ impl SimulationEngine {
                 .memory
                 .foul_trouble_caution,
         );
-        let (p_steal, p_foul) = crate::resolve::compute_live_onball_steal_and_foul_prob(
+        let (raw_steal, raw_foul) = crate::resolve::compute_live_onball_steal_and_foul_prob(
             h_snap,
             d_snap,
             d,
@@ -1064,6 +1071,9 @@ impl SimulationEngine {
             caution,
             &self.tunables,
         );
+        // 高速奔跑/失衡时下手切球成功率大幅下降，同时打手犯规风险上升
+        let p_steal = raw_steal * def_balance;
+        let p_foul = raw_foul * (1.0 + 0.35 * (1.0 - def_balance));
         if p_steal + p_foul <= 1.0e-9 {
             return Ok(false);
         }
