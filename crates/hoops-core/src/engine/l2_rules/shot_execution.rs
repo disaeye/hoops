@@ -763,6 +763,22 @@ pub(in crate::engine) fn defender_contest_takeoff(vert_attr: f64) -> f64 {
     2.1 + (vert_attr / 99.0) * 1.3
 }
 
+/// L2 SSOT 防守起跳封盖状态提交：仅在防守人双脚着地且无上升初速度时触发起跳并返回 `true`。
+#[inline]
+pub(in crate::engine) fn try_trigger_defender_contest_jump(
+    dp: &mut crate::state::PlayerRuntimeState,
+    def_vert_attr: f64,
+) -> bool {
+    if dp.z_m <= 0.02 && dp.vz_m_s <= 0.0 {
+        dp.action_state = PlayerActionState::ContestJump;
+        dp.action_timer_ds = dp.action_timer_ds.max(5);
+        dp.vz_m_s = defender_contest_takeoff(def_vert_attr);
+        true
+    } else {
+        false
+    }
+}
+
 /// L2/L3 SSOT 球在空中飞行阶段的全力补防封盖起跳初速度（m/s，对应 `ShotCue::InFlight`，比出手瞬间干扰高 0.4 m/s）。
 #[inline]
 pub(in crate::engine) fn defender_flight_block_takeoff(vert_attr: f64) -> f64 {

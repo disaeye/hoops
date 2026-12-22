@@ -386,21 +386,76 @@ impl SimulationEngine {
         }
     }
 
+    /// Pass 1（换防协调与语音唤醒）：在每槽位独立转译 `MotorCommand` 之前完成原子双向对位交换，
+    /// 彻底消除 `for slot in 0..10` 内的跨槽位 `motor` 覆写与槽位顺序不对称。
+    fn resolve_defensive_switches_pre_motor(
+        &mut self,
+        off_idx: usize,
+        def_idx: usize,
+        nav_bounds: crate::physics::PlayableBounds,
+    ) {
+        let mut switched_def_mask: u8 = 0;
+        let def_lineup = self.state.team_states[def_idx].active_lineup_slots;
+        let off_lineup = self.state.team_states[off_idx].active_lineup_slots;
+        for pos_idx in 0..5 {
+            if def_lineup[pos_idx] == ROSTER_IDX_NONE || (switched_def_mask & (1u8 << pos_idx)) != 0
+            {
+                continue;
+            }
+            let slot = def_idx * 5 + pos_idx;
+            let h_intent = self.player_harnesses[slot].intent;
+            if h_intent.kind != IntentKind::SwitchAssign
+                || h_intent.target_slot >= 10
+                || usize::from(h_intent.target_slot) / 5 != off_idx
+            {
+                continue;
+            }
+            let target_off_pos = usize::from(h_intent.target_slot) % 5;
+            let swap_info = self.state.defense_plans[def_idx].try_switch_matchup(
+                pos_idx,
+                target_off_pos,
+                switched_def_mask,
+                def_lineup,
+                off_lineup,
+            );
+            if let Some((other_def, other_new_off_pos)) = swap_info {
+                switched_def_mask |= (1u8 << pos_idx) | (1u8 << other_def);
+                let other_slot = def_idx * 5 + other_def;
+                let other_new_off_slot = (off_idx * 5 + other_new_off_pos) as u8;
+                let other_h = &mut self.player_harnesses[other_slot];
+                other_h.next_decision_tick = self.state.sim_tick;
+                // 严格依据被动换防人自身 WorldBelief 判定接管持球人还是无球人（零上帝视角偷读）
+                other_h.intent.kind = if other_h.belief.ball.owner_slot == other_new_off_slot {
+                    IntentKind::GuardBall
+                } else {
+                    IntentKind::DenyPass
+                };
+                other_h.intent.commit_ticks = 0;
+                other_h.intent.target_slot = other_new_off_slot;
+                other_h.intent.action_engaged = false;
+                let new_off_b = other_h.belief.actors[usize::from(other_new_off_slot)];
+                if new_off_b.active {
+                    let (new_tx, new_ty) =
+                        nav_bounds.clamp(new_off_b.pos_xy[0], new_off_b.pos_xy[1]);
+                    other_h.intent.target_xy = [new_tx, new_ty];
+                }
+            }
+        }
+    }
+
     /// 将全部 10 名球员的 `ActiveIntent` 转译为单一 `MotorCommand`（供 L1 kinematics 直接消费）。
     pub(in crate::engine) fn translate_all_intents_to_motor(
         &mut self,
         off_idx: usize,
-        _def_idx: usize,
+        def_idx: usize,
     ) {
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let nav_bounds = self
             .geom
             .inbounds_nav_bounds_xy(feasibility::NAV_MARGIN_X_M, feasibility::NAV_MARGIN_Y_M);
-        // 防守方本拍已参与换防的位掩码，防止两名防守人在同一拍来回重复交换；
-        // passive_synced_def_mask 记录已被对位队友原子同步 motor 的被动换防方，避免 pos_idx < other_def 时被后续迭代覆写
-        let mut switched_def_mask: u8 = 0;
-        let mut passive_synced_def_mask: u8 = 0;
+        // Pass 1：先原子协调全部换防对位，确保 Pass 2 每名球员严格只转译自己的 intent -> motor
+        self.resolve_defensive_switches_pre_motor(off_idx, def_idx, nav_bounds);
 
         for slot in 0..10 {
             let team_idx = slot / 5;
@@ -408,9 +463,6 @@ impl SimulationEngine {
             let roster = self.state.team_states[team_idx].active_lineup_slots[pos_idx];
             if roster == ROSTER_IDX_NONE {
                 self.player_harnesses[slot].motor = MotorCommand::default();
-                continue;
-            }
-            if team_idx != off_idx && (passive_synced_def_mask & (1u8 << pos_idx)) != 0 {
                 continue;
             }
             let h = self.player_harnesses[slot];
@@ -968,67 +1020,8 @@ impl SimulationEngine {
                 }
             }
 
-            // 若防守人自主选择了 SwitchAssign，则在本方 defense_plans 内完成原子双向对位同步并即时唤醒 other_def（严禁跨队读写）
-            if h.intent.kind == IntentKind::SwitchAssign
-                && team_idx != off_idx
-                && h.intent.target_slot < 10
-                && usize::from(h.intent.target_slot) / 5 == off_idx
-                && (switched_def_mask & (1u8 << pos_idx)) == 0
-            {
-                let target_off_pos = usize::from(h.intent.target_slot) % 5;
-                let def_lineup = self.state.team_states[team_idx].active_lineup_slots;
-                let off_lineup = self.state.team_states[off_idx].active_lineup_slots;
-                let swap_info = self.state.defense_plans[team_idx].try_switch_matchup(
-                    pos_idx,
-                    target_off_pos,
-                    switched_def_mask,
-                    def_lineup,
-                    off_lineup,
-                );
-                if let Some((other_def, other_new_off_pos)) = swap_info {
-                    switched_def_mask |= (1u8 << pos_idx) | (1u8 << other_def);
-                    let other_slot = team_idx * 5 + other_def;
-                    let other_new_off_slot = (off_idx * 5 + other_new_off_pos) as u8;
-                    let other_h = &mut self.player_harnesses[other_slot];
-                    other_h.next_decision_tick = self.state.sim_tick;
-                    other_h.intent.kind = if self.state.ball.owner_slot == Some(other_new_off_slot)
-                    {
-                        IntentKind::GuardBall
-                    } else {
-                        IntentKind::DenyPass
-                    };
-                    other_h.intent.commit_ticks = 0;
-                    other_h.intent.target_slot = other_new_off_slot;
-                    other_h.intent.action_engaged = false;
-                    // 原子更新 other_def 本拍完整 motor 状态，彻底消除 1-tick 对位撕裂与槽位顺序不对称
-                    let new_off_b = other_h.belief.actors[usize::from(other_new_off_slot)];
-                    if new_off_b.active {
-                        let (new_tx, new_ty) =
-                            nav_bounds.clamp(new_off_b.pos_xy[0], new_off_b.pos_xy[1]);
-                        let other_xy = other_h.belief.actors[other_slot].pos_xy;
-                        let dist_new = libm::hypot(new_tx - other_xy[0], new_ty - other_xy[1]);
-                        let new_facing = libm::atan2(new_ty - other_xy[1], new_tx - other_xy[0]);
-                        other_h.intent.target_xy = [new_tx, new_ty];
-                        other_h.motor = MotorCommand {
-                            target_xy: [new_tx, new_ty],
-                            speed_mode: if dist_new > 1.8 {
-                                SpeedMode::Sprint
-                            } else {
-                                SpeedMode::DefSlide
-                            },
-                            facing_rad: new_facing,
-                            active: true,
-                            action_override: None,
-                            holding_screen: false,
-                            crash_board: false,
-                            avoidance_exempt: false,
-                        };
-                        passive_synced_def_mask |= 1u8 << other_def;
-                    }
-                }
-            }
-
-            // 防守人处于自身 ContestShot 意图且在自身 WorldBelief 中观测到对手公开投篮起势时，自主起跳封盖（允许贴身 <= 2.2m 起跳，消除与 Closeout 覆写冲突）
+            // 防守人处于自身 ContestShot 意图且在自身 WorldBelief 中观测到对手公开投篮起势时，
+            // 通过 L2 SSOT `try_trigger_defender_contest_jump` 提交起跳封盖（允许贴身 <= 2.2m 起跳）
             if h.intent.kind == IntentKind::ContestShot
                 && team_idx != off_idx
                 && h.intent.target_slot < 10
@@ -1052,13 +1045,15 @@ impl SimulationEngine {
                     let d_to_shooter =
                         libm::hypot(target_b.pos_xy[0] - my_xy[0], target_b.pos_xy[1] - my_xy[1]);
                     if d_to_shooter <= 2.2 {
-                        let d_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+                        let vert_attr = f64::from(
+                            self.teams[team_idx].players[usize::from(roster) % 15].attributes
+                                [AttrIdx::Vertical],
+                        );
                         let dp = &mut self.state.players[usize::from(roster)];
-                        if dp.z_m <= 0.02 && dp.vz_m_s <= 0.0 {
-                            dp.action_state = PlayerActionState::ContestJump;
-                            dp.action_timer_ds = dp.action_timer_ds.max(5);
-                            dp.vz_m_s =
-                                2.4 + 0.9 * f64::from(d_snap.attributes[AttrIdx::Vertical]) / 99.0;
+                        if crate::engine::l2_rules::shot_execution::try_trigger_defender_contest_jump(
+                            dp,
+                            vert_attr,
+                        ) {
                             contesting_in_air = true;
                         }
                     }
@@ -1399,16 +1394,12 @@ impl SimulationEngine {
                 }
                 let stall_t = self.player_harnesses[slot].drive_stall_ticks;
                 if stall_t >= 3 {
-                    // 突破被防守人胸口顶住停滞：立刻解锁重决策（分球/呼掩护/背打/撤步）
+                    // 突破被防守人胸口顶住停滞：立刻反馈解锁 L3 重决策（分球/呼掩护/背打/撤步），绝不由 motor 强行合球死球
                     self.player_harnesses[slot].intent.commit_ticks = 0;
                     self.player_harnesses[slot].next_decision_tick = self.state.sim_tick;
-                    let handle_n = f32::from(
-                        self.teams[off_idx].players[usize::from(owner_r) % 15].attributes
-                            [AttrIdx::BallHandle],
-                    ) / 99.0;
-                    if stall_t >= 5 && handle_n < 0.78 {
-                        shooter.footwork.dribble_status = DribbleStatus::Gathered;
-                        shooter.action_state = PlayerActionState::Idle;
+                    if stall_t >= 5 {
+                        shooter.action_state = PlayerActionState::Dribble;
+                        self.player_harnesses[slot].intent.kind = IntentKind::Hold;
                         self.player_harnesses[slot].drive_stall_ticks = 0;
                         self.sync_ball_with_owner();
                         return Ok(());
@@ -1555,8 +1546,30 @@ impl SimulationEngine {
             );
             return;
         };
-        let _ = lead_xy;
-        let lead_xy = validated_lead;
+        // 尊重 L3 传球意图目标 `lead_xy`：若其合法在界内且位于接球人可达包络内（<= 1.25m 偏差），直接沿用并钳制至安全接球区；否则回退至运动学截点
+        let safe_catch_bounds = self.geom.inbounds_nav_bounds_xy(
+            feasibility::PASS_CATCH_MARGIN_X_M,
+            feasibility::PASS_CATCH_MARGIN_Y_M,
+        );
+        let lead_xy = if lead_xy[0].is_finite()
+            && lead_xy[1].is_finite()
+            && !self.geom.is_out_of_bounds(lead_xy[0], lead_xy[1])
+        {
+            let (cx, cy) = safe_catch_bounds.clamp(lead_xy[0], lead_xy[1]);
+            let dev = libm::hypot(cx - validated_lead[0], cy - validated_lead[1]);
+            if dev <= 1.25 {
+                [cx, cy]
+            } else {
+                let s = 1.25 / dev;
+                let (bx, by) = safe_catch_bounds.clamp(
+                    validated_lead[0] + (cx - validated_lead[0]) * s,
+                    validated_lead[1] + (cy - validated_lead[1]) * s,
+                );
+                [bx, by]
+            }
+        } else {
+            validated_lead
+        };
         let dist = libm::hypot(lead_xy[0] - px, lead_xy[1] - py).max(0.5);
         let target_rim_dist_m = libm::hypot(lead_xy[0] - rim_xy.0, lead_xy[1] - rim_xy.1);
         let passer_rim_dist_m = libm::hypot(px - rim_xy.0, py - rim_xy.1);
@@ -1722,228 +1735,6 @@ impl SimulationEngine {
         (best_slot, best_r, best_d)
     }
 
-    /// 解析己方防守策略配置的 `HackTarget` 目标进攻槽位（严格只读己方 `defense_strategy` 与公开球员属性，0-alloc）。
-    pub(in crate::engine) fn hack_target_slot(
-        &self,
-        def_idx: usize,
-        opponent_team_id: &str,
-    ) -> Option<usize> {
-        let adjustment = self.defense_strategy.as_ref()?.teams[def_idx]
-            .as_ref()?
-            .opponent_adjustments
-            .iter()
-            .find(|adj| {
-                adj.opponent_team_id.as_str() == opponent_team_id
-                    && adj.adjustment == crate::config_ir::OpponentAdjustmentV2::HackTarget
-            })
-            .copied()?;
-        if adjustment.strength <= 0.0 {
-            return None;
-        }
-        let off_idx = 1 - def_idx;
-        let lineup = self.state.team_states[off_idx].active_lineup_slots;
-        adjustment
-            .target
-            .map(usize::from)
-            .filter(|&slot| slot < 5 && lineup[slot] != ROSTER_IDX_NONE)
-            .or_else(|| {
-                (0..5)
-                    .filter(|&slot| lineup[slot] != ROSTER_IDX_NONE)
-                    .max_by(|&a, &b| {
-                        let ra = usize::from(lineup[a]) % 15;
-                        let rb = usize::from(lineup[b]) % 15;
-                        self.teams[off_idx].players[ra].functional.scores[0]
-                            .total_cmp(&self.teams[off_idx].players[rb].functional.scores[0])
-                    })
-            })
-    }
-
-    /// L3 防守故意犯规 / HackTarget 执行链路（0-alloc 常规路径，仅读己方 `team_states[def_idx]`、`defense_plans[def_idx]`、
-    /// `defense_strategy` 与公开物理坐标，交由 L2 `open_pending_ruling` 统一完成 Clear Path / Transition Take /
-    /// Away-From-Play / Flagrant 升级裁决）。
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::engine) fn commit_defensive_intentional_foul(
-        &mut self,
-        off_side: CommandSide,
-        off_idx: usize,
-        def_idx: usize,
-        owner_slot: u8,
-        owner_r: u8,
-        (ox, oy): (f64, f64),
-    ) -> bool {
-        if !self.state.team_states[def_idx].intentional_foul_mode || self.state.possession_tick < 4
-        {
-            return false;
-        }
-        let handler_pos = usize::from(owner_slot) % 5;
-        let hack_target = self.hack_target_slot(def_idx, self.teams[off_idx].team_id.as_str());
-        if !hack_target.is_none_or(|target| target == handler_pos) {
-            return false;
-        }
-
-        let guard_pos = (0..5).find(|&dp| {
-            usize::from(self.state.defense_plans[def_idx].matchups()[dp]) == handler_pos
-        });
-        let def_r = guard_pos
-            .map(|dp| self.state.team_states[def_idx].active_lineup_slots[dp])
-            .filter(|&roster| roster != ROSTER_IDX_NONE)
-            .unwrap_or_else(|| self.first_active_roster(def_idx));
-        if def_r == ROSTER_IDX_NONE {
-            return false;
-        }
-
-        let def_policy_side = Self::policy_side(def_idx);
-        let has_custom_gm = self.decision_router.has_custom_provider(
-            def_policy_side,
-            crate::decision::DecisionKind::GameManagement,
-        );
-        if self.decision_router.should_invoke(
-            def_policy_side,
-            crate::decision::DecisionKind::GameManagement,
-        ) {
-            let mut gm_ctx = std::collections::BTreeMap::new();
-            gm_ctx.insert(
-                "situation".to_string(),
-                "intentional_foul_window".to_string(),
-            );
-            let legal = vec![
-                crate::decision::LegalAction {
-                    id: "commit_intentional_foul".to_string(),
-                    label: "Commit Intentional Foul".to_string(),
-                    description: "Foul the ball handler immediately to stop the clock.".to_string(),
-                    code_score: Some(1.0),
-                },
-                crate::decision::LegalAction {
-                    id: "play_straight_defense".to_string(),
-                    label: "Play Straight Defense".to_string(),
-                    description: "Defend without fouling and force a tough shot or turnover."
-                        .to_string(),
-                    code_score: Some(0.2),
-                },
-            ];
-            let mut rng = || 0.5;
-            if let Some(chosen) = self.invoke_decision(
-                def_idx,
-                crate::decision::DecisionKind::GameManagement,
-                None,
-                "Decide whether to commit an intentional foul or play straight defense.",
-                legal,
-                gm_ctx,
-                &mut rng,
-            ) {
-                if has_custom_gm && chosen == "play_straight_defense" {
-                    return false;
-                }
-            }
-        }
-
-        let def_side = off_side.opponent();
-        let mut victim_r = owner_r;
-        let mut offender_r = def_r;
-        let observation = self.team_policy_observation(def_idx);
-        let policy = self
-            .policies
-            .at::<crate::execution_hooks::SelectFoulActors>(observation.side);
-        let mut choices = [crate::execution_hooks::FoulActors {
-            defender: def_r,
-            opponent: owner_r,
-        }; 26];
-        let mut choice_count = usize::from(def_r != ROSTER_IDX_NONE);
-
-        if hack_target.is_none() {
-            let guard_dist = libm::hypot(
-                self.state.players[usize::from(def_r)].x_m - ox,
-                self.state.players[usize::from(def_r)].y_m - oy,
-            );
-            let mut nearest: Option<(f64, u8, u8)> = None;
-            for o_pos in 0..5 {
-                let o_r = self.state.team_states[off_idx].active_lineup_slots[o_pos];
-                if o_r == ROSTER_IDX_NONE || o_r == owner_r {
-                    continue;
-                }
-                for d_pos in 0..5 {
-                    let d_r = self.state.team_states[def_idx].active_lineup_slots[d_pos];
-                    if d_r == ROSTER_IDX_NONE || d_r == def_r {
-                        continue;
-                    }
-                    let op = &self.state.players[usize::from(o_r)];
-                    let dp = &self.state.players[usize::from(d_r)];
-                    let d = libm::hypot(op.x_m - dp.x_m, op.y_m - dp.y_m);
-                    if d <= 1.1 {
-                        if nearest.is_none_or(|n| d < n.0) {
-                            nearest = Some((d, o_r, d_r));
-                        }
-                        if guard_dist > 3.0 && choice_count < choices.len() {
-                            choices[choice_count] = crate::execution_hooks::FoulActors {
-                                defender: d_r,
-                                opponent: o_r,
-                            };
-                            choice_count += 1;
-                        }
-                    }
-                }
-            }
-            if let Some((_, o_r, d_r)) = nearest {
-                if guard_dist > 3.0 {
-                    victim_r = o_r;
-                    offender_r = d_r;
-                }
-            }
-        }
-
-        let legacy = crate::execution_hooks::FoulActors {
-            defender: offender_r,
-            opponent: victim_r,
-        };
-        let choices = &choices[..choice_count];
-        let proposed = crate::execution_hooks::decide_without_rng(
-            policy,
-            &observation,
-            choices,
-            &legacy,
-            |default| Some(*default),
-            |choice| {
-                choices.contains(choice)
-                    || (choice.defender == offender_r && choice.opponent == victim_r)
-            },
-        );
-        if let Some(actors) =
-            self.accept_policy::<crate::execution_hooks::SelectFoulActors>(def_idx, proposed)
-        {
-            let away_from_play = actors.opponent != owner_r
-                && self.state.quarter >= 4
-                && self.state.game_clock_ds <= 1200;
-            let rule_code = if away_from_play {
-                crate::enums::RuleCode::FOUL_AWAY_FROM_PLAY
-            } else {
-                crate::enums::RuleCode::FOUL_REACH_COMMON
-            };
-            let ft_count = u8::from(away_from_play);
-            let rid = self.state.next_ruling_id;
-            self.state.next_ruling_id += 1;
-            let call = crate::state::RuleCallSnapshot {
-                rule_code,
-                offending_side: def_side,
-                offender_roster_idx: actors.defender,
-                victim_roster_idx: Some(actors.opponent),
-                ft_count,
-                ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
-                interruption_spot: crate::enums::InboundSpot::NearestToInterruption,
-                stoppage_sideline_side: crate::enums::CourtSideLine::from_y_m(oy),
-                restart_shot_clock_ds: crate::rules::compute_shot_clock_reset(
-                    crate::rules::ShotClockScenario::OffenseFrontcourtNonShotDefFoul,
-                    self.state.shot_clock_ds,
-                    self.state.game_clock_ds,
-                    &self.ruleset,
-                ),
-                foul_category: 0,
-                ..crate::state::RuleCallSnapshot::default()
-            };
-            self.open_pending_ruling(rid, self.state.sim_tick, call, false);
-            return true;
-        }
-        false
-    }
 }
 
 #[cfg(test)]

@@ -576,9 +576,10 @@ mod wave2_tests {
                 "other_def slot {other_slot} must not remain in HoldGround after switch: {:?}",
                 oh.motor.speed_mode
             );
-            assert_eq!(
-                oh.motor.action_override, None,
-                "other_def slot {other_slot} stale action_override must be cleared"
+            assert_ne!(
+                oh.motor.action_override,
+                Some(PlayerActionState::Closeout),
+                "other_def slot {other_slot} stale Closeout action_override must be cleared"
             );
         }
 
@@ -593,6 +594,90 @@ mod wave2_tests {
             engine.player_harnesses[7].motor.action_override,
             Some(PlayerActionState::ContestJump),
             "ContestJump must not be overwritten by Closeout action_override"
+        );
+    }
+
+    #[test]
+    fn m59_drive_stall_aborts_to_live_dribble_hold_without_forced_gather() {
+        let mut engine = make_live_engine(91);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let owner_r = h[0];
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.players[usize::from(owner_r)].x_m = 5.0;
+        engine.state.players[usize::from(owner_r)].y_m = 0.0;
+        engine.state.players[usize::from(owner_r)].vx_m_s = 0.1;
+        engine.state.players[usize::from(owner_r)].vy_m_s = 0.0;
+        engine.state.players[usize::from(owner_r)].footwork.dribble_status =
+            crate::enums::DribbleStatus::Dribbling;
+        engine.state.slot_contact_timer_ds[0] = 3;
+        engine.player_harnesses[0].drive_stall_ticks = 4;
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::Drive,
+            target_slot: 5,
+            target_xy: [11.0, 0.0],
+            start_tick: 10,
+            commit_ticks: 4,
+            elapsed_ticks: 4,
+            abort_mask: abort_flags::POSSESSION_CHANGED,
+            utility: 1.0,
+            action_engaged: false,
+        };
+        engine.commit_ball_handler_action(0, 1, 0, owner_r, 1.0).unwrap();
+        assert_eq!(
+            engine.state.players[usize::from(owner_r)].footwork.dribble_status,
+            crate::enums::DribbleStatus::Dribbling,
+            "stalled drive must NOT force dead-ball Gathered in motor"
+        );
+        assert_eq!(
+            engine.player_harnesses[0].intent.kind,
+            IntentKind::Hold,
+            "stalled drive must abort cleanly to Hold for immediate L3 re-decision"
+        );
+        assert_eq!(engine.player_harnesses[0].intent.commit_ticks, 0);
+    }
+
+    #[test]
+    fn m59_calm_off_ball_defender_respects_iq_cadence_and_wakes_on_switch_call() {
+        let mut engine = make_live_engine(92);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        engine.state.sim_tick = 40;
+        engine.state.ball.owner_slot = Some(0);
+        *engine.state.defense_plans[1].matchups_mut() = [0, 1, 2, 3, 4];
+        for i in 0..5 {
+            engine.state.players[usize::from(h[i])].x_m = 6.0 + i as f64 * 0.8;
+            engine.state.players[usize::from(h[i])].y_m = (i as f64 - 2.0) * 2.5;
+            engine.state.players[usize::from(h[i])].action_state = PlayerActionState::Idle;
+            engine.state.players[usize::from(a[i])].x_m = 7.0 + i as f64 * 0.8;
+            engine.state.players[usize::from(a[i])].y_m = (i as f64 - 2.0) * 2.5;
+            engine.state.players[usize::from(a[i])].paint_timer_ds = 0;
+        }
+        engine.update_all_player_beliefs();
+        // Away off-ball defender slot 7 (pos 2) in calm set defense with future next_decision_tick
+        engine.player_harnesses[7].intent = ActiveIntent {
+            kind: IntentKind::DenyPass,
+            target_slot: 2,
+            target_xy: [10.0, 0.0], // > 0.45m away so cooldown applies
+            start_tick: 38,
+            commit_ticks: 6,
+            elapsed_ticks: 1,
+            abort_mask: abort_flags::POSSESSION_CHANGED,
+            utility: 0.9,
+            action_engaged: false,
+        };
+        engine.player_harnesses[7].next_decision_tick = 45;
+        engine.decide_player_intent(7, 0, 1);
+        assert_eq!(
+            engine.player_harnesses[7].next_decision_tick, 45,
+            "calm off-ball defender must respect next_decision_tick IQ cadence"
+        );
+
+        // Now teammate slot 5 emits SwitchCall audio cue -> slot 7 must wake up immediately
+        engine.player_harnesses[7].belief.actors[5].signal_cue = PublicCue::SwitchCall as u8;
+        engine.decide_player_intent(7, 0, 1);
+        assert_ne!(
+            engine.player_harnesses[7].next_decision_tick, 45,
+            "teammate SwitchCall audio cue must immediately wake off-ball defender"
         );
     }
 }

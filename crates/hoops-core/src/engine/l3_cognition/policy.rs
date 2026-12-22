@@ -92,8 +92,52 @@ impl SimulationEngine {
         let def_3s_urgent = !is_offense
             && self.ruleset.clocks.defensive_3sec_enabled
             && self.state.players[usize::from(roster)].paint_timer_ds >= 12;
-        // 防守端不再人为硬编码多拍冻结节拍（人眼反应滞后已由连续一阶视觉追踪滤波与物理重心惯性自然涌现）
-        let def_urgent = !is_offense;
+        // 防守端仅在真实紧急事件（防三秒、主防持球、传球在空、持球突破/起投/呼掩护、队友 SwitchCall 语音或正在扑防换防）下即刻重决策，
+        // 平稳无球落位防守恢复受 `HelpDefenseIq` 驱动的异步认知节拍 `next_decision_tick`
+        let def_urgent = !is_offense && {
+            let b = &self.player_harnesses[slot].belief;
+            let hs = b.ball.owner_slot as usize;
+            let has_h = hs < 10 && hs / 5 == off_idx && b.actors[hs].active;
+            let my_off_pos =
+                usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
+            let my_off_slot = off_idx * 5 + my_off_pos;
+            let is_on_ball_def = has_h && hs == my_off_slot;
+            let is_shot_cue = |cue: u8| {
+                matches!(
+                    PlayerActionState::from_u8(cue),
+                    Some(
+                        PlayerActionState::ShootJumper
+                            | PlayerActionState::Layup
+                            | PlayerActionState::Dunk
+                    )
+                )
+            };
+            let handler_active_threat = has_h
+                && (b.actors[hs].action_cue == PlayerActionState::Drive as u8
+                    || is_shot_cue(b.actors[hs].action_cue)
+                    || b.actors[hs].signal_cue == PublicCue::CallScreen as u8);
+            let my_off_shooting =
+                b.actors[my_off_slot].active && is_shot_cue(b.actors[my_off_slot].action_cue);
+            let teammate_switch_call = (0..5).any(|d_pos| {
+                let ds = def_idx * 5 + d_pos;
+                ds != slot
+                    && b.actors[ds].active
+                    && b.actors[ds].signal_cue == PublicCue::SwitchCall as u8
+            });
+            def_3s_urgent
+                || is_on_ball_def
+                || b.ball.in_flight
+                || handler_active_threat
+                || my_off_shooting
+                || teammate_switch_call
+                || matches!(
+                    prev_kind,
+                    IntentKind::ContestShot
+                        | IntentKind::RotateCloseout
+                        | IntentKind::SwitchAssign
+                        | IntentKind::BoxOut
+                )
+        };
         let called_for_screen_urgent = is_offense
             && !is_handler
             && matches!(prev_kind, IntentKind::Relocate | IntentKind::HoldSpace)
