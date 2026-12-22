@@ -476,7 +476,13 @@ impl SimulationEngine {
             if proj > 0.25 && proj < drive_step + 0.8 {
                 let perp = libm::fabs(vx * uy - vy * ux);
                 let spd = libm::hypot(ds.vel_xy[0], ds.vel_xy[1]);
-                if perp < 1.35 && !(proj < 2.4 && spd > 2.2 && ctx.closeout_blowby > 0.25) {
+                let hung_on_screen = ctx.nearby_screener_xy.is_some_and(|sxy| {
+                    libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]) < 1.65
+                });
+                if !hung_on_screen
+                    && perp < 1.35
+                    && !(proj < 2.4 && spd > 2.2 && ctx.closeout_blowby > 0.25)
+                {
                     path_blockers += 1;
                 }
             }
@@ -525,8 +531,9 @@ impl SimulationEngine {
         let mut proj_end_y = drive_ty;
         let coach_drive = &self.coach_intents[ctx.off_idx];
         let screen_active_for_drive = ctx.nearby_screener_xy.is_some()
-            || (coach_drive.tactical_branch == TacticalBranch::PnrAttackDownhill
-                && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 12);
+            || (coach_drive.tactical_branch.is_pnr_read_phase()
+                && coach_drive.tactical_branch != TacticalBranch::PnrShortRollEscape
+                && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 14);
         if !screen_active_for_drive && ctx.closeout_blowby < 0.25 && path_blockers >= 1 {
             let mut min_blk_proj = actual_step;
             for d_pos in 0..5 {
@@ -614,22 +621,19 @@ impl SimulationEngine {
         // 纯物理收益：突破不再白拿“折损重置保底分”，必须凭真实到达点的得分期望赢过传球与掩护
         let drive_net_ev = (1.0 - p_tov) * v_finish;
 
-        // M61 进攻端挡拆 Read & React（纯 WorldBelief）：遭遇双人夹击（Blitz）时惩罚硬突，鼓励出球惩罚短顺下
-        let blitz_trap_pen =
-            if ctx.nearby_screener_xy.is_some() && ctx.corridor.close_def_count >= 2 {
-                0.22_f32
-            } else {
-                0.0_f32
-            };
+        // M61/M66.1 进攻端挡拆 Read & React（纯 WorldBelief）：仅在真实双人夹击（PnrShortRollEscape 或非挂掩护双人贴防）时惩罚硬突
+        let true_blitz_trap = coach_drive.tactical_branch == TacticalBranch::PnrShortRollEscape
+            || (ctx.nearby_screener_xy.is_none() && ctx.corridor.close_def_count >= 2);
+        let blitz_trap_pen = if true_blitz_trap { 0.22_f32 } else { 0.0_f32 };
         let drive_branch_align = match coach_drive.tactical_branch {
-            TacticalBranch::PnrAttackDownhill if ctx.corridor.close_def_count < 2 => 0.24_f32,
-            TacticalBranch::PnrPunishSwitch
-                if mobility_mismatch > 0.02 && ctx.corridor.close_def_count < 2 =>
-            {
-                0.22_f32
+            TacticalBranch::PnrAttackDownhill if !true_blitz_trap => 0.36_f32,
+            TacticalBranch::PnrPunishDrop if !true_blitz_trap && ctx.dist_rim >= 5.0 => 0.22_f32,
+            TacticalBranch::PnrPunishSwitch if mobility_mismatch > 0.02 && !true_blitz_trap => {
+                0.26_f32
             }
             _ => 0.0_f32,
         };
+        let drive_commit = if screen_active_for_drive { 7 } else { 4 };
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
@@ -638,10 +642,10 @@ impl SimulationEngine {
             spacing_value: 0.0,
             coach_alignment: drive_branch_align,
             risk_cost: blitz_trap_pen,
-            commit_ticks: 4,
+            commit_ticks: drive_commit,
+            // 突破途中防守人让出通道（DEFENDER_OPENED_LANE）是利好而非中止理由，不应因此打断正在进行的突破
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
-                | abort_flags::DEFENDER_OPENED_LANE
                 | abort_flags::ARRIVED_TARGET,
         });
     }
@@ -895,12 +899,11 @@ impl SimulationEngine {
                 - staleness_pen)
                 .max(0.0);
 
-            let blitz_escape_bonus = if ctx.nearby_screener_xy.is_some()
-                && ctx.corridor.close_def_count >= 2
+            let blitz_escape_bonus = if coach.tactical_branch == TacticalBranch::PnrShortRollEscape
                 && target_nearest_def > 1.8
                 && p_steal < 0.25
             {
-                0.22_f32
+                0.20_f32
             } else {
                 0.0_f32
             };
@@ -910,18 +913,25 @@ impl SimulationEngine {
                     | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig
                     | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
             );
+            let t_to_rim_x = ctx.rim_xy.0 - ts.pos_xy[0];
+            let t_to_rim_y = ctx.rim_xy.1 - ts.pos_xy[1];
+            let t_to_rim_len = libm::hypot(t_to_rim_x, t_to_rim_y).max(0.1);
+            let t_vel_toward_rim =
+                (ts.vel_xy[0] * t_to_rim_x + ts.vel_xy[1] * t_to_rim_y) / t_to_rim_len;
+            // 纯 WorldBelief 顺下观测：不限角色，要求真实冲向篮筐或篮下出现真实分离，绝不给被贴死的站桩底角/扣篮点加分
+            let is_active_roller = !t_in_backcourt
+                && ((t_dist_rim < 7.2 && t_vel_toward_rim > 1.15 && target_nearest_def >= 0.85)
+                    || (t_dist_rim < 4.6
+                        && target_nearest_def >= 1.10
+                        && (is_big_target || t_vel_toward_rim > 0.35)));
             let branch_pass_align = match coach.tactical_branch {
-                TacticalBranch::PnrAttackDownhill
-                    if is_big_target && t_dist_rim < 5.0 && p_steal < 0.25 =>
-                {
-                    0.24_f32
-                }
+                TacticalBranch::PnrAttackDownhill if is_active_roller && p_steal < 0.28 => 0.42_f32,
                 TacticalBranch::PnrShortRollEscape
-                    if target_nearest_def > 1.65
-                        && p_steal < 0.25
-                        && (is_big_target || t_shoot_epv >= 0.95) =>
+                    if target_nearest_def > 1.55
+                        && p_steal < 0.28
+                        && (is_active_roller || is_big_target || t_shoot_epv >= 0.95) =>
                 {
-                    0.24_f32
+                    0.32_f32
                 }
                 TacticalBranch::PnrPunishDrop
                     if is_big_target
@@ -929,7 +939,7 @@ impl SimulationEngine {
                         && target_nearest_def > 1.75
                         && p_steal < 0.25 =>
                 {
-                    0.20_f32
+                    0.24_f32
                 }
                 TacticalBranch::HubSplitAction
                     if p_steal < 0.25 && (t_dist_rim < 3.6 || t_shoot_epv >= 1.05) =>
@@ -953,14 +963,21 @@ impl SimulationEngine {
             } else {
                 blitz_escape_bonus + branch_pass_align
             };
-            // M66: 战术起手阶段（InitiatingAction），非空位机会且非交接给主控/高位轴心的横向倒球会打断正在落位的掩护
-            // 机会主义覆盖：若队友已出现真实大空位投篮机会（t_shoot_epv >= 1.12），不施加任何战术打断惩罚
-            let tactical_disrupt_risk = if coach.tactical_branch == TacticalBranch::InitiatingAction
+            // M66/M66.1: 起手阶段与刚借掩护下顺窗口内，非空位且非喂球顺下/轴心的横向倒球会直接掐断挡拆，
+            // 机会主义覆盖：队友已出真实大空位（t_shoot_epv >= 1.12）或顺下大个子时零惩罚直接出球。
+            let early_downhill_dump = coach.tactical_branch == TacticalBranch::PnrAttackDownhill
+                && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 12
+                && !is_active_roller
+                && ctx.corridor.close_def_count < 2
+                && t_shoot_epv < 1.12;
+            let tactical_disrupt_risk = if (coach.tactical_branch
+                == TacticalBranch::InitiatingAction
                 && !ctx.my_in_backcourt
                 && ctx.sc_ds >= 50
                 && !is_hub_entry
                 && !is_initiator_handoff
-                && t_shoot_epv < 1.12
+                && t_shoot_epv < 1.12)
+                || early_downhill_dump
             {
                 0.24_f32
             } else {
@@ -1072,6 +1089,7 @@ impl SimulationEngine {
         if ctx.is_gathered
             || !above_break
             || !concept_stalled_ok
+            || coach.tactical_branch.is_pnr_read_phase()
             || !(4.8..=10.5).contains(&ctx.dist_rim)
             || ctx.corridor.nearest_def_d >= 2.85
             || ctx.three_attr < 0.44

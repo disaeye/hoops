@@ -857,37 +857,83 @@ impl SimulationEngine {
         let planned_pnr_coverage = format!("{:?}", self.audit_defensive_coverage(def_idx));
         // 严格基于当前球员自身 WorldBelief 观测场上是否正在发生挡拆及其防守呈现，绝不偷读对手教练计划
         let handler_in_frontcourt_belief = has_handler && handler_xy[0] * off_attack_dir >= 0.0;
-        let observed_pnr_coverage =
-            if !handler_in_frontcourt_belief || pnr_screen_angle_quality <= 0.05 {
-                "None".to_string()
-            } else {
-                let mut near_handler_defs = 0u8;
-                let mut switch_call_seen = false;
-                for d_pos in 0..5 {
-                    let db = h.belief.actors[def_idx * 5 + d_pos];
-                    if !db.active {
-                        continue;
-                    }
-                    if db.signal_cue == PublicCue::SwitchCall as u8 {
-                        switch_call_seen = true;
-                    }
-                    if has_handler
-                        && libm::hypot(db.pos_xy[0] - handler_xy[0], db.pos_xy[1] - handler_xy[1])
-                            < 2.35
-                    {
-                        near_handler_defs = near_handler_defs.saturating_add(1);
-                    }
-                }
-                if switch_call_seen {
-                    "Switch".to_string()
-                } else if near_handler_defs >= 2 {
-                    "Blitz".to_string()
-                } else if paint_rim_protectors >= 1 {
-                    "Drop".to_string()
+        let observed_pnr_coverage = if !handler_in_frontcourt_belief
+            || pnr_screen_angle_quality <= 0.05
+        {
+            "None".to_string()
+        } else {
+            let scr_xy_opt = (0..5).find_map(|op| {
+                let os = off_idx * 5 + op;
+                let ob = h.belief.actors[os];
+                if os != handler_slot_idx
+                    && ob.active
+                    && ob.action_cue == PlayerActionState::SetScreen as u8
+                    && libm::hypot(ob.pos_xy[0] - handler_xy[0], ob.pos_xy[1] - handler_xy[1])
+                        <= 3.2
+                {
+                    Some(ob.pos_xy)
                 } else {
-                    "Show".to_string()
+                    None
                 }
-            };
+            });
+            let off_rim_xy = self.geom.rim_xy(off_attack_dir);
+            let scr_rim_opt =
+                scr_xy_opt.map(|sxy| libm::hypot(off_rim_xy.0 - sxy[0], off_rim_xy.1 - sxy[1]));
+            let mut switch_call_seen = false;
+            let mut primary_def_pos: Option<usize> = None;
+            let mut primary_def_d = 99.0_f64;
+            let mut def_dh = [99.0_f64; 5];
+            for (d_pos, dh_out) in def_dh.iter_mut().enumerate() {
+                let db = h.belief.actors[def_idx * 5 + d_pos];
+                if !db.active {
+                    continue;
+                }
+                if db.signal_cue == PublicCue::SwitchCall as u8 {
+                    switch_call_seen = true;
+                }
+                if has_handler {
+                    let dh =
+                        libm::hypot(db.pos_xy[0] - handler_xy[0], db.pos_xy[1] - handler_xy[1]);
+                    *dh_out = dh;
+                    if dh < primary_def_d {
+                        primary_def_d = dh;
+                        primary_def_pos = Some(d_pos);
+                    }
+                }
+            }
+            let mut near_handler_defs = 0u8;
+            for (d_pos, &dh) in def_dh.iter().enumerate() {
+                if dh > 1.78 {
+                    continue;
+                }
+                let db = h.belief.actors[def_idx * 5 + d_pos];
+                let is_sagging_behind_screen = Some(d_pos) != primary_def_pos
+                    && dh > 1.38
+                    && match (scr_xy_opt, scr_rim_opt) {
+                        (Some(sxy), Some(scr_rim)) => {
+                            let d_scr = libm::hypot(db.pos_xy[0] - sxy[0], db.pos_xy[1] - sxy[1]);
+                            let d_rim = libm::hypot(
+                                off_rim_xy.0 - db.pos_xy[0],
+                                off_rim_xy.1 - db.pos_xy[1],
+                            );
+                            d_scr + 0.15 < dh || d_rim + 0.65 < scr_rim
+                        }
+                        _ => false,
+                    };
+                if !is_sagging_behind_screen {
+                    near_handler_defs = near_handler_defs.saturating_add(1);
+                }
+            }
+            if near_handler_defs >= 2 {
+                "Blitz".to_string()
+            } else if switch_call_seen {
+                "Switch".to_string()
+            } else if paint_rim_protectors >= 1 {
+                "Drop".to_string()
+            } else {
+                "Show".to_string()
+            }
+        };
 
         DiagnosticPerceptionStage {
             ball_holder_roster_idx,

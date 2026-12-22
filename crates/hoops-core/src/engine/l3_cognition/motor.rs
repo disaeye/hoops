@@ -755,7 +755,7 @@ impl SimulationEngine {
                         IntentKind::SetScreen => {
                             let sp_ref = &self.state.players[usize::from(roster)];
                             let cur_spd = libm::hypot(sp_ref.vx_m_s, sp_ref.vy_m_s);
-                            let in_plant_zone = dist_to_tgt <= 0.88
+                            let in_plant_zone = dist_to_tgt <= 1.08
                                 || (h.motor.holding_screen && dist_to_tgt <= 1.25);
                             if in_plant_zone {
                                 // 面向持球人的追防者，使宽肩横轴垂直横亘在追防路径上，最大化各向异性物理阻挡面

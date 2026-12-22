@@ -946,15 +946,28 @@ impl SimulationEngine {
         let tactical_branch = self.coach_intents[off_idx].tactical_branch;
         let pnr_branch_engaged = !is_offball_screen
             && tactical_branch.is_pnr_read_phase()
-            && (is_holding_screen
-                || self.state.screen_ready_ticks[off_idx] >= 3
-                || self.state.play_screen_contact_ds[off_idx] >= 2);
-        let screen_completed = was_screening
+            && is_holding_screen
+            && (handler_is_driving
+                || self.state.play_screen_contact_ds[off_idx] >= 1
+                || self.state.screen_ready_ticks[off_idx] >= 4);
+        // M66.1: 掩护人拆出后（was_screening 变为 false）必须在 2.2s 内持续保留 Roll/Pop 选项，
+        // 否则 0.3s 后下一次决策帧会立刻丢弃顺下切回 relocate，导致“只挡不拆”。
+        let continuing_pnr_roll_or_pop = !was_screening
+            && tactical_branch.is_pnr_read_phase()
+            && harness.last_screen_end_tick > 0
+            && self
+                .state
+                .sim_tick
+                .saturating_sub(harness.last_screen_end_tick)
+                <= 22
+            && dist_rim > 2.05;
+        let screen_completed = (was_screening
             && (screen_contacted
                 || handler_used_or_left
                 || offball_screen_done
                 || screen_value_lost
-                || pnr_branch_engaged);
+                || pnr_branch_engaged))
+            || continuing_pnr_roll_or_pop;
 
         let pop_r =
             self.geom.three_arc_radius_m + 0.35 + f64::from((three_attr - 0.65).max(0.0)) * 0.65;
@@ -1061,8 +1074,9 @@ impl SimulationEngine {
                 };
                 let roll_branch_align = match tactical_branch {
                     TacticalBranch::PnrAttackDownhill | TacticalBranch::PnrShortRollEscape => {
-                        0.28_f32
+                        0.38_f32
                     }
+                    TacticalBranch::PnrPunishSwitch => 0.24_f32,
                     _ => 0.0_f32,
                 };
                 out.push(Affordance {
@@ -1073,10 +1087,9 @@ impl SimulationEngine {
                     spacing_value: 0.0,
                     coach_alignment: roll_branch_align,
                     risk_cost: roll_risk + (dt_roll as f32) * 0.05,
-                    commit_ticks: 7,
+                    commit_ticks: 12,
+                    // 顺下途中传球出手或球权在队友间转移不应打断拆下（接球本人会自动切入 on_ball）
                     abort_mask: abort_flags::POSSESSION_CHANGED
-                        | abort_flags::BALL_OWNER_CHANGED
-                        | abort_flags::PASS_IN_FLIGHT
                         | abort_flags::SHOT_RELEASED
                         | abort_flags::ARRIVED_TARGET,
                 });
@@ -1146,9 +1159,9 @@ impl SimulationEngine {
             let oreb_ev =
                 p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
             let pop_branch_align = if tactical_branch == TacticalBranch::PnrPunishDrop {
-                0.28_f32
-            } else if tactical_branch.is_pnr_read_phase() && three_attr >= 0.72 {
-                0.14_f32
+                0.34_f32
+            } else if tactical_branch.is_pnr_read_phase() && three_attr >= 0.78 {
+                0.18_f32
             } else {
                 0.0_f32
             };
@@ -1160,10 +1173,8 @@ impl SimulationEngine {
                 spacing_value: 0.0,
                 coach_alignment: pop_branch_align,
                 risk_cost: (dt_pop as f32) * 0.05,
-                commit_ticks: 6,
+                commit_ticks: 10,
                 abort_mask: abort_flags::POSSESSION_CHANGED
-                    | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::PASS_IN_FLIGHT
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::ARRIVED_TARGET,
             });

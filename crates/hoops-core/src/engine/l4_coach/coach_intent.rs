@@ -1921,31 +1921,53 @@ impl SimulationEngine {
             || self.state.play_screen_contact_ds[off_idx] >= 1
             || planted_screener_slot.is_some();
 
-        let mut close_def_count = 0u8;
+        let scr_xy_opt = planted_screener_slot.map(|s| belief.actors[s].pos_xy);
+        let scr_rim_opt = scr_xy_opt.map(|sxy| libm::hypot(rim_xy.0 - sxy[0], rim_xy.1 - sxy[1]));
         let mut saw_switch_cue = false;
         let mut handler_def_slot: Option<usize> = None;
         let mut handler_def_d = 99.0_f64;
-        for d_pos in 0..5 {
+        let mut def_dh = [99.0_f64; 5];
+        for (d_pos, dh_out) in def_dh.iter_mut().enumerate() {
             let d_slot = def_idx * 5 + d_pos;
             let ds = &belief.actors[d_slot];
             if !ds.active {
                 continue;
             }
             let dh = libm::hypot(ds.pos_xy[0] - h_xy[0], ds.pos_xy[1] - h_xy[1]);
+            *dh_out = dh;
             if dh < handler_def_d {
                 handler_def_d = dh;
                 handler_def_slot = Some(d_slot);
-            }
-            if dh <= 2.45 {
-                close_def_count = close_def_count.saturating_add(1);
             }
             if ds.signal_cue == crate::PublicCue::SwitchCall as u8 {
                 saw_switch_cue = true;
             }
         }
+        let mut close_def_count = 0u8;
+        for (d_pos, &dh) in def_dh.iter().enumerate() {
+            let d_slot = def_idx * 5 + d_pos;
+            if dh > 1.78 {
+                continue;
+            }
+            let ds = &belief.actors[d_slot];
+            // M66.1 第一性原理夹击判定：真实 Blitz/Trap 是双人紧逼持球人（<=1.78m）；
+            // 主防人（handler_def_slot）永不被排除，仅过滤站在掩护身后沉退/跟防掩护人的第二防守者。
+            let is_sagging_behind_screen = Some(d_slot) != handler_def_slot
+                && dh > 1.38
+                && match (scr_xy_opt, scr_rim_opt) {
+                    (Some(sxy), Some(scr_rim)) => {
+                        let d_scr = libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]);
+                        let d_rim = libm::hypot(rim_xy.0 - ds.pos_xy[0], rim_xy.1 - ds.pos_xy[1]);
+                        d_scr + 0.15 < dh || d_rim + 0.65 < scr_rim
+                    }
+                    _ => false,
+                };
+            if !is_sagging_behind_screen {
+                close_def_count = close_def_count.saturating_add(1);
+            }
+        }
         let mut nearest_scr_def_d = 99.0_f64;
         let mut nearest_scr_def_rim = 99.0_f64;
-        let scr_xy_opt = planted_screener_slot.map(|s| belief.actors[s].pos_xy);
         if let Some(sxy) = scr_xy_opt {
             for d_pos in 0..5 {
                 let d_slot = def_idx * 5 + d_pos;
@@ -2024,8 +2046,11 @@ impl SimulationEngine {
                 }
             }
             1 => {
-                // Phase 1 动态实时重判：若夹击在突破中途升级，允许立即转入短顺下出球分支
-                if cur_branch == TacticalBranch::PnrAttackDownhill && close_def_count >= 2 {
+                // Phase 1 动态实时重判：无论当前处于何种挡拆读解分支，若夹击在突破中途升级，立即转入短顺下出球分支
+                if cur_branch.is_pnr_read_phase()
+                    && cur_branch != TacticalBranch::PnrShortRollEscape
+                    && close_def_count >= 2
+                {
                     self.coach_intents[off_idx].tactical_branch =
                         TacticalBranch::PnrShortRollEscape;
                 }
@@ -2039,18 +2064,39 @@ impl SimulationEngine {
                 }
             }
             _ => {
-                // Phase 2 (`SecondarySwingCounter`): 转移球完成（新接球人在前场）或满 2.2s 后重启 Phase 0
-                let pass_just_caught = self
-                    .state
-                    .sim_tick
-                    .saturating_sub(self.player_harnesses[owner_slot].ball_acquired_tick)
-                    <= 2
-                    && elapsed >= 4;
-                if pass_just_caught || elapsed >= 22 {
-                    self.state.play_phase_idx[off_idx] = 0;
+                // Phase 2 (`SecondarySwingCounter`): 经过至少 0.4s 防抖后若二次掩护物理落位，切入 Phase 1 挡拆读解，
+                // 既避免与 Phase 1 超时的同一残余掩护立即回弹，也杜绝二次挡拆“只挡不拆”
+                if screen_engaged && elapsed >= 4 {
+                    let branch = if close_def_count >= 2 {
+                        TacticalBranch::PnrShortRollEscape
+                    } else if saw_switch_cue {
+                        TacticalBranch::PnrPunishSwitch
+                    } else if paint_rim_dropper && h_dist_rim >= 5.5 {
+                        TacticalBranch::PnrPunishDrop
+                    } else {
+                        TacticalBranch::PnrAttackDownhill
+                    };
+                    self.state.play_phase_idx[off_idx] = 1;
                     self.state.play_phase_elapsed_ds[off_idx] = 0;
-                    self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Executing;
-                    self.coach_intents[off_idx].tactical_branch = TacticalBranch::InitiatingAction;
+                    self.intent.play_status[off_idx] =
+                        crate::intent_state::PlayStatus::AdvantageCreated;
+                    self.coach_intents[off_idx].tactical_branch = branch;
+                } else {
+                    // 转移球完成（新接球人在前场）或满 2.2s 后重启 Phase 0
+                    let pass_just_caught = self
+                        .state
+                        .sim_tick
+                        .saturating_sub(self.player_harnesses[owner_slot].ball_acquired_tick)
+                        <= 2
+                        && elapsed >= 4;
+                    if pass_just_caught || elapsed >= 22 {
+                        self.state.play_phase_idx[off_idx] = 0;
+                        self.state.play_phase_elapsed_ds[off_idx] = 0;
+                        self.intent.play_status[off_idx] =
+                            crate::intent_state::PlayStatus::Executing;
+                        self.coach_intents[off_idx].tactical_branch =
+                            TacticalBranch::InitiatingAction;
+                    }
                 }
             }
         }
@@ -2889,12 +2935,23 @@ mod m60_coach_intent_tests {
             .unwrap();
         assert_eq!(dec[0].tactical_branch, TacticalBranch::PnrAttackDownhill);
 
-        // 4. Blitz (2 close defenders) during InitiatingAction -> PnrShortRollEscape
+        // 4a. Screener's defender trailing behind screener (not pinching handler) must NOT false-trigger Blitz
         engine.coach_intents[0].tactical_branch = TacticalBranch::InitiatingAction;
         engine.state.play_phase_idx[0] = 0;
         engine.state.play_phase_elapsed_ds[0] = 0;
         engine.player_harnesses[0].belief.actors[9].active = true;
-        engine.player_harnesses[0].belief.actors[9].pos_xy = [6.4, 0.9];
+        engine.player_harnesses[0].belief.actors[9].pos_xy = [6.8, 1.5];
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::PnrAttackDownhill
+        );
+
+        // 4b. True Blitz (2 defenders tightly pinching handler) -> PnrShortRollEscape
+        engine.coach_intents[0].tactical_branch = TacticalBranch::InitiatingAction;
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+        engine.player_harnesses[0].belief.actors[9].pos_xy = [5.8, -1.0];
         engine.step_tactical_execution(0);
         assert_eq!(
             engine.coach_intents[0].tactical_branch,
@@ -2941,6 +2998,22 @@ mod m60_coach_intent_tests {
             crate::intent_state::PlayStatus::Broken
         );
 
+        // 7b. Phase 2 debounces stale screen on tick 1, then enters Phase 1 once elapsed >= 4
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::SecondarySwingCounter
+        );
+        assert_eq!(engine.state.play_phase_idx[0], 2);
+        engine.state.play_phase_elapsed_ds[0] = 3;
+        engine.step_tactical_execution(0);
+        assert!(engine.coach_intents[0].tactical_branch.is_pnr_read_phase());
+        assert_eq!(engine.state.play_phase_idx[0], 1);
+
+        // 7c. Phase 2 without screen times out back to Phase 0 InitiatingAction
+        engine.player_harnesses[0].belief.actors[4].action_cue = 0;
+        engine.state.play_phase_idx[0] = 2;
+        engine.coach_intents[0].tactical_branch = TacticalBranch::SecondarySwingCounter;
         engine.state.play_phase_elapsed_ds[0] = 25;
         engine.step_tactical_execution(0);
         assert_eq!(
