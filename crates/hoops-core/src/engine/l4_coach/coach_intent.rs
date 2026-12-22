@@ -2046,13 +2046,27 @@ impl SimulationEngine {
                 }
             }
             1 => {
-                // Phase 1 动态实时重判：无论当前处于何种挡拆读解分支，若夹击在突破中途升级，立即转入短顺下出球分支
+                // Phase 1 动态实时重判：若夹击在突破中途升级，立即转入短顺下出球分支；
+                // 若球已成功出离夹击并由新持球人接管（不再受双人包夹），立即转回下顺攻击分支，避免后续传球残留虚假 Blitz 加分。
                 if cur_branch.is_pnr_read_phase()
                     && cur_branch != TacticalBranch::PnrShortRollEscape
                     && close_def_count >= 2
                 {
                     self.coach_intents[off_idx].tactical_branch =
                         TacticalBranch::PnrShortRollEscape;
+                } else if cur_branch == TacticalBranch::PnrShortRollEscape && close_def_count <= 1 {
+                    // 空间滞回（2.25m vs 1.78m）：仅当第二名防守人确实脱离夹击半径或新持球人接球脱困时切回，避免边界帧抖动
+                    let near_blitz_defs = def_dh.iter().filter(|&&dh| dh < 2.25).count();
+                    let new_owner_escaped =
+                        self.player_harnesses[owner_slot].ball_acquired_tick > 0
+                            && self.state.sim_tick.saturating_sub(
+                                self.player_harnesses[owner_slot].ball_acquired_tick,
+                            ) <= 3
+                            && elapsed >= 2;
+                    if near_blitz_defs <= 1 && (new_owner_escaped || elapsed >= 8) {
+                        self.coach_intents[off_idx].tactical_branch =
+                            TacticalBranch::PnrAttackDownhill;
+                    }
                 }
                 if elapsed >= 32 {
                     // 第一波优势分支未形成终结 → 转入 Phase 2 强弱侧转移并重启二次挡拆
@@ -3021,6 +3035,23 @@ mod m60_coach_intent_tests {
             TacticalBranch::InitiatingAction
         );
         assert_eq!(engine.state.play_phase_idx[0], 0);
+
+        // 7d. M66.2: PnrShortRollEscape releases to PnrAttackDownhill once ball escapes trap to a non-blitzed teammate
+        engine.state.play_phase_idx[0] = 1;
+        engine.state.play_phase_elapsed_ds[0] = 4;
+        engine.coach_intents[0].tactical_branch = TacticalBranch::PnrShortRollEscape;
+        engine.state.sim_tick = 100;
+        engine.state.ball.owner_slot = Some(0);
+        engine.player_harnesses[0].ball_acquired_tick = 99;
+        for d in 5..10 {
+            engine.player_harnesses[0].belief.actors[d].pos_xy = [-8.0, -5.0];
+        }
+        engine.player_harnesses[0].belief.actors[5].pos_xy = [4.2, 0.2];
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::PnrAttackDownhill
+        );
 
         // 8. Late shot clock (<3.2s) clears tactical_branch
         engine.state.shot_clock_ds = Some(28);

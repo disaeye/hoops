@@ -425,6 +425,18 @@ pub fn long_pass_catch_loss_extra(
     (disp_loss + move_loss + lob_loss).clamp(0.0, 0.40)
 }
 
+/// Physical extra catch-loss / bobble probability when a pass hits a teammate currently braced in a
+/// `SetScreen` posture (arms locked across torso absorbing screen contact, not catch-ready).
+/// Shared SSOT between L2 catch settlement (`pass_flight.rs`) and L3 pass evaluation (`on_ball.rs`).
+#[inline]
+pub fn screen_bracing_catch_loss(is_bracing_screen: bool) -> f64 {
+    if is_bracing_screen {
+        0.30
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +631,12 @@ mod tests {
         assert!(mid_skip > short);
         assert!(long_lob > elite_catch);
         assert!(long_lob > mid_skip);
+    }
+
+    #[test]
+    fn screen_bracing_catch_loss_applies_only_when_bracing() {
+        assert_eq!(screen_bracing_catch_loss(false), 0.0);
+        assert!(screen_bracing_catch_loss(true) >= 0.25);
+        assert!(screen_bracing_catch_loss(true) <= 0.40);
     }
 }

@@ -249,7 +249,7 @@ pub(super) fn scan_rim_corridor(
 
 /// 计算传球走廊最近防守人垂直距离与接球点最近防守人距离（截断风险评估）。
 #[inline]
-pub(super) fn scan_pass_lane(
+pub(in crate::engine::l3_cognition) fn scan_pass_lane(
     belief: &WorldBelief,
     def_idx: usize,
     my_xy: [f64; 2],
@@ -257,41 +257,59 @@ pub(super) fn scan_pass_lane(
     pass_dist: f64,
     flight_time_s: f64,
 ) -> (f64, f64) {
+    if !pass_dist.is_finite() || pass_dist <= 1.0e-4 {
+        return (99.0, 99.0);
+    }
+    let dt = if flight_time_s.is_finite() {
+        flight_time_s.max(0.0)
+    } else {
+        0.0
+    };
     let mut min_lane_def = 99.0_f64;
-    let mut target_nearest_def = 99.0_f64;
+    let mut target_def_at_catch = 99.0_f64;
     let inv_pd = 1.0 / pass_dist;
     let pux = (lead_xy[0] - my_xy[0]) * inv_pd;
     let puy = (lead_xy[1] - my_xy[1]) * inv_pd;
+    let dt_r = dt.min(0.22);
+    let active_close_m = ((dt - 0.22).max(0.0) * 3.0).min(3.4);
     for d_pos in 0..5 {
         let d_slot = def_idx * 5 + d_pos;
         let ds = &belief.actors[d_slot];
         if !ds.active {
             continue;
         }
-        let td = libm::hypot(ds.pos_xy[0] - lead_xy[0], ds.pos_xy[1] - lead_xy[1]);
-        if td < target_nearest_def {
-            target_nearest_def = td;
+        // 牛顿运动学接球瞬间分离度（无重复扣减）：
+        // (1) 0.22s 反应延迟内沿原速度滑行 + 反应后按 3.0 m/s 主动向接球点闭合；
+        // (2) 若防守人本就贴身跟随切入者同速奔跑，按原速度外推至 t + dt；取两者较小值。
+        let d_mom = libm::hypot(
+            ds.pos_xy[0] + ds.vel_xy[0] * dt_r - lead_xy[0],
+            ds.pos_xy[1] + ds.vel_xy[1] * dt_r - lead_xy[1],
+        );
+        let td_close = (d_mom - active_close_m).max(0.0);
+        let td_vel = libm::hypot(
+            ds.pos_xy[0] + ds.vel_xy[0] * dt - lead_xy[0],
+            ds.pos_xy[1] + ds.vel_xy[1] * dt - lead_xy[1],
+        );
+        let td = td_close.min(td_vel);
+        if td < target_def_at_catch {
+            target_def_at_catch = td;
         }
-        let vx = ds.pos_xy[0] - my_xy[0];
-        let vy = ds.pos_xy[1] - my_xy[1];
+        let vx = ds.pos_xy[0] + ds.vel_xy[0] * dt_r - my_xy[0];
+        let vy = ds.pos_xy[1] + ds.vel_xy[1] * dt_r - my_xy[1];
         let proj = vx * pux + vy * puy;
         if proj > 0.45 && proj < pass_dist - 0.4 {
             let raw_perp = libm::fabs(vx * puy - vy * pux);
-            // 传球出手 1.35m 内球飞行不足 0.09s（远低于人眼反应时），贴防持球人的主防无法横移截断，
-            // 只有传球路线正穿其胸膛（raw_perp < 0.35m）才构成真实阻挡。
-            let eff_perp = if proj < 1.35 {
-                raw_perp + 0.55
-            } else {
-                // 慢速高吊/长传飞行期间防守人可横移跨步断球：随飞行时间动态扩展截断带宽
-                let lane_shift = ((flight_time_s - 0.35).max(0.0) * 1.15).min(0.85);
-                (raw_perp - lane_shift).max(0.0)
-            };
+            // 近出手点平滑过渡（0.85..=1.65m）：出手近端飞行时间远低于反应时，主防难以横移截断；
+            // 中远端随飞行时间动态扩展防守人跨步截断带宽，消除 1.35m 处的阶跃跳变。
+            let near_passer_fade = ((1.65 - proj) / 0.80).clamp(0.0, 1.0);
+            let lane_shift = ((dt - 0.35).max(0.0) * 1.15).min(0.85) * (1.0 - near_passer_fade);
+            let eff_perp = (raw_perp + 0.55 * near_passer_fade - lane_shift).max(0.0);
             if eff_perp < min_lane_def {
                 min_lane_def = eff_perp;
             }
         }
     }
-    (min_lane_def, target_nearest_def)
+    (min_lane_def, target_def_at_catch)
 }
 
 /// 判断坐标 `pt` 是否落在持球突破走廊内。
@@ -636,5 +654,20 @@ mod pass_lane_tests {
         belief.actors[5].pos_xy = [3.0, 0.50];
         let (mid_lane_d, _) = scan_pass_lane(&belief, 1, [0.0, 0.0], [6.0, 0.0], 6.0, 0.35);
         assert!((mid_lane_d - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn velocity_tracked_defender_keeps_tight_catch_separation_on_moving_receiver() {
+        let mut belief = WorldBelief::default();
+        // Receiver at (4.0, 0.0) moving at (+4.0, 0.0) -> lead_xy at t+0.4s is (5.6, 0.0).
+        // Defender runs shoulder-to-shoulder at (4.0, 0.65) with same velocity (+4.0, 0.0).
+        belief.actors[5].active = true;
+        belief.actors[5].pos_xy = [4.0, 0.65];
+        belief.actors[5].vel_xy = [4.0, 0.0];
+        let (_, target_def) = scan_pass_lane(&belief, 1, [0.0, 0.0], [5.6, 0.0], 5.6, 0.40);
+        assert!(
+            target_def < 0.70,
+            "defender running shoulder-to-shoulder with receiver must stay tight at catch time (got {target_def:.2}m)"
+        );
     }
 }

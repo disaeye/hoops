@@ -1666,27 +1666,19 @@ impl SimulationEngine {
         let target_rim_dist_m = libm::hypot(lead_xy[0] - rim_xy.0, lead_xy[1] - rim_xy.1);
         let passer_rim_dist_m = libm::hypot(px - rim_xy.0, py - rim_xy.1);
 
-        // 基于传球人局部 WorldBelief 评估传球通道拥挤度（0.0 = 空旷，1.0 = 防守人紧贴传球路线）
-        let mut min_lane_d = 99.0_f64;
-        let seg_dx = lead_xy[0] - px;
-        let seg_dy = lead_xy[1] - py;
-        let seg_len_sq = (seg_dx * seg_dx + seg_dy * seg_dy).max(1.0e-6);
+        // 基于传球人局部 WorldBelief 与 L3 on_ball 共享 scan_pass_lane 单一真源评估传球通道拥挤度：
+        // 避免持球人身侧/身后的贴防人被 clamp 到 t=0.08 而将空旷横传误判为 1.5s 高吊彩虹球。
         let belief = self.player_harnesses[usize::from(passer_slot_u8)].belief;
-        for d_pos in 0..5 {
-            let d_slot = def_idx * 5 + d_pos;
-            if !belief.actors[d_slot].active {
-                continue;
-            }
-            let dxy = belief.actors[d_slot].pos_xy;
-            let t =
-                (((dxy[0] - px) * seg_dx + (dxy[1] - py) * seg_dy) / seg_len_sq).clamp(0.08, 0.92);
-            let proj_x = px + seg_dx * t;
-            let proj_y = py + seg_dy * t;
-            let d_lane = libm::hypot(dxy[0] - proj_x, dxy[1] - proj_y);
-            if d_lane < min_lane_d {
-                min_lane_d = d_lane;
-            }
-        }
+        // pass_speed_mps 由 dynamic_pass_speed_mps 计算，已内含 long_pass_drag_factor，不再重复折减
+        let est_direct_dt = (dist / pass_speed_mps.max(9.5)).clamp(0.18, 1.15);
+        let (min_lane_d, _) = super::affordance::scan_pass_lane(
+            &belief,
+            def_idx,
+            [px, py],
+            lead_xy,
+            dist,
+            est_direct_dt,
+        );
         let lane_risk = ((1.85 - min_lane_d) / 1.85).clamp(0.0, 1.0);
         let is_dho = used_screen_recently && dist <= 2.4;
         let is_outlet = passer_rim_dist_m > self.geom.half_length_m && dist >= 9.0;
@@ -1717,6 +1709,10 @@ impl SimulationEngine {
             actual_pass_speed_mps,
             lead_factor,
         )
+        .filter(|xy| {
+            safe_catch_bounds.violation(xy[0], xy[1]) <= 0.0
+                && !(self.state.ball_in_frontcourt && xy[0] * attack_dir <= 0.35)
+        })
         .unwrap_or(lead_xy);
         let start_pos_m = [px, py, 1.35];
         let target_pos_m = [lead_xy[0], lead_xy[1], 1.30];

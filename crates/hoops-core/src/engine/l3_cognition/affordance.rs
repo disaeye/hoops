@@ -11,6 +11,7 @@ mod defense;
 mod off_ball;
 mod on_ball;
 mod shared;
+pub(super) use shared::scan_pass_lane;
 #[cfg(test)]
 mod tests;
 

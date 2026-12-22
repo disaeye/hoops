@@ -786,7 +786,10 @@ impl SimulationEngine {
                 recv_speed,
                 is_lob,
             );
-            let loss_prob = (base_loss_prob + long_pass_disp).clamp(0.0, 0.85);
+            let screen_brace_loss = crate::physics::pass::screen_bracing_catch_loss(
+                recv_p.action_state == PlayerActionState::SetScreen,
+            );
+            let loss_prob = (base_loss_prob + long_pass_disp + screen_brace_loss).clamp(0.0, 0.85);
             if u_bob < loss_prob {
                 self.intent.pre_catch_scan[off_idx] = None;
                 self.state.ball.ball_state = BallState::Loose;
