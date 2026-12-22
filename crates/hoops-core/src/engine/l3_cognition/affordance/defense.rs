@@ -1381,6 +1381,214 @@ impl SimulationEngine {
             }
         }
 
+        // M62 换防变种体系：PreSwitch（预换防保护慢速内线）/ ScramSwitch（低位错位抢换）/ PeelSwitch（底线突破剥离换防）
+        if ctx.eff_matchups == base_m_ob {
+            let my_h_cm = self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15]
+                .physical
+                .height_cm;
+            let my_is_rim_anchor =
+                coach.def_roles[ctx.pos_idx] == crate::DefensiveRole::RimAnchor;
+            let mut variant_switch_emitted = false;
+
+            // 1) PreSwitch：在掩护人上提途中、掩护尚未成型前，机动锋线主动与被保护内线无球换防
+            if coach.pre_switch_enabled
+                && !my_is_rim_anchor
+                && ctx.has_handler
+                && ctx.handler_calling_screen
+                && usize::from(ctx.handler_screen_target) < 10
+                && usize::from(ctx.handler_screen_target) / 5 == ctx.off_idx
+                && usize::from(ctx.handler_screen_target) != ctx.my_off_slot
+            {
+                let scr_slot_pre = usize::from(ctx.handler_screen_target);
+                let scr_pos_pre = scr_slot_pre % 5;
+                if let Some(prot_def_pos) = (0..5)
+                    .find(|&dp| usize::from(base_m_ob[dp]).min(4) == scr_pos_pre)
+                    .filter(|&dp| dp != ctx.pos_idx)
+                {
+                    let prot_def_r =
+                        self.state.team_states[ctx.def_idx].active_lineup_slots[prot_def_pos];
+                    let prot_is_slow_big = coach.def_roles[prot_def_pos]
+                        == crate::DefensiveRole::RimAnchor
+                        || (prot_def_r != ROSTER_IDX_NONE
+                            && self.teams[ctx.def_idx].players[usize::from(prot_def_r) % 15]
+                                .attributes[AttrIdx::TopSpeed]
+                                < 70);
+                    let prot_slot = ctx.def_idx * 5 + prot_def_pos;
+                    let pre_pair_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << scr_pos_pre);
+                    let pre_cd = (harness.last_switch_pair_mask == pre_pair_mask
+                        && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25)
+                        || (self.player_harnesses[prot_slot].last_switch_pair_mask
+                            == pre_pair_mask
+                            && self
+                                .state
+                                .sim_tick
+                                .saturating_sub(self.player_harnesses[prot_slot].last_switch_tick)
+                                < 25);
+                    if prot_is_slow_big
+                        && !pre_cd
+                        && belief.actors[scr_slot_pre].active
+                        && belief.actors[prot_slot].active
+                    {
+                        let sxy = belief.actors[scr_slot_pre].pos_xy;
+                        let pxy = belief.actors[prot_slot].pos_xy;
+                        let d_me_prot = libm::hypot(ctx.my_xy[0] - pxy[0], ctx.my_xy[1] - pxy[1]);
+                        let d_me_scr = libm::hypot(ctx.my_xy[0] - sxy[0], ctx.my_xy[1] - sxy[1]);
+                        let trig_r = f64::from(coach.pre_switch_trigger_radius_m).clamp(1.6, 3.6);
+                        if d_me_prot <= trig_r + 1.4 && d_me_scr <= trig_r + 1.6 {
+                            let (tx, ty) = ctx.nav_bounds.clamp(sxy[0], sxy[1]);
+                            out.push(Affordance {
+                                kind: IntentKind::SwitchAssign,
+                                target_slot: scr_slot_pre as u8,
+                                target_xy: [tx, ty],
+                                expected_value: BASE_POSS_EPV * 0.86,
+                                spacing_value: 0.0,
+                                coach_alignment: 0.24,
+                                risk_cost: 0.07,
+                                commit_ticks: 4,
+                                abort_mask: abort_flags::POSSESSION_CHANGED
+                                    | abort_flags::BALL_OWNER_CHANGED
+                                    | abort_flags::SHOT_RELEASED,
+                            });
+                            variant_switch_emitted = true;
+                        }
+                    }
+                }
+            }
+
+            // 2) ScramSwitch：低位小防大错位时，近侧大个子主动无球抢换解救小个子
+            if !variant_switch_emitted && coach.scram_switch_enabled {
+                for (other_d, &other_m) in base_m_ob.iter().enumerate() {
+                    if other_d == ctx.pos_idx {
+                        continue;
+                    }
+                    let other_off_pos = usize::from(other_m).min(4);
+                    let other_off_slot = ctx.off_idx * 5 + other_off_pos;
+                    if ctx.has_handler && other_off_slot == ctx.handler_slot {
+                        continue;
+                    }
+                    if !belief.actors[other_off_slot].active {
+                        continue;
+                    }
+                    let oxy = belief.actors[other_off_slot].pos_xy;
+                    let off_d_rim = libm::hypot(ctx.rim_xy.0 - oxy[0], ctx.rim_xy.1 - oxy[1]);
+                    if off_d_rim >= 4.5 {
+                        continue;
+                    }
+                    let other_d_r =
+                        self.state.team_states[ctx.def_idx].active_lineup_slots[other_d];
+                    let other_off_r =
+                        self.state.team_states[ctx.off_idx].active_lineup_slots[other_off_pos];
+                    if other_d_r == ROSTER_IDX_NONE || other_off_r == ROSTER_IDX_NONE {
+                        continue;
+                    }
+                    let small_def_h = self.teams[ctx.def_idx].players
+                        [usize::from(other_d_r) % 15]
+                        .physical
+                        .height_cm;
+                    let post_off_h = self.teams[ctx.off_idx].players
+                        [usize::from(other_off_r) % 15]
+                        .physical
+                        .height_cm;
+                    let other_d_slot = ctx.def_idx * 5 + other_d;
+                    if !belief.actors[other_d_slot].active {
+                        continue;
+                    }
+                    let od_xy = belief.actors[other_d_slot].pos_xy;
+                    let d_other_post = libm::hypot(od_xy[0] - oxy[0], od_xy[1] - oxy[1]);
+                    let my_off_r =
+                        self.state.team_states[ctx.off_idx].active_lineup_slots[ctx.my_off_slot % 5];
+                    let my_off_h = if my_off_r != ROSTER_IDX_NONE {
+                        self.teams[ctx.off_idx].players[usize::from(my_off_r) % 15]
+                            .physical
+                            .height_cm
+                    } else {
+                        0.0
+                    };
+                    let d_me_post = libm::hypot(ctx.my_xy[0] - oxy[0], ctx.my_xy[1] - oxy[1]);
+                    let scram_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << other_off_pos);
+                    let scram_cd = (harness.last_switch_pair_mask == scram_mask
+                        && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25)
+                        || (self.player_harnesses[other_d_slot].last_switch_pair_mask
+                            == scram_mask
+                            && self.state.sim_tick.saturating_sub(
+                                self.player_harnesses[other_d_slot].last_switch_tick,
+                            ) < 25);
+                    if post_off_h - small_def_h >= 12.0
+                        && my_h_cm >= small_def_h + 8.0
+                        && my_off_h <= post_off_h - 4.0
+                        && d_me_post < 3.8
+                        && d_other_post < 3.6
+                        && !scram_cd
+                    {
+                        let (tx, ty) = ctx.nav_bounds.clamp(oxy[0], oxy[1]);
+                        out.push(Affordance {
+                            kind: IntentKind::SwitchAssign,
+                            target_slot: other_off_slot as u8,
+                            target_xy: [tx, ty],
+                            expected_value: BASE_POSS_EPV * 0.88,
+                            spacing_value: 0.0,
+                            coach_alignment: 0.24,
+                            risk_cost: 0.07,
+                            commit_ticks: 4,
+                            abort_mask: abort_flags::POSSESSION_CHANGED
+                                | abort_flags::BALL_OWNER_CHANGED
+                                | abort_flags::SHOT_RELEASED,
+                        });
+                        variant_switch_emitted = true;
+                        break;
+                    }
+                }
+            }
+
+            // 3) PeelSwitch：持球人突破过掉主防人冲筐时，近侧协防人主动剥离换防接管持球人
+            if !variant_switch_emitted
+                && coach.peel_switch_enabled
+                && ctx.has_handler
+                && ctx.handler_is_driving
+                && ctx.shell.handler_beat_primary
+                && handler_dist_rim_ob < 5.5
+                && to_rim_len > 3.5
+            {
+                let d_me_to_h = libm::hypot(
+                    ctx.my_xy[0] - ctx.handler_xy[0],
+                    ctx.my_xy[1] - ctx.handler_xy[1],
+                );
+                let peel_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << handler_pos_ob);
+                let h_def_slot = ctx.def_idx * 5 + handler_def_pos_ob;
+                let peel_cd = (harness.last_switch_pair_mask == peel_mask
+                    && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25)
+                    || (self.player_harnesses[h_def_slot].last_switch_pair_mask == peel_mask
+                        && self
+                            .state
+                            .sim_tick
+                            .saturating_sub(self.player_harnesses[h_def_slot].last_switch_tick)
+                            < 25);
+                if d_me_to_h < 2.9 && !peel_cd {
+                    let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
+                    let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
+                    let h_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.25);
+                    let (px, py) = ctx.nav_bounds.clamp(
+                        ctx.handler_xy[0] + (h_to_rim_x / h_len) * 0.85,
+                        ctx.handler_xy[1] + (h_to_rim_y / h_len) * 0.85,
+                    );
+                    out.push(Affordance {
+                        kind: IntentKind::SwitchAssign,
+                        target_slot: ctx.handler_slot as u8,
+                        target_xy: [px, py],
+                        expected_value: BASE_POSS_EPV * 0.90,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.25,
+                        risk_cost: 0.09,
+                        commit_ticks: 4,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::SHOT_WINDUP
+                            | abort_flags::SHOT_RELEASED,
+                    });
+                }
+            }
+        }
+
         // M9-D DeadDribble 停球紧逼/短夹击：仅在近身（< 2.6m）且读秒/高压/近筐战术成立时上抢，避免无端弃防外线射手
         if ctx.has_handler
             && belief.actors[ctx.handler_slot].dribble_gathered

@@ -1106,6 +1106,49 @@ mod wave3_tests {
     }
 
     #[test]
+    fn test_m62_pre_switch_sets_audit_flag_and_roundtrips_plh1() {
+        let mut engine = make_live_engine(42);
+        engine.state.possession_id = 20;
+        engine.state.sim_tick = 150;
+        engine.state.possession_side = Some(crate::CommandSide::Home);
+        engine.state.ball.owner_slot = Some(0);
+        engine.coach_intents[1].pre_switch_enabled = true;
+        *engine.state.defense_plans[1].matchups_mut() = [0, 1, 2, 3, 4];
+        engine.update_all_player_beliefs();
+        // Handler slot 0 calls screen targeting slot 4
+        engine.player_harnesses[7].belief.actors[0].signal_cue =
+            crate::PublicCue::CallScreen as u8;
+        engine.player_harnesses[7].belief.actors[0].signal_target_slot = 4;
+
+        // Off-ball PreSwitch: away pos 2 switches onto off 4 (neither is ball owner 0)
+        engine.player_harnesses[7].intent = ActiveIntent {
+            kind: IntentKind::SwitchAssign,
+            target_slot: 4,
+            target_xy: [11.0, 0.0],
+            start_tick: 150,
+            commit_ticks: 4,
+            elapsed_ticks: 0,
+            abort_mask: abort_flags::POSSESSION_CHANGED,
+            utility: 1.0,
+            action_engaged: false,
+        };
+        engine.translate_all_intents_to_motor(0, 1);
+        assert_eq!(engine.state.defense_plans[1].matchups()[2], 4);
+        assert_eq!(engine.state.defense_plans[1].matchups()[4], 2);
+        assert!(engine.player_harnesses[7].pre_switch_committed);
+        assert!(engine.player_harnesses[9].pre_switch_committed);
+
+        // PLH1 TLV round-trip preserves pre_switch_committed
+        let mut buf = Vec::new();
+        harness::write_plh1_tlv(&engine.player_harnesses, &mut buf);
+        let mut r = crate::canonical_le_bytes::CanonicalReader::new(&buf);
+        let decoded = harness::read_plh1_tlv_opt(&mut r).unwrap().unwrap();
+        assert!(decoded[7].pre_switch_committed);
+        assert!(decoded[9].pre_switch_committed);
+        assert!(!decoded[5].pre_switch_committed);
+    }
+
+    #[test]
     fn test_wave3_zero_hardcoding_source_scan() {
         let aff_src = strip_rust_comments(include_str!("affordance.rs"));
         let perc_src = strip_rust_comments(include_str!("perception.rs"));

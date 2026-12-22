@@ -719,7 +719,8 @@ impl SimulationEngine {
                     extra_pass_to_corner: false,
                     open_corner_3_attempt: is_three && c_geom < 0.25 && oy.abs() > 5.5,
                     handler_tov: false,
-                    pre_switch_triggered: false,
+                    pre_switch_triggered: (0..5)
+                        .any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
                     big_forced_iso: false,
                 });
             }

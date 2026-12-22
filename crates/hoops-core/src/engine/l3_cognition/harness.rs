@@ -562,6 +562,8 @@ pub struct PlayerHarness {
     pub last_switch_pair_mask: u8,
     /// 最近一次已提交换防的拍号
     pub last_switch_tick: u32,
+    /// 本回合是否已执行真实无球预换防（Pre-Switch），供 L2 挡拆审计准确记录
+    pub pre_switch_committed: bool,
 }
 
 impl Default for PlayerHarness {
@@ -581,6 +583,7 @@ impl Default for PlayerHarness {
             ball_acquired_tick: 0,
             last_switch_pair_mask: 0,
             last_switch_tick: 0,
+            pre_switch_committed: false,
         }
     }
 }
@@ -612,6 +615,7 @@ impl PlayerHarness {
         self.ball_acquired_tick = current_tick;
         self.last_switch_pair_mask = 0;
         self.last_switch_tick = 0;
+        self.pre_switch_committed = false;
     }
 }
 
@@ -727,7 +731,8 @@ fn write_player_harness(h: &PlayerHarness, out: &mut Vec<u8>) {
         | (u8::from(h.motor.crash_board) << 2)
         | (u8::from(h.motor.avoidance_exempt) << 3)
         | (u8::from(h.intent.action_engaged) << 4)
-        | (u8::from(h.lane_was_open) << 5);
+        | (u8::from(h.lane_was_open) << 5)
+        | (u8::from(h.pre_switch_committed) << 6);
     motor_flags.write_canonical_le(out);
     h.motor
         .action_override
@@ -859,6 +864,7 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
         ball_acquired_tick,
         last_switch_pair_mask: 0,
         last_switch_tick: 0,
+        pre_switch_committed: (motor_flags & 64) != 0,
     })
 }
 

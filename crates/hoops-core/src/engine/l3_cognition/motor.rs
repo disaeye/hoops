@@ -461,9 +461,24 @@ impl SimulationEngine {
                 let other_slot = def_idx * 5 + other_def;
                 let other_new_off_slot = (off_idx * 5 + other_new_off_pos) as u8;
                 // 同步更新发起方与被动方双方的换防冷却与接管意图，杜绝跨拍反复换回（ping-pong）
+                let obs_owner = self.player_harnesses[slot].belief.ball.owner_slot;
+                let is_offball_pre_switch = self.coach_intents[def_idx].pre_switch_enabled
+                    && usize::from(obs_owner) < 10
+                    && usize::from(obs_owner) / 5 == off_idx
+                    && obs_owner != h_intent.target_slot
+                    && obs_owner != other_new_off_slot
+                    && {
+                        let hb = self.player_harnesses[slot].belief.actors[usize::from(obs_owner)];
+                        hb.active
+                            && hb.signal_cue == crate::PublicCue::CallScreen as u8
+                            && hb.signal_target_slot == h_intent.target_slot
+                    };
                 let init_h = &mut self.player_harnesses[slot];
                 init_h.last_switch_pair_mask = pair_mask;
                 init_h.last_switch_tick = sim_tick;
+                if is_offball_pre_switch {
+                    init_h.pre_switch_committed = true;
+                }
                 init_h.next_decision_tick = sim_tick;
                 init_h.intent.kind = if init_h.belief.ball.owner_slot == h_intent.target_slot {
                     IntentKind::GuardBall
@@ -482,6 +497,9 @@ impl SimulationEngine {
                 let other_h = &mut self.player_harnesses[other_slot];
                 other_h.last_switch_pair_mask = pair_mask;
                 other_h.last_switch_tick = sim_tick;
+                if is_offball_pre_switch {
+                    other_h.pre_switch_committed = true;
+                }
                 other_h.next_decision_tick = sim_tick;
                 // 严格依据被动换防人自身 WorldBelief 判定接管持球人还是无球人（零上帝视角偷读）
                 other_h.intent.kind = if other_h.belief.ball.owner_slot == other_new_off_slot {
@@ -1225,7 +1243,7 @@ impl SimulationEngine {
                 extra_pass_to_corner: false,
                 open_corner_3_attempt: false,
                 handler_tov: false,
-                pre_switch_triggered: false,
+                pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
                 big_forced_iso: false,
             });
         }
@@ -1403,7 +1421,7 @@ impl SimulationEngine {
                                 extra_pass_to_corner: false,
                                 open_corner_3_attempt: false,
                                 handler_tov: false,
-                                pre_switch_triggered: false,
+                                pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
                                 big_forced_iso: false,
                             });
                         }
@@ -1490,7 +1508,7 @@ impl SimulationEngine {
                         extra_pass_to_corner: false,
                         open_corner_3_attempt: false,
                         handler_tov: false,
-                        pre_switch_triggered: false,
+                        pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
                         big_forced_iso: false,
                     });
                 }
@@ -1763,7 +1781,7 @@ impl SimulationEngine {
                 extra_pass_to_corner: is_extra_pass,
                 open_corner_3_attempt: false,
                 handler_tov: false,
-                pre_switch_triggered: false,
+                pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
                 big_forced_iso: false,
             });
         }
