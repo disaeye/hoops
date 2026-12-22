@@ -777,16 +777,73 @@ impl SimulationEngine {
         });
 
         if let Some((scr_slot, scr_xy)) = screen_xy_opt {
+            // M61: 实时 0-alloc 求值己方 pnr_rules 条件规则（Drop / Switch / Blitz / Ice / HighShowAndRecover）
+            let scr_pos = usize::from(scr_slot) % 5;
+            let base_m = self.state.defense_plans[ctx.def_idx].matchups();
+            let scr_def_pos = (0..5)
+                .find(|&d_pos| usize::from(ctx.eff_matchups[d_pos]).min(4) == scr_pos)
+                .unwrap_or(ctx.pos_idx);
+            let handler_roster =
+                self.state.team_states[ctx.off_idx].active_lineup_slots[ctx.my_off_slot % 5];
+            let screener_roster =
+                self.state.team_states[ctx.off_idx].active_lineup_slots[scr_pos];
+            let scr_def_roster =
+                self.state.team_states[ctx.def_idx].active_lineup_slots[scr_def_pos];
+            let (resolved_cov, on_ball_action, _help_rule) = if handler_roster != ROSTER_IDX_NONE
+                && screener_roster != ROSTER_IDX_NONE
+                && scr_def_roster != ROSTER_IDX_NONE
+            {
+                self.resolve_live_pnr_coverage(
+                    ctx.def_idx,
+                    ctx.off_idx,
+                    handler_roster,
+                    screener_roster,
+                    ctx.roster,
+                    scr_def_roster,
+                )
+            } else {
+                (crate::enums::PnrCoverageKind::Drop, 1, 0)
+            };
+
+            let (over_align, under_align, switch_cov_align) = match resolved_cov {
+                crate::enums::PnrCoverageKind::Switch => (-0.06_f32, -0.18_f32, 0.28_f32),
+                crate::enums::PnrCoverageKind::Drop => {
+                    if on_ball_action == 0 {
+                        (0.02_f32, 0.22_f32, -0.24_f32)
+                    } else {
+                        (0.22_f32, -0.04_f32, -0.24_f32)
+                    }
+                }
+                crate::enums::PnrCoverageKind::Ice => (0.24_f32, -0.10_f32, -0.22_f32),
+                crate::enums::PnrCoverageKind::Blitz => (0.26_f32, -0.22_f32, -0.26_f32),
+                crate::enums::PnrCoverageKind::HighShowAndRecover => {
+                    (0.24_f32, -0.12_f32, -0.18_f32)
+                }
+            };
+
             // 挡拆三选一：FightOverScreen（高侧贴持球人挤过）vs GoUnderScreen（低侧绕掩护篮筐侧）vs SwitchAssign（换防）
-            // 从掩护人指向持球人的侧向分量，用于明确分离高侧挤过与低侧绕下路线
             let sh_x = ctx.my_off_xy[0] - scr_xy[0];
             let sh_y = ctx.my_off_xy[1] - scr_xy[1];
             let sh_len = libm::hypot(sh_x, sh_y).max(0.25);
             let high_ux = sh_x / sh_len;
             let high_uy = sh_y / sh_len;
-            let (ox, oy) = ctx
-                .nav_bounds
-                .clamp(ctx.my_off_xy[0] + ux * 0.72, ctx.my_off_xy[1] + uy * 0.72);
+            // Ice 强制挤向边线（y==0 时按 attack_dir 破平保证严格 180° 对称）
+            let ice_shade_y = if resolved_cov == crate::enums::PnrCoverageKind::Ice {
+                let side_sign = if ctx.my_off_xy[1] > 0.0
+                    || (ctx.my_off_xy[1] == 0.0 && ctx.attack_dir > 0.0)
+                {
+                    1.0
+                } else {
+                    -1.0
+                };
+                -0.45 * side_sign
+            } else {
+                0.0
+            };
+            let (ox, oy) = ctx.nav_bounds.clamp(
+                ctx.my_off_xy[0] + ux * 0.72,
+                ctx.my_off_xy[1] + uy * 0.72 + ice_shade_y,
+            );
             let over_xy = [ox, oy];
             let (ux_p, uy_p) = ctx.nav_bounds.clamp(
                 scr_xy[0] + ux * 1.18 - high_ux * 0.32,
@@ -798,7 +855,6 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            // 射手重力高或读秒末段 -> 挤过或换防（绝不在 <=5.5s 绕下送干拔）；弱射手 -> 绕下更优
             let late_clock_over_bias = if ctx.adv.situation == CourtSituation::LateClock {
                 0.14_f32
             } else {
@@ -813,7 +869,7 @@ impl SimulationEngine {
                     + screen_cue_readiness
                     + late_clock_over_bias,
                 spacing_value: 0.0,
-                coach_alignment: 0.0,
+                coach_alignment: over_align,
                 risk_cost: 0.10 + if own_in_bonus { 0.06 } else { 0.0 },
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -830,7 +886,7 @@ impl SimulationEngine {
                     + (1.0 - ctx.shooter_gravity) * 0.48
                     + screen_cue_readiness,
                 spacing_value: 0.0,
-                coach_alignment: 0.0,
+                coach_alignment: under_align,
                 risk_cost: ctx.shooter_gravity * 0.30 + late_clock_over_bias,
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -839,30 +895,39 @@ impl SimulationEngine {
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::ARRIVED_TARGET,
             });
-            // 仅当掩护人确实贴近持球人（< 2.3m）且其对位防守人已就位在换防交接半径内（< 2.7m）时才允许换防，
-            // 严禁相距 4m 时单方面改写 matchups 造成全场漏人。
             let scr_d_to_h =
                 libm::hypot(scr_xy[0] - ctx.my_off_xy[0], scr_xy[1] - ctx.my_off_xy[1]);
-            let scr_pos = usize::from(scr_slot) % 5;
-            let base_m = self.state.defense_plans[ctx.def_idx].matchups();
             let scr_def_close = ctx.eff_matchups == base_m
-                && (0..5).any(|d_pos| {
-                    usize::from(base_m[d_pos]).min(4) == scr_pos && {
-                        let ds = ctx.def_idx * 5 + d_pos;
-                        belief.actors[ds].active
-                            && libm::hypot(
-                                belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
-                                belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
-                            ) < 2.7
-                    }
-                });
+                && {
+                    let ds = ctx.def_idx * 5 + scr_def_pos;
+                    belief.actors[ds].active
+                        && libm::hypot(
+                            belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
+                            belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
+                        ) < 2.7
+                };
             let my_d_to_scr = libm::hypot(ctx.my_xy[0] - scr_xy[0], ctx.my_xy[1] - scr_xy[1]);
-            let switch_ev_boost = (coach.pnr_switch_bias - 0.35).clamp(-0.15, 0.30) * 0.45;
+            let sw_height_ok = if screener_roster != ROSTER_IDX_NONE {
+                let scr_h = self.teams[ctx.off_idx].players[usize::from(screener_roster) % 15]
+                    .physical
+                    .height_cm;
+                let my_h = self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15]
+                    .physical
+                    .height_cm;
+                (scr_h - my_h).abs() <= f64::from(coach.switch_max_height_diff_cm) + 2.0
+            } else {
+                true
+            };
             let sw_pair_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << scr_pos);
             let sw_h = &self.player_harnesses[ctx.slot];
             let sw_on_cooldown = sw_h.last_switch_pair_mask == sw_pair_mask
                 && self.state.sim_tick.saturating_sub(sw_h.last_switch_tick) < 25;
-            if scr_d_to_h < 2.3 && my_d_to_scr < 2.7 && scr_def_close && !sw_on_cooldown {
+            if scr_d_to_h < 2.3
+                && my_d_to_scr < 2.7
+                && scr_def_close
+                && !sw_on_cooldown
+                && sw_height_ok
+            {
                 out.push(Affordance {
                     kind: IntentKind::SwitchAssign,
                     target_slot: scr_slot,
@@ -876,7 +941,7 @@ impl SimulationEngine {
                         + ctx.shooter_gravity * 0.24
                         + screen_cue_readiness,
                     spacing_value: 0.0,
-                    coach_alignment: switch_ev_boost,
+                    coach_alignment: switch_cov_align,
                     risk_cost: 0.08,
                     commit_ticks: 5,
                     abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1140,59 +1205,180 @@ impl SimulationEngine {
                 | abort_flags::SHOT_RELEASED,
         });
 
-        // 对称防守感知：掩护人防守者观测到公开 CallScreen / SlipOrRoll 信号，提前进入延误/沉退/换防/协防博弈
+        // M61 对称挡拆掩护人防守响应：实时求值 pnr_rules，按 Drop/Ice/Blitz/HighShowAndRecover/Switch 执行大个子半边职责
         let guarding_called_screener = ctx.handler_calling_screen
             && my_off_belief.active
             && (ctx.handler_screen_target == ctx.my_off_slot as u8 || dist_off_to_ball < 3.5);
+        let guarding_active_screener = ctx.has_handler
+            && my_off_belief.active
+            && my_off_belief.action_cue == PlayerActionState::SetScreen as u8
+            && dist_off_to_ball < 3.6;
         let base_m_ob = self.state.defense_plans[ctx.def_idx].matchups();
         let handler_pos_ob = ctx.handler_slot % 5;
-        let handler_def_close = ctx.eff_matchups == base_m_ob
-            && (0..5).any(|d_pos| {
-                usize::from(base_m_ob[d_pos]).min(4) == handler_pos_ob && {
-                    let ds = ctx.def_idx * 5 + d_pos;
-                    belief.actors[ds].active
-                        && libm::hypot(
-                            belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
-                            belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
-                        ) < 2.7
-                }
-            });
-        let sw_pair_mask_ob = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << handler_pos_ob);
-        let sw_on_cooldown_ob = harness.last_switch_pair_mask == sw_pair_mask_ob
-            && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25;
-        if guarding_called_screener
-            && ctx.has_handler
-            && my_off_belief.action_cue == PlayerActionState::SetScreen as u8
-            && dist_off_to_ball < 2.3
-            && handler_def_close
-            && !sw_on_cooldown_ob
-            && libm::hypot(
-                ctx.my_xy[0] - ctx.handler_xy[0],
-                ctx.my_xy[1] - ctx.handler_xy[1],
-            ) < 2.7
-        {
+        let handler_def_pos_ob = (0..5)
+            .find(|&d_pos| usize::from(ctx.eff_matchups[d_pos]).min(4) == handler_pos_ob)
+            .unwrap_or(ctx.pos_idx);
+        if guarding_active_screener {
+            let handler_roster =
+                self.state.team_states[ctx.off_idx].active_lineup_slots[handler_pos_ob];
+            let screener_roster =
+                self.state.team_states[ctx.off_idx].active_lineup_slots[ctx.my_off_slot % 5];
+            let h_def_roster =
+                self.state.team_states[ctx.def_idx].active_lineup_slots[handler_def_pos_ob];
+            let (resolved_cov_ob, _, _) = if handler_roster != ROSTER_IDX_NONE
+                && screener_roster != ROSTER_IDX_NONE
+                && h_def_roster != ROSTER_IDX_NONE
+            {
+                self.resolve_live_pnr_coverage(
+                    ctx.def_idx,
+                    ctx.off_idx,
+                    handler_roster,
+                    screener_roster,
+                    h_def_roster,
+                    ctx.roster,
+                )
+            } else {
+                (crate::enums::PnrCoverageKind::Drop, 1, 0)
+            };
             let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
             let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
-            let h_to_rim_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
-            let (swx, swy) = ctx.nav_bounds.clamp(
-                ctx.handler_xy[0] + (h_to_rim_x / h_to_rim_len) * 0.95,
-                ctx.handler_xy[1] + (h_to_rim_y / h_to_rim_len) * 0.95,
+            let h_to_rim_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.25);
+            let h_ux = h_to_rim_x / h_to_rim_len;
+            let h_uy = h_to_rim_y / h_to_rim_len;
+            let d_me_to_h = libm::hypot(
+                ctx.my_xy[0] - ctx.handler_xy[0],
+                ctx.my_xy[1] - ctx.handler_xy[1],
             );
-            let switch_ev_boost_ob = (coach.pnr_switch_bias - 0.35).clamp(-0.15, 0.30) * 0.45;
-            out.push(Affordance {
-                kind: IntentKind::SwitchAssign,
-                target_slot: ctx.handler_slot as u8,
-                target_xy: [swx, swy],
-                expected_value: BASE_POSS_EPV * 0.82,
-                spacing_value: 0.0,
-                coach_alignment: switch_ev_boost_ob,
-                risk_cost: 0.10,
-                commit_ticks: 5,
-                abort_mask: abort_flags::POSSESSION_CHANGED
-                    | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::SHOT_WINDUP
-                    | abort_flags::SHOT_RELEASED,
-            });
+
+            match resolved_cov_ob {
+                crate::enums::PnrCoverageKind::Blitz => {
+                    if d_me_to_h < 4.0 {
+                        let (bx, by) = ctx.nav_bounds.clamp(
+                            ctx.handler_xy[0] + h_ux * 0.85,
+                            ctx.handler_xy[1] + h_uy * 0.85,
+                        );
+                        out.push(Affordance {
+                            kind: IntentKind::GuardBall,
+                            target_slot: ctx.handler_slot as u8,
+                            target_xy: [bx, by],
+                            expected_value: BASE_POSS_EPV * 0.96,
+                            spacing_value: 0.0,
+                            coach_alignment: 0.26,
+                            risk_cost: 0.12,
+                            commit_ticks: 3,
+                            abort_mask: abort_flags::POSSESSION_CHANGED
+                                | abort_flags::BALL_OWNER_CHANGED
+                                | abort_flags::PASS_IN_FLIGHT
+                                | abort_flags::SHOT_RELEASED,
+                        });
+                    }
+                }
+                crate::enums::PnrCoverageKind::HighShowAndRecover => {
+                    if d_me_to_h < 4.2 {
+                        let (hx, hy) = ctx.nav_bounds.clamp(
+                            ctx.my_off_xy[0] + h_ux * 0.95,
+                            ctx.my_off_xy[1] + h_uy * 0.95,
+                        );
+                        out.push(Affordance {
+                            kind: IntentKind::StuntRecover,
+                            target_slot: ctx.handler_slot as u8,
+                            target_xy: [hx, hy],
+                            expected_value: BASE_POSS_EPV * 0.92,
+                            spacing_value: 0.0,
+                            coach_alignment: 0.22,
+                            risk_cost: 0.08,
+                            commit_ticks: 2,
+                            abort_mask: abort_flags::POSSESSION_CHANGED
+                                | abort_flags::BALL_OWNER_CHANGED
+                                | abort_flags::PASS_IN_FLIGHT
+                                | abort_flags::SHOT_RELEASED,
+                        });
+                    }
+                }
+                crate::enums::PnrCoverageKind::Drop | crate::enums::PnrCoverageKind::Ice => {
+                    // 沉退护筐走廊：Drop 退守持球人与篮筐连线深处 2.4m，Ice 偏向边线封死底线通道
+                    let ice_y = if resolved_cov_ob == crate::enums::PnrCoverageKind::Ice {
+                        let side_sign = if ctx.handler_xy[1] > 0.0
+                            || (ctx.handler_xy[1] == 0.0 && ctx.attack_dir > 0.0)
+                        {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        0.75 * side_sign
+                    } else {
+                        0.0
+                    };
+                    let (dx, dy) = ctx.nav_bounds.clamp(
+                        ctx.my_off_xy[0] + h_ux * 2.40,
+                        ctx.my_off_xy[1] + h_uy * 2.40 + ice_y,
+                    );
+                    out.push(Affordance {
+                        kind: IntentKind::HelpRim,
+                        target_slot: ctx.my_off_slot as u8,
+                        target_xy: [dx, dy],
+                        expected_value: BASE_POSS_EPV * 0.90,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.22,
+                        risk_cost: 0.06,
+                        commit_ticks: 4,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT
+                            | abort_flags::SHOT_RELEASED,
+                    });
+                }
+                crate::enums::PnrCoverageKind::Switch => {
+                    let handler_def_close = ctx.eff_matchups == base_m_ob
+                        && {
+                            let ds = ctx.def_idx * 5 + handler_def_pos_ob;
+                            belief.actors[ds].active
+                                && libm::hypot(
+                                    belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
+                                    belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
+                                ) < 2.7
+                        };
+                    let sw_pair_mask_ob = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << handler_pos_ob);
+                    let sw_on_cooldown_ob = harness.last_switch_pair_mask == sw_pair_mask_ob
+                        && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25;
+                    let sw_height_ok_ob = if handler_roster != ROSTER_IDX_NONE {
+                        let h_cm = self.teams[ctx.off_idx].players[usize::from(handler_roster) % 15]
+                            .physical
+                            .height_cm;
+                        let my_cm = self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15]
+                            .physical
+                            .height_cm;
+                        (h_cm - my_cm).abs() <= f64::from(coach.switch_max_height_diff_cm) + 2.0
+                    } else {
+                        true
+                    };
+                    if dist_off_to_ball < 2.3
+                        && handler_def_close
+                        && !sw_on_cooldown_ob
+                        && sw_height_ok_ob
+                        && d_me_to_h < 2.7
+                    {
+                        let (swx, swy) = ctx.nav_bounds.clamp(
+                            ctx.handler_xy[0] + h_ux * 0.95,
+                            ctx.handler_xy[1] + h_uy * 0.95,
+                        );
+                        out.push(Affordance {
+                            kind: IntentKind::SwitchAssign,
+                            target_slot: ctx.handler_slot as u8,
+                            target_xy: [swx, swy],
+                            expected_value: BASE_POSS_EPV * 0.84,
+                            spacing_value: 0.0,
+                            coach_alignment: 0.26,
+                            risk_cost: 0.08,
+                            commit_ticks: 5,
+                            abort_mask: abort_flags::POSSESSION_CHANGED
+                                | abort_flags::BALL_OWNER_CHANGED
+                                | abort_flags::SHOT_WINDUP
+                                | abort_flags::SHOT_RELEASED,
+                        });
+                    }
+                }
+            }
         }
 
         // M9-D DeadDribble 停球紧逼/短夹击：仅在近身（< 2.6m）且读秒/高压/近筐战术成立时上抢，避免无端弃防外线射手
@@ -1268,6 +1454,7 @@ impl SimulationEngine {
         let drive_threat = ctx.shell.rim_help_triggered
             || ctx.shell.handler_penetrating_perimeter
             || guarding_called_screener
+            || guarding_active_screener
             || ctx.my_off_slip_or_roll
             || ctx.any_roller_visible;
         if drive_threat {
@@ -1275,7 +1462,7 @@ impl SimulationEngine {
             self.push_defense_help_and_stunt(
                 ctx,
                 &metrics,
-                guarding_called_screener,
+                guarding_called_screener || guarding_active_screener,
                 dist_off_to_ball,
                 out,
             );
@@ -1369,7 +1556,7 @@ impl SimulationEngine {
         &self,
         ctx: &DefenseCtx,
         metrics: &HelpDecisionMetrics,
-        guarding_called_screener: bool,
+        guarding_active_screener: bool,
         dist_off_to_ball: f64,
         out: &mut AffordanceSet,
     ) {
@@ -1382,25 +1569,25 @@ impl SimulationEngine {
             ShellRole::LowMan => {
                 ctx.shell.rim_help_triggered
                     || ctx.shell.handler_beat_primary
-                    || guarding_called_screener
+                    || guarding_active_screener
                     || ctx.my_off_slip_or_roll
             }
             ShellRole::NailHelper => {
-                guarding_called_screener
+                guarding_active_screener
                     || ctx.my_off_slip_or_roll
                     || (metrics.rim_helpers_closer == 0
                         && metrics.handler_dist_rim < 4.2
                         && (ctx.shell.handler_beat_primary || metrics.handler_dist_rim < 3.4))
             }
             ShellRole::StrongSideDeny => {
-                guarding_called_screener
+                guarding_active_screener
                     || ctx.my_off_slip_or_roll
                     || (metrics.rim_helpers_closer == 0
                         && metrics.handler_dist_rim < 3.0
                         && ctx.shell.handler_beat_primary)
             }
             ShellRole::WeakSidePerimeter => {
-                guarding_called_screener
+                guarding_active_screener
                     || ctx.my_off_slip_or_roll
                     || (metrics.rim_helpers_closer == 0
                         && metrics.handler_dist_rim < 3.6
@@ -1409,7 +1596,7 @@ impl SimulationEngine {
             ShellRole::OnBall => false,
         };
         let my_off_actor = &self.player_harnesses[ctx.slot].belief.actors[ctx.my_off_slot];
-        let screener_set_ramp = if guarding_called_screener
+        let screener_set_ramp = if guarding_active_screener
             && my_off_actor.active
             && my_off_actor.action_cue == PlayerActionState::SetScreen as u8
         {
@@ -1430,7 +1617,7 @@ impl SimulationEngine {
             } else {
                 1.0
             };
-            let drop_blend = if guarding_called_screener {
+            let drop_blend = if guarding_active_screener {
                 let perim_ramp = ((metrics.handler_dist_rim - 4.2) / 3.5).clamp(0.0, 1.0);
                 let drop_scale = ((f64::from(coach.pnr_drop_bias) - 0.25) / 0.45).clamp(0.0, 1.0);
                 perim_ramp * drop_scale * roll_retract_ramp
@@ -1444,7 +1631,7 @@ impl SimulationEngine {
                 (ctx.handler_xy[1] * drop_y_scale).clamp(-2.4, 2.4),
             );
             let help_rim_xy = [hrx, hry];
-            let pnr_drop_awareness = if guarding_called_screener { 0.18 } else { 0.0 };
+            let pnr_drop_awareness = if guarding_active_screener { 0.18 } else { 0.0 };
             let roller_tag_awareness = if ctx.my_off_slip_or_roll {
                 0.16_f32
             } else if ctx.any_roller_visible {
@@ -1538,24 +1725,24 @@ impl SimulationEngine {
         //    其余角色仅在面对掩护延误或强侧近距离突破时触发，杜绝无球防守人原地乱晃。
         let allow_stunt = match ctx.shell.role {
             ShellRole::NailHelper => {
-                ctx.shell.handler_penetrating_perimeter || guarding_called_screener
+                ctx.shell.handler_penetrating_perimeter || guarding_active_screener
             }
             ShellRole::LowMan => {
                 ctx.shell.handler_penetrating_perimeter
-                    || guarding_called_screener
+                    || guarding_active_screener
                     || ctx.any_roller_visible
             }
             ShellRole::StrongSideDeny => {
-                guarding_called_screener
+                guarding_active_screener
                     || (ctx.shell.handler_penetrating_perimeter
                         && metrics.handler_dist_rim < 4.5
                         && dist_off_to_ball < 4.2)
             }
-            ShellRole::WeakSidePerimeter => guarding_called_screener || ctx.any_roller_visible,
+            ShellRole::WeakSidePerimeter => guarding_active_screener || ctx.any_roller_visible,
             ShellRole::OnBall => false,
         };
         if allow_stunt {
-            let (stx, sty) = if ctx.shell.role == ShellRole::NailHelper && !guarding_called_screener
+            let (stx, sty) = if ctx.shell.role == ShellRole::NailHelper && !guarding_active_screener
             {
                 ctx.nav_bounds.clamp(
                     ctx.my_off_xy[0] * 0.45
@@ -1565,7 +1752,7 @@ impl SimulationEngine {
                         + ctx.shell.nail_xy[1] * 0.35
                         + ctx.handler_xy[1] * 0.20,
                 )
-            } else if guarding_called_screener {
+            } else if guarding_active_screener {
                 // 挡拆高延误/夹击（High Show / Blitz）：随 pnr_blitz_bias 平滑前顶至掩护上沿（持球人近筐侧 1.05m），
                 // 真正延误持球人出球并迫使短顺下，而非滞留在掩护人身后
                 let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
@@ -1587,7 +1774,7 @@ impl SimulationEngine {
                 )
             };
             let stunt_xy = [stx, sty];
-            let pnr_hedge_awareness = if guarding_called_screener {
+            let pnr_hedge_awareness = if guarding_active_screener {
                 0.18
             } else if ctx.any_roller_visible {
                 0.06_f32

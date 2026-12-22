@@ -70,6 +70,8 @@ pub struct DiagnosticPerceptionStage {
     pub observed_pnr_coverage: String,
     #[serde(default)]
     pub planned_pnr_coverage: String,
+    #[serde(default)]
+    pub resolved_pnr_coverage: Option<String>,
     pub pnr_screen_angle_quality: f64,
     pub pnr_roller_advantage_cm: i16,
     pub help_pull_count: u8,

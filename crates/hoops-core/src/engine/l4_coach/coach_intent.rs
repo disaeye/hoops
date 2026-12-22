@@ -32,6 +32,10 @@ impl DefensePlaybooks {
         self.index_of(gameplan_id).map(|i| &self.0[i])
     }
 
+    pub(in crate::engine) fn get_by_index(&self, idx: usize) -> Option<&CompiledDefenseGameplan> {
+        self.0.get(idx)
+    }
+
     #[cfg(test)]
     pub(in crate::engine) fn get_mut(
         &mut self,
@@ -249,6 +253,86 @@ impl DefensiveRole {
     }
 }
 
+/// 正交防守阵型结构（0-alloc, `Copy`），与挡拆覆盖和压迫区域解耦。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DefensiveShellStructure {
+    #[default]
+    ManToMan = 0,
+    Zone23 = 1,
+    Zone32 = 2,
+    Zone131 = 3,
+}
+
+impl DefensiveShellStructure {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::ManToMan),
+            1 => Ok(Self::Zone23),
+            2 => Ok(Self::Zone32),
+            3 => Ok(Self::Zone131),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "DefensiveShellStructure",
+                value: v as u32,
+            }),
+        }
+    }
+
+    #[inline]
+    pub const fn is_zone(self) -> bool {
+        !matches!(self, Self::ManToMan)
+    }
+}
+
+/// 正交压迫起始区域（0-alloc, `Copy`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum BallPressureZone {
+    #[default]
+    HalfCourt = 0,
+    ThreeQuarter = 1,
+    FullCourtPress = 2,
+}
+
+impl BallPressureZone {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::HalfCourt),
+            1 => Ok(Self::ThreeQuarter),
+            2 => Ok(Self::FullCourtPress),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "BallPressureZone",
+                value: v as u32,
+            }),
+        }
+    }
+}
+
+/// 将历史 `base_scheme`（0=Drop/Base, 1=Switch-All, 2=Blitz-Heavy, 3=Zone）映射为正交 `(防守结构, 默认挡拆覆盖)`。
+#[inline]
+pub const fn decode_legacy_base_scheme(
+    base_scheme: u8,
+) -> (DefensiveShellStructure, PnrCoverageKind) {
+    match base_scheme {
+        1 => (DefensiveShellStructure::ManToMan, PnrCoverageKind::Switch),
+        2 => (DefensiveShellStructure::ManToMan, PnrCoverageKind::Blitz),
+        3 => (DefensiveShellStructure::Zone23, PnrCoverageKind::Drop),
+        _ => (DefensiveShellStructure::ManToMan, PnrCoverageKind::Drop),
+    }
+}
+
 /// L4 教练发给**己方球员**的共享战术意图先验（0-alloc, `Copy`）。
 ///
 /// 球员在 `l3_cognition::affordance` 与 `l3_cognition::policy` 中仅将己方 `CoachIntent`
@@ -288,6 +372,22 @@ pub struct CoachIntent {
     pub perimeter_pressure: f32,
     /// 弱侧协防积极度 `[0.0, 1.0]`
     pub help_aggressiveness: f32,
+    /// 己方 `DefensePlaybooks` 零分配只读索引（`u16::MAX` 表示无匹配配置）
+    pub gameplan_idx: u16,
+    /// 正交防守壳层结构（人盯人 / 2-3 联防等）
+    pub shell_structure: DefensiveShellStructure,
+    /// 正交球权压迫区域（半场 / 四分之三场 / 全场紧逼）
+    pub ball_pressure_zone: BallPressureZone,
+    /// 换防允许的最大身高差阈值（cm）
+    pub switch_max_height_diff_cm: f32,
+    /// 是否启用预先换防（Pre-Switch）
+    pub pre_switch_enabled: bool,
+    /// 预先换防触发半径（m）
+    pub pre_switch_trigger_radius_m: f32,
+    /// 是否启用低位错位抢换（Scram-Switch）
+    pub scram_switch_enabled: bool,
+    /// 是否启用底线突破剥离换防（Peel-Switch）
+    pub peel_switch_enabled: bool,
 }
 
 impl Default for CoachIntent {
@@ -320,6 +420,14 @@ impl Default for CoachIntent {
             pnr_blitz_bias: 0.20,
             perimeter_pressure: 0.55,
             help_aggressiveness: 0.55,
+            gameplan_idx: u16::MAX,
+            shell_structure: DefensiveShellStructure::ManToMan,
+            ball_pressure_zone: BallPressureZone::HalfCourt,
+            switch_max_height_diff_cm: 15.0,
+            pre_switch_enabled: false,
+            pre_switch_trigger_radius_m: 2.2,
+            scram_switch_enabled: false,
+            peel_switch_enabled: false,
         }
     }
 }
@@ -1082,7 +1190,25 @@ impl SimulationEngine {
 
         // 己方防守原则（仅读己方 defense_plans[team_idx]）
         let plan = &self.state.defense_plans[team_idx];
-        let gameplan = self.defenses.get(&plan.gameplan_id());
+        let gameplan_idx = self
+            .defenses
+            .index_of(&plan.gameplan_id())
+            .and_then(|i| u16::try_from(i).ok())
+            .unwrap_or(u16::MAX);
+        let gameplan = self.defenses.get_by_index(usize::from(gameplan_idx));
+        let (shell_structure, _) = gameplan
+            .map(|gp| decode_legacy_base_scheme(gp.base_scheme))
+            .unwrap_or((DefensiveShellStructure::ManToMan, PnrCoverageKind::Drop));
+        let switch_max_height_diff_cm = gameplan
+            .map(|gp| gp.switch_max_height_diff_cm as f32)
+            .unwrap_or(15.0);
+        let pre_switch_enabled = gameplan.is_some_and(|gp| gp.pre_switch_enabled);
+        let pre_switch_trigger_radius_m = gameplan
+            .map(|gp| gp.pre_switch_trigger_radius_m as f32)
+            .unwrap_or(2.2);
+        let scram_switch_enabled = gameplan.is_some_and(|gp| gp.scram_switch_enabled);
+        let peel_switch_enabled = gameplan.is_some_and(|gp| gp.peel_switch_enabled);
+        let ball_pressure_zone = BallPressureZone::HalfCourt;
         let (pnr_drop_bias, pnr_switch_bias, pnr_blitz_bias) =
             match self.audit_defensive_coverage(team_idx) {
                 PnrCoverageKind::Switch => (0.12_f32, 0.76_f32, 0.12_f32),
@@ -1130,6 +1256,14 @@ impl SimulationEngine {
             pnr_blitz_bias,
             perimeter_pressure,
             help_aggressiveness,
+            gameplan_idx,
+            shell_structure,
+            ball_pressure_zone,
+            switch_max_height_diff_cm,
+            pre_switch_enabled,
+            pre_switch_trigger_radius_m,
+            scram_switch_enabled,
+            peel_switch_enabled,
         }
     }
 
@@ -1272,11 +1406,8 @@ impl SimulationEngine {
     /// 审计用：当前生效的 PnR 掩护防守覆盖
     pub(in crate::engine) fn audit_defensive_coverage(&self, defense: usize) -> PnrCoverageKind {
         let plan = &self.state.defense_plans[defense];
-        let adaptive = plan.adaptive_coverage();
-        if adaptive.escalated {
-            return adaptive.active_coverage;
-        }
         let gameplan = self.defenses.get(&plan.gameplan_id());
+        // 与 tactics::resolve_pnr_coverage 严格统一三层优先级：override > adaptive > base_scheme
         if let (Some(gameplan), Some(rule_id)) = (gameplan, plan.pnr_rule_override()) {
             if let Some(rule) = gameplan
                 .pnr_rules
@@ -1286,10 +1417,84 @@ impl SimulationEngine {
                 return rule.coverage;
             }
         }
+        let adaptive = plan.adaptive_coverage();
+        if adaptive.escalated {
+            return adaptive.active_coverage;
+        }
         match gameplan.map(|gameplan| gameplan.base_scheme) {
-            Some(1) => PnrCoverageKind::Switch,
-            Some(2) => PnrCoverageKind::Blitz,
-            _ => PnrCoverageKind::Drop,
+            Some(base) => decode_legacy_base_scheme(base).1,
+            None => PnrCoverageKind::Drop,
+        }
+    }
+
+    /// 实时 0-alloc 挡拆条件规则求值器（仅防守方 `def_idx` 调用，严格复用 `tactics::resolve_pnr_coverage`）。
+    /// 返回 `(resolved_coverage, on_ball_action, help_rule)`：
+    /// `on_ball_action`: 0=Under, 1=Over, 2=Switch。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine) fn resolve_live_pnr_coverage(
+        &self,
+        def_idx: usize,
+        off_idx: usize,
+        handler_roster: u8,
+        screener_roster: u8,
+        handler_def_roster: u8,
+        screener_def_roster: u8,
+    ) -> (PnrCoverageKind, u8, u8) {
+        let gp_idx = usize::from(self.coach_intents[def_idx].gameplan_idx);
+        let Some(gp) = self.defenses.get_by_index(gp_idx) else {
+            let cov = self.audit_defensive_coverage(def_idx);
+            let act = match cov {
+                PnrCoverageKind::Switch => 2,
+                PnrCoverageKind::Drop => 0,
+                _ => 1,
+            };
+            return (cov, act, 0);
+        };
+        let handler_snap = &self.teams[off_idx].players[usize::from(handler_roster) % 15];
+        let screener_snap = &self.teams[off_idx].players[usize::from(screener_roster) % 15];
+        let handler_def_snap = &self.teams[def_idx].players[usize::from(handler_def_roster) % 15];
+        let screener_def_snap = &self.teams[def_idx].players[usize::from(screener_def_roster) % 15];
+        let diff_a = (screener_snap.physical.height_cm - handler_def_snap.physical.height_cm).abs();
+        let diff_b = (handler_snap.physical.height_cm - screener_def_snap.physical.height_cm).abs();
+        let matchup_height_diff_cm = diff_a.max(diff_b);
+        let def_score = i32::from(self.state.team_states[def_idx].score_on_court);
+        let off_score = i32::from(self.state.team_states[off_idx].score_on_court);
+        let def_fouls = f64::from(
+            self.state.players[usize::from(handler_def_roster)]
+                .personal_fouls
+                .max(self.state.players[usize::from(screener_def_roster)].personal_fouls),
+        );
+        let ctx = crate::tactics::PnrEvalContext {
+            handler: handler_snap,
+            screener: screener_snap,
+            screener_def: screener_def_snap,
+            matchup_height_diff_cm,
+            shot_clock_ds: f64::from(self.state.shot_clock_ds.unwrap_or(240)),
+            game_clock_ds: f64::from(self.state.game_clock_ds),
+            score_diff: f64::from(def_score - off_score),
+            defender_fouls: def_fouls,
+        };
+        let plan = &self.state.defense_plans[def_idx];
+        let adaptive = plan.adaptive_coverage();
+        let (cov, rule_idx) =
+            crate::tactics::resolve_pnr_coverage(gp, plan.pnr_rule_override(), &adaptive, &ctx);
+        if let Some(rule) = gp.pnr_rules.get(usize::from(rule_idx)) {
+            (rule.coverage, rule.on_ball_action, rule.help_rule)
+        } else if adaptive.escalated {
+            let act = match cov {
+                PnrCoverageKind::Switch => 2,
+                PnrCoverageKind::Drop => 0,
+                _ => 1,
+            };
+            (cov, act, 1)
+        } else {
+            let (_, default_cov) = decode_legacy_base_scheme(gp.base_scheme);
+            let act = match default_cov {
+                PnrCoverageKind::Switch => 2,
+                PnrCoverageKind::Drop => 0,
+                _ => 1,
+            };
+            (default_cov, act, 0)
         }
     }
 
@@ -1727,5 +1932,69 @@ mod m60_coach_intent_tests {
             low.perimeter_pressure,
             high.perimeter_pressure
         );
+    }
+
+    #[test]
+    fn test_m61_orthogonal_base_scheme_mapping_and_live_pnr_rule_eval() {
+        use crate::engine::l4_coach::coach_intent::{
+            decode_legacy_base_scheme, DefensiveShellStructure,
+        };
+        use crate::enums::PnrCoverageKind;
+        assert_eq!(
+            decode_legacy_base_scheme(0),
+            (DefensiveShellStructure::ManToMan, PnrCoverageKind::Drop)
+        );
+        assert_eq!(
+            decode_legacy_base_scheme(1),
+            (DefensiveShellStructure::ManToMan, PnrCoverageKind::Switch)
+        );
+        assert_eq!(
+            decode_legacy_base_scheme(2),
+            (DefensiveShellStructure::ManToMan, PnrCoverageKind::Blitz)
+        );
+        assert_eq!(
+            decode_legacy_base_scheme(3),
+            (DefensiveShellStructure::Zone23, PnrCoverageKind::Drop)
+        );
+
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        engine.refresh_coach_intents();
+        assert_ne!(engine.coach_intents[1].gameplan_idx, u16::MAX);
+
+        // Mutate first pnr_rule coverage and verify resolve_live_pnr_coverage responds immediately
+        let gp_id = engine.state.defense_plans[1].gameplan_id();
+        let h_r = engine.state.team_states[0].active_lineup_slots[0];
+        let s_r = engine.state.team_states[0].active_lineup_slots[4];
+        let hd_r = engine.state.team_states[1].active_lineup_slots[0];
+        let sd_r = engine.state.team_states[1].active_lineup_slots[4];
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            if let Some(first_rule) = gp.pnr_rules.first_mut() {
+                first_rule.predicates.clear();
+                first_rule.coverage = PnrCoverageKind::Blitz;
+                first_rule.on_ball_action = 1;
+            }
+        }
+        let (cov1, act1, _) = engine.resolve_live_pnr_coverage(1, 0, h_r, s_r, hd_r, sd_r);
+        assert_eq!(cov1, PnrCoverageKind::Blitz);
+        assert_eq!(act1, 1);
+
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            if let Some(first_rule) = gp.pnr_rules.first_mut() {
+                first_rule.coverage = PnrCoverageKind::Ice;
+                first_rule.on_ball_action = 0;
+            }
+        }
+        let (cov2, act2, _) = engine.resolve_live_pnr_coverage(1, 0, h_r, s_r, hd_r, sd_r);
+        assert_eq!(cov2, PnrCoverageKind::Ice);
+        assert_eq!(act2, 0);
+
+        // COI1 TLV round-trip preserves all M61 fields
+        let mut buf = Vec::new();
+        crate::engine::l3_cognition::harness::write_coi1_tlv(&engine.coach_intents, &mut buf);
+        let mut r = crate::canonical_le_bytes::CanonicalReader::new(&buf);
+        let decoded = crate::engine::l3_cognition::harness::read_coi1_tlv_opt(&mut r)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, engine.coach_intents);
     }
 }

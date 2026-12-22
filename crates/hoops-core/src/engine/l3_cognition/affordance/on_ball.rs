@@ -600,6 +600,14 @@ impl SimulationEngine {
         // 纯物理收益：突破不再白拿“折损重置保底分”，必须凭真实到达点的得分期望赢过传球与掩护
         let drive_net_ev = (1.0 - p_tov) * v_finish;
 
+        // M61 进攻端挡拆 Read & React（纯 WorldBelief）：遭遇双人夹击（Blitz）时惩罚硬突，鼓励出球惩罚短顺下
+        let blitz_trap_pen = if ctx.nearby_screener_xy.is_some()
+            && ctx.corridor.close_def_count >= 2
+        {
+            0.22_f32
+        } else {
+            0.0_f32
+        };
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
@@ -607,7 +615,7 @@ impl SimulationEngine {
             expected_value: drive_net_ev,
             spacing_value: 0.0,
             coach_alignment: 0.0,
-            risk_cost: 0.0,
+            risk_cost: blitz_trap_pen,
             commit_ticks: 4,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
@@ -840,12 +848,21 @@ impl SimulationEngine {
                 - staleness_pen)
                 .max(0.0);
 
-            let pass_coach_align = if is_hub_entry && target_nearest_def > 1.15 && p_steal < 0.22 {
-                0.16_f32
-            } else if is_initiator_handoff && p_steal < 0.20 {
-                0.14_f32
+            let blitz_escape_bonus = if ctx.nearby_screener_xy.is_some()
+                && ctx.corridor.close_def_count >= 2
+                && target_nearest_def > 1.8
+                && p_steal < 0.25
+            {
+                0.22_f32
             } else {
                 0.0_f32
+            };
+            let pass_coach_align = if is_hub_entry && target_nearest_def > 1.15 && p_steal < 0.22 {
+                0.16_f32 + blitz_escape_bonus
+            } else if is_initiator_handoff && p_steal < 0.20 {
+                0.14_f32 + blitz_escape_bonus
+            } else {
+                blitz_escape_bonus
             };
             let cand = Affordance {
                 kind: IntentKind::Pass,

@@ -900,6 +900,32 @@ impl SimulationEngine {
             defender_closeout_overshoot,
             observed_pnr_coverage,
             planned_pnr_coverage,
+            resolved_pnr_coverage: if !is_offense && pnr_screen_angle_quality > 0.05 && has_handler {
+                let h_pos = handler_slot_idx % 5;
+                let h_r = self.state.team_states[off_idx].active_lineup_slots[h_pos];
+                let scr_opt = (0..5).find(|&op| {
+                    let os = off_idx * 5 + op;
+                    os != handler_slot_idx
+                        && h.belief.actors[os].active
+                        && h.belief.actors[os].action_cue == PlayerActionState::SetScreen as u8
+                });
+                scr_opt.and_then(|s_pos| {
+                    let s_r = self.state.team_states[off_idx].active_lineup_slots[s_pos];
+                    let bm = self.state.defense_plans[def_idx].matchups();
+                    let hd_pos = (0..5).find(|&dp| usize::from(bm[dp]).min(4) == h_pos).unwrap_or(0);
+                    let sd_pos = (0..5).find(|&dp| usize::from(bm[dp]).min(4) == s_pos).unwrap_or(0);
+                    let hd_r = self.state.team_states[def_idx].active_lineup_slots[hd_pos];
+                    let sd_r = self.state.team_states[def_idx].active_lineup_slots[sd_pos];
+                    if h_r != ROSTER_IDX_NONE && s_r != ROSTER_IDX_NONE && hd_r != ROSTER_IDX_NONE && sd_r != ROSTER_IDX_NONE {
+                        let (cov, _, _) = self.resolve_live_pnr_coverage(def_idx, off_idx, h_r, s_r, hd_r, sd_r);
+                        Some(format!("{cov:?}"))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            },
             pnr_screen_angle_quality,
             pnr_roller_advantage_cm,
             help_pull_count: paint_rim_protectors,

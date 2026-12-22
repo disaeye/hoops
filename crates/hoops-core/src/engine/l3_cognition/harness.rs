@@ -957,6 +957,18 @@ pub(crate) fn write_coi1_tlv(intents: &[crate::CoachIntent; 2], out: &mut Vec<u8
             role.as_u8().write_canonical_le(out);
         }
     }
+    // M61 战术契约正交字段扩展（向后兼容历史 COI1 快照）
+    for ci in intents {
+        ci.gameplan_idx.write_canonical_le(out);
+        ci.shell_structure.as_u8().write_canonical_le(out);
+        ci.ball_pressure_zone.as_u8().write_canonical_le(out);
+        write_f32_le(ci.switch_max_height_diff_cm, out);
+        write_f32_le(ci.pre_switch_trigger_radius_m, out);
+        let flags = u8::from(ci.pre_switch_enabled)
+            | (u8::from(ci.scram_switch_enabled) << 1)
+            | (u8::from(ci.peel_switch_enabled) << 2);
+        flags.write_canonical_le(out);
+    }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
@@ -1010,6 +1022,30 @@ pub(crate) fn read_coi1_tlv_opt(
             for role in &mut ci.def_roles {
                 *role = crate::DefensiveRole::try_from_u8(u8::read_canonical_le(&mut sub)?)?;
             }
+        }
+    }
+    if sub.remaining() > 0 {
+        for ci in &mut intents {
+            ci.gameplan_idx = u16::read_canonical_le(&mut sub)?;
+            ci.shell_structure =
+                crate::engine::l4_coach::coach_intent::DefensiveShellStructure::try_from_u8(
+                    u8::read_canonical_le(&mut sub)?,
+                )?;
+            ci.ball_pressure_zone =
+                crate::engine::l4_coach::coach_intent::BallPressureZone::try_from_u8(
+                    u8::read_canonical_le(&mut sub)?,
+                )?;
+            ci.switch_max_height_diff_cm = read_f32_le(&mut sub)?;
+            ci.pre_switch_trigger_radius_m = read_f32_le(&mut sub)?;
+            let flags = u8::read_canonical_le(&mut sub)?;
+            if (flags & !0x07) != 0 {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "coi1.contract_flags",
+                });
+            }
+            ci.pre_switch_enabled = (flags & 1) != 0;
+            ci.scram_switch_enabled = (flags & 2) != 0;
+            ci.peel_switch_enabled = (flags & 4) != 0;
         }
     }
     sub.ensure_eof()?;
@@ -1159,7 +1195,7 @@ mod tests {
         // Build legacy 90-byte COI1 payload (without trailing play_concept & slot_roles bytes)
         let mut full = Vec::new();
         write_coi1_tlv(&intents, &mut full);
-        assert_eq!(full.len(), 8 + 112);
+        assert_eq!(full.len(), 8 + 138);
         let mut legacy = Vec::with_capacity(8 + 90);
         legacy.extend_from_slice(COACH_INTENT_TAG);
         90u32.write_canonical_le(&mut legacy);
@@ -1214,10 +1250,10 @@ mod tests {
             ];
             let mut buf = Vec::new();
             write_coi1_tlv(&intents, &mut buf);
-            assert_eq!(buf.len(), 8 + 112);
+            assert_eq!(buf.len(), 8 + 138);
             let mut reader = CanonicalReader::new(&buf);
             let decoded = read_coi1_tlv_opt(&mut reader)
-                .expect("112-byte COI1 must decode")
+                .expect("138-byte COI1 must decode")
                 .expect("present COI1");
             reader.ensure_eof().expect("eof");
             assert_eq!(decoded, intents);
