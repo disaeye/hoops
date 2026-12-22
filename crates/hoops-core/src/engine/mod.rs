@@ -1341,7 +1341,7 @@ impl SimulationEngine {
             ball_xy,
             attack_dir,
             rim_xy,
-            is_man_to_man: true,
+            is_man_to_man: !self.coach_intents[def_idx].shell_structure.is_zone(),
             off_xy: &off_xy,
             off_active: &off_active,
             plans: &kinematic_plans.plans,

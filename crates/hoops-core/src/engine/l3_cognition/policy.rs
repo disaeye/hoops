@@ -98,11 +98,12 @@ impl SimulationEngine {
             let b = &self.player_harnesses[slot].belief;
             let hs = b.ball.owner_slot as usize;
             let has_h = hs < 10 && hs / 5 == off_idx && b.actors[hs].active;
+            let is_zone_def = self.coach_intents[def_idx].shell_structure.is_zone();
             let my_off_pos =
                 usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
             let my_off_slot = off_idx * 5 + my_off_pos;
             let is_on_ball_def = has_h
-                && (hs == my_off_slot
+                && ((!is_zone_def && hs == my_off_slot)
                     || prev_kind == IntentKind::GuardBall
                     || usize::from(self.player_harnesses[slot].intent.target_slot) == hs);
             let is_help_role = matches!(
@@ -115,6 +116,7 @@ impl SimulationEngine {
                 )
             );
             let offball_drift_urgent = !is_on_ball_def
+                && !is_zone_def
                 && b.actors[my_off_slot].active
                 && {
                     let mxy = b.actors[slot].pos_xy;
@@ -142,8 +144,20 @@ impl SimulationEngine {
                 && (b.actors[hs].action_cue == PlayerActionState::Drive as u8
                     || is_shot_cue(b.actors[hs].action_cue)
                     || b.actors[hs].signal_cue == PublicCue::CallScreen as u8);
-            let my_off_shooting =
-                b.actors[my_off_slot].active && is_shot_cue(b.actors[my_off_slot].action_cue);
+            let my_off_shooting = if is_zone_def {
+                let mxy = b.actors[slot].pos_xy;
+                (0..5).any(|o_pos| {
+                    let os = off_idx * 5 + o_pos;
+                    b.actors[os].active
+                        && is_shot_cue(b.actors[os].action_cue)
+                        && libm::hypot(
+                            b.actors[os].pos_xy[0] - mxy[0],
+                            b.actors[os].pos_xy[1] - mxy[1],
+                        ) < 4.5
+                })
+            } else {
+                b.actors[my_off_slot].active && is_shot_cue(b.actors[my_off_slot].action_cue)
+            };
             let teammate_switch_call = (0..5).any(|d_pos| {
                 let ds = def_idx * 5 + d_pos;
                 ds != slot

@@ -1365,6 +1365,296 @@ mod wave3_tests {
             "CallScreen utility must decay smoothly after >2s waiting: fresh={call_screen_fresh:.3}, stale(2.2s)={call_screen_stale:.3}"
         );
     }
+
+    #[test]
+    fn m63_zone_2_3_five_spot_formation_and_180_symmetry() {
+        use crate::engine::l4_coach::coach_intent::DefensiveShellStructure;
+
+        // Home offense (attack_dir = +1) vs Away 2-3 Zone
+        let mut e_home = make_live_engine(6301);
+        e_home.state.ball.ball_state = BallState::Held;
+        e_home.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e_home.coach_intents[1].shell_structure = DefensiveShellStructure::Zone23;
+        let dir_h = crate::rules::attack_direction(e_home.state.quarter, 0);
+        let rim_h = e_home.geom.rim_xy(dir_h);
+        let h_lineup = e_home.state.team_states[0].active_lineup_slots;
+        let a_lineup = e_home.state.team_states[1].active_lineup_slots;
+
+        // Place handler on right wing (+y)
+        let h_xy = [rim_h.0 - dir_h * 7.2, 2.6];
+        e_home.state.players[usize::from(h_lineup[0])].x_m = h_xy[0];
+        e_home.state.players[usize::from(h_lineup[0])].y_m = h_xy[1];
+        e_home.state.ball.owner_slot = Some(0);
+        e_home.state.ball.position_m = [h_xy[0], h_xy[1], 1.0];
+        for (i, &r) in h_lineup.iter().enumerate().skip(1) {
+            e_home.state.players[usize::from(r)].x_m = rim_h.0 - dir_h * 7.5;
+            e_home.state.players[usize::from(r)].y_m = -5.0 + (i as f64) * 2.0;
+        }
+        for (i, &r) in a_lineup.iter().enumerate() {
+            e_home.state.players[usize::from(r)].x_m = rim_h.0 - dir_h * 4.0;
+            e_home.state.players[usize::from(r)].y_m = -2.0 + (i as f64);
+            e_home.player_harnesses[5 + i].belief.last_update_tick = 0;
+        }
+        e_home.update_all_player_beliefs();
+
+        let mut zone_targets_h = [[0.0_f64; 2]; 5];
+        for (d_pos, slot_xy) in zone_targets_h.iter_mut().enumerate() {
+            let aff = e_home.extract_affordances(5 + d_pos, 0, 1);
+            let zone_cand = aff
+                .as_slice()
+                .iter()
+                .find(|c| matches!(c.kind, IntentKind::DenyPass | IntentKind::HelpRim))
+                .expect("Zone 2-3 defender must produce zone anchor affordance");
+            *slot_xy = zone_cand.target_xy;
+        }
+        // Top 2 (pos 0,1) must be further from rim than bottom 3 (pos 2,3,4)
+        let depth = |xy: [f64; 2]| (rim_h.0 - xy[0]) * dir_h;
+        assert!(depth(zone_targets_h[0]) > depth(zone_targets_h[2]) + 1.0);
+        assert!(depth(zone_targets_h[1]) > depth(zone_targets_h[3]) + 1.0);
+        assert!(depth(zone_targets_h[4]) < 3.0, "Middle anchor must protect paint");
+
+        // Top-left guard (pos 0, side = +dir_h) must have GuardBall since ball is on +y wing
+        let aff_top0 = e_home.extract_affordances(5, 0, 1);
+        assert!(
+            aff_top0.as_slice().iter().any(|c| c.kind == IntentKind::GuardBall),
+            "Strong-side top zone guard must step out to GuardBall"
+        );
+
+        // 180-degree rotated Away offense vs Home 2-3 Zone
+        let mut e_away = make_live_engine(6301);
+        e_away.state.ball.ball_state = BallState::Held;
+        e_away.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e_away.coach_intents[0].shell_structure = DefensiveShellStructure::Zone23;
+        let dir_a = crate::rules::attack_direction(e_away.state.quarter, 1);
+        let rim_a = e_away.geom.rim_xy(dir_a);
+        let h2 = e_away.state.team_states[0].active_lineup_slots;
+        let a2 = e_away.state.team_states[1].active_lineup_slots;
+
+        e_away.state.players[usize::from(a2[0])].x_m = -h_xy[0];
+        e_away.state.players[usize::from(a2[0])].y_m = -h_xy[1];
+        e_away.state.ball.owner_slot = Some(5);
+        e_away.state.ball.position_m = [-h_xy[0], -h_xy[1], 1.0];
+        for (i, &r) in a2.iter().enumerate().skip(1) {
+            e_away.state.players[usize::from(r)].x_m = -(rim_h.0 - dir_h * 7.5);
+            e_away.state.players[usize::from(r)].y_m = -(-5.0 + (i as f64) * 2.0);
+        }
+        for (i, &r) in h2.iter().enumerate() {
+            e_away.state.players[usize::from(r)].x_m = -(rim_h.0 - dir_h * 4.0);
+            e_away.state.players[usize::from(r)].y_m = -(-2.0 + (i as f64));
+            e_away.player_harnesses[i].belief.last_update_tick = 0;
+        }
+        let _ = rim_a;
+        e_away.update_all_player_beliefs();
+
+        for (d_pos, &home_xy) in zone_targets_h.iter().enumerate() {
+            let aff = e_away.extract_affordances(d_pos, 1, 0);
+            let zone_cand = aff
+                .as_slice()
+                .iter()
+                .find(|c| matches!(c.kind, IntentKind::DenyPass | IntentKind::HelpRim))
+                .expect("Rotated Zone 2-3 defender must produce zone anchor affordance");
+            assert!(
+                (zone_cand.target_xy[0] + home_xy[0]).abs() < 0.05
+                    && (zone_cand.target_xy[1] + home_xy[1]).abs() < 0.05,
+                "Zone 2-3 must be 180-degree symmetric for pos {d_pos}: home={:?}, away={:?}",
+                home_xy,
+                zone_cand.target_xy
+            );
+        }
+    }
+
+    #[test]
+    fn m63_zone_box_out_picks_nearest_offensive_player() {
+        use crate::engine::l4_coach::coach_intent::DefensiveShellStructure;
+
+        let mut engine = make_live_engine(6302);
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.game_phase = crate::enums::GamePhase::ReboundScramble;
+        engine.coach_intents[1].shell_structure = DefensiveShellStructure::Zone23;
+        let dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim = engine.geom.rim_xy(dir);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Nominal matchup for Away pos 0 is Home pos 0 (far away at 9m),
+        // while Home pos 4 is standing right next to Away pos 0 near the rim!
+        engine.state.players[usize::from(a[0])].x_m = rim.0 - dir * 2.2;
+        engine.state.players[usize::from(a[0])].y_m = 1.0;
+        engine.state.players[usize::from(h[0])].x_m = rim.0 - dir * 9.5;
+        engine.state.players[usize::from(h[0])].y_m = -4.0;
+        for (i, &r) in h.iter().enumerate().take(4).skip(1) {
+            engine.state.players[usize::from(r)].x_m = rim.0 - dir * 8.0;
+            engine.state.players[usize::from(r)].y_m = -3.0 + (i as f64);
+        }
+        engine.state.players[usize::from(h[4])].x_m = rim.0 - dir * 2.6;
+        engine.state.players[usize::from(h[4])].y_m = 1.2;
+        engine.player_harnesses[5].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+
+        let aff = engine.extract_affordances(5, 0, 1);
+        let box_out = aff
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::BoxOut)
+            .expect("Zone BoxOut must be generated during ReboundScramble");
+        assert_eq!(
+            box_out.target_slot, 4,
+            "Zone BoxOut must target nearest offensive player (slot 4), not nominal matchup slot 0"
+        );
+    }
+
+    #[test]
+    fn m63_zone_offense_high_post_nail_flash_from_belief_only() {
+        // Even with ManToMan in coach_intents[1], if defenders physically cluster in 2-3 zone geometry,
+        // offense must read the geometry purely from WorldBelief and flash big to the free-throw nail.
+        let mut engine = make_live_engine(6303);
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.game_phase = crate::enums::GamePhase::LiveBall;
+        let dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim = engine.geom.rim_xy(dir);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Handler at top of key, off-ball big (pos 4) at weak-side dunker/wing
+        engine.state.players[usize::from(h[0])].x_m = rim.0 - dir * 7.5;
+        engine.state.players[usize::from(h[0])].y_m = 2.0;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [rim.0 - dir * 7.5, 2.0, 1.0];
+        engine.state.players[usize::from(h[4])].x_m = rim.0 - dir * 2.5;
+        engine.state.players[usize::from(h[4])].y_m = -4.2;
+        for (i, &r) in h.iter().enumerate().take(4).skip(1) {
+            engine.state.players[usize::from(r)].x_m = rim.0 - dir * 7.6;
+            engine.state.players[usize::from(r)].y_m = -5.5 + (i as f64) * 3.0;
+        }
+        // Pack 3 defenders low (< 5.2m) and 2 defenders at top (~6.0m) -> classic 2-3 visual signature
+        let zone_pos = [
+            (6.0, 2.0),
+            (6.0, -2.0),
+            (2.4, 3.0),
+            (2.4, -3.0),
+            (1.8, 0.0),
+        ];
+        for (i, &(d, y)) in zone_pos.iter().enumerate() {
+            engine.state.players[usize::from(a[i])].x_m = rim.0 - dir * d;
+            engine.state.players[usize::from(a[i])].y_m = y;
+        }
+        engine.player_harnesses[4].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+
+        let aff = engine.extract_affordances(4, 0, 1);
+        let nail_depth = (engine.geom.paint_length_m - engine.geom.rim_offset_m + 0.15).max(3.85);
+        let expected_nail_x = rim.0 - dir * nail_depth;
+        let has_nail_flash = aff.as_slice().iter().any(|c| {
+            c.kind == IntentKind::Cut
+                && (c.target_xy[0] - expected_nail_x).abs() < 0.35
+                && c.target_xy[1].abs() < 0.35
+        });
+        assert!(
+            has_nail_flash,
+            "Off-ball big must flash to free-throw nail when observing 2-3 zone clustering in WorldBelief"
+        );
+    }
+
+    #[test]
+    fn m63_zone_edge_cases_ball_y_zero_nba_3sec_inactive_boxout_and_corner_overload() {
+        use crate::engine::l4_coach::coach_intent::DefensiveShellStructure;
+
+        // (a) ball_y == 0.0 symmetry & NBA 3-sec paint-edge step-out for pos 4
+        let mut e = make_live_engine(6304);
+        e.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e.state.ball.ball_state = BallState::Held;
+        e.coach_intents[1].shell_structure = DefensiveShellStructure::Zone23;
+        let dir = crate::rules::attack_direction(e.state.quarter, 0);
+        let rim = e.geom.rim_xy(dir);
+        let h = e.state.team_states[0].active_lineup_slots;
+        let a = e.state.team_states[1].active_lineup_slots;
+        e.state.players[usize::from(h[0])].x_m = rim.0 - dir * 7.2;
+        e.state.players[usize::from(h[0])].y_m = 0.0;
+        e.state.ball.owner_slot = Some(0);
+        e.state.ball.position_m = [rim.0 - dir * 7.2, 0.0, 1.0];
+        // Set pos 4 paint_timer_ds = 10 under NBA rules -> must bias anchor to paint edge
+        e.state.players[usize::from(a[4])].paint_timer_ds = 10;
+        for (i, &r) in a.iter().enumerate() {
+            e.state.players[usize::from(r)].x_m = rim.0 - dir * 3.0;
+            e.state.players[usize::from(r)].y_m = 0.0;
+            e.player_harnesses[5 + i].belief.last_update_tick = 0;
+        }
+        e.update_all_player_beliefs();
+        // pos 0 wins ball_y == 0.0 GuardBall tie-break deterministically
+        let aff0 = e.extract_affordances(5, 0, 1);
+        assert!(aff0.as_slice().iter().any(|c| c.kind == IntentKind::GuardBall));
+        let aff4 = e.extract_affordances(9, 0, 1);
+        let help4 = aff4
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::HelpRim)
+            .expect("Zone pos 4 must emit HelpRim");
+        assert!(
+            help4.target_xy[1].abs() >= e.geom.paint_width_m * 0.5 - 0.1,
+            "NBA 3-sec >= 9ds must step pos 4 to paint edge: y={}",
+            help4.target_xy[1]
+        );
+
+        // (b) Zone BoxOut when all offensive beliefs are inactive -> spreads laterally with 0xFF target
+        e.state.game_phase = crate::enums::GamePhase::ReboundScramble;
+        for o_slot in 0..5 {
+            e.player_harnesses[5].belief.actors[o_slot].active = false;
+            e.player_harnesses[6].belief.actors[o_slot].active = false;
+        }
+        let b0 = e
+            .extract_affordances(5, 0, 1)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::BoxOut)
+            .copied()
+            .expect("BoxOut must exist");
+        let b1 = e
+            .extract_affordances(6, 0, 1)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::BoxOut)
+            .copied()
+            .expect("BoxOut must exist");
+        assert_eq!(b0.target_slot, 0xFF);
+        assert!(
+            (b0.target_xy[1] - b1.target_xy[1]).abs() > 0.5,
+            "Inactive-belief zone BoxOut must spread laterally across positions"
+        );
+
+        // (c) Corner overload Relocate when observing 2-3 zone clustering
+        let mut e2 = make_live_engine(6305);
+        e2.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e2.state.ball.ball_state = BallState::Held;
+        let dir2 = crate::rules::attack_direction(e2.state.quarter, 0);
+        let rim2 = e2.geom.rim_xy(dir2);
+        let h2 = e2.state.team_states[0].active_lineup_slots;
+        let a2 = e2.state.team_states[1].active_lineup_slots;
+        e2.state.players[usize::from(h2[0])].x_m = rim2.0 - dir2 * 7.2;
+        e2.state.players[usize::from(h2[0])].y_m = 3.2;
+        e2.state.ball.owner_slot = Some(0);
+        e2.state.ball.position_m = [rim2.0 - dir2 * 7.2, 3.2, 1.0];
+        // Shooter slot 1 at weak wing, height < 201cm, 3PT >= 75
+        e2.teams[0].players[usize::from(h2[1]) % 15].physical.height_cm = 193.0;
+        e2.teams[0].players[usize::from(h2[1]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] = 85;
+        e2.state.players[usize::from(h2[1])].x_m = rim2.0 - dir2 * 7.2;
+        e2.state.players[usize::from(h2[1])].y_m = -2.5;
+        for (i, &r) in h2.iter().enumerate().skip(2) {
+            e2.state.players[usize::from(r)].x_m = rim2.0 - dir2 * 6.5;
+            e2.state.players[usize::from(r)].y_m = -4.0 - (i as f64) * 0.8;
+        }
+        let zone_pos = [(6.0, 2.0), (6.0, -2.0), (2.4, 3.0), (2.4, -3.0), (1.8, 0.0)];
+        for (i, &(d, y)) in zone_pos.iter().enumerate() {
+            e2.state.players[usize::from(a2[i])].x_m = rim2.0 - dir2 * d;
+            e2.state.players[usize::from(a2[i])].y_m = y;
+        }
+        e2.player_harnesses[1].belief.last_update_tick = 0;
+        e2.update_all_player_beliefs();
+        let aff_sh = e2.extract_affordances(1, 0, 1);
+        assert!(
+            aff_sh.as_slice().iter().any(|c| c.kind == IntentKind::Relocate && c.target_xy[1] > 5.0),
+            "Shooter must generate strong-side corner overload Relocate against observed 2-3 zone"
+        );
+    }
 }
 
 #[cfg(test)]

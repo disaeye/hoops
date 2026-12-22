@@ -179,6 +179,105 @@ impl SimulationEngine {
             }
         }
 
+        // 0b. M63 破联防阅读（严格仅基于 WorldBelief 防守人空间聚类，绝不偷读对手防御战术）：
+        // 若观测到 >= 3 名防守人收缩在篮下 5.2m 内且 >= 4 名防守人构成联防壳层（2-3 形态），
+        // 内线/侧翼主动闪切罚球线钉子位（High-Post Nail Flash）撕裂联防中路，射手拉向强侧底角制造 2 打 1 过载。
+        if has_handler && handler_xy[0] * attack_dir > 0.5 && my_xy[0] * attack_dir > -1.0 {
+            let mut low_shell_defs = 0u8;
+            let mut mid_shell_defs = 0u8;
+            for d_pos in 0..5 {
+                let d_slot = def_idx * 5 + d_pos;
+                if !belief.actors[d_slot].active {
+                    continue;
+                }
+                let dxy = belief.actors[d_slot].pos_xy;
+                let dr = libm::hypot(rim_xy.0 - dxy[0], rim_xy.1 - dxy[1]);
+                if dr < 5.2 {
+                    low_shell_defs += 1;
+                } else if dr < 8.4 {
+                    mid_shell_defs += 1;
+                }
+            }
+            let zone_shell_observed = low_shell_defs >= 3
+                && (low_shell_defs + mid_shell_defs) >= 4;
+            if zone_shell_observed {
+                let nail_depth = (self.geom.paint_length_m - self.geom.rim_offset_m + 0.15).max(3.85);
+                let (nx, ny) = nav_bounds.clamp(rim_xy.0 - attack_dir * nail_depth, 0.0);
+                let nail_clear = (0..5).all(|o_pos| {
+                    let o_slot = off_idx * 5 + o_pos;
+                    o_slot == slot
+                        || !belief.actors[o_slot].active
+                        || libm::hypot(
+                            belief.actors[o_slot].pos_xy[0] - nx,
+                            belief.actors[o_slot].pos_xy[1] - ny,
+                        ) > 2.2
+                });
+                let nail_def_open = (0..5).all(|d_pos| {
+                    let d_slot = def_idx * 5 + d_pos;
+                    !belief.actors[d_slot].active
+                        || libm::hypot(
+                            belief.actors[d_slot].pos_xy[0] - nx,
+                            belief.actors[d_slot].pos_xy[1] - ny,
+                        ) > 1.55
+                });
+                let pos_idx_off = slot % 5;
+                if (height_cm >= 201.0 || pos_idx_off >= 3) && nail_clear && nail_def_open {
+                    let d_nail = libm::hypot(nx - my_xy[0], ny - my_xy[1]);
+                    let nail_ev = base_v + 0.24 - (d_nail as f32 * 0.015).min(0.12);
+                    out.push(Affordance {
+                        kind: IntentKind::Cut,
+                        target_slot: handler_slot as u8,
+                        target_xy: [nx, ny],
+                        expected_value: nail_ev,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.0,
+                        risk_cost: 0.04,
+                        commit_ticks: 6,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT
+                            | abort_flags::SHOT_RELEASED
+                            | abort_flags::ARRIVED_TARGET,
+                    });
+                } else if three_attr >= 0.70 && libm::fabs(handler_xy[1]) > 1.2 {
+                    let ball_side = if handler_xy[1] >= 0.0 { 1.0 } else { -1.0 };
+                    let corner_y = (self.geom.corner_three_dist_m + 0.20)
+                        .min(self.geom.half_width_m - 0.55)
+                        .min(nav_bounds.max_y)
+                        * ball_side;
+                    let corner_dx =
+                        (self.geom.corner_break_dx() - self.geom.rim_offset_m).clamp(1.25, 2.2);
+                    let (cx, cy) = nav_bounds.clamp(rim_xy.0 - attack_dir * corner_dx, corner_y);
+                    let corner_clear = (0..5).all(|o_pos| {
+                        let o_slot = off_idx * 5 + o_pos;
+                        o_slot == slot
+                            || !belief.actors[o_slot].active
+                            || libm::hypot(
+                                belief.actors[o_slot].pos_xy[0] - cx,
+                                belief.actors[o_slot].pos_xy[1] - cy,
+                            ) > 2.8
+                    });
+                    if corner_clear {
+                        out.push(Affordance {
+                            kind: IntentKind::Relocate,
+                            target_slot: 0xFF,
+                            target_xy: [cx, cy],
+                            expected_value: base_v + 0.16,
+                            spacing_value: 0.0,
+                            coach_alignment: 0.0,
+                            risk_cost: 0.03,
+                            commit_ticks: 6,
+                            abort_mask: abort_flags::POSSESSION_CHANGED
+                                | abort_flags::BALL_OWNER_CHANGED
+                                | abort_flags::PASS_IN_FLIGHT
+                                | abort_flags::SHOT_RELEASED
+                                | abort_flags::ARRIVED_TARGET,
+                        });
+                    }
+                }
+            }
+        }
+
         // 1. Cut（空切机会）与 V-Cut 外弹（纯物理空间/视线/到达点 EPV 推演）
         let paint_crowd = (0..5)
             .filter(|&p| {

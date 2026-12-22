@@ -58,6 +58,20 @@ impl SimulationEngine {
         self.push_defense_pass_flight_closeout(&ctx, out);
 
         let shell_role_u8 = ctx.shell.role as u8;
+        // 2b. 联防壳层（Zone23 / Zone32 / Zone131）：持球人跨过半场后进入防区联动（含 0.8m 迟滞防半场线震荡）
+        let in_zone_frontcourt = ctx.has_handler && {
+            let x_fc = ctx.handler_xy[0] * ctx.attack_dir;
+            let already_zone = matches!(
+                self.player_harnesses[slot].intent.kind,
+                IntentKind::DenyPass | IntentKind::HelpRim | IntentKind::GuardBall
+            );
+            if already_zone { x_fc > -0.3 } else { x_fc > 0.5 }
+        };
+        if self.coach_intents[def_idx].shell_structure.is_zone() && in_zone_frontcourt {
+            self.push_defense_zone(&ctx, out);
+            return Some(shell_role_u8);
+        }
+
         // 3. 持球主防逻辑（GuardBall + 挡拆应对：FightOverScreen / GoUnderScreen / SwitchAssign）
         if ctx.is_on_ball {
             self.push_defense_on_ball_and_pnr(&ctx, out);
@@ -89,12 +103,40 @@ impl SimulationEngine {
             return false;
         }
         let pos_idx = slot % 5;
-        let my_off_pos = usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
-        let my_off_slot = off_idx * 5 + my_off_pos;
-        let off_xy = if belief.actors[my_off_slot].active {
-            belief.actors[my_off_slot].pos_xy
+        let (my_off_slot_opt, off_xy) = if self.coach_intents[def_idx].shell_structure.is_zone() {
+            // 联防篮板卡位：就近寻找防区/篮下最近的活跃进攻人；若视野中全员不可见则按槽位对称散开卡位
+            let mut best_slot: Option<usize> = None;
+            let mut best_d = f64::INFINITY;
+            for o_pos in 0..5 {
+                let o_slot = off_idx * 5 + o_pos;
+                if !belief.actors[o_slot].active {
+                    continue;
+                }
+                let oxy = belief.actors[o_slot].pos_xy;
+                let d_me = libm::hypot(oxy[0] - my_xy[0], oxy[1] - my_xy[1]);
+                let d_rim = libm::hypot(rim_xy.0 - oxy[0], rim_xy.1 - oxy[1]);
+                let score = d_me + if d_rim > 8.5 { 4.0 } else { 0.0 };
+                if score + 1.0e-6 < best_d {
+                    best_d = score;
+                    best_slot = Some(o_slot);
+                }
+            }
+            if let Some(bs) = best_slot {
+                (Some(bs), belief.actors[bs].pos_xy)
+            } else {
+                let spread_y = ((pos_idx as f64) - 2.0) * 1.15 * attack_dir;
+                (None, [rim_xy.0 - attack_dir * 2.1, spread_y])
+            }
         } else {
-            [rim_xy.0 - attack_dir * 2.0, 0.0]
+            let my_off_pos =
+                usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
+            let s = off_idx * 5 + my_off_pos;
+            let xy = if belief.actors[s].active {
+                belief.actors[s].pos_xy
+            } else {
+                [rim_xy.0 - attack_dir * 2.0, 0.0]
+            };
+            (Some(s), xy)
         };
         let to_rim_x = rim_xy.0 - off_xy[0];
         let to_rim_y = rim_xy.1 - off_xy[1];
@@ -107,7 +149,7 @@ impl SimulationEngine {
         let own_paint_ds_box = self.state.players[usize::from(roster)].paint_timer_ds;
         out.push(Affordance {
             kind: IntentKind::BoxOut,
-            target_slot: my_off_slot as u8,
+            target_slot: my_off_slot_opt.map(|s| s as u8).unwrap_or(0xFF),
             target_xy: box_xy,
             expected_value: BASE_POSS_EPV,
             spacing_value: 0.0,
@@ -2010,5 +2052,243 @@ impl SimulationEngine {
                     | abort_flags::ARRIVED_TARGET,
             });
         }
+    }
+
+    /// M63：联防动态随球联动与防区接管（支持 Zone23 / Zone32 / Zone131，0-alloc、180° Home/Away 严格对称）。
+    fn push_defense_zone(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
+        use crate::engine::l4_coach::coach_intent::DefensiveShellStructure;
+
+        let belief = &self.player_harnesses[ctx.slot].belief;
+        let coach = &self.coach_intents[ctx.def_idx];
+        let shrink = f64::from(coach.help_aggressiveness).clamp(0.0, 1.0);
+        let ball_depth = ((ctx.rim_xy.0 - ctx.handler_xy[0]) * ctx.attack_dir).clamp(0.5, 11.5);
+        let ball_y = ctx.handler_xy[1];
+        let half_w = self.geom.half_width_m;
+        let sym_sign = ctx.attack_dir;
+        let own_paint_ds = self.state.players[usize::from(ctx.roster)].paint_timer_ds;
+
+        // 1. 按联防结构计算 5 名防守人的动态防区锚点与持球接管判定（180° 对称）
+        let (anchor_depth, mut anchor_y, is_ball_in_my_zone) = match coach.shell_structure {
+            DefensiveShellStructure::Zone32 => match ctx.pos_idx {
+                0 => {
+                    // 弧顶中卫（Point）
+                    let depth = (6.65 - shrink * 0.30 + (ball_depth - 6.8).clamp(-1.0, 1.0) * 0.25)
+                        .clamp(5.2, 7.6);
+                    let y = (ball_y * 0.35).clamp(-2.2, 2.2);
+                    let in_zone = (4.5..=10.2).contains(&ball_depth) && libm::fabs(ball_y) <= 2.4;
+                    (depth, y, in_zone)
+                }
+                1 | 2 => {
+                    // 上线左右两翼
+                    let side = if ctx.pos_idx == 1 { sym_sign } else { -sym_sign };
+                    let depth = (5.45 - shrink * 0.30).clamp(4.2, 6.6);
+                    let y = (side * 3.85 + ball_y * 0.30).clamp(-(half_w - 0.9), half_w - 0.9);
+                    let in_zone = (3.0..=9.5).contains(&ball_depth) && ball_y * side > 1.8;
+                    (depth, y, in_zone)
+                }
+                _ => {
+                    // 底线双大个（pos 3 = +sym_sign, pos 4 = -sym_sign）
+                    let side = if ctx.pos_idx == 3 { sym_sign } else { -sym_sign };
+                    let depth = if ball_depth < 4.0 && ball_y * side > 1.5 {
+                        (ball_depth - 0.3).clamp(1.3, 3.2)
+                    } else {
+                        (2.15 - shrink * 0.20).clamp(1.5, 2.8)
+                    };
+                    let y = (side * 2.25 + ball_y * 0.32).clamp(-(half_w - 0.9), half_w - 0.9);
+                    let in_zone = ball_depth < 4.5 && (ball_y * side > 0.2 || (libm::fabs(ball_y) <= 0.2 && ctx.pos_idx == 3));
+                    (depth, y, in_zone)
+                }
+            },
+            DefensiveShellStructure::Zone131 => match ctx.pos_idx {
+                0 => {
+                    // 1-3-1 顶部尖兵
+                    let depth = (6.85 - shrink * 0.25).clamp(5.6, 7.8);
+                    let y = (ball_y * 0.40).clamp(-2.6, 2.6);
+                    let in_zone = (5.0..=10.5).contains(&ball_depth) && libm::fabs(ball_y) <= 2.8;
+                    (depth, y, in_zone)
+                }
+                1 | 2 => {
+                    // 1-3-1 中层两翼
+                    let side = if ctx.pos_idx == 1 { sym_sign } else { -sym_sign };
+                    let depth = (4.35 - shrink * 0.25).clamp(3.2, 5.4);
+                    let y = (side * 3.95 + ball_y * 0.28).clamp(-(half_w - 0.9), half_w - 0.9);
+                    let in_zone = (2.6..=8.5).contains(&ball_depth) && ball_y * side > 2.0;
+                    (depth, y, in_zone)
+                }
+                3 => {
+                    // 1-3-1 底线游走人（跑双底角）
+                    let depth = 1.65;
+                    let y = (ball_y * 0.72).clamp(-(half_w - 0.9), half_w - 0.9);
+                    let in_zone = ball_depth < 3.6 && libm::fabs(ball_y) > 2.2;
+                    (depth, y, in_zone)
+                }
+                _ => {
+                    // 1-3-1 罚球线/油漆区中轴（pos 4）
+                    let depth = (3.40 - shrink * 0.25).clamp(2.2, 4.2);
+                    let y = (ball_y * 0.28).clamp(-1.4, 1.4);
+                    let in_zone = ball_depth < 4.8 && libm::fabs(ball_y) <= 2.2;
+                    (depth, y, in_zone)
+                }
+            },
+            _ => match ctx.pos_idx {
+                // Zone23（默认经典 2-3 联防）
+                0 | 1 => {
+                    let side = if ctx.pos_idx == 0 { sym_sign } else { -sym_sign };
+                    let depth_base = 6.35 - shrink * 0.35;
+                    let depth_shift = if ball_depth > 7.5 {
+                        0.75
+                    } else if ball_depth < 3.5 {
+                        -0.65
+                    } else {
+                        (ball_depth - 5.8) * 0.28
+                    };
+                    let depth = (depth_base + depth_shift).clamp(4.4, 7.6);
+                    let y_raw = side * (2.30 - shrink * 0.25) + ball_y * 0.40;
+                    let y = if ball_y * side < -1.0 {
+                        y_raw.clamp(-1.9, 1.9)
+                    } else {
+                        y_raw.clamp(-(half_w - 1.2), half_w - 1.2)
+                    };
+                    let on_my_side = ball_y * side > 0.35
+                        || (libm::fabs(ball_y) <= 0.35 && ctx.pos_idx == 0);
+                    let in_zone = (3.5..=10.4).contains(&ball_depth) && on_my_side;
+                    (depth, y, in_zone)
+                }
+                2 | 3 => {
+                    let side = if ctx.pos_idx == 2 { sym_sign } else { -sym_sign };
+                    let on_ball_corner = ball_depth < 5.2 && ball_y * side > 1.2;
+                    let weak_side_pinch = ball_y * side < -1.0;
+                    let depth = if on_ball_corner {
+                        (ball_depth - 0.35).clamp(1.2, 4.4)
+                    } else if weak_side_pinch {
+                        (2.20 - shrink * 0.20).clamp(1.5, 2.7)
+                    } else {
+                        (2.85 - shrink * 0.25).clamp(2.0, 3.6)
+                    };
+                    let y_base = if on_ball_corner {
+                        side * (half_w - 1.55)
+                    } else if weak_side_pinch {
+                        side * (1.85 - shrink * 0.20)
+                    } else {
+                        side * (3.65 - shrink * 0.30)
+                    };
+                    let y = if on_ball_corner {
+                        (y_base * 0.55 + ball_y * 0.45).clamp(-(half_w - 0.85), half_w - 0.85)
+                    } else {
+                        (y_base + ball_y * 0.36).clamp(-(half_w - 0.85), half_w - 0.85)
+                    };
+                    let in_zone = ball_depth < 5.2 && ball_y * side > 1.2;
+                    (depth, y, in_zone)
+                }
+                _ => {
+                    let ball_at_nail = (3.8..=6.6).contains(&ball_depth) && libm::fabs(ball_y) < 2.2;
+                    let depth = if ball_at_nail {
+                        2.85
+                    } else if ball_depth < 3.4 {
+                        1.55
+                    } else {
+                        (2.00 - shrink * 0.20).clamp(1.45, 2.45)
+                    };
+                    let y = (ball_y * 0.36).clamp(-1.55, 1.55);
+                    let in_zone = ball_depth < 3.6 && libm::fabs(ball_y) < 2.4;
+                    (depth, y, in_zone)
+                }
+            },
+        };
+
+        // NBA 防守三秒“一脚在内一脚在外”节奏：中路轴心在三秒计时 >= 9ds 且无贴身进攻人时，
+        // 主动向球侧油漆区边缘微移重置计时，避免卡死到 14ds 紧急抽离产生来回折返。
+        if self.ruleset.clocks.defensive_3sec_enabled && ctx.pos_idx == 4 && own_paint_ds >= 9 {
+            let paint_edge_y = self.geom.paint_width_m * 0.5 + 0.30;
+            let edge_sign = if ball_y > 1.0e-6 {
+                1.0
+            } else if ball_y < -1.0e-6 {
+                -1.0
+            } else {
+                sym_sign
+            };
+            anchor_y = edge_sign * paint_edge_y;
+        }
+
+        let (base_ax, base_ay) = ctx
+            .nav_bounds
+            .clamp(ctx.rim_xy.0 - ctx.attack_dir * anchor_depth, anchor_y);
+
+        // 2. 防区内无球射手威胁感知：若己方防区附近 (< 4.2m) 存在进攻球员，向其篮筐侧贴近 55% 避免大空位三分
+        let mut zone_xy = [base_ax, base_ay];
+        let mut nearest_zone_off: Option<(usize, [f64; 2], f64)> = None;
+        for o_pos in 0..5 {
+            let o_slot = ctx.off_idx * 5 + o_pos;
+            if !belief.actors[o_slot].active || o_slot == ctx.handler_slot {
+                continue;
+            }
+            let oxy = belief.actors[o_slot].pos_xy;
+            let d_anchor = libm::hypot(oxy[0] - base_ax, oxy[1] - base_ay);
+            if d_anchor < 4.2 && nearest_zone_off.is_none_or(|(_, _, bd)| d_anchor + 1.0e-6 < bd) {
+                nearest_zone_off = Some((o_slot, oxy, d_anchor));
+            }
+        }
+        if let Some((_, oxy, _)) = nearest_zone_off {
+            let rx = ctx.rim_xy.0 - oxy[0];
+            let ry = ctx.rim_xy.1 - oxy[1];
+            let rl = libm::hypot(rx, ry).max(0.2);
+            let shade_x = oxy[0] + (rx / rl) * 0.95;
+            let shade_y = oxy[1] + (ry / rl) * 0.95;
+            let (zx, zy) = ctx
+                .nav_bounds
+                .clamp(base_ax * 0.45 + shade_x * 0.55, base_ay * 0.45 + shade_y * 0.55);
+            zone_xy = [zx, zy];
+        }
+
+        // 3. 若持球人进入己方防区：坚决出击 `GuardBall`（持球人篮筐侧 1.05m），压制外线与底角出手
+        if is_ball_in_my_zone {
+            let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
+            let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
+            let h_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
+            let stand_off = if ctx.pos_idx == 4 { 0.90 } else { 1.05 };
+            let (gx, gy) = ctx.nav_bounds.clamp(
+                ctx.handler_xy[0] + (h_to_rim_x / h_len) * stand_off,
+                ctx.handler_xy[1] + (h_to_rim_y / h_len) * stand_off,
+            );
+            let ball_pressure_ev = 0.96 + ctx.handler_shot_epv * 0.48;
+            out.push(Affordance {
+                kind: IntentKind::GuardBall,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: [gx, gy],
+                expected_value: ball_pressure_ev,
+                spacing_value: 0.0,
+                coach_alignment: 0.06,
+                risk_cost: 0.04,
+                commit_ticks: 4,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED,
+            });
+        }
+
+        // 4. 联防防区保持 / 随球横移
+        let zone_kind = if ctx.pos_idx == 4 {
+            IntentKind::HelpRim
+        } else {
+            IntentKind::DenyPass
+        };
+        let target_slot = nearest_zone_off
+            .map(|(s, _, _)| s as u8)
+            .unwrap_or(ctx.handler_slot as u8);
+        out.push(Affordance {
+            kind: zone_kind,
+            target_slot,
+            target_xy: zone_xy,
+            expected_value: if is_ball_in_my_zone { 0.72 } else { 0.94 },
+            spacing_value: 0.0,
+            coach_alignment: 0.06,
+            risk_cost: 0.03,
+            commit_ticks: 4,
+            abort_mask: abort_flags::POSSESSION_CHANGED
+                | abort_flags::BALL_OWNER_CHANGED
+                | abort_flags::PASS_IN_FLIGHT
+                | abort_flags::SHOT_RELEASED,
+        });
     }
 }
