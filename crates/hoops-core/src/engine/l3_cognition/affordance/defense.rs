@@ -58,6 +58,32 @@ impl SimulationEngine {
         self.push_defense_pass_flight_closeout(&ctx, out);
 
         let shell_role_u8 = ctx.shell.role as u8;
+        // 2a. M64 全场紧逼（FullCourtPress / ThreeQuarter）：球在后场时主动前压延误 8 秒并伺机边线 2v1 夹击
+        let press_zone = self.coach_intents[def_idx].ball_pressure_zone;
+        let in_press_backcourt = ctx.has_handler
+            && {
+                let hx = ctx.handler_xy[0] * ctx.attack_dir;
+                let already_pressing = matches!(
+                    self.player_harnesses[slot].intent.kind,
+                    IntentKind::GuardBall | IntentKind::DenyPass | IntentKind::HelpRim
+                );
+                let exit_x = if already_pressing { 0.3 } else { -0.2 };
+                match press_zone {
+                    crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress => {
+                        hx < exit_x
+                    }
+                    crate::engine::l4_coach::coach_intent::BallPressureZone::ThreeQuarter => {
+                        let enter_x = if already_pressing { -7.5 } else { -7.0 };
+                        hx >= enter_x && hx < exit_x
+                    }
+                    crate::engine::l4_coach::coach_intent::BallPressureZone::HalfCourt => false,
+                }
+            };
+        if in_press_backcourt {
+            self.push_defense_full_court_press(&ctx, out);
+            return Some(shell_role_u8);
+        }
+
         // 2b. 联防壳层（Zone23 / Zone32 / Zone131）：持球人跨过半场后进入防区联动（含 0.8m 迟滞防半场线震荡）
         let in_zone_frontcourt = ctx.has_handler && {
             let x_fc = ctx.handler_xy[0] * ctx.attack_dir;
@@ -2291,4 +2317,155 @@ impl SimulationEngine {
                 | abort_flags::SHOT_RELEASED,
         });
     }
+
+    /// M64：全场紧逼后场压迫、边线 2v1 夹击与深位安全卫（0-alloc、180° Home/Away 严格对称）。
+    fn push_defense_full_court_press(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
+        let belief = &self.player_harnesses[ctx.slot].belief;
+        let half_w = self.geom.half_width_m;
+        let near_sideline = libm::fabs(ctx.handler_xy[1]) > half_w - 3.2
+            && ctx.handler_xy[0] * ctx.attack_dir < -0.8;
+
+        // 1. 主防持球人：贴身逼抢并略微封堵中路、诱导持球人走向边线陷阱
+        if ctx.is_on_ball {
+            let side_push = if ctx.handler_xy[1] > 1.0e-6 {
+                -0.38
+            } else if ctx.handler_xy[1] < -1.0e-6 {
+                0.38
+            } else {
+                -0.38 * ctx.attack_dir
+            };
+            let (gx, gy) = ctx
+                .nav_bounds
+                .clamp(ctx.handler_xy[0] + ctx.attack_dir * 0.85, ctx.handler_xy[1] + side_push);
+            out.push(Affordance {
+                kind: IntentKind::GuardBall,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: [gx, gy],
+                expected_value: 1.06,
+                spacing_value: 0.0,
+                coach_alignment: 0.08,
+                risk_cost: 0.04,
+                commit_ticks: 3,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT,
+            });
+            return;
+        }
+
+        // 2. 深位安全卫（pos 4）：不参与盲目上抢，守住中场偏本方半场或最深进攻人的篮筐侧，严防长传偷袭
+        if ctx.pos_idx == 4 {
+            let mut deepest_x = ctx.attack_dir * 1.5;
+            let mut deepest_y = 0.0_f64;
+            for o_pos in 0..5 {
+                let o_slot = ctx.off_idx * 5 + o_pos;
+                if !belief.actors[o_slot].active {
+                    continue;
+                }
+                let oxy = belief.actors[o_slot].pos_xy;
+                if oxy[0] * ctx.attack_dir > deepest_x * ctx.attack_dir {
+                    deepest_x = oxy[0];
+                    deepest_y = oxy[1];
+                }
+            }
+            let (sx, sy) = ctx.nav_bounds.clamp(
+                (deepest_x + ctx.attack_dir * 3.2)
+                    .clamp(-self.geom.half_length_m + 1.8, self.geom.half_length_m - 1.8),
+                deepest_y * 0.45,
+            );
+            out.push(Affordance {
+                kind: IntentKind::HelpRim,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: [sx, sy],
+                expected_value: 0.98,
+                spacing_value: 0.0,
+                coach_alignment: 0.06,
+                risk_cost: 0.03,
+                commit_ticks: 4,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT,
+            });
+            return;
+        }
+
+        // 3. 边线 2v1 夹击（Run-and-Jump Sideline Trap）：仅由距持球人最近的单一非主防非安全卫防守人上提夹击
+        if near_sideline {
+            let my_d_h = libm::hypot(ctx.my_xy[0] - ctx.handler_xy[0], ctx.my_xy[1] - ctx.handler_xy[1]);
+            if my_d_h < 5.5 {
+                let mut is_closest_trapper = true;
+                for d_pos in 0..4 {
+                    if d_pos == ctx.pos_idx {
+                        continue;
+                    }
+                    let d_slot = ctx.def_idx * 5 + d_pos;
+                    if !belief.actors[d_slot].active {
+                        continue;
+                    }
+                    if usize::from(ctx.eff_matchups[d_pos]).min(4) == ctx.handler_slot % 5 {
+                        continue;
+                    }
+                    let dd = libm::hypot(
+                        belief.actors[d_slot].pos_xy[0] - ctx.handler_xy[0],
+                        belief.actors[d_slot].pos_xy[1] - ctx.handler_xy[1],
+                    );
+                    if dd + 1.0e-6 < my_d_h
+                        || ((dd - my_d_h).abs() <= 1.0e-6 && d_pos < ctx.pos_idx)
+                    {
+                        is_closest_trapper = false;
+                        break;
+                    }
+                }
+                if is_closest_trapper {
+                    let mid_block_y = if ctx.handler_xy[1] > 1.0e-6 {
+                        -0.80
+                    } else if ctx.handler_xy[1] < -1.0e-6 {
+                        0.80
+                    } else {
+                        -0.80 * ctx.attack_dir
+                    };
+                    let (tx, ty) = ctx.nav_bounds.clamp(
+                        ctx.handler_xy[0] + ctx.attack_dir * 0.45,
+                        ctx.handler_xy[1] + mid_block_y,
+                    );
+                    out.push(Affordance {
+                        kind: IntentKind::GuardBall,
+                        target_slot: ctx.handler_slot as u8,
+                        target_xy: [tx, ty],
+                        expected_value: 1.04,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.08,
+                        risk_cost: 0.05,
+                        commit_ticks: 3,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT,
+                    });
+                }
+            }
+        }
+
+        // 4. 其余外线防守人：紧贴对位传球路线（DenyPass）掐断后场接应点并伺机抢断
+        let to_ball_x = ctx.handler_xy[0] - ctx.my_off_xy[0];
+        let to_ball_y = ctx.handler_xy[1] - ctx.my_off_xy[1];
+        let bl = libm::hypot(to_ball_x, to_ball_y).max(0.2);
+        let (dx, dy) = ctx.nav_bounds.clamp(
+            ctx.my_off_xy[0] + (to_ball_x / bl) * 0.85,
+            ctx.my_off_xy[1] + (to_ball_y / bl) * 0.85,
+        );
+        out.push(Affordance {
+            kind: IntentKind::DenyPass,
+            target_slot: ctx.my_off_slot as u8,
+            target_xy: [dx, dy],
+            expected_value: 0.94,
+            spacing_value: 0.0,
+            coach_alignment: 0.06,
+            risk_cost: 0.04,
+            commit_ticks: 3,
+            abort_mask: abort_flags::POSSESSION_CHANGED
+                | abort_flags::BALL_OWNER_CHANGED
+                | abort_flags::PASS_IN_FLIGHT,
+        });
+    }
+
 }

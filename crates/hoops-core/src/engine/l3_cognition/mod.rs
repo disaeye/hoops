@@ -1655,6 +1655,268 @@ mod wave3_tests {
             "Shooter must generate strong-side corner overload Relocate against observed 2-3 zone"
         );
     }
+
+    #[test]
+    fn m64_full_court_press_sideline_trap_deep_safety_and_180_symmetry() {
+        use crate::engine::l4_coach::coach_intent::BallPressureZone;
+
+        // Home offense in backcourt near sideline vs Away FullCourtPress
+        let mut e_h = make_live_engine(6401);
+        e_h.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e_h.state.ball.ball_state = BallState::Held;
+        e_h.coach_intents[1].ball_pressure_zone = BallPressureZone::FullCourtPress;
+        let dir_h = crate::rules::attack_direction(e_h.state.quarter, 0);
+        let h = e_h.state.team_states[0].active_lineup_slots;
+        let a = e_h.state.team_states[1].active_lineup_slots;
+
+        let hx = -dir_h * 8.5;
+        let hy = e_h.geom.half_width_m - 1.5;
+        e_h.state.players[usize::from(h[0])].x_m = hx;
+        e_h.state.players[usize::from(h[0])].y_m = hy;
+        e_h.state.ball.owner_slot = Some(0);
+        e_h.state.ball.position_m = [hx, hy, 1.0];
+        // Place Away defenders: pos 0 on-ball, pos 1 close trapper, pos 2/3 further, pos 4 deep safety
+        e_h.state.players[usize::from(a[0])].x_m = hx + dir_h * 1.1;
+        e_h.state.players[usize::from(a[0])].y_m = hy - 0.5;
+        e_h.state.players[usize::from(a[1])].x_m = hx + dir_h * 2.5;
+        e_h.state.players[usize::from(a[1])].y_m = hy - 2.0;
+        e_h.state.players[usize::from(a[2])].x_m = -dir_h * 3.0;
+        e_h.state.players[usize::from(a[2])].y_m = -4.0;
+        e_h.state.players[usize::from(a[3])].x_m = -dir_h * 2.0;
+        e_h.state.players[usize::from(a[3])].y_m = -5.5;
+        e_h.state.players[usize::from(a[4])].x_m = dir_h * 2.0;
+        e_h.state.players[usize::from(a[4])].y_m = 0.0;
+        for i in 0..5 {
+            e_h.player_harnesses[5 + i].belief.last_update_tick = 0;
+        }
+        e_h.update_all_player_beliefs();
+
+        // On-ball pos 0 presses aggressively
+        let aff0 = e_h.extract_affordances(5, 0, 1);
+        let gb0 = aff0
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::GuardBall)
+            .expect("FCP on-ball must press with GuardBall");
+        // Closest off-ball pos 1 springs sideline 2v1 trap
+        let aff1 = e_h.extract_affordances(6, 0, 1);
+        let trap1 = aff1
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::GuardBall)
+            .expect("Closest FCP defender near sideline must spring 2v1 GuardBall trap");
+        // Pos 2 does NOT double-trap
+        let aff2 = e_h.extract_affordances(7, 0, 1);
+        assert!(
+            !aff2.as_slice().iter().any(|c| c.kind == IntentKind::GuardBall),
+            "Non-closest FCP defender must not pile onto sideline trap"
+        );
+        // Pos 4 stays deep safety (HelpRim)
+        let aff4 = e_h.extract_affordances(9, 0, 1);
+        let safe4 = aff4
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::HelpRim)
+            .expect("FCP pos 4 must act as deep safety HelpRim");
+        assert!(safe4.target_xy[0] * dir_h > 0.0, "Deep safety must stay on frontcourt side");
+
+        // 180-degree rotated Away offense vs Home FullCourtPress
+        let mut e_a = make_live_engine(6401);
+        e_a.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e_a.state.ball.ball_state = BallState::Held;
+        e_a.coach_intents[0].ball_pressure_zone = BallPressureZone::FullCourtPress;
+        let h2 = e_a.state.team_states[0].active_lineup_slots;
+        let a2 = e_a.state.team_states[1].active_lineup_slots;
+        e_a.state.players[usize::from(a2[0])].x_m = -hx;
+        e_a.state.players[usize::from(a2[0])].y_m = -hy;
+        e_a.state.ball.owner_slot = Some(5);
+        e_a.state.ball.position_m = [-hx, -hy, 1.0];
+        e_a.state.players[usize::from(h2[0])].x_m = -(hx + dir_h * 1.1);
+        e_a.state.players[usize::from(h2[0])].y_m = -(hy - 0.5);
+        e_a.state.players[usize::from(h2[1])].x_m = -(hx + dir_h * 2.5);
+        e_a.state.players[usize::from(h2[1])].y_m = -(hy - 2.0);
+        e_a.state.players[usize::from(h2[2])].x_m = dir_h * 3.0;
+        e_a.state.players[usize::from(h2[2])].y_m = 4.0;
+        e_a.state.players[usize::from(h2[3])].x_m = dir_h * 2.0;
+        e_a.state.players[usize::from(h2[3])].y_m = 5.5;
+        e_a.state.players[usize::from(h2[4])].x_m = -dir_h * 2.0;
+        e_a.state.players[usize::from(h2[4])].y_m = 0.0;
+        for i in 0..5 {
+            e_a.player_harnesses[i].belief.last_update_tick = 0;
+        }
+        e_a.update_all_player_beliefs();
+        let gb0_r = e_a
+            .extract_affordances(0, 1, 0)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::GuardBall)
+            .copied()
+            .expect("Rotated FCP GuardBall");
+        let trap1_r = e_a
+            .extract_affordances(1, 1, 0)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::GuardBall)
+            .copied()
+            .expect("Rotated FCP trap GuardBall");
+        assert!((gb0.target_xy[0] + gb0_r.target_xy[0]).abs() < 0.05);
+        assert!((gb0.target_xy[1] + gb0_r.target_xy[1]).abs() < 0.05);
+        assert!((trap1.target_xy[0] + trap1_r.target_xy[0]).abs() < 0.05);
+        assert!((trap1.target_xy[1] + trap1_r.target_xy[1]).abs() < 0.05);
+    }
+
+    #[test]
+    fn m64_press_break_middle_release_from_belief_only() {
+        // Even with HalfCourt in coach_intents[1], if >=2 defenders press in backcourt,
+        // closest off-ball teammate flashes to middle release spot purely from WorldBelief.
+        let mut e = make_live_engine(6402);
+        e.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e.state.ball.ball_state = BallState::Held;
+        let dir = crate::rules::attack_direction(e.state.quarter, 0);
+        let h = e.state.team_states[0].active_lineup_slots;
+        let a = e.state.team_states[1].active_lineup_slots;
+
+        e.state.players[usize::from(h[0])].x_m = -dir * 9.0;
+        e.state.players[usize::from(h[0])].y_m = 3.0;
+        e.state.ball.owner_slot = Some(0);
+        e.state.ball.position_m = [-dir * 9.0, 3.0, 1.0];
+        // Teammate slot 3 closest to middle release [-dir*2.4, 0.0]
+        e.state.players[usize::from(h[3])].x_m = -dir * 3.0;
+        e.state.players[usize::from(h[3])].y_m = 0.5;
+        for (i, &r) in h.iter().enumerate() {
+            if i != 0 && i != 3 {
+                e.state.players[usize::from(r)].x_m = -dir * 8.5;
+                e.state.players[usize::from(r)].y_m = -4.0;
+            }
+        }
+        // 3 defenders pressing in backcourt (defender 0 actively pressuring handler within 1.5m)
+        for (i, &r) in a.iter().enumerate().take(3) {
+            e.state.players[usize::from(r)].x_m = -dir * (8.2 - i as f64);
+            e.state.players[usize::from(r)].y_m = 2.6 - i as f64;
+        }
+        e.player_harnesses[3].belief.last_update_tick = 0;
+        e.update_all_player_beliefs();
+
+        let aff3 = e.extract_affordances(3, 0, 1);
+        assert!(
+            aff3.as_slice().iter().any(|c| {
+                c.kind == IntentKind::Cut
+                    && (c.target_xy[0] + dir * 2.4).abs() < 0.35
+                    && c.target_xy[1].abs() < 0.35
+            }),
+            "Closest off-ball teammate must cut to middle press-break release when observing backcourt press"
+        );
+    }
+
+    #[test]
+    fn m64_pre_inbound_fcp_deploys_defenders_into_backcourt() {
+        let mut e = make_live_engine(6403);
+        let dir = crate::rules::attack_direction(e.state.quarter, 0);
+        let inb_xy = (-dir * (e.geom.half_length_m - 0.1), 1.5);
+        let recv_xy = (-dir * (e.geom.half_length_m - 2.2), 1.5);
+        // HalfCourt baseline
+        e.state.full_court_press[1] = false;
+        e.refresh_coach_intents();
+        let _ = e.step_inbound_approach_kinematics(0, 1, inb_xy, recv_xy, 4, 0);
+        let hc_target_x = e.transient_target_xy[5].0 * dir;
+
+        // FullCourtPress active
+        e.state.full_court_press[1] = true;
+        e.refresh_coach_intents();
+        let _ = e.step_inbound_approach_kinematics(0, 1, inb_xy, recv_xy, 4, 0);
+        let fcp_target_x = e.transient_target_xy[5].0 * dir;
+
+        assert!(
+            fcp_target_x < hc_target_x - 2.0,
+            "Pre-inbound FCP must deploy defender much deeper into opponent backcourt: fcp={fcp_target_x:.2} vs hc={hc_target_x:.2}"
+        );
+    }
+
+    #[test]
+    fn m64_edge_cases_deep_safety_reassignment_and_fanned_press_break_outlets() {
+        // (a) Pre-inbound FCP: when pos 4 is matched on inbounder_pos=4, pos 4 must guard inbounder
+        // and pos 3 (highest non-inbounder/non-receiver) takes deep safety!
+        let mut e = make_live_engine(6404);
+        let dir = crate::rules::attack_direction(e.state.quarter, 0);
+        let inb_xy = (-dir * (e.geom.half_length_m - 0.1), 1.5);
+        let recv_xy = (-dir * (e.geom.half_length_m - 2.2), 1.5);
+        e.state.full_court_press[1] = true;
+        e.refresh_coach_intents();
+        let _ = e.step_inbound_approach_kinematics(0, 1, inb_xy, recv_xy, 4, 0);
+        // Defender 4 (slot 9) is matched on inbounder 4 -> stays near baseline inbounder (backcourt), NOT deep safety
+        assert!(
+            e.transient_target_xy[9].0 * dir < -5.0,
+            "Defender matched on inbounder must guard inbounder, got x={}",
+            e.transient_target_xy[9].0
+        );
+        // Defender 3 (slot 8) takes deep safety in frontcourt
+        assert!(
+            e.transient_target_xy[8].0 * dir > 1.0,
+            "Reassigned deep safety (pos 3) must protect frontcourt, got x={}",
+            e.transient_target_xy[8].0
+        );
+
+        // (b) Non-closest press-break teammates fan out to distinct coordinates (zero collapse)
+        e.state.game_phase = crate::enums::GamePhase::LiveBall;
+        e.state.ball.ball_state = BallState::Held;
+        let h = e.state.team_states[0].active_lineup_slots;
+        let a = e.state.team_states[1].active_lineup_slots;
+        e.state.players[usize::from(h[0])].x_m = -dir * 9.0;
+        e.state.players[usize::from(h[0])].y_m = 3.0;
+        e.state.ball.owner_slot = Some(0);
+        e.state.ball.position_m = [-dir * 9.0, 3.0, 1.0];
+        e.state.players[usize::from(h[1])].x_m = -dir * 6.0;
+        e.state.players[usize::from(h[1])].y_m = -2.0;
+        e.state.players[usize::from(h[2])].x_m = -dir * 7.5;
+        e.state.players[usize::from(h[2])].y_m = 1.0;
+        e.state.players[usize::from(h[3])].x_m = -dir * 3.0;
+        e.state.players[usize::from(h[3])].y_m = 0.0;
+        e.state.players[usize::from(h[4])].x_m = -dir * 9.5;
+        e.state.players[usize::from(h[4])].y_m = -4.0;
+        e.state.players[usize::from(a[0])].x_m = -dir * 8.0;
+        e.state.players[usize::from(a[0])].y_m = 2.6;
+        e.state.players[usize::from(a[1])].x_m = -dir * 5.0;
+        e.state.players[usize::from(a[1])].y_m = -1.5;
+        for i in 1..5 {
+            e.player_harnesses[i].belief.last_update_tick = 0;
+        }
+        e.update_all_player_beliefs();
+        let rel1 = e
+            .extract_affordances(1, 0, 1)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Relocate)
+            .map(|c| c.target_xy)
+            .expect("rank 1 press-break Relocate");
+        let rel2 = e
+            .extract_affordances(2, 0, 1)
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Relocate)
+            .map(|c| c.target_xy)
+            .expect("rank 2 press-break Relocate");
+        assert!(
+            libm::hypot(rel1[0] - rel2[0], rel1[1] - rel2[1]) > 3.0,
+            "Press-break Relocate teammates must fan out to distinct spots: {:?} vs {:?}",
+            rel1,
+            rel2
+        );
+
+        // (c) Without close ball pressure in backcourt, normal post-rebound transition must NOT false-trigger middle Cut
+        e.state.players[usize::from(a[0])].x_m = -dir * 1.0;
+        e.state.players[usize::from(a[0])].y_m = -3.0;
+        e.player_harnesses[3].belief.last_update_tick = 0;
+        e.update_all_player_beliefs();
+        let aff3_calm = e.extract_affordances(3, 0, 1);
+        assert!(
+            !aff3_calm.as_slice().iter().any(|c| {
+                c.kind == IntentKind::Cut
+                    && (c.target_xy[0] + dir * 2.4).abs() < 0.35
+                    && c.target_xy[1].abs() < 0.35
+            }),
+            "Normal unpressured backcourt transition must not false-trigger press-break middle Cut"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1208,7 +1208,19 @@ impl SimulationEngine {
             .unwrap_or(2.2);
         let scram_switch_enabled = gameplan.is_some_and(|gp| gp.scram_switch_enabled);
         let peel_switch_enabled = gameplan.is_some_and(|gp| gp.peel_switch_enabled);
-        let ball_pressure_zone = BallPressureZone::HalfCourt;
+        let opp_idx = 1 - team_idx;
+        let my_score = i32::from(self.state.team_states[team_idx].score_on_court);
+        let opp_score = i32::from(self.state.team_states[opp_idx].score_on_court);
+        let trailing_pts = opp_score - my_score;
+        let clutch_fcp_trigger = self.teams[team_idx].tactics.full_court_press_clutch
+            && self.state.quarter >= 4
+            && self.state.game_clock_ds <= 1800
+            && (4..=14).contains(&trailing_pts);
+        let ball_pressure_zone = if self.state.full_court_press[team_idx] || clutch_fcp_trigger {
+            BallPressureZone::FullCourtPress
+        } else {
+            BallPressureZone::HalfCourt
+        };
         let (pnr_drop_bias, pnr_switch_bias, pnr_blitz_bias) =
             match self.audit_defensive_coverage(team_idx) {
                 PnrCoverageKind::Switch => (0.12_f32, 0.76_f32, 0.12_f32),

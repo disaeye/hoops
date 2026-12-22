@@ -800,14 +800,33 @@ impl SimulationEngine {
 
             // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（锚定局势半场 EPV，杜绝 1.16 虚高底价）
             let sit_reset = situation_reset_value(sc_after_ds, ctx.adv.situation);
+            let press_skip_boost = if ctx.my_in_backcourt
+                && !t_in_backcourt
+                && ctx.corridor.close_def_count >= 1
+                && target_nearest_def > 1.50
+            {
+                0.28_f32
+            } else {
+                0.0_f32
+            };
             let t_reset_ev = if !t_in_backcourt && target_nearest_def > 1.80 {
-                sit_reset
+                sit_reset + press_skip_boost
             } else if !t_in_backcourt && (target_nearest_def > 1.35 || (is_hub_entry && target_nearest_def > 1.00)) {
-                sit_reset * 0.97
+                sit_reset * 0.97 + press_skip_boost
             } else if t_in_backcourt {
-                // 后场回传仅作为避险过渡，价值随 8 秒紧迫度下降；非主控把球交给主控发起时给予小幅顺畅过渡
+                // 后场回传仅作为避险过渡，价值随 8 秒紧迫度下降；面对后场紧逼/夹击时奖励向前场推进的破紧逼出球
                 let bc_base = if is_initiator_handoff { 0.92 } else { 0.86 };
-                (sit_reset * bc_base - ctx.bc_urgency * 0.35).max(0.0)
+                let advance_m = (lead_xy[0] - ctx.my_xy[0]) * ctx.attack_dir;
+                let press_break_boost = if ctx.my_in_backcourt
+                    && ctx.corridor.close_def_count >= 1
+                    && advance_m > 2.0
+                    && target_nearest_def > 1.35
+                {
+                    0.24_f32
+                } else {
+                    0.0_f32
+                };
+                (sit_reset * bc_base - ctx.bc_urgency * 0.35 + press_break_boost).max(0.0)
             } else {
                 sit_reset * 0.72
             };

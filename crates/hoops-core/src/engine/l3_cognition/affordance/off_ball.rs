@@ -179,6 +179,102 @@ impl SimulationEngine {
             }
         }
 
+        // 0a. M64 破全场紧逼接应（严格仅基于 WorldBelief 防守人后场前压数量，绝不偷读对手紧逼配置）：
+        // 若持球人在后场且观测到 >= 2 名防守人在后场前压，距中路最近队友主动闪切中路接应点（Middle Press-Break Release），
+        // 其余无球队友拉开至反侧推进点，为持球人提供破紧逼与解 8 秒违例的出球路线。
+        if has_handler && handler_xy[0] * attack_dir < 0.0 {
+            let mut backcourt_press_defs = 0u8;
+            let mut handler_pressured_in_bc = false;
+            for d_pos in 0..5 {
+                let d_slot = def_idx * 5 + d_pos;
+                if !belief.actors[d_slot].active {
+                    continue;
+                }
+                let dxy = belief.actors[d_slot].pos_xy;
+                if dxy[0] * attack_dir < 0.5 {
+                    backcourt_press_defs += 1;
+                }
+                if libm::hypot(dxy[0] - handler_xy[0], dxy[1] - handler_xy[1]) < 3.2 {
+                    handler_pressured_in_bc = true;
+                }
+            }
+            if backcourt_press_defs >= 2 && handler_pressured_in_bc {
+                let mid_xy = nav_bounds.clamp(-attack_dir * 2.4, 0.0);
+                let my_d_mid = libm::hypot(my_xy[0] - mid_xy.0, my_xy[1] - mid_xy.1);
+                let mut rank_mid = 0u8;
+                for o_pos in 0..5 {
+                    let o_slot = off_idx * 5 + o_pos;
+                    if o_slot == slot || o_slot == handler_slot || !belief.actors[o_slot].active {
+                        continue;
+                    }
+                    let od = libm::hypot(
+                        belief.actors[o_slot].pos_xy[0] - mid_xy.0,
+                        belief.actors[o_slot].pos_xy[1] - mid_xy.1,
+                    );
+                    if od + 1.0e-6 < my_d_mid
+                        || ((od - my_d_mid).abs() <= 1.0e-6 && o_pos < (slot % 5))
+                    {
+                        rank_mid += 1;
+                    }
+                }
+                if rank_mid == 0 {
+                    out.push(Affordance {
+                        kind: IntentKind::Cut,
+                        target_slot: handler_slot as u8,
+                        target_xy: [mid_xy.0, mid_xy.1],
+                        expected_value: base_v + 0.26,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.0,
+                        risk_cost: 0.04,
+                        commit_ticks: 4,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT,
+                    });
+                } else {
+                    let opp_side = if handler_xy[1] > 1.0e-6 {
+                        -1.0
+                    } else if handler_xy[1] < -1.0e-6 {
+                        1.0
+                    } else {
+                        -attack_dir
+                    };
+                    // 按中路距离名次扇形分散：1号反侧边线接应，2号球侧前场边线，3号深位弱侧拉开
+                    let (raw_x, raw_y) = match rank_mid {
+                        1 => (
+                            handler_xy[0] + attack_dir * 5.2,
+                            opp_side * (self.geom.half_width_m - 2.0),
+                        ),
+                        2 => (
+                            attack_dir * 2.2,
+                            -opp_side * (self.geom.half_width_m - 1.8),
+                        ),
+                        _ => (
+                            attack_dir * 6.5,
+                            opp_side * (self.geom.half_width_m - 2.4),
+                        ),
+                    };
+                    let (ox, oy) = nav_bounds.clamp(
+                        raw_x.clamp(-self.geom.half_length_m + 1.2, self.geom.half_length_m - 1.2),
+                        raw_y,
+                    );
+                    out.push(Affordance {
+                        kind: IntentKind::Relocate,
+                        target_slot: 0xFF,
+                        target_xy: [ox, oy],
+                        expected_value: base_v + 0.16,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.0,
+                        risk_cost: 0.03,
+                        commit_ticks: 4,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT,
+                    });
+                }
+            }
+        }
+
         // 0b. M63 破联防阅读（严格仅基于 WorldBelief 防守人空间聚类，绝不偷读对手防御战术）：
         // 若观测到 >= 3 名防守人收缩在篮下 5.2m 内且 >= 4 名防守人构成联防壳层（2-3 形态），
         // 内线/侧翼主动闪切罚球线钉子位（High-Post Nail Flash）撕裂联防中路，射手拉向强侧底角制造 2 打 1 过载。

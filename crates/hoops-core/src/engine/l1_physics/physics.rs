@@ -1556,10 +1556,39 @@ impl SimulationEngine {
                         nav_b.clamp(-attack_dir * 2.5 + attack_dir * si * 1.4, (si - 2.5) * 2.4)
                     }
                 } else {
+                    let fcp_active = self.state.full_court_press[def_idx]
+                        || self.coach_intents[def_idx].ball_pressure_zone
+                            == crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress;
+                    let backcourt_inbound = inb_xy.0 * attack_dir < 0.0;
                     let opp_pos =
                         (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
                     let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
-                    if opp_r != ROSTER_IDX_NONE {
+                    if fcp_active && backcourt_inbound {
+                        let matchups = self.state.defense_plans[def_idx].matchups();
+                        let deep_safety_pos = (0..5)
+                            .rev()
+                            .find(|&dp| {
+                                let mp = usize::from(matchups[dp]).min(4);
+                                mp != inbounder_pos && mp != receiver_pos
+                            })
+                            .unwrap_or(4);
+                        if p_pos == deep_safety_pos && opp_pos != inbounder_pos && opp_pos != receiver_pos {
+                            // 全场紧逼深位安全卫（绝不放空发球人或接球人）：坐镇中场偏本方半场，防止一传长甩直接空篮
+                            nav_b.clamp(attack_dir * 2.5, 0.0)
+                        } else if opp_pos == inbounder_pos {
+                            // 干扰发球人视野与出球角度（紧贴底线内侧 1.15m）
+                            nav_b.clamp(inb_xy.0 + attack_dir * 1.15, inb_xy.1 * 0.85)
+                        } else if opp_pos == receiver_pos {
+                            // 贴身拒接球：紧贴接球目标篮筐侧 0.95m
+                            nav_b.clamp(recv_xy.0 + attack_dir * 0.95, recv_xy.1)
+                        } else if opp_r != ROSTER_IDX_NONE {
+                            let mx = self.state.players[opp_r as usize].x_m;
+                            let my = self.state.players[opp_r as usize].y_m;
+                            nav_b.clamp(mx + attack_dir * 1.05, my)
+                        } else {
+                            nav_b.clamp(-attack_dir * 3.0, (p_pos as f64 - 2.0) * 2.2 * attack_dir)
+                        }
+                    } else if opp_r != ROSTER_IDX_NONE {
                         let mx = self.state.players[opp_r as usize].x_m;
                         let my = self.state.players[opp_r as usize].y_m;
                         nav_b.clamp(mx * 0.55 + (attack_dir * 4.0) * 0.45, my * 0.85)
