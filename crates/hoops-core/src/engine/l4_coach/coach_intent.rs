@@ -1196,9 +1196,16 @@ impl SimulationEngine {
             .and_then(|i| u16::try_from(i).ok())
             .unwrap_or(u16::MAX);
         let gameplan = self.defenses.get_by_index(usize::from(gameplan_idx));
-        let (shell_structure, _) = gameplan
+        let (base_shell, _) = gameplan
             .map(|gp| decode_legacy_base_scheme(gp.base_scheme))
             .unwrap_or((DefensiveShellStructure::ManToMan, PnrCoverageKind::Drop));
+        // M65: 联防若在 L4 贝叶斯自适应评估中触发升级（如 zone_2_3 被三分打穿升级至 Ice），
+        // 教练组动态撤下联防外壳切回 ManToMan 执行针对性挡拆覆盖；回退后自动恢复联防外壳。
+        let shell_structure = if base_shell.is_zone() && plan.adaptive_coverage().escalated {
+            DefensiveShellStructure::ManToMan
+        } else {
+            base_shell
+        };
         let switch_max_height_diff_cm = gameplan
             .map(|gp| gp.switch_max_height_diff_cm as f32)
             .unwrap_or(15.0);
@@ -1208,19 +1215,6 @@ impl SimulationEngine {
             .unwrap_or(2.2);
         let scram_switch_enabled = gameplan.is_some_and(|gp| gp.scram_switch_enabled);
         let peel_switch_enabled = gameplan.is_some_and(|gp| gp.peel_switch_enabled);
-        let opp_idx = 1 - team_idx;
-        let my_score = i32::from(self.state.team_states[team_idx].score_on_court);
-        let opp_score = i32::from(self.state.team_states[opp_idx].score_on_court);
-        let trailing_pts = opp_score - my_score;
-        let clutch_fcp_trigger = self.teams[team_idx].tactics.full_court_press_clutch
-            && self.state.quarter >= 4
-            && self.state.game_clock_ds <= 1800
-            && (4..=14).contains(&trailing_pts);
-        let ball_pressure_zone = if self.state.full_court_press[team_idx] || clutch_fcp_trigger {
-            BallPressureZone::FullCourtPress
-        } else {
-            BallPressureZone::HalfCourt
-        };
         let (pnr_drop_bias, pnr_switch_bias, pnr_blitz_bias) =
             match self.audit_defensive_coverage(team_idx) {
                 PnrCoverageKind::Switch => (0.12_f32, 0.76_f32, 0.12_f32),
@@ -1240,6 +1234,26 @@ impl SimulationEngine {
             (rim, press, help)
         } else {
             (0.60, 0.55, 0.55)
+        };
+        let opp_idx = 1 - team_idx;
+        let my_score = i32::from(self.state.team_states[team_idx].score_on_court);
+        let opp_score = i32::from(self.state.team_states[opp_idx].score_on_court);
+        let trailing_pts = opp_score - my_score;
+        let clutch_fcp_trigger = self.teams[team_idx].tactics.full_court_press_clutch
+            && self.state.quarter >= 4
+            && self.state.game_clock_ds <= 1800
+            && (4..=14).contains(&trailing_pts);
+        let three_quarter_press_trigger = !shell_structure.is_zone()
+            && (perimeter_pressure >= 0.60 || pnr_blitz_bias >= 0.60)
+            && self.state.quarter >= 4
+            && self.state.game_clock_ds <= 3000
+            && (3..=12).contains(&trailing_pts);
+        let ball_pressure_zone = if self.state.full_court_press[team_idx] || clutch_fcp_trigger {
+            BallPressureZone::FullCourtPress
+        } else if three_quarter_press_trigger {
+            BallPressureZone::ThreeQuarter
+        } else {
+            BallPressureZone::HalfCourt
         };
 
         let is_clutch = self.state.quarter >= 4 && self.state.game_clock_ds <= 1800;
@@ -1379,7 +1393,10 @@ impl SimulationEngine {
     ) {
         let plan = &mut self.state.defense_plans[team_idx];
         if let PatchField::Set(id) = gameplan_id {
-            plan.set_gameplan_id(id);
+            if plan.gameplan_id() != id {
+                plan.set_gameplan_id(id);
+                plan.set_adaptive_coverage(crate::AdaptiveCoverageState::default());
+            }
         }
         match protect_targets {
             PatchField::Clear => plan.set_protect_targets(InlinePlayerList::default()),
@@ -1523,13 +1540,82 @@ impl SimulationEngine {
             .map(|strategy| strategy.lineup_constraints)
     }
 
-    /// 防守回合结束钩子（投篮命中与打铁的 `GameMemory` 演化已在 L2 `shot_flight` 统一闭环，绝不执行中央规则覆盖）。
+    /// M65: 防守回合结束 L4 贝叶斯收缩自适应闭环。
+    /// 仅读取己方防守计划 `defense_plans[def_idx]` 与公开球探属性（对方在场球员三分能力），
+    /// 严禁读取对方战术意图；当自适应覆盖状态发生升级或回退时立即刷新己方 `CoachIntent`。
     pub(in crate::engine) fn record_defense_possession_outcome(
         &mut self,
-        _def_idx: usize,
-        _off_idx: usize,
-        _points_allowed: u8,
+        def_idx: usize,
+        off_idx: usize,
+        points_allowed: u8,
     ) {
+        if def_idx >= 2 || off_idx >= 2 || def_idx == off_idx {
+            return;
+        }
+        let gp_idx = usize::from(self.coach_intents[def_idx].gameplan_idx);
+        let Some(gp) = self.defenses.get_by_index(gp_idx) else {
+            return;
+        };
+        if gp.adaptation_triggers.is_empty() {
+            return;
+        }
+        let mut adaptive = self.state.defense_plans[def_idx].adaptive_coverage();
+        // 初始未演化状态且当前 active_coverage 不匹配任何 trigger.watch_coverage 时，按己方 gameplan
+        // 基础掩护覆盖初始化，避免 switch_all/blitz_heavy 因默认 Drop 失灵，同时不覆盖 cooldown=0 的回退态。
+        if !adaptive.escalated
+            && adaptive.n_possessions == 0
+            && adaptive.observed_points == 0
+            && adaptive.cooldown_remaining == 0
+            && !gp
+                .adaptation_triggers
+                .iter()
+                .any(|t| t.watch_coverage == adaptive.active_coverage)
+        {
+            adaptive.active_coverage = decode_legacy_base_scheme(gp.base_scheme).1;
+        }
+
+        // 公开球探信息：优先读取当前激活触发器的 threat_absent_three_point_lt 评估对方在场阵容三分威胁
+        let threat_lt = gp
+            .adaptation_triggers
+            .iter()
+            .find(|t| {
+                if adaptive.escalated {
+                    t.escalate_to_coverage == adaptive.active_coverage
+                } else {
+                    t.watch_coverage == adaptive.active_coverage
+                }
+            })
+            .map(|t| t.threat_absent_three_point_lt)
+            .unwrap_or_else(|| {
+                gp.adaptation_triggers
+                    .iter()
+                    .map(|t| t.threat_absent_three_point_lt)
+                    .min()
+                    .unwrap_or(65)
+            });
+        let off_has_three_threat = self.state.team_states[off_idx]
+            .active_lineup_slots
+            .iter()
+            .any(|&r| {
+                r != ROSTER_IDX_NONE
+                    && self.teams[off_idx].players[usize::from(r) % 15].attributes
+                        [AttrIdx::ThreePoint]
+                        >= threat_lt
+            });
+        let prev_escalated = adaptive.escalated;
+        let prev_coverage = adaptive.active_coverage;
+
+        crate::tactics::update_adaptive_coverage(
+            &mut adaptive,
+            gp,
+            points_allowed,
+            off_has_three_threat,
+        );
+        self.state.defense_plans[def_idx].set_adaptive_coverage(adaptive);
+
+        if adaptive.escalated != prev_escalated || adaptive.active_coverage != prev_coverage {
+            self.coach_intents[def_idx] = self.compute_own_coach_intent(def_idx);
+        }
     }
 
     pub(in crate::engine) fn inbound_spot_targets(
@@ -2008,5 +2094,160 @@ mod m60_coach_intent_tests {
             .unwrap()
             .unwrap();
         assert_eq!(decoded, engine.coach_intents);
+    }
+
+    #[test]
+    fn test_m65_adaptive_coverage_escalates_and_reverts_on_possession_outcomes() {
+        use crate::enums::PnrCoverageKind;
+        use hoops_spec::CompiledAdaptationTrigger;
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        let gp_id = engine.state.defense_plans[1].gameplan_id();
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            gp.base_scheme = 1; // Switch
+            gp.adaptation_triggers = vec![CompiledAdaptationTrigger {
+                watch_coverage: PnrCoverageKind::Switch,
+                min_possessions: 5,
+                prior_weight: 4.0,
+                prior_ppp: 1.05,
+                escalate_ppp_threshold: 1.20,
+                deescalate_ppp_threshold: 0.95,
+                revert_if_escalated_ppp_exceeds: 1.32,
+                revert_min_possessions: 5,
+                deescalate_min_possessions: 5,
+                threat_absent_three_point_lt: 60,
+                cooldown_possessions: 3,
+                escalate_to_coverage: PnrCoverageKind::Blitz,
+            }];
+        }
+        engine.state.defense_plans[1]
+            .set_adaptive_coverage(crate::AdaptiveCoverageState::default());
+        engine.refresh_coach_intents();
+        assert_eq!(engine.audit_defensive_coverage(1), PnrCoverageKind::Switch);
+
+        // 连续失 3 分触发贝叶斯收缩升级：Switch -> Blitz
+        for _ in 0..20 {
+            engine.record_defense_possession_outcome(1, 0, 3);
+            if engine.state.defense_plans[1].adaptive_coverage().escalated {
+                break;
+            }
+        }
+        let escalated_state = engine.state.defense_plans[1].adaptive_coverage();
+        assert!(
+            escalated_state.escalated,
+            "switch_all must escalate after sustained high PPP allowed"
+        );
+        assert_eq!(escalated_state.active_coverage, PnrCoverageKind::Blitz);
+        assert_eq!(engine.audit_defensive_coverage(1), PnrCoverageKind::Blitz);
+        assert!(
+            engine.coach_intents[1].pnr_blitz_bias >= 0.65,
+            "coach_intent must refresh immediately on escalation"
+        );
+
+        // 冷却后连续 0 分守住触发冷静回退：Blitz -> Switch
+        for _ in 0..30 {
+            engine.record_defense_possession_outcome(1, 0, 0);
+            if !engine.state.defense_plans[1].adaptive_coverage().escalated {
+                break;
+            }
+        }
+        let reverted_state = engine.state.defense_plans[1].adaptive_coverage();
+        assert!(
+            !reverted_state.escalated,
+            "escalated defense must de-escalate after sustained stops"
+        );
+        assert_eq!(reverted_state.active_coverage, PnrCoverageKind::Switch);
+        assert_eq!(engine.audit_defensive_coverage(1), PnrCoverageKind::Switch);
+    }
+
+    #[test]
+    fn test_m65_zone_2_3_escalates_out_of_zone_into_man_to_man_ice() {
+        use crate::engine::l4_coach::coach_intent::DefensiveShellStructure;
+        use crate::enums::PnrCoverageKind;
+        use hoops_spec::CompiledAdaptationTrigger;
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        let gp_id = engine.state.defense_plans[1].gameplan_id();
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            gp.base_scheme = 3; // Zone23 + Drop
+            gp.adaptation_triggers = vec![CompiledAdaptationTrigger {
+                watch_coverage: PnrCoverageKind::Drop,
+                min_possessions: 5,
+                prior_weight: 4.0,
+                prior_ppp: 1.05,
+                escalate_ppp_threshold: 1.16,
+                deescalate_ppp_threshold: 0.94,
+                revert_if_escalated_ppp_exceeds: 1.28,
+                revert_min_possessions: 5,
+                deescalate_min_possessions: 5,
+                threat_absent_three_point_lt: 62,
+                cooldown_possessions: 3,
+                escalate_to_coverage: PnrCoverageKind::Ice,
+            }];
+        }
+        engine.state.defense_plans[1]
+            .set_adaptive_coverage(crate::AdaptiveCoverageState::default());
+        engine.refresh_coach_intents();
+        assert_eq!(
+            engine.coach_intents[1].shell_structure,
+            DefensiveShellStructure::Zone23
+        );
+
+        for _ in 0..20 {
+            engine.record_defense_possession_outcome(1, 0, 3);
+            if engine.state.defense_plans[1].adaptive_coverage().escalated {
+                break;
+            }
+        }
+        assert!(engine.state.defense_plans[1].adaptive_coverage().escalated);
+        assert_eq!(engine.audit_defensive_coverage(1), PnrCoverageKind::Ice);
+        assert_eq!(
+            engine.coach_intents[1].shell_structure,
+            DefensiveShellStructure::ManToMan,
+            "escalated zone_2_3 must drop out of Zone23 shell into ManToMan Ice"
+        );
+
+        // 连续 0 分守住触发回退后，必须自动恢复 Zone23 联防外壳与 Drop 覆盖
+        for _ in 0..30 {
+            engine.record_defense_possession_outcome(1, 0, 0);
+            if !engine.state.defense_plans[1].adaptive_coverage().escalated {
+                break;
+            }
+        }
+        assert!(!engine.state.defense_plans[1].adaptive_coverage().escalated);
+        assert_eq!(engine.audit_defensive_coverage(1), PnrCoverageKind::Drop);
+        assert_eq!(
+            engine.coach_intents[1].shell_structure,
+            DefensiveShellStructure::Zone23,
+            "de-escalated zone_2_3 must automatically restore Zone23 shell"
+        );
+    }
+
+    #[test]
+    fn test_m65_three_quarter_press_triggers_in_q4_trailing_high_pressure_defense() {
+        use crate::engine::l4_coach::coach_intent::BallPressureZone;
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        let gp_id = engine.state.defense_plans[1].gameplan_id();
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            gp.base_scheme = 1; // Switch (ManToMan)
+            gp.help_shrink_level = 42; // perimeter_pressure = 0.6088 >= 0.60
+        }
+        engine.teams[1].tactics.full_court_press_clutch = false;
+        engine.state.full_court_press[1] = false;
+        engine.state.quarter = 4;
+        engine.state.game_clock_ds = 2400; // 4:00 left in Q4
+        engine.state.team_states[0].score_on_court = 100;
+        engine.state.team_states[1].score_on_court = 93; // trailing by 7
+        engine.refresh_coach_intents();
+        assert_eq!(
+            engine.coach_intents[1].ball_pressure_zone,
+            BallPressureZone::ThreeQuarter
+        );
+
+        // Leading by 2 -> reverts to HalfCourt
+        engine.state.team_states[1].score_on_court = 102;
+        engine.refresh_coach_intents();
+        assert_eq!(
+            engine.coach_intents[1].ball_pressure_zone,
+            BallPressureZone::HalfCourt
+        );
     }
 }
