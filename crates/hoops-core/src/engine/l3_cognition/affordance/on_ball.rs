@@ -2,7 +2,7 @@
 
 use super::shared::{
     clock_reset_value, eval_belief_shot_epv, pass_lead_factor, scan_pass_lane, scan_rim_corridor,
-    OnBallCtx, BASE_OREB_RATE,
+    situation_reset_value, OnBallCtx, BASE_OREB_RATE,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
@@ -790,17 +790,18 @@ impl SimulationEngine {
                     == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
                 && target_nearest_def > 1.05;
 
-            // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（严格守恒 <= BASE_POSS_EPV）
+            // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（锚定局势半场 EPV，杜绝 1.16 虚高底价）
+            let sit_reset = situation_reset_value(sc_after_ds, ctx.adv.situation);
             let t_reset_ev = if !t_in_backcourt && target_nearest_def > 1.80 {
-                clock_reset_value(sc_after_ds)
+                sit_reset
             } else if !t_in_backcourt && (target_nearest_def > 1.35 || (is_hub_entry && target_nearest_def > 1.00)) {
-                clock_reset_value(sc_after_ds) * 0.97
+                sit_reset * 0.97
             } else if t_in_backcourt {
                 // 后场回传仅作为避险过渡，价值随 8 秒紧迫度下降；非主控把球交给主控发起时给予小幅顺畅过渡
                 let bc_base = if is_initiator_handoff { 0.92 } else { 0.86 };
-                (clock_reset_value(sc_after_ds) * bc_base - ctx.bc_urgency * 0.35).max(0.0)
+                (sit_reset * bc_base - ctx.bc_urgency * 0.35).max(0.0)
             } else {
-                clock_reset_value(sc_after_ds) * 0.72
+                sit_reset * 0.72
             };
 
             // L2/L3 统一 3D 截断失误概率（直接调用 physics::pass::interception_sample，含高度带/臂展/朝向锥角）
@@ -1006,7 +1007,7 @@ impl SimulationEngine {
             // 物理等待成本：掩护人迟迟未落位时，期望收益随消耗时间自然衰减
             let screen_wait_cost = ((screen_wait_s - 1.5).max(0.0) * 0.28).min(1.00);
             let sc_after_ds = ctx.sc_ds.saturating_sub(20);
-            let base_v = clock_reset_value(sc_after_ds);
+            let base_v = situation_reset_value(sc_after_ds, ctx.adv.situation);
             // 挡拆分离收益：防线已落位（无直接优势）且掩护者就近时，创造优势的期望增益
             let raw_gain = (s_score.clamp(0.0, 0.8) * 0.10
                 + ctx.no_adv_against_wall * 0.12
@@ -1113,7 +1114,7 @@ impl SimulationEngine {
         let sc_after_ds = ctx
             .sc_ds
             .saturating_sub(if advancing_to_init_zone { 12 } else { 8 });
-        let base_v = clock_reset_value(sc_after_ds);
+        let base_v = situation_reset_value(sc_after_ds, ctx.adv.situation);
         let hold_ev = if advancing_to_init_zone {
             // 受控推进过半场：高于盲目远距离Logo强投，低于真正的快攻上篮/大空位三分
             (base_v + 0.08).max(0.0)

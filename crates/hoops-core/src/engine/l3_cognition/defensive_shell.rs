@@ -131,10 +131,16 @@ pub fn resolve_effective_matchups(
         return (eff, Some(nom_pos), false);
     }
 
-    // 在球与篮筐之间（或与球平齐）寻找距球显著更近的停球人（Stop Ball）
+    // 在球与篮筐之间（或与球平齐）按 0.25s 运动学 ETA 寻找最快到达停球走廊的防守人（Stop Ball）
+    let h_vel = belief.actors[handler_slot].vel_xy;
+    let t_eta = 0.25_f64;
+    let h_pred_x = handler_xy[0] + h_vel[0] * t_eta;
+    let h_pred_y = handler_xy[1] + h_vel[1] * t_eta;
+    let h_pred_rim = libm::hypot(rim_xy.0 - h_pred_x, rim_xy.1 - h_pred_y);
+    let ideal_stop_rim = (h_pred_rim - 1.35).max(1.35);
+
     let mut stopper_pos: Option<usize> = None;
     let mut best_score = f64::INFINITY;
-    let ideal_stop_rim = (handler_dist_rim - 1.35).max(1.35);
     for d_pos in 0..5 {
         if d_pos == nom_pos {
             continue;
@@ -144,11 +150,16 @@ pub fn resolve_effective_matchups(
             continue;
         }
         let dxy = belief.actors[d_slot].pos_xy;
+        let dvel = belief.actors[d_slot].vel_xy;
         let d_rim = libm::hypot(rim_xy.0 - dxy[0], rim_xy.1 - dxy[1]);
         let d_ball = libm::hypot(handler_xy[0] - dxy[0], handler_xy[1] - dxy[1]);
         // 必须处于球前/球侧且比原主防人更近球（或处于合理可拦截距离内）
         if d_rim <= handler_dist_rim + 0.45 && d_ball + 0.55 < nom_dist_ball && d_ball < 7.5 {
-            let stop_score = d_ball + libm::fabs(d_rim - ideal_stop_rim) * 0.25;
+            let d_pred_x = dxy[0] + dvel[0] * t_eta;
+            let d_pred_y = dxy[1] + dvel[1] * t_eta;
+            let d_ball_pred = libm::hypot(h_pred_x - d_pred_x, h_pred_y - d_pred_y);
+            let d_rim_pred = libm::hypot(rim_xy.0 - d_pred_x, rim_xy.1 - d_pred_y);
+            let stop_score = d_ball_pred + libm::fabs(d_rim_pred - ideal_stop_rim) * 0.25;
             if stop_score + 1e-6 < best_score {
                 best_score = stop_score;
                 stopper_pos = Some(d_pos);
@@ -1108,5 +1119,81 @@ mod tests {
         assert_eq!(onb_severe, Some(1));
         assert_eq!(eff_severe[1], 0);
         assert_eq!(eff_severe[0], 1);
+    }
+
+    #[test]
+    fn m58_kinematic_eta_picks_closing_stopper_over_retreating_peer() {
+        let geom = nba_geom();
+        let rim_xy = geom.rim_xy(1.0);
+        let matchups = [0, 1, 2, 3, 4];
+
+        let mut b = WorldBelief::default();
+        // Transition handler pushing toward rim at x = 2.0
+        b.actors[0] = make_slot(2.0, 0.0);
+        b.actors[0].has_ball = true;
+        b.actors[0].vel_xy = [5.0, 0.0];
+        // Nominal defender trailing far behind
+        b.actors[5] = make_slot(-3.0, 0.5);
+        // Two equidistant candidate stoppers ahead of ball: pos 1 moving away, pos 2 closing toward ball
+        b.actors[6] = make_slot(6.0, 2.0);
+        b.actors[6].vel_xy = [3.5, 2.0];
+        b.actors[7] = make_slot(6.0, -2.0);
+        b.actors[7].vel_xy = [-2.5, 3.0];
+
+        let (_eff, onb, swapped) = resolve_effective_matchups(
+            &b,
+            &geom,
+            0,
+            1,
+            rim_xy,
+            &matchups,
+            true,
+            0,
+            b.actors[0].pos_xy,
+        );
+        assert!(swapped);
+        assert_eq!(
+            onb,
+            Some(2),
+            "defender closing toward handler must win kinematic ETA stop-ball over retreating peer"
+        );
+    }
+
+    #[test]
+    fn m58_public_kinematic_hysteresis_preserves_unique_low_man_consensus() {
+        let geom = nba_geom();
+        let rim_xy = geom.rim_xy(1.0);
+        let matchups = [0, 1, 2, 3, 4];
+        let roles = [DefensiveRole::SwitchWing; 5];
+        let threes = [0.70_f32; 5];
+
+        let mut b = WorldBelief::default();
+        // Ball on +y wing; two weak-side (-y) defenders at nearly identical rim distances (pos 3 slightly farther by 0.08m)
+        b.actors[0] = make_slot(6.5, 4.5);
+        b.actors[0].has_ball = true;
+        b.actors[1] = make_slot(8.0, 5.0);
+        b.actors[2] = make_slot(7.0, -4.5);
+        b.actors[3] = make_slot(9.0, -5.08);
+        b.actors[4] = make_slot(9.0, -5.00);
+        for i in 0..5 {
+            b.actors[5 + i] = make_slot(b.actors[i].pos_xy[0] + 0.4, b.actors[i].pos_xy[1] * 0.92);
+        }
+        // Publicly observable rim-sinking velocity on pos 3 stabilizes LowMan with 5-defender consensus
+        b.actors[8].vel_xy = [1.5, 1.8];
+
+        let d3 = classify_defensive_shell(
+            &b, &geom, 8, 0, 1, rim_xy, 1.0, &matchups, &roles, &threes, b.actors[0].pos_xy,
+            true, 0, false, false, Some(ShellRole::LowMan),
+        );
+        let d4 = classify_defensive_shell(
+            &b, &geom, 9, 0, 1, rim_xy, 1.0, &matchups, &roles, &threes, b.actors[0].pos_xy,
+            true, 0, false, false, None,
+        );
+        assert_eq!(d3.role, ShellRole::LowMan);
+        assert_ne!(
+            d4.role,
+            ShellRole::LowMan,
+            "all defenders must agree on a single unique LowMan via public kinematics"
+        );
     }
 }

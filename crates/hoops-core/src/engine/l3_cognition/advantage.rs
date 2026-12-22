@@ -9,6 +9,21 @@ use crate::engine::l3_cognition::harness::WorldBelief;
 use crate::enums::PlayerActionState;
 use crate::physics::CourtGeometry;
 
+/// 基于个体 `WorldBelief` 与公开进攻时钟派生的篮球局势态（0-alloc、`Copy`、零硬编码回合状态机）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CourtSituation {
+    /// 转换进攻/防守未落位（`def_set_index < 0.45`）
+    Transition = 0,
+    /// 阵地中性对峙（防守已落位、暂无明显突破或协防轮转缺口，时钟充裕）
+    #[default]
+    NeutralSet = 1,
+    /// 动态优势已撬动（持球突破优势或协防轮转缺口已打开，应果断惩罚而非无故重置）
+    AdvantageLive = 2,
+    /// 读秒末段急迫态（`shot_clock_ds <= 55`，<= 5.5s）
+    LateClock = 3,
+}
+
 /// 球员自身视野信念下提取的局部可观测优势状态 $V(s)$。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct AdvantageState {
@@ -22,6 +37,8 @@ pub struct AdvantageState {
     pub clock_urgency: f32,
     /// 防守落位完整度 `[0.0, 1.0]`：>=4 名防守人落位前场时高，转换快攻/以多打少时低。
     pub def_set_index: f32,
+    /// 当前篮球局势态（由可观测物理优势与公开进攻时钟纯函数派生）。
+    pub situation: CourtSituation,
 }
 
 impl AdvantageState {
@@ -255,12 +272,24 @@ impl AdvantageState {
             }
         }
 
+        let help_rotation_gap = max_gap.clamp(0.0, 1.0);
+        let situation = if shot_clock_ds <= 55 {
+            CourtSituation::LateClock
+        } else if def_set_index < 0.45 {
+            CourtSituation::Transition
+        } else if on_ball_advantage >= 0.48 || help_rotation_gap >= 0.48 {
+            CourtSituation::AdvantageLive
+        } else {
+            CourtSituation::NeutralSet
+        };
+
         Self {
             rim_protection_index,
             on_ball_advantage,
-            help_rotation_gap: max_gap.clamp(0.0, 1.0),
+            help_rotation_gap,
             clock_urgency,
             def_set_index,
+            situation,
         }
     }
 }
@@ -487,5 +516,42 @@ mod tests {
         assert!((adv_home.help_rotation_gap - adv_away.help_rotation_gap).abs() < 1e-5);
         assert!((adv_home.clock_urgency - adv_away.clock_urgency).abs() < 1e-5);
         assert!((adv_home.def_set_index - adv_away.def_set_index).abs() < 1e-5);
+        assert_eq!(adv_home.situation, adv_away.situation);
+    }
+
+    #[test]
+    fn m58_court_situation_derives_from_belief_and_clock() {
+        let geom = nba_geom();
+        let rim_xy = geom.rim_xy(1.0);
+        let mut belief = WorldBelief::default();
+        belief.ball.owner_slot = 0;
+        belief.actors[0] = make_slot(5.0, 0.0);
+        belief.actors[0].has_ball = true;
+        // 4 defenders in backcourt -> Transition
+        for i in 0..5 {
+            belief.actors[5 + i] = make_slot(-4.0, (i as f64 - 2.0) * 1.5);
+        }
+        let adv_trans = AdvantageState::compute(&belief, &geom, 0, 1, rim_xy, 180);
+        assert_eq!(adv_trans.situation, CourtSituation::Transition);
+
+        // Same positions with <= 5.5s -> LateClock takes precedence
+        let adv_late = AdvantageState::compute(&belief, &geom, 0, 1, rim_xy, 45);
+        assert_eq!(adv_late.situation, CourtSituation::LateClock);
+
+        // Set defense tightly guarding handler & teammates -> NeutralSet
+        let set_offs = [(5.0, 0.0), (11.0, -5.5), (7.5, 4.5), (8.0, -3.5), (10.0, 2.0)];
+        let set_defs = [(6.1, 0.0), (11.1, -4.5), (8.2, 4.0), (8.8, -3.0), (10.6, 1.5)];
+        for i in 0..5 {
+            belief.actors[i] = make_slot(set_offs[i].0, set_offs[i].1);
+            belief.actors[5 + i] = make_slot(set_defs[i].0, set_defs[i].1);
+        }
+        belief.actors[0].has_ball = true;
+        let adv_neutral = AdvantageState::compute(&belief, &geom, 0, 1, rim_xy, 160);
+        assert_eq!(adv_neutral.situation, CourtSituation::NeutralSet);
+
+        // Primary defender beaten behind handler -> AdvantageLive
+        belief.actors[5] = make_slot(3.5, 0.2);
+        let adv_live = AdvantageState::compute(&belief, &geom, 0, 1, rim_xy, 160);
+        assert_eq!(adv_live.situation, CourtSituation::AdvantageLive);
     }
 }

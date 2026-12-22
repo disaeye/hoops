@@ -1,10 +1,11 @@
 //! L3 防守可供性生成（BoxOut / StuntRecover / ContestShot / IntentionalFoul / RotateCloseout / GuardBall / PnR / DenyPass / SwitchAssign / HelpRim）。
 
 use super::shared::{
-    compute_paint_tap_out_xy, is_shooting_action_cue, DefenseCtx, HelpDecisionMetrics,
-    BASE_POSS_EPV,
+    compute_paint_tap_out_xy, eval_belief_shot_epv, is_shooting_action_cue, DefenseCtx,
+    HelpDecisionMetrics, BASE_POSS_EPV, HALFCOURT_BASE_EPV,
 };
 use super::{Affordance, AffordanceSet};
+use crate::engine::l3_cognition::advantage::{AdvantageState, CourtSituation};
 use crate::engine::l3_cognition::defensive_shell::{
     classify_defensive_shell_resolved, resolve_effective_matchups, ShellRole,
 };
@@ -319,6 +320,79 @@ impl SimulationEngine {
             ShellRole::from_u8(harness.prev_shell_role),
         );
 
+        let sc_ds = self.state.shot_clock_ds.unwrap_or(self.state.game_clock_ds.min(240));
+        let adv = AdvantageState::compute(belief, &self.geom, off_idx, def_idx, rim_xy, sc_ds);
+        let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
+        let def_roster = &self.teams[def_idx].players;
+
+        // 防守对称 EPV 阅读：用与进攻方同源的 `eval_belief_shot_epv` 评估持球人与自己对位人的即时出手威胁（0-alloc）
+        let handler_shot_epv = if has_handler {
+            let h_dist_rim = libm::hypot(rim_xy.0 - handler_xy[0], rim_xy.1 - handler_xy[1]);
+            let h_r = self.state.team_states[off_idx].active_lineup_slots[handler_slot % 5];
+            if h_dist_rim < 11.5 && h_r != ROSTER_IDX_NONE {
+                let h_snap = &self.teams[off_idx].players[usize::from(h_r) % 15];
+                let h_b = &belief.actors[handler_slot];
+                eval_belief_shot_epv(
+                    &self.geom,
+                    &self.tunables,
+                    &self.badges,
+                    self.shot_kinematics.as_ref(),
+                    belief,
+                    def_lineup,
+                    def_roster,
+                    def_idx,
+                    h_snap,
+                    handler_xy,
+                    h_b.vel_xy,
+                    h_b.facing_rad,
+                    attack_dir,
+                    false,
+                    false,
+                    0.32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    false,
+                )
+                .epv_pts
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let my_off_shot_epv = if is_on_ball {
+            handler_shot_epv
+        } else if my_off_belief.active && my_off_dist_rim < 11.5 && my_off_r != ROSTER_IDX_NONE {
+            let o_snap = &self.teams[off_idx].players[usize::from(my_off_r) % 15];
+            eval_belief_shot_epv(
+                &self.geom,
+                &self.tunables,
+                &self.badges,
+                self.shot_kinematics.as_ref(),
+                belief,
+                def_lineup,
+                def_roster,
+                def_idx,
+                o_snap,
+                my_off_xy,
+                my_off_belief.vel_xy,
+                libm::atan2(rim_xy.1 - my_off_xy[1], rim_xy.0 - my_off_xy[0]),
+                attack_dir,
+                true,
+                false,
+                0.42,
+                0.0,
+                0.0,
+                0.10,
+                false,
+            )
+            .epv_pts
+        } else {
+            0.0
+        };
+
         DefenseCtx {
             slot,
             roster,
@@ -345,6 +419,9 @@ impl SimulationEngine {
             handler_is_shooting,
             eff_matchups,
             shell,
+            adv,
+            handler_shot_epv,
+            my_off_shot_epv,
         }
     }
 
@@ -379,11 +456,25 @@ impl SimulationEngine {
                     ctx.my_off_xy[1] + dy * inv * contest_r,
                 );
                 let contest_xy = [cx, cy];
+                let shot_threat_epv = if ctx.is_on_ball {
+                    ctx.handler_shot_epv
+                } else {
+                    ctx.my_off_shot_epv
+                }
+                .max(HALFCOURT_BASE_EPV * 0.85);
+                let late_clock_contest_bonus = if ctx.adv.situation == CourtSituation::LateClock {
+                    0.16_f32
+                } else {
+                    ctx.adv.clock_urgency * 0.08
+                };
                 out.push(Affordance {
                     kind: IntentKind::ContestShot,
                     target_slot: ctx.my_off_slot as u8,
                     target_xy: contest_xy,
-                    expected_value: BASE_POSS_EPV + 0.24 - mem.foul_trouble_caution * 0.18,
+                    expected_value: shot_threat_epv
+                        + 0.32
+                        + late_clock_contest_bonus
+                        - mem.foul_trouble_caution * 0.18,
                     spacing_value: 0.0,
                     coach_alignment: 0.0,
                     risk_cost: mem.foul_trouble_caution * 0.22,
@@ -586,10 +677,15 @@ impl SimulationEngine {
         } else {
             0.0
         };
+        let late_clock_tighten = if ctx.adv.situation == CourtSituation::LateClock {
+            -0.14
+        } else {
+            0.0
+        };
         let guard_gap = if handler_gathered {
             base_gap.clamp(0.74, 0.82)
         } else {
-            (base_gap + bonus_cushion + recovery_intercept).clamp(0.80, 1.85)
+            (base_gap + bonus_cushion + recovery_intercept + late_clock_tighten).clamp(0.78, 1.85)
         }
         .min(to_rim_len * 0.72);
         // M11 持球战术卡位（Shading）：沿垂直于 (ux, uy) 的边线切向施加偏移（底角不压缩护球距，且严格满足 180° 旋转对称）
@@ -702,14 +798,20 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            // 射手重力高 -> 挤过或换防；弱射手 -> 绕下更优（纯 EPV 权衡，零角色表）
+            // 射手重力高或读秒末段 -> 挤过或换防（绝不在 <=5.5s 绕下送干拔）；弱射手 -> 绕下更优
+            let late_clock_over_bias = if ctx.adv.situation == CourtSituation::LateClock {
+                0.14_f32
+            } else {
+                0.0_f32
+            };
             out.push(Affordance {
                 kind: IntentKind::FightOverScreen,
                 target_slot: ctx.my_off_slot as u8,
                 target_xy: over_xy,
-                expected_value: BASE_POSS_EPV * 0.78
+                expected_value: HALFCOURT_BASE_EPV * 0.88
                     + ctx.shooter_gravity * 0.44
-                    + screen_cue_readiness,
+                    + screen_cue_readiness
+                    + late_clock_over_bias,
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: 0.10 + if own_in_bonus { 0.06 } else { 0.0 },
@@ -724,12 +826,12 @@ impl SimulationEngine {
                 kind: IntentKind::GoUnderScreen,
                 target_slot: ctx.my_off_slot as u8,
                 target_xy: under_xy,
-                expected_value: BASE_POSS_EPV * 0.76
+                expected_value: HALFCOURT_BASE_EPV * 0.86
                     + (1.0 - ctx.shooter_gravity) * 0.48
                     + screen_cue_readiness,
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
-                risk_cost: ctx.shooter_gravity * 0.30,
+                risk_cost: ctx.shooter_gravity * 0.30 + late_clock_over_bias,
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -1001,8 +1103,18 @@ impl SimulationEngine {
             stay_xy[1] = side_y;
         }
 
-        // 留守外线锁射手（DenyPass / StayHome）：纯按射手三分期望威胁计价，零角色表
-        let stay_value = BASE_POSS_EPV * 0.55 + ctx.shooter_gravity * 0.42;
+        // 留守外线锁射手（DenyPass / StayHome）：锚定对位人的真实信念出手 EPV 与射手引力，读秒末段外线贴锁加成
+        let off_threat_anchor = if ctx.my_off_shot_epv > 0.05 {
+            ctx.my_off_shot_epv.clamp(0.45, 1.45) * 0.42 + ctx.shooter_gravity * 0.28
+        } else {
+            ctx.shooter_gravity * 0.42
+        };
+        let late_stay_bonus = if ctx.adv.situation == CourtSituation::LateClock {
+            0.08_f32
+        } else {
+            0.0_f32
+        };
+        let stay_value = HALFCOURT_BASE_EPV * 0.56 + off_threat_anchor + late_stay_bonus;
         out.push(Affordance {
             kind: IntentKind::DenyPass,
             target_slot: ctx.my_off_slot as u8,
@@ -1169,16 +1281,25 @@ impl SimulationEngine {
         let blk = f32::from(snap.attributes[AttrIdx::Block]) / 99.0;
         let my_dist_rim = libm::hypot(ctx.rim_xy.0 - ctx.my_xy[0], ctx.rim_xy.1 - ctx.my_xy[1]);
         let rim_reachability = ((7.5 - my_dist_rim).max(0.0) / 6.0) as f32;
-        // 持球人距篮筐很远（如后场推进）时威胁平滑衰减，进入前场或近筐时威胁拉满
+        // 持球人威胁强度：融合距筐几何推进与防守方对持球人的真实信念出手 EPV（对称阅读进攻威胁）
         let dist_threat_scale = ((14.0 - handler_dist_rim) / 8.0).clamp(0.15, 1.0) as f32;
-        let threat_intensity = if ctx.handler_is_driving {
+        let epv_threat_lift = ((ctx.handler_shot_epv - HALFCOURT_BASE_EPV) * 0.22).clamp(-0.12, 0.22);
+        let threat_intensity = (if ctx.handler_is_driving {
             0.85_f32 * dist_threat_scale
         } else {
             ((5.5 - handler_dist_rim) / 4.0).clamp(0.2, 0.8) as f32
-        };
+        } + epv_threat_lift)
+            .clamp(0.10, 1.05);
 
-        // 放空自己对位射手的期望失分代价（射手三分越高、越准，代价越大！）
-        let leave_shooter_cost = ctx.shooter_gravity * ctx.shooter_gravity * 0.92;
+        // 放空自己对位射手的期望失分代价：以对位人真实接球投篮 EPV 与射手引力共同计价
+        let epv_leave_term = if ctx.my_off_shot_epv > 0.05 {
+            (ctx.my_off_shot_epv * 0.52).clamp(0.18, 0.92)
+        } else {
+            ctx.shooter_gravity * ctx.shooter_gravity * 0.92
+        };
+        let leave_shooter_cost =
+            (0.55 * epv_leave_term + 0.45 * (ctx.shooter_gravity * ctx.shooter_gravity * 0.92))
+                .clamp(0.05, 1.05);
 
         // 自身油漆区计时意识（NBA 防守三秒违例代价 ≈ 1 罚 + 对手球权，超过 1.6s 时自然拉出禁区重置）
         let def_3s_risk = if own_paint_ds >= 16 {
@@ -1335,6 +1456,14 @@ impl SimulationEngine {
                 } else {
                     0.0
                 };
+            let transition_rim_urgency = if ctx.adv.situation == CourtSituation::Transition
+                && ctx.shell.role == ShellRole::LowMan
+                && metrics.handler_dist_rim < 9.5
+            {
+                0.14_f32
+            } else {
+                0.0_f32
+            };
             let help_rim_benefit = 0.55
                 + metrics.threat_intensity * 0.52
                 + metrics.rim_reachability * 0.25
@@ -1342,7 +1471,8 @@ impl SimulationEngine {
                 + metrics.help_iq * 0.12
                 + pnr_drop_awareness
                 + roller_tag_awareness
-                + empty_paint_urgency;
+                + empty_paint_urgency
+                + transition_rim_urgency;
             // 边际 EPV 权衡：当 LowMan（或空门应急补位人）面对无人补防的直杀篮下时，
             // 放空弱侧射手的真实边际敞口经横传风险与 X-Out 轮转折扣后低于目送空篮，坚决收缩护筐。
             // 连续应急斜坡：主防失位或持球人逼近篮下 3.0m 时完全启动护筐折扣；

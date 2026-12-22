@@ -4,7 +4,7 @@
 
 use crate::config_ir::{BadgeDef, CompiledPlayerSnapshot, ShotKinematicsConfigV1};
 use crate::engine::l2_rules::shot_execution::shot_contest_3d;
-use crate::engine::l3_cognition::advantage::AdvantageState;
+use crate::engine::l3_cognition::advantage::{AdvantageState, CourtSituation};
 use crate::engine::l3_cognition::defensive_shell::ShellAssignment;
 use crate::engine::l3_cognition::harness::PublicCue;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
@@ -17,22 +17,45 @@ use crate::tunables::EngineTunables;
 use crate::{TakeoffKinematicsSnapshot, WorldBelief};
 use hoops_spec::AttrIdx;
 
-/// 联盟基准半场回合期望得分（单位：分，用于 OREB 重置与回合延续的唯一客观货币锚点）。
-pub(super) const BASE_POSS_EPV: f32 = 1.16;
+/// 联盟基准全回合期望得分（含转换快攻与二次进攻，用于球权转换/断球/前场篮板完整回合价值锚点）。
+pub(super) const BASE_POSS_EPV: f32 = 1.15;
+
+/// 联盟基准半场落位中性回合期望得分（单位：分；半场中性回合均值 ~1.00 PPP，
+/// 杜绝把含转换的 1.16 误当成阵地重置底价而饿死中距离/抛投/突破终结）。
+pub(super) const HALFCOURT_BASE_EPV: f32 = 1.00;
 
 /// 基准前场篮板率（用于将投篮未进的二次进攻机会折算为期望得分，单位：概率）。
 pub(super) const BASE_OREB_RATE: f32 = 0.25;
 
-/// 剩余进攻时间下继续回合（重置进攻）的物理可行期望价值（单位：分，0-alloc）。
-/// 时间充裕（>=11s）时约等于 BASE_POSS_EPV；随时间逼近 0 平滑归零，自然过滤超时不可行动作。
+/// 剩余进攻时间下继续回合的最优停时保留价值（Optimal-Stopping Reservation Value，单位：分，0-alloc）。
+/// - 早段（`>= 15.0s`）：保留时间期权价值 `BASE_POSS_EPV`（`1.15`，只出手真正优质的空位/转换/篮下机会，不乱投低效早攻）；
+/// - 中段（`15.0s -> 8.5s`）：平滑降至半场中性阈值 `HALFCOURT_BASE_EPV`（`1.00`，让高质量两分/抛投/突破/背身自然赢过盲目回传）；
+/// - 末段（`8.5s -> 1.2s`）：随剩余时间平滑归零，自然过滤超时不可行动作。
 #[inline]
 pub(super) fn clock_reset_value(sc_ds: u16) -> f32 {
     if sc_ds <= 12 {
         0.0
-    } else if sc_ds >= 110 {
+    } else if sc_ds >= 150 {
         BASE_POSS_EPV
+    } else if sc_ds >= 85 {
+        let t = (f32::from(sc_ds) - 85.0) / 65.0;
+        HALFCOURT_BASE_EPV + (BASE_POSS_EPV - HALFCOURT_BASE_EPV) * t
     } else {
-        BASE_POSS_EPV * ((f32::from(sc_ds) - 12.0) / 98.0)
+        HALFCOURT_BASE_EPV * ((f32::from(sc_ds) - 12.0) / 73.0)
+    }
+}
+
+/// 局势感知的回合重置保留价值（单位：分，0-alloc）：
+/// - `Transition`：转换未落位时延续推进期权价值略高（`1.03x`），仍低于空位上篮/空位三分；
+/// - `NeutralSet` / `LateClock`：标准最优停时保留曲线（`1.00x`）；
+/// - `AdvantageLive`：优势已撬动时放弃优势重来价值温和折损（`0.95x`），鼓励果断终结或惩罚空位。
+#[inline]
+pub(super) fn situation_reset_value(sc_ds: u16, situation: CourtSituation) -> f32 {
+    let base = clock_reset_value(sc_ds);
+    match situation {
+        CourtSituation::Transition => base * 1.03,
+        CourtSituation::NeutralSet | CourtSituation::LateClock => base,
+        CourtSituation::AdvantageLive => base * 0.95,
     }
 }
 
@@ -152,6 +175,9 @@ pub(super) struct DefenseCtx {
     pub handler_is_shooting: bool,
     pub eff_matchups: [u8; 5],
     pub shell: ShellAssignment,
+    pub adv: AdvantageState,
+    pub handler_shot_epv: f32,
+    pub my_off_shot_epv: f32,
 }
 
 /// 无球协防与假协防决策共享物理度量（0-alloc, `Copy`）。
