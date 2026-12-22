@@ -65,6 +65,8 @@ impl PublicCue {
 pub struct BeliefSlot {
     pub pos_xy: [f64; 2],
     pub vel_xy: [f64; 2],
+    pub z_m: f64,
+    pub vz_m_s: f64,
     pub facing_rad: f64,
     pub staleness_ticks: u16,
     pub visible: bool,
@@ -85,6 +87,8 @@ impl Default for BeliefSlot {
         Self {
             pos_xy: [0.0, 0.0],
             vel_xy: [0.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             facing_rad: 0.0,
             staleness_ticks: 0,
             visible: false,
@@ -615,6 +619,8 @@ fn read_f32_le(r: &mut CanonicalReader<'_>) -> Result<f32, DecodeError> {
 fn write_belief_slot(s: &BeliefSlot, out: &mut Vec<u8>) {
     s.pos_xy.write_canonical_le(out);
     s.vel_xy.write_canonical_le(out);
+    s.z_m.write_canonical_le(out);
+    s.vz_m_s.write_canonical_le(out);
     s.facing_rad.write_canonical_le(out);
     s.staleness_ticks.write_canonical_le(out);
     let flags = u8::from(s.visible)
@@ -630,6 +636,8 @@ fn write_belief_slot(s: &BeliefSlot, out: &mut Vec<u8>) {
 fn read_belief_slot(r: &mut CanonicalReader<'_>) -> Result<BeliefSlot, DecodeError> {
     let pos_xy = <[f64; 2]>::read_canonical_le(r)?;
     let vel_xy = <[f64; 2]>::read_canonical_le(r)?;
+    let z_m = f64::read_canonical_le(r)?;
+    let vz_m_s = f64::read_canonical_le(r)?;
     let facing_rad = f64::read_canonical_le(r)?;
     let staleness_ticks = u16::read_canonical_le(r)?;
     let flags = u8::read_canonical_le(r)?;
@@ -639,6 +647,8 @@ fn read_belief_slot(r: &mut CanonicalReader<'_>) -> Result<BeliefSlot, DecodeErr
     Ok(BeliefSlot {
         pos_xy,
         vel_xy,
+        z_m,
+        vz_m_s,
         facing_rad,
         staleness_ticks,
         visible: (flags & 1) != 0,
@@ -1036,6 +1046,8 @@ mod tests {
         harnesses[0].belief.actors[2] = BeliefSlot {
             pos_xy: [6.5, -2.25],
             vel_xy: [1.5, 0.75],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             facing_rad: 0.42,
             staleness_ticks: 2,
             visible: true,
@@ -1049,6 +1061,8 @@ mod tests {
         harnesses[5].belief.actors[1] = BeliefSlot {
             pos_xy: [10.0, 1.0],
             vel_xy: [4.0, -0.5],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             facing_rad: -0.2,
             staleness_ticks: 1,
             visible: true,
@@ -1273,12 +1287,16 @@ mod tests {
         actors[0] = BeliefSlot {
             pos_xy: [-10.0, 0.0],
             vel_xy: [0.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             active: true,
             ..BeliefSlot::default()
         };
         actors[1] = BeliefSlot {
             pos_xy: [5.0, 0.0],
             vel_xy: [4.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             active: true,
             ..BeliefSlot::default()
         };
@@ -1305,6 +1323,8 @@ mod tests {
         actors[2] = BeliefSlot {
             pos_xy: [2.0, 1.0],
             vel_xy: [0.0, 5.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             active: true,
             ..BeliefSlot::default()
         };
@@ -1331,12 +1351,16 @@ mod tests {
         lob_actors[0] = BeliefSlot {
             pos_xy: [0.0, 0.0],
             vel_xy: [0.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             active: true,
             ..BeliefSlot::default()
         };
         lob_actors[1] = BeliefSlot {
             pos_xy: [10.0, 1.5],
             vel_xy: [0.0, 2.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             active: true,
             ..BeliefSlot::default()
         };
@@ -1357,12 +1381,16 @@ mod tests {
         mir_actors[5] = BeliefSlot {
             pos_xy: [0.0, 0.0],
             vel_xy: [0.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             active: true,
             ..BeliefSlot::default()
         };
         mir_actors[6] = BeliefSlot {
             pos_xy: [-10.0, -1.5],
             vel_xy: [0.0, -2.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             active: true,
             ..BeliefSlot::default()
         };

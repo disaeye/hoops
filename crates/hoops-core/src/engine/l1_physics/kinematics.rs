@@ -23,6 +23,39 @@ pub(in crate::engine) const DRIBBLE_CADENCE_EXPLOSIVE_DS: u8 = 6;
 pub(in crate::engine) const DRIBBLE_CADENCE_NORMAL_DS: u8 = 7;
 pub(in crate::engine) const DRIBBLE_CADENCE_PROBE_DS: u8 = 9;
 
+/// L1 authoritative maximum off-ball ground speed (m/s) derived from `EngineTunables` + `TopSpeed`.
+#[inline]
+pub(in crate::engine) fn player_max_offball_speed_mps(
+    tunables: &crate::EngineTunables,
+    snap: &crate::CompiledPlayerSnapshot,
+) -> f64 {
+    let min_v = tunables.physics.max_offball_speed_min_max_m_s[0];
+    let max_v = tunables.physics.max_offball_speed_min_max_m_s[1];
+    min_v + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0) * (max_v - min_v)
+}
+
+/// L1 authoritative maximum on-ball driving speed (m/s) constrained by dribble cadence & `BallHandle`.
+#[inline]
+pub(in crate::engine) fn player_max_drive_speed_mps(
+    tunables: &crate::EngineTunables,
+    snap: &crate::CompiledPlayerSnapshot,
+) -> f64 {
+    let max_spd = player_max_offball_speed_mps(tunables, snap);
+    let ball_handle = f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
+    max_spd * (0.74 + 0.06 * ball_handle)
+}
+
+/// L1 authoritative defensive closeout speed (m/s) combining off-ball top speed with lateral agility.
+#[inline]
+pub(in crate::engine) fn defender_closeout_speed_mps(
+    tunables: &crate::EngineTunables,
+    snap: &crate::CompiledPlayerSnapshot,
+) -> f64 {
+    let max_spd = player_max_offball_speed_mps(tunables, snap);
+    let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
+    max_spd * (0.64 + 0.14 * agility)
+}
+
 /// Physically modulated dribble bounce cadence (in deciseconds at 10Hz) from action,
 /// horizontal speed, and immediate defensive pressure.
 #[inline]
@@ -401,8 +434,8 @@ impl SimulationEngine {
                         [player_ref.vx_m_s, player_ref.vy_m_s],
                         motor.target_xy,
                         max_decel,
-                        0.85,
-                        0.42,
+                        feasibility::NAV_MARGIN_X_M,
+                        feasibility::NAV_MARGIN_Y_M,
                     );
                     (px, py)
                 } else {
@@ -796,8 +829,8 @@ impl SimulationEngine {
                             [pvx, pvy],
                             [adj_x, adj_y],
                             avoid_decel,
-                            0.85,
-                            0.42,
+                            feasibility::NAV_MARGIN_X_M,
+                            feasibility::NAV_MARGIN_Y_M,
                         );
                         if in_frontcourt && (px * attack_dir) > 0.8 {
                             cx = if attack_dir > 0.0 {
@@ -910,10 +943,7 @@ impl SimulationEngine {
                 let is_grounded_shot_prep = is_handler && !airborne && is_shot_ground_prep;
                 let dx = eff_tx - p.x_m;
                 let dy = eff_ty - p.y_m;
-                let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
-                    + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
-                        * (self.tunables.physics.max_offball_speed_min_max_m_s[1]
-                            - self.tunables.physics.max_offball_speed_min_max_m_s[0]);
+                let max_spd = player_max_offball_speed_mps(&self.tunables, snap);
                 let is_gathered_handler =
                     is_handler && p.footwork.dribble_status == DribbleStatus::Gathered;
                 // Keep residual catch motion separate from the decision to start a
@@ -971,7 +1001,7 @@ impl SimulationEngine {
                     0.0
                 } else if is_drive {
                     // 运球冲刺受拍球步频与控球几何约束，显著低于空手冲刺（0.74–0.80× max_spd）
-                    max_spd * (0.74 + 0.06 * ball_handle)
+                    player_max_drive_speed_mps(&self.tunables, snap)
                 } else if is_handler_probe {
                     max_spd * eff_speed_scale.min(0.56)
                 } else {

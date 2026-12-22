@@ -3,6 +3,17 @@
 use crate::engine::{OffBallScreen, SimulationEngine};
 use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
 
+/// Maximum horizontal speed (m/s) for a legally planted stationary screen (L1/L2/L3 SSOT).
+pub(in crate::engine) const SCREEN_PLANTED_MAX_SPEED_M_S: f64 = 0.75;
+
+/// Returns true iff horizontal velocity `(vx_m_s, vy_m_s)` satisfies the legal planted-screen
+/// stationary speed bound (`<= SCREEN_PLANTED_MAX_SPEED_M_S`).
+#[inline]
+pub(in crate::engine) fn is_screen_legally_planted_speed(vx_m_s: f64, vy_m_s: f64) -> bool {
+    vx_m_s * vx_m_s + vy_m_s * vy_m_s
+        <= SCREEN_PLANTED_MAX_SPEED_M_S * SCREEN_PLANTED_MAX_SPEED_M_S
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenObservation {
     pub screener: u8,
@@ -122,7 +133,7 @@ impl SimulationEngine {
                 && setter.action_state == PlayerActionState::SetScreen
                 && setter.z_m <= 0.02
                 && setter.vz_m_s <= 0.0
-                && libm::hypot(setter.vx_m_s, setter.vy_m_s) <= 0.75;
+                && is_screen_legally_planted_speed(setter.vx_m_s, setter.vy_m_s);
             let sd = (def * 5 + d) as u8;
             let close = pairs
                 .iter()

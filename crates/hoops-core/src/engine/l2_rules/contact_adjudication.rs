@@ -308,17 +308,19 @@ impl SimulationEngine {
                 // 防守人已建立合法防守位置：仍按进攻撞人 / 阻挡分支处理。
             }
 
-            // 1. Illegal moving screen (`SetScreen` while still moving > 0.75 m/s)
+            // 1. Illegal moving screen (`SetScreen` while still moving > SCREEN_PLANTED_MAX_SPEED_M_S)
+            let screen_max_spd =
+                crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S;
             if op.action_state == PlayerActionState::SetScreen
-                && (o_spd > 0.75 || self.moving_screen_attempt[off_s])
+                && (o_spd > screen_max_spd || self.moving_screen_attempt[off_s])
             {
                 let o_rank = (or_idx as usize).saturating_sub(off_idx * 15);
                 let scr_attr = self.teams[off_idx]
                     .players
                     .get(o_rank)
                     .map_or(70.0, |p| f64::from(p.attributes[AttrIdx::ScreenSetting]));
-                // 规则约束（NBA Rule 12B §III）：掩护人移动超 0.75 m/s 发生身体碰撞须按超速与撞击强度吹罚移动掩护
-                let excess_spd = (o_spd - 0.75).max(0.0);
+                // 规则约束（NBA Rule 12B §III）：掩护人移动超合法静立阈值发生身体碰撞须按超速与撞击强度吹罚移动掩护
+                let excess_spd = (o_spd - screen_max_spd).max(0.0);
                 let impact_spd = libm::hypot(op.vx_m_s - dp.vx_m_s, op.vy_m_s - dp.vy_m_s);
                 let speed_factor = (0.03
                     + excess_spd * 0.22

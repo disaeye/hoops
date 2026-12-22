@@ -144,8 +144,10 @@ impl SimulationEngine {
                 // foul evaluation. A moving or airborne attempt is not a planted
                 // screen cue on the public court.
                 let screen_attempt = p.action_state == PlayerActionState::SetScreen;
-                let moving_screen =
-                    screen_attempt && p.vx_m_s * p.vx_m_s + p.vy_m_s * p.vy_m_s > 0.75 * 0.75;
+                let moving_screen = screen_attempt
+                    && !crate::engine::l1_physics::screens::is_screen_legally_planted_speed(
+                        p.vx_m_s, p.vy_m_s,
+                    );
                 let planted_screen = screen_attempt
                     && self.state.game_phase == GamePhase::LiveBall
                     && p.z_m <= 0.02

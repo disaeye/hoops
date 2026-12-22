@@ -102,7 +102,6 @@ pub(super) struct OnBallCtx {
     pub three_attr: f32,
     pub speed_attr: f32,
     pub handle_attr: f32,
-    pub pass_attr: f32,
     pub strength_attr: f32,
     pub draw_foul_attr: f32,
     pub ft_pct: f32,
@@ -421,9 +420,8 @@ pub(super) fn eval_belief_shot_epv(
         let d0 = libm::hypot(dx0, dy0);
         // 真实防守闭合推演：扣除人类反应延迟(0.22s)后，防守人按自身速度/横移主动向出手点闭合，
         // 避免静止防守人在突破/干拔前推窗口(>0.35s)内被误判为“冻结木桩”。
-        let def_spd = (f64::from(d_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 1.4
-            + (f64::from(d_snap.attributes[AttrIdx::LateralAgility]) / 99.0) * 0.8
-            + 3.0;
+        let def_spd =
+            crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(tunables, d_snap);
         let dt_react_close = (horizon - 0.22).max(0.0);
         let mom_x = ds.pos_xy[0] + ds.vel_xy[0] * horizon.min(0.22) * 0.65;
         let mom_y = ds.pos_xy[1] + ds.vel_xy[1] * horizon.min(0.22) * 0.65;
@@ -462,23 +460,35 @@ pub(super) fn eval_belief_shot_epv(
             primary_def_int = f64::from(d_snap.attributes[AttrIdx::InteriorDefense]);
             primary_def_blk = f64::from(d_snap.attributes[AttrIdx::Block]);
         }
-        let jump_reach = if ds.action_cue == PlayerActionState::ContestJump as u8 {
-            0.22
-        } else if dist_rim > 3.0 && d_eff < 2.2 && horizon >= 0.25 {
-            // 预测 0.34–0.48s+ 出手窗口内近身扑防者的起跳封盖高度，避免假定防守人静止不起跳
-            (0.28 * ((2.2 - d_eff) / 1.4)).clamp(0.0, 0.28)
+        let is_contest_jump = ds.action_cue == PlayerActionState::ContestJump as u8;
+        // 与 L2 shot_execution / shot_flight 同源：优先使用观测到的真实腾空高度 ds.z_m，
+        // 仅在 L2 起跳封盖触发距离（<= IN_FLIGHT_CONTEST_TRIGGER_DIST_M）且风摆窗口足够时预测起跳抬升。
+        let pred_z_m = if ds.z_m > 0.01 {
+            ds.z_m
+        } else if d_eff <= crate::engine::l2_rules::shot_flight::IN_FLIGHT_CONTEST_TRIGGER_DIST_M
+            && horizon >= 0.25
+        {
+            let dt_air = (horizon - 0.20).clamp(0.0, 0.22);
+            let vz0 = crate::engine::l2_rules::shot_execution::defender_contest_takeoff(
+                f64::from(d_snap.attributes[AttrIdx::Vertical]),
+            );
+            (vz0 * dt_air - 0.5 * crate::model::GRAVITY_M_S2 * dt_air * dt_air).clamp(0.0, 0.35)
         } else {
             0.0
         };
-        let hand_z = d_snap.physical.standing_reach_cm * 0.01 + jump_reach;
+        let hand_z = crate::engine::l2_rules::shot_execution::defender_contest_hand_z_m(
+            d_snap.physical.standing_reach_cm,
+            pred_z_m,
+            is_contest_jump,
+        );
         let mut pressure = shot_contest_3d((dx_eff, dy_eff), release_z, hand_z, ds.facing_rad);
         if shot_kinematics.is_some() {
             let assess = assess_defender_contest_kinematics(
                 (ox - dx_eff, oy - dy_eff),
                 (ds.vel_xy[0], ds.vel_xy[1]),
                 ds.facing_rad,
-                0.0,
-                0.0,
+                ds.z_m,
+                ds.vz_m_s,
                 (ox, oy),
             );
             pressure *= assess.contest_scale;
@@ -539,11 +549,9 @@ pub(super) fn eval_belief_shot_epv(
         fatigue_penalty,
         rhythm_score,
         release_foul: false,
-        allow_release_block: if zone <= 1 {
-            min_def_d <= 0.85 && c_geom >= 0.35
-        } else {
-            min_def_d <= 0.68 && c_geom >= 0.48
-        },
+        allow_release_block: crate::engine::l2_rules::shot_execution::can_release_block(
+            zone, min_def_d, c_geom,
+        ),
         imbalance_logit_pen,
     };
     let probs = compute_shot_probabilities(
@@ -557,14 +565,9 @@ pub(super) fn eval_belief_shot_epv(
     let pts = if is_three { 3.0 } else { 2.0 };
     let ft_pct =
         (0.55 + f64::from(shooter_snap.attributes[AttrIdx::FreeThrow]) / 99.0 * 0.38).clamp(0.55, 0.93);
-    // L2 飞行阶段封盖折扣（物理对齐）：
-    // resolve::compute_shot_probabilities 仅含出手瞬间 p_blk_tov，未含 shot_flight.rs 在篮下执行的起跳封盖风险。
-    // 实测近筐重度干扰下飞行被帽率随 c_geom 线性上升，将其纳入 L3 单真值源期望得分以避免高估强上。
-    let p_flight_blk = if dist_rim <= 3.2 && c_geom > 0.20 {
-        ((c_geom - 0.20) * 0.28).clamp(0.0, 0.24)
-    } else {
-        0.0
-    };
+    // L2 飞行阶段封盖折扣（严格调用 L2 shot_flight SSOT，覆盖 <= 5.5m 两分手轨扫掠窗口）
+    let p_flight_blk =
+        crate::engine::l2_rules::shot_flight::estimate_flight_block_prob(dist_rim, is_three, c_geom);
     let epv_pts = (1.0 - p_flight_blk)
         * (probs.p_clean_make * pts
             + probs.p_and1 * (pts + ft_pct)

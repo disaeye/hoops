@@ -315,7 +315,59 @@ fn off_ball_def_face_target(
     }
 }
 
+/// L2/L3 共享持球动作合法性掩码（前置暴露给 L3 过滤，避免执行层静默否决空转）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::engine) struct OnBallActionLegality {
+    pub in_action_recovery: bool,
+    pub unplanted_catch_hold: bool,
+    pub planted_catch_only_shoot_or_pass: bool,
+    pub restricted_03s: bool,
+}
+
 impl SimulationEngine {
+    /// 统一判定持球人当前拍的物理/规则动作合法性（供 L3 affordance 与 L2/Motor 执行共同消费）。
+    #[inline]
+    pub(in crate::engine) fn on_ball_action_legality(&self, owner_r: u8) -> OnBallActionLegality {
+        if owner_r == ROSTER_IDX_NONE {
+            return OnBallActionLegality::default();
+        }
+        let p = &self.state.players[usize::from(owner_r)];
+        let in_action_recovery = p.contact_recovery_ticks >= 4
+            || (p.action_timer_ds > 0
+                && matches!(
+                    p.action_state,
+                    PlayerActionState::Pass
+                        | PlayerActionState::ShootJumper
+                        | PlayerActionState::Layup
+                        | PlayerActionState::Dunk
+                ));
+        let mut unplanted_catch_hold = false;
+        let mut planted_catch_only_shoot_or_pass = false;
+        if !in_action_recovery
+            && p.action_state == PlayerActionState::Catch
+            && p.action_timer_ds > 0
+        {
+            let pass_age = self
+                .state
+                .sim_tick
+                .saturating_sub(self.state.ball.last_pass_completed_tick);
+            let is_planted_catch = self.state.ball.last_passer_roster_idx.is_some()
+                && p.footwork.gather_tick == Some(self.state.ball.last_pass_completed_tick)
+                && u32::from(p.action_timer_ds).saturating_add(pass_age) >= 8;
+            if is_planted_catch {
+                planted_catch_only_shoot_or_pass = true;
+            } else {
+                unplanted_catch_hold = true;
+            }
+        }
+        OnBallActionLegality {
+            in_action_recovery,
+            unplanted_catch_hold,
+            planted_catch_only_shoot_or_pass,
+            restricted_03s: self.state.ball.live_ball_03s_restricted,
+        }
+    }
+
     #[inline]
     fn backfill_diagnostic_execution(
         &mut self,
@@ -342,7 +394,9 @@ impl SimulationEngine {
     ) {
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
-        let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let nav_bounds = self
+            .geom
+            .inbounds_nav_bounds_xy(feasibility::NAV_MARGIN_X_M, feasibility::NAV_MARGIN_Y_M);
         // 防守方本拍已参与换防的位掩码，防止两名防守人在同一拍来回重复交换；
         // passive_synced_def_mask 记录已被对位队友原子同步 motor 的被动换防方，避免 pos_idx < other_def 时被后续迭代覆写
         let mut switched_def_mask: u8 = 0;
@@ -429,8 +483,8 @@ impl SimulationEngine {
                     [p.vx_m_s, p.vy_m_s],
                     pot_target_xy,
                     max_decel,
-                    0.85,
-                    0.42,
+                    feasibility::NAV_MARGIN_X_M,
+                    feasibility::NAV_MARGIN_Y_M,
                 )
             };
             let dist_to_tgt = libm::hypot(tx - my_xy[0], ty - my_xy[1]);
@@ -596,8 +650,9 @@ impl SimulationEngine {
                                         chase_xy = ds.pos_xy;
                                     }
                                 }
-                                // 物理约束：先急停减速至 L2 合法静立阈值（<=0.75 m/s）再架设掩护姿态，避免移动掩护犯规
-                                let planted_stance = cur_spd <= 0.75;
+                                // 物理约束：先急停减速至 L2 合法静立阈值（<= SCREEN_PLANTED_MAX_SPEED_M_S）再架设掩护姿态，避免移动掩护犯规
+                                let planted_stance = cur_spd
+                                    <= crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S;
                                 (
                                     SpeedMode::HoldGround,
                                     if planted_stance {
@@ -1121,39 +1176,22 @@ impl SimulationEngine {
         }
 
         let intent = self.player_harnesses[slot].intent;
-        // 若处于动作后摇/碰撞硬直或非站稳接球（脱手/移动/受压）稳定期，不发起冲突动作；
-        // 站稳空位接球（planted_receive: action_timer_ds + pass_age >= 8）允许立即 CatchAndShoot 或 Pass，但禁止在稳定期直接 Drive/PostUp
+        // L2/L3 统一前置合法性掩码（与 affordance/on_ball.rs 同源，消除静默否决空转）
         {
-            let p = &self.state.players[usize::from(owner_r)];
-            let in_action_recovery = p.contact_recovery_ticks >= 4
-                || (p.action_timer_ds > 0
-                    && matches!(
-                        p.action_state,
-                        PlayerActionState::Pass
-                            | PlayerActionState::ShootJumper
-                            | PlayerActionState::Layup
-                            | PlayerActionState::Dunk
-                    ));
-            if in_action_recovery {
+            let legality = self.on_ball_action_legality(owner_r);
+            if legality.in_action_recovery {
                 self.backfill_diagnostic_execution(slot, None, Some("in_action_recovery"));
                 return Ok(());
             }
-            if p.action_state == PlayerActionState::Catch && p.action_timer_ds > 0 {
-                let pass_age = self
-                    .state
-                    .sim_tick
-                    .saturating_sub(self.state.ball.last_pass_completed_tick);
-                let is_planted_catch = self.state.ball.last_passer_roster_idx.is_some()
-                    && p.footwork.gather_tick == Some(self.state.ball.last_pass_completed_tick)
-                    && u32::from(p.action_timer_ds).saturating_add(pass_age) >= 8;
-                if !is_planted_catch {
-                    self.backfill_diagnostic_execution(slot, None, Some("unplanted_catch_hold"));
-                    return Ok(());
-                }
-                if !matches!(intent.kind, IntentKind::Shoot | IntentKind::Pass) {
-                    self.backfill_diagnostic_execution(slot, None, Some("unplanted_catch_hold"));
-                    return Ok(());
-                }
+            if legality.unplanted_catch_hold {
+                self.backfill_diagnostic_execution(slot, None, Some("unplanted_catch_hold"));
+                return Ok(());
+            }
+            if legality.planted_catch_only_shoot_or_pass
+                && !matches!(intent.kind, IntentKind::Shoot | IntentKind::Pass)
+            {
+                self.backfill_diagnostic_execution(slot, None, Some("unplanted_catch_hold"));
+                return Ok(());
             }
         }
         // 同步本队自教练观测帧（仅本方公开意图遥测，0 堆分配）
@@ -1495,7 +1533,8 @@ impl SimulationEngine {
         );
         // 长传/后场推进传球随距离衰减提前量，防止外推点超出接球人物理可达包络
         let raw_pass_dist = libm::hypot(rx - px, ry - py);
-        let dist_decay = (1.0 - ((raw_pass_dist - 8.5).max(0.0) / 14.0) * 0.55).clamp(0.45, 1.0);
+        let dist_decay =
+            crate::engine::l2_rules::pass_flight::pass_lead_dist_decay(raw_pass_dist);
         let lead_factor = raw_lead * dist_decay;
         let Some(validated_lead) = feasibility::solve_intercept_xy(
             &self.geom,
@@ -1918,6 +1957,8 @@ mod potential_field_tests {
         BeliefSlot {
             pos_xy: [x, y],
             vel_xy: [vx, vy],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             facing_rad: 0.0,
             staleness_ticks: 0,
             visible: true,

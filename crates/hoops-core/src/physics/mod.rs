@@ -59,6 +59,30 @@ impl CourtGeometry {
         (attack_dir * (self.half_length_m - self.rim_offset_m), 0.0)
     }
 
+    /// Official frontcourt sideline throw-in x-coordinate (NBA 28ft = 8.5344m from endline;
+    /// FIBA Art. 2.4.7 = 8.325m from endline), dynamically derived from court length.
+    #[inline]
+    pub fn frontcourt_sideline_inbound_x(&self, attack_dir: f64) -> f64 {
+        let from_endline_m = if self.half_length_m >= 14.3 {
+            8.5344
+        } else {
+            8.325
+        };
+        attack_dir * (self.half_length_m - from_endline_m)
+    }
+
+    /// Lateral paint expansion (m) for defensive 3-second lane enforcement (4ft = 1.2192m).
+    #[inline]
+    pub fn defensive_3s_paint_expand_m(&self) -> f64 {
+        1.2192
+    }
+
+    /// Active-guarding arm's-length exemption distance (m) for defensive 3-second enforcement.
+    #[inline]
+    pub fn defensive_3s_guard_reach_m(&self) -> f64 {
+        1.05
+    }
+
     #[inline]
     pub fn dist_to_rim(&self, x_m: f64, y_m: f64, attack_dir: f64) -> f64 {
         let (rx, ry) = self.rim_xy(attack_dir);

@@ -278,7 +278,6 @@ impl SimulationEngine {
         let is_three = self.geom.is_three_pointer(ox, oy, attack_dir);
         let zone = self.geom.shot_zone(ox, oy, attack_dir);
         let in_backcourt_phase = !self.state.ball_in_frontcourt || ox * attack_dir < 0.9;
-        let shooter_vert_attr = f64::from(shooter_snap.attributes[AttrIdx::Vertical]);
         let def_vert_attr = f64::from(def_snap.attributes[AttrIdx::Vertical]);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let form = crate::engine::shot_forms::field_goal_form(
@@ -299,13 +298,11 @@ impl SimulationEngine {
             }
             let defender = &self.state.players[usize::from(roster)];
             let snap = &self.teams[def_idx].players[usize::from(roster) % 15];
-            let hand_z = snap.physical.standing_reach_cm * 0.01
-                + defender.z_m
-                + if defender.action_state == PlayerActionState::ContestJump {
-                    0.10
-                } else {
-                    0.0
-                };
+            let hand_z = defender_contest_hand_z_m(
+                snap.physical.standing_reach_cm,
+                defender.z_m,
+                defender.action_state == PlayerActionState::ContestJump,
+            );
             let mut pressure = shot_contest_3d(
                 (ox - defender.x_m, oy - defender.y_m),
                 z0,
@@ -367,11 +364,7 @@ impl SimulationEngine {
             rhythm_score: owner.rhythm_score + self.state.team_states[off_idx].team_momentum * 0.25,
             // 前摇期间已判定投篮犯规时，本次出手按犯规结算（Art. 15.1.5 / OBRI 15-7）。
             release_foul: windup_deferred_foul.is_some(),
-            allow_release_block: if zone <= 1 {
-                min_def_d <= 0.85 && c_geom >= 0.35
-            } else {
-                min_def_d <= 0.68 && c_geom >= 0.48
-            },
+            allow_release_block: can_release_block(zone, min_def_d, c_geom),
             imbalance_logit_pen: match (takeoff_snapshot, self.shot_kinematics.as_ref()) {
                 (Some(snap), Some(skc)) => {
                     crate::resolve::compute_imbalance_logit_pen(snap, form, is_catch_and_shoot, skc)
@@ -690,7 +683,7 @@ impl SimulationEngine {
             self.state.players[owner_r as usize].action_timer_ds = 5;
             if self.state.players[owner_r as usize].z_m <= 0.01 {
                 self.state.players[owner_r as usize].vz_m_s =
-                    2.2 + (shooter_vert_attr / 99.0) * 1.35;
+                    crate::engine::shot_forms::shot_takeoff(&self.teams[off_idx].players[rank], form);
             }
             let def_under_rim_cylinder = nearest_def_r != ROSTER_IDX_NONE && {
                 let dp = &self.state.players[nearest_def_r as usize];
@@ -706,7 +699,7 @@ impl SimulationEngine {
                 dp.action_timer_ds = 5;
                 dp.facing_rad = libm::atan2(oy - dp.y_m, ox - dp.x_m);
                 if dp.z_m <= 0.01 {
-                    dp.vz_m_s = 2.1 + (def_vert_attr / 99.0) * 1.3;
+                    dp.vz_m_s = defender_contest_takeoff(def_vert_attr);
                 }
             }
             if !in_backcourt_phase
@@ -733,6 +726,47 @@ impl SimulationEngine {
         }
         Ok(())
     }
+}
+
+/// Additional vertical hand extension (m) when a defender is actively in `ContestJump` (L2/L3 SSOT).
+pub(in crate::engine) const CONTEST_JUMP_HAND_BONUS_M: f64 = 0.10;
+
+/// L2/L3 SSOT defender contest hand height (m) from standing reach, vertical elevation, and jump state.
+#[inline]
+pub(in crate::engine) fn defender_contest_hand_z_m(
+    standing_reach_cm: f64,
+    z_m: f64,
+    is_contest_jump: bool,
+) -> f64 {
+    standing_reach_cm * 0.01
+        + z_m.max(0.0)
+        + if is_contest_jump {
+            CONTEST_JUMP_HAND_BONUS_M
+        } else {
+            0.0
+        }
+}
+
+/// L2/L3 SSOT release-time block eligibility predicate by shot zone, nearest defender distance, and contest geometry.
+#[inline]
+pub(in crate::engine) fn can_release_block(zone: u8, min_def_d: f64, c_geom: f64) -> bool {
+    if zone <= 1 {
+        min_def_d <= 0.85 && c_geom >= 0.35
+    } else {
+        min_def_d <= 0.68 && c_geom >= 0.48
+    }
+}
+
+/// L2/L3 SSOT defender contest vertical takeoff speed (m/s) from `Vertical` attribute (0..99).
+#[inline]
+pub(in crate::engine) fn defender_contest_takeoff(vert_attr: f64) -> f64 {
+    2.1 + (vert_attr / 99.0) * 1.3
+}
+
+/// L2/L3 SSOT 球在空中飞行阶段的全力补防封盖起跳初速度（m/s，对应 `ShotCue::InFlight`，比出手瞬间干扰高 0.4 m/s）。
+#[inline]
+pub(in crate::engine) fn defender_flight_block_takeoff(vert_attr: f64) -> f64 {
+    2.5 + (vert_attr / 99.0) * 1.3
 }
 
 pub(in crate::engine) fn shot_action_for(form: ShotForm) -> PlayerActionState {

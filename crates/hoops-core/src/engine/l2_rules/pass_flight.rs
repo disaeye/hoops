@@ -11,6 +11,141 @@ use crate::{enums::*, events::*, state::*};
 /// 由地面物理（恢复系数 / 切向保留 / 滚动减速）接管。
 const LOOSE_PASS_SPEED_M_S: f64 = 4.8;
 
+/// L2/L3 SSOT nominal chest-pass release speed (m/s) from `PassAccuracy` and `Strength`.
+#[inline]
+pub(in crate::engine) fn estimate_pass_speed_mps(pass_accuracy: u8, strength: u8) -> f64 {
+    let pass_skill = (0.65 * f64::from(pass_accuracy) + 0.35 * f64::from(strength)) / 99.0;
+    14.0 * (0.88 + 0.24 * pass_skill)
+}
+
+/// L2/L3 SSOT lead-distance attenuation factor for long/cross-court passes.
+#[inline]
+pub(in crate::engine) fn pass_lead_dist_decay(raw_pass_dist: f64) -> f64 {
+    (1.0 - ((raw_pass_dist - 8.5).max(0.0) / 14.0) * 0.55).clamp(0.45, 1.0)
+}
+
+/// L2/L3 SSOT 3D pass interception probability evaluated directly via `physics::pass::interception_sample`
+/// and `resolve::compute_pass_intercept_prob` (height-band + reach + facing-cone + flight closeout).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::engine) fn eval_pass_interception_prob(
+    pass_kind: PassKind,
+    pass_snap: &crate::CompiledPlayerSnapshot,
+    def_lineup_slots: &[u8; 5],
+    def_roster: &[crate::CompiledPlayerSnapshot],
+    belief: &crate::engine::l3_cognition::harness::WorldBelief,
+    def_idx: usize,
+    start_xy: [f64; 2],
+    target_xy: [f64; 2],
+    pass_dist: f64,
+    duration_s: f64,
+    tunables: &crate::EngineTunables,
+) -> f32 {
+    let start_z = (pass_snap.physical.height_cm * 0.01 * 0.72).clamp(1.25, 1.65);
+    let target_z = 1.35;
+    let base_span = crate::physics::pass::PassSpan {
+        kind: pass_kind as u8,
+        start: [start_xy[0], start_xy[1], start_z],
+        target: [target_xy[0], target_xy[1], target_z],
+        duration_s: duration_s.max(0.15),
+        fraction_start: 0.04,
+        fraction_end: 0.96,
+    };
+    let cone_cos = libm::cos(tunables.physics.pass_intercept_cone_rad);
+    let flight_ticks = ((duration_s * 10.0).round() as u16).clamp(2, 6);
+    let scale = 1.0 / f64::from(flight_ticks);
+    let mut survival = 1.0_f64;
+
+    let dx_pass = target_xy[0] - start_xy[0];
+    let dy_pass = target_xy[1] - start_xy[1];
+    let inv_d = 1.0 / pass_dist.max(1.0e-6);
+    let ux = dx_pass * inv_d;
+    let uy = dy_pass * inv_d;
+
+    for (d_pos, &dr) in def_lineup_slots.iter().enumerate() {
+        let d_slot = def_idx * 5 + d_pos;
+        let ds = &belief.actors[d_slot];
+        if !ds.active || dr == ROSTER_IDX_NONE {
+            continue;
+        }
+        let Some(def_snap) = def_roster.get(usize::from(dr) % 15) else {
+            continue;
+        };
+        let reach_m = def_snap.physical.reach_radius_m();
+        let hand_z = def_snap.physical.standing_reach_cm * 0.01 + ds.z_m.max(0.0);
+        let base_z = (ds.z_m + 0.55).max(0.55);
+
+        // 沿传球线段投影预测防守人在飞行时间窗口内的横移断球步幅（扣除 0.22s 反应延迟；
+        // 高吊传球滞空时间长，接球点附近协防人可多跨出最多 1.8m 扑抢落点）
+        let vx = ds.pos_xy[0] - start_xy[0];
+        let vy = ds.pos_xy[1] - start_xy[1];
+        let proj = (vx * ux + vy * uy).clamp(0.0, pass_dist);
+        let seg_x = start_xy[0] + ux * proj;
+        let seg_y = start_xy[1] + uy * proj;
+        let to_seg_x = seg_x - ds.pos_xy[0];
+        let to_seg_y = seg_y - ds.pos_xy[1];
+        let to_seg_d = libm::hypot(to_seg_x, to_seg_y);
+        let t_at_proj = (proj * inv_d) * duration_s;
+        let dt_react = (t_at_proj - 0.22).max(0.0);
+        let close_spd =
+            crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(tunables, def_snap)
+                * 0.65;
+        let max_step = if pass_kind == PassKind::Lob { 1.80 } else { 1.05 };
+        let step = (close_spd * dt_react).min(max_step).min(to_seg_d);
+        let (pred_x, pred_y) = if to_seg_d > 1.0e-4 && step > 0.0 {
+            (
+                ds.pos_xy[0] + (to_seg_x / to_seg_d) * step,
+                ds.pos_xy[1] + (to_seg_y / to_seg_d) * step,
+            )
+        } else {
+            (ds.pos_xy[0], ds.pos_xy[1])
+        };
+
+        let frac_proj = (proj * inv_d).clamp(0.04, 0.96);
+        let half_w = ((reach_m + 0.50) * inv_d).clamp(0.06, 0.28);
+        let local_span = crate::physics::pass::PassSpan {
+            fraction_start: (frac_proj - half_w).max(0.04),
+            fraction_end: (frac_proj + half_w).min(0.96),
+            ..base_span
+        };
+        if let Some((d_seg, _pt, _frac)) = crate::physics::pass::interception_sample(
+            (pred_x, pred_y),
+            ds.facing_rad,
+            base_z,
+            hand_z + 0.14,
+            reach_m + 0.24,
+            cone_cos,
+            local_span,
+        ) {
+            // 与 L2 逐拍断球/拨球判定对齐：拨球在真实引擎中大概率造成散球失误
+            let (p_clean, p_defl) = crate::resolve::compute_pass_intercept_prob(
+                pass_snap,
+                def_snap,
+                (d_seg * 0.72).min(reach_m),
+                reach_m,
+                tunables,
+            );
+            let pt_clean = (p_clean * scale * 14.0).min(0.42);
+            let pt_defl = (p_defl * scale * 16.0).min(0.44);
+            let pass_spd = (pass_dist / duration_s.max(0.15)).max(4.0);
+            let exposure_ticks = ((2.2 * (reach_m + 0.24) / pass_spd) * 10.0).clamp(1.6, 4.0);
+            let p_tick = (pt_clean + pt_defl * 0.88).clamp(0.0, 0.72);
+            survival *= libm::pow(1.0 - p_tick, exposure_ticks);
+        }
+    }
+
+    // 高吊长传滞空期接球人位移/脱手风险（L2 实际存在 will_bobble 与落点偏离失误）
+    let lob_hang_risk = if pass_kind == PassKind::Lob {
+        ((duration_s - 0.65).max(0.0) * 0.16).min(0.16)
+    } else {
+        0.0
+    };
+    let base_dist_risk =
+        (pass_dist * 0.008 + (pass_dist - 9.0).max(0.0) * 0.022 + lob_hang_risk).min(0.36);
+    let total_risk = (1.0 - survival) + base_dist_risk * survival;
+    total_risk.clamp(0.015, 0.75) as f32
+}
+
 fn loose_pass_velocity(velocity: [f64; 3]) -> [f64; 3] {
     let horizontal = libm::hypot(velocity[0], velocity[1]);
     let scale = if horizontal > 1.0e-6 {
@@ -778,5 +913,178 @@ impl SimulationEngine {
             // Emergence v2: defenders react autonomously via WorldBelief & ActiveIntent (no central domino write)
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod m56_ssot_tests {
+    use super::*;
+    use crate::engine::l1_physics::screens::{
+        is_screen_legally_planted_speed, SCREEN_PLANTED_MAX_SPEED_M_S,
+    };
+    use crate::engine::l3_cognition::harness::{BeliefSlot, WorldBelief};
+    use crate::physics::CourtGeometry;
+    use crate::EngineTunables;
+
+    #[test]
+    fn m56_court_geometry_nba_vs_fiba_inbound_and_screen_speed_ssot() {
+        let nba = CourtGeometry::from_rules(&hoops_spec::RuleSet::nba_default().court);
+        let fiba = CourtGeometry::from_rules(&hoops_spec::RuleSet::fiba_default().court);
+        let nba_expected = nba.half_length_m - 8.5344;
+        let fiba_expected = fiba.half_length_m - 8.325;
+        assert!(
+            (nba.frontcourt_sideline_inbound_x(1.0) - nba_expected).abs() < 1e-6,
+            "NBA frontcourt sideline inbound must be half_length - 8.5344m"
+        );
+        assert!(
+            (fiba.frontcourt_sideline_inbound_x(1.0) - fiba_expected).abs() < 1e-6,
+            "FIBA frontcourt sideline inbound must be half_length - 8.325m"
+        );
+        assert!(
+            (nba.frontcourt_sideline_inbound_x(-1.0) + nba_expected).abs() < 1e-6
+                && (fiba.frontcourt_sideline_inbound_x(-1.0) + fiba_expected).abs() < 1e-6,
+            "Frontcourt sideline inbound x must be 180-degree symmetric"
+        );
+        assert!(is_screen_legally_planted_speed(0.5, 0.5));
+        assert!(!is_screen_legally_planted_speed(
+            SCREEN_PLANTED_MAX_SPEED_M_S + 0.05,
+            0.0
+        ));
+    }
+
+    #[test]
+    fn m56_eval_pass_interception_3d_lob_clears_mid_lane_defender() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            hoops_spec::RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let sim = SimulationEngine::new(&spec, &mut crate::NullSimSink).expect("init engine");
+        let tunables = EngineTunables::default();
+        let mut belief = WorldBelief::default();
+        let def_slot = 5;
+        belief.actors[def_slot] = BeliefSlot {
+            pos_xy: [4.0, 0.0],
+            vel_xy: [0.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
+            facing_rad: core::f64::consts::PI,
+            staleness_ticks: 0,
+            visible: true,
+            active: true,
+            has_ball: false,
+            dribble_gathered: false,
+            action_cue: 0,
+            signal_cue: 0,
+            signal_target_slot: 0xFF,
+        };
+        let def_lineup = [
+            sim.state.team_states[1].active_lineup_slots[0],
+            ROSTER_IDX_NONE,
+            ROSTER_IDX_NONE,
+            ROSTER_IDX_NONE,
+            ROSTER_IDX_NONE,
+        ];
+        let start_xy = [0.0, 0.0];
+        let target_xy = [8.0, 0.0];
+        let dur_chest = crate::physics::pass::default_duration_s(
+            PassKind::Chest as u8,
+            [start_xy[0], start_xy[1], 1.40],
+            [target_xy[0], target_xy[1], 1.35],
+        );
+        let dur_lob = crate::physics::pass::default_duration_s(
+            PassKind::Lob as u8,
+            [start_xy[0], start_xy[1], 1.40],
+            [target_xy[0], target_xy[1], 1.35],
+        );
+        let p_chest = eval_pass_interception_prob(
+            PassKind::Chest,
+            &sim.teams[0].players[0],
+            &def_lineup,
+            &sim.teams[1].players,
+            &belief,
+            1,
+            start_xy,
+            target_xy,
+            8.0,
+            dur_chest,
+            &tunables,
+        );
+        let p_lob = eval_pass_interception_prob(
+            PassKind::Lob,
+            &sim.teams[0].players[0],
+            &def_lineup,
+            &sim.teams[1].players,
+            &belief,
+            1,
+            start_xy,
+            target_xy,
+            8.0,
+            dur_lob,
+            &tunables,
+        );
+        let expected_lob_only =
+            (8.0_f64 * 0.008 + ((dur_lob - 0.65).max(0.0) * 0.16).min(0.16)) as f32;
+        assert!(
+            (p_lob - expected_lob_only).abs() < 1e-4,
+            "3D lob must completely clear mid-lane defender (only base+hang risk): lob={p_lob:.4}, expected={expected_lob_only:.4}"
+        );
+        // Chest pass through defender has zero lob_hang_risk yet must still exceed pure distance risk significantly
+        let chest_base_only = (8.0_f64 * 0.008) as f32;
+        assert!(
+            p_chest > chest_base_only + 0.04,
+            "3D chest pass directly through mid-lane defender must carry clear interception risk: chest={p_chest:.4}, base={chest_base_only:.4}"
+        );
+    }
+
+    #[test]
+    fn m56_on_ball_action_legality_matches_motor_gates() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            hoops_spec::RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sim = SimulationEngine::new(&spec, &mut crate::NullSimSink).expect("init engine");
+        let owner_r = sim.state.team_states[0].active_lineup_slots[0];
+
+        // 1. Clean idle state
+        sim.state.players[owner_r as usize].action_state = PlayerActionState::Idle;
+        sim.state.players[owner_r as usize].action_timer_ds = 0;
+        sim.state.players[owner_r as usize].contact_recovery_ticks = 0;
+        sim.state.ball.live_ball_03s_restricted = false;
+        let leg = sim.on_ball_action_legality(owner_r);
+        assert!(!leg.in_action_recovery);
+        assert!(!leg.unplanted_catch_hold);
+        assert!(!leg.planted_catch_only_shoot_or_pass);
+        assert!(!leg.restricted_03s);
+
+        // 2. Unplanted catch hold: Catch with action_timer_ds > 0 but no planted gather_tick
+        sim.state.sim_tick = 100;
+        sim.state.ball.last_pass_completed_tick = 100;
+        sim.state.ball.last_passer_roster_idx = Some(sim.state.team_states[0].active_lineup_slots[1]);
+        sim.state.players[owner_r as usize].action_state = PlayerActionState::Catch;
+        sim.state.players[owner_r as usize].action_timer_ds = 8;
+        sim.state.players[owner_r as usize].footwork.gather_tick = None;
+        let leg_unplanted = sim.on_ball_action_legality(owner_r);
+        assert!(leg_unplanted.unplanted_catch_hold);
+        assert!(!leg_unplanted.planted_catch_only_shoot_or_pass);
+
+        // 3. Planted catch hold: gather_tick matches pass completed tick & timer+age >= 8
+        sim.state.players[owner_r as usize].footwork.gather_tick = Some(100);
+        let leg_planted = sim.on_ball_action_legality(owner_r);
+        assert!(!leg_planted.unplanted_catch_hold);
+        assert!(leg_planted.planted_catch_only_shoot_or_pass);
+
+        // 4. Action recovery & 0.3s restriction
+        sim.state.players[owner_r as usize].action_state = PlayerActionState::Pass;
+        sim.state.players[owner_r as usize].action_timer_ds = 2;
+        sim.state.ball.live_ball_03s_restricted = true;
+        let leg_rec = sim.on_ball_action_legality(owner_r);
+        assert!(leg_rec.in_action_recovery);
+        assert!(leg_rec.restricted_03s);
     }
 }

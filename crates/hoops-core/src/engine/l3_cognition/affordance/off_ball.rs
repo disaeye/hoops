@@ -42,7 +42,10 @@ impl SimulationEngine {
         let belief = &harness.belief;
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
         let my_xy = belief.actors[slot].pos_xy;
-        let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let nav_bounds = self.geom.inbounds_nav_bounds_xy(
+            feasibility::NAV_MARGIN_X_M,
+            feasibility::NAV_MARGIN_Y_M,
+        );
         let dist_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
 
         let three_attr = f32::from(snap.attributes[AttrIdx::ThreePoint]) / 99.0;
@@ -50,7 +53,6 @@ impl SimulationEngine {
         let hustle_attr = f32::from(snap.attributes[AttrIdx::Hustle]) / 99.0;
         let vert_attr = f32::from(snap.attributes[AttrIdx::Vertical]) / 99.0;
         let str_attr = f32::from(snap.attributes[AttrIdx::Strength]) / 99.0;
-        let speed_attr = f32::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0;
         let height_cm = snap.physical.height_cm as f32;
         let sc_ds = self.state.shot_clock_ds.unwrap_or(240);
         let base_v = clock_reset_value(sc_ds);
@@ -224,7 +226,9 @@ impl SimulationEngine {
             0.0
         };
         let def_chasing_out = my_def_d < 2.2 && def_v_rim < -1.35;
-        let run_speed = 4.2 + f64::from(speed_attr) * 1.4;
+        let run_speed =
+            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap)
+                * 0.78;
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
         let my_fatigue = crate::rotation::player_fatigue(
@@ -438,7 +442,6 @@ impl SimulationEngine {
             paint_crowd,
             three_attr,
             str_attr,
-            speed_attr,
             height_cm,
             sc_ds,
             base_v,
@@ -466,7 +469,6 @@ impl SimulationEngine {
             nearest_mate_d,
             nearest_mate_xy,
             three_attr,
-            speed_attr,
             sc_ds,
             base_v,
             my_fatigue,
@@ -685,7 +687,6 @@ impl SimulationEngine {
         paint_crowd: usize,
         three_attr: f32,
         str_attr: f32,
-        speed_attr: f32,
         height_cm: f32,
         sc_ds: u16,
         base_v: f32,
@@ -699,7 +700,9 @@ impl SimulationEngine {
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
-        let run_speed = 4.2 + f64::from(speed_attr) * 1.4;
+        let run_speed =
+            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap)
+                * 0.78;
         let my_rhythm = self.state.players[usize::from(roster)].rhythm_score
             + self.state.team_states[off_idx].team_momentum * 0.25;
 
@@ -959,7 +962,11 @@ impl SimulationEngine {
 
             let my_scr_q = screener_quality(snap);
             let is_good_screener = my_scr_q >= 0.44 || height_cm >= 201.0 || str_attr >= 0.72;
-            let my_eta = dist_to_handler / (4.5 + f64::from(speed_attr) * 3.5);
+            let my_eta = dist_to_handler
+                / crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                    &self.tunables,
+                    snap,
+                );
             let max_screen_dist = if handler_calling_screen && observer_in_frontcourt {
                 8.8
             } else {
@@ -1006,8 +1013,11 @@ impl SimulationEngine {
                 if !t_is_good {
                     return false;
                 }
-                let t_spd = f32::from(t_snap.attributes[AttrIdx::TopSpeed]) / 99.0;
-                let t_eta = td_h / (4.5 + f64::from(t_spd) * 3.5);
+                let t_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                    &self.tunables,
+                    t_snap,
+                );
+                let t_eta = td_h / t_spd.max(1.0);
                 t_eta + 0.08 < my_eta
                     || (libm::fabs(t_eta - my_eta) <= 0.08
                         && (t_scr_q > my_scr_q + 0.04
@@ -1333,7 +1343,6 @@ impl SimulationEngine {
         nearest_mate_d: f64,
         nearest_mate_xy: [f64; 2],
         three_attr: f32,
-        speed_attr: f32,
         sc_ds: u16,
         base_v: f32,
         my_fatigue: f64,
@@ -1346,7 +1355,9 @@ impl SimulationEngine {
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
         let handler_in_corner = has_handler && is_in_corner_trap(&self.geom, handler_xy);
-        let run_speed = 4.2 + f64::from(speed_attr) * 1.4;
+        let run_speed =
+            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap)
+                * 0.78;
         let my_rhythm = self.state.players[usize::from(roster)].rhythm_score
             + self.state.team_states[off_idx].team_momentum * 0.25;
 

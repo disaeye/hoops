@@ -3,6 +3,34 @@
 use crate::engine::l1_physics::shot_hand::{
     reflect_ball_from_hand, shot_hand_contacts, shot_hand_state_at, ShotHandStart, ShotHandTrack,
 };
+/// Maximum 2PT rim distance (m) covered by L2 3D release hand-sweep block detection (L2/L3 SSOT).
+pub(in crate::engine) const FLIGHT_BLOCK_SWEEP_MAX_RIM_DIST_M: f64 = 5.5;
+
+/// Maximum horizontal distance (m) from ball for an in-flight defender contest jump trigger (L2/L3 SSOT).
+pub(in crate::engine) const IN_FLIGHT_CONTEST_TRIGGER_DIST_M: f64 = 1.25;
+
+/// L2/L3 SSOT in-flight 3D hand-sweep block probability estimate aligned with `step_live_ball_shot_flight`.
+/// Covers the full `<= 5.5m` 2PT hand-sweep envelope (full strength inside 3.2m, smooth taper 3.2..5.5m).
+#[inline]
+pub(in crate::engine) fn estimate_flight_block_prob(
+    dist_rim_m: f64,
+    is_three: bool,
+    c_geom: f64,
+) -> f64 {
+    if is_three || dist_rim_m > FLIGHT_BLOCK_SWEEP_MAX_RIM_DIST_M || c_geom <= 0.20 {
+        return 0.0;
+    }
+    let dist_scale = if dist_rim_m <= 3.2 {
+        1.0
+    } else {
+        ((FLIGHT_BLOCK_SWEEP_MAX_RIM_DIST_M - dist_rim_m)
+            / (FLIGHT_BLOCK_SWEEP_MAX_RIM_DIST_M - 3.2))
+            .clamp(0.0, 1.0)
+            * 0.55
+    };
+    (((c_geom - 0.20) * 0.28).clamp(0.0, 0.24)) * dist_scale
+}
+
 use crate::engine::{referee_decision, SimulationEngine};
 use crate::execution_hooks;
 use crate::physics::shot::{ShotBasket, ShotTerminal};
@@ -82,7 +110,8 @@ impl SimulationEngine {
                     let player = &self.state.players[usize::from(roster)];
                     if player.z_m <= 0.01
                         && libm::hypot(player.x_m - rim_xy.0, player.y_m - rim_xy.1) >= 0.72
-                        && libm::hypot(player.x_m - ball_xy.0, player.y_m - ball_xy.1) <= 1.25
+                        && libm::hypot(player.x_m - ball_xy.0, player.y_m - ball_xy.1)
+                            <= IN_FLIGHT_CONTEST_TRIGGER_DIST_M
                         && self.choose_contest(def_idx, roster, execution_hooks::ShotCue::InFlight)
                     {
                         let player = &mut self.state.players[usize::from(roster)];
@@ -90,7 +119,7 @@ impl SimulationEngine {
                         let vertical = f64::from(
                             self.teams[def_idx].players[rank].attributes[AttrIdx::Vertical],
                         );
-                        player.vz_m_s = 2.5 + (vertical / 99.0) * 1.3;
+                        player.vz_m_s = crate::engine::l2_rules::shot_execution::defender_flight_block_takeoff(vertical);
                         player.action_state = PlayerActionState::ContestJump;
                         player.action_timer_ds = 5;
                     }
@@ -104,8 +133,8 @@ impl SimulationEngine {
             self.state.ball.position_m[0] - rim_xy.0,
             self.state.ball.position_m[1] - rim_xy.1,
         );
-        let skip_perimeter_release_hand_sweep =
-            elapsed_ticks <= 1 && (sctx.shot_value == 3 || ball_dist_rim_xy > 5.5);
+        let skip_perimeter_release_hand_sweep = elapsed_ticks <= 1
+            && (sctx.shot_value == 3 || ball_dist_rim_xy > FLIGHT_BLOCK_SWEEP_MAX_RIM_DIST_M);
         if sctx.deferred_foul_call.is_none() && !skip_perimeter_release_hand_sweep {
             for (p_pos, start_hand) in start_hands.iter_mut().enumerate() {
                 let roster = self.state.team_states[def_idx].active_lineup_slots[p_pos];

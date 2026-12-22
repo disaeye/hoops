@@ -297,6 +297,8 @@ mod tests {
         BeliefSlot {
             pos_xy: [x, y],
             vel_xy: [0.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
             facing_rad: 0.0,
             staleness_ticks: 0,
             visible: true,

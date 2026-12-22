@@ -550,7 +550,10 @@ impl SimulationEngine {
             if r != ROSTER_IDX_NONE
                 && self.state.players[usize::from(r)].action_state == PlayerActionState::SetScreen
             {
-                self.moving_screen_attempt[actor.slot] = libm::hypot(actor.vx, actor.vy) > 0.75;
+                self.moving_screen_attempt[actor.slot] =
+                    !crate::engine::l1_physics::screens::is_screen_legally_planted_speed(
+                        actor.vx, actor.vy,
+                    );
             }
         }
         #[cfg(any(test, feature = "baseline-probe"))]

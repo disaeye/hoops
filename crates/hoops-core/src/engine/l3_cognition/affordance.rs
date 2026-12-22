@@ -137,7 +137,10 @@ impl SimulationEngine {
                 slot, roster, off_idx, def_idx, attack_dir, rim_xy, &mut set,
             );
         }
-        let safe_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let safe_bounds = self.geom.inbounds_nav_bounds_xy(
+            crate::engine::l1_physics::feasibility::NAV_MARGIN_X_M,
+            crate::engine::l1_physics::feasibility::NAV_MARGIN_Y_M,
+        );
         for item in &mut set.items[..set.len] {
             let (cx, cy) = safe_bounds.clamp(item.target_xy[0], item.target_xy[1]);
             item.target_xy = [cx, cy];

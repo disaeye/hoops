@@ -28,7 +28,10 @@ impl SimulationEngine {
     ) -> Option<u8> {
         let belief = &self.player_harnesses[slot].belief;
         let my_xy = belief.actors[slot].pos_xy;
-        let nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let nav_bounds = self.geom.inbounds_nav_bounds_xy(
+            crate::engine::l1_physics::feasibility::NAV_MARGIN_X_M,
+            crate::engine::l1_physics::feasibility::NAV_MARGIN_Y_M,
+        );
 
         // 投篮在空中或篮板/自由球争抢期：卡位 BoxOut（兼顾 NBA 防守三秒 tap-out）
         if self.try_push_defense_rebound_box_out(

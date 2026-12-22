@@ -16,6 +16,12 @@ pub(in crate::engine) const PASS_CATCH_MARGIN_X_M: f64 = 0.55;
 /// Safe sideline clearance (m) for legal pass reception (preserves NBA/FIBA corner 3s).
 pub(in crate::engine) const PASS_CATCH_MARGIN_Y_M: f64 = 0.42;
 
+/// Standard baseline navigation clearance (m) for inbounds player pathing (L1/L3 SSOT).
+pub(in crate::engine) const NAV_MARGIN_X_M: f64 = 0.85;
+
+/// Standard sideline navigation clearance (m) for inbounds player pathing (L1/L3 SSOT).
+pub(in crate::engine) const NAV_MARGIN_Y_M: f64 = 0.42;
+
 /// Computes physical braking distance `d_stop = v^2 / (2 * a_dec)` along the player's
 /// current velocity vector, checks if pursuing `raw_target_xy` would carry the player
 /// past the safe inbounds box, and projects the target smoothly into the physically

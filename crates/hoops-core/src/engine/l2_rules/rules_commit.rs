@@ -1961,13 +1961,18 @@ impl SimulationEngine {
                 .collision_radius_m();
             let player = &self.state.players[usize::from(r)];
             let (x, y) = (player.x_m, player.y_m);
-            let in_paint = self
-                .geom
-                .footprint_intersects_paint(x, y, attack_dir, 1.2192, radius);
+            let in_paint = self.geom.footprint_intersects_paint(
+                x,
+                y,
+                attack_dir,
+                self.geom.defensive_3s_paint_expand_m(),
+                radius,
+            );
+            let guard_reach_m = self.geom.defensive_3s_guard_reach_m();
             let guarding = attackers
                 .iter()
                 .filter_map(|&r| self.state.players.get(usize::from(r)))
-                .any(|attacker| libm::hypot(attacker.x_m - x, attacker.y_m - y) <= 1.05);
+                .any(|attacker| libm::hypot(attacker.x_m - x, attacker.y_m - y) <= guard_reach_m);
             let timer = &mut self.state.players[usize::from(r)].paint_timer_ds;
             if !in_paint || guarding {
                 *timer = 0;
@@ -1995,7 +2000,7 @@ impl SimulationEngine {
         let y = self.state.players[usize::from(defender)].y_m;
         let attack_dir =
             crate::rules::attack_direction(self.state.quarter, offense.team_index().unwrap_or(0));
-        self.state.oob_spot_xy = [attack_dir * (self.geom.half_length_m - 8.5344), y];
+        self.state.oob_spot_xy = [self.geom.frontcourt_sideline_inbound_x(attack_dir), y];
         self.state.oob_is_endline = false;
         let ruling_id = self.state.next_ruling_id;
         self.state.next_ruling_id += 1;

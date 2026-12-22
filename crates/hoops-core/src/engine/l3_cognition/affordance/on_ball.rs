@@ -26,8 +26,19 @@ impl SimulationEngine {
         out: &mut AffordanceSet,
     ) {
         let ctx = self.build_on_ball_ctx(slot, roster, off_idx, def_idx, attack_dir, rim_xy);
+        let legality = self.on_ball_action_legality(roster);
+        // 前置合法性掩码：动作后摇/非站稳接球稳定期仅保留 Hold，杜绝“L3 选出动作→执行层静默否决”空转
+        if legality.in_action_recovery || legality.unplanted_catch_hold {
+            self.push_on_ball_hold(&ctx, out);
+            return;
+        }
         // 严格保持 AffordanceSet::push() 插入顺序：Shoot -> Drive -> Pass -> PostUp -> CallScreen -> Hold
-        self.push_on_ball_shoot(&ctx, out);
+        if !legality.restricted_03s {
+            self.push_on_ball_shoot(&ctx, out);
+        }
+        // 注意：planted_catch_only_shoot_or_pass 仅表示“接球脚已站稳可零延迟接球投/直传”，
+        // 并非禁止突破/背身/叫挡拆（持球人三威胁后即可启动运球）；若此处剥离 Drive/PostUp/CallScreen，
+        // 会迫使每次接球在 0.6s 窗口内沦为烫手山芋式连续倒球。
         self.push_on_ball_drive(&ctx, out);
         self.push_on_ball_passes(&ctx, out);
         self.push_on_ball_post_up(&ctx, out);
@@ -48,7 +59,9 @@ impl SimulationEngine {
         let belief = &harness.belief;
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
         let my_xy = belief.actors[slot].pos_xy;
-        let mut nav_bounds = self.geom.inbounds_nav_bounds_xy(0.85, 0.42);
+        let mut nav_bounds = self
+            .geom
+            .inbounds_nav_bounds_xy(feasibility::NAV_MARGIN_X_M, feasibility::NAV_MARGIN_Y_M);
         if self.state.ball_in_frontcourt {
             // 已建立前场球权后，中线成为与边线/底线等价的硬规则边界（回场违例约束）
             if attack_dir > 0.0 {
@@ -89,7 +102,6 @@ impl SimulationEngine {
         let three_attr = f32::from(snap.attributes[AttrIdx::ThreePoint]) / 99.0;
         let speed_attr = f32::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0;
         let handle_attr = f32::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
-        let pass_attr = f32::from(snap.attributes[AttrIdx::PassAccuracy]) / 99.0;
         let strength_attr = f32::from(snap.attributes[AttrIdx::Strength]) / 99.0;
         let height_cm = snap.physical.height_cm as f32;
         let pass_age = self
@@ -190,7 +202,6 @@ impl SimulationEngine {
             three_attr,
             speed_attr,
             handle_attr,
-            pass_attr,
             strength_attr,
             draw_foul_attr,
             ft_pct,
@@ -484,7 +495,8 @@ impl SimulationEngine {
 
         // 物理时间可行性：到达突破终点所需时间
         let actual_step = libm::hypot(drive_tx - ctx.my_xy[0], drive_ty - ctx.my_xy[1]);
-        let drive_speed_mps = (4.6 + f64::from(ctx.speed_attr) * 1.9).clamp(4.6, 6.8);
+        let drive_speed_mps =
+            crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(&self.tunables, snap);
         let dt_drive = (actual_step / drive_speed_mps).clamp(0.25, 0.85);
         let sc_after_ds = ctx.sc_ds.saturating_sub((dt_drive * 10.0) as u16);
 
@@ -613,10 +625,10 @@ impl SimulationEngine {
         let belief = &harness.belief;
         let snap = &self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15];
 
-        let pass_skill_f64 = (0.65 * f64::from(snap.attributes[AttrIdx::PassAccuracy])
-            + 0.35 * f64::from(snap.attributes[AttrIdx::Strength]))
-            / 99.0;
-        let pass_speed_mps = 14.0 * (0.88 + 0.24 * pass_skill_f64);
+        let pass_speed_mps = crate::engine::l2_rules::pass_flight::estimate_pass_speed_mps(
+            snap.attributes[AttrIdx::PassAccuracy],
+            snap.attributes[AttrIdx::Strength],
+        );
         let mut best_passes: [Option<Affordance>; 2] = [None, None];
         let last_passer_slot = self.state.ball.last_passer_roster_idx.and_then(|r| {
             (0..5)
@@ -640,7 +652,7 @@ impl SimulationEngine {
             let raw_pass_dist =
                 libm::hypot(ts.pos_xy[0] - ctx.my_xy[0], ts.pos_xy[1] - ctx.my_xy[1]);
             let dist_decay =
-                (1.0 - ((raw_pass_dist - 8.5).max(0.0) / 14.0) * 0.55).clamp(0.45, 1.0);
+                crate::engine::l2_rules::pass_flight::pass_lead_dist_decay(raw_pass_dist);
             let lead_factor = raw_lead * dist_decay;
             let eff_speed = (pass_speed_mps
                 * crate::physics::pass::long_pass_drag_factor(raw_pass_dist))
@@ -688,18 +700,10 @@ impl SimulationEngine {
             } else {
                 est_direct_dt
             };
-            let min_lane_def = if is_lob_est {
-                scan_pass_lane(
-                    belief,
-                    ctx.def_idx,
-                    ctx.my_xy,
-                    lead_xy,
-                    pass_dist,
-                    dt_flight,
-                )
-                .0
+            let est_pass_kind = if is_lob_est {
+                crate::enums::PassKind::Lob
             } else {
-                raw_lane_def
+                crate::enums::PassKind::Chest
             };
             let sc_after_ds = ctx.sc_ds.saturating_sub((dt_flight * 10.0) as u16);
 
@@ -799,19 +803,20 @@ impl SimulationEngine {
                 clock_reset_value(sc_after_ds) * 0.72
             };
 
-            // 真实截断失误概率 P(steal)
-            let p_steal = (if min_lane_def < 0.90 {
-                0.50 - ctx.pass_attr * 0.14
-            } else if min_lane_def < 1.45 {
-                0.18 - ctx.pass_attr * 0.06
-            } else if min_lane_def < 2.05 {
-                0.055 - ctx.pass_attr * 0.02
-            } else {
-                0.015
-            } + (pass_dist as f32 * 0.006
-                + (pass_dist as f32 - 10.0).max(0.0) * 0.020)
-                .min(0.30))
-            .clamp(0.015, 0.72);
+            // L2/L3 统一 3D 截断失误概率（直接调用 physics::pass::interception_sample，含高度带/臂展/朝向锥角）
+            let p_steal = crate::engine::l2_rules::pass_flight::eval_pass_interception_prob(
+                est_pass_kind,
+                snap,
+                &self.state.team_states[ctx.def_idx].active_lineup_slots,
+                &self.teams[ctx.def_idx].players,
+                belief,
+                ctx.def_idx,
+                ctx.my_xy,
+                lead_xy,
+                pass_dist,
+                dt_flight,
+                &self.tunables,
+            );
 
             // 避免刚接球立刻原路回传给同一人（无信息增益的来回乒乓）
             let same_sender_decay = if ctx.pass_age <= 12 && last_passer_slot == Some(t_slot) {

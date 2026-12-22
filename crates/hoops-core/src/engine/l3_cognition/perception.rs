@@ -156,6 +156,8 @@ impl SimulationEngine {
         let mut pub_roster = [ROSTER_IDX_NONE; 10];
         let mut pub_pos = [[0.0_f64; 2]; 10];
         let mut pub_vel = [[0.0_f64; 2]; 10];
+        let mut pub_z = [0.0_f64; 10];
+        let mut pub_vz = [0.0_f64; 10];
         let mut pub_facing = [0.0_f64; 10];
         let mut pub_action = [0u8; 10];
         let mut pub_fouls = [0u8; 10];
@@ -173,6 +175,8 @@ impl SimulationEngine {
                     let p = &self.state.players[usize::from(r)];
                     pub_pos[slot] = [p.x_m, p.y_m];
                     pub_vel[slot] = [p.vx_m_s, p.vy_m_s];
+                    pub_z[slot] = p.z_m;
+                    pub_vz[slot] = p.vz_m_s;
                     pub_facing[slot] = p.facing_rad;
                     pub_action[slot] = p.action_state as u8;
                     pub_fouls[slot] = p.personal_fouls;
@@ -263,6 +267,8 @@ impl SimulationEngine {
                     harness.belief.actors[target] = BeliefSlot {
                         pos_xy: pub_pos[target],
                         vel_xy: pub_vel[target],
+                        z_m: pub_z[target],
+                        vz_m_s: pub_vz[target],
                         facing_rad: pub_facing[target],
                         staleness_ticks: 0,
                         visible: true,
@@ -334,6 +340,8 @@ impl SimulationEngine {
                     harness.belief.actors[target] = BeliefSlot {
                         pos_xy: pub_pos[target],
                         vel_xy: observed_vel,
+                        z_m: pub_z[target],
+                        vz_m_s: pub_vz[target],
                         facing_rad: pub_facing[target],
                         staleness_ticks: 0,
                         visible: in_vision,
@@ -364,6 +372,16 @@ impl SimulationEngine {
                     prev.pos_xy[1] = cy;
                     prev.vel_xy[0] *= extrap_decay;
                     prev.vel_xy[1] *= extrap_decay;
+                    if prev.z_m > 0.0 || prev.vz_m_s > 0.0 {
+                        let next_z = prev.z_m + prev.vz_m_s * DT_S - 0.5 * crate::model::GRAVITY_M_S2 * DT_S * DT_S;
+                        if next_z <= 0.0 {
+                            prev.z_m = 0.0;
+                            prev.vz_m_s = 0.0;
+                        } else {
+                            prev.z_m = next_z;
+                            prev.vz_m_s -= crate::model::GRAVITY_M_S2 * DT_S;
+                        }
+                    }
                     prev.staleness_ticks = prev.staleness_ticks.saturating_add(1);
                     prev.visible = false;
                     prev.active = true;
