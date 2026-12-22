@@ -10,8 +10,7 @@ pub(in crate::engine) const SCREEN_PLANTED_MAX_SPEED_M_S: f64 = 0.75;
 /// stationary speed bound (`<= SCREEN_PLANTED_MAX_SPEED_M_S`).
 #[inline]
 pub(in crate::engine) fn is_screen_legally_planted_speed(vx_m_s: f64, vy_m_s: f64) -> bool {
-    vx_m_s * vx_m_s + vy_m_s * vy_m_s
-        <= SCREEN_PLANTED_MAX_SPEED_M_S * SCREEN_PLANTED_MAX_SPEED_M_S
+    vx_m_s * vx_m_s + vy_m_s * vy_m_s <= SCREEN_PLANTED_MAX_SPEED_M_S * SCREEN_PLANTED_MAX_SPEED_M_S
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

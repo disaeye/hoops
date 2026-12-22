@@ -113,7 +113,11 @@ impl SimulationEngine {
         let nx = cur[0] + dx * frac;
         let ny = cur[1] + dy * frac;
         // Subtle gentle chest-toss arc proportional to remaining horizontal distance
-        let arc_z = if horiz_d > 0.8 { (horiz_d * 0.045).min(0.18) } else { 0.0 };
+        let arc_z = if horiz_d > 0.8 {
+            (horiz_d * 0.045).min(0.18)
+        } else {
+            0.0
+        };
         let nz = (cur[2] + dz * frac + arc_z * frac).clamp(0.15, 2.2);
         self.state.ball.position_m = [nx, ny, nz];
         self.state.ball.velocity_m_s = [

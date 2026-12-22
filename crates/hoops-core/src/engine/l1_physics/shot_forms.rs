@@ -118,7 +118,13 @@ mod layup_clearance_tests {
 
     #[test]
     fn layup_release_stays_outside_rim_cylinder_while_extending_from_mid_drive() {
-        let spec = crate::test_common::make_init_spec_with_ruleset(42, crate::config_ir::RuleSet::nba_default(), "home", "away", 12);
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            crate::config_ir::RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
         let shooter = &spec.home_team.players[0];
         let rim = (12.7254, 0.0);
 

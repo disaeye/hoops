@@ -90,7 +90,11 @@ pub(in crate::engine) fn eval_pass_interception_prob(
         let close_spd =
             crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(tunables, def_snap)
                 * 0.65;
-        let max_step = if pass_kind == PassKind::Lob { 1.80 } else { 1.05 };
+        let max_step = if pass_kind == PassKind::Lob {
+            1.80
+        } else {
+            1.05
+        };
         let step = (close_spd * dt_react).min(max_step).min(to_seg_d);
         let (pred_x, pred_y) = if to_seg_d > 1.0e-4 && step > 0.0 {
             (
@@ -515,8 +519,8 @@ impl SimulationEngine {
                             is_live_steal: 1,
                         });
                         self.state.possession_side = Some(def_side);
-                        self.reset_possession_epoch();
                         self.record_defense_possession_outcome(def_idx, pass_team, 0);
+                        self.reset_possession_epoch();
                         let sc = compute_shot_clock_reset(
                             ShotClockScenario::LiveStealOrDefRebound,
                             self.state.shot_clock_ds,
@@ -1065,7 +1069,8 @@ mod m56_ssot_tests {
         // 2. Unplanted catch hold: Catch with action_timer_ds > 0 but no planted gather_tick
         sim.state.sim_tick = 100;
         sim.state.ball.last_pass_completed_tick = 100;
-        sim.state.ball.last_passer_roster_idx = Some(sim.state.team_states[0].active_lineup_slots[1]);
+        sim.state.ball.last_passer_roster_idx =
+            Some(sim.state.team_states[0].active_lineup_slots[1]);
         sim.state.players[owner_r as usize].action_state = PlayerActionState::Catch;
         sim.state.players[owner_r as usize].action_timer_ds = 8;
         sim.state.players[owner_r as usize].footwork.gather_tick = None;

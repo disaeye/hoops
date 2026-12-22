@@ -4,9 +4,9 @@
 //! - 接入只读 5 阶段 `DecisionDiagnosticProbe`（关闭时 0 分配）。
 
 use crate::decision::{DecisionKind, LegalAction};
-use crate::engine::l3_cognition::defensive_shell::classify_defensive_shell;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::affordance::{Affordance, AffordanceSet};
+use crate::engine::l3_cognition::defensive_shell::classify_defensive_shell;
 use crate::engine::l3_cognition::harness::{ActiveIntent, IntentKind, PublicCue};
 use crate::engine::probes::decision_diagnostic_probe::{
     DecisionDiagnosticConfig, DecisionDiagnosticProbe, DecisionDiagnosticRecord,
@@ -62,8 +62,7 @@ impl SimulationEngine {
             && !matches!(
                 prev_kind,
                 IntentKind::SetScreen | IntentKind::Cut | IntentKind::PopOut
-            )
-        {
+            ) {
             let b = &self.player_harnesses[slot].belief;
             let my_xy = b.actors[slot].pos_xy;
             let mut min_m = 99.0_f64;
@@ -115,18 +114,13 @@ impl SimulationEngine {
                         | crate::engine::l3_cognition::defensive_shell::ShellRole::NailHelper
                 )
             );
-            let offball_drift_urgent = !is_on_ball_def
-                && !is_zone_def
-                && b.actors[my_off_slot].active
-                && {
+            let offball_drift_urgent =
+                !is_on_ball_def && !is_zone_def && b.actors[my_off_slot].active && {
                     let mxy = b.actors[slot].pos_xy;
                     let oxy = b.actors[my_off_slot].pos_xy;
                     let txy = self.player_harnesses[slot].intent.target_xy;
-                    let (gap_thresh, drift_thresh) = if is_help_role {
-                        (4.2, 2.8)
-                    } else {
-                        (2.8, 2.4)
-                    };
+                    let (gap_thresh, drift_thresh) =
+                        if is_help_role { (4.2, 2.8) } else { (2.8, 2.4) };
                     libm::hypot(oxy[0] - mxy[0], oxy[1] - mxy[1]) > gap_thresh
                         && libm::hypot(oxy[0] - txy[0], oxy[1] - txy[1]) > drift_thresh
                 };
@@ -765,9 +759,10 @@ impl SimulationEngine {
             for (o_pos, three_slot) in off_three_attrs.iter_mut().enumerate() {
                 let r = self.state.team_states[off_idx].active_lineup_slots[o_pos];
                 if r != ROSTER_IDX_NONE {
-                    *three_slot =
-                        f32::from(self.teams[off_idx].players[usize::from(r) % 15].attributes[AttrIdx::ThreePoint])
-                            / 99.0;
+                    *three_slot = f32::from(
+                        self.teams[off_idx].players[usize::from(r) % 15].attributes
+                            [AttrIdx::ThreePoint],
+                    ) / 99.0;
                 }
             }
             let shell = classify_defensive_shell(
@@ -862,35 +857,37 @@ impl SimulationEngine {
         let planned_pnr_coverage = format!("{:?}", self.audit_defensive_coverage(def_idx));
         // 严格基于当前球员自身 WorldBelief 观测场上是否正在发生挡拆及其防守呈现，绝不偷读对手教练计划
         let handler_in_frontcourt_belief = has_handler && handler_xy[0] * off_attack_dir >= 0.0;
-        let observed_pnr_coverage = if !handler_in_frontcourt_belief || pnr_screen_angle_quality <= 0.05 {
-            "None".to_string()
-        } else {
-            let mut near_handler_defs = 0u8;
-            let mut switch_call_seen = false;
-            for d_pos in 0..5 {
-                let db = h.belief.actors[def_idx * 5 + d_pos];
-                if !db.active {
-                    continue;
-                }
-                if db.signal_cue == PublicCue::SwitchCall as u8 {
-                    switch_call_seen = true;
-                }
-                if has_handler
-                    && libm::hypot(db.pos_xy[0] - handler_xy[0], db.pos_xy[1] - handler_xy[1]) < 2.35
-                {
-                    near_handler_defs = near_handler_defs.saturating_add(1);
-                }
-            }
-            if switch_call_seen {
-                "Switch".to_string()
-            } else if near_handler_defs >= 2 {
-                "Blitz".to_string()
-            } else if paint_rim_protectors >= 1 {
-                "Drop".to_string()
+        let observed_pnr_coverage =
+            if !handler_in_frontcourt_belief || pnr_screen_angle_quality <= 0.05 {
+                "None".to_string()
             } else {
-                "Show".to_string()
-            }
-        };
+                let mut near_handler_defs = 0u8;
+                let mut switch_call_seen = false;
+                for d_pos in 0..5 {
+                    let db = h.belief.actors[def_idx * 5 + d_pos];
+                    if !db.active {
+                        continue;
+                    }
+                    if db.signal_cue == PublicCue::SwitchCall as u8 {
+                        switch_call_seen = true;
+                    }
+                    if has_handler
+                        && libm::hypot(db.pos_xy[0] - handler_xy[0], db.pos_xy[1] - handler_xy[1])
+                            < 2.35
+                    {
+                        near_handler_defs = near_handler_defs.saturating_add(1);
+                    }
+                }
+                if switch_call_seen {
+                    "Switch".to_string()
+                } else if near_handler_defs >= 2 {
+                    "Blitz".to_string()
+                } else if paint_rim_protectors >= 1 {
+                    "Drop".to_string()
+                } else {
+                    "Show".to_string()
+                }
+            };
 
         DiagnosticPerceptionStage {
             ball_holder_roster_idx,
@@ -914,7 +911,8 @@ impl SimulationEngine {
             defender_closeout_overshoot,
             observed_pnr_coverage,
             planned_pnr_coverage,
-            resolved_pnr_coverage: if !is_offense && pnr_screen_angle_quality > 0.05 && has_handler {
+            resolved_pnr_coverage: if !is_offense && pnr_screen_angle_quality > 0.05 && has_handler
+            {
                 let h_pos = handler_slot_idx % 5;
                 let h_r = self.state.team_states[off_idx].active_lineup_slots[h_pos];
                 let scr_opt = (0..5).find(|&op| {
@@ -926,12 +924,17 @@ impl SimulationEngine {
                 scr_opt.and_then(|s_pos| {
                     let s_r = self.state.team_states[off_idx].active_lineup_slots[s_pos];
                     let bm = self.state.defense_plans[def_idx].matchups();
-                    let hd_pos = (0..5).find(|&dp| usize::from(bm[dp]).min(4) == h_pos).unwrap_or(0);
-                    let sd_pos = (0..5).find(|&dp| usize::from(bm[dp]).min(4) == s_pos).unwrap_or(0);
+                    let hd_pos = (0..5).find(|&dp| usize::from(bm[dp]).min(4) == h_pos)?;
+                    let sd_pos = (0..5).find(|&dp| usize::from(bm[dp]).min(4) == s_pos)?;
                     let hd_r = self.state.team_states[def_idx].active_lineup_slots[hd_pos];
                     let sd_r = self.state.team_states[def_idx].active_lineup_slots[sd_pos];
-                    if h_r != ROSTER_IDX_NONE && s_r != ROSTER_IDX_NONE && hd_r != ROSTER_IDX_NONE && sd_r != ROSTER_IDX_NONE {
-                        let (cov, _, _) = self.resolve_live_pnr_coverage(def_idx, off_idx, h_r, s_r, hd_r, sd_r);
+                    if h_r != ROSTER_IDX_NONE
+                        && s_r != ROSTER_IDX_NONE
+                        && hd_r != ROSTER_IDX_NONE
+                        && sd_r != ROSTER_IDX_NONE
+                    {
+                        let (cov, _, _) =
+                            self.resolve_live_pnr_coverage(def_idx, off_idx, h_r, s_r, hd_r, sd_r);
                         Some(format!("{cov:?}"))
                     } else {
                         None

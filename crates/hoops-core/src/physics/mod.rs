@@ -441,9 +441,10 @@ pub fn actor_body_half_extents(
             (depth, physical.screen_half_width_m())
         }
         crate::enums::PlayerActionState::BoxOut => (depth + 0.015, physical.screen_half_width_m()),
-        crate::enums::PlayerActionState::PostBackdown => {
-            (depth + 0.02, (shoulder + 0.035).min(physical.screen_half_width_m()))
-        }
+        crate::enums::PlayerActionState::PostBackdown => (
+            depth + 0.02,
+            (shoulder + 0.035).min(physical.screen_half_width_m()),
+        ),
         crate::enums::PlayerActionState::NavScreen => (depth * 0.90, (shoulder * 0.84).max(depth)),
         crate::enums::PlayerActionState::Drive => (depth, (shoulder * 0.90).max(depth)),
         _ => (depth, shoulder),
@@ -2211,10 +2212,18 @@ mod anisotropic_body_tests {
         assert!(center.shoulder_half_width_m() > center.torso_depth_half_m() + 0.08);
         assert!(center.screen_half_width_m() > center.collision_radius_m() + 0.08);
         assert!(center.screen_half_width_m() > guard.screen_half_width_m());
-        let (f_scr, s_scr) = actor_body_half_extents(&center, PlayerActionState::SetScreen, true, 0.0);
-        let (f_nav, s_nav) = actor_body_half_extents(&guard, PlayerActionState::NavScreen, true, 4.0);
-        assert!(s_scr > f_scr + 0.15, "planted screen must be much wider laterally than front-to-back");
-        assert!(s_nav < guard.shoulder_half_width_m(), "NavScreen must tuck shoulders skinnier");
+        let (f_scr, s_scr) =
+            actor_body_half_extents(&center, PlayerActionState::SetScreen, true, 0.0);
+        let (f_nav, s_nav) =
+            actor_body_half_extents(&guard, PlayerActionState::NavScreen, true, 4.0);
+        assert!(
+            s_scr > f_scr + 0.15,
+            "planted screen must be much wider laterally than front-to-back"
+        );
+        assert!(
+            s_nav < guard.shoulder_half_width_m(),
+            "NavScreen must tuck shoulders skinnier"
+        );
         assert!(f_nav < guard.torso_depth_half_m());
     }
 
@@ -2223,7 +2232,8 @@ mod anisotropic_body_tests {
         let geometry = CourtGeometry::from_rules(&RuleSet::nba_default().court);
         let bounds = geometry.playable_bounds(0.30);
         let center = sample_center();
-        let (f_scr, s_scr) = actor_body_half_extents(&center, PlayerActionState::SetScreen, true, 0.0);
+        let (f_scr, s_scr) =
+            actor_body_half_extents(&center, PlayerActionState::SetScreen, true, 0.0);
 
         // Screener facing +X (toward defender approaching from +X): lateral normal is +Y
         let facing_def = CcdActor {
@@ -2261,7 +2271,10 @@ mod anisotropic_body_tests {
             r_lat_facing > r_lat_sideways + 0.15,
             "facing defender must present full lateral shoulder wall ({r_lat_facing} vs {r_lat_sideways})"
         );
-        assert!((r_lat_facing - r_lat_180).abs() < 1.0e-12, "must be 180-deg symmetric");
+        assert!(
+            (r_lat_facing - r_lat_180).abs() < 1.0e-12,
+            "must be 180-deg symmetric"
+        );
     }
 
     #[test]

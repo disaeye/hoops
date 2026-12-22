@@ -423,7 +423,10 @@ impl SimulationEngine {
             )?;
             self.state.ft_pending_made = u < p_make;
             let height_m = if shooter_idx != ROSTER_IDX_NONE {
-                self.teams[team_idx].players[usize::from(shooter_idx) % 15].physical.height_cm / 100.0
+                self.teams[team_idx].players[usize::from(shooter_idx) % 15]
+                    .physical
+                    .height_cm
+                    / 100.0
             } else {
                 2.00
             };

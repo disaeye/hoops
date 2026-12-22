@@ -1184,12 +1184,40 @@ mod tests {
         b.actors[8].vel_xy = [1.5, 1.8];
 
         let d3 = classify_defensive_shell(
-            &b, &geom, 8, 0, 1, rim_xy, 1.0, &matchups, &roles, &threes, b.actors[0].pos_xy,
-            true, 0, false, false, Some(ShellRole::LowMan),
+            &b,
+            &geom,
+            8,
+            0,
+            1,
+            rim_xy,
+            1.0,
+            &matchups,
+            &roles,
+            &threes,
+            b.actors[0].pos_xy,
+            true,
+            0,
+            false,
+            false,
+            Some(ShellRole::LowMan),
         );
         let d4 = classify_defensive_shell(
-            &b, &geom, 9, 0, 1, rim_xy, 1.0, &matchups, &roles, &threes, b.actors[0].pos_xy,
-            true, 0, false, false, None,
+            &b,
+            &geom,
+            9,
+            0,
+            1,
+            rim_xy,
+            1.0,
+            &matchups,
+            &roles,
+            &threes,
+            b.actors[0].pos_xy,
+            true,
+            0,
+            false,
+            false,
+            None,
         );
         assert_eq!(d3.role, ShellRole::LowMan);
         assert_ne!(

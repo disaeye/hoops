@@ -539,8 +539,20 @@ mod tests {
         assert_eq!(adv_late.situation, CourtSituation::LateClock);
 
         // Set defense tightly guarding handler & teammates -> NeutralSet
-        let set_offs = [(5.0, 0.0), (11.0, -5.5), (7.5, 4.5), (8.0, -3.5), (10.0, 2.0)];
-        let set_defs = [(6.1, 0.0), (11.1, -4.5), (8.2, 4.0), (8.8, -3.0), (10.6, 1.5)];
+        let set_offs = [
+            (5.0, 0.0),
+            (11.0, -5.5),
+            (7.5, 4.5),
+            (8.0, -3.5),
+            (10.0, 2.0),
+        ];
+        let set_defs = [
+            (6.1, 0.0),
+            (11.1, -4.5),
+            (8.2, 4.0),
+            (8.8, -3.0),
+            (10.6, 1.5),
+        ];
         for i in 0..5 {
             belief.actors[i] = make_slot(set_offs[i].0, set_offs[i].1);
             belief.actors[5 + i] = make_slot(set_defs[i].0, set_defs[i].1);

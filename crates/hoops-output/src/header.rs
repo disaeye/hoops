@@ -72,9 +72,15 @@ impl Hps1Header {
             roster_idx,
             height_cm: phys.height_cm.round().clamp(140.0, 260.0) as u16,
             weight_kg_x10: (phys.weight_kg * 10.0).round().clamp(450.0, 2200.0) as u16,
-            torso_depth_mm: (phys.torso_depth_half_m() * 1000.0).round().clamp(120.0, 450.0) as u16,
-            shoulder_half_mm: (phys.shoulder_half_width_m() * 1000.0).round().clamp(200.0, 550.0) as u16,
-            screen_half_mm: (phys.screen_half_width_m() * 1000.0).round().clamp(250.0, 650.0) as u16,
+            torso_depth_mm: (phys.torso_depth_half_m() * 1000.0)
+                .round()
+                .clamp(120.0, 450.0) as u16,
+            shoulder_half_mm: (phys.shoulder_half_width_m() * 1000.0)
+                .round()
+                .clamp(200.0, 550.0) as u16,
+            screen_half_mm: (phys.screen_half_width_m() * 1000.0)
+                .round()
+                .clamp(250.0, 650.0) as u16,
         };
         for (rank, p) in spec.home_team.players.iter().enumerate().take(15) {
             let r_idx = rank as u8;
@@ -271,7 +277,9 @@ impl CanonicalLeBytes for Hps1Header {
             let mut seen_phys = 0u32;
             for _ in 0..p_len {
                 let roster_idx = reader.read_u8()?;
-                if roster_idx >= roster_count || (roster_idx < 32 && (seen_phys & (1u32 << roster_idx)) != 0) {
+                if roster_idx >= roster_count
+                    || (roster_idx < 32 && (seen_phys & (1u32 << roster_idx)) != 0)
+                {
                     return Err(DecodeError::InvalidRosterIndex {
                         idx: roster_idx,
                         roster_count,

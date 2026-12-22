@@ -721,7 +721,10 @@ mod m22_foul_discipline_tests {
             &finisher,
             &tunables,
             &[],
-            ShotEvalInputs { c_geom: 0.55, ..base },
+            ShotEvalInputs {
+                c_geom: 0.55,
+                ..base
+            },
             88.0,
             88.0,
         );
@@ -729,7 +732,10 @@ mod m22_foul_discipline_tests {
             &finisher,
             &tunables,
             &[],
-            ShotEvalInputs { c_geom: 0.75, ..base },
+            ShotEvalInputs {
+                c_geom: 0.75,
+                ..base
+            },
             88.0,
             88.0,
         );
@@ -737,7 +743,10 @@ mod m22_foul_discipline_tests {
             &finisher,
             &tunables,
             &[],
-            ShotEvalInputs { c_geom: 0.95, ..base },
+            ShotEvalInputs {
+                c_geom: 0.95,
+                ..base
+            },
             88.0,
             88.0,
         );
@@ -750,10 +759,50 @@ mod m22_foul_discipline_tests {
             wall_95.p_make_clean
         );
         // Continuity check across c_geom = 0.30 and 0.45 thresholds
-        let below_30 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.299, ..base }, 88.0, 88.0);
-        let above_30 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.301, ..base }, 88.0, 88.0);
-        let below_45 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.449, ..base }, 88.0, 88.0);
-        let above_45 = compute_shot_probabilities(&finisher, &tunables, &[], ShotEvalInputs { c_geom: 0.451, ..base }, 88.0, 88.0);
+        let below_30 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.299,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let above_30 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.301,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let below_45 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.449,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let above_45 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.451,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
         assert!(
             (below_30.p_make_clean - above_30.p_make_clean).abs() < 0.01
                 && (below_45.p_make_clean - above_45.p_make_clean).abs() < 0.01,

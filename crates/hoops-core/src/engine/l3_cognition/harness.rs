@@ -200,10 +200,7 @@ impl BallBelief {
 
             // 1) 静态投影最近时刻 t_stat：球飞到接球人当前投影位置的时间
             let t_stat = ((dx * bvx + dy * bvy) / bspd_sq).clamp(MIN_T_S, MAX_T_S);
-            let stat_meet = [
-                self.pos_xy[0] + bvx * t_stat,
-                self.pos_xy[1] + bvy * t_stat,
-            ];
+            let stat_meet = [self.pos_xy[0] + bvx * t_stat, self.pos_xy[1] + bvy * t_stat];
             let stat_miss = libm::hypot(stat_meet[0] - ob.pos_xy[0], stat_meet[1] - ob.pos_xy[1]);
 
             // 2) 相对运动交汇时刻 t_rel（受限于 t_stat + 0.35s，绝不顺着球速无限外推跑过落点）
@@ -975,6 +972,11 @@ pub(crate) fn write_coi1_tlv(intents: &[crate::CoachIntent; 2], out: &mut Vec<u8
             | (u8::from(ci.peel_switch_enabled) << 2);
         flags.write_canonical_le(out);
     }
+    // M65.2: zone_roles + press_scheme 扩展（向后兼容历史 COI1 快照）
+    for ci in intents {
+        ci.zone_roles.write_canonical_le(out);
+        ci.press_scheme.as_u8().write_canonical_le(out);
+    }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
@@ -1054,6 +1056,14 @@ pub(crate) fn read_coi1_tlv_opt(
             ci.peel_switch_enabled = (flags & 4) != 0;
         }
     }
+    if sub.remaining() > 0 {
+        for ci in &mut intents {
+            ci.zone_roles = <[u8; 5]>::read_canonical_le(&mut sub)?;
+            ci.press_scheme = crate::engine::l4_coach::coach_intent::PressScheme::try_from_u8(
+                u8::read_canonical_le(&mut sub)?,
+            )?;
+        }
+    }
     sub.ensure_eof()?;
     Ok(Some(intents))
 }
@@ -1072,6 +1082,12 @@ pub(crate) fn write_pel1_tlv(ledgers: &[crate::PlayEfficiencyLedger; 2], out: &m
         l.last_possession_id.write_canonical_le(out);
         l.last_possession_score.write_canonical_le(out);
         l.ato_pending.write_canonical_le(out);
+    }
+    for l in ledgers {
+        l.last_adaptation_possession_id.write_canonical_le(out);
+    }
+    for l in ledgers {
+        l.press_override.as_u8().write_canonical_le(out);
     }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
@@ -1103,6 +1119,18 @@ pub(crate) fn read_pel1_tlv_opt(
         l.last_possession_id = u32::read_canonical_le(&mut sub)?;
         l.last_possession_score = u16::read_canonical_le(&mut sub)?;
         l.ato_pending = bool::read_canonical_le(&mut sub)?;
+    }
+    if sub.remaining() > 0 {
+        for l in &mut ledgers {
+            l.last_adaptation_possession_id = u32::read_canonical_le(&mut sub)?;
+        }
+    }
+    if sub.remaining() > 0 {
+        for l in &mut ledgers {
+            l.press_override = crate::engine::l4_coach::coach_intent::PressOverride::try_from_u8(
+                u8::read_canonical_le(&mut sub)?,
+            )?;
+        }
     }
     sub.ensure_eof()?;
     Ok(Some(ledgers))
@@ -1201,7 +1229,7 @@ mod tests {
         // Build legacy 90-byte COI1 payload (without trailing play_concept & slot_roles bytes)
         let mut full = Vec::new();
         write_coi1_tlv(&intents, &mut full);
-        assert_eq!(full.len(), 8 + 138);
+        assert_eq!(full.len(), 8 + 150);
         let mut legacy = Vec::with_capacity(8 + 90);
         legacy.extend_from_slice(COACH_INTENT_TAG);
         90u32.write_canonical_le(&mut legacy);
@@ -1256,10 +1284,10 @@ mod tests {
             ];
             let mut buf = Vec::new();
             write_coi1_tlv(&intents, &mut buf);
-            assert_eq!(buf.len(), 8 + 138);
+            assert_eq!(buf.len(), 8 + 150);
             let mut reader = CanonicalReader::new(&buf);
             let decoded = read_coi1_tlv_opt(&mut reader)
-                .expect("138-byte COI1 must decode")
+                .expect("150-byte COI1 must decode")
                 .expect("present COI1");
             reader.ensure_eof().expect("eof");
             assert_eq!(decoded, intents);
@@ -1294,7 +1322,10 @@ mod tests {
             reader.ensure_eof().expect("eof");
             assert_eq!(decoded[0].play_concept, crate::PlayConcept::HornsAction);
             assert_eq!(decoded[0].slot_roles, sample[0].slot_roles);
-            assert_eq!(decoded[0].def_roles, crate::CoachIntent::default().def_roles);
+            assert_eq!(
+                decoded[0].def_roles,
+                crate::CoachIntent::default().def_roles
+            );
         }
 
         // Corrupt def_roles byte to invalid tags (5 and 255) -> Err(DecodeError::InvalidEnumValue)
@@ -1344,6 +1375,8 @@ mod tests {
                 last_possession_id: 17,
                 last_possession_score: 42,
                 ato_pending: true,
+                last_adaptation_possession_id: 19,
+                press_override: crate::engine::l4_coach::coach_intent::PressOverride::ForceOff,
             },
             crate::PlayEfficiencyLedger {
                 attempts: [4, 2, 2, 1, 1, 0],
@@ -1353,6 +1386,8 @@ mod tests {
                 last_possession_id: 18,
                 last_possession_score: 39,
                 ato_pending: false,
+                last_adaptation_possession_id: u32::MAX,
+                press_override: crate::engine::l4_coach::coach_intent::PressOverride::Auto,
             },
         ];
         let mut buf = Vec::new();
@@ -1460,7 +1495,10 @@ mod tests {
         let (l_slot, l_meet) = lob_ball
             .estimate_pass_receiver_meet_point(&lob_actors, 0)
             .expect("receiver ahead of lob must match");
-        assert_eq!(l_slot, 1, "passer behind ball at cur_dist=1.4m must be excluded");
+        assert_eq!(
+            l_slot, 1,
+            "passer behind ball at cur_dist=1.4m must be excluded"
+        );
 
         // Case D: Exact 180-degree Home/Away symmetry
         let mut mir_actors = [BeliefSlot::default(); 10];

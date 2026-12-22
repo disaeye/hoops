@@ -283,8 +283,7 @@ impl SimulationEngine {
                                 );
                                 let verdict = self.adjudicate_gray_zone(&gz_ev);
                                 if has_custom_ref {
-                                    verdict
-                                        == super::referee_decision::RefereeVerdict::ShootingFoul
+                                    verdict == super::referee_decision::RefereeVerdict::ShootingFoul
                                 } else {
                                     u < p_shoot_foul
                                 }
@@ -309,8 +308,7 @@ impl SimulationEngine {
             }
 
             // 1. Illegal moving screen (`SetScreen` while still moving > SCREEN_PLANTED_MAX_SPEED_M_S)
-            let screen_max_spd =
-                crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S;
+            let screen_max_spd = crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S;
             if op.action_state == PlayerActionState::SetScreen
                 && (o_spd > screen_max_spd || self.moving_screen_attempt[off_s])
             {
@@ -322,9 +320,7 @@ impl SimulationEngine {
                 // 规则约束（NBA Rule 12B §III）：掩护人移动超合法静立阈值发生身体碰撞须按超速与撞击强度吹罚移动掩护
                 let excess_spd = (o_spd - screen_max_spd).max(0.0);
                 let impact_spd = libm::hypot(op.vx_m_s - dp.vx_m_s, op.vy_m_s - dp.vy_m_s);
-                let speed_factor = (0.03
-                    + excess_spd * 0.22
-                    + (impact_spd - 1.2).max(0.0) * 0.06)
+                let speed_factor = (0.03 + excess_spd * 0.22 + (impact_spd - 1.2).max(0.0) * 0.06)
                     .clamp(0.03, 0.72);
                 let skill_scale = (1.28 - scr_attr / 99.0 * 0.45).clamp(0.75, 1.25);
                 let p_ill = (speed_factor * skill_scale).clamp(0.025, 0.78);
@@ -703,8 +699,8 @@ impl SimulationEngine {
                     let dx = dp.x_m - op.x_m;
                     let dy = dp.y_m - op.y_m;
                     let d_len = libm::hypot(dx, dy).max(0.05);
-                    let closing_v = ((op.vx_m_s - dp.vx_m_s) * dx + (op.vy_m_s - dp.vy_m_s) * dy)
-                        / d_len;
+                    let closing_v =
+                        ((op.vx_m_s - dp.vx_m_s) * dx + (op.vy_m_s - dp.vy_m_s) * dy) / d_len;
                     if has_lgp && o_spd > 3.2 && closing_v > 2.0 {
                         let u = sample_u53_checked(
                             self.philox_key,

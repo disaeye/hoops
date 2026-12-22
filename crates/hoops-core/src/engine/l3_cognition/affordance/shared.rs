@@ -456,7 +456,10 @@ pub(super) fn eval_belief_shot_epv(
         let md = libm::hypot(mdx, mdy);
         let close_step = (def_spd * dt_react_close).min((md - 0.42).max(0.0));
         let (pred_x, pred_y) = if md > 1.0e-4 && close_step > 0.0 {
-            (mom_x + (mdx / md) * close_step, mom_y + (mdy / md) * close_step)
+            (
+                mom_x + (mdx / md) * close_step,
+                mom_y + (mdy / md) * close_step,
+            )
         } else {
             (mom_x, mom_y)
         };
@@ -495,9 +498,9 @@ pub(super) fn eval_belief_shot_epv(
             && horizon >= 0.25
         {
             let dt_air = (horizon - 0.20).clamp(0.0, 0.22);
-            let vz0 = crate::engine::l2_rules::shot_execution::defender_contest_takeoff(
-                f64::from(d_snap.attributes[AttrIdx::Vertical]),
-            );
+            let vz0 = crate::engine::l2_rules::shot_execution::defender_contest_takeoff(f64::from(
+                d_snap.attributes[AttrIdx::Vertical],
+            ));
             (vz0 * dt_air - 0.5 * crate::model::GRAVITY_M_S2 * dt_air * dt_air).clamp(0.0, 0.35)
         } else {
             0.0
@@ -589,11 +592,12 @@ pub(super) fn eval_belief_shot_epv(
         primary_def_blk,
     );
     let pts = if is_three { 3.0 } else { 2.0 };
-    let ft_pct =
-        (0.55 + f64::from(shooter_snap.attributes[AttrIdx::FreeThrow]) / 99.0 * 0.38).clamp(0.55, 0.93);
+    let ft_pct = (0.55 + f64::from(shooter_snap.attributes[AttrIdx::FreeThrow]) / 99.0 * 0.38)
+        .clamp(0.55, 0.93);
     // L2 飞行阶段封盖折扣（严格调用 L2 shot_flight SSOT，覆盖 <= 5.5m 两分手轨扫掠窗口）
-    let p_flight_blk =
-        crate::engine::l2_rules::shot_flight::estimate_flight_block_prob(dist_rim, is_three, c_geom);
+    let p_flight_blk = crate::engine::l2_rules::shot_flight::estimate_flight_block_prob(
+        dist_rim, is_three, c_geom,
+    );
     let epv_pts = (1.0 - p_flight_blk)
         * (probs.p_clean_make * pts
             + probs.p_and1 * (pts + ft_pct)

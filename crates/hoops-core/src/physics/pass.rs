@@ -71,23 +71,28 @@ pub fn dynamic_duration_s(
 ) -> f64 {
     let dist = libm::hypot(target[0] - start[0], target[1] - start[1]);
     match kind {
-        HANDOFF => (dist / dynamic_pass_speed_mps(HANDOFF, dist, pass_skill, lane_risk, urgency, speed_min_max))
-            .clamp(0.15, 0.30),
+        HANDOFF => (dist
+            / dynamic_pass_speed_mps(HANDOFF, dist, pass_skill, lane_risk, urgency, speed_min_max))
+        .clamp(0.15, 0.30),
         LOB => {
             let base = f64::from(lob_flight_ticks(start, target)) * 0.1;
-            let skill_scale = 1.06 - 0.12 * pass_skill.clamp(0.0, 1.0) - 0.04 * urgency.clamp(0.0, 1.0);
+            let skill_scale =
+                1.06 - 0.12 * pass_skill.clamp(0.0, 1.0) - 0.04 * urgency.clamp(0.0, 1.0);
             (base * skill_scale).clamp(0.7, 2.0)
         }
         BOUNCE => {
-            let v = dynamic_pass_speed_mps(BOUNCE, dist, pass_skill, lane_risk, urgency, speed_min_max);
+            let v =
+                dynamic_pass_speed_mps(BOUNCE, dist, pass_skill, lane_risk, urgency, speed_min_max);
             (dist / v).clamp(0.25, 1.5)
         }
         OUTLET => {
-            let v = dynamic_pass_speed_mps(OUTLET, dist, pass_skill, lane_risk, urgency, speed_min_max);
+            let v =
+                dynamic_pass_speed_mps(OUTLET, dist, pass_skill, lane_risk, urgency, speed_min_max);
             (dist / v).clamp(0.35, 2.2)
         }
         _ => {
-            let v = dynamic_pass_speed_mps(CHEST, dist, pass_skill, lane_risk, urgency, speed_min_max);
+            let v =
+                dynamic_pass_speed_mps(CHEST, dist, pass_skill, lane_risk, urgency, speed_min_max);
             (dist / v).clamp(0.20, 1.8)
         }
     }
@@ -568,13 +573,41 @@ mod tests {
         let chest_same = dynamic_pass_speed_mps(CHEST, 9.0, 0.80, 0.2, 0.2, bounds);
         let lob = dynamic_pass_speed_mps(LOB, 9.0, 0.80, 0.2, 0.2, bounds);
         assert!(short_slow < long_urgent, "long urgent outlet ({long_urgent}) must be faster than short chest pass ({short_slow})");
-        assert!(handoff < short_slow, "handoff ({handoff}) must be slower than chest pass ({short_slow})");
-        assert!(lob < chest_same, "lob ({lob}) must be slower than chest pass ({chest_same}) at identical inputs");
-        assert!(long_urgent <= bounds[1] + 1.0e-6, "speed must respect upper bound");
+        assert!(
+            handoff < short_slow,
+            "handoff ({handoff}) must be slower than chest pass ({short_slow})"
+        );
+        assert!(
+            lob < chest_same,
+            "lob ({lob}) must be slower than chest pass ({chest_same}) at identical inputs"
+        );
+        assert!(
+            long_urgent <= bounds[1] + 1.0e-6,
+            "speed must respect upper bound"
+        );
 
-        let d_short = dynamic_duration_s(CHEST, [0.0, 0.0, 1.4], [3.0, 0.0, 1.4], 0.65, 0.0, 0.0, bounds);
-        let d_long = dynamic_duration_s(OUTLET, [0.0, 0.0, 1.4], [16.0, 0.0, 1.4], 0.90, 0.2, 0.8, bounds);
-        assert!(d_short < d_long, "longer pass must take more flight time ({d_short} vs {d_long})");
+        let d_short = dynamic_duration_s(
+            CHEST,
+            [0.0, 0.0, 1.4],
+            [3.0, 0.0, 1.4],
+            0.65,
+            0.0,
+            0.0,
+            bounds,
+        );
+        let d_long = dynamic_duration_s(
+            OUTLET,
+            [0.0, 0.0, 1.4],
+            [16.0, 0.0, 1.4],
+            0.90,
+            0.2,
+            0.8,
+            bounds,
+        );
+        assert!(
+            d_short < d_long,
+            "longer pass must take more flight time ({d_short} vs {d_long})"
+        );
     }
     #[test]
     fn long_pass_catch_loss_scales_with_distance_accuracy_hands_speed_and_lob() {

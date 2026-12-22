@@ -170,7 +170,8 @@ impl SimulationEngine {
                     .physical
                     .collision_radius_m();
             // 投篮人明显主动跳向防守人时属进攻方责任，不判侵犯
-            let sep_d = libm::hypot(defender.x_m - shooter.x_m, defender.y_m - shooter.y_m).max(0.05);
+            let sep_d =
+                libm::hypot(defender.x_m - shooter.x_m, defender.y_m - shooter.y_m).max(0.05);
             let toward = ((defender.x_m - shooter.x_m) * shooter.vx_m_s
                 + (defender.y_m - shooter.y_m) * shooter.vy_m_s)
                 / sep_d;
@@ -393,10 +394,7 @@ impl SimulationEngine {
             } else {
                 min_def_d < 1.20 && c_geom > 0.30
             };
-            if foul_contact_possible
-                && p_foul > 0.001
-                && windup_deferred_foul.is_none()
-            {
+            if foul_contact_possible && p_foul > 0.001 && windup_deferred_foul.is_none() {
                 let u_foul = sample_u53_checked(
                     self.philox_key,
                     self.state.possession_id,
@@ -683,7 +681,10 @@ impl SimulationEngine {
             self.state.players[owner_r as usize].action_timer_ds = 5;
             if self.state.players[owner_r as usize].z_m <= 0.01 {
                 self.state.players[owner_r as usize].vz_m_s =
-                    crate::engine::shot_forms::shot_takeoff(&self.teams[off_idx].players[rank], form);
+                    crate::engine::shot_forms::shot_takeoff(
+                        &self.teams[off_idx].players[rank],
+                        form,
+                    );
             }
             let def_under_rim_cylinder = nearest_def_r != ROSTER_IDX_NONE && {
                 let dp = &self.state.players[nearest_def_r as usize];
@@ -708,6 +709,7 @@ impl SimulationEngine {
                     || self.state.screen_ready_ticks[off_idx] >= 1)
             {
                 let cov = self.audit_defensive_coverage(def_idx);
+                let pre_sw = self.consume_pre_switch_triggered(def_idx);
                 self.pending_audit.pnr_events.push(PnrAuditEvent {
                     tick: self.state.sim_tick,
                     possession_id: self.state.possession_id,
@@ -719,8 +721,7 @@ impl SimulationEngine {
                     extra_pass_to_corner: false,
                     open_corner_3_attempt: is_three && c_geom < 0.25 && oy.abs() > 5.5,
                     handler_tov: false,
-                    pre_switch_triggered: (0..5)
-                        .any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
+                    pre_switch_triggered: pre_sw,
                     big_forced_iso: false,
                 });
             }
@@ -1172,8 +1173,8 @@ impl SimulationEngine {
             is_live_steal: 1,
         });
         self.state.possession_side = Some(def_side);
-        self.reset_possession_epoch();
         self.record_defense_possession_outcome(def_idx, off_idx, 0);
+        self.reset_possession_epoch();
         let sc = compute_shot_clock_reset(
             ShotClockScenario::LiveStealOrDefRebound,
             self.state.shot_clock_ds,

@@ -188,6 +188,10 @@ pub struct PlayEfficiencyLedger {
     pub last_possession_id: u32,
     pub last_possession_score: u16,
     pub ato_pending: bool,
+    /// M65.1: 防守自适应回合幂等门，确保同一 `possession_id` 严格只计账一次。
+    pub last_adaptation_possession_id: u32,
+    /// M65.2: 手动紧逼覆盖模式（Auto / ForceOn / ForceOff）。
+    pub press_override: PressOverride,
 }
 
 impl Default for PlayEfficiencyLedger {
@@ -200,6 +204,8 @@ impl Default for PlayEfficiencyLedger {
             last_possession_id: u32::MAX,
             last_possession_score: 0,
             ato_pending: false,
+            last_adaptation_possession_id: u32::MAX,
+            press_override: PressOverride::Auto,
         }
     }
 }
@@ -320,6 +326,66 @@ impl BallPressureZone {
     }
 }
 
+/// M65.2: 全场紧逼具体阵型结构（人盯人全场 / 2-2-1 区域紧逼 / 1-2-1-1 钻石紧逼）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PressScheme {
+    #[default]
+    FullCourtMan = 0,
+    Zone221 = 1,
+    Diamond1211 = 2,
+}
+
+impl PressScheme {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::FullCourtMan),
+            1 => Ok(Self::Zone221),
+            2 => Ok(Self::Diamond1211),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "PressScheme",
+                value: v as u32,
+            }),
+        }
+    }
+}
+
+/// M65.2: 教练手动紧逼覆盖优先级（Auto 允许末节自动触发，ForceOff 强制关闭不被末节覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PressOverride {
+    #[default]
+    Auto = 0,
+    ForceOn = 1,
+    ForceOff = 2,
+}
+
+impl PressOverride {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::Auto),
+            1 => Ok(Self::ForceOn),
+            2 => Ok(Self::ForceOff),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "PressOverride",
+                value: v as u32,
+            }),
+        }
+    }
+}
+
 /// 将历史 `base_scheme`（0=Drop/Base, 1=Switch-All, 2=Blitz-Heavy, 3=Zone）映射为正交 `(防守结构, 默认挡拆覆盖)`。
 #[inline]
 pub const fn decode_legacy_base_scheme(
@@ -388,6 +454,10 @@ pub struct CoachIntent {
     pub scram_switch_enabled: bool,
     /// 是否启用底线突破剥离换防（Peel-Switch）
     pub peel_switch_enabled: bool,
+    /// M65.2: 基于当前在场阵容身高/护框/外防动态绑定的 5 人联防职责（0/1=上线双卫, 2/3=底线两翼, 4=中路护框轴心）
+    pub zone_roles: [u8; 5],
+    /// M65.2: 全场紧逼具体阵型结构（FullCourtMan / Zone221 / Diamond1211）
+    pub press_scheme: PressScheme,
 }
 
 impl Default for CoachIntent {
@@ -428,6 +498,8 @@ impl Default for CoachIntent {
             pre_switch_trigger_radius_m: 2.2,
             scram_switch_enabled: false,
             peel_switch_enabled: false,
+            zone_roles: [0, 1, 2, 3, 4],
+            press_scheme: PressScheme::FullCourtMan,
         }
     }
 }
@@ -455,6 +527,71 @@ impl SimulationEngine {
                 .get(usize::from(idx))
                 .is_some_and(|b| b.badge_id == needle)
         })
+    }
+
+    /// M65.2: 基于当前在场阵容真实身高、内线护框与外线机动性动态绑定 5 人联防职责（0-alloc、与 roster rank / slot 顺序解耦）。
+    /// 返回值 `roles[pos_idx]`：4=中路护框轴心，0/1=上线双卫（外防/机动最优两人），2/3=底线两翼。
+    pub fn assign_zone_roles(&self, team_idx: usize) -> [u8; 5] {
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        let mut roles = [0u8; 5];
+        let mut taken = [false; 5];
+
+        // 1. 选出中路护框轴心（zone role = 4）：身高 + 内防 + 盖帽综合最高
+        let mut anchor_pos = 4usize;
+        let mut best_anchor = f64::NEG_INFINITY;
+        for (pos, &r) in lineup.iter().enumerate().rev() {
+            if r == ROSTER_IDX_NONE {
+                continue;
+            }
+            let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+            let score = snap.physical.height_cm * 1.6
+                + f64::from(snap.attributes[AttrIdx::InteriorDefense]) * 1.1
+                + f64::from(snap.attributes[AttrIdx::Block]) * 0.9;
+            if score > best_anchor {
+                best_anchor = score;
+                anchor_pos = pos;
+            }
+        }
+        roles[anchor_pos] = 4;
+        taken[anchor_pos] = true;
+
+        // 2. 在剩余 4 人中选出上线双卫（zone role = 0, 1）：外防 + 横移 + 速度最高且身高较矮的两人
+        for target_role in [0u8, 1u8] {
+            let mut best_pos = None;
+            let mut best_perim = f64::NEG_INFINITY;
+            for (pos, &r) in lineup.iter().enumerate() {
+                if taken[pos] {
+                    continue;
+                }
+                let score = if r == ROSTER_IDX_NONE {
+                    -1000.0 - pos as f64
+                } else {
+                    let snap = &self.teams[team_idx].players[usize::from(r) % 15];
+                    f64::from(snap.attributes[AttrIdx::PerimeterDefense]) * 1.2
+                        + f64::from(snap.attributes[AttrIdx::LateralAgility]) * 1.0
+                        + f64::from(snap.attributes[AttrIdx::TopSpeed]) * 0.8
+                        - snap.physical.height_cm * 0.35
+                };
+                if score > best_perim {
+                    best_perim = score;
+                    best_pos = Some(pos);
+                }
+            }
+            if let Some(p) = best_pos {
+                roles[p] = target_role;
+                taken[p] = true;
+            }
+        }
+
+        // 3. 剩余 2 人分配为底线两翼（zone role = 2, 3）
+        let mut next_wing = 2u8;
+        for pos in 0..5 {
+            if !taken[pos] {
+                roles[pos] = next_wing.min(3);
+                next_wing = next_wing.saturating_add(1);
+            }
+        }
+        roles
     }
 
     /// 赛前/阵容级 5 人防守角色分配（0-alloc、Home/Away 对称、仅读公开球探属性与己方对位）。
@@ -507,7 +644,10 @@ impl SimulationEngine {
             let o_pos = usize::from(matchups[s]).min(4);
             let o_r = opp_lineup[o_pos];
             let opp_three = if o_r != ROSTER_IDX_NONE {
-                f32::from(self.teams[opp_idx].players[usize::from(o_r) % 15].attributes[AttrIdx::ThreePoint])
+                f32::from(
+                    self.teams[opp_idx].players[usize::from(o_r) % 15].attributes
+                        [AttrIdx::ThreePoint],
+                )
             } else {
                 0.0
             };
@@ -560,7 +700,10 @@ impl SimulationEngine {
             let o_pos = usize::from(matchups[s]).min(4);
             let o_r = opp_lineup[o_pos];
             let opp_three = if o_r != ROSTER_IDX_NONE {
-                f32::from(self.teams[opp_idx].players[usize::from(o_r) % 15].attributes[AttrIdx::ThreePoint])
+                f32::from(
+                    self.teams[opp_idx].players[usize::from(o_r) % 15].attributes
+                        [AttrIdx::ThreePoint],
+                )
             } else {
                 75.0
             };
@@ -1224,17 +1367,16 @@ impl SimulationEngine {
                 PnrCoverageKind::Ice => (0.58_f32, 0.18_f32, 0.24_f32),
                 PnrCoverageKind::Drop => (0.72_f32, 0.18_f32, 0.10_f32),
             };
-        let (rim_protect_priority, perimeter_pressure, help_aggressiveness) = if let Some(gp) =
-            gameplan
-        {
-            let shrink = (f64::from(gp.help_shrink_level) / 100.0).clamp(0.0, 1.0);
-            let help = (0.35 + shrink * 0.50).clamp(0.25, 0.90) as f32;
-            let rim = (0.45 + shrink * 0.42).clamp(0.25, 0.92) as f32;
-            let press = (0.76 - shrink * 0.36).clamp(0.25, 0.92) as f32;
-            (rim, press, help)
-        } else {
-            (0.60, 0.55, 0.55)
-        };
+        let (rim_protect_priority, perimeter_pressure, help_aggressiveness) =
+            if let Some(gp) = gameplan {
+                let shrink = (f64::from(gp.help_shrink_level) / 100.0).clamp(0.0, 1.0);
+                let help = (0.35 + shrink * 0.50).clamp(0.25, 0.90) as f32;
+                let rim = (0.45 + shrink * 0.42).clamp(0.25, 0.92) as f32;
+                let press = (0.76 - shrink * 0.36).clamp(0.25, 0.92) as f32;
+                (rim, press, help)
+            } else {
+                (0.60, 0.55, 0.55)
+            };
         let opp_idx = 1 - team_idx;
         let my_score = i32::from(self.state.team_states[team_idx].score_on_court);
         let opp_score = i32::from(self.state.team_states[opp_idx].score_on_court);
@@ -1248,13 +1390,28 @@ impl SimulationEngine {
             && self.state.quarter >= 4
             && self.state.game_clock_ds <= 3000
             && (3..=12).contains(&trailing_pts);
-        let ball_pressure_zone = if self.state.full_court_press[team_idx] || clutch_fcp_trigger {
-            BallPressureZone::FullCourtPress
-        } else if three_quarter_press_trigger {
-            BallPressureZone::ThreeQuarter
-        } else {
-            BallPressureZone::HalfCourt
+        let press_override = self.play_ledgers[team_idx].press_override;
+        let ball_pressure_zone = match press_override {
+            PressOverride::ForceOff => BallPressureZone::HalfCourt,
+            PressOverride::ForceOn => BallPressureZone::FullCourtPress,
+            PressOverride::Auto => {
+                if self.state.full_court_press[team_idx] || clutch_fcp_trigger {
+                    BallPressureZone::FullCourtPress
+                } else if three_quarter_press_trigger {
+                    BallPressureZone::ThreeQuarter
+                } else {
+                    BallPressureZone::HalfCourt
+                }
+            }
         };
+        let press_scheme = if base_shell.is_zone() {
+            PressScheme::Zone221
+        } else if pnr_blitz_bias >= 0.60 {
+            PressScheme::Diamond1211
+        } else {
+            PressScheme::FullCourtMan
+        };
+        let zone_roles = self.assign_zone_roles(team_idx);
 
         let is_clutch = self.state.quarter >= 4 && self.state.game_clock_ds <= 1800;
         let star_usage_bias = if is_clutch { 0.72 } else { 0.50 };
@@ -1290,6 +1447,8 @@ impl SimulationEngine {
             pre_switch_trigger_radius_m,
             scram_switch_enabled,
             peel_switch_enabled,
+            zone_roles,
+            press_scheme,
         }
     }
 
@@ -1559,6 +1718,15 @@ impl SimulationEngine {
         if gp.adaptation_triggers.is_empty() {
             return;
         }
+        // M65.1: 按 possession_id 严格幂等去重，避免同一防守回合内盖帽/犯规/篮板/出界多次重复计账
+        let poss_id = self.state.possession_id;
+        if poss_id != u32::MAX
+            && self.play_ledgers[def_idx].last_adaptation_possession_id == poss_id
+        {
+            return;
+        }
+        self.play_ledgers[def_idx].last_adaptation_possession_id = poss_id;
+
         let mut adaptive = self.state.defense_plans[def_idx].adaptive_coverage();
         // 初始未演化状态且当前 active_coverage 不匹配任何 trigger.watch_coverage 时，按己方 gameplan
         // 基础掩护覆盖初始化，避免 switch_all/blitz_heavy 因默认 Drop 失灵，同时不覆盖 cooldown=0 的回退态。
@@ -1616,6 +1784,20 @@ impl SimulationEngine {
         if adaptive.escalated != prev_escalated || adaptive.active_coverage != prev_coverage {
             self.coach_intents[def_idx] = self.compute_own_coach_intent(def_idx);
         }
+    }
+
+    /// M65.1: 事件级消费 `pre_switch_committed`，写入当次 `PnrAuditEvent` 后立即清零，
+    /// 避免同一回合早期的预换防污染后续无关挡拆的审计记录。
+    pub(in crate::engine) fn consume_pre_switch_triggered(&mut self, def_idx: usize) -> bool {
+        let mut triggered = false;
+        let base = def_idx * 5;
+        for p in 0..5 {
+            if self.player_harnesses[base + p].pre_switch_committed {
+                triggered = true;
+                self.player_harnesses[base + p].pre_switch_committed = false;
+            }
+        }
+        triggered
     }
 
     pub(in crate::engine) fn inbound_spot_targets(
@@ -2124,8 +2306,9 @@ mod m60_coach_intent_tests {
         engine.refresh_coach_intents();
         assert_eq!(engine.audit_defensive_coverage(1), PnrCoverageKind::Switch);
 
-        // 连续失 3 分触发贝叶斯收缩升级：Switch -> Blitz
-        for _ in 0..20 {
+        // 连续失 3 分触发贝叶斯收缩升级：Switch -> Blitz（每个模拟回合递增 possession_id）
+        for i in 1u32..=20 {
+            engine.state.possession_id = i;
             engine.record_defense_possession_outcome(1, 0, 3);
             if engine.state.defense_plans[1].adaptive_coverage().escalated {
                 break;
@@ -2144,7 +2327,8 @@ mod m60_coach_intent_tests {
         );
 
         // 冷却后连续 0 分守住触发冷静回退：Blitz -> Switch
-        for _ in 0..30 {
+        for i in 101u32..=130 {
+            engine.state.possession_id = i;
             engine.record_defense_possession_outcome(1, 0, 0);
             if !engine.state.defense_plans[1].adaptive_coverage().escalated {
                 break;
@@ -2191,7 +2375,8 @@ mod m60_coach_intent_tests {
             DefensiveShellStructure::Zone23
         );
 
-        for _ in 0..20 {
+        for i in 1u32..=20 {
+            engine.state.possession_id = i;
             engine.record_defense_possession_outcome(1, 0, 3);
             if engine.state.defense_plans[1].adaptive_coverage().escalated {
                 break;
@@ -2206,7 +2391,8 @@ mod m60_coach_intent_tests {
         );
 
         // 连续 0 分守住触发回退后，必须自动恢复 Zone23 联防外壳与 Drop 覆盖
-        for _ in 0..30 {
+        for i in 101u32..=130 {
+            engine.state.possession_id = i;
             engine.record_defense_possession_outcome(1, 0, 0);
             if !engine.state.defense_plans[1].adaptive_coverage().escalated {
                 break;
@@ -2249,5 +2435,134 @@ mod m60_coach_intent_tests {
             engine.coach_intents[1].ball_pressure_zone,
             BallPressureZone::HalfCourt
         );
+    }
+
+    #[test]
+    fn test_m65_1_adaptive_outcome_is_idempotent_per_possession_id() {
+        use crate::enums::PnrCoverageKind;
+        use hoops_spec::CompiledAdaptationTrigger;
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        let gp_id = engine.state.defense_plans[1].gameplan_id();
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            gp.base_scheme = 0;
+            gp.adaptation_triggers = vec![CompiledAdaptationTrigger {
+                watch_coverage: PnrCoverageKind::Drop,
+                min_possessions: 5,
+                prior_weight: 4.0,
+                prior_ppp: 1.05,
+                escalate_ppp_threshold: 1.18,
+                deescalate_ppp_threshold: 0.96,
+                revert_if_escalated_ppp_exceeds: 1.28,
+                revert_min_possessions: 5,
+                deescalate_min_possessions: 5,
+                threat_absent_three_point_lt: 65,
+                cooldown_possessions: 3,
+                escalate_to_coverage: PnrCoverageKind::HighShowAndRecover,
+            }];
+        }
+        engine.state.defense_plans[1]
+            .set_adaptive_coverage(crate::AdaptiveCoverageState::default());
+        engine.refresh_coach_intents();
+
+        // 同一 possession_id 下连续触发 5 次事件（如盖帽/犯规/出界/篮板等），必须严格只计账 1 次
+        engine.state.possession_id = 77;
+        for _ in 0..5 {
+            engine.record_defense_possession_outcome(1, 0, 3);
+        }
+        let st = engine.state.defense_plans[1].adaptive_coverage();
+        assert_eq!(st.n_possessions, 1);
+        assert_eq!(st.observed_points, 3);
+
+        // 切换到新 possession_id 78 后才允许再次计账
+        engine.state.possession_id = 78;
+        engine.record_defense_possession_outcome(1, 0, 0);
+        let st2 = engine.state.defense_plans[1].adaptive_coverage();
+        assert_eq!(st2.n_possessions, 2);
+        assert_eq!(st2.observed_points, 3);
+    }
+
+    #[test]
+    fn test_m65_1_pre_switch_committed_is_consumed_once_per_event() {
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        engine.player_harnesses[6].pre_switch_committed = true;
+        engine.player_harnesses[8].pre_switch_committed = true;
+        assert!(engine.consume_pre_switch_triggered(1));
+        assert!(
+            !engine.consume_pre_switch_triggered(1),
+            "second PnR in same possession must not inherit consumed pre_switch_committed"
+        );
+    }
+
+    #[test]
+    fn test_m65_2_zone_roles_follow_roster_height_and_perim_not_slot_order() {
+        use crate::config_ir::AttrIdx;
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        // 把一个 215cm 高大护框中锋放进 slot 0，把 185cm 敏捷外防后卫放进 slot 4
+        let r0 = usize::from(engine.state.team_states[1].active_lineup_slots[0]) % 15;
+        let r4 = usize::from(engine.state.team_states[1].active_lineup_slots[4]) % 15;
+        engine.teams[1].players[r0].physical.height_cm = 215.0;
+        engine.teams[1].players[r0].attributes[AttrIdx::InteriorDefense] = 95;
+        engine.teams[1].players[r0].attributes[AttrIdx::Block] = 94;
+        engine.teams[1].players[r0].attributes[AttrIdx::PerimeterDefense] = 55;
+        engine.teams[1].players[r4].physical.height_cm = 185.0;
+        engine.teams[1].players[r4].attributes[AttrIdx::InteriorDefense] = 45;
+        engine.teams[1].players[r4].attributes[AttrIdx::Block] = 40;
+        engine.teams[1].players[r4].attributes[AttrIdx::PerimeterDefense] = 95;
+        engine.teams[1].players[r4].attributes[AttrIdx::LateralAgility] = 95;
+        engine.teams[1].players[r4].attributes[AttrIdx::TopSpeed] = 94;
+
+        engine.refresh_coach_intents();
+        let zr = engine.coach_intents[1].zone_roles;
+        assert_eq!(
+            zr[0], 4,
+            "tall rim-protector in slot 0 must receive Middle anchor zone role 4, got {zr:?}"
+        );
+        assert!(
+            zr[4] <= 1,
+            "fast perimeter guard in slot 4 must receive Top guard zone role 0/1, got {zr:?}"
+        );
+    }
+
+    #[test]
+    fn test_m65_2_press_override_force_off_beats_clutch_fcp_and_roundtrips_pel1() {
+        use crate::engine::l4_coach::coach_intent::{BallPressureZone, PressOverride};
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        engine.teams[1].tactics.full_court_press_clutch = true;
+        engine.state.quarter = 4;
+        engine.state.game_clock_ds = 1200; // 2:00 left in Q4
+        engine.state.team_states[0].score_on_court = 100;
+        engine.state.team_states[1].score_on_court = 92; // trailing by 8
+        engine.play_ledgers[1].press_override = PressOverride::Auto;
+        engine.refresh_coach_intents();
+        assert_eq!(
+            engine.coach_intents[1].ball_pressure_zone,
+            BallPressureZone::FullCourtPress
+        );
+
+        // 教练显式关闭紧逼（ForceOff）后，不得被末节 clutch_fcp_trigger 覆盖
+        engine.play_ledgers[1].press_override = PressOverride::ForceOff;
+        engine.refresh_coach_intents();
+        assert_eq!(
+            engine.coach_intents[1].ball_pressure_zone,
+            BallPressureZone::HalfCourt
+        );
+
+        // PEL1 + COI1 TLV 完整往返保留 press_override / last_adaptation_possession_id / zone_roles / press_scheme
+        engine.play_ledgers[1].last_adaptation_possession_id = 42;
+        let mut pel_buf = Vec::new();
+        crate::engine::l3_cognition::harness::write_pel1_tlv(&engine.play_ledgers, &mut pel_buf);
+        let mut r = crate::canonical_le_bytes::CanonicalReader::new(&pel_buf);
+        let dec_pel = crate::engine::l3_cognition::harness::read_pel1_tlv_opt(&mut r)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_pel, engine.play_ledgers);
+
+        let mut coi_buf = Vec::new();
+        crate::engine::l3_cognition::harness::write_coi1_tlv(&engine.coach_intents, &mut coi_buf);
+        let mut r2 = crate::canonical_le_bytes::CanonicalReader::new(&coi_buf);
+        let dec_coi = crate::engine::l3_cognition::harness::read_coi1_tlv_opt(&mut r2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_coi, engine.coach_intents);
     }
 }

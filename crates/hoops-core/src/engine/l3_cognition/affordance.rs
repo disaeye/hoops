@@ -99,7 +99,8 @@ impl SimulationEngine {
         off_idx: usize,
         def_idx: usize,
     ) -> AffordanceSet {
-        self.extract_affordances_with_shell(slot, off_idx, def_idx).0
+        self.extract_affordances_with_shell(slot, off_idx, def_idx)
+            .0
     }
 
     /// 提取机会并返回防守端本次分类得到的 `ShellRole`（避免 `policy.rs` 重复分类与提前覆写 `prev_shell_role`）。

@@ -445,8 +445,7 @@ impl SimulationEngine {
             0.0
         } else {
             let one_tick = a_brake * 0.1;
-            let arrival_spd =
-                libm::sqrt(one_tick * one_tick + 2.0 * a_brake * dist_eff) - one_tick;
+            let arrival_spd = libm::sqrt(one_tick * one_tick + 2.0 * a_brake * dist_eff) - one_tick;
             cap_spd.min(arrival_spd)
         };
         let (dir_x, dir_y) = if dist > 1.0e-6 {
@@ -660,8 +659,12 @@ impl SimulationEngine {
     ) {
         let home_slots = self.state.team_states[0].active_lineup_slots;
         let away_slots = self.state.team_states[1].active_lineup_slots;
-        let rim_home = self.geom.rim_xy(crate::rules::attack_direction(self.state.quarter, 0));
-        let rim_away = self.geom.rim_xy(crate::rules::attack_direction(self.state.quarter, 1));
+        let rim_home = self
+            .geom
+            .rim_xy(crate::rules::attack_direction(self.state.quarter, 0));
+        let rim_away = self
+            .geom
+            .rim_xy(crate::rules::attack_direction(self.state.quarter, 1));
         let mut riding = [false; 30];
         let mut orig_hip_ride = [0_u8; 30];
         for (dst, p) in orig_hip_ride.iter_mut().zip(self.state.players.iter()) {
@@ -729,9 +732,8 @@ impl SimulationEngine {
                     continue;
                 }
                 let in_sustained_envelope = dist <= base_contact_thresh;
-                let overlap_factor = ((base_contact_thresh - dist)
-                    / SUSTAINED_CONTACT_MARGIN_M)
-                    .clamp(0.15, 1.0);
+                let overlap_factor =
+                    ((base_contact_thresh - dist) / SUSTAINED_CONTACT_MARGIN_M).clamp(0.15, 1.0);
                 let str_diff = (f64::from(snap_a.attributes[AttrIdx::Strength])
                     - f64::from(snap_b.attributes[AttrIdx::Strength]))
                     / 99.0;
@@ -839,8 +841,10 @@ impl SimulationEngine {
                         add_dv[runner].0 += new_vx - rvx;
                         add_dv[runner].1 += new_vy - rvy;
                         damp_scale[screen] = damp_scale[screen].min(0.45 - 0.25 * setting);
-                        self.state.slot_contact_timer_ds[sa] = self.state.slot_contact_timer_ds[sa].max(4);
-                        self.state.slot_contact_timer_ds[sb] = self.state.slot_contact_timer_ds[sb].max(4);
+                        self.state.slot_contact_timer_ds[sa] =
+                            self.state.slot_contact_timer_ds[sa].max(4);
+                        self.state.slot_contact_timer_ds[sb] =
+                            self.state.slot_contact_timer_ds[sb].max(4);
                         tangential_friction_applied = true;
                     };
                 if a_hits_screen {
@@ -898,7 +902,8 @@ impl SimulationEngine {
                         let def_spd_sq =
                             orig_v[d_ia].0 * orig_v[d_ia].0 + orig_v[d_ia].1 * orig_v[d_ia].1;
                         let def_lat_spd = libm::fabs(orig_v[d_ia].0 * tx + orig_v[d_ia].1 * ty);
-                        let def_spd_brace = 1.0 - 0.20 * ((def_spd_sq - 9.0) / 16.0).clamp(0.0, 1.0);
+                        let def_spd_brace =
+                            1.0 - 0.20 * ((def_spd_sq - 9.0) / 16.0).clamp(0.0, 1.0);
                         let def_stance_brace = ((def_facing_cos + 0.15) / 1.15).clamp(0.18, 1.0)
                             * (1.0 - (def_lat_spd / 5.5).clamp(0.0, 0.55))
                             * def_spd_brace;
@@ -938,7 +943,8 @@ impl SimulationEngine {
                         }
                         let bump = 0.36 + h_adv.max(0.0) * 0.62;
                         let inv_sum = (pair_inv_a + pair_inv_b).max(1.0e-6);
-                        let dv_h = bump * (2.0 * h_inv / inv_sum) * (0.65 + 0.35 * def_stance_brace);
+                        let dv_h =
+                            bump * (2.0 * h_inv / inv_sum) * (0.65 + 0.35 * def_stance_brace);
                         let dv_d_scale = if front_lgp { 0.55 } else { 1.0 };
                         let dv_d = bump
                             * (2.0 * d_inv / inv_sum)
@@ -953,10 +959,10 @@ impl SimulationEngine {
                             self.state.players[h_r].contact_recovery_ticks =
                                 self.state.players[h_r].contact_recovery_ticks.max(3);
                         } else if h_adv > 0.04 || (v_inward > 1.2 && def_stance_brace < 0.58) {
-                            self.state.players[ride_r].contact_recovery_ticks =
-                                self.state.players[ride_r]
-                                    .contact_recovery_ticks
-                                    .max(ride_rec.max(2));
+                            self.state.players[ride_r].contact_recovery_ticks = self.state.players
+                                [ride_r]
+                                .contact_recovery_ticks
+                                .max(ride_rec.max(2));
                         } else {
                             self.state.players[h_r].contact_recovery_ticks =
                                 self.state.players[h_r].contact_recovery_ticks.max(2);
@@ -1190,20 +1196,42 @@ impl SimulationEngine {
                     } else {
                         None
                     };
-                    let neither_is_owner = owner_slot_u8 != Some(sa as u8)
-                        && owner_slot_u8 != Some(sb as u8);
+                    let neither_is_owner =
+                        owner_slot_u8 != Some(sa as u8) && owner_slot_u8 != Some(sb as u8);
                     let (va_x, va_y) = orig_v[ia];
                     let (vb_x, vb_y) = orig_v[ib];
                     let rel_vn = (va_x - vb_x) * nx + (va_y - vb_y) * ny;
                     let rel_vt = (va_x - vb_x) * tx + (va_y - vb_y) * ty;
-                    if let Some(off_team) = off_team_opt.filter(|&ot| neither_is_owner && (((sa / 5) == ot) ^ ((sb / 5) == ot))) {
+                    if let Some(off_team) = off_team_opt
+                        .filter(|&ot| neither_is_owner && (((sa / 5) == ot) ^ ((sb / 5) == ot)))
+                    {
                         let a_is_off = (sa / 5) == off_team;
                         // 无球进攻人与无球防守人对抗：防守顶腰/卡切线 vs 进攻反摆脱/内线卡位
                         let (o_i, d_i, o_r, d_r, o_snap, d_snap, o_lev, d_lev, sign_o_to_d) =
                             if a_is_off {
-                                (ia, ib, ra as usize, rb as usize, snap_a, snap_b, lev_a, lev_b, 1.0)
+                                (
+                                    ia,
+                                    ib,
+                                    ra as usize,
+                                    rb as usize,
+                                    snap_a,
+                                    snap_b,
+                                    lev_a,
+                                    lev_b,
+                                    1.0,
+                                )
                             } else {
-                                (ib, ia, rb as usize, ra as usize, snap_b, snap_a, lev_b, lev_a, -1.0)
+                                (
+                                    ib,
+                                    ia,
+                                    rb as usize,
+                                    ra as usize,
+                                    snap_b,
+                                    snap_a,
+                                    lev_b,
+                                    lev_a,
+                                    -1.0,
+                                )
                             };
                         let n_od_x = nx * sign_o_to_d;
                         let n_od_y = ny * sign_o_to_d;
@@ -1241,7 +1269,8 @@ impl SimulationEngine {
                         let def_perim =
                             f64::from(d_snap.attributes[AttrIdx::PerimeterDefense]) / 99.0;
                         let att_agi = f64::from(o_snap.attributes[AttrIdx::LateralAgility]) / 99.0;
-                        let mu_offball = (0.16 + 0.14 * def_str + 0.12 * def_perim - 0.12 * att_agi)
+                        let mu_offball = (0.16 + 0.14 * def_str + 0.12 * def_perim
+                            - 0.12 * att_agi)
                             .clamp(0.10, 0.34)
                             * overlap_factor;
                         let rel_vt_o = (orig_v[o_i].0 - orig_v[d_i].0) * tx
@@ -1556,9 +1585,8 @@ impl SimulationEngine {
                         nav_b.clamp(-attack_dir * 2.5 + attack_dir * si * 1.4, (si - 2.5) * 2.4)
                     }
                 } else {
-                    let fcp_active = self.state.full_court_press[def_idx]
-                        || self.coach_intents[def_idx].ball_pressure_zone
-                            == crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress;
+                    let fcp_active = self.coach_intents[def_idx].ball_pressure_zone
+                        == crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress;
                     let backcourt_inbound = inb_xy.0 * attack_dir < 0.0;
                     let opp_pos =
                         (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
@@ -1572,7 +1600,10 @@ impl SimulationEngine {
                                 mp != inbounder_pos && mp != receiver_pos
                             })
                             .unwrap_or(4);
-                        if p_pos == deep_safety_pos && opp_pos != inbounder_pos && opp_pos != receiver_pos {
+                        if p_pos == deep_safety_pos
+                            && opp_pos != inbounder_pos
+                            && opp_pos != receiver_pos
+                        {
                             // 全场紧逼深位安全卫（绝不放空发球人或接球人）：坐镇中场偏本方半场，防止一传长甩直接空篮
                             nav_b.clamp(attack_dir * 2.5, 0.0)
                         } else if opp_pos == inbounder_pos {
@@ -3434,9 +3465,17 @@ mod wave_b_tests {
             eng.state.ball.owner_slot = Some(0);
             let ro = usize::from(eng.state.team_states[0].active_lineup_slots[2]);
             let rd = usize::from(eng.state.team_states[1].active_lineup_slots[2]);
-            eng.state.players[ro].facing_rad = if flip > 0.0 { 0.0 } else { std::f64::consts::PI };
+            eng.state.players[ro].facing_rad = if flip > 0.0 {
+                0.0
+            } else {
+                std::f64::consts::PI
+            };
             eng.state.players[ro].action_state = PlayerActionState::Sprint;
-            eng.state.players[rd].facing_rad = if flip > 0.0 { std::f64::consts::PI } else { 0.0 };
+            eng.state.players[rd].facing_rad = if flip > 0.0 {
+                std::f64::consts::PI
+            } else {
+                0.0
+            };
             eng.state.players[rd].action_state = PlayerActionState::DefSlide;
             let bounds = eng.geom.playable_bounds(0.30);
             let mut actors = vec![
@@ -3504,15 +3543,24 @@ mod wave_b_tests {
             alpha_fovea > alpha_periph + 0.10,
             "foveal tracking gain ({alpha_fovea}) must exceed peripheral/hip-turned gain ({alpha_periph})"
         );
-        assert!(alpha_fovea > alpha_far, "closer target must track faster than far target");
-        assert!(alpha_fovea > alpha_low_iq, "higher awareness must track faster");
+        assert!(
+            alpha_fovea > alpha_far,
+            "closer target must track faster than far target"
+        );
+        assert!(
+            alpha_fovea > alpha_low_iq,
+            "higher awareness must track faster"
+        );
 
         // Constant velocity: zero steady-state error
         let mut v_hat = [0.0_f64, 0.0_f64];
         for _ in 0..40 {
             v_hat[0] += alpha_fovea * (5.0 - v_hat[0]);
         }
-        assert!((v_hat[0] - 5.0).abs() < 1e-4, "constant velocity must converge to zero steady-state error");
+        assert!(
+            (v_hat[0] - 5.0).abs() < 1e-4,
+            "constant velocity must converge to zero steady-state error"
+        );
 
         // Instant 180° crossover (+5 m/s -> -5 m/s): natural continuous phase lag without ring buffer
         let mut v_fovea = 5.0_f64;
@@ -3531,7 +3579,8 @@ mod wave_b_tests {
 
     #[test]
     fn m28_low_speed_crisp_braking_vs_sprint_com_inertia_and_symmetry() {
-        let profile = LocomotionProfile::from_tunables(&crate::tunables::PhysicsTunables::default());
+        let profile =
+            LocomotionProfile::from_tunables(&crate::tunables::PhysicsTunables::default());
         let bounds = crate::engine::l1_physics::physics::PlayableBounds {
             min_x: -14.0,
             max_x: 14.0,
@@ -3557,9 +3606,33 @@ mod wave_b_tests {
         let nav_lr = NavigationVelocity::for_player(&p_low_rev, bounds, 9.0, &profile);
         let nav_lr180 = NavigationVelocity::for_player(&p_low_rev_180, bounds, 9.0, &profile);
 
-        SimulationEngine::steer_player_velocity(&mut p_low_fwd, 5.0, 0.0, 7.0, 9.0, &profile, nav_lf);
-        SimulationEngine::steer_player_velocity(&mut p_low_rev, -5.0, 0.0, 7.0, 9.0, &profile, nav_lr);
-        SimulationEngine::steer_player_velocity(&mut p_low_rev_180, 5.0, 0.0, 7.0, 9.0, &profile, nav_lr180);
+        SimulationEngine::steer_player_velocity(
+            &mut p_low_fwd,
+            5.0,
+            0.0,
+            7.0,
+            9.0,
+            &profile,
+            nav_lf,
+        );
+        SimulationEngine::steer_player_velocity(
+            &mut p_low_rev,
+            -5.0,
+            0.0,
+            7.0,
+            9.0,
+            &profile,
+            nav_lr,
+        );
+        SimulationEngine::steer_player_velocity(
+            &mut p_low_rev_180,
+            5.0,
+            0.0,
+            7.0,
+            9.0,
+            &profile,
+            nav_lr180,
+        );
 
         let dv_low_fwd = (p_low_fwd.vx_m_s - 2.0).abs();
         let dv_low_rev = (p_low_rev.vx_m_s - 2.0).abs();
@@ -3592,9 +3665,33 @@ mod wave_b_tests {
         let nav_sr = NavigationVelocity::for_player(&p_spr_rev, bounds, 9.0, &profile);
         let nav_sr180 = NavigationVelocity::for_player(&p_spr_rev_180, bounds, 9.0, &profile);
 
-        SimulationEngine::steer_player_velocity(&mut p_spr_fwd, 8.0, 0.0, 8.0, 9.0, &profile, nav_sf);
-        SimulationEngine::steer_player_velocity(&mut p_spr_rev, -8.0, 0.0, 8.0, 9.0, &profile, nav_sr);
-        SimulationEngine::steer_player_velocity(&mut p_spr_rev_180, 8.0, 0.0, 8.0, 9.0, &profile, nav_sr180);
+        SimulationEngine::steer_player_velocity(
+            &mut p_spr_fwd,
+            8.0,
+            0.0,
+            8.0,
+            9.0,
+            &profile,
+            nav_sf,
+        );
+        SimulationEngine::steer_player_velocity(
+            &mut p_spr_rev,
+            -8.0,
+            0.0,
+            8.0,
+            9.0,
+            &profile,
+            nav_sr,
+        );
+        SimulationEngine::steer_player_velocity(
+            &mut p_spr_rev_180,
+            8.0,
+            0.0,
+            8.0,
+            9.0,
+            &profile,
+            nav_sr180,
+        );
 
         let dv_spr_rev = (p_spr_rev.vx_m_s - 6.4).abs();
         assert!(
@@ -3628,7 +3725,15 @@ mod wave_b_tests {
             nav_wing.boundary_clearance_m(p_wing.x_m, p_wing.y_m) >= 0.90,
             "interior wing (10.0, 5.0) must have full interior clearance"
         );
-        SimulationEngine::steer_player_velocity(&mut p_wing, -8.0, 0.0, 8.0, 9.0, &profile, nav_wing);
+        SimulationEngine::steer_player_velocity(
+            &mut p_wing,
+            -8.0,
+            0.0,
+            8.0,
+            9.0,
+            &profile,
+            nav_wing,
+        );
         assert!(
             (p_wing.vx_m_s - p_spr_rev.vx_m_s).abs() < 1e-9,
             "interior wing sprint reversal must match center-court sprint inertia: {} vs {}",
@@ -3659,7 +3764,15 @@ mod wave_b_tests {
                 .is_infinite(),
             "UNRESTRICTED navigation must report infinite boundary clearance"
         );
-        SimulationEngine::steer_player_velocity(&mut p_edge, -8.0, 0.0, 8.0, 9.0, &profile, nav_edge);
+        SimulationEngine::steer_player_velocity(
+            &mut p_edge,
+            -8.0,
+            0.0,
+            8.0,
+            9.0,
+            &profile,
+            nav_edge,
+        );
         assert!(
             p_edge.vx_m_s < p_spr_rev.vx_m_s,
             "near-boundary sprint braking must relieve redirect penalty for sideline/baseline safety: {} vs {}",
@@ -3778,5 +3891,4 @@ mod wave_b_tests {
             "equal-attribute crossover must generate >= 0.75m lateral separation within 0.5s, got {max_lat_sep:.3}m"
         );
     }
-
 }

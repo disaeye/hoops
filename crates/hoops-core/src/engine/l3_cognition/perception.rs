@@ -96,11 +96,12 @@ pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize)
     if team_idx != off_idx {
         let h = &engine.player_harnesses[actor_slot];
         if h.intent.kind == IntentKind::SwitchAssign {
-            let tgt = if h.intent.target_slot < 10 && usize::from(h.intent.target_slot) / 5 == off_idx {
-                h.intent.target_slot
-            } else {
-                0xFF
-            };
+            let tgt =
+                if h.intent.target_slot < 10 && usize::from(h.intent.target_slot) / 5 == off_idx {
+                    h.intent.target_slot
+                } else {
+                    0xFF
+                };
             return (PublicCue::SwitchCall as u8, tgt);
         }
         return (PublicCue::None as u8, 0xFF);
@@ -383,25 +384,23 @@ impl SimulationEngine {
                 if in_vision || is_fresh_belief {
                     let prev_slot = &harness.belief.actors[target];
                     let prev_vel = prev_slot.vel_xy;
-                    let observed_vel = if is_fresh_belief
-                        || !prev_slot.active
-                        || prev_slot.staleness_ticks > 0
-                    {
-                        pub_vel[target]
-                    } else {
-                        // 连续一阶视觉速度追踪滤波器（零硬编码延迟环）：
-                        // 匀速零稳态误差；变向/急停在视野中心与余光/转髋态下自然产生连续相位滞后
-                        let alpha = visual_velocity_tracking_alpha(
-                            ang_err,
-                            half_fov_rad,
-                            dist,
-                            tracking_awareness,
-                        );
-                        [
-                            prev_vel[0] + alpha * (pub_vel[target][0] - prev_vel[0]),
-                            prev_vel[1] + alpha * (pub_vel[target][1] - prev_vel[1]),
-                        ]
-                    };
+                    let observed_vel =
+                        if is_fresh_belief || !prev_slot.active || prev_slot.staleness_ticks > 0 {
+                            pub_vel[target]
+                        } else {
+                            // 连续一阶视觉速度追踪滤波器（零硬编码延迟环）：
+                            // 匀速零稳态误差；变向/急停在视野中心与余光/转髋态下自然产生连续相位滞后
+                            let alpha = visual_velocity_tracking_alpha(
+                                ang_err,
+                                half_fov_rad,
+                                dist,
+                                tracking_awareness,
+                            );
+                            [
+                                prev_vel[0] + alpha * (pub_vel[target][0] - prev_vel[0]),
+                                prev_vel[1] + alpha * (pub_vel[target][1] - prev_vel[1]),
+                            ]
+                        };
                     harness.belief.actors[target] = BeliefSlot {
                         pos_xy: pub_pos[target],
                         vel_xy: observed_vel,
@@ -446,7 +445,8 @@ impl SimulationEngine {
                     prev.vel_xy[0] *= extrap_decay;
                     prev.vel_xy[1] *= extrap_decay;
                     if prev.z_m > 0.0 || prev.vz_m_s > 0.0 {
-                        let next_z = prev.z_m + prev.vz_m_s * DT_S - 0.5 * crate::model::GRAVITY_M_S2 * DT_S * DT_S;
+                        let next_z = prev.z_m + prev.vz_m_s * DT_S
+                            - 0.5 * crate::model::GRAVITY_M_S2 * DT_S * DT_S;
                         if next_z <= 0.0 {
                             prev.z_m = 0.0;
                             prev.vz_m_s = 0.0;
@@ -578,7 +578,11 @@ impl SimulationEngine {
                                         let big_on_small = (dh >= 8.0 || dw >= 10.0)
                                             && (my_spd - d_spd >= 6.0 || my_spd - d_lat >= 8.0);
                                         let small_on_big = dh <= -8.0 || dw <= -10.0;
-                                        if big_on_small || small_on_big {
+                                        if big_on_small
+                                            || small_on_big
+                                            || harness.belief.actors[d_slot].signal_cue
+                                                == PublicCue::SwitchCall as u8
+                                        {
                                             mismatch_switched = true;
                                             break;
                                         }
@@ -603,6 +607,28 @@ impl SimulationEngine {
                     }
                 }
             }
+        }
+        // M65.1: 按球队聚合 5 名在场球员纯 WorldBelief 累积的公开挡拆防守观测；
+        // 当全队证据随对手变阵衰减至阈值以下时，自然清零回 SELF_COACH_NONE (u8::MAX) 避免陈旧锁死。
+        for team_idx in 0..2 {
+            let mut max_blitz = 0.0f32;
+            let mut max_switch = 0.0f32;
+            let mut max_under = 0.0f32;
+            for pos in 0..5 {
+                let mem = &self.player_harnesses[team_idx * 5 + pos].memory;
+                max_blitz = max_blitz.max(mem.double_team_freq_ema);
+                max_switch = max_switch.max(mem.opp_pnr_switch_ema);
+                max_under = max_under.max(mem.opp_pnr_under_ema);
+            }
+            self.intent.observed_coverage[team_idx] = if max_blitz >= 0.28 {
+                3u8 // Blitz
+            } else if max_switch >= 0.34 && max_switch >= max_under {
+                2u8 // Switch
+            } else if max_under >= 0.34 {
+                1u8 // Drop
+            } else {
+                crate::intent_state::SELF_COACH_NONE
+            };
         }
     }
 
@@ -664,7 +690,6 @@ impl SimulationEngine {
         }
     }
 }
-
 
 /// 连续一阶视觉速度追踪增益 α ∈ [0.18, 0.72]（每 0.1s 拍）：
 /// 由视野偏心角（中心视场高增益、余光/转髋低增益）、观测距离与防守意识/球商连续决定。
@@ -839,7 +864,10 @@ mod tests {
         decay_out_of_fov_actor(&mut slot, false, 0xFF, 0);
         assert!(!slot.has_ball);
         assert_eq!(slot.signal_cue, PublicCue::None as u8);
-        assert!(!slot.dribble_gathered, "dribble_gathered must decay at staleness >= 5");
+        assert!(
+            !slot.dribble_gathered,
+            "dribble_gathered must decay at staleness >= 5"
+        );
         assert_eq!(slot.action_cue, PlayerActionState::Drive as u8);
 
         slot.staleness_ticks = 6;
@@ -861,12 +889,18 @@ mod tests {
         };
         decay_out_of_fov_ball(&mut bb);
         assert!(bb.vel_xy[0] < 9.0, "unseen ball velocity must damp");
-        assert!(!bb.in_flight && !bb.is_shot, "unseen ball flight flags must decay at staleness >= 5");
+        assert!(
+            !bb.in_flight && !bb.is_shot,
+            "unseen ball flight flags must decay at staleness >= 5"
+        );
         assert_eq!(bb.owner_slot, 2);
 
         bb.staleness_ticks = 8;
         decay_out_of_fov_ball(&mut bb);
-        assert_eq!(bb.owner_slot, 0xFF, "unseen ball owner_slot must decay at staleness >= 8");
+        assert_eq!(
+            bb.owner_slot, 0xFF,
+            "unseen ball owner_slot must decay at staleness >= 8"
+        );
     }
 
     #[test]

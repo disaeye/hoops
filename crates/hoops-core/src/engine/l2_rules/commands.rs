@@ -1205,8 +1205,26 @@ impl SimulationEngine {
                 if let PatchField::Set(p) = pace {
                     self.state.active_pace[team_idx] = p;
                 }
-                if let PatchField::Set(f) = full_court_press {
-                    self.state.full_court_press[team_idx] = f;
+                match full_court_press {
+                    PatchField::Set(true) => {
+                        self.state.full_court_press[team_idx] = true;
+                        self.play_ledgers[team_idx].press_override =
+                            crate::engine::l4_coach::coach_intent::PressOverride::ForceOn;
+                        self.coach_intents[team_idx] = self.compute_own_coach_intent(team_idx);
+                    }
+                    PatchField::Set(false) => {
+                        self.state.full_court_press[team_idx] = false;
+                        self.play_ledgers[team_idx].press_override =
+                            crate::engine::l4_coach::coach_intent::PressOverride::ForceOff;
+                        self.coach_intents[team_idx] = self.compute_own_coach_intent(team_idx);
+                    }
+                    PatchField::Clear => {
+                        self.state.full_court_press[team_idx] = false;
+                        self.play_ledgers[team_idx].press_override =
+                            crate::engine::l4_coach::coach_intent::PressOverride::Auto;
+                        self.coach_intents[team_idx] = self.compute_own_coach_intent(team_idx);
+                    }
+                    PatchField::Keep => {}
                 }
             }
             PlayerCoachCommand::SetTimeoutAdvance { advance, .. } => {

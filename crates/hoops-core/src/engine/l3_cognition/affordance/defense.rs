@@ -60,25 +60,24 @@ impl SimulationEngine {
         let shell_role_u8 = ctx.shell.role as u8;
         // 2a. M64 全场紧逼（FullCourtPress / ThreeQuarter）：球在后场时主动前压延误 8 秒并伺机边线 2v1 夹击
         let press_zone = self.coach_intents[def_idx].ball_pressure_zone;
-        let in_press_backcourt = ctx.has_handler
-            && {
-                let hx = ctx.handler_xy[0] * ctx.attack_dir;
-                let already_pressing = matches!(
-                    self.player_harnesses[slot].intent.kind,
-                    IntentKind::GuardBall | IntentKind::DenyPass | IntentKind::HelpRim
-                );
-                let exit_x = if already_pressing { 0.3 } else { -0.2 };
-                match press_zone {
-                    crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress => {
-                        hx < exit_x
-                    }
-                    crate::engine::l4_coach::coach_intent::BallPressureZone::ThreeQuarter => {
-                        let enter_x = if already_pressing { -7.5 } else { -7.0 };
-                        hx >= enter_x && hx < exit_x
-                    }
-                    crate::engine::l4_coach::coach_intent::BallPressureZone::HalfCourt => false,
+        let in_press_backcourt = ctx.has_handler && {
+            let hx = ctx.handler_xy[0] * ctx.attack_dir;
+            let already_pressing = matches!(
+                self.player_harnesses[slot].intent.kind,
+                IntentKind::GuardBall | IntentKind::DenyPass | IntentKind::HelpRim
+            );
+            let exit_x = if already_pressing { 0.3 } else { -0.2 };
+            match press_zone {
+                crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress => {
+                    hx < exit_x
                 }
-            };
+                crate::engine::l4_coach::coach_intent::BallPressureZone::ThreeQuarter => {
+                    let enter_x = if already_pressing { -7.5 } else { -7.0 };
+                    hx >= enter_x && hx < exit_x
+                }
+                crate::engine::l4_coach::coach_intent::BallPressureZone::HalfCourt => false,
+            }
+        };
         if in_press_backcourt {
             self.push_defense_full_court_press(&ctx, out);
             return Some(shell_role_u8);
@@ -91,7 +90,11 @@ impl SimulationEngine {
                 self.player_harnesses[slot].intent.kind,
                 IntentKind::DenyPass | IntentKind::HelpRim | IntentKind::GuardBall
             );
-            if already_zone { x_fc > -0.3 } else { x_fc > 0.5 }
+            if already_zone {
+                x_fc > -0.3
+            } else {
+                x_fc > 0.5
+            }
         };
         if self.coach_intents[def_idx].shell_structure.is_zone() && in_zone_frontcourt {
             self.push_defense_zone(&ctx, out);
@@ -388,7 +391,10 @@ impl SimulationEngine {
             ShellRole::from_u8(harness.prev_shell_role),
         );
 
-        let sc_ds = self.state.shot_clock_ds.unwrap_or(self.state.game_clock_ds.min(240));
+        let sc_ds = self
+            .state
+            .shot_clock_ds
+            .unwrap_or(self.state.game_clock_ds.min(240));
         let adv = AdvantageState::compute(belief, &self.geom, off_idx, def_idx, rim_xy, sc_ds);
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
         let def_roster = &self.teams[def_idx].players;
@@ -539,9 +545,7 @@ impl SimulationEngine {
                     kind: IntentKind::ContestShot,
                     target_slot: ctx.my_off_slot as u8,
                     target_xy: contest_xy,
-                    expected_value: shot_threat_epv
-                        + 0.32
-                        + late_clock_contest_bonus
+                    expected_value: shot_threat_epv + 0.32 + late_clock_contest_bonus
                         - mem.foul_trouble_caution * 0.18,
                     spacing_value: 0.0,
                     coach_alignment: 0.0,
@@ -674,7 +678,8 @@ impl SimulationEngine {
                     kind: IntentKind::RotateCloseout,
                     target_slot: est_recv_slot.map_or(0xFF, |s| s as u8),
                     target_xy,
-                    expected_value: BASE_POSS_EPV * 0.85 + (10.5 - my_d_est as f32).max(0.0) * 0.035,
+                    expected_value: BASE_POSS_EPV * 0.85
+                        + (10.5 - my_d_est as f32).max(0.0) * 0.035,
                     spacing_value: 0.0,
                     coach_alignment: 0.0,
                     risk_cost: 0.06,
@@ -798,8 +803,9 @@ impl SimulationEngine {
             let d_to_me = libm::hypot(os.pos_xy[0] - ctx.my_xy[0], os.pos_xy[1] - ctx.my_xy[1]);
             let o_spd = libm::hypot(os.vel_xy[0], os.vel_xy[1]);
             // 1. 显式掩护姿态（SetScreen）且确实位于持球人/主防人近区（避免远端无球掩护误触发持球绕掩护）
-            let active_set_screen =
-                os.action_cue == PlayerActionState::SetScreen as u8 && d_to_h < 3.6 && d_to_me < 4.2;
+            let active_set_screen = os.action_cue == PlayerActionState::SetScreen as u8
+                && d_to_h < 3.6
+                && d_to_me < 4.2;
             // 2. 持球人显式呼叫该队友上来掩护（CallScreen），仅在掩护人逼近近身区间时启动绕掩护准备
             let called_screener_approaching = ctx.handler_calling_screen
                 && ctx.handler_screen_target == o_slot as u8
@@ -853,8 +859,7 @@ impl SimulationEngine {
                 .unwrap_or(ctx.pos_idx);
             let handler_roster =
                 self.state.team_states[ctx.off_idx].active_lineup_slots[ctx.my_off_slot % 5];
-            let screener_roster =
-                self.state.team_states[ctx.off_idx].active_lineup_slots[scr_pos];
+            let screener_roster = self.state.team_states[ctx.off_idx].active_lineup_slots[scr_pos];
             let scr_def_roster =
                 self.state.team_states[ctx.def_idx].active_lineup_slots[scr_def_pos];
             let (resolved_cov, on_ball_action, _help_rule) = if handler_roster != ROSTER_IDX_NONE
@@ -965,15 +970,14 @@ impl SimulationEngine {
             });
             let scr_d_to_h =
                 libm::hypot(scr_xy[0] - ctx.my_off_xy[0], scr_xy[1] - ctx.my_off_xy[1]);
-            let scr_def_close = ctx.eff_matchups == base_m
-                && {
-                    let ds = ctx.def_idx * 5 + scr_def_pos;
-                    belief.actors[ds].active
-                        && libm::hypot(
-                            belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
-                            belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
-                        ) < 2.7
-                };
+            let scr_def_close = ctx.eff_matchups == base_m && {
+                let ds = ctx.def_idx * 5 + scr_def_pos;
+                belief.actors[ds].active
+                    && libm::hypot(
+                        belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
+                        belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
+                    ) < 2.7
+            };
             let my_d_to_scr = libm::hypot(ctx.my_xy[0] - scr_xy[0], ctx.my_xy[1] - scr_xy[1]);
             let sw_height_ok = if screener_roster != ROSTER_IDX_NONE {
                 let scr_h = self.teams[ctx.off_idx].players[usize::from(screener_roster) % 15]
@@ -988,8 +992,11 @@ impl SimulationEngine {
             };
             let sw_pair_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << scr_pos);
             let sw_h = &self.player_harnesses[ctx.slot];
+            let scr_planted_now = belief.actors[usize::from(scr_slot)].action_cue
+                == PlayerActionState::SetScreen as u8;
+            let sw_cd_ticks = if scr_planted_now { 25 } else { 10 };
             let sw_on_cooldown = sw_h.last_switch_pair_mask == sw_pair_mask
-                && self.state.sim_tick.saturating_sub(sw_h.last_switch_tick) < 25;
+                && self.state.sim_tick.saturating_sub(sw_h.last_switch_tick) < sw_cd_ticks;
             if scr_d_to_h < 2.3
                 && my_d_to_scr < 2.7
                 && scr_def_close
@@ -1156,15 +1163,18 @@ impl SimulationEngine {
             let max_help_leash = if ctx.shell.role == ShellRole::LowMan {
                 let low_far_ramp = ((dist_off_to_ball - 3.8) / 2.2).clamp(0.0, 1.0);
                 let low_cap = if active_help_threat { 4.65 } else { 3.35 };
-                let low_leash = (low_cap - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.45, low_cap);
+                let low_leash =
+                    (low_cap - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.45, low_cap);
                 base_leash + (low_leash - base_leash) * low_far_ramp
             } else if ctx.shell.role == ShellRole::NailHelper {
                 let nail_cap = if active_help_threat { 3.55 } else { 2.95 };
-                let nail_leash = (nail_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.15, nail_cap);
+                let nail_leash =
+                    (nail_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.15, nail_cap);
                 base_leash + (nail_leash - base_leash) * far_ramp.max(0.45)
             } else {
                 let weak_cap = if active_help_threat { 3.25 } else { 2.85 };
-                let weak_leash = (weak_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.10, weak_cap);
+                let weak_leash =
+                    (weak_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.10, weak_cap);
                 base_leash + (weak_leash - base_leash) * far_ramp
             };
             let dx_off = raw_sx - off_lead_x;
@@ -1397,20 +1407,20 @@ impl SimulationEngine {
                     });
                 }
                 crate::enums::PnrCoverageKind::Switch => {
-                    let handler_def_close = ctx.eff_matchups == base_m_ob
-                        && {
-                            let ds = ctx.def_idx * 5 + handler_def_pos_ob;
-                            belief.actors[ds].active
-                                && libm::hypot(
-                                    belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
-                                    belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
-                                ) < 2.7
-                        };
+                    let handler_def_close = ctx.eff_matchups == base_m_ob && {
+                        let ds = ctx.def_idx * 5 + handler_def_pos_ob;
+                        belief.actors[ds].active
+                            && libm::hypot(
+                                belief.actors[ds].pos_xy[0] - ctx.my_off_xy[0],
+                                belief.actors[ds].pos_xy[1] - ctx.my_off_xy[1],
+                            ) < 2.7
+                    };
                     let sw_pair_mask_ob = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << handler_pos_ob);
                     let sw_on_cooldown_ob = harness.last_switch_pair_mask == sw_pair_mask_ob
                         && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25;
                     let sw_height_ok_ob = if handler_roster != ROSTER_IDX_NONE {
-                        let h_cm = self.teams[ctx.off_idx].players[usize::from(handler_roster) % 15]
+                        let h_cm = self.teams[ctx.off_idx].players
+                            [usize::from(handler_roster) % 15]
                             .physical
                             .height_cm;
                         let my_cm = self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15]
@@ -1454,8 +1464,7 @@ impl SimulationEngine {
             let my_h_cm = self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15]
                 .physical
                 .height_cm;
-            let my_is_rim_anchor =
-                coach.def_roles[ctx.pos_idx] == crate::DefensiveRole::RimAnchor;
+            let my_is_rim_anchor = coach.def_roles[ctx.pos_idx] == crate::DefensiveRole::RimAnchor;
             let mut variant_switch_emitted = false;
 
             // 1) PreSwitch：在掩护人上提途中、掩护尚未成型前，机动锋线主动与被保护内线无球换防
@@ -1483,15 +1492,14 @@ impl SimulationEngine {
                                 < 70);
                     let prot_slot = ctx.def_idx * 5 + prot_def_pos;
                     let pre_pair_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << scr_pos_pre);
-                    let pre_cd = (harness.last_switch_pair_mask == pre_pair_mask
-                        && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25)
-                        || (self.player_harnesses[prot_slot].last_switch_pair_mask
-                            == pre_pair_mask
-                            && self
-                                .state
-                                .sim_tick
-                                .saturating_sub(self.player_harnesses[prot_slot].last_switch_tick)
-                                < 25);
+                    let pre_cd =
+                        (harness.last_switch_pair_mask == pre_pair_mask
+                            && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25)
+                            || (self.player_harnesses[prot_slot].last_switch_pair_mask
+                                == pre_pair_mask
+                                && self.state.sim_tick.saturating_sub(
+                                    self.player_harnesses[prot_slot].last_switch_tick,
+                                ) < 25);
                     if prot_is_slow_big
                         && !pre_cd
                         && belief.actors[scr_slot_pre].active
@@ -1549,12 +1557,10 @@ impl SimulationEngine {
                     if other_d_r == ROSTER_IDX_NONE || other_off_r == ROSTER_IDX_NONE {
                         continue;
                     }
-                    let small_def_h = self.teams[ctx.def_idx].players
-                        [usize::from(other_d_r) % 15]
+                    let small_def_h = self.teams[ctx.def_idx].players[usize::from(other_d_r) % 15]
                         .physical
                         .height_cm;
-                    let post_off_h = self.teams[ctx.off_idx].players
-                        [usize::from(other_off_r) % 15]
+                    let post_off_h = self.teams[ctx.off_idx].players[usize::from(other_off_r) % 15]
                         .physical
                         .height_cm;
                     let other_d_slot = ctx.def_idx * 5 + other_d;
@@ -1563,8 +1569,8 @@ impl SimulationEngine {
                     }
                     let od_xy = belief.actors[other_d_slot].pos_xy;
                     let d_other_post = libm::hypot(od_xy[0] - oxy[0], od_xy[1] - oxy[1]);
-                    let my_off_r =
-                        self.state.team_states[ctx.off_idx].active_lineup_slots[ctx.my_off_slot % 5];
+                    let my_off_r = self.state.team_states[ctx.off_idx].active_lineup_slots
+                        [ctx.my_off_slot % 5];
                     let my_off_h = if my_off_r != ROSTER_IDX_NONE {
                         self.teams[ctx.off_idx].players[usize::from(my_off_r) % 15]
                             .physical
@@ -1623,14 +1629,13 @@ impl SimulationEngine {
                 );
                 let peel_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << handler_pos_ob);
                 let h_def_slot = ctx.def_idx * 5 + handler_def_pos_ob;
-                let peel_cd = (harness.last_switch_pair_mask == peel_mask
-                    && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25)
-                    || (self.player_harnesses[h_def_slot].last_switch_pair_mask == peel_mask
-                        && self
-                            .state
-                            .sim_tick
-                            .saturating_sub(self.player_harnesses[h_def_slot].last_switch_tick)
-                            < 25);
+                let peel_cd =
+                    (harness.last_switch_pair_mask == peel_mask
+                        && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25)
+                        || (self.player_harnesses[h_def_slot].last_switch_pair_mask == peel_mask
+                            && self.state.sim_tick.saturating_sub(
+                                self.player_harnesses[h_def_slot].last_switch_tick,
+                            ) < 25);
                 if d_me_to_h < 2.9 && !peel_cd {
                     let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
                     let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
@@ -1762,7 +1767,8 @@ impl SimulationEngine {
         let rim_reachability = ((7.5 - my_dist_rim).max(0.0) / 6.0) as f32;
         // 持球人威胁强度：融合距筐几何推进与防守方对持球人的真实信念出手 EPV（对称阅读进攻威胁）
         let dist_threat_scale = ((14.0 - handler_dist_rim) / 8.0).clamp(0.15, 1.0) as f32;
-        let epv_threat_lift = ((ctx.handler_shot_epv - HALFCOURT_BASE_EPV) * 0.22).clamp(-0.12, 0.22);
+        let epv_threat_lift =
+            ((ctx.handler_shot_epv - HALFCOURT_BASE_EPV) * 0.22).clamp(-0.12, 0.22);
         let threat_intensity = (if ctx.handler_is_driving {
             0.85_f32 * dist_threat_scale
         } else {
@@ -1776,9 +1782,9 @@ impl SimulationEngine {
         } else {
             ctx.shooter_gravity * ctx.shooter_gravity * 0.92
         };
-        let leave_shooter_cost =
-            (0.55 * epv_leave_term + 0.45 * (ctx.shooter_gravity * ctx.shooter_gravity * 0.92))
-                .clamp(0.05, 1.05);
+        let leave_shooter_cost = (0.55 * epv_leave_term
+            + 0.45 * (ctx.shooter_gravity * ctx.shooter_gravity * 0.92))
+            .clamp(0.05, 1.05);
 
         // 自身油漆区计时意识（NBA 防守三秒违例代价 ≈ 1 罚 + 对手球权，超过 1.6s 时自然拉出禁区重置）
         let def_3s_risk = if own_paint_ds >= 16 {
@@ -1969,7 +1975,8 @@ impl SimulationEngine {
                     } else {
                         (0.32_f32, 0.78_f32)
                     };
-                    metrics.leave_shooter_cost * (contain_m + (emerg_m - contain_m) * emergency_blend)
+                    metrics.leave_shooter_cost
+                        * (contain_m + (emerg_m - contain_m) * emergency_blend)
                 } else {
                     metrics.leave_shooter_cost * 0.42
                 }
@@ -2092,10 +2099,11 @@ impl SimulationEngine {
         let half_w = self.geom.half_width_m;
         let sym_sign = ctx.attack_dir;
         let own_paint_ds = self.state.players[usize::from(ctx.roster)].paint_timer_ds;
+        let z_role = usize::from(coach.zone_roles[ctx.pos_idx]).min(4);
 
-        // 1. 按联防结构计算 5 名防守人的动态防区锚点与持球接管判定（180° 对称）
+        // 1. 按联防结构与动态 roster 联防职责 `z_role` 计算 5 名防守人的动态防区锚点与持球接管判定（180° 对称）
         let (anchor_depth, mut anchor_y, is_ball_in_my_zone) = match coach.shell_structure {
-            DefensiveShellStructure::Zone32 => match ctx.pos_idx {
+            DefensiveShellStructure::Zone32 => match z_role {
                 0 => {
                     // 弧顶中卫（Point）
                     let depth = (6.65 - shrink * 0.30 + (ball_depth - 6.8).clamp(-1.0, 1.0) * 0.25)
@@ -2106,7 +2114,7 @@ impl SimulationEngine {
                 }
                 1 | 2 => {
                     // 上线左右两翼
-                    let side = if ctx.pos_idx == 1 { sym_sign } else { -sym_sign };
+                    let side = if z_role == 1 { sym_sign } else { -sym_sign };
                     let depth = (5.45 - shrink * 0.30).clamp(4.2, 6.6);
                     let y = (side * 3.85 + ball_y * 0.30).clamp(-(half_w - 0.9), half_w - 0.9);
                     let in_zone = (3.0..=9.5).contains(&ball_depth) && ball_y * side > 1.8;
@@ -2114,18 +2122,19 @@ impl SimulationEngine {
                 }
                 _ => {
                     // 底线双大个（pos 3 = +sym_sign, pos 4 = -sym_sign）
-                    let side = if ctx.pos_idx == 3 { sym_sign } else { -sym_sign };
+                    let side = if z_role == 3 { sym_sign } else { -sym_sign };
                     let depth = if ball_depth < 4.0 && ball_y * side > 1.5 {
                         (ball_depth - 0.3).clamp(1.3, 3.2)
                     } else {
                         (2.15 - shrink * 0.20).clamp(1.5, 2.8)
                     };
                     let y = (side * 2.25 + ball_y * 0.32).clamp(-(half_w - 0.9), half_w - 0.9);
-                    let in_zone = ball_depth < 4.5 && (ball_y * side > 0.2 || (libm::fabs(ball_y) <= 0.2 && ctx.pos_idx == 3));
+                    let in_zone = ball_depth < 4.5
+                        && (ball_y * side > 0.2 || (libm::fabs(ball_y) <= 0.2 && z_role == 3));
                     (depth, y, in_zone)
                 }
             },
-            DefensiveShellStructure::Zone131 => match ctx.pos_idx {
+            DefensiveShellStructure::Zone131 => match z_role {
                 0 => {
                     // 1-3-1 顶部尖兵
                     let depth = (6.85 - shrink * 0.25).clamp(5.6, 7.8);
@@ -2135,7 +2144,7 @@ impl SimulationEngine {
                 }
                 1 | 2 => {
                     // 1-3-1 中层两翼
-                    let side = if ctx.pos_idx == 1 { sym_sign } else { -sym_sign };
+                    let side = if z_role == 1 { sym_sign } else { -sym_sign };
                     let depth = (4.35 - shrink * 0.25).clamp(3.2, 5.4);
                     let y = (side * 3.95 + ball_y * 0.28).clamp(-(half_w - 0.9), half_w - 0.9);
                     let in_zone = (2.6..=8.5).contains(&ball_depth) && ball_y * side > 2.0;
@@ -2156,10 +2165,10 @@ impl SimulationEngine {
                     (depth, y, in_zone)
                 }
             },
-            _ => match ctx.pos_idx {
+            _ => match z_role {
                 // Zone23（默认经典 2-3 联防）
                 0 | 1 => {
-                    let side = if ctx.pos_idx == 0 { sym_sign } else { -sym_sign };
+                    let side = if z_role == 0 { sym_sign } else { -sym_sign };
                     let depth_base = 6.35 - shrink * 0.35;
                     let depth_shift = if ball_depth > 7.5 {
                         0.75
@@ -2175,13 +2184,13 @@ impl SimulationEngine {
                     } else {
                         y_raw.clamp(-(half_w - 1.2), half_w - 1.2)
                     };
-                    let on_my_side = ball_y * side > 0.35
-                        || (libm::fabs(ball_y) <= 0.35 && ctx.pos_idx == 0);
+                    let on_my_side =
+                        ball_y * side > 0.35 || (libm::fabs(ball_y) <= 0.35 && z_role == 0);
                     let in_zone = (3.5..=10.4).contains(&ball_depth) && on_my_side;
                     (depth, y, in_zone)
                 }
                 2 | 3 => {
-                    let side = if ctx.pos_idx == 2 { sym_sign } else { -sym_sign };
+                    let side = if z_role == 2 { sym_sign } else { -sym_sign };
                     let on_ball_corner = ball_depth < 5.2 && ball_y * side > 1.2;
                     let weak_side_pinch = ball_y * side < -1.0;
                     let depth = if on_ball_corner {
@@ -2207,7 +2216,8 @@ impl SimulationEngine {
                     (depth, y, in_zone)
                 }
                 _ => {
-                    let ball_at_nail = (3.8..=6.6).contains(&ball_depth) && libm::fabs(ball_y) < 2.2;
+                    let ball_at_nail =
+                        (3.8..=6.6).contains(&ball_depth) && libm::fabs(ball_y) < 2.2;
                     let depth = if ball_at_nail {
                         2.85
                     } else if ball_depth < 3.4 {
@@ -2224,7 +2234,7 @@ impl SimulationEngine {
 
         // NBA 防守三秒“一脚在内一脚在外”节奏：中路轴心在三秒计时 >= 9ds 且无贴身进攻人时，
         // 主动向球侧油漆区边缘微移重置计时，避免卡死到 14ds 紧急抽离产生来回折返。
-        if self.ruleset.clocks.defensive_3sec_enabled && ctx.pos_idx == 4 && own_paint_ds >= 9 {
+        if self.ruleset.clocks.defensive_3sec_enabled && z_role == 4 && own_paint_ds >= 9 {
             let paint_edge_y = self.geom.paint_width_m * 0.5 + 0.30;
             let edge_sign = if ball_y > 1.0e-6 {
                 1.0
@@ -2260,9 +2270,10 @@ impl SimulationEngine {
             let rl = libm::hypot(rx, ry).max(0.2);
             let shade_x = oxy[0] + (rx / rl) * 0.95;
             let shade_y = oxy[1] + (ry / rl) * 0.95;
-            let (zx, zy) = ctx
-                .nav_bounds
-                .clamp(base_ax * 0.45 + shade_x * 0.55, base_ay * 0.45 + shade_y * 0.55);
+            let (zx, zy) = ctx.nav_bounds.clamp(
+                base_ax * 0.45 + shade_x * 0.55,
+                base_ay * 0.45 + shade_y * 0.55,
+            );
             zone_xy = [zx, zy];
         }
 
@@ -2271,7 +2282,7 @@ impl SimulationEngine {
             let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
             let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
             let h_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
-            let stand_off = if ctx.pos_idx == 4 { 0.90 } else { 1.05 };
+            let stand_off = if z_role == 4 { 0.90 } else { 1.05 };
             let (gx, gy) = ctx.nav_bounds.clamp(
                 ctx.handler_xy[0] + (h_to_rim_x / h_len) * stand_off,
                 ctx.handler_xy[1] + (h_to_rim_y / h_len) * stand_off,
@@ -2294,7 +2305,7 @@ impl SimulationEngine {
         }
 
         // 4. 联防防区保持 / 随球横移
-        let zone_kind = if ctx.pos_idx == 4 {
+        let zone_kind = if z_role == 4 {
             IntentKind::HelpRim
         } else {
             IntentKind::DenyPass
@@ -2334,9 +2345,10 @@ impl SimulationEngine {
             } else {
                 -0.38 * ctx.attack_dir
             };
-            let (gx, gy) = ctx
-                .nav_bounds
-                .clamp(ctx.handler_xy[0] + ctx.attack_dir * 0.85, ctx.handler_xy[1] + side_push);
+            let (gx, gy) = ctx.nav_bounds.clamp(
+                ctx.handler_xy[0] + ctx.attack_dir * 0.85,
+                ctx.handler_xy[1] + side_push,
+            );
             out.push(Affordance {
                 kind: IntentKind::GuardBall,
                 target_slot: ctx.handler_slot as u8,
@@ -2353,8 +2365,12 @@ impl SimulationEngine {
             return;
         }
 
-        // 2. 深位安全卫（pos 4）：不参与盲目上抢，守住中场偏本方半场或最深进攻人的篮筐侧，严防长传偷袭
-        if ctx.pos_idx == 4 {
+        let coach = &self.coach_intents[ctx.def_idx];
+        let z_role = usize::from(coach.zone_roles[ctx.pos_idx]).min(4);
+        let press_scheme = coach.press_scheme;
+
+        // 2. 深位安全卫（动态护框轴心 z_role == 4）：守住中场偏本方半场或最深进攻人的篮筐侧，严防长传偷袭
+        if z_role == 4 {
             let mut deepest_x = ctx.attack_dir * 1.5;
             let mut deepest_y = 0.0_f64;
             for o_pos in 0..5 {
@@ -2369,8 +2385,10 @@ impl SimulationEngine {
                 }
             }
             let (sx, sy) = ctx.nav_bounds.clamp(
-                (deepest_x + ctx.attack_dir * 3.2)
-                    .clamp(-self.geom.half_length_m + 1.8, self.geom.half_length_m - 1.8),
+                (deepest_x + ctx.attack_dir * 3.2).clamp(
+                    -self.geom.half_length_m + 1.8,
+                    self.geom.half_length_m - 1.8,
+                ),
                 deepest_y * 0.45,
             );
             out.push(Affordance {
@@ -2391,11 +2409,14 @@ impl SimulationEngine {
 
         // 3. 边线 2v1 夹击（Run-and-Jump Sideline Trap）：仅由距持球人最近的单一非主防非安全卫防守人上提夹击
         if near_sideline {
-            let my_d_h = libm::hypot(ctx.my_xy[0] - ctx.handler_xy[0], ctx.my_xy[1] - ctx.handler_xy[1]);
+            let my_d_h = libm::hypot(
+                ctx.my_xy[0] - ctx.handler_xy[0],
+                ctx.my_xy[1] - ctx.handler_xy[1],
+            );
             if my_d_h < 5.5 {
                 let mut is_closest_trapper = true;
-                for d_pos in 0..4 {
-                    if d_pos == ctx.pos_idx {
+                for d_pos in 0..5 {
+                    if d_pos == ctx.pos_idx || usize::from(coach.zone_roles[d_pos]).min(4) == 4 {
                         continue;
                     }
                     let d_slot = ctx.def_idx * 5 + d_pos;
@@ -2445,14 +2466,40 @@ impl SimulationEngine {
             }
         }
 
-        // 4. 其余外线防守人：紧贴对位传球路线（DenyPass）掐断后场接应点并伺机抢断
-        let to_ball_x = ctx.handler_xy[0] - ctx.my_off_xy[0];
-        let to_ball_y = ctx.handler_xy[1] - ctx.my_off_xy[1];
-        let bl = libm::hypot(to_ball_x, to_ball_y).max(0.2);
-        let (dx, dy) = ctx.nav_bounds.clamp(
-            ctx.my_off_xy[0] + (to_ball_x / bl) * 0.85,
-            ctx.my_off_xy[1] + (to_ball_y / bl) * 0.85,
-        );
+        // 4. 按 PressScheme 分化非主防外线站位（FullCourtMan 贴防断球 / Zone221 中场拦截 / Diamond1211 中路切断）
+        let (dx, dy) = match press_scheme {
+            crate::engine::l4_coach::coach_intent::PressScheme::Zone221
+                if z_role == 2 || z_role == 3 =>
+            {
+                let side = if z_role == 2 {
+                    ctx.attack_dir
+                } else {
+                    -ctx.attack_dir
+                };
+                let mid_x = -ctx.attack_dir * 2.4;
+                let mid_y =
+                    (side * 3.35 + ctx.handler_xy[1] * 0.25).clamp(-(half_w - 1.0), half_w - 1.0);
+                ctx.nav_bounds.clamp(mid_x, mid_y)
+            }
+            crate::engine::l4_coach::coach_intent::PressScheme::Diamond1211 if z_role == 3 => {
+                // 1-2-1-1 中路拦截手：封锁后场中路接应点（破紧逼最核心释放点）
+                let mid_x = (-ctx.attack_dir * 4.2 + ctx.handler_xy[0] * 0.25).clamp(
+                    -self.geom.half_length_m + 2.0,
+                    self.geom.half_length_m - 2.0,
+                );
+                let mid_y = (ctx.handler_xy[1] * 0.30).clamp(-2.2, 2.2);
+                ctx.nav_bounds.clamp(mid_x, mid_y)
+            }
+            _ => {
+                let to_ball_x = ctx.handler_xy[0] - ctx.my_off_xy[0];
+                let to_ball_y = ctx.handler_xy[1] - ctx.my_off_xy[1];
+                let bl = libm::hypot(to_ball_x, to_ball_y).max(0.2);
+                ctx.nav_bounds.clamp(
+                    ctx.my_off_xy[0] + (to_ball_x / bl) * 0.85,
+                    ctx.my_off_xy[1] + (to_ball_y / bl) * 0.85,
+                )
+            }
+        };
         out.push(Affordance {
             kind: IntentKind::DenyPass,
             target_slot: ctx.my_off_slot as u8,
@@ -2467,5 +2514,4 @@ impl SimulationEngine {
                 | abort_flags::PASS_IN_FLIGHT,
         });
     }
-
 }

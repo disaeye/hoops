@@ -30,7 +30,10 @@ impl SimulationEngine {
         // Stage 1.5: 触发基于最新 WorldBelief 的局部事件上升沿中断（ARRIVED_TARGET 与 DEFENDER_OPENED_LANE）
         for slot in 0..10 {
             let h = &self.player_harnesses[slot];
-            if !h.intent.action_engaged && h.intent.elapsed_ticks >= 1 && h.belief.actors[slot].active {
+            if !h.intent.action_engaged
+                && h.intent.elapsed_ticks >= 1
+                && h.belief.actors[slot].active
+            {
                 let my_xy = h.belief.actors[slot].pos_xy;
                 let txy = h.intent.target_xy;
                 let dist = libm::hypot(txy[0] - my_xy[0], txy[1] - my_xy[1]);
@@ -38,7 +41,10 @@ impl SimulationEngine {
                     if dist <= 0.45 {
                         self.player_harnesses[slot].intent.action_engaged = true;
                         // 上升沿首次抵达目标点：严格通过 abort_mask 门控触发 ARRIVED_TARGET
-                        self.interrupt_harness_slot_on_world_event(slot, abort_flags::ARRIVED_TARGET);
+                        self.interrupt_harness_slot_on_world_event(
+                            slot,
+                            abort_flags::ARRIVED_TARGET,
+                        );
                     }
                 } else if h.intent.kind == IntentKind::SetScreen
                     && (dist <= 0.65
@@ -607,8 +613,9 @@ mod wave2_tests {
         engine.state.players[usize::from(owner_r)].y_m = 0.0;
         engine.state.players[usize::from(owner_r)].vx_m_s = 0.1;
         engine.state.players[usize::from(owner_r)].vy_m_s = 0.0;
-        engine.state.players[usize::from(owner_r)].footwork.dribble_status =
-            crate::enums::DribbleStatus::Dribbling;
+        engine.state.players[usize::from(owner_r)]
+            .footwork
+            .dribble_status = crate::enums::DribbleStatus::Dribbling;
         engine.state.slot_contact_timer_ds[0] = 3;
         engine.player_harnesses[0].drive_stall_ticks = 4;
         engine.player_harnesses[0].intent = ActiveIntent {
@@ -622,9 +629,13 @@ mod wave2_tests {
             utility: 1.0,
             action_engaged: false,
         };
-        engine.commit_ball_handler_action(0, 1, 0, owner_r, 1.0).unwrap();
+        engine
+            .commit_ball_handler_action(0, 1, 0, owner_r, 1.0)
+            .unwrap();
         assert_eq!(
-            engine.state.players[usize::from(owner_r)].footwork.dribble_status,
+            engine.state.players[usize::from(owner_r)]
+                .footwork
+                .dribble_status,
             crate::enums::DribbleStatus::Dribbling,
             "stalled drive must NOT force dead-ball Gathered in motor"
         );
@@ -1040,8 +1051,20 @@ mod wave3_tests {
         engine.state.ball.owner_slot = Some(0);
         let h = engine.state.team_states[0].active_lineup_slots;
         let a = engine.state.team_states[1].active_lineup_slots;
-        let off_pos = [(6.5, 0.0), (7.6, 0.8), (10.0, -4.0), (10.0, 4.0), (11.0, 0.0)];
-        let def_pos = [(7.4, 0.2), (8.2, 0.6), (11.0, -3.5), (11.0, 3.5), (12.0, 0.0)];
+        let off_pos = [
+            (6.5, 0.0),
+            (7.6, 0.8),
+            (10.0, -4.0),
+            (10.0, 4.0),
+            (11.0, 0.0),
+        ];
+        let def_pos = [
+            (7.4, 0.2),
+            (8.2, 0.6),
+            (11.0, -3.5),
+            (11.0, 3.5),
+            (12.0, 0.0),
+        ];
         for i in 0..5 {
             engine.state.players[usize::from(h[i])].x_m = off_pos[i].0;
             engine.state.players[usize::from(h[i])].y_m = off_pos[i].1;
@@ -1067,7 +1090,10 @@ mod wave3_tests {
         assert_eq!(engine.state.defense_plans[1].matchups()[0], 1);
         assert_eq!(engine.state.defense_plans[1].matchups()[1], 0);
         // Both initiator and partner must transition out of SwitchAssign and record cooldown
-        assert_ne!(engine.player_harnesses[5].intent.kind, IntentKind::SwitchAssign);
+        assert_ne!(
+            engine.player_harnesses[5].intent.kind,
+            IntentKind::SwitchAssign
+        );
         assert_eq!(engine.player_harnesses[5].last_switch_pair_mask, 0b11);
         assert_eq!(engine.player_harnesses[6].last_switch_pair_mask, 0b11);
         assert_eq!(engine.player_harnesses[5].last_switch_tick, 100);
@@ -1088,11 +1114,15 @@ mod wave3_tests {
         };
         engine.translate_all_intents_to_motor(0, 1);
         assert_eq!(
-            engine.state.defense_plans[1].matchups()[0], 1,
+            engine.state.defense_plans[1].matchups()[0],
+            1,
             "same-screen switch ping-pong must be blocked within cooldown window"
         );
         assert_eq!(engine.state.defense_plans[1].matchups()[1], 0);
-        assert_ne!(engine.player_harnesses[6].intent.kind, IntentKind::SwitchAssign);
+        assert_ne!(
+            engine.player_harnesses[6].intent.kind,
+            IntentKind::SwitchAssign
+        );
 
         // PLH1 TLV round-trip preserves last_switch_pair_mask and last_switch_tick
         let mut buf = Vec::new();
@@ -1116,8 +1146,7 @@ mod wave3_tests {
         *engine.state.defense_plans[1].matchups_mut() = [0, 1, 2, 3, 4];
         engine.update_all_player_beliefs();
         // Handler slot 0 calls screen targeting slot 4
-        engine.player_harnesses[7].belief.actors[0].signal_cue =
-            crate::PublicCue::CallScreen as u8;
+        engine.player_harnesses[7].belief.actors[0].signal_cue = crate::PublicCue::CallScreen as u8;
         engine.player_harnesses[7].belief.actors[0].signal_target_slot = 4;
 
         // Off-ball PreSwitch: away pos 2 switches onto off 4 (neither is ball owner 0)
@@ -1411,12 +1440,18 @@ mod wave3_tests {
         let depth = |xy: [f64; 2]| (rim_h.0 - xy[0]) * dir_h;
         assert!(depth(zone_targets_h[0]) > depth(zone_targets_h[2]) + 1.0);
         assert!(depth(zone_targets_h[1]) > depth(zone_targets_h[3]) + 1.0);
-        assert!(depth(zone_targets_h[4]) < 3.0, "Middle anchor must protect paint");
+        assert!(
+            depth(zone_targets_h[4]) < 3.0,
+            "Middle anchor must protect paint"
+        );
 
         // Top-left guard (pos 0, side = +dir_h) must have GuardBall since ball is on +y wing
         let aff_top0 = e_home.extract_affordances(5, 0, 1);
         assert!(
-            aff_top0.as_slice().iter().any(|c| c.kind == IntentKind::GuardBall),
+            aff_top0
+                .as_slice()
+                .iter()
+                .any(|c| c.kind == IntentKind::GuardBall),
             "Strong-side top zone guard must step out to GuardBall"
         );
 
@@ -1527,13 +1562,7 @@ mod wave3_tests {
             engine.state.players[usize::from(r)].y_m = -5.5 + (i as f64) * 3.0;
         }
         // Pack 3 defenders low (< 5.2m) and 2 defenders at top (~6.0m) -> classic 2-3 visual signature
-        let zone_pos = [
-            (6.0, 2.0),
-            (6.0, -2.0),
-            (2.4, 3.0),
-            (2.4, -3.0),
-            (1.8, 0.0),
-        ];
+        let zone_pos = [(6.0, 2.0), (6.0, -2.0), (2.4, 3.0), (2.4, -3.0), (1.8, 0.0)];
         for (i, &(d, y)) in zone_pos.iter().enumerate() {
             engine.state.players[usize::from(a[i])].x_m = rim.0 - dir * d;
             engine.state.players[usize::from(a[i])].y_m = y;
@@ -1582,7 +1611,10 @@ mod wave3_tests {
         e.update_all_player_beliefs();
         // pos 0 wins ball_y == 0.0 GuardBall tie-break deterministically
         let aff0 = e.extract_affordances(5, 0, 1);
-        assert!(aff0.as_slice().iter().any(|c| c.kind == IntentKind::GuardBall));
+        assert!(aff0
+            .as_slice()
+            .iter()
+            .any(|c| c.kind == IntentKind::GuardBall));
         let aff4 = e.extract_affordances(9, 0, 1);
         let help4 = aff4
             .as_slice()
@@ -1634,8 +1666,11 @@ mod wave3_tests {
         e2.state.ball.owner_slot = Some(0);
         e2.state.ball.position_m = [rim2.0 - dir2 * 7.2, 3.2, 1.0];
         // Shooter slot 1 at weak wing, height < 201cm, 3PT >= 75
-        e2.teams[0].players[usize::from(h2[1]) % 15].physical.height_cm = 193.0;
-        e2.teams[0].players[usize::from(h2[1]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] = 85;
+        e2.teams[0].players[usize::from(h2[1]) % 15]
+            .physical
+            .height_cm = 193.0;
+        e2.teams[0].players[usize::from(h2[1]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] =
+            85;
         e2.state.players[usize::from(h2[1])].x_m = rim2.0 - dir2 * 7.2;
         e2.state.players[usize::from(h2[1])].y_m = -2.5;
         for (i, &r) in h2.iter().enumerate().skip(2) {
@@ -1651,7 +1686,10 @@ mod wave3_tests {
         e2.update_all_player_beliefs();
         let aff_sh = e2.extract_affordances(1, 0, 1);
         assert!(
-            aff_sh.as_slice().iter().any(|c| c.kind == IntentKind::Relocate && c.target_xy[1] > 5.0),
+            aff_sh
+                .as_slice()
+                .iter()
+                .any(|c| c.kind == IntentKind::Relocate && c.target_xy[1] > 5.0),
             "Shooter must generate strong-side corner overload Relocate against observed 2-3 zone"
         );
     }
@@ -1708,7 +1746,10 @@ mod wave3_tests {
         // Pos 2 does NOT double-trap
         let aff2 = e_h.extract_affordances(7, 0, 1);
         assert!(
-            !aff2.as_slice().iter().any(|c| c.kind == IntentKind::GuardBall),
+            !aff2
+                .as_slice()
+                .iter()
+                .any(|c| c.kind == IntentKind::GuardBall),
             "Non-closest FCP defender must not pile onto sideline trap"
         );
         // Pos 4 stays deep safety (HelpRim)
@@ -1718,7 +1759,10 @@ mod wave3_tests {
             .iter()
             .find(|c| c.kind == IntentKind::HelpRim)
             .expect("FCP pos 4 must act as deep safety HelpRim");
-        assert!(safe4.target_xy[0] * dir_h > 0.0, "Deep safety must stay on frontcourt side");
+        assert!(
+            safe4.target_xy[0] * dir_h > 0.0,
+            "Deep safety must stay on frontcourt side"
+        );
 
         // 180-degree rotated Away offense vs Home FullCourtPress
         let mut e_a = make_live_engine(6401);

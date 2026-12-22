@@ -913,17 +913,13 @@ pub struct PhysicalProfile {
 impl PhysicalProfile {
     /// Unified isotropic body radius (aligned with sagittal/coronal torso mean; PG ~0.205m, SF ~0.235m, C ~0.265m).
     pub fn collision_radius_m(&self) -> f64 {
-        (0.205
-            + (self.weight_kg - 84.0) * 0.0011
-            + (self.height_cm - 188.0) * 0.0008)
+        (0.205 + (self.weight_kg - 84.0) * 0.0011 + (self.height_cm - 188.0) * 0.0008)
             .clamp(0.190, 0.275)
     }
 
     /// Sagittal (chest-to-back athletic stance) half-thickness along the player's facing axis.
     pub fn torso_depth_half_m(&self) -> f64 {
-        (0.145
-            + (self.weight_kg - 84.0) * 0.0009
-            + (self.height_cm - 188.0) * 0.0004)
+        (0.145 + (self.weight_kg - 84.0) * 0.0009 + (self.height_cm - 188.0) * 0.0004)
             .clamp(0.135, 0.195)
     }
 
@@ -941,7 +937,7 @@ impl PhysicalProfile {
         (self.shoulder_half_width_m()
             + 0.055
             + ((self.weight_kg - 84.0) * 0.0007).clamp(0.0, 0.030))
-            .clamp(0.285, 0.385)
+        .clamp(0.285, 0.385)
     }
 
     pub fn shot_release_base_z_m(&self) -> f64 {

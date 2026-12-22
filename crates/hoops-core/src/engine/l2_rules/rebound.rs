@@ -536,8 +536,7 @@ impl SimulationEngine {
                         PlayerActionState::ShootJumper
                             | PlayerActionState::Layup
                             | PlayerActionState::Dunk
-                    )
-                {
+                    ) {
                     w * 0.45
                 } else {
                     w
@@ -873,8 +872,8 @@ impl SimulationEngine {
             }
             self.state.possession_side = Some(win_side);
             if !is_off {
-                self.reset_possession_epoch();
                 self.record_defense_possession_outcome(win_team_idx, 1 - win_team_idx, 0);
+                self.reset_possession_epoch();
                 if from_loose_pass {
                     self.start_offensive_possession(win_team_idx, false, true);
                 }

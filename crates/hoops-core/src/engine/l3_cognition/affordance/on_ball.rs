@@ -601,13 +601,12 @@ impl SimulationEngine {
         let drive_net_ev = (1.0 - p_tov) * v_finish;
 
         // M61 进攻端挡拆 Read & React（纯 WorldBelief）：遭遇双人夹击（Blitz）时惩罚硬突，鼓励出球惩罚短顺下
-        let blitz_trap_pen = if ctx.nearby_screener_xy.is_some()
-            && ctx.corridor.close_def_count >= 2
-        {
-            0.22_f32
-        } else {
-            0.0_f32
-        };
+        let blitz_trap_pen =
+            if ctx.nearby_screener_xy.is_some() && ctx.corridor.close_def_count >= 2 {
+                0.22_f32
+            } else {
+                0.0_f32
+            };
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
@@ -780,8 +779,7 @@ impl SimulationEngine {
             let my_role = coach.slot_roles[ctx.slot % 5];
             let t_role = coach.slot_roles[t_pos];
             let is_hub_entry = ctx.dist_rim > 4.2
-                && t_role
-                    == crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
+                && t_role == crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
                 && matches!(
                     coach.play_concept,
                     PlayConcept::SplitAction | PlayConcept::HornsAction | PlayConcept::PostIso
@@ -794,8 +792,7 @@ impl SimulationEngine {
                     crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
                         | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
                 )
-                && t_role
-                    == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
+                && t_role == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
                 && target_nearest_def > 1.05;
 
             // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（锚定局势半场 EPV，杜绝 1.16 虚高底价）
@@ -811,7 +808,9 @@ impl SimulationEngine {
             };
             let t_reset_ev = if !t_in_backcourt && target_nearest_def > 1.80 {
                 sit_reset + press_skip_boost
-            } else if !t_in_backcourt && (target_nearest_def > 1.35 || (is_hub_entry && target_nearest_def > 1.00)) {
+            } else if !t_in_backcourt
+                && (target_nearest_def > 1.35 || (is_hub_entry && target_nearest_def > 1.00))
+            {
                 sit_reset * 0.97 + press_skip_boost
             } else if t_in_backcourt {
                 // 后场回传仅作为避险过渡，价值随 8 秒紧迫度下降；面对后场紧逼/夹击时奖励向前场推进的破紧逼出球
@@ -964,12 +963,13 @@ impl SimulationEngine {
         let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
         let above_break = (ctx.rim_xy.0 - ctx.my_xy[0]) * ctx.attack_dir >= break_dx_from_rim;
         let hold_ticks = if harness.ball_acquired_tick > 0 {
-            self.state.sim_tick.saturating_sub(harness.ball_acquired_tick)
+            self.state
+                .sim_tick
+                .saturating_sub(harness.ball_acquired_tick)
         } else {
             ctx.pass_age
         };
-        let owner_hold_s =
-            (hold_ticks.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
+        let owner_hold_s = (hold_ticks.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
         let my_role = coach.slot_roles[ctx.slot % 5];
         let is_primary_initiator =
             my_role == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator;
@@ -1057,7 +1057,11 @@ impl SimulationEngine {
             } else {
                 0.15_f32
             };
-            let concept_scale = if is_non_pnr_concept { 0.55_f32 } else { 1.0_f32 };
+            let concept_scale = if is_non_pnr_concept {
+                0.55_f32
+            } else {
+                1.0_f32
+            };
             let gain = raw_gain * role_scale * concept_scale;
             let non_initiator_discount = if is_primary_initiator || is_capable_secondary {
                 0.0_f32
@@ -1128,12 +1132,13 @@ impl SimulationEngine {
         };
 
         let hold_ticks = if harness.ball_acquired_tick > 0 {
-            self.state.sim_tick.saturating_sub(harness.ball_acquired_tick)
+            self.state
+                .sim_tick
+                .saturating_sub(harness.ball_acquired_tick)
         } else {
             ctx.pass_age
         };
-        let owner_hold_s =
-            (hold_ticks.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
+        let owner_hold_s = (hold_ticks.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
         let intent_hold_s = if harness.intent.kind == IntentKind::Hold {
             f32::from(harness.intent.elapsed_ticks) * 0.1
         } else {

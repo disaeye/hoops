@@ -458,75 +458,78 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     let mut used_in = [false; 30];
     let mut used_out = [false; 30];
 
-    let pick_best_bench =
-        |role_pref: usize,
-         allow_locked_reentry: bool,
-         prefer_deep_bench: bool,
-         max_fouls_excl: Option<u8>,
-         used: &[bool; 30]|
-         -> Option<usize> {
-            const TIE_EPS: f64 = 1.0e-9;
-            let sub_in_floor = tunables.coach.rotation_sub_in_stamina;
-            let mut best: Option<(usize, u8, f64, f64, u8)> = None;
-            for rank in 0..roster_len {
-                let r = team_offset + rank;
-                if used[r] {
-                    continue;
-                }
-                let p = &players[r];
-                if !p.is_present
-                    || p.on_court_slot.is_some()
-                    || p.ejected
-                    || p.locked_out_for_game
-                    || p.foul_out_seq.is_some()
-                    || !matches!(p.injury_state, PlayerInjuryState::Healthy)
-                {
-                    continue;
-                }
-                if max_fouls_excl.is_some_and(|limit| p.personal_fouls >= limit) {
-                    continue;
-                }
-                if is_fiba
-                    && p.fiba_sub_reentry_lock == FibaSubReentryLock::SubbedOutCannotReenter
-                    && !allow_locked_reentry
-                {
-                    continue;
-                }
-                let snap = &team_snap.players[rank];
-                let role_score = snap.functional.scores[role_pref.min(8)];
-                let cid = canonical_actor_id(canonical_team_id, rank);
-                let ready_tier = u8::from(p.cumulative_stamina >= sub_in_floor);
-                // 正常轮换按“已恢复体能的首发/核心轮换优先 + 角色适配 + 体能微调”选人，
-                // 避免 100.0% 体能的饮水机球员永远压过 95% 体能的休息完毕首发核心；
-                // 垃圾时间则反过来优先派替补出场。
-                let tier_bonus = if prefer_deep_bench {
-                    if rank >= 5 { 25.0 } else { 0.0 }
-                } else if rank < 5 {
-                    28.0
-                } else if rank < 8 {
-                    12.0
+    let pick_best_bench = |role_pref: usize,
+                           allow_locked_reentry: bool,
+                           prefer_deep_bench: bool,
+                           max_fouls_excl: Option<u8>,
+                           used: &[bool; 30]|
+     -> Option<usize> {
+        const TIE_EPS: f64 = 1.0e-9;
+        let sub_in_floor = tunables.coach.rotation_sub_in_stamina;
+        let mut best: Option<(usize, u8, f64, f64, u8)> = None;
+        for rank in 0..roster_len {
+            let r = team_offset + rank;
+            if used[r] {
+                continue;
+            }
+            let p = &players[r];
+            if !p.is_present
+                || p.on_court_slot.is_some()
+                || p.ejected
+                || p.locked_out_for_game
+                || p.foul_out_seq.is_some()
+                || !matches!(p.injury_state, PlayerInjuryState::Healthy)
+            {
+                continue;
+            }
+            if max_fouls_excl.is_some_and(|limit| p.personal_fouls >= limit) {
+                continue;
+            }
+            if is_fiba
+                && p.fiba_sub_reentry_lock == FibaSubReentryLock::SubbedOutCannotReenter
+                && !allow_locked_reentry
+            {
+                continue;
+            }
+            let snap = &team_snap.players[rank];
+            let role_score = snap.functional.scores[role_pref.min(8)];
+            let cid = canonical_actor_id(canonical_team_id, rank);
+            let ready_tier = u8::from(p.cumulative_stamina >= sub_in_floor);
+            // 正常轮换按“已恢复体能的首发/核心轮换优先 + 角色适配 + 体能微调”选人，
+            // 避免 100.0% 体能的饮水机球员永远压过 95% 体能的休息完毕首发核心；
+            // 垃圾时间则反过来优先派替补出场。
+            let tier_bonus = if prefer_deep_bench {
+                if rank >= 5 {
+                    25.0
                 } else {
                     0.0
-                };
-                let eff_score = tier_bonus + role_score + p.cumulative_stamina * 0.08;
-                let cand = (r, ready_tier, eff_score, p.cumulative_stamina, cid);
-                let better = match best {
-                    None => true,
-                    Some(b) => {
-                        let score_tie = (cand.2 - b.2).abs() <= TIE_EPS;
-                        let stam_tie = (cand.3 - b.3).abs() <= TIE_EPS;
-                        cand.1 > b.1
-                            || (cand.1 == b.1 && cand.2 > b.2 + TIE_EPS)
-                            || (cand.1 == b.1 && score_tie && cand.3 > b.3 + TIE_EPS)
-                            || (cand.1 == b.1 && score_tie && stam_tie && cand.4 < b.4)
-                    }
-                };
-                if better {
-                    best = Some(cand);
                 }
+            } else if rank < 5 {
+                28.0
+            } else if rank < 8 {
+                12.0
+            } else {
+                0.0
+            };
+            let eff_score = tier_bonus + role_score + p.cumulative_stamina * 0.08;
+            let cand = (r, ready_tier, eff_score, p.cumulative_stamina, cid);
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    let score_tie = (cand.2 - b.2).abs() <= TIE_EPS;
+                    let stam_tie = (cand.3 - b.3).abs() <= TIE_EPS;
+                    cand.1 > b.1
+                        || (cand.1 == b.1 && cand.2 > b.2 + TIE_EPS)
+                        || (cand.1 == b.1 && score_tie && cand.3 > b.3 + TIE_EPS)
+                        || (cand.1 == b.1 && score_tie && stam_tie && cand.4 < b.4)
+                }
+            };
+            if better {
+                best = Some(cand);
             }
-            best.map(|b| b.0)
-        };
+        }
+        best.map(|b| b.0)
+    };
 
     // P1: Mandatory out (bypasses P0 lock & allows locked reentry only if no unlocked bench left)
     let mut still_on = [0usize; 5];
@@ -615,7 +618,9 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
             if p.personal_fouls >= limit
                 && can_sub_out_voluntary(r, &used_in, &on_court_buf[..on_court_len], &used_out)
             {
-                if let Some(in_r) = pick_best_bench(6, on_court_count < 5, false, Some(limit), &used_in) {
+                if let Some(in_r) =
+                    pick_best_bench(6, on_court_count < 5, false, Some(limit), &used_in)
+                {
                     if players[in_r].personal_fouls < limit {
                         used_in[in_r] = true;
                         used_out[r] = true;
@@ -1079,7 +1084,6 @@ pub fn update_clutch_coaching_flags(
     team_state.intentional_foul_mode || foul_up_three_active
 }
 
-
 #[cfg(test)]
 mod m46_rotation_priority_tests {
     use super::*;
@@ -1124,7 +1128,8 @@ mod m46_rotation_priority_tests {
             upcoming_offense: None,
         });
         assert!(
-            subs.iter().any(|&(out_r, in_r, tier)| out_r == 0 && in_r == 4 && tier == 3),
+            subs.iter()
+                .any(|&(out_r, in_r, tier)| out_r == 0 && in_r == 4 && tier == 3),
             "rested starter rank 4 (stamina=90) must enter over 100% deep bench, got {subs:?}"
         );
 
@@ -1148,7 +1153,9 @@ mod m46_rotation_priority_tests {
             upcoming_offense: None,
         });
         assert!(
-            q3_subs.iter().any(|&(out_r, in_r, tier)| out_r == 5 && in_r == 4 && tier == 4),
+            q3_subs
+                .iter()
+                .any(|&(out_r, in_r, tier)| out_r == 5 && in_r == 4 && tier == 4),
             "Q3 12:00.0 must restore rested starter 4 over bench player 5, got {q3_subs:?}"
         );
 

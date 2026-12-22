@@ -42,10 +42,9 @@ impl SimulationEngine {
         let belief = &harness.belief;
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
         let my_xy = belief.actors[slot].pos_xy;
-        let nav_bounds = self.geom.inbounds_nav_bounds_xy(
-            feasibility::NAV_MARGIN_X_M,
-            feasibility::NAV_MARGIN_Y_M,
-        );
+        let nav_bounds = self
+            .geom
+            .inbounds_nav_bounds_xy(feasibility::NAV_MARGIN_X_M, feasibility::NAV_MARGIN_Y_M);
         let dist_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
 
         let three_attr = f32::from(snap.attributes[AttrIdx::ThreePoint]) / 99.0;
@@ -245,17 +244,14 @@ impl SimulationEngine {
                             handler_xy[0] + attack_dir * 5.2,
                             opp_side * (self.geom.half_width_m - 2.0),
                         ),
-                        2 => (
-                            attack_dir * 2.2,
-                            -opp_side * (self.geom.half_width_m - 1.8),
-                        ),
-                        _ => (
-                            attack_dir * 6.5,
-                            opp_side * (self.geom.half_width_m - 2.4),
-                        ),
+                        2 => (attack_dir * 2.2, -opp_side * (self.geom.half_width_m - 1.8)),
+                        _ => (attack_dir * 6.5, opp_side * (self.geom.half_width_m - 2.4)),
                     };
                     let (ox, oy) = nav_bounds.clamp(
-                        raw_x.clamp(-self.geom.half_length_m + 1.2, self.geom.half_length_m - 1.2),
+                        raw_x.clamp(
+                            -self.geom.half_length_m + 1.2,
+                            self.geom.half_length_m - 1.2,
+                        ),
                         raw_y,
                     );
                     out.push(Affordance {
@@ -294,10 +290,10 @@ impl SimulationEngine {
                     mid_shell_defs += 1;
                 }
             }
-            let zone_shell_observed = low_shell_defs >= 3
-                && (low_shell_defs + mid_shell_defs) >= 4;
+            let zone_shell_observed = low_shell_defs >= 3 && (low_shell_defs + mid_shell_defs) >= 4;
             if zone_shell_observed {
-                let nail_depth = (self.geom.paint_length_m - self.geom.rim_offset_m + 0.15).max(3.85);
+                let nail_depth =
+                    (self.geom.paint_length_m - self.geom.rim_offset_m + 0.15).max(3.85);
                 let (nx, ny) = nav_bounds.clamp(rim_xy.0 - attack_dir * nail_depth, 0.0);
                 let nail_clear = (0..5).all(|o_pos| {
                     let o_slot = off_idx * 5 + o_pos;
@@ -421,9 +417,10 @@ impl SimulationEngine {
             0.0
         };
         let def_chasing_out = my_def_d < 2.2 && def_v_rim < -1.35;
-        let run_speed =
-            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap)
-                * 0.78;
+        let run_speed = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+            &self.tunables,
+            snap,
+        ) * 0.78;
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
         let my_fatigue = crate::rotation::player_fatigue(
@@ -895,9 +892,10 @@ impl SimulationEngine {
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
-        let run_speed =
-            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap)
-                * 0.78;
+        let run_speed = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+            &self.tunables,
+            snap,
+        ) * 0.78;
         let my_rhythm = self.state.players[usize::from(roster)].rhythm_score
             + self.state.team_states[off_idx].team_momentum * 0.25;
 
@@ -1550,9 +1548,10 @@ impl SimulationEngine {
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
         let handler_in_corner = has_handler && is_in_corner_trap(&self.geom, handler_xy);
-        let run_speed =
-            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap)
-                * 0.78;
+        let run_speed = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+            &self.tunables,
+            snap,
+        ) * 0.78;
         let my_rhythm = self.state.players[usize::from(roster)].rhythm_score
             + self.state.team_states[off_idx].team_momentum * 0.25;
 

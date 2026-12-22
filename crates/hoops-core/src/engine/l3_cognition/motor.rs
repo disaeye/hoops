@@ -665,7 +665,10 @@ impl SimulationEngine {
                                     if (ds.pos_xy[0] - my_xy[0]) * attack_dir > -1.0 {
                                         def_ahead += 1;
                                     }
-                                    let d = libm::hypot(ds.pos_xy[0] - my_xy[0], ds.pos_xy[1] - my_xy[1]);
+                                    let d = libm::hypot(
+                                        ds.pos_xy[0] - my_xy[0],
+                                        ds.pos_xy[1] - my_xy[1],
+                                    );
                                     if d < nearest_bc_def {
                                         nearest_bc_def = d;
                                     }
@@ -818,7 +821,8 @@ impl SimulationEngine {
                         ),
                         IntentKind::TransitionBack => {
                             let my_d_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
-                            let ball_d_rim = libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
+                            let ball_d_rim =
+                                libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
                             let behind_ball = my_d_rim > ball_d_rim - 1.5;
                             let need_sprint = behind_ball || dist_to_tgt > 3.5;
                             (
@@ -895,8 +899,9 @@ impl SimulationEngine {
                                 } else {
                                     None
                                 };
-                                let lost_man = man_b
-                                    .is_some_and(|mb| mb.active && !mb.visible && mb.staleness_ticks >= 2);
+                                let lost_man = man_b.is_some_and(|mb| {
+                                    mb.active && !mb.visible && mb.staleness_ticks >= 2
+                                });
                                 if !lost_man && use_sprint && dist_to_tgt > 2.2 {
                                     [tx, ty]
                                 } else {
@@ -997,16 +1002,22 @@ impl SimulationEngine {
                                     let to_by = ball_xy[1] - my_xy[1];
                                     let dot_b = ux * to_bx + uy * to_by;
                                     let sign = if dot_b.abs() >= 0.15 {
-                                        if dot_b > 0.0 { 1.0 } else { -1.0 }
+                                        if dot_b > 0.0 {
+                                            1.0
+                                        } else {
+                                            -1.0
+                                        }
                                     } else {
-                                        let cur_f = self.state.players[usize::from(roster)].facing_rad;
+                                        let cur_f =
+                                            self.state.players[usize::from(roster)].facing_rad;
                                         if ux * libm::cos(cur_f) + uy * libm::sin(cur_f) >= 0.0 {
                                             1.0
                                         } else {
                                             -1.0
                                         }
                                     };
-                                    nav_face = [my_xy[0] + ux * sign * 2.0, my_xy[1] + uy * sign * 2.0];
+                                    nav_face =
+                                        [my_xy[0] + ux * sign * 2.0, my_xy[1] + uy * sign * 2.0];
                                 }
                             }
                             (
@@ -1050,13 +1061,12 @@ impl SimulationEngine {
                 }
             };
 
-            let final_target_xy = if h.intent.kind == IntentKind::SetScreen
-                && speed_mode == SpeedMode::HoldGround
-            {
-                my_xy
-            } else {
-                [tx, ty]
-            };
+            let final_target_xy =
+                if h.intent.kind == IntentKind::SetScreen && speed_mode == SpeedMode::HoldGround {
+                    my_xy
+                } else {
+                    [tx, ty]
+                };
             self.player_harnesses[slot].motor = MotorCommand {
                 target_xy: final_target_xy,
                 speed_mode,
@@ -1228,6 +1238,7 @@ impl SimulationEngine {
         if (self.state.play_screen_contact_ds[off_idx] > 0 || self.screen_used_this_tick)
             && self.pending_audit.pnr_events.is_empty()
         {
+            let pre_sw = self.consume_pre_switch_triggered(def_idx);
             self.pending_audit.pnr_events.push(PnrAuditEvent {
                 tick: self.state.sim_tick,
                 possession_id: self.state.possession_id,
@@ -1243,7 +1254,7 @@ impl SimulationEngine {
                 extra_pass_to_corner: false,
                 open_corner_3_attempt: false,
                 handler_tov: false,
-                pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
+                pre_switch_triggered: pre_sw,
                 big_forced_iso: false,
             });
         }
@@ -1406,6 +1417,7 @@ impl SimulationEngine {
                         self.pending_shot_off_screen = Some((self.state.possession_id, owner_r));
                         if self.pending_audit.pnr_events.is_empty() {
                             let is_three = self.geom.is_three_pointer(ox, oy, attack_dir);
+                            let pre_sw = self.consume_pre_switch_triggered(def_idx);
                             self.pending_audit.pnr_events.push(PnrAuditEvent {
                                 tick: self.state.sim_tick,
                                 possession_id: self.state.possession_id,
@@ -1421,7 +1433,7 @@ impl SimulationEngine {
                                 extra_pass_to_corner: false,
                                 open_corner_3_attempt: false,
                                 handler_tov: false,
-                                pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
+                                pre_switch_triggered: pre_sw,
                                 big_forced_iso: false,
                             });
                         }
@@ -1465,8 +1477,9 @@ impl SimulationEngine {
                 let rim_prog_v = (shooter.vx_m_s * to_rim_x + shooter.vy_m_s * to_rim_y) / to_rim_d;
                 let in_body_contact = self.state.slot_contact_timer_ds[slot] > 0;
                 if in_body_contact && rim_prog_v < 1.85 && to_rim_d > 2.0 {
-                    self.player_harnesses[slot].drive_stall_ticks =
-                        self.player_harnesses[slot].drive_stall_ticks.saturating_add(1);
+                    self.player_harnesses[slot].drive_stall_ticks = self.player_harnesses[slot]
+                        .drive_stall_ticks
+                        .saturating_add(1);
                 } else {
                     self.player_harnesses[slot].drive_stall_ticks = 0;
                 }
@@ -1493,6 +1506,7 @@ impl SimulationEngine {
                 self.state.ball.ball_state = BallState::Dribble;
                 self.sync_ball_with_owner();
                 if used_screen_recently && self.pending_audit.pnr_events.is_empty() {
+                    let pre_sw = self.consume_pre_switch_triggered(def_idx);
                     self.pending_audit.pnr_events.push(PnrAuditEvent {
                         tick: self.state.sim_tick,
                         possession_id: self.state.possession_id,
@@ -1508,7 +1522,7 @@ impl SimulationEngine {
                         extra_pass_to_corner: false,
                         open_corner_3_attempt: false,
                         handler_tov: false,
-                        pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
+                        pre_switch_triggered: pre_sw,
                         big_forced_iso: false,
                     });
                 }
@@ -1580,7 +1594,8 @@ impl SimulationEngine {
         let pass_skill = (0.65 * f64::from(passer_snap.attributes[AttrIdx::PassAccuracy])
             + 0.35 * f64::from(passer_snap.attributes[AttrIdx::Strength]))
             / 99.0;
-        let sc_urg = ((60.0 - f64::from(self.state.shot_clock_ds.unwrap_or(240).min(240))) / 60.0).clamp(0.0, 1.0);
+        let sc_urg = ((60.0 - f64::from(self.state.shot_clock_ds.unwrap_or(240).min(240))) / 60.0)
+            .clamp(0.0, 1.0);
         let raw_init_dist = libm::hypot(rx - px, ry - py).max(0.5);
         let pass_speed_mps = crate::physics::pass::dynamic_pass_speed_mps(
             crate::physics::pass::CHEST,
@@ -1602,8 +1617,7 @@ impl SimulationEngine {
         );
         // 长传/后场推进传球随距离衰减提前量，防止外推点超出接球人物理可达包络
         let raw_pass_dist = libm::hypot(rx - px, ry - py);
-        let dist_decay =
-            crate::engine::l2_rules::pass_flight::pass_lead_dist_decay(raw_pass_dist);
+        let dist_decay = crate::engine::l2_rules::pass_flight::pass_lead_dist_decay(raw_pass_dist);
         let lead_factor = raw_lead * dist_decay;
         let Some(validated_lead) = feasibility::solve_intercept_xy(
             &self.geom,
@@ -1766,6 +1780,7 @@ impl SimulationEngine {
         });
 
         if used_screen_recently && self.pending_audit.pnr_events.is_empty() {
+            let pre_sw = self.consume_pre_switch_triggered(def_idx);
             self.pending_audit.pnr_events.push(PnrAuditEvent {
                 tick: self.state.sim_tick,
                 possession_id: self.state.possession_id,
@@ -1781,7 +1796,7 @@ impl SimulationEngine {
                 extra_pass_to_corner: is_extra_pass,
                 open_corner_3_attempt: false,
                 handler_tov: false,
-                pre_switch_triggered: (0..5).any(|p| self.player_harnesses[def_idx * 5 + p].pre_switch_committed),
+                pre_switch_triggered: pre_sw,
                 big_forced_iso: false,
             });
         }
@@ -1812,7 +1827,6 @@ impl SimulationEngine {
         }
         (best_slot, best_r, best_d)
     }
-
 }
 
 #[cfg(test)]
@@ -2201,14 +2215,20 @@ mod potential_field_tests {
         man.staleness_ticks = 3;
 
         let tgt = off_ball_def_face_target(my_xy, ball_xy, Some(&man));
-        assert_eq!(tgt, man.pos_xy, "must immediately check last-known matchup position");
+        assert_eq!(
+            tgt, man.pos_xy,
+            "must immediately check last-known matchup position"
+        );
 
         man.staleness_ticks = 10;
         let sweep = off_ball_def_face_target(my_xy, ball_xy, Some(&man));
         // Should look away from the ball into the unseen hemisphere
         let dot_ball = (sweep[0] - my_xy[0]) * (ball_xy[0] - my_xy[0])
             + (sweep[1] - my_xy[1]) * (ball_xy[1] - my_xy[1]);
-        assert!(dot_ball < 0.0, "deep stale scan must sweep opposite the ball");
+        assert!(
+            dot_ball < 0.0,
+            "deep stale scan must sweep opposite the ball"
+        );
     }
 
     #[test]

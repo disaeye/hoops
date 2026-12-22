@@ -119,7 +119,10 @@ impl SimulationEngine {
                         let vertical = f64::from(
                             self.teams[def_idx].players[rank].attributes[AttrIdx::Vertical],
                         );
-                        player.vz_m_s = crate::engine::l2_rules::shot_execution::defender_flight_block_takeoff(vertical);
+                        player.vz_m_s =
+                            crate::engine::l2_rules::shot_execution::defender_flight_block_takeoff(
+                                vertical,
+                            );
                         player.action_state = PlayerActionState::ContestJump;
                         player.action_timer_ds = 5;
                     }
@@ -203,7 +206,8 @@ impl SimulationEngine {
         }
         let shooter_occlusion = {
             let sh_p = &self.state.players[usize::from(sctx.shooter_roster_idx)];
-            let sh_rank = usize::from(sctx.shooter_roster_idx).saturating_sub(shooter_team_idx * 15);
+            let sh_rank =
+                usize::from(sctx.shooter_roster_idx).saturating_sub(shooter_team_idx * 15);
             let sh_snap = &self.teams[shooter_team_idx].players[sh_rank];
             Some((
                 [sh_p.x_m, sh_p.y_m],
@@ -528,9 +532,9 @@ impl SimulationEngine {
                     self.state.ball.last_touched_by_slot = Some(d_slot);
                     self.state.ball.last_passer_roster_idx = None;
                     self.state.possession_side = Some(shooter_side.opponent());
+                    self.record_defense_possession_outcome(def_idx, shooter_team_idx, 0);
                     self.reset_possession_epoch();
                     self.reset_substage_counters();
-                    self.record_defense_possession_outcome(def_idx, shooter_team_idx, 0);
                     self.record_shot_outcome_in_memory(
                         shooter_team_idx,
                         sctx.shooter_roster_idx,
@@ -740,8 +744,7 @@ impl SimulationEngine {
             };
             self.state.ball.velocity_m_s[0] *= horiz_keep;
             self.state.ball.velocity_m_s[1] *= horiz_keep;
-            self.state.ball.velocity_m_s[2] =
-                self.state.ball.velocity_m_s[2].clamp(-3.1, -1.7);
+            self.state.ball.velocity_m_s[2] = self.state.ball.velocity_m_s[2].clamp(-3.1, -1.7);
             self.state.ball.ball_state = BallState::Loose;
             self.state.ball_fx_flags |= 0x10;
             self.state.ball_fx_timer_ds = 6;
