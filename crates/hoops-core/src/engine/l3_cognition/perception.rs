@@ -11,6 +11,55 @@ use crate::enums::{BallState, CommandSide, DribbleStatus, PlayerActionState, ROS
 use hoops_spec::AttrIdx;
 
 const DT_S: f64 = 0.1;
+/// 场上语音呼叫（CallScreen / SwitchCall）全向声学听觉半径（米，仅限同队队友）。
+pub(in crate::engine) const COURT_AUDIO_HEAR_RADIUS_M: f64 = 16.0;
+
+/// 统一视野外球员信念瞬态字段 TTL 衰减（消除各字段孤立衰减/永不衰减的漂移）。
+#[inline]
+pub(in crate::engine) fn decay_out_of_fov_actor(
+    prev: &mut BeliefSlot,
+    ball_visible: bool,
+    owner_slot_u8: u8,
+    target: usize,
+) {
+    // 1. 持球信念：若球可见且在他人手中则立即清零，否则 0.2s (2 拍) 后衰减
+    if ball_visible && owner_slot_u8 != target as u8 {
+        prev.has_ball = false;
+    } else {
+        prev.has_ball = prev.has_ball && prev.staleness_ticks <= 2;
+    }
+    // 2. 协同手势/信号：0.4s (4 拍) 后自然衰减清零
+    if prev.staleness_ticks >= 4 {
+        prev.signal_cue = PublicCue::None as u8;
+        prev.signal_target_slot = 0xFF;
+    }
+    // 3. 合球死球状态：0.5s (5 拍) 后衰减，避免长期误判视野外对手已死球
+    if prev.staleness_ticks >= 5 {
+        prev.dribble_gathered = false;
+    }
+    // 4. 任意非中性瞬时动作态（掩护/传球/投篮/封盖起跳/切入等）：0.6s (6 拍) 后统一衰减为 Jog
+    if prev.staleness_ticks >= 6
+        && prev.action_cue != PlayerActionState::Idle as u8
+        && prev.action_cue != PlayerActionState::Jog as u8
+        && prev.action_cue != PlayerActionState::Sprint as u8
+    {
+        prev.action_cue = PlayerActionState::Jog as u8;
+    }
+}
+
+/// 统一视野外球体信念 TTL 衰减与速度阻尼（避免不可见球永久保持旧飞行态/旧持球人）。
+#[inline]
+pub(in crate::engine) fn decay_out_of_fov_ball(bb: &mut BallBelief) {
+    bb.vel_xy[0] *= 0.82;
+    bb.vel_xy[1] *= 0.82;
+    if bb.staleness_ticks >= 5 {
+        bb.in_flight = false;
+        bb.is_shot = false;
+    }
+    if bb.staleness_ticks >= 8 {
+        bb.owner_slot = 0xFF;
+    }
+}
 
 /// 将角度差归一化到 `[-PI, PI]`。
 #[inline]
@@ -45,6 +94,15 @@ pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize)
         _ => return (PublicCue::None as u8, 0xFF),
     };
     if team_idx != off_idx {
+        let h = &engine.player_harnesses[actor_slot];
+        if h.intent.kind == IntentKind::SwitchAssign {
+            let tgt = if h.intent.target_slot < 10 && usize::from(h.intent.target_slot) / 5 == off_idx {
+                h.intent.target_slot
+            } else {
+                0xFF
+            };
+            return (PublicCue::SwitchCall as u8, tgt);
+        }
         return (PublicCue::None as u8, 0xFF);
     }
 
@@ -263,6 +321,13 @@ impl SimulationEngine {
                     continue;
                 }
                 if target == slot {
+                    let prev_had_ball = harness.belief.actors[target].has_ball;
+                    let now_has_ball = owner_slot_u8 == target as u8;
+                    if now_has_ball && !prev_had_ball {
+                        harness.ball_acquired_tick = sim_tick;
+                    } else if !now_has_ball {
+                        harness.ball_acquired_tick = 0;
+                    }
                     // 自身本体感觉永远精确可见
                     harness.belief.actors[target] = BeliefSlot {
                         pos_xy: pub_pos[target],
@@ -349,13 +414,21 @@ impl SimulationEngine {
                         has_ball: owner_slot_u8 == target as u8,
                         dribble_gathered: pub_gathered[target],
                         action_cue: pub_action[target],
-                        // 公开协同身体语言信号严格仅在视野锥内刷新，视野外即使首拍也不偷读
-                        signal_cue: if in_vision {
+                        // 公开协同信号：视觉身体语言严格限视野锥内；同队语音呼叫（CallScreen/SwitchCall）在听觉半径内全向可达
+                        signal_cue: if in_vision
+                            || (target / 5 == team_idx
+                                && dist <= COURT_AUDIO_HEAR_RADIUS_M
+                                && PublicCue::from_u8(pub_signal_cue[target]).is_vocal_call())
+                        {
                             pub_signal_cue[target]
                         } else {
                             PublicCue::None as u8
                         },
-                        signal_target_slot: if in_vision {
+                        signal_target_slot: if in_vision
+                            || (target / 5 == team_idx
+                                && dist <= COURT_AUDIO_HEAR_RADIUS_M
+                                && PublicCue::from_u8(pub_signal_cue[target]).is_vocal_call())
+                        {
                             pub_signal_target[target]
                         } else {
                             0xFF
@@ -385,32 +458,14 @@ impl SimulationEngine {
                     prev.staleness_ticks = prev.staleness_ticks.saturating_add(1);
                     prev.visible = false;
                     prev.active = true;
-                    // 严格局部观测：若球可见且明确在他人手中则直接清零旧持球信念，避免双持球人矛盾；否则仅保留 2 拍自然衰减
-                    if ball_visible && owner_slot_u8 != target as u8 {
-                        prev.has_ball = false;
-                    } else {
-                        prev.has_ball = prev.has_ball && prev.staleness_ticks <= 2;
-                    }
-                    // 视野外公开身体语言手势在 0.4s（4 拍）后自然衰减清零，避免过期手势残留
-                    if prev.staleness_ticks >= 4 {
-                        prev.signal_cue = PublicCue::None as u8;
-                        prev.signal_target_slot = 0xFF;
-                    }
-                    // 视野外瞬时动作状态（设掩护/传球/投篮/封盖起跳等）在 0.6s（6 拍）后自然衰减为常规移动，避免过期“幽灵掩护”长期锁死队友与防守判断
-                    if prev.staleness_ticks >= 6
-                        && matches!(
-                            prev.action_cue,
-                            x if x == PlayerActionState::SetScreen as u8
-                                || x == PlayerActionState::Pass as u8
-                                || x == PlayerActionState::Catch as u8
-                                || x == PlayerActionState::ShootJumper as u8
-                                || x == PlayerActionState::Layup as u8
-                                || x == PlayerActionState::Dunk as u8
-                                || x == PlayerActionState::ContestJump as u8
-                                || x == PlayerActionState::ReboundJump as u8
-                        )
+                    decay_out_of_fov_actor(prev, ball_visible, owner_slot_u8, target);
+                    // 球场全向语音通道：同队队友在听觉半径内喊挡拆/换防时，即使背对视野外也可听到语音指令
+                    if target / 5 == team_idx
+                        && dist <= COURT_AUDIO_HEAR_RADIUS_M
+                        && PublicCue::from_u8(pub_signal_cue[target]).is_vocal_call()
                     {
-                        prev.action_cue = PlayerActionState::Jog as u8;
+                        prev.signal_cue = pub_signal_cue[target];
+                        prev.signal_target_slot = pub_signal_target[target];
                     }
                 }
             }
@@ -437,6 +492,7 @@ impl SimulationEngine {
                 bb.pos_xy[1] = by;
                 bb.staleness_ticks = bb.staleness_ticks.saturating_add(1);
                 bb.visible = false;
+                decay_out_of_fov_ball(bb);
             }
             harness.belief.last_update_tick = sim_tick;
 
@@ -572,12 +628,13 @@ impl SimulationEngine {
         let own_alpha = if is_three { 0.28f32 } else { 0.20f32 };
         *own = *own * (1.0 - own_alpha) + sample * own_alpha;
 
-        // 2. 防守方全部 5 名球员公开目睹了这次投篮结果，更新对应槽位的外线热度记忆
+        // 2. 防守方全部 5 名球员公开目睹了这次投篮结果，按对方花名册索引（0..15）更新对应球员外线热度记忆（换人不串号）
         let def_idx = 1 - off_idx;
+        let shooter_rank = usize::from(shooter_roster) % 15;
         let alpha = if is_three { 0.32f32 } else { 0.12f32 };
         for d_pos in 0..5 {
             let d_slot = def_idx * 5 + d_pos;
-            let hot = &mut self.player_harnesses[d_slot].memory.shooter_hot_ema[shooter_pos];
+            let hot = &mut self.player_harnesses[d_slot].memory.shooter_hot_ema[shooter_rank];
             *hot = *hot * (1.0 - alpha) + sample * alpha;
         }
     }
@@ -746,9 +803,10 @@ mod tests {
             engine.state.players[usize::from(r)].y_m = 5.0;
         }
         engine.state.ball.owner_slot = Some(0);
+        // Visual-only cue (AttackRim) must NOT leak outside visual FOV
         engine.player_harnesses[0].intent = ActiveIntent {
-            kind: IntentKind::CallScreen,
-            target_slot: 4,
+            kind: IntentKind::Drive,
+            target_slot: 0xFF,
             ..ActiveIntent::default()
         };
         engine.player_harnesses[4].belief.last_update_tick = 0;
@@ -759,5 +817,120 @@ mod tests {
         assert!(!b.visible);
         assert_eq!(b.signal_cue, PublicCue::None as u8);
         assert_eq!(b.signal_target_slot, 0xFF);
+    }
+
+    #[test]
+    fn m57_unified_ttl_decay_clears_gathered_action_and_ball_belief() {
+        let mut slot = BeliefSlot {
+            pos_xy: [5.0, 1.0],
+            vel_xy: [2.0, 0.0],
+            z_m: 0.0,
+            vz_m_s: 0.0,
+            facing_rad: 0.0,
+            staleness_ticks: 5,
+            visible: false,
+            active: true,
+            has_ball: true,
+            dribble_gathered: true,
+            action_cue: PlayerActionState::Drive as u8,
+            signal_cue: PublicCue::AttackRim as u8,
+            signal_target_slot: 2,
+        };
+        decay_out_of_fov_actor(&mut slot, false, 0xFF, 0);
+        assert!(!slot.has_ball);
+        assert_eq!(slot.signal_cue, PublicCue::None as u8);
+        assert!(!slot.dribble_gathered, "dribble_gathered must decay at staleness >= 5");
+        assert_eq!(slot.action_cue, PlayerActionState::Drive as u8);
+
+        slot.staleness_ticks = 6;
+        decay_out_of_fov_actor(&mut slot, false, 0xFF, 0);
+        assert_eq!(
+            slot.action_cue,
+            PlayerActionState::Jog as u8,
+            "any non-neutral action_cue must decay to Jog at staleness >= 6"
+        );
+
+        let mut bb = BallBelief {
+            pos_xy: [3.0, 0.0],
+            vel_xy: [10.0, 0.0],
+            owner_slot: 2,
+            in_flight: true,
+            is_shot: true,
+            staleness_ticks: 5,
+            visible: false,
+        };
+        decay_out_of_fov_ball(&mut bb);
+        assert!(bb.vel_xy[0] < 9.0, "unseen ball velocity must damp");
+        assert!(!bb.in_flight && !bb.is_shot, "unseen ball flight flags must decay at staleness >= 5");
+        assert_eq!(bb.owner_slot, 2);
+
+        bb.staleness_ticks = 8;
+        decay_out_of_fov_ball(&mut bb);
+        assert_eq!(bb.owner_slot, 0xFF, "unseen ball owner_slot must decay at staleness >= 8");
+    }
+
+    #[test]
+    fn m57_court_audio_switch_call_heard_by_teammate_not_opponent() {
+        let mut engine = make_live_engine(77);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        engine.state.players[usize::from(h[0])].x_m = 4.0;
+        engine.state.players[usize::from(h[0])].y_m = 0.0;
+        engine.state.players[usize::from(a[0])].x_m = 5.0;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        engine.state.players[usize::from(a[4])].x_m = 9.0;
+        engine.state.players[usize::from(a[4])].y_m = 0.0;
+        engine.state.players[usize::from(a[4])].facing_rad = 0.0;
+        engine.state.players[usize::from(h[4])].x_m = 9.0;
+        engine.state.players[usize::from(h[4])].y_m = 1.0;
+        engine.state.players[usize::from(h[4])].facing_rad = 0.0;
+        engine.player_harnesses[5].intent = ActiveIntent {
+            kind: IntentKind::SwitchAssign,
+            target_slot: 0,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 10;
+        engine.update_all_player_beliefs();
+        assert_eq!(
+            engine.player_harnesses[9].belief.actors[5].signal_cue,
+            PublicCue::SwitchCall as u8,
+            "teammate defender within 16m must hear vocal SwitchCall even outside visual FOV"
+        );
+        assert_eq!(
+            engine.player_harnesses[4].belief.actors[5].signal_cue,
+            PublicCue::None as u8,
+            "opponent outside visual FOV must NOT receive teammate vocal SwitchCall"
+        );
+    }
+
+    #[test]
+    fn m57_shooter_hot_ema_is_per_player_roster_indexed_and_tracks_ball_acquired_tick() {
+        let mut engine = make_live_engine(88);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let shooter_r = h[0];
+        let bench_r = (shooter_r + 6) % 15;
+        engine.record_shot_outcome_in_memory(0, shooter_r, true, true);
+        engine.record_shot_outcome_in_memory(0, shooter_r, true, true);
+        let def_mem = engine.player_harnesses[5].memory;
+        assert!(
+            def_mem.shooter_hot_ema[usize::from(shooter_r) % 15] > 0.70,
+            "shooter's own roster index must heat up"
+        );
+        assert!(
+            (def_mem.shooter_hot_ema[usize::from(bench_r) % 15] - 0.50).abs() < 1e-5,
+            "other roster player must remain neutral 0.50 on substitution"
+        );
+
+        engine.state.ball.owner_slot = None;
+        engine.state.sim_tick = 20;
+        engine.update_all_player_beliefs();
+        assert_eq!(engine.player_harnesses[0].ball_acquired_tick, 0);
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.sim_tick = 25;
+        engine.update_all_player_beliefs();
+        assert_eq!(engine.player_harnesses[0].ball_acquired_tick, 25);
+        engine.state.sim_tick = 30;
+        engine.update_all_player_beliefs();
+        assert_eq!(engine.player_harnesses[0].ball_acquired_tick, 25);
     }
 }

@@ -999,7 +999,7 @@ impl SimulationEngine {
                     };
                     other_h.intent.commit_ticks = 0;
                     other_h.intent.target_slot = other_new_off_slot;
-                    other_h.intent.arrived_signaled = false;
+                    other_h.intent.action_engaged = false;
                     // 原子更新 other_def 本拍完整 motor 状态，彻底消除 1-tick 对位撕裂与槽位顺序不对称
                     let new_off_b = other_h.belief.actors[usize::from(other_new_off_slot)];
                     if new_off_b.active {

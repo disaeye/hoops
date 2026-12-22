@@ -114,8 +114,8 @@ mod wave4b2_tests {
             base_ev
         );
 
-        // Case B: Reset fresh belief and turn slot 4 AWAY from handler (OUTSIDE FOV).
-        // Handler is still calling CallScreen, but slot 4 cannot see the gesture -> NO boost!
+        // Case B: Turn slot 4 AWAY from handler (OUTSIDE visual FOV) but still within 16m audio radius:
+        // M57 Court Audio Call channel delivers teammate vocal CallScreen even when facing away!
         engine.player_harnesses[4].belief.last_update_tick = 0;
         engine.state.players[usize::from(h[4])].facing_rad = 0.0; // facing away (+x)
         engine.state.sim_tick = 3;
@@ -123,19 +123,17 @@ mod wave4b2_tests {
         assert!(!engine.player_harnesses[4].belief.actors[0].visible);
         assert_eq!(
             engine.player_harnesses[4].belief.actors[0].signal_cue,
-            PublicCue::None as u8
+            PublicCue::CallScreen as u8
         );
-        let out_fov_set = engine.extract_affordances(4, 0, 1);
-        let out_fov_screen = out_fov_set
-            .as_slice()
-            .iter()
-            .find(|a| a.kind == IntentKind::SetScreen)
-            .expect("out-of-FOV baseline SetScreen should still exist without boost");
-        assert!(
-            (out_fov_screen.expected_value - base_ev).abs() < 1.0e-5,
-            "CallScreen outside FOV must NOT boost SetScreen EV: out_fov={} vs base={}",
-            out_fov_screen.expected_value,
-            base_ev
+        // Case C: Move handler beyond 16m hearing radius while slot 4 faces away -> neither visual nor audio!
+        engine.player_harnesses[4].belief.last_update_tick = 0;
+        engine.state.players[usize::from(h[0])].x_m = -9.0;
+        engine.state.sim_tick = 4;
+        engine.update_all_player_beliefs();
+        assert!(!engine.player_harnesses[4].belief.actors[0].visible);
+        assert_eq!(
+            engine.player_harnesses[4].belief.actors[0].signal_cue,
+            PublicCue::None as u8
         );
     }
 

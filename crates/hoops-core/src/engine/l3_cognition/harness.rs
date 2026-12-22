@@ -44,6 +44,8 @@ pub enum PublicCue {
     SlipOrRoll = 4,
     /// 无球掩护人给射手/队友设无球掩护（Pin-Down / Flare / Split）
     OffBallScreen = 5,
+    /// 防守方队友语音呼喊换防（全向声学传播，不限于视野锥）
+    SwitchCall = 6,
 }
 
 impl PublicCue {
@@ -55,8 +57,15 @@ impl PublicCue {
             3 => Self::AttackRim,
             4 => Self::SlipOrRoll,
             5 => Self::OffBallScreen,
+            6 => Self::SwitchCall,
             _ => Self::None,
         }
+    }
+
+    /// 是否为场上全向语音呼叫信号（队友在听觉半径内即使背对也能听到）
+    #[inline]
+    pub const fn is_vocal_call(self) -> bool {
+        matches!(self, Self::CallScreen | Self::SwitchCall)
     }
 }
 
@@ -256,7 +265,7 @@ pub struct GameMemory {
     /// 自身持球遭遇夹击频率 EMA `[0.0, 1.0]`
     pub double_team_freq_ema: f32,
     /// 对手 5 个场上槽位的外线投篮热度 EMA `[0.0, 1.0]`（0.5 为中性）
-    pub shooter_hot_ema: [f32; 5],
+    pub shooter_hot_ema: [f32; 15],
     /// 犯规麻烦谨慎度 `[0.0, 1.0]`
     pub foul_trouble_caution: f32,
     /// 自身外线手感 EMA `[0.0, 1.0]`（0.5 为中性）
@@ -275,7 +284,7 @@ impl Default for GameMemory {
             opp_pnr_under_ema: 0.25,
             opp_pnr_switch_ema: 0.20,
             double_team_freq_ema: 0.10,
-            shooter_hot_ema: [0.50; 5],
+            shooter_hot_ema: [0.50; 15],
             foul_trouble_caution: 0.0,
             own_shot_rhythm_ema: 0.50,
             pnr_under_streak: 0,
@@ -428,7 +437,7 @@ pub struct ActiveIntent {
     /// 中断事件位掩码（`abort_flags::*`）
     pub abort_mask: u16,
     /// 当前意图是否已触发过一次 ARRIVED_TARGET 上升沿信号（防每拍重复清零 commit_ticks）
-    pub arrived_signaled: bool,
+    pub action_engaged: bool,
 }
 
 impl Default for ActiveIntent {
@@ -442,7 +451,7 @@ impl Default for ActiveIntent {
             utility: 0.0,
             start_tick: 0,
             abort_mask: abort_flags::ALL_LIVE_EVENTS,
-            arrived_signaled: false,
+            action_engaged: false,
         }
     }
 }
@@ -547,6 +556,8 @@ pub struct PlayerHarness {
     pub drive_stall_ticks: u8,
     /// 上次结束设掩护的拍号（用于单人掩护冷却，支持单回合多次掩护/二次挡拆）
     pub last_screen_end_tick: u32,
+    /// 自身本体感觉记录的本次获得球权拍号（接球/抢板/抢断/跳球/发球时刷新，用于真实持球计时）
+    pub ball_acquired_tick: u32,
 }
 
 impl Default for PlayerHarness {
@@ -563,6 +574,7 @@ impl Default for PlayerHarness {
             prev_shell_role: 0xFF,
             drive_stall_ticks: 0,
             last_screen_end_tick: 0,
+            ball_acquired_tick: 0,
         }
     }
 }
@@ -591,6 +603,7 @@ impl PlayerHarness {
         self.prev_shell_role = 0xFF;
         self.drive_stall_ticks = 0;
         self.last_screen_end_tick = 0;
+        self.ball_acquired_tick = current_tick;
     }
 }
 
@@ -705,16 +718,20 @@ fn write_player_harness(h: &PlayerHarness, out: &mut Vec<u8>) {
         | (u8::from(h.motor.holding_screen) << 1)
         | (u8::from(h.motor.crash_board) << 2)
         | (u8::from(h.motor.avoidance_exempt) << 3)
-        | (u8::from(h.intent.arrived_signaled) << 4)
+        | (u8::from(h.intent.action_engaged) << 4)
         | (u8::from(h.lane_was_open) << 5);
     motor_flags.write_canonical_le(out);
     h.motor
         .action_override
         .map(|a| a as u8)
         .write_canonical_le(out);
-    // Clocks
+    // Clocks & transient timers
     h.next_decision_tick.write_canonical_le(out);
     h.last_possession_id.write_canonical_le(out);
+    h.prev_shell_role.write_canonical_le(out);
+    h.drive_stall_ticks.write_canonical_le(out);
+    h.last_screen_end_tick.write_canonical_le(out);
+    h.ball_acquired_tick.write_canonical_le(out);
 }
 
 fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, DecodeError> {
@@ -733,7 +750,7 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
     let opp_pnr_under_ema = read_f32_le(r)?;
     let opp_pnr_switch_ema = read_f32_le(r)?;
     let double_team_freq_ema = read_f32_le(r)?;
-    let mut shooter_hot_ema = [0.5f32; 5];
+    let mut shooter_hot_ema = [0.5f32; 15];
     for hot in &mut shooter_hot_ema {
         *hot = read_f32_le(r)?;
     }
@@ -773,6 +790,10 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
     };
     let next_decision_tick = u32::read_canonical_le(r)?;
     let last_possession_id = u32::read_canonical_le(r)?;
+    let prev_shell_role = u8::read_canonical_le(r)?;
+    let drive_stall_ticks = u8::read_canonical_le(r)?;
+    let last_screen_end_tick = u32::read_canonical_le(r)?;
+    let ball_acquired_tick = u32::read_canonical_le(r)?;
 
     Ok(PlayerHarness {
         roster_idx,
@@ -809,7 +830,7 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
             utility,
             start_tick,
             abort_mask,
-            arrived_signaled: (motor_flags & 16) != 0,
+            action_engaged: (motor_flags & 16) != 0,
         },
         motor: MotorCommand {
             target_xy: motor_target_xy,
@@ -824,9 +845,10 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
         next_decision_tick,
         last_possession_id,
         lane_was_open: (motor_flags & 32) != 0,
-        prev_shell_role: 0xFF,
-        drive_stall_ticks: 0,
-        last_screen_end_tick: 0,
+        prev_shell_role,
+        drive_stall_ticks,
+        last_screen_end_tick,
+        ball_acquired_tick,
     })
 }
 
@@ -1035,7 +1057,8 @@ mod tests {
         assert_eq!(PublicCue::from_u8(3), PublicCue::AttackRim);
         assert_eq!(PublicCue::from_u8(4), PublicCue::SlipOrRoll);
         assert_eq!(PublicCue::from_u8(5), PublicCue::OffBallScreen);
-        assert_eq!(PublicCue::from_u8(6), PublicCue::None);
+        assert_eq!(PublicCue::from_u8(6), PublicCue::SwitchCall);
+        assert_eq!(PublicCue::from_u8(7), PublicCue::None);
         assert_eq!(PublicCue::from_u8(0xFF), PublicCue::None);
     }
 

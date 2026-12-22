@@ -246,7 +246,11 @@ impl SimulationEngine {
         } else {
             (0.65, 0.70)
         };
-        let my_off_hot = mem.shooter_hot_ema[my_off_pos];
+        let my_off_hot = if my_off_r != ROSTER_IDX_NONE {
+            mem.shooter_hot_ema[usize::from(my_off_r) % 15]
+        } else {
+            0.50
+        };
         // 距离/射程感知动态 shooter_gravity：有效三分射程内高重力，8.5m..12.5m 平滑衰减，后场 > 12.5m 趋近于 0
         let my_off_dist_rim = libm::hypot(rim_xy.0 - my_off_xy[0], rim_xy.1 - my_off_xy[1]);
         let range_full = (self.geom.three_arc_radius_m + 1.25).max(8.5);

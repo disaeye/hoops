@@ -126,7 +126,7 @@ fn schedule_switch(engine: &mut SimulationEngine, side: CommandSide) -> u64 {
 fn finish_throw_in(engine: &mut SimulationEngine) -> (SetPieceRoles, VecSimSink) {
     let mut sink = VecSimSink::default();
     let mut thrower = None;
-    for _ in 0..64 {
+    for _ in 0..96 {
         engine.step(&mut sink);
         if engine.state.game_phase == GamePhase::InboundSetup
             && engine.state.ball.ball_state == BallState::PassFlight

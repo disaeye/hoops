@@ -419,7 +419,7 @@ impl SimulationEngine {
         let h = &mut self.player_harnesses[slot];
         if prev_intent.kind == IntentKind::SetScreen
             && chosen.kind != IntentKind::SetScreen
-            && (prev_intent.arrived_signaled || prev_intent.elapsed_ticks >= 10)
+            && (prev_intent.action_engaged || prev_intent.elapsed_ticks >= 10)
         {
             h.last_screen_end_tick = sim_tick;
         }
@@ -431,8 +431,8 @@ impl SimulationEngine {
             final_target[0] - prev_intent.target_xy[0],
             final_target[1] - prev_intent.target_xy[1],
         ) > 0.60;
-        let arrived_signaled = if same_kind && !target_shifted {
-            prev_intent.arrived_signaled
+        let action_engaged = if same_kind && !target_shifted {
+            prev_intent.action_engaged
         } else {
             false
         };
@@ -441,19 +441,19 @@ impl SimulationEngine {
             target_slot: chosen.target_slot,
             target_xy: final_target,
             commit_ticks: chosen.commit_ticks,
-            elapsed_ticks: if same_kind {
+            elapsed_ticks: if same_kind && !target_shifted {
                 prev_intent.elapsed_ticks
             } else {
                 0
             },
             utility: chosen_utility,
-            start_tick: if same_kind {
+            start_tick: if same_kind && !target_shifted {
                 prev_intent.start_tick
             } else {
                 sim_tick
             },
             abort_mask: chosen.abort_mask,
-            arrived_signaled,
+            action_engaged,
         };
         h.next_decision_tick = sim_tick.saturating_add(cadence_ticks);
 

@@ -926,8 +926,13 @@ impl SimulationEngine {
 
         let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
         let above_break = (ctx.rim_xy.0 - ctx.my_xy[0]) * ctx.attack_dir >= break_dx_from_rim;
+        let hold_ticks = if harness.ball_acquired_tick > 0 {
+            self.state.sim_tick.saturating_sub(harness.ball_acquired_tick)
+        } else {
+            ctx.pass_age
+        };
         let owner_hold_s =
-            (ctx.pass_age.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
+            (hold_ticks.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
         let my_role = coach.slot_roles[ctx.slot % 5];
         let is_primary_initiator =
             my_role == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator;
@@ -1085,8 +1090,13 @@ impl SimulationEngine {
             [hx, hy]
         };
 
+        let hold_ticks = if harness.ball_acquired_tick > 0 {
+            self.state.sim_tick.saturating_sub(harness.ball_acquired_tick)
+        } else {
+            ctx.pass_age
+        };
         let owner_hold_s =
-            (ctx.pass_age.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
+            (hold_ticks.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
         let intent_hold_s = if harness.intent.kind == IntentKind::Hold {
             f32::from(harness.intent.elapsed_ticks) * 0.1
         } else {

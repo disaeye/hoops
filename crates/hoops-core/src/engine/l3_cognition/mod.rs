@@ -30,17 +30,23 @@ impl SimulationEngine {
         // Stage 1.5: 触发基于最新 WorldBelief 的局部事件上升沿中断（ARRIVED_TARGET 与 DEFENDER_OPENED_LANE）
         for slot in 0..10 {
             let h = &self.player_harnesses[slot];
-            if h.intent.kind.is_movement_target_intent()
-                && !h.intent.arrived_signaled
-                && h.intent.elapsed_ticks >= 1
-                && h.belief.actors[slot].active
-            {
+            if !h.intent.action_engaged && h.intent.elapsed_ticks >= 1 && h.belief.actors[slot].active {
                 let my_xy = h.belief.actors[slot].pos_xy;
                 let txy = h.intent.target_xy;
-                if libm::hypot(txy[0] - my_xy[0], txy[1] - my_xy[1]) <= 0.45 {
-                    self.player_harnesses[slot].intent.arrived_signaled = true;
-                    // 上升沿首次抵达目标点：严格通过 abort_mask 门控触发 ARRIVED_TARGET
-                    self.interrupt_harness_slot_on_world_event(slot, abort_flags::ARRIVED_TARGET);
+                let dist = libm::hypot(txy[0] - my_xy[0], txy[1] - my_xy[1]);
+                if h.intent.kind.is_movement_target_intent() {
+                    if dist <= 0.45 {
+                        self.player_harnesses[slot].intent.action_engaged = true;
+                        // 上升沿首次抵达目标点：严格通过 abort_mask 门控触发 ARRIVED_TARGET
+                        self.interrupt_harness_slot_on_world_event(slot, abort_flags::ARRIVED_TARGET);
+                    }
+                } else if h.intent.kind == IntentKind::SetScreen
+                    && (dist <= 0.65
+                        || h.belief.actors[slot].action_cue
+                            == crate::enums::PlayerActionState::SetScreen as u8)
+                {
+                    // 掩护人落位设掩护：标记 action_engaged = true（不触发 ARRIVED_TARGET 中止，而是持续稳住掩护）
+                    self.player_harnesses[slot].intent.action_engaged = true;
                 }
             }
         }
@@ -254,7 +260,7 @@ mod wave2_tests {
             elapsed_ticks: 0,
             abort_mask: abort_flags::PASS_IN_FLIGHT | abort_flags::POSSESSION_CHANGED,
             utility: 0.5,
-            arrived_signaled: false,
+            action_engaged: false,
         };
         engine.player_harnesses[6].next_decision_tick = 30;
         engine.interrupt_harnesses_on_world_event(abort_flags::PASS_IN_FLIGHT);
@@ -326,7 +332,7 @@ mod wave2_tests {
             elapsed_ticks: 0,
             abort_mask: abort_flags::SCREEN_CONTACT | abort_flags::POSSESSION_CHANGED,
             utility: 0.9,
-            arrived_signaled: false,
+            action_engaged: false,
         };
         engine.player_harnesses[5].next_decision_tick = 40;
 
@@ -473,7 +479,7 @@ mod wave2_tests {
             elapsed_ticks: 0,
             abort_mask: abort_flags::POSSESSION_CHANGED,
             utility: 1.0,
-            arrived_signaled: false,
+            action_engaged: false,
         };
         engine.player_harnesses[6].intent = ActiveIntent {
             kind: IntentKind::GuardBall,
@@ -484,7 +490,7 @@ mod wave2_tests {
             elapsed_ticks: 1,
             abort_mask: abort_flags::POSSESSION_CHANGED,
             utility: 0.9,
-            arrived_signaled: false,
+            action_engaged: false,
         };
         engine.player_harnesses[6].motor.action_override = Some(PlayerActionState::Closeout);
         engine.player_harnesses[6].next_decision_tick = 45;
@@ -499,7 +505,7 @@ mod wave2_tests {
             elapsed_ticks: 1,
             abort_mask: abort_flags::POSSESSION_CHANGED,
             utility: 0.9,
-            arrived_signaled: false,
+            action_engaged: false,
         };
         engine.player_harnesses[8].motor.action_override = Some(PlayerActionState::Closeout);
         engine.player_harnesses[8].next_decision_tick = 45;
@@ -512,7 +518,7 @@ mod wave2_tests {
             elapsed_ticks: 0,
             abort_mask: abort_flags::POSSESSION_CHANGED,
             utility: 1.0,
-            arrived_signaled: false,
+            action_engaged: false,
         };
 
         // Part B: ContestJump 允许贴身 < 0.95m 起跳，且不被 Closeout 覆写冲突
@@ -531,7 +537,7 @@ mod wave2_tests {
             elapsed_ticks: 0,
             abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::SHOT_RELEASED,
             utility: 1.2,
-            arrived_signaled: false,
+            action_engaged: false,
         };
 
         engine.translate_all_intents_to_motor(0, 1);
