@@ -411,6 +411,44 @@ impl SimulationEngine {
                 continue;
             }
             let target_off_pos = usize::from(h_intent.target_slot) % 5;
+            let matchups_now = self.state.defense_plans[def_idx].matchups();
+            let my_curr_off_pos = usize::from(matchups_now[pos_idx]).min(4);
+            let pair_mask = (1u8 << my_curr_off_pos) | (1u8 << target_off_pos);
+            let sim_tick = self.state.sim_tick;
+            let partner_in_cooldown = matchups_now
+                .iter()
+                .position(|&m| usize::from(m) == target_off_pos)
+                .is_some_and(|other_d| {
+                    let oh = &self.player_harnesses[def_idx * 5 + other_d];
+                    oh.last_switch_pair_mask == pair_mask
+                        && sim_tick.saturating_sub(oh.last_switch_tick) < 25
+                });
+            let in_switch_cooldown = (self.player_harnesses[slot].last_switch_pair_mask
+                == pair_mask
+                && sim_tick.saturating_sub(self.player_harnesses[slot].last_switch_tick) < 25)
+                || partner_in_cooldown;
+            if in_switch_cooldown {
+                // 同一次挡拆已换防且仍在 2.5s 幂等窗口内，终止重复换防意图并同步刷新原对位坐标
+                let my_curr_off_slot = (off_idx * 5 + my_curr_off_pos) as u8;
+                let init_h = &mut self.player_harnesses[slot];
+                init_h.intent.kind = if init_h.belief.ball.owner_slot == my_curr_off_slot {
+                    IntentKind::GuardBall
+                } else {
+                    IntentKind::DenyPass
+                };
+                init_h.intent.target_slot = my_curr_off_slot;
+                init_h.intent.commit_ticks = 0;
+                init_h.intent.elapsed_ticks = 0;
+                init_h.intent.action_engaged = false;
+                init_h.next_decision_tick = sim_tick;
+                let curr_off_b = init_h.belief.actors[usize::from(my_curr_off_slot)];
+                if curr_off_b.active {
+                    let (ctx_x, ctx_y) =
+                        nav_bounds.clamp(curr_off_b.pos_xy[0], curr_off_b.pos_xy[1]);
+                    init_h.intent.target_xy = [ctx_x, ctx_y];
+                }
+                continue;
+            }
             let swap_info = self.state.defense_plans[def_idx].try_switch_matchup(
                 pos_idx,
                 target_off_pos,
@@ -422,8 +460,29 @@ impl SimulationEngine {
                 switched_def_mask |= (1u8 << pos_idx) | (1u8 << other_def);
                 let other_slot = def_idx * 5 + other_def;
                 let other_new_off_slot = (off_idx * 5 + other_new_off_pos) as u8;
+                // 同步更新发起方与被动方双方的换防冷却与接管意图，杜绝跨拍反复换回（ping-pong）
+                let init_h = &mut self.player_harnesses[slot];
+                init_h.last_switch_pair_mask = pair_mask;
+                init_h.last_switch_tick = sim_tick;
+                init_h.next_decision_tick = sim_tick;
+                init_h.intent.kind = if init_h.belief.ball.owner_slot == h_intent.target_slot {
+                    IntentKind::GuardBall
+                } else {
+                    IntentKind::DenyPass
+                };
+                init_h.intent.commit_ticks = 3;
+                init_h.intent.elapsed_ticks = 0;
+                init_h.intent.action_engaged = false;
+                let init_off_b = init_h.belief.actors[usize::from(h_intent.target_slot)];
+                if init_off_b.active {
+                    let (ntx, nty) = nav_bounds.clamp(init_off_b.pos_xy[0], init_off_b.pos_xy[1]);
+                    init_h.intent.target_xy = [ntx, nty];
+                }
+
                 let other_h = &mut self.player_harnesses[other_slot];
-                other_h.next_decision_tick = self.state.sim_tick;
+                other_h.last_switch_pair_mask = pair_mask;
+                other_h.last_switch_tick = sim_tick;
+                other_h.next_decision_tick = sim_tick;
                 // 严格依据被动换防人自身 WorldBelief 判定接管持球人还是无球人（零上帝视角偷读）
                 other_h.intent.kind = if other_h.belief.ball.owner_slot == other_new_off_slot {
                     IntentKind::GuardBall
@@ -431,6 +490,7 @@ impl SimulationEngine {
                     IntentKind::DenyPass
                 };
                 other_h.intent.commit_ticks = 0;
+                other_h.intent.elapsed_ticks = 0;
                 other_h.intent.target_slot = other_new_off_slot;
                 other_h.intent.action_engaged = false;
                 let new_off_b = other_h.belief.actors[usize::from(other_new_off_slot)];

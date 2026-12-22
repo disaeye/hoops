@@ -719,7 +719,7 @@ impl SimulationEngine {
                     extra_pass_to_corner: false,
                     open_corner_3_attempt: is_three && c_geom < 0.25 && oy.abs() > 5.5,
                     handler_tov: false,
-                    pre_switch_triggered: cov == PnrCoverageKind::Switch,
+                    pre_switch_triggered: false,
                     big_forced_iso: false,
                 });
             }

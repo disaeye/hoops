@@ -558,6 +558,10 @@ pub struct PlayerHarness {
     pub last_screen_end_tick: u32,
     /// 自身本体感觉记录的本次获得球权拍号（接球/抢板/抢断/跳球/发球时刷新，用于真实持球计时）
     pub ball_acquired_tick: u32,
+    /// 最近一次已提交换防所涉及的进攻双人槽位位掩码 `(1 << off_a) | (1 << off_b)`（用于阻止同一次挡拆跨拍反复换回）
+    pub last_switch_pair_mask: u8,
+    /// 最近一次已提交换防的拍号
+    pub last_switch_tick: u32,
 }
 
 impl Default for PlayerHarness {
@@ -575,6 +579,8 @@ impl Default for PlayerHarness {
             drive_stall_ticks: 0,
             last_screen_end_tick: 0,
             ball_acquired_tick: 0,
+            last_switch_pair_mask: 0,
+            last_switch_tick: 0,
         }
     }
 }
@@ -604,6 +610,8 @@ impl PlayerHarness {
         self.drive_stall_ticks = 0;
         self.last_screen_end_tick = 0;
         self.ball_acquired_tick = current_tick;
+        self.last_switch_pair_mask = 0;
+        self.last_switch_tick = 0;
     }
 }
 
@@ -849,6 +857,8 @@ fn read_player_harness(r: &mut CanonicalReader<'_>) -> Result<PlayerHarness, Dec
         drive_stall_ticks,
         last_screen_end_tick,
         ball_acquired_tick,
+        last_switch_pair_mask: 0,
+        last_switch_tick: 0,
     })
 }
 
@@ -866,6 +876,11 @@ pub(crate) fn write_plh1_tlv(harnesses: &[PlayerHarness; 10], out: &mut Vec<u8>)
         h.prev_shell_role.write_canonical_le(out);
         h.drive_stall_ticks.write_canonical_le(out);
         h.last_screen_end_tick.write_canonical_le(out);
+    }
+    // M60 换防幂等冷却扩展字段（向后兼容旧 PLH1 快照）
+    for h in harnesses {
+        h.last_switch_pair_mask.write_canonical_le(out);
+        h.last_switch_tick.write_canonical_le(out);
     }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
@@ -897,6 +912,12 @@ pub(crate) fn read_plh1_tlv_opt(
             h.prev_shell_role = u8::read_canonical_le(&mut sub)?;
             h.drive_stall_ticks = u8::read_canonical_le(&mut sub)?;
             h.last_screen_end_tick = u32::read_canonical_le(&mut sub)?;
+        }
+    }
+    if sub.remaining() > 0 {
+        for h in &mut harnesses {
+            h.last_switch_pair_mask = u8::read_canonical_le(&mut sub)?;
+            h.last_switch_tick = u32::read_canonical_le(&mut sub)?;
         }
     }
     sub.ensure_eof()?;

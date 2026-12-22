@@ -31,6 +31,14 @@ impl DefensePlaybooks {
     ) -> Option<&CompiledDefenseGameplan> {
         self.index_of(gameplan_id).map(|i| &self.0[i])
     }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn get_mut(
+        &mut self,
+        gameplan_id: &GameplanId,
+    ) -> Option<&mut CompiledDefenseGameplan> {
+        self.index_of(gameplan_id).map(|i| &mut self.0[i])
+    }
 }
 
 /// 赛前/阵容级 5 人进攻角色枚举（0-alloc, `Copy`）。
@@ -1087,9 +1095,10 @@ impl SimulationEngine {
         let (rim_protect_priority, perimeter_pressure, help_aggressiveness) = if let Some(gp) =
             gameplan
         {
-            let help = (0.35 + f64::from(gp.help_shrink_level) * 0.22).clamp(0.25, 0.90) as f32;
-            let rim = (0.45 + f64::from(gp.help_shrink_level) * 0.18).clamp(0.25, 0.92) as f32;
-            let press = (0.72 - f64::from(gp.help_shrink_level) * 0.12).clamp(0.25, 0.92) as f32;
+            let shrink = (f64::from(gp.help_shrink_level) / 100.0).clamp(0.0, 1.0);
+            let help = (0.35 + shrink * 0.50).clamp(0.25, 0.90) as f32;
+            let rim = (0.45 + shrink * 0.42).clamp(0.25, 0.92) as f32;
+            let press = (0.76 - shrink * 0.36).clamp(0.25, 0.92) as f32;
             (rim, press, help)
         } else {
             (0.60, 0.55, 0.55)
@@ -1680,4 +1689,43 @@ pub fn select_pass_kind(
         return crate::physics::pass::BOUNCE;
     }
     crate::physics::pass::CHEST
+}
+
+#[cfg(test)]
+mod m60_coach_intent_tests {
+    #[test]
+    fn test_m60_help_shrink_level_is_normalized_and_not_saturated() {
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        let gp_id = engine.state.defense_plans[1].gameplan_id();
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            gp.help_shrink_level = 42;
+        }
+        engine.refresh_coach_intents();
+        let low = engine.coach_intents[1];
+
+        if let Some(gp) = engine.defenses.get_mut(&gp_id) {
+            gp.help_shrink_level = 80;
+        }
+        engine.refresh_coach_intents();
+        let high = engine.coach_intents[1];
+
+        assert!(
+            high.help_aggressiveness > low.help_aggressiveness + 0.12,
+            "help_shrink_level 42 -> 80 must materially increase help_aggressiveness: low={} high={}",
+            low.help_aggressiveness,
+            high.help_aggressiveness
+        );
+        assert!(
+            high.rim_protect_priority > low.rim_protect_priority + 0.10,
+            "help_shrink_level 42 -> 80 must materially increase rim_protect_priority: low={} high={}",
+            low.rim_protect_priority,
+            high.rim_protect_priority
+        );
+        assert!(
+            high.perimeter_pressure < low.perimeter_pressure - 0.10,
+            "help_shrink_level 42 -> 80 must materially reduce perimeter_pressure: low={} high={}",
+            low.perimeter_pressure,
+            high.perimeter_pressure
+        );
+    }
 }

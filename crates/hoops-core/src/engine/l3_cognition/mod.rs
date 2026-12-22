@@ -176,7 +176,7 @@ mod wave2_tests {
     use crate::model::NullSimSink;
     use crate::state::{CourtSlot, PassFlightContext};
 
-    fn make_live_engine(seed: u64) -> SimulationEngine {
+    pub(super) fn make_live_engine(seed: u64) -> SimulationEngine {
         let spec = crate::test_common::make_init_spec_with_ruleset(
             seed,
             RuleSet::nba_default(),
@@ -689,7 +689,7 @@ mod wave3_tests {
     use crate::enums::{BallState, CommandSide, GamePhase, PlayerActionState};
     use crate::model::NullSimSink;
 
-    fn make_live_engine(seed: u64) -> SimulationEngine {
+    pub(super) fn make_live_engine(seed: u64) -> SimulationEngine {
         let spec = crate::test_common::make_init_spec_with_ruleset(
             seed,
             RuleSet::nba_default(),
@@ -1032,6 +1032,80 @@ mod wave3_tests {
     }
 
     #[test]
+    fn test_m60_switch_idempotency_blocks_same_screen_ping_pong_and_roundtrips_plh1() {
+        let mut engine = make_live_engine(42);
+        engine.state.possession_id = 12;
+        engine.state.sim_tick = 100;
+        engine.state.possession_side = Some(crate::CommandSide::Home);
+        engine.state.ball.owner_slot = Some(0);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let off_pos = [(6.5, 0.0), (7.6, 0.8), (10.0, -4.0), (10.0, 4.0), (11.0, 0.0)];
+        let def_pos = [(7.4, 0.2), (8.2, 0.6), (11.0, -3.5), (11.0, 3.5), (12.0, 0.0)];
+        for i in 0..5 {
+            engine.state.players[usize::from(h[i])].x_m = off_pos[i].0;
+            engine.state.players[usize::from(h[i])].y_m = off_pos[i].1;
+            engine.state.players[usize::from(a[i])].x_m = def_pos[i].0;
+            engine.state.players[usize::from(a[i])].y_m = def_pos[i].1;
+        }
+        *engine.state.defense_plans[1].matchups_mut() = [0, 1, 2, 3, 4];
+        engine.update_all_player_beliefs();
+
+        // Tick 100: away pos 0 initiates SwitchAssign onto off 1
+        engine.player_harnesses[5].intent = ActiveIntent {
+            kind: IntentKind::SwitchAssign,
+            target_slot: 1,
+            target_xy: [7.6, 0.8],
+            start_tick: 100,
+            commit_ticks: 5,
+            elapsed_ticks: 0,
+            abort_mask: abort_flags::POSSESSION_CHANGED,
+            utility: 1.0,
+            action_engaged: false,
+        };
+        engine.translate_all_intents_to_motor(0, 1);
+        assert_eq!(engine.state.defense_plans[1].matchups()[0], 1);
+        assert_eq!(engine.state.defense_plans[1].matchups()[1], 0);
+        // Both initiator and partner must transition out of SwitchAssign and record cooldown
+        assert_ne!(engine.player_harnesses[5].intent.kind, IntentKind::SwitchAssign);
+        assert_eq!(engine.player_harnesses[5].last_switch_pair_mask, 0b11);
+        assert_eq!(engine.player_harnesses[6].last_switch_pair_mask, 0b11);
+        assert_eq!(engine.player_harnesses[5].last_switch_tick, 100);
+        assert_eq!(engine.player_harnesses[6].last_switch_tick, 100);
+
+        // Tick 101: even if partner tries to SwitchAssign back onto off 1, cooldown blocks ping-pong
+        engine.state.sim_tick = 101;
+        engine.player_harnesses[6].intent = ActiveIntent {
+            kind: IntentKind::SwitchAssign,
+            target_slot: 1,
+            target_xy: [7.6, 0.8],
+            start_tick: 101,
+            commit_ticks: 5,
+            elapsed_ticks: 0,
+            abort_mask: abort_flags::POSSESSION_CHANGED,
+            utility: 1.0,
+            action_engaged: false,
+        };
+        engine.translate_all_intents_to_motor(0, 1);
+        assert_eq!(
+            engine.state.defense_plans[1].matchups()[0], 1,
+            "same-screen switch ping-pong must be blocked within cooldown window"
+        );
+        assert_eq!(engine.state.defense_plans[1].matchups()[1], 0);
+        assert_ne!(engine.player_harnesses[6].intent.kind, IntentKind::SwitchAssign);
+
+        // PLH1 TLV round-trip preserves last_switch_pair_mask and last_switch_tick
+        let mut buf = Vec::new();
+        harness::write_plh1_tlv(&engine.player_harnesses, &mut buf);
+        let mut r = crate::canonical_le_bytes::CanonicalReader::new(&buf);
+        let decoded = harness::read_plh1_tlv_opt(&mut r).unwrap().unwrap();
+        assert_eq!(decoded[5].last_switch_pair_mask, 0b11);
+        assert_eq!(decoded[5].last_switch_tick, 100);
+        assert_eq!(decoded[6].last_switch_pair_mask, 0b11);
+        assert_eq!(decoded[6].last_switch_tick, 100);
+    }
+
+    #[test]
     fn test_wave3_zero_hardcoding_source_scan() {
         let aff_src = strip_rust_comments(include_str!("affordance.rs"));
         let perc_src = strip_rust_comments(include_str!("perception.rs"));
@@ -1248,4 +1322,9 @@ mod wave3_tests {
             "CallScreen utility must decay smoothly after >2s waiting: fresh={call_screen_fresh:.3}, stale(2.2s)={call_screen_stale:.3}"
         );
     }
+}
+
+#[cfg(test)]
+pub(in crate::engine) fn make_test_engine_for_coach(seed: u64) -> crate::engine::SimulationEngine {
+    wave3_tests::make_live_engine(seed)
 }

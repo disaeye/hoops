@@ -101,7 +101,33 @@ impl SimulationEngine {
             let my_off_pos =
                 usize::from(self.state.defense_plans[def_idx].matchups()[pos_idx]).min(4);
             let my_off_slot = off_idx * 5 + my_off_pos;
-            let is_on_ball_def = has_h && hs == my_off_slot;
+            let is_on_ball_def = has_h
+                && (hs == my_off_slot
+                    || prev_kind == IntentKind::GuardBall
+                    || usize::from(self.player_harnesses[slot].intent.target_slot) == hs);
+            let is_help_role = matches!(
+                crate::engine::l3_cognition::defensive_shell::ShellRole::from_u8(
+                    self.player_harnesses[slot].prev_shell_role
+                ),
+                Some(
+                    crate::engine::l3_cognition::defensive_shell::ShellRole::LowMan
+                        | crate::engine::l3_cognition::defensive_shell::ShellRole::NailHelper
+                )
+            );
+            let offball_drift_urgent = !is_on_ball_def
+                && b.actors[my_off_slot].active
+                && {
+                    let mxy = b.actors[slot].pos_xy;
+                    let oxy = b.actors[my_off_slot].pos_xy;
+                    let txy = self.player_harnesses[slot].intent.target_xy;
+                    let (gap_thresh, drift_thresh) = if is_help_role {
+                        (4.2, 2.8)
+                    } else {
+                        (2.8, 2.4)
+                    };
+                    libm::hypot(oxy[0] - mxy[0], oxy[1] - mxy[1]) > gap_thresh
+                        && libm::hypot(oxy[0] - txy[0], oxy[1] - txy[1]) > drift_thresh
+                };
             let is_shot_cue = |cue: u8| {
                 matches!(
                     PlayerActionState::from_u8(cue),
@@ -126,6 +152,7 @@ impl SimulationEngine {
             });
             def_3s_urgent
                 || is_on_ball_def
+                || offball_drift_urgent
                 || b.ball.in_flight
                 || handler_active_threat
                 || my_off_shooting
@@ -818,7 +845,38 @@ impl SimulationEngine {
         };
 
         let play_concept = format!("{:?}", self.coach_intents[off_idx].play_concept);
-        let observed_pnr_coverage = format!("{:?}", self.audit_defensive_coverage(def_idx));
+        let planned_pnr_coverage = format!("{:?}", self.audit_defensive_coverage(def_idx));
+        // 严格基于当前球员自身 WorldBelief 观测场上是否正在发生挡拆及其防守呈现，绝不偷读对手教练计划
+        let handler_in_frontcourt_belief = has_handler && handler_xy[0] * off_attack_dir >= 0.0;
+        let observed_pnr_coverage = if !handler_in_frontcourt_belief || pnr_screen_angle_quality <= 0.05 {
+            "None".to_string()
+        } else {
+            let mut near_handler_defs = 0u8;
+            let mut switch_call_seen = false;
+            for d_pos in 0..5 {
+                let db = h.belief.actors[def_idx * 5 + d_pos];
+                if !db.active {
+                    continue;
+                }
+                if db.signal_cue == PublicCue::SwitchCall as u8 {
+                    switch_call_seen = true;
+                }
+                if has_handler
+                    && libm::hypot(db.pos_xy[0] - handler_xy[0], db.pos_xy[1] - handler_xy[1]) < 2.35
+                {
+                    near_handler_defs = near_handler_defs.saturating_add(1);
+                }
+            }
+            if switch_call_seen {
+                "Switch".to_string()
+            } else if near_handler_defs >= 2 {
+                "Blitz".to_string()
+            } else if paint_rim_protectors >= 1 {
+                "Drop".to_string()
+            } else {
+                "Show".to_string()
+            }
+        };
 
         DiagnosticPerceptionStage {
             ball_holder_roster_idx,
@@ -841,6 +899,7 @@ impl SimulationEngine {
             shot_window_clear: is_offense && nearest_opp > 1.65 && rim_corridor_protectors == 0,
             defender_closeout_overshoot,
             observed_pnr_coverage,
+            planned_pnr_coverage,
             pnr_screen_angle_quality,
             pnr_roller_advantage_cm,
             help_pull_count: paint_rim_protectors,

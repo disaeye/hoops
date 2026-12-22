@@ -123,7 +123,8 @@ pub fn resolve_effective_matchups(
         let nom_dist_rim = libm::hypot(rim_xy.0 - nxy[0], rim_xy.1 - nxy[1]);
         let nom_d_ball = libm::hypot(handler_xy[0] - nxy[0], handler_xy[1] - nxy[1]);
         let trailing_beaten = nom_dist_rim > handler_dist_rim + 1.35 && nom_d_ball > 3.10;
-        let transition_gap = handler_dist_rim > geom.three_arc_radius_m + 1.2 && nom_d_ball > 2.95;
+        let transition_gap = handler_dist_rim > geom.three_arc_radius_m + 1.2
+            && (nom_d_ball > 4.20 || (nom_d_ball > 3.20 && nom_dist_rim > handler_dist_rim + 0.35));
         (trailing_beaten || transition_gap, nom_d_ball)
     };
 
@@ -276,8 +277,9 @@ pub(super) fn classify_defensive_shell_resolved(
         }
     }
     let rim_help_triggered = (handler_dist_rim < 8.0 && handler_is_driving && handler_beat_primary)
-        || (handler_dist_rim < 6.8 && handler_is_driving)
-        || handler_dist_rim < 5.0
+        || (handler_dist_rim < 6.4 && handler_is_driving)
+        || (handler_dist_rim < 4.2 && handler_beat_primary)
+        || handler_dist_rim < 3.0
         || any_roller_visible;
 
     if has_handler && handler_slot == my_off_slot {

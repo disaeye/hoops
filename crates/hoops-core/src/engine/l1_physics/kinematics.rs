@@ -651,48 +651,9 @@ impl SimulationEngine {
                 let base_ty = eff_ty;
                 {
                     let p = &mut self.state.players[r as usize];
-                    if !is_off && in_frontcourt && !is_on_ball_def_slot && is_man_to_man {
-                        let urgent_lane_exit =
-                            self.ruleset.clocks.defensive_3sec_enabled && p.paint_timer_ds >= 23u16;
-                        if lane_exit_override
-                            || urgent_lane_exit
-                            || desired_action == Some(PlayerActionState::NavScreen)
-                            || !p.help_target_valid
-                        {
-                            p.help_committed_xy = [base_tx, base_ty];
-                            p.help_target_valid = true;
-                            p.help_reaction_timer_ds = 0;
-                        } else if libm::hypot(
-                            base_tx - p.help_committed_xy[0],
-                            base_ty - p.help_committed_xy[1],
-                        ) > 0.75
-                        {
-                            if p.help_reaction_timer_ds == 0 {
-                                let help_iq =
-                                    f64::from(snap.attributes[AttrIdx::HelpDefenseIq]) / 99.0;
-                                let [min_d, max_d] =
-                                    self.tunables.physics.help_reaction_delay_min_max_ds;
-                                let d_ticks = ((max_d as f64)
-                                    - help_iq * ((max_d.saturating_sub(min_d)) as f64))
-                                    .round()
-                                    .clamp(1.0, 6.0)
-                                    as u8;
-                                p.help_reaction_timer_ds = d_ticks;
-                            }
-                            if p.help_reaction_timer_ds > 0 {
-                                p.help_reaction_timer_ds -= 1;
-                                if p.help_reaction_timer_ds > 0 {
-                                    eff_tx = p.help_committed_xy[0];
-                                    eff_ty = p.help_committed_xy[1];
-                                } else {
-                                    p.help_committed_xy = [base_tx, base_ty];
-                                }
-                            }
-                        } else {
-                            p.help_committed_xy = [base_tx, base_ty];
-                            p.help_reaction_timer_ds = 0;
-                        }
-                    } else if !is_off {
+                    if !is_off {
+                        // L3 已统一承载感知过期与 HelpDefenseIq 认知节拍，L1 仅记录已提交坐标且不再叠加二次冻结延迟
+                        let _ = (lane_exit_override, is_man_to_man);
                         p.help_committed_xy = [base_tx, base_ty];
                         p.help_target_valid = true;
                         p.help_reaction_timer_ds = 0;

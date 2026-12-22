@@ -858,7 +858,11 @@ impl SimulationEngine {
                 });
             let my_d_to_scr = libm::hypot(ctx.my_xy[0] - scr_xy[0], ctx.my_xy[1] - scr_xy[1]);
             let switch_ev_boost = (coach.pnr_switch_bias - 0.35).clamp(-0.15, 0.30) * 0.45;
-            if scr_d_to_h < 2.3 && my_d_to_scr < 2.7 && scr_def_close {
+            let sw_pair_mask = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << scr_pos);
+            let sw_h = &self.player_harnesses[ctx.slot];
+            let sw_on_cooldown = sw_h.last_switch_pair_mask == sw_pair_mask
+                && self.state.sim_tick.saturating_sub(sw_h.last_switch_tick) < 25;
+            if scr_d_to_h < 2.3 && my_d_to_scr < 2.7 && scr_def_close && !sw_on_cooldown {
                 out.push(Affordance {
                     kind: IntentKind::SwitchAssign,
                     target_slot: scr_slot,
@@ -986,43 +990,48 @@ impl SimulationEngine {
         // NailHelper 向罚球线钉子位适度内收；LowMan 在弱侧二传位建立真实护筐三角（受跨场传球飞行时间约束，
         // 并按 1.0 - trans_ramp 连续过渡，消除转换/半场边界处的目标跳变与双重拉拽）
         let halfcourt_blend = 1.0 - trans_ramp;
-        let help_agg_scale = 0.85 + f64::from(coach.help_aggressiveness) * 0.30;
+        let help_agg_scale = 0.75 + f64::from(coach.help_aggressiveness) * 0.45;
+        let active_help_threat = ctx.handler_is_driving
+            || ctx.shell.handler_beat_primary
+            || ctx.shell.rim_help_triggered;
         if ctx.shell.role == ShellRole::NailHelper {
-            // 罚球线钉子位收口：即使持球人尚未突入三分线，也站在弱侧肘区/钉子走廊封锁中路突破（受射手引力与扑防时间约束）
-            let nail_scale = if ctx.handler_is_driving { 0.72 } else { 0.48 };
-            let nail_pull = ((1.0 - f64::from(ctx.shooter_gravity) * 0.42).clamp(0.32, 0.76)
+            // 罚球线钉子位收口：无主动突破/护筐威胁时保持外线扑防距离，突破或护筐触发时再深收封锁中路
+            let nail_scale = if active_help_threat { 0.68 } else { 0.28 };
+            let nail_pull = ((1.0 - f64::from(ctx.shooter_gravity) * 0.45).clamp(0.28, 0.76)
                 * nail_scale
                 * help_agg_scale)
-                .clamp(0.0, 0.72)
+                .clamp(0.0, 0.70)
                 * halfcourt_blend;
             raw_sx = raw_sx * (1.0 - nail_pull) + ctx.shell.nail_xy[0] * nail_pull;
             raw_sy = raw_sy * (1.0 - nail_pull) + ctx.shell.nail_xy[1] * nail_pull;
         } else if ctx.shell.role == ShellRole::LowMan && ctx.my_off_xy[0] * ctx.attack_dir > 1.0 {
-            let ball_far = ((dist_off_to_ball - 3.6) / 4.2).clamp(0.32, 1.0);
-            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.38).clamp(0.46, 0.92);
-            let drive_mult = if ctx.handler_is_driving { 0.90 } else { 0.68 };
+            let ball_far = ((dist_off_to_ball - 3.8) / 4.2).clamp(0.22, 1.0);
+            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.42).clamp(0.42, 0.90);
+            let drive_mult = if active_help_threat { 0.88 } else { 0.36 };
             let frontcourt_ramp = ((ctx.my_off_xy[0] * ctx.attack_dir - 1.0) / 1.5).clamp(0.0, 1.0);
-            let sink_pull = (ball_far * grav_relax * drive_mult * help_agg_scale).clamp(0.26, 0.78)
+            let sink_pull = (ball_far * grav_relax * drive_mult * help_agg_scale).clamp(0.16, 0.76)
                 * halfcourt_blend
                 * frontcourt_ramp;
             let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.25;
             raw_sx = raw_sx * (1.0 - sink_pull) + low_anchor_x * sink_pull;
-            raw_sy *= 1.0 - sink_pull * 0.80;
+            raw_sy *= 1.0 - sink_pull * 0.75;
         }
-        // 半场无球最大安全脱离半径约束（随距球距离与射手引力连续缩放）：
-        // 强侧紧锁射手 1.55–2.55m，NailHelper/弱侧二传位 2.85–3.75m，LowMan 护筐三角 4.20–5.20m
+        // 半场无球最大安全脱离半径约束（平稳半场严格收紧，防止静置内收漏射手；仅在真实突破/护筐威胁时放宽协防半径）
         if halfcourt_blend > 0.0 {
-            let base_leash = (2.55 - f64::from(ctx.shooter_gravity) * 1.00).clamp(1.55, 2.55);
+            let base_leash = (2.45 - f64::from(ctx.shooter_gravity) * 0.95).clamp(1.50, 2.45);
             let far_ramp = ((dist_off_to_ball - 5.0) / 3.8).clamp(0.0, 1.0);
             let max_help_leash = if ctx.shell.role == ShellRole::LowMan {
                 let low_far_ramp = ((dist_off_to_ball - 3.8) / 2.2).clamp(0.0, 1.0);
-                let low_leash = (5.20 - f64::from(ctx.shooter_gravity) * 1.00).clamp(4.20, 5.20);
+                let low_cap = if active_help_threat { 4.65 } else { 3.35 };
+                let low_leash = (low_cap - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.45, low_cap);
                 base_leash + (low_leash - base_leash) * low_far_ramp
             } else if ctx.shell.role == ShellRole::NailHelper {
-                let nail_leash = (3.75 - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.85, 3.75);
-                base_leash + (nail_leash - base_leash) * far_ramp.max(0.55)
+                let nail_cap = if active_help_threat { 3.55 } else { 2.95 };
+                let nail_leash = (nail_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.15, nail_cap);
+                base_leash + (nail_leash - base_leash) * far_ramp.max(0.45)
             } else {
-                let weak_leash = (3.40 - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.55, 3.40);
+                let weak_cap = if active_help_threat { 3.25 } else { 2.85 };
+                let weak_leash = (weak_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.10, weak_cap);
                 base_leash + (weak_leash - base_leash) * far_ramp
             };
             let dx_off = raw_sx - off_lead_x;
@@ -1148,11 +1157,15 @@ impl SimulationEngine {
                         ) < 2.7
                 }
             });
+        let sw_pair_mask_ob = (1u8 << (ctx.my_off_slot % 5)) | (1u8 << handler_pos_ob);
+        let sw_on_cooldown_ob = harness.last_switch_pair_mask == sw_pair_mask_ob
+            && self.state.sim_tick.saturating_sub(harness.last_switch_tick) < 25;
         if guarding_called_screener
             && ctx.has_handler
             && my_off_belief.action_cue == PlayerActionState::SetScreen as u8
             && dist_off_to_ball < 2.3
             && handler_def_close
+            && !sw_on_cooldown_ob
             && libm::hypot(
                 ctx.my_xy[0] - ctx.handler_xy[0],
                 ctx.my_xy[1] - ctx.handler_xy[1],
@@ -1182,16 +1195,19 @@ impl SimulationEngine {
             });
         }
 
-        // M9-D DeadDribble 停球紧逼/短夹击：持球人合球失去运球能力时，邻近非追防锁防守人上抢夹击切传球线
+        // M9-D DeadDribble 停球紧逼/短夹击：仅在近身（< 2.6m）且读秒/高压/近筐战术成立时上抢，避免无端弃防外线射手
         if ctx.has_handler
             && belief.actors[ctx.handler_slot].dribble_gathered
-            && ctx.shooter_gravity < 0.72
+            && ctx.shooter_gravity < 0.58
+            && (ctx.adv.situation == CourtSituation::LateClock
+                || coach.perimeter_pressure > 0.62
+                || handler_dist_rim_ob < 4.5)
         {
             let d_me_to_h = libm::hypot(
                 ctx.my_xy[0] - ctx.handler_xy[0],
                 ctx.my_xy[1] - ctx.handler_xy[1],
             );
-            if d_me_to_h > 1.2 && d_me_to_h < 4.2 {
+            if d_me_to_h > 1.2 && d_me_to_h < 2.6 {
                 let (tx, ty) = ctx.nav_bounds.clamp(
                     ctx.handler_xy[0] * 0.68 + ctx.my_off_xy[0] * 0.32,
                     ctx.handler_xy[1] * 0.68 + ctx.my_off_xy[1] * 0.32,
