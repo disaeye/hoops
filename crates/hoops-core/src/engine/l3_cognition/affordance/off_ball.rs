@@ -18,6 +18,7 @@ use crate::engine::l3_cognition::floor_spacing::{
 };
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 use crate::engine::l3_cognition::perception::wrap_angle;
+use crate::engine::l4_coach::coach_intent::TacticalBranch;
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use crate::physics::PlayableBounds;
@@ -942,11 +943,18 @@ impl SimulationEngine {
                 && is_holding_screen
                 && held_long_enough
                 && (h_dist_rim < 4.2 || h_def_d > 2.75));
+        let tactical_branch = self.coach_intents[off_idx].tactical_branch;
+        let pnr_branch_engaged = !is_offball_screen
+            && tactical_branch.is_pnr_read_phase()
+            && (is_holding_screen
+                || self.state.screen_ready_ticks[off_idx] >= 3
+                || self.state.play_screen_contact_ds[off_idx] >= 2);
         let screen_completed = was_screening
             && (screen_contacted
                 || handler_used_or_left
                 || offball_screen_done
-                || screen_value_lost);
+                || screen_value_lost
+                || pnr_branch_engaged);
 
         let pop_r =
             self.geom.three_arc_radius_m + 0.35 + f64::from((three_attr - 0.65).max(0.0)) * 0.65;
@@ -1051,13 +1059,19 @@ impl SimulationEngine {
                 } else {
                     0.04
                 };
+                let roll_branch_align = match tactical_branch {
+                    TacticalBranch::PnrAttackDownhill | TacticalBranch::PnrShortRollEscape => {
+                        0.28_f32
+                    }
+                    _ => 0.0_f32,
+                };
                 out.push(Affordance {
                     kind: IntentKind::Cut,
                     target_slot: 0xFF,
                     target_xy: [rx, ry],
                     expected_value: eval.epv_pts + oreb_ev + four_on_three_ev,
                     spacing_value: 0.0,
-                    coach_alignment: 0.0,
+                    coach_alignment: roll_branch_align,
                     risk_cost: roll_risk + (dt_roll as f32) * 0.05,
                     commit_ticks: 7,
                     abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1131,13 +1145,20 @@ impl SimulationEngine {
                     .clamp(0.0, 1.0);
             let oreb_ev =
                 p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
+            let pop_branch_align = if tactical_branch == TacticalBranch::PnrPunishDrop {
+                0.28_f32
+            } else if tactical_branch.is_pnr_read_phase() && three_attr >= 0.72 {
+                0.14_f32
+            } else {
+                0.0_f32
+            };
             out.push(Affordance {
                 kind: IntentKind::PopOut,
                 target_slot: 0xFF,
                 target_xy: pop_xy,
                 expected_value: eval.epv_pts + oreb_ev,
                 spacing_value: 0.0,
-                coach_alignment: 0.0,
+                coach_alignment: pop_branch_align,
                 risk_cost: (dt_pop as f32) * 0.05,
                 commit_ticks: 6,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1296,13 +1317,19 @@ impl SimulationEngine {
                     + call_ev;
                 let travel_risk =
                     (dist_to_handler as f32 * 0.022) + (clock_urgency - 0.45).max(0.0) * 0.35;
+                let set_screen_branch_align = if tactical_branch == TacticalBranch::InitiatingAction
+                {
+                    0.34_f32
+                } else {
+                    0.0_f32
+                };
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
                     target_xy: [screen_x, screen_y],
                     expected_value: base_v + screen_gain,
                     spacing_value: 0.0,
-                    coach_alignment: 0.0,
+                    coach_alignment: set_screen_branch_align,
                     risk_cost: 0.04 + travel_risk,
                     commit_ticks: 22,
                     abort_mask: abort_flags::POSSESSION_CHANGED

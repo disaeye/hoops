@@ -880,6 +880,8 @@ impl SimulationEngine {
             } else {
                 self.state.play_phase_idx[win_team_idx] = 0;
                 self.state.play_phase_elapsed_ds[win_team_idx] = 0;
+                self.coach_intents[win_team_idx].tactical_branch =
+                    crate::engine::l4_coach::coach_intent::TacticalBranch::None;
                 if from_loose_pass {
                     self.intent.play_status[win_team_idx] = crate::intent_state::PlayStatus::Broken;
                     self.intent.follow_play_carry[win_team_idx] = None;

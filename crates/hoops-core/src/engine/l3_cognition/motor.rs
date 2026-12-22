@@ -796,7 +796,7 @@ impl SimulationEngine {
                                     planted_stance,
                                     chase_xy,
                                 )
-                            } else if dist_to_tgt <= 3.50 {
+                            } else if dist_to_tgt <= 1.65 {
                                 // 接近掩护点前主动降速可控进位，模拟真实内线急停站稳
                                 (
                                     SpeedMode::Jog,

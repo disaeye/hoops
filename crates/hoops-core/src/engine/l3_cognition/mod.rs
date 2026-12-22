@@ -154,6 +154,9 @@ impl SimulationEngine {
             }
         }
 
+        // Stage 1.75 (M66): 基于进攻方公开 WorldBelief 与物理事件推进战术阶段与分支状态机
+        self.step_tactical_execution(off_idx);
+
         // Stage 2 & 3: 逐槽位提取真实篮球机会（Affordance）并经统一策略层裁决 ActiveIntent
         for slot in 0..10 {
             self.decide_player_intent(slot, off_idx, def_idx);

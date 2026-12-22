@@ -662,6 +662,10 @@ impl SimulationEngine {
         self.state.play_phase_elapsed_ds = [0, 0];
         self.intent.play_status[0] = crate::intent_state::PlayStatus::Forming;
         self.intent.play_status[1] = crate::intent_state::PlayStatus::Forming;
+        self.coach_intents[0].tactical_branch =
+            crate::engine::l4_coach::coach_intent::TacticalBranch::None;
+        self.coach_intents[1].tactical_branch =
+            crate::engine::l4_coach::coach_intent::TacticalBranch::None;
         self.intent.pre_catch_scan = [None; 2];
         self.state.active_drive_corridor = 0;
         self.state.play_screen_contact_ds = [0, 0];

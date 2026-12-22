@@ -403,6 +403,80 @@ pub const fn decode_legacy_base_scheme(
 ///
 /// 球员在 `l3_cognition::affordance` 与 `l3_cognition::policy` 中仅将己方 `CoachIntent`
 /// 作为效用偏置参考，永不作为硬坐标或硬状态机命令。
+/// M66: 进攻战术阶段分支状态（0-alloc, `Copy`，纳入 `COI1` TLV）。
+/// 严格由进攻方公开 `WorldBelief` 与物理事件（掩护接触、传球完成、超时破产）驱动，绝不读取防守方私密计划。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TacticalBranch {
+    /// 未进入半场战术或回合已终止
+    #[default]
+    None = 0,
+    /// Phase 0：起手与掩护/轴心落位（控球组织 + 掩护人上提设墙）
+    InitiatingAction = 1,
+    /// Phase 1A：掩护成形/挂住防守 → 持球沿掩护肩线下顺攻筐 + 掩护人顺下 + 弱侧提上
+    PnrAttackDownhill = 2,
+    /// Phase 1B：观测到防守沉退（Drop/Under） → 借掩护干拔三分/抛投或掩护人外弹
+    PnrPunishDrop = 3,
+    /// Phase 1C：观测到双人夹击（Blitz/Hedge） → 短顺下 4v3 口袋球/转移球
+    PnrShortRollEscape = 4,
+    /// Phase 1D：观测到换防（Switch） → 惩罚体型/速度错位单打或内线要位
+    PnrPunishSwitch = 5,
+    /// Phase 1E：高位轴心持球（Split/Horns） → 无球分裂掩护与空切反跑
+    HubSplitAction = 6,
+    /// Phase 2：主战术超时/被破坏 → 强弱侧转移球触发二次边路挡拆/衔接
+    SecondarySwingCounter = 7,
+}
+
+impl TacticalBranch {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::InitiatingAction => "initiating_action",
+            Self::PnrAttackDownhill => "pnr_attack_downhill",
+            Self::PnrPunishDrop => "pnr_punish_drop",
+            Self::PnrShortRollEscape => "pnr_short_roll_escape",
+            Self::PnrPunishSwitch => "pnr_punish_switch",
+            Self::HubSplitAction => "hub_split_action",
+            Self::SecondarySwingCounter => "secondary_swing_counter",
+        }
+    }
+
+    #[inline]
+    pub fn try_from_u8(v: u8) -> Result<Self, crate::canonical_le_bytes::DecodeError> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::InitiatingAction),
+            2 => Ok(Self::PnrAttackDownhill),
+            3 => Ok(Self::PnrPunishDrop),
+            4 => Ok(Self::PnrShortRollEscape),
+            5 => Ok(Self::PnrPunishSwitch),
+            6 => Ok(Self::HubSplitAction),
+            7 => Ok(Self::SecondarySwingCounter),
+            _ => Err(crate::canonical_le_bytes::DecodeError::InvalidEnumValue {
+                field: "TacticalBranch",
+                value: u32::from(v),
+            }),
+        }
+    }
+
+    #[inline]
+    pub const fn is_pnr_read_phase(self) -> bool {
+        matches!(
+            self,
+            Self::PnrAttackDownhill
+                | Self::PnrPunishDrop
+                | Self::PnrShortRollEscape
+                | Self::PnrPunishSwitch
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoachIntent {
     // --- 进攻共享原则 ---
@@ -458,6 +532,8 @@ pub struct CoachIntent {
     pub zone_roles: [u8; 5],
     /// M65.2: 全场紧逼具体阵型结构（FullCourtMan / Zone221 / Diamond1211）
     pub press_scheme: PressScheme,
+    /// M66: 当前进攻战术执行分支（严格由公开 WorldBelief 与物理事件推进）
+    pub tactical_branch: TacticalBranch,
 }
 
 impl Default for CoachIntent {
@@ -500,6 +576,7 @@ impl Default for CoachIntent {
             peel_switch_enabled: false,
             zone_roles: [0, 1, 2, 3, 4],
             press_scheme: PressScheme::FullCourtMan,
+            tactical_branch: TacticalBranch::None,
         }
     }
 }
@@ -1449,6 +1526,7 @@ impl SimulationEngine {
             peel_switch_enabled,
             zone_roles,
             press_scheme,
+            tactical_branch: self.coach_intents[team_idx].tactical_branch,
         }
     }
 
@@ -1786,6 +1864,198 @@ impl SimulationEngine {
         }
     }
 
+    /// M66: 进攻战术阶段与分支状态机（每活球 tick 执行一次，严格只读进攻方公开 `WorldBelief` 与物理事件）。
+    ///
+    /// - Phase 0 (`InitiatingAction`): 半场起手（掩护上提 / 高位轴心接球）；
+    /// - Phase 1 (`PnrAttackDownhill` / `PnrPunishDrop` / `PnrShortRollEscape` / `PnrPunishSwitch` / `HubSplitAction`):
+    ///   战术成功触发后按防守公开站位选择对应读解分支；
+    /// - Phase 2 (`SecondarySwingCounter`): 主战术超时或被破坏 → 弱侧转移球并重新发起二次挡拆。
+    pub(in crate::engine) fn step_tactical_execution(&mut self, off_idx: usize) {
+        let def_idx = 1 - off_idx;
+        let Some(owner_slot) = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&s| s < 10 && s / 5 == off_idx)
+        else {
+            return;
+        };
+        if !self.state.ball_in_frontcourt || self.state.shot_clock_ds.unwrap_or(240) < 32 {
+            self.coach_intents[off_idx].tactical_branch = TacticalBranch::None;
+            if !self.state.ball_in_frontcourt {
+                self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Forming;
+                self.state.play_phase_idx[off_idx] = 0;
+                self.state.play_phase_elapsed_ds[off_idx] = 0;
+            }
+            return;
+        }
+
+        let belief = self.player_harnesses[owner_slot].belief;
+        if !belief.actors[owner_slot].active {
+            return;
+        }
+        let h_xy = belief.actors[owner_slot].pos_xy;
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let h_dist_rim = libm::hypot(rim_xy.0 - h_xy[0], rim_xy.1 - h_xy[1]);
+        let owner_pos = owner_slot % 5;
+        let owner_role = self.coach_intents[off_idx].slot_roles[owner_pos];
+        let concept = self.coach_intents[off_idx].play_concept;
+
+        // 统计进攻方公开观测中的掩护就绪态与防守近身人数
+        let mut planted_screener_slot: Option<usize> = None;
+        for t_pos in 0..5 {
+            let t_slot = off_idx * 5 + t_pos;
+            if t_slot == owner_slot || !belief.actors[t_slot].active {
+                continue;
+            }
+            let ts = &belief.actors[t_slot];
+            let td = libm::hypot(ts.pos_xy[0] - h_xy[0], ts.pos_xy[1] - h_xy[1]);
+            if ts.action_cue == crate::enums::PlayerActionState::SetScreen as u8 && td <= 3.2 {
+                planted_screener_slot = Some(t_slot);
+                break;
+            }
+        }
+        let screen_engaged = self.state.screen_ready_ticks[off_idx] >= 2
+            || self.state.play_screen_contact_ds[off_idx] >= 1
+            || planted_screener_slot.is_some();
+
+        let mut close_def_count = 0u8;
+        let mut saw_switch_cue = false;
+        let mut handler_def_slot: Option<usize> = None;
+        let mut handler_def_d = 99.0_f64;
+        for d_pos in 0..5 {
+            let d_slot = def_idx * 5 + d_pos;
+            let ds = &belief.actors[d_slot];
+            if !ds.active {
+                continue;
+            }
+            let dh = libm::hypot(ds.pos_xy[0] - h_xy[0], ds.pos_xy[1] - h_xy[1]);
+            if dh < handler_def_d {
+                handler_def_d = dh;
+                handler_def_slot = Some(d_slot);
+            }
+            if dh <= 2.45 {
+                close_def_count = close_def_count.saturating_add(1);
+            }
+            if ds.signal_cue == crate::PublicCue::SwitchCall as u8 {
+                saw_switch_cue = true;
+            }
+        }
+        let mut nearest_scr_def_d = 99.0_f64;
+        let mut nearest_scr_def_rim = 99.0_f64;
+        let scr_xy_opt = planted_screener_slot.map(|s| belief.actors[s].pos_xy);
+        if let Some(sxy) = scr_xy_opt {
+            for d_pos in 0..5 {
+                let d_slot = def_idx * 5 + d_pos;
+                if Some(d_slot) == handler_def_slot {
+                    continue;
+                }
+                let ds = &belief.actors[d_slot];
+                if !ds.active {
+                    continue;
+                }
+                let d_scr = libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]);
+                if d_scr < nearest_scr_def_d {
+                    nearest_scr_def_d = d_scr;
+                    nearest_scr_def_rim =
+                        libm::hypot(rim_xy.0 - ds.pos_xy[0], rim_xy.1 - ds.pos_xy[1]);
+                }
+            }
+        }
+        let paint_rim_dropper = if let Some(sxy) = scr_xy_opt {
+            let scr_rim = libm::hypot(rim_xy.0 - sxy[0], rim_xy.1 - sxy[1]);
+            nearest_scr_def_d >= 1.95 && nearest_scr_def_rim + 0.85 < scr_rim
+        } else {
+            false
+        };
+
+        let cur_branch = self.coach_intents[off_idx].tactical_branch;
+        let cur_phase = self.state.play_phase_idx[off_idx];
+
+        // 首次建立前场控球：启动 Phase 0 (InitiatingAction)
+        if cur_branch == TacticalBranch::None {
+            self.state.play_phase_idx[off_idx] = 0;
+            self.state.play_phase_elapsed_ds[off_idx] = 0;
+            self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Executing;
+            self.coach_intents[off_idx].tactical_branch = TacticalBranch::InitiatingAction;
+            return;
+        }
+
+        self.state.play_phase_elapsed_ds[off_idx] =
+            self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
+        let elapsed = self.state.play_phase_elapsed_ds[off_idx];
+
+        match cur_phase {
+            0 => {
+                // Phase 0 成功分支 1：掩护成形/接触 → 按持球人公开 WorldBelief 立即切入对应 PnR 读解分支
+                if screen_engaged {
+                    let branch = if close_def_count >= 2 {
+                        TacticalBranch::PnrShortRollEscape
+                    } else if saw_switch_cue {
+                        TacticalBranch::PnrPunishSwitch
+                    } else if paint_rim_dropper && h_dist_rim >= 5.5 {
+                        TacticalBranch::PnrPunishDrop
+                    } else {
+                        TacticalBranch::PnrAttackDownhill
+                    };
+                    self.state.play_phase_idx[off_idx] = 1;
+                    self.state.play_phase_elapsed_ds[off_idx] = 0;
+                    self.intent.play_status[off_idx] =
+                        crate::intent_state::PlayStatus::AdvantageCreated;
+                    self.coach_intents[off_idx].tactical_branch = branch;
+                } else if matches!(concept, PlayConcept::SplitAction | PlayConcept::HornsAction)
+                    && owner_role == OffensiveRole::HighPostHub
+                    && (3.2..=8.2).contains(&h_dist_rim)
+                {
+                    // Phase 0 成功分支 2：高位轴心在肘区/弧顶接球 → 触发分裂掩护/反跑分支
+                    self.state.play_phase_idx[off_idx] = 1;
+                    self.state.play_phase_elapsed_ds[off_idx] = 0;
+                    self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Executing;
+                    self.coach_intents[off_idx].tactical_branch = TacticalBranch::HubSplitAction;
+                } else if elapsed >= 38 {
+                    // Phase 0 失败分支（超时未成形）→ 判定 Broken，切入 Phase 2 转移球重启二次战术
+                    self.state.play_phase_idx[off_idx] = 2;
+                    self.state.play_phase_elapsed_ds[off_idx] = 0;
+                    self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Broken;
+                    self.coach_intents[off_idx].tactical_branch =
+                        TacticalBranch::SecondarySwingCounter;
+                }
+            }
+            1 => {
+                // Phase 1 动态实时重判：若夹击在突破中途升级，允许立即转入短顺下出球分支
+                if cur_branch == TacticalBranch::PnrAttackDownhill && close_def_count >= 2 {
+                    self.coach_intents[off_idx].tactical_branch =
+                        TacticalBranch::PnrShortRollEscape;
+                }
+                if elapsed >= 32 {
+                    // 第一波优势分支未形成终结 → 转入 Phase 2 强弱侧转移并重启二次挡拆
+                    self.state.play_phase_idx[off_idx] = 2;
+                    self.state.play_phase_elapsed_ds[off_idx] = 0;
+                    self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Broken;
+                    self.coach_intents[off_idx].tactical_branch =
+                        TacticalBranch::SecondarySwingCounter;
+                }
+            }
+            _ => {
+                // Phase 2 (`SecondarySwingCounter`): 转移球完成（新接球人在前场）或满 2.2s 后重启 Phase 0
+                let pass_just_caught = self
+                    .state
+                    .sim_tick
+                    .saturating_sub(self.player_harnesses[owner_slot].ball_acquired_tick)
+                    <= 2
+                    && elapsed >= 4;
+                if pass_just_caught || elapsed >= 22 {
+                    self.state.play_phase_idx[off_idx] = 0;
+                    self.state.play_phase_elapsed_ds[off_idx] = 0;
+                    self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Executing;
+                    self.coach_intents[off_idx].tactical_branch = TacticalBranch::InitiatingAction;
+                }
+            }
+        }
+    }
+
     /// M65.1: 事件级消费 `pre_switch_committed`，写入当次 `PnrAuditEvent` 后立即清零，
     /// 避免同一回合早期的预换防污染后续无关挡拆的审计记录。
     pub(in crate::engine) fn consume_pre_switch_triggered(&mut self, def_idx: usize) -> bool {
@@ -1900,6 +2170,8 @@ impl SimulationEngine {
         self.state.play_phase_elapsed_ds[off_idx] = 0;
         self.state.play_screen_contact_ds[off_idx] = 0;
         self.state.screen_ready_ticks[off_idx] = 0;
+        self.coach_intents[off_idx].tactical_branch = TacticalBranch::None;
+        self.intent.play_status[off_idx] = crate::intent_state::PlayStatus::Forming;
         self.state.transition_lanes = None;
         self.state.transition_window_ds[off_idx] = if live_transition {
             crate::engine::LIVE_TRANSITION_WINDOW_DS
@@ -2564,5 +2836,142 @@ mod m60_coach_intent_tests {
             .unwrap()
             .unwrap();
         assert_eq!(dec_coi, engine.coach_intents);
+    }
+
+    #[test]
+    fn test_m66_tactical_branch_transitions_and_coi1_roundtrip() {
+        use crate::engine::l4_coach::coach_intent::TacticalBranch;
+        let mut engine = crate::engine::l3_cognition::make_test_engine_for_coach(42);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.shot_clock_ds = Some(180);
+        engine.state.ball.owner_slot = Some(0);
+        engine.player_harnesses[0].belief.actors[0].active = true;
+        engine.player_harnesses[0].belief.actors[0].pos_xy = [5.5, 0.0];
+        engine.player_harnesses[0].belief.actors[4].active = true;
+        engine.player_harnesses[0].belief.actors[4].pos_xy = [6.2, 1.2];
+        // Defender 5 guarding handler closely
+        engine.player_harnesses[0].belief.actors[5].active = true;
+        engine.player_harnesses[0].belief.actors[5].pos_xy = [6.8, 0.1];
+
+        // 1. First frontcourt tick -> Phase 0 InitiatingAction
+        engine.coach_intents[0].tactical_branch = TacticalBranch::None;
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::InitiatingAction
+        );
+        assert_eq!(engine.state.play_phase_idx[0], 0);
+        assert_eq!(
+            engine.intent.play_status[0],
+            crate::intent_state::PlayStatus::Executing
+        );
+
+        // 2. Screen engaged with single defender -> PnrAttackDownhill
+        engine.player_harnesses[0].belief.actors[4].action_cue =
+            crate::enums::PlayerActionState::SetScreen as u8;
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::PnrAttackDownhill
+        );
+        assert_eq!(engine.state.play_phase_idx[0], 1);
+        assert_eq!(
+            engine.intent.play_status[0],
+            crate::intent_state::PlayStatus::AdvantageCreated
+        );
+
+        // 3. COI1 TLV roundtrip preserves tactical_branch
+        let mut coi_buf = Vec::new();
+        crate::engine::l3_cognition::harness::write_coi1_tlv(&engine.coach_intents, &mut coi_buf);
+        let mut r = crate::canonical_le_bytes::CanonicalReader::new(&coi_buf);
+        let dec = crate::engine::l3_cognition::harness::read_coi1_tlv_opt(&mut r)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec[0].tactical_branch, TacticalBranch::PnrAttackDownhill);
+
+        // 4. Blitz (2 close defenders) during InitiatingAction -> PnrShortRollEscape
+        engine.coach_intents[0].tactical_branch = TacticalBranch::InitiatingAction;
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+        engine.player_harnesses[0].belief.actors[9].active = true;
+        engine.player_harnesses[0].belief.actors[9].pos_xy = [6.4, 0.9];
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::PnrShortRollEscape
+        );
+
+        // 5. Switch cue during InitiatingAction -> PnrPunishSwitch
+        engine.coach_intents[0].tactical_branch = TacticalBranch::InitiatingAction;
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+        engine.player_harnesses[0].belief.actors[9].pos_xy = [10.0, 4.0];
+        engine.player_harnesses[0].belief.actors[5].signal_cue = crate::PublicCue::SwitchCall as u8;
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::PnrPunishSwitch
+        );
+
+        // 6. Drop defender in paint during InitiatingAction -> PnrPunishDrop
+        engine.coach_intents[0].tactical_branch = TacticalBranch::InitiatingAction;
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+        engine.player_harnesses[0].belief.actors[5].signal_cue = 0;
+        let rim = engine
+            .geom
+            .rim_xy(crate::rules::attack_direction(engine.state.quarter, 0));
+        engine.player_harnesses[0].belief.actors[9].pos_xy = [rim.0 - 1.5, 0.0];
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::PnrPunishDrop
+        );
+
+        // 7. Phase 1 timeout -> Phase 2 SecondarySwingCounter -> timeout -> Phase 0 InitiatingAction
+        engine.state.play_phase_elapsed_ds[0] = 40;
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::SecondarySwingCounter
+        );
+        assert_eq!(engine.state.play_phase_idx[0], 2);
+        assert_eq!(
+            engine.intent.play_status[0],
+            crate::intent_state::PlayStatus::Broken
+        );
+
+        engine.state.play_phase_elapsed_ds[0] = 25;
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::InitiatingAction
+        );
+        assert_eq!(engine.state.play_phase_idx[0], 0);
+
+        // 8. Late shot clock (<3.2s) clears tactical_branch
+        engine.state.shot_clock_ds = Some(28);
+        engine.step_tactical_execution(0);
+        assert_eq!(
+            engine.coach_intents[0].tactical_branch,
+            TacticalBranch::None
+        );
+
+        // 9. COI1 TLV rejects invalid TacticalBranch tags (8, 255) and decodes legacy 150-byte payload
+        assert!(TacticalBranch::try_from_u8(8).is_err());
+        assert!(TacticalBranch::try_from_u8(255).is_err());
+        let mut legacy_150 = coi_buf[..8 + 150].to_vec();
+        legacy_150[4..8].copy_from_slice(&150u32.to_le_bytes());
+        let mut r_leg = crate::canonical_le_bytes::CanonicalReader::new(&legacy_150);
+        let dec_leg = crate::engine::l3_cognition::harness::read_coi1_tlv_opt(&mut r_leg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_leg[0].tactical_branch, TacticalBranch::None);
+        assert_eq!(dec_leg[1].tactical_branch, TacticalBranch::None);
+
+        let mut bad_coi = coi_buf.clone();
+        bad_coi[8 + 150] = 8;
+        let mut r_bad = crate::canonical_le_bytes::CanonicalReader::new(&bad_coi);
+        assert!(crate::engine::l3_cognition::harness::read_coi1_tlv_opt(&mut r_bad).is_err());
     }
 }

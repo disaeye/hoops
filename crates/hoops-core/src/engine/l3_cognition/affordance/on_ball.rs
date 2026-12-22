@@ -8,7 +8,7 @@ use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind};
-use crate::engine::l4_coach::coach_intent::PlayConcept;
+use crate::engine::l4_coach::coach_intent::{PlayConcept, TacticalBranch};
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
@@ -303,13 +303,23 @@ impl SimulationEngine {
             * 0.55;
         let total_epv = eval.epv_pts + oreb_ev + airborne_must_shoot;
 
+        let coach = &self.coach_intents[ctx.off_idx];
+        let shoot_branch_align = if coach.tactical_branch == TacticalBranch::PnrPunishDrop
+            && ctx.dist_rim >= 3.2
+            && ctx.dist_rim <= self.geom.three_arc_radius_m + 1.8
+            && ctx.corridor.nearest_def_d >= 1.55
+        {
+            0.18_f32
+        } else {
+            0.0_f32
+        };
         out.push(Affordance {
             kind: IntentKind::Shoot,
             target_slot: ctx.corridor.nearest_def_slot,
             target_xy: [ctx.rim_xy.0, ctx.rim_xy.1],
             expected_value: total_epv,
             spacing_value: 0.0,
-            coach_alignment: 0.0,
+            coach_alignment: shoot_branch_align,
             risk_cost: 0.0,
             commit_ticks: 2,
             abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
@@ -513,7 +523,11 @@ impl SimulationEngine {
         // 预测到达点被截断在阻挡者前 0.85m 处。
         let mut proj_end_x = drive_tx;
         let mut proj_end_y = drive_ty;
-        if ctx.nearby_screener_xy.is_none() && ctx.closeout_blowby < 0.25 && path_blockers >= 1 {
+        let coach_drive = &self.coach_intents[ctx.off_idx];
+        let screen_active_for_drive = ctx.nearby_screener_xy.is_some()
+            || (coach_drive.tactical_branch == TacticalBranch::PnrAttackDownhill
+                && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 12);
+        if !screen_active_for_drive && ctx.closeout_blowby < 0.25 && path_blockers >= 1 {
             let mut min_blk_proj = actual_step;
             for d_pos in 0..5 {
                 let d_slot = ctx.def_idx * 5 + d_pos;
@@ -607,13 +621,22 @@ impl SimulationEngine {
             } else {
                 0.0_f32
             };
+        let drive_branch_align = match coach_drive.tactical_branch {
+            TacticalBranch::PnrAttackDownhill if ctx.corridor.close_def_count < 2 => 0.24_f32,
+            TacticalBranch::PnrPunishSwitch
+                if mobility_mismatch > 0.02 && ctx.corridor.close_def_count < 2 =>
+            {
+                0.22_f32
+            }
+            _ => 0.0_f32,
+        };
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
             target_xy: [drive_tx, drive_ty],
             expected_value: drive_net_ev,
             spacing_value: 0.0,
-            coach_alignment: 0.0,
+            coach_alignment: drive_branch_align,
             risk_cost: blitz_trap_pen,
             commit_ticks: 4,
             abort_mask: abort_flags::POSSESSION_CHANGED
@@ -745,7 +768,13 @@ impl SimulationEngine {
                     (dt_flight + if t_dist_rim <= 2.6 { 0.40 } else { 0.46 }).min(1.25),
                     0.0,
                     0.0,
-                    0.12,
+                    if target_nearest_def > 1.80 {
+                        0.12
+                    } else if target_nearest_def > 1.30 {
+                        0.04
+                    } else {
+                        0.0
+                    },
                     false,
                 );
                 let p_miss = (1.0
@@ -875,12 +904,67 @@ impl SimulationEngine {
             } else {
                 0.0_f32
             };
+            let is_big_target = matches!(
+                t_role,
+                crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
+                    | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig
+                    | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
+            );
+            let branch_pass_align = match coach.tactical_branch {
+                TacticalBranch::PnrAttackDownhill
+                    if is_big_target && t_dist_rim < 5.0 && p_steal < 0.25 =>
+                {
+                    0.24_f32
+                }
+                TacticalBranch::PnrShortRollEscape
+                    if target_nearest_def > 1.65
+                        && p_steal < 0.25
+                        && (is_big_target || t_shoot_epv >= 0.95) =>
+                {
+                    0.24_f32
+                }
+                TacticalBranch::PnrPunishDrop
+                    if is_big_target
+                        && t_dist_rim >= 5.5
+                        && target_nearest_def > 1.75
+                        && p_steal < 0.25 =>
+                {
+                    0.20_f32
+                }
+                TacticalBranch::HubSplitAction
+                    if p_steal < 0.25 && (t_dist_rim < 3.6 || t_shoot_epv >= 1.05) =>
+                {
+                    0.20_f32
+                }
+                TacticalBranch::SecondarySwingCounter
+                    if !t_in_backcourt
+                        && target_nearest_def > 1.35
+                        && p_steal < 0.22
+                        && (lead_xy[1] * ctx.my_xy[1] <= 0.0 || pass_dist >= 5.0) =>
+                {
+                    0.22_f32
+                }
+                _ => 0.0_f32,
+            };
             let pass_coach_align = if is_hub_entry && target_nearest_def > 1.15 && p_steal < 0.22 {
-                0.16_f32 + blitz_escape_bonus
+                0.16_f32 + blitz_escape_bonus + branch_pass_align
             } else if is_initiator_handoff && p_steal < 0.20 {
-                0.14_f32 + blitz_escape_bonus
+                0.14_f32 + blitz_escape_bonus + branch_pass_align
             } else {
-                blitz_escape_bonus
+                blitz_escape_bonus + branch_pass_align
+            };
+            // M66: 战术起手阶段（InitiatingAction），非空位机会且非交接给主控/高位轴心的横向倒球会打断正在落位的掩护
+            // 机会主义覆盖：若队友已出现真实大空位投篮机会（t_shoot_epv >= 1.12），不施加任何战术打断惩罚
+            let tactical_disrupt_risk = if coach.tactical_branch == TacticalBranch::InitiatingAction
+                && !ctx.my_in_backcourt
+                && ctx.sc_ds >= 50
+                && !is_hub_entry
+                && !is_initiator_handoff
+                && t_shoot_epv < 1.12
+            {
+                0.24_f32
+            } else {
+                0.0_f32
             };
             let cand = Affordance {
                 kind: IntentKind::Pass,
@@ -889,15 +973,19 @@ impl SimulationEngine {
                 expected_value: pass_net_ev,
                 spacing_value: 0.0,
                 coach_alignment: pass_coach_align,
-                risk_cost: 0.0,
+                risk_cost: tactical_disrupt_risk,
                 commit_ticks: 2,
                 abort_mask: abort_flags::ALL_LIVE_EVENTS,
             };
-            let score = cand.expected_value + cand.coach_alignment;
-            if best_passes[0].is_none_or(|b| score > b.expected_value + b.coach_alignment) {
+            let score = cand.expected_value + cand.coach_alignment - cand.risk_cost;
+            if best_passes[0]
+                .is_none_or(|b| score > b.expected_value + b.coach_alignment - b.risk_cost)
+            {
                 best_passes[1] = best_passes[0];
                 best_passes[0] = Some(cand);
-            } else if best_passes[1].is_none_or(|b| score > b.expected_value + b.coach_alignment) {
+            } else if best_passes[1]
+                .is_none_or(|b| score > b.expected_value + b.coach_alignment - b.risk_cost)
+            {
                 best_passes[1] = Some(cand);
             }
         }
@@ -976,11 +1064,8 @@ impl SimulationEngine {
         let is_capable_secondary = my_role
             == crate::engine::l4_coach::coach_intent::OffensiveRole::SecondaryCreator
             && ctx.handle_attr >= 0.78;
-        // 战术概念门控：PostIso / FiveOutMotion / SplitAction 以低位轴心与无球传切为主，仅在单人持球真正停滞或后段进攻时间才改叫持球挡拆
-        let is_non_pnr_concept = matches!(
-            coach.play_concept,
-            PlayConcept::PostIso | PlayConcept::FiveOutMotion | PlayConcept::SplitAction
-        );
+        // M66: PostIso 以低位要位为主；其余半场概念在 InitiatingAction 阶段均可正常发起持球挡拆/手递手掩护
+        let is_non_pnr_concept = coach.play_concept == PlayConcept::PostIso;
         let concept_stalled_ok = !is_non_pnr_concept
             || (ctx.no_adv_against_wall > 0.62 && owner_hold_s > 4.2)
             || ctx.sc_ds < 110;
@@ -1082,8 +1167,18 @@ impl SimulationEngine {
                 },
                 expected_value: call_ev,
                 spacing_value: 0.0,
-                coach_alignment: if is_non_pnr_concept || !is_primary_initiator {
-                    0.0
+                coach_alignment: if coach.tactical_branch == TacticalBranch::InitiatingAction
+                    && !is_non_pnr_concept
+                {
+                    if is_primary_initiator {
+                        0.26_f32
+                    } else if is_capable_secondary {
+                        0.16_f32
+                    } else {
+                        0.0_f32
+                    }
+                } else if is_non_pnr_concept || !is_primary_initiator {
+                    0.0_f32
                 } else {
                     coach.screen_bias * 0.04
                 },

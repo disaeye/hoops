@@ -1125,12 +1125,13 @@ impl SimulationEngine {
             intent: DiagnosticIntentStage {
                 active_play_id: self.state.active_play_id[team_idx].as_str().to_string(),
                 play_phase_idx: self.state.play_phase_idx[team_idx],
-                play_status: "Emergent".to_string(),
+                play_status: self.intent.play_status[team_idx].as_str().to_string(),
                 action_state: format!("{:?}", p.action_state),
                 action_timer_ds: p.action_timer_ds,
                 hold_active: chosen.kind == IntentKind::Hold
                     || chosen.kind == IntentKind::HoldSpace,
-                follow_play_active: chosen.kind == IntentKind::CallScreen,
+                follow_play_active: self.coach_intents[team_idx].tactical_branch
+                    != crate::engine::l4_coach::coach_intent::TacticalBranch::None,
                 switch_iso_active: chosen.kind == IntentKind::SwitchAssign,
                 transition_reason: chosen_str.clone(),
                 intent_interrupt_reason: None,

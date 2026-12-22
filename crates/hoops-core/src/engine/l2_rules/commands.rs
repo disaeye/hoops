@@ -1178,6 +1178,8 @@ impl SimulationEngine {
                     self.state.active_play_id[team_idx] = play_id;
                     self.state.play_phase_idx[team_idx] = 0;
                     self.state.play_phase_elapsed_ds[team_idx] = 0;
+                    self.coach_intents[team_idx].tactical_branch =
+                        crate::engine::l4_coach::coach_intent::TacticalBranch::None;
                     self.intent.play_status[team_idx] = crate::intent_state::PlayStatus::Forming;
                     self.intent.pre_catch_scan[team_idx] = None;
                 } else {

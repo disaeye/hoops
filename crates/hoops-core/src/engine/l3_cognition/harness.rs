@@ -977,6 +977,10 @@ pub(crate) fn write_coi1_tlv(intents: &[crate::CoachIntent; 2], out: &mut Vec<u8
         ci.zone_roles.write_canonical_le(out);
         ci.press_scheme.as_u8().write_canonical_le(out);
     }
+    // M66: tactical_branch 扩展（向后兼容 150-byte COI1 快照）
+    for ci in intents {
+        ci.tactical_branch.as_u8().write_canonical_le(out);
+    }
     let payload_len = (out.len() - payload_start) as u32;
     out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
@@ -1062,6 +1066,14 @@ pub(crate) fn read_coi1_tlv_opt(
             ci.press_scheme = crate::engine::l4_coach::coach_intent::PressScheme::try_from_u8(
                 u8::read_canonical_le(&mut sub)?,
             )?;
+        }
+    }
+    if sub.remaining() > 0 {
+        for ci in &mut intents {
+            ci.tactical_branch =
+                crate::engine::l4_coach::coach_intent::TacticalBranch::try_from_u8(
+                    u8::read_canonical_le(&mut sub)?,
+                )?;
         }
     }
     sub.ensure_eof()?;
@@ -1229,7 +1241,7 @@ mod tests {
         // Build legacy 90-byte COI1 payload (without trailing play_concept & slot_roles bytes)
         let mut full = Vec::new();
         write_coi1_tlv(&intents, &mut full);
-        assert_eq!(full.len(), 8 + 150);
+        assert_eq!(full.len(), 8 + 152);
         let mut legacy = Vec::with_capacity(8 + 90);
         legacy.extend_from_slice(COACH_INTENT_TAG);
         90u32.write_canonical_le(&mut legacy);
@@ -1284,10 +1296,10 @@ mod tests {
             ];
             let mut buf = Vec::new();
             write_coi1_tlv(&intents, &mut buf);
-            assert_eq!(buf.len(), 8 + 150);
+            assert_eq!(buf.len(), 8 + 152);
             let mut reader = CanonicalReader::new(&buf);
             let decoded = read_coi1_tlv_opt(&mut reader)
-                .expect("150-byte COI1 must decode")
+                .expect("152-byte COI1 must decode")
                 .expect("present COI1");
             reader.ensure_eof().expect("eof");
             assert_eq!(decoded, intents);
