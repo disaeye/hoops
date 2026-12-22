@@ -230,7 +230,10 @@ impl SimulationEngine {
             p_self.rhythm_score + self.state.team_states[ctx.off_idx].team_momentum * 0.25;
         // 真实决策到球离手耗时（含认知帧 + GroundPrep + AirRise）：
         // 篮下终结起跳即出手 ~0.40s；外线接球即投 ~0.46s；持球干拔/急停 ~0.54s
-        let release_horizon_s = if ctx.dist_rim <= 2.6 {
+        let release_horizon_s = if ctx.dist_rim <= 2.6 && ctx.corridor.nearest_def_d >= 1.45 {
+            // 篮下真正大空位（最近防守人 >=1.45m）可直接垫步快起终结，无需按迎人强起 0.40s 过度外推补防闭合
+            0.26
+        } else if ctx.dist_rim <= 2.6 {
             0.40
         } else if is_catch_and_shoot {
             0.46
@@ -764,20 +767,23 @@ impl SimulationEngine {
             let coach = &self.coach_intents[ctx.off_idx];
             let my_role = coach.slot_roles[ctx.slot % 5];
             let t_role = coach.slot_roles[t_pos];
-            let is_hub_entry = t_role
-                == crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
+            let is_hub_entry = ctx.dist_rim > 4.2
+                && t_role
+                    == crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
                 && matches!(
                     coach.play_concept,
                     PlayConcept::SplitAction | PlayConcept::HornsAction | PlayConcept::PostIso
                 )
                 && !t_in_backcourt
                 && t_dist_rim < 8.2;
-            let is_initiator_handoff = !matches!(
-                my_role,
-                crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
-                    | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
-            ) && t_role
-                == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
+            let is_initiator_handoff = ctx.dist_rim > 4.2
+                && !matches!(
+                    my_role,
+                    crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
+                        | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
+                )
+                && t_role
+                    == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
                 && target_nearest_def > 1.05;
 
             // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（严格守恒 <= BASE_POSS_EPV）

@@ -417,7 +417,10 @@ impl SimulationEngine {
         };
 
         let h = &mut self.player_harnesses[slot];
-        if prev_intent.kind == IntentKind::SetScreen && chosen.kind != IntentKind::SetScreen {
+        if prev_intent.kind == IntentKind::SetScreen
+            && chosen.kind != IntentKind::SetScreen
+            && (prev_intent.arrived_signaled || prev_intent.elapsed_ticks >= 10)
+        {
             h.last_screen_end_tick = sim_tick;
         }
         if prev_intent.kind == IntentKind::Drive && chosen.kind != IntentKind::Drive {

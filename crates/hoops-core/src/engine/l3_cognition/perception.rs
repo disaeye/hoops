@@ -378,6 +378,22 @@ impl SimulationEngine {
                         prev.signal_cue = PublicCue::None as u8;
                         prev.signal_target_slot = 0xFF;
                     }
+                    // 视野外瞬时动作状态（设掩护/传球/投篮/封盖起跳等）在 0.6s（6 拍）后自然衰减为常规移动，避免过期“幽灵掩护”长期锁死队友与防守判断
+                    if prev.staleness_ticks >= 6
+                        && matches!(
+                            prev.action_cue,
+                            x if x == PlayerActionState::SetScreen as u8
+                                || x == PlayerActionState::Pass as u8
+                                || x == PlayerActionState::Catch as u8
+                                || x == PlayerActionState::ShootJumper as u8
+                                || x == PlayerActionState::Layup as u8
+                                || x == PlayerActionState::Dunk as u8
+                                || x == PlayerActionState::ContestJump as u8
+                                || x == PlayerActionState::ReboundJump as u8
+                        )
+                    {
+                        prev.action_cue = PlayerActionState::Jog as u8;
+                    }
                 }
             }
 
