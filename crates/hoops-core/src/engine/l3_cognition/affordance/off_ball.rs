@@ -3,7 +3,7 @@
 //! 严格与 `on_ball.rs` 共享同一客观货币（预期得分 `pts`）：
 //! - `expected_value`: 前向推演的球队期望得分贡献（基于 `BASE_POSS_EPV`、`BASE_OREB_RATE`、`clock_reset_value` 与 `eval_belief_shot_epv`）。
 //! - `spacing_value`: 恒为 `0.0`（空间价值已内化于目标位置的预期投篮/传球 EPV 与走廊遮挡折损）。
-//! - `coach_alignment`: 恒为 `0.0`（无角色/战术名义硬编码加分，阵型由战术槽位几何约束与全队空间外部性 EPV 自然涌现）。
+//! - `coach_alignment`: 默认 `0.0`（仅在己方 `CoachIntent` 为 `SplitAction`/`HornsAction` 时对无球掩护给予克制先验对齐，阵型仍由战术槽位几何约束与全队空间外部性 EPV 自然涌现）。
 //! - `risk_cost`: 严格表示物理/规则层面可量化的失误、时间消耗或退防失分风险（单位：分）。
 
 use super::shared::{
@@ -1109,15 +1109,22 @@ impl SimulationEngine {
                 });
             }
 
-            // 无球掩护（Pin-Down / Flare / Split）：纯基于射手三分能力、受紧逼程度与掩护人质量，无战术名/角色表
+            // 无球掩护（Pin-Down / Flare / Split）：仅检查场上是否已有正在进行的掩护，不被“另一大个离持球人更近”误锁
+            let any_active_screen = (0..5).any(|p| {
+                let s = off_idx * 5 + p;
+                s != slot
+                    && s != handler_slot
+                    && belief.actors[s].active
+                    && belief.actors[s].action_cue == PlayerActionState::SetScreen as u8
+            });
             if own_screen_ready
                 && screen_time_feasible
                 && !handler_is_driving
                 && observer_in_frontcourt
                 && eligible_screener
-                && !another_screener
-                && h_dist_rim < 9.2
-                && h_def_d < 2.45
+                && !any_active_screen
+                && h_dist_rim < 9.6
+                && h_def_d < 2.65
             {
                 let mut best_offball_target: Option<(u8, [f64; 2], f32)> = None;
                 for p in 0..5 {
@@ -1198,13 +1205,23 @@ impl SimulationEngine {
                     }
                 }
                 if let Some((sh_slot, scr_xy, obs_gain)) = best_offball_target {
+                    let coach_obs = &self.coach_intents[off_idx];
+                    let split_align = if matches!(
+                        coach_obs.play_concept,
+                        crate::engine::l4_coach::coach_intent::PlayConcept::SplitAction
+                            | crate::engine::l4_coach::coach_intent::PlayConcept::HornsAction
+                    ) {
+                        0.12_f32
+                    } else {
+                        0.0_f32
+                    };
                     out.push(Affordance {
                         kind: IntentKind::SetScreen,
                         target_slot: sh_slot,
                         target_xy: scr_xy,
-                        expected_value: base_v + obs_gain.clamp(0.0, 0.34),
+                        expected_value: base_v + (obs_gain * 1.10).clamp(0.0, 0.38),
                         spacing_value: 0.0,
-                        coach_alignment: 0.0,
+                        coach_alignment: split_align,
                         risk_cost: 0.05 + (clock_urgency - 0.50).max(0.0) * 0.32,
                         commit_ticks: 14,
                         abort_mask: abort_flags::POSSESSION_CHANGED

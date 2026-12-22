@@ -761,14 +761,34 @@ impl SimulationEngine {
                         * 0.55
             };
 
+            let coach = &self.coach_intents[ctx.off_idx];
+            let my_role = coach.slot_roles[ctx.slot % 5];
+            let t_role = coach.slot_roles[t_pos];
+            let is_hub_entry = t_role
+                == crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
+                && matches!(
+                    coach.play_concept,
+                    PlayConcept::SplitAction | PlayConcept::HornsAction | PlayConcept::PostIso
+                )
+                && !t_in_backcourt
+                && t_dist_rim < 8.2;
+            let is_initiator_handoff = !matches!(
+                my_role,
+                crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
+                    | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub
+            ) && t_role
+                == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator
+                && target_nearest_def > 1.05;
+
             // 若接球人在前场且未被贴死，继续组织回合具有物理重置价值（严格守恒 <= BASE_POSS_EPV）
             let t_reset_ev = if !t_in_backcourt && target_nearest_def > 1.80 {
                 clock_reset_value(sc_after_ds)
-            } else if !t_in_backcourt && target_nearest_def > 1.35 {
-                clock_reset_value(sc_after_ds) * 0.96
+            } else if !t_in_backcourt && (target_nearest_def > 1.35 || (is_hub_entry && target_nearest_def > 1.00)) {
+                clock_reset_value(sc_after_ds) * 0.97
             } else if t_in_backcourt {
-                // 后场回传仅作为避险过渡，价值随 8 秒紧迫度下降
-                (clock_reset_value(sc_after_ds) * 0.86 - ctx.bc_urgency * 0.35).max(0.0)
+                // 后场回传仅作为避险过渡，价值随 8 秒紧迫度下降；非主控把球交给主控发起时给予小幅顺畅过渡
+                let bc_base = if is_initiator_handoff { 0.92 } else { 0.86 };
+                (clock_reset_value(sc_after_ds) * bc_base - ctx.bc_urgency * 0.35).max(0.0)
             } else {
                 clock_reset_value(sc_after_ds) * 0.72
             };
@@ -808,22 +828,29 @@ impl SimulationEngine {
                 - staleness_pen)
                 .max(0.0);
 
+            let pass_coach_align = if is_hub_entry && target_nearest_def > 1.15 && p_steal < 0.22 {
+                0.16_f32
+            } else if is_initiator_handoff && p_steal < 0.20 {
+                0.14_f32
+            } else {
+                0.0_f32
+            };
             let cand = Affordance {
                 kind: IntentKind::Pass,
                 target_slot: t_slot as u8,
                 target_xy: lead_xy,
                 expected_value: pass_net_ev,
                 spacing_value: 0.0,
-                coach_alignment: 0.0,
+                coach_alignment: pass_coach_align,
                 risk_cost: 0.0,
                 commit_ticks: 2,
                 abort_mask: abort_flags::ALL_LIVE_EVENTS,
             };
-            let score = cand.expected_value;
-            if best_passes[0].is_none_or(|b| score > b.expected_value) {
+            let score = cand.expected_value + cand.coach_alignment;
+            if best_passes[0].is_none_or(|b| score > b.expected_value + b.coach_alignment) {
                 best_passes[1] = best_passes[0];
                 best_passes[0] = Some(cand);
-            } else if best_passes[1].is_none_or(|b| score > b.expected_value) {
+            } else if best_passes[1].is_none_or(|b| score > b.expected_value + b.coach_alignment) {
                 best_passes[1] = Some(cand);
             }
         }
@@ -888,12 +915,22 @@ impl SimulationEngine {
 
         let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
         let above_break = (ctx.rim_xy.0 - ctx.my_xy[0]) * ctx.attack_dir >= break_dx_from_rim;
-        // 战术概念门控：PostIso 与 FiveOutMotion 以低位单打/五外突分为主，仅在阵地真正停滞或后段进攻时间才改叫挡拆
-        let concept_stalled_ok = !matches!(
+        let owner_hold_s =
+            (ctx.pass_age.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
+        let my_role = coach.slot_roles[ctx.slot % 5];
+        let is_primary_initiator =
+            my_role == crate::engine::l4_coach::coach_intent::OffensiveRole::PrimaryInitiator;
+        let is_capable_secondary = my_role
+            == crate::engine::l4_coach::coach_intent::OffensiveRole::SecondaryCreator
+            && ctx.handle_attr >= 0.78;
+        // 战术概念门控：PostIso / FiveOutMotion / SplitAction 以低位轴心与无球传切为主，仅在单人持球真正停滞或后段进攻时间才改叫持球挡拆
+        let is_non_pnr_concept = matches!(
             coach.play_concept,
-            PlayConcept::PostIso | PlayConcept::FiveOutMotion
-        ) || ctx.no_adv_against_wall > 0.55
-            || ctx.sc_ds < 90;
+            PlayConcept::PostIso | PlayConcept::FiveOutMotion | PlayConcept::SplitAction
+        );
+        let concept_stalled_ok = !is_non_pnr_concept
+            || (ctx.no_adv_against_wall > 0.62 && owner_hold_s > 4.2)
+            || ctx.sc_ds < 110;
         if ctx.is_gathered
             || !above_break
             || !concept_stalled_ok
@@ -944,21 +981,37 @@ impl SimulationEngine {
             }
         }
         if let Some((s_slot, s_xy, s_score)) = best_screener {
-            let screen_wait_s = if harness.intent.kind == IntentKind::CallScreen {
+            let intent_wait_s = if harness.intent.kind == IntentKind::CallScreen {
                 f32::from(harness.intent.elapsed_ticks) * 0.1
             } else {
                 0.0
             };
+            let screen_wait_s = intent_wait_s.max((owner_hold_s - 4.5).max(0.0));
             // 物理等待成本：掩护人迟迟未落位时，期望收益随消耗时间自然衰减
             let screen_wait_cost = ((screen_wait_s - 1.5).max(0.0) * 0.28).min(1.00);
             let sc_after_ds = ctx.sc_ds.saturating_sub(20);
             let base_v = clock_reset_value(sc_after_ds);
             // 挡拆分离收益：防线已落位（无直接优势）且掩护者就近时，创造优势的期望增益
-            let gain = (s_score.clamp(0.0, 0.8) * 0.10
+            let raw_gain = (s_score.clamp(0.0, 0.8) * 0.10
                 + ctx.no_adv_against_wall * 0.12
                 + if ctx.approaching_screener { 0.06 } else { 0.0 })
             .min(0.20);
-            let call_ev = (base_v + gain - screen_wait_cost).max(0.0);
+            // 期望守恒：仅主控在挡拆体系下拥有完整掩护发起增益；非主控/非挡拆体系仅作次级保底，不压过交给主控或高位轴心的战术起手传球
+            let role_scale = if is_primary_initiator {
+                1.0_f32
+            } else if is_capable_secondary {
+                0.55_f32
+            } else {
+                0.15_f32
+            };
+            let concept_scale = if is_non_pnr_concept { 0.55_f32 } else { 1.0_f32 };
+            let gain = raw_gain * role_scale * concept_scale;
+            let non_initiator_discount = if is_primary_initiator || is_capable_secondary {
+                0.0_f32
+            } else {
+                0.08_f32
+            };
+            let call_ev = (base_v + gain - non_initiator_discount - screen_wait_cost).max(0.0);
 
             out.push(Affordance {
                 kind: IntentKind::CallScreen,
@@ -972,7 +1025,11 @@ impl SimulationEngine {
                 },
                 expected_value: call_ev,
                 spacing_value: 0.0,
-                coach_alignment: coach.screen_bias * 0.04,
+                coach_alignment: if is_non_pnr_concept || !is_primary_initiator {
+                    0.0
+                } else {
+                    coach.screen_bias * 0.04
+                },
                 risk_cost: ctx.bc_urgency * 0.90,
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1017,16 +1074,20 @@ impl SimulationEngine {
             [hx, hy]
         };
 
-        let hold_elapsed_s = if harness.intent.kind == IntentKind::Hold {
+        let owner_hold_s =
+            (ctx.pass_age.min(u32::from(self.state.possession_tick)) as f32) * 0.1;
+        let intent_hold_s = if harness.intent.kind == IntentKind::Hold {
             f32::from(harness.intent.elapsed_ticks) * 0.1
         } else {
             0.0
         };
+        // 连续停球衰减同时锚定本回合同一持球人的真实控球时长（预留 4.8s 推进与落位窗口），防止 1 拍抖动清零停滞计时
+        let hold_elapsed_s = intent_hold_s.max((owner_hold_s - 4.8).max(0.0));
         let hold_stagnation_cost = if advancing_to_init_zone {
             0.0
         } else {
             // 阵地试探/等待二次无球掩护的物理合理窗口（1.2s 内不惩罚，超期后以 0.16/s 平滑衰减）
-            ((hold_elapsed_s - 1.2).max(0.0) * 0.16).min(0.55)
+            ((hold_elapsed_s - 1.2).max(0.0) * 0.16).min(0.58)
         };
         let sc_after_ds = ctx
             .sc_ds
