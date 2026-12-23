@@ -825,10 +825,15 @@ async function refreshSimList() {
 }
 
 function openMobilePanel(panelKey) {
+  let activeNavBtn = null;
   for (const button of document.querySelectorAll('.mnav-btn')) {
     const active = button.dataset.panel === panelKey;
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
+    if (active) activeNavBtn = button;
+  }
+  if (activeNavBtn && window.matchMedia('(max-width: 1024px)').matches) {
+    activeNavBtn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
   }
   for (const card of document.querySelectorAll('[data-mobile-card]')) card.classList.toggle('mobile-active', card.dataset.mobileCard === panelKey);
   const dataTab = ['pbp', 'box', 'decisions', 'diag'].includes(panelKey);
@@ -2376,6 +2381,7 @@ async function fetchPlayerDiagnosis(slot, info = null, tickOverride = null) {
   const body = $('player-diag-body');
   if (!panel) return;
 
+  const shouldScrollDiag = panel.hidden || state.playerDiag.slot !== slot;
   state.playerDiag.slot = slot;
   if (info) state.playerDiag.info = info;
   const cachedInfo = info || state.playerDiag.info || renderer.lastPlayerGeom.find((g) => g.slot === slot);
@@ -2386,6 +2392,9 @@ async function fetchPlayerDiagnosis(slot, info = null, tickOverride = null) {
   panel.hidden = false;
   if (document.body.classList.contains('inspector-collapsed')) {
     setInspectorCollapsed(false);
+  }
+  if (shouldScrollDiag && tickOverride === null && window.matchMedia('(max-width: 1024px)').matches) {
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
   const isAway = slot >= 5;
