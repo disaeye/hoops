@@ -1328,12 +1328,6 @@ impl SimulationEngine {
             rim_xy,
         });
 
-        let mut is_screen_or_dho = [false; 5];
-        if let Some((sp, tp)) = active_ball_screen {
-            is_screen_or_dho[sp.min(4)] = true;
-            is_screen_or_dho[tp.min(4)] = true;
-        }
-
         let mut batch = self.build_ccd_actors(CcdBuildContext {
             off_idx,
             def_idx,
@@ -1348,9 +1342,6 @@ impl SimulationEngine {
             off_xy: &off_xy,
             off_active: &off_active,
             plans: &kinematic_plans.plans,
-            immediate_lane_exit: &kinematic_plans.immediate_lane_exit,
-            must_exit_paint: &kinematic_plans.must_exit_paint,
-            is_screen_or_dho: &is_screen_or_dho,
         });
 
         // 记录接触力学前置阻尼前的真实相对接近速度，供真实 CCD 碰撞对保留原始冲击强度（0-alloc 栈数组）

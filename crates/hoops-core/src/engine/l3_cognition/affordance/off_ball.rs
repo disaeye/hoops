@@ -7,8 +7,9 @@
 //! - `risk_cost`: 严格表示物理/规则层面可量化的失误、时间消耗或退防失分风险（单位：分）。
 
 use super::shared::{
-    clock_reset_value, eval_belief_shot_epv, in_drive_corridor, is_in_corner_trap,
-    is_shooting_action_cue, screener_quality, SpacingEval, BASE_OREB_RATE, BASE_POSS_EPV,
+    clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv, in_drive_corridor,
+    is_in_corner_trap, is_shooting_action_cue, screener_quality, SpacingEval, BASE_OREB_RATE,
+    BASE_POSS_EPV,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
@@ -64,6 +65,27 @@ impl SimulationEngine {
 
         // 传球飞行中：纯基于 BallBelief 物理射线外推主动迎球（MeetPass）
         if self.try_push_off_ball_meet_pass(slot, off_idx, nav_bounds, out) {
+            return;
+        }
+
+        // 进攻 3 秒规则意识（严格归属 L3 认知而非 L1 强行劫持）：
+        // 在禁区停留接近 3 秒时，主动以高球权保全价值切出禁区避免 L2 判罚进攻三秒失误。
+        if self.state.players[usize::from(roster)].paint_timer_ds >= 15
+        {
+            let exit_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
+            out.push(Affordance {
+                kind: IntentKind::Relocate,
+                target_slot: 0xFF,
+                target_xy: exit_xy,
+                expected_value: base_v + 0.85,
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
+                risk_cost: 0.01,
+                commit_ticks: 3,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED,
+            });
             return;
         }
 

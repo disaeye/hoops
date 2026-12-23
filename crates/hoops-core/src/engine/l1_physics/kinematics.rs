@@ -13,7 +13,7 @@ use crate::engine::{
     SimulationEngine, MAX_CONCURRENT_OFFBALL_SCREENS,
 };
 use crate::enums::*;
-use crate::physics::{CcdActor, CourtGeometry, MAX_CCD_ACTORS};
+use crate::physics::{CcdActor, MAX_CCD_ACTORS};
 use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::state::PlayerRuntimeState;
 
@@ -161,8 +161,6 @@ pub(in crate::engine) struct KinematicPlanContext {
 
 pub(in crate::engine) struct KinematicPlans {
     pub(in crate::engine) plans: [Option<KinematicTargetPlan>; 10],
-    pub(in crate::engine) immediate_lane_exit: [bool; 10],
-    pub(in crate::engine) must_exit_paint: [bool; 5],
 }
 
 pub(in crate::engine) struct CcdBuildContext<'a> {
@@ -179,9 +177,6 @@ pub(in crate::engine) struct CcdBuildContext<'a> {
     pub(in crate::engine) off_xy: &'a [(f64, f64); 5],
     pub(in crate::engine) off_active: &'a [bool; 5],
     pub(in crate::engine) plans: &'a [Option<KinematicTargetPlan>; 10],
-    pub(in crate::engine) immediate_lane_exit: &'a [bool; 10],
-    pub(in crate::engine) must_exit_paint: &'a [bool; 5],
-    pub(in crate::engine) is_screen_or_dho: &'a [bool; 5],
 }
 
 pub(in crate::engine) struct CcdActorBatch {
@@ -198,81 +193,6 @@ pub(in crate::engine) struct CcdActorBatch {
 }
 
 impl SimulationEngine {
-    /// 纯几何三秒区最近退出点（进攻 3 秒区安全边界）。
-    pub(in crate::engine) fn nearest_paint_exit_target(
-        geom: &CourtGeometry,
-        x_m: f64,
-        y_m: f64,
-        attack_dir: f64,
-        _rim_x: f64,
-    ) -> (f64, f64) {
-        let half_w = geom.paint_width_m * 0.5 + 0.55;
-        let top_x = attack_dir * (geom.half_length_m - geom.paint_length_m - 0.55);
-        let side_y = if y_m >= 0.0 { half_w } else { -half_w };
-        let d_side = libm::fabs(side_y - y_m);
-        let d_top = libm::fabs(top_x - x_m);
-        if d_side <= d_top {
-            (
-                x_m.clamp(-geom.half_length_m + 0.8, geom.half_length_m - 0.8),
-                side_y,
-            )
-        } else {
-            (
-                top_x,
-                y_m.clamp(-geom.half_width_m + 0.8, geom.half_width_m - 0.8),
-            )
-        }
-    }
-
-    /// 防守 3 秒安全退出覆盖（NBA 规则边界）。
-    fn paint_tap_out_override(
-        &self,
-        def_idx: usize,
-        roster: u8,
-        in_frontcourt: bool,
-        plan: KinematicTargetPlan,
-    ) -> (KinematicTargetPlan, bool) {
-        if !self.ruleset.clocks.defensive_3sec_enabled
-            || !in_frontcourt
-            || roster == ROSTER_IDX_NONE
-        {
-            return (plan, false);
-        }
-        let p = &self.state.players[usize::from(roster)];
-        if p.paint_timer_ds < 18 {
-            return (plan, false);
-        }
-        let off_idx = 1 - def_idx;
-        let closely_guarding_any = self.state.team_states[off_idx]
-            .active_lineup_slots
-            .iter()
-            .any(|&or_idx| {
-                or_idx != ROSTER_IDX_NONE
-                    && libm::hypot(
-                        self.state.players[usize::from(or_idx)].x_m - p.x_m,
-                        self.state.players[usize::from(or_idx)].y_m - p.y_m,
-                    ) <= 1.05
-            });
-        if closely_guarding_any {
-            return (plan, false);
-        }
-        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
-        let rim_xy = self.geom.rim_xy(attack_dir);
-        let (ex, ey) =
-            Self::nearest_paint_exit_target(&self.geom, p.x_m, p.y_m, attack_dir, rim_xy.0);
-        (
-            KinematicTargetPlan {
-                target_x_m: ex,
-                target_y_m: ey,
-                action_override: Some(PlayerActionState::Sprint),
-                speed_scale: 0.95,
-                sprint_flag: true,
-                is_on_ball_def_slot: plan.is_on_ball_def_slot,
-            },
-            true,
-        )
-    }
-
     /// 从球员真实的 `MotorCommand.holding_screen` 识别本拍物理掩护（无剧本硬绑定）。
     pub(in crate::engine) fn resolve_kinematic_screens(
         &self,
@@ -370,9 +290,8 @@ impl SimulationEngine {
             attack_dir,
             rim_xy,
         } = ctx;
+        let _ = (in_frontcourt, attack_dir, rim_xy);
         let mut plans: [Option<KinematicTargetPlan>; 10] = [None; 10];
-        let mut immediate_lane_exit = [false; 10];
-        let mut must_exit_paint = [false; 5];
         // 严格识别真实持球主防者：优先对位持球人的防守者，若发生换防或联防则取物理最近防守者。
         let on_ball_def_pos: Option<usize> = owner_slot_opt
             .filter(|&slot| usize::from(slot) / 5 == off_idx)
@@ -445,7 +364,6 @@ impl SimulationEngine {
                 let mut spd_scale = motor.speed_mode.tempo_scale();
 
                 if is_off {
-                    let is_handler = owner_slot_opt == Some(slot_idx as u8);
                     let receiving = receiver_pos == Some(p_pos);
                     // 接球者内核接球点优先
                     if receiving {
@@ -465,42 +383,7 @@ impl SimulationEngine {
                             act_ov = Some(PlayerActionState::Sprint);
                         }
                     }
-                    if is_handler && in_frontcourt {
-                        let clamped_tx = if attack_dir > 0.0 {
-                            tx.max(1.35)
-                        } else {
-                            tx.min(-1.35)
-                        };
-                        if (clamped_tx - tx).abs() > 1.0e-6 {
-                            tx = clamped_tx;
-                            spd_scale = spd_scale.max(0.65);
-                        }
-                    }
-                    // 进攻 3 秒规则安全边界
-                    let handler_needs_exit = is_handler
-                        && player_ref.paint_timer_ds >= 16
-                        && !(player_ref.action_state == PlayerActionState::Drive
-                            && player_ref.action_timer_ds > 0
-                            && player_ref.vx_m_s * attack_dir > 0.0)
-                        && player_ref.shot_windup_ticks == 0
-                        && !self.player_has_pending_shot(r)
-                        && player_ref.footwork.dribble_status != DribbleStatus::Gathered;
-                    let offball_needs_exit =
-                        !is_handler && !receiving && player_ref.paint_timer_ds >= 15;
-                    if in_frontcourt && (offball_needs_exit || handler_needs_exit) {
-                        let (ex, ey) = Self::nearest_paint_exit_target(
-                            &self.geom,
-                            player_ref.x_m,
-                            player_ref.y_m,
-                            attack_dir,
-                            rim_xy.0,
-                        );
-                        tx = ex;
-                        ty = ey;
-                        act_ov = None;
-                        spd_scale = spd_scale.max(0.88);
-                        must_exit_paint[p_pos] = true;
-                    }
+                    // L1 规则盲化：半场回线与三秒区均属 L2 规则 + L3 认知意识，L1 绝不劫持目标点
                     #[cfg(any(test, feature = "baseline-probe"))]
                     {
                         baseline_probe::record_pipeline(
@@ -535,7 +418,7 @@ impl SimulationEngine {
                         is_on_ball_def_slot: false,
                     });
                 } else {
-                    let base_plan = KinematicTargetPlan {
+                    let plan = KinematicTargetPlan {
                         target_x_m: tx,
                         target_y_m: ty,
                         action_override: act_ov,
@@ -543,22 +426,15 @@ impl SimulationEngine {
                         sprint_flag: spd_scale >= 0.92,
                         is_on_ball_def_slot: on_ball_def_pos == Some(p_pos),
                     };
-                    let (plan, exit) =
-                        self.paint_tap_out_override(def_idx, r, in_frontcourt, base_plan);
                     #[cfg(test)]
                     {
                         self.transient_target_xy[slot_idx] = (plan.target_x_m, plan.target_y_m);
                     }
                     plans[slot_idx] = Some(plan);
-                    immediate_lane_exit[slot_idx] = exit;
                 }
             }
         }
-        KinematicPlans {
-            plans,
-            immediate_lane_exit,
-            must_exit_paint,
-        }
+        KinematicPlans { plans }
     }
 
     pub(in crate::engine) fn build_ccd_actors(
@@ -579,10 +455,8 @@ impl SimulationEngine {
             off_xy,
             off_active,
             plans,
-            immediate_lane_exit,
-            must_exit_paint,
-            is_screen_or_dho,
         } = ctx;
+        let _ = (in_frontcourt, receiver_pos, attack_dir, off_xy, off_active);
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
@@ -603,7 +477,7 @@ impl SimulationEngine {
                 let Some(KinematicTargetPlan {
                     target_x_m: tx,
                     target_y_m: ty,
-                    action_override: mut desired_action,
+                    action_override: desired_action,
                     speed_scale,
                     sprint_flag,
                     is_on_ball_def_slot,
@@ -623,197 +497,18 @@ impl SimulationEngine {
                 let mut eff_tx = tx;
                 let mut eff_ty = ty;
                 let mut eff_speed_scale = speed_scale;
-                let mut lane_exit_override = immediate_lane_exit[slot_idx];
-                // Final defensive 3-second lane tap-out safety barrier right before steering.
                 let mut eff_sprint_flag = sprint_flag;
-                if !is_off && in_frontcourt && r != crate::ROSTER_IDX_NONE {
-                    let (overridden, exit) = self.paint_tap_out_override(
-                        def_idx,
-                        r,
-                        in_frontcourt,
-                        KinematicTargetPlan {
-                            target_x_m: eff_tx,
-                            target_y_m: eff_ty,
-                            action_override: desired_action,
-                            speed_scale: eff_speed_scale,
-                            sprint_flag: eff_sprint_flag,
-                            is_on_ball_def_slot,
-                        },
-                    );
-                    eff_tx = overridden.target_x_m;
-                    eff_ty = overridden.target_y_m;
-                    desired_action = overridden.action_override;
-                    eff_speed_scale = overridden.speed_scale;
-                    eff_sprint_flag = overridden.sprint_flag;
-                    lane_exit_override = lane_exit_override || exit;
-                }
-                let base_tx = eff_tx;
-                let base_ty = eff_ty;
                 {
                     let p = &mut self.state.players[r as usize];
                     if !is_off {
                         // L3 已统一承载感知过期与 HelpDefenseIq 认知节拍，L1 仅记录已提交坐标且不再叠加二次冻结延迟
-                        let _ = (lane_exit_override, is_man_to_man);
-                        p.help_committed_xy = [base_tx, base_ty];
+                        let _ = is_man_to_man;
+                        p.help_committed_xy = [eff_tx, eff_ty];
                         p.help_target_valid = true;
                         p.help_reaction_timer_ds = 0;
                     }
                 }
-
-                if is_off
-                    && (!is_handler || !in_frontcourt)
-                    && receiver_pos != Some(p_pos)
-                    && desired_action != Some(PlayerActionState::SetScreen)
-                    && !self.player_harnesses[slot_idx].motor.avoidance_exempt
-                {
-                    let me_p = &self.state.players[r as usize];
-                    let px = me_p.x_m;
-                    let py = me_p.y_m;
-                    let pvx = me_p.vx_m_s;
-                    let pvy = me_p.vy_m_s;
-                    let mut avoid_x = 0.0_f64;
-                    let mut avoid_y = 0.0_f64;
-                    let mut min_mate_d = 99.0_f64;
-                    for k in 0..5 {
-                        if k == p_pos || !off_active[k] {
-                            continue;
-                        }
-                        let kr = self.state.team_states[off_idx].active_lineup_slots[k];
-                        let (kvx, kvy) = if kr != ROSTER_IDX_NONE {
-                            let kp = &self.state.players[usize::from(kr)];
-                            (kp.vx_m_s, kp.vy_m_s)
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        let dx_now = px - off_xy[k].0;
-                        let dy_now = py - off_xy[k].1;
-                        let d_now = libm::hypot(dx_now, dy_now);
-                        // 0.25s + 0.50s 双窗口运动前瞻：提前预判并平滑绕开即将交汇的队友
-                        let dx_f1 = (px + pvx * 0.25) - (off_xy[k].0 + kvx * 0.25);
-                        let dy_f1 = (py + pvy * 0.25) - (off_xy[k].1 + kvy * 0.25);
-                        let d_f1 = libm::hypot(dx_f1, dy_f1);
-                        let dx_f2 = (px + pvx * 0.50) - (off_xy[k].0 + kvx * 0.50);
-                        let dy_f2 = (py + pvy * 0.50) - (off_xy[k].1 + kvy * 0.50);
-                        let d_f2 = libm::hypot(dx_f2, dy_f2);
-                        let (dx_m, dy_m, d_m) = if d_f1 <= d_now && d_f1 <= d_f2 {
-                            (dx_f1, dy_f1, d_f1)
-                        } else if d_f2 < d_now {
-                            (dx_f2, dy_f2, d_f2)
-                        } else {
-                            (dx_now, dy_now, d_now)
-                        };
-                        if d_m < min_mate_d {
-                            min_mate_d = d_m;
-                        }
-                        // 纯物理个人空间/防贴死尺度（<= 1.85m）；球场 Spacing 100% 由 L3 连续空间效用决定
-                        let screen_pair = is_screen_or_dho[p_pos] && is_screen_or_dho[k];
-                        let sep_r = if screen_pair {
-                            0.95
-                        } else if is_handler {
-                            1.65
-                        } else {
-                            1.85
-                        };
-                        let sideline_thresh = (self.geom.half_width_m - 2.6).max(1.5);
-                        let baseline_thresh = (self.geom.half_length_m - 2.5).max(3.0);
-                        if d_m < sep_r {
-                            let (mut ux, mut uy) = if d_m > 0.05 {
-                                (dx_m / d_m, dy_m / d_m)
-                            } else {
-                                (0.0, if p_pos > k { 1.0 } else { -1.0 })
-                            };
-                            // 边线/底线/底角防卡墙：阈值由 self.geom 动态派生，兼容 NBA/FIBA
-                            let near_sideline = (py > sideline_thresh && uy > 0.15)
-                                || (py < -sideline_thresh && uy < -0.15);
-                            let near_baseline = (px > baseline_thresh && ux > 0.15)
-                                || (px < -baseline_thresh && ux < -0.15);
-                            if near_sideline && near_baseline {
-                                ux = if px > 0.0 { -0.707 } else { 0.707 };
-                                uy = if py > 0.0 { -0.707 } else { 0.707 };
-                            } else if near_sideline {
-                                let inward_y = if py > 0.0 { -0.48 } else { 0.48 };
-                                let tang_x = if dx_m.abs() > 0.12 {
-                                    dx_m.signum()
-                                } else if p_pos > k {
-                                    1.0
-                                } else {
-                                    -1.0
-                                };
-                                if px.abs() > baseline_thresh && px * tang_x > 0.0 {
-                                    ux = if px > 0.0 { -0.707 } else { 0.707 };
-                                    uy = if py > 0.0 { -0.707 } else { 0.707 };
-                                } else {
-                                    ux = tang_x * 0.90;
-                                    uy = inward_y;
-                                }
-                            } else if near_baseline {
-                                let inward_x = if px > 0.0 { -0.48 } else { 0.48 };
-                                let tang_y = if dy_m.abs() > 0.12 {
-                                    dy_m.signum()
-                                } else if p_pos > k {
-                                    1.0
-                                } else {
-                                    -1.0
-                                };
-                                if py.abs() > sideline_thresh && py * tang_y > 0.0 {
-                                    ux = if px > 0.0 { -0.707 } else { 0.707 };
-                                    uy = if py > 0.0 { -0.707 } else { 0.707 };
-                                } else {
-                                    ux = inward_x;
-                                    uy = tang_y * 0.90;
-                                }
-                            }
-                            let w = (sep_r - d_m) / sep_r;
-                            let gain = if is_handler { 1.35 } else { 1.65 };
-                            let push = gain * w;
-                            avoid_x += ux * push;
-                            avoid_y += uy * push;
-                        }
-                    }
-                    let avoid_mag = libm::hypot(avoid_x, avoid_y);
-                    if avoid_mag > 0.05 {
-                        let raw_ax = eff_tx + avoid_x;
-                        let raw_ay = eff_ty + avoid_y;
-                        let (adj_x, adj_y) = if !is_handler && min_mate_d < 1.45 {
-                            (
-                                px + (raw_ax - px) * 0.35 + avoid_x * 0.85,
-                                py + (raw_ay - py) * 0.35 + avoid_y * 0.85,
-                            )
-                        } else {
-                            (raw_ax, raw_ay)
-                        };
-                        let avoid_decel =
-                            4.8 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.0;
-                        let ([mut cx, cy], _) = feasibility::project_nav_target(
-                            &self.geom,
-                            [px, py],
-                            [pvx, pvy],
-                            [adj_x, adj_y],
-                            avoid_decel,
-                            feasibility::NAV_MARGIN_X_M,
-                            feasibility::NAV_MARGIN_Y_M,
-                        );
-                        if in_frontcourt && (px * attack_dir) > 0.8 {
-                            cx = if attack_dir > 0.0 {
-                                cx.max(1.0)
-                            } else {
-                                cx.min(-1.0)
-                            };
-                        }
-                        if !must_exit_paint[p_pos]
-                            || !self
-                                .geom
-                                .footprint_intersects_paint(cx, cy, attack_dir, 0.0, 0.40)
-                        {
-                            eff_tx = cx;
-                            eff_ty = cy;
-                        }
-                        let pen = ((1.85 - min_mate_d) / 0.85).clamp(0.0, 1.0);
-                        if pen > 0.0 {
-                            eff_speed_scale = eff_speed_scale.max(0.60 + 0.25 * pen);
-                        }
-                    }
-                }
+                // 队友避让单一真值归属 L3 `apply_local_potential_field`，物理不穿透归属 CCD，L1 不再叠加二次排斥。
                 #[cfg(any(test, feature = "baseline-probe"))]
                 if is_off {
                     let cur = self.state.players[r as usize];
@@ -913,17 +608,13 @@ impl SimulationEngine {
                 // dribble. Moving receivers still follow their adjustment trajectory;
                 // only an already planted receiver preserves its stance for the read.
                 let direct_catch = is_handler
-                    && in_frontcourt
-                    && !must_exit_paint[p_pos]
                     && reentry.is_none()
                     && p_action == PlayerActionState::Catch
                     && has_last_passer
                     && p.footwork.gather_tick == Some(last_pass_tick)
                     && p.footwork.dribble_status == DribbleStatus::LiveTripleThreat;
-                let hold_plant =
-                    direct_catch && pass_age <= 7 && u32::from(p_timer) + pass_age == 9;
-                let suppress_residual_dribble = direct_catch && (pass_age <= 2 || hold_plant);
-                if hold_plant || is_grounded_shot_prep {
+                let suppress_residual_dribble = direct_catch && pass_age <= 1;
+                if is_grounded_shot_prep {
                     self.transient_target_xy[slot_idx] = (p.x_m, p.y_m);
                 }
                 let use_skc_ground_prep = is_grounded_shot_prep && self.shot_kinematics.is_some();
@@ -943,7 +634,7 @@ impl SimulationEngine {
                         0.1,
                     );
                 } else if !airborne
-                    && (is_gathered_handler || hold_plant || faking || is_grounded_shot_prep)
+                    && (is_gathered_handler || faking || is_grounded_shot_prep)
                 {
                     Self::brake_player(p, self.tunables.physics.shot_windup_params[4]);
                 }
@@ -969,25 +660,15 @@ impl SimulationEngine {
                 let mut profile = locomotion.for_player(snap);
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;
                 profile.lateral_acc *= 1.0 - 0.22 * fatigue;
-                let mut player_nav_bounds = stop_bounds;
-                if is_handler && in_frontcourt && !airborne && (p.x_m * attack_dir) >= 0.85 {
-                    if attack_dir > 0.0 {
-                        player_nav_bounds.min_x = player_nav_bounds.min_x.max(0.85);
-                    } else {
-                        player_nav_bounds.max_x = player_nav_bounds.max_x.min(-0.85);
-                    }
-                }
-                // 连续转髋/朝向失配代价由 steer_player_velocity 内的各向异性朝向分解与连续动量重分配自然承担
-                let _ = lane_exit_override;
+                // L1 仅使用球场统一物理边界；半场回线属 L2 规则与 L3 认知，绝不建立隐形中线墙
                 let navigation = physics::NavigationVelocity::for_player(
                     p,
-                    player_nav_bounds,
+                    stop_bounds,
                     max_acc,
                     &profile,
                 );
                 let dist = if airborne
                     || is_gathered_handler
-                    || hold_plant
                     || faking
                     || is_grounded_shot_prep
                 {
@@ -1030,7 +711,6 @@ impl SimulationEngine {
                 if is_handler
                     && cur_spd > 0.75
                     && !faking
-                    && !hold_plant
                     && !is_grounded_shot_prep
                     && !suppress_residual_dribble
                     && p.footwork.dribble_status == DribbleStatus::LiveTripleThreat
@@ -1058,7 +738,7 @@ impl SimulationEngine {
                     // 优先消费 L3 下发的 MotorCommand.facing_rad，在物理转向角速度限制下平滑转向
                     motor_cmd.facing_rad
                 } else if is_handler {
-                    if cur_spd > 0.75 && !faking && !hold_plant && !is_grounded_shot_prep {
+                    if cur_spd > 0.75 && !faking && !is_grounded_shot_prep {
                         libm::atan2(p.vy_m_s, p.vx_m_s)
                     } else {
                         libm::atan2(rim_xy.1 - p.y_m, rim_xy.0 - p.x_m)
@@ -1077,8 +757,7 @@ impl SimulationEngine {
                     p.facing_rad
                 };
                 if !airborne && !use_skc_ground_prep {
-                    let turn_rate =
-                        Self::turn_rate_for(&self.tunables.physics, snap, p.contact_recovery_ticks);
+                    let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap, 0);
                     Self::turn_facing_toward(p, facing_target, turn_rate);
                 }
 
@@ -1121,9 +800,7 @@ impl SimulationEngine {
                             PlayerActionState::Catch | PlayerActionState::Drive
                         ))
                 {
-                    p.action_state = if hold_plant {
-                        PlayerActionState::Idle
-                    } else if let Some(act_ov) = desired_action {
+                    p.action_state = if let Some(act_ov) = desired_action {
                         act_ov
                     } else if is_handler {
                         if cur_spd > 0.6 || p.footwork.dribble_status == DribbleStatus::Dribbling {
@@ -1228,7 +905,7 @@ impl SimulationEngine {
                 off_active[pos] = true;
             }
         }
-        let is_screen_or_dho = [false; 5];
+
         let plans = self.compute_kinematic_plans(KinematicPlanContext {
             off_idx,
             def_idx,
@@ -1252,9 +929,6 @@ impl SimulationEngine {
             off_xy: &off_xy,
             off_active: &off_active,
             plans: &plans.plans,
-            immediate_lane_exit: &plans.immediate_lane_exit,
-            must_exit_paint: &plans.must_exit_paint,
-            is_screen_or_dho: &is_screen_or_dho,
         });
         let _ = self.run_ccd_on_actors(&mut batch.actors[..batch.actor_count]);
         for a in &batch.actors[..batch.actor_count] {

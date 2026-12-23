@@ -46,6 +46,7 @@ pub(in crate::engine) struct LocomotionProfile {
     pub backward_cap: f64,
     pub lateral_acc: f64,
     pub backward_acc: f64,
+    #[allow(dead_code)]
     pub recovery_penalty: f64,
 }
 
@@ -68,10 +69,10 @@ impl LocomotionProfile {
         self
     }
 
-    /// 按恢复时间降低转向和加速能力。
+    /// 第一性原理地面运动学：碰撞减速已由连续动量与 CCD 冲量承载，不再对地面加速/转向叠加离散 tick 折扣。
     #[inline]
-    pub fn recovery_scale(&self, recovery_ticks: u8) -> f64 {
-        1.0 - self.recovery_penalty * (f64::from(recovery_ticks.min(4))) / 4.0
+    pub fn recovery_scale(&self, _recovery_ticks: u8) -> f64 {
+        1.0
     }
 }
 
@@ -2698,8 +2699,8 @@ mod footwork_landing_tests {
             &fast_profile,
             NavigationVelocity::UNRESTRICTED,
         );
-        assert!(recovering.vx_m_s < fresh.vx_m_s);
-        assert!((recovering.vx_m_s - 0.35).abs() < 1.0e-12);
+        // 地面加速度严格遵循连续物理模型，不受离散 contact_recovery_ticks 计数减速
+        assert!((recovering.vx_m_s - fresh.vx_m_s).abs() < 1.0e-12);
     }
 
     #[test]
@@ -3123,7 +3124,6 @@ mod wave_b_tests {
         );
         let off_xy = [(4.0, -2.5); 5];
         let off_active = [true; 5];
-        let is_screen_or_dho = [false; 5];
         let _ = eng.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
             off_idx: 0,
             def_idx: 1,
@@ -3138,9 +3138,6 @@ mod wave_b_tests {
             off_xy: &off_xy,
             off_active: &off_active,
             plans: &plans.plans,
-            immediate_lane_exit: &plans.immediate_lane_exit,
-            must_exit_paint: &plans.must_exit_paint,
-            is_screen_or_dho: &is_screen_or_dho,
         });
 
         // M25: 无硬编码 hip_lag 计时器，急停反跑的动量过冲完全由连续摩擦圆与质心动量自然涌现
@@ -3199,9 +3196,6 @@ mod wave_b_tests {
             off_xy: &off_xy2,
             off_active: &off_active,
             plans: &plans2.plans,
-            immediate_lane_exit: &plans2.immediate_lane_exit,
-            must_exit_paint: &plans2.must_exit_paint,
-            is_screen_or_dho: &is_screen_or_dho,
         });
         assert_eq!(
             eng_drop.state.players[def_r2].contact_recovery_ticks, 0,
@@ -3944,7 +3938,6 @@ mod wave_b_tests {
             );
             let off_xy = [(eng.state.players[off_r].x_m, eng.state.players[off_r].y_m); 5];
             let off_active = [true; 5];
-            let is_screen_or_dho = [false; 5];
             let _ = eng.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
                 off_idx: 0,
                 def_idx: 1,
@@ -3959,9 +3952,6 @@ mod wave_b_tests {
                 off_xy: &off_xy,
                 off_active: &off_active,
                 plans: &plans.plans,
-                immediate_lane_exit: &plans.immediate_lane_exit,
-                must_exit_paint: &plans.must_exit_paint,
-                is_screen_or_dho: &is_screen_or_dho,
             });
             // Integrate positions 0.1s
             eng.state.players[off_r].x_m += eng.state.players[off_r].vx_m_s * 0.1;

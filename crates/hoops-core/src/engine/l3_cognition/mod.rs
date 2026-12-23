@@ -988,9 +988,6 @@ mod wave3_tests {
             off_xy: &off_xy,
             off_active: &off_active,
             plans: &kin_plans.plans,
-            immediate_lane_exit: &kin_plans.immediate_lane_exit,
-            must_exit_paint: &kin_plans.must_exit_paint,
-            is_screen_or_dho: &[false; 5],
         });
 
         let new_facing = engine.state.players[roster].facing_rad;

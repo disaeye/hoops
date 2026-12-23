@@ -720,29 +720,26 @@ impl SimulationEngine {
                             [tx, ty],
                         ),
                         IntentKind::PopOut | IntentKind::Relocate => {
-                            let p_burst = self.state.players[usize::from(roster)].burst_energy;
+                            // 物理制动距离与回合紧迫度驱动：减速停稳完全交由 L1 连续到达包络承担
+                            let p_ref = &self.state.players[usize::from(roster)];
+                            let p_burst = p_ref.burst_energy;
                             let sc_urgent = self.state.shot_clock_ds.is_some_and(|s| s <= 70);
-                            let mut min_mate_d = 99.0_f64;
-                            for m_pos in 0..5 {
-                                let m_slot = team_idx * 5 + m_pos;
-                                if m_slot == slot || !h.belief.actors[m_slot].active {
-                                    continue;
-                                }
-                                let mp = h.belief.actors[m_slot].pos_xy;
-                                let d = libm::hypot(mp[0] - my_xy[0], mp[1] - my_xy[1]);
-                                if d < min_mate_d {
-                                    min_mate_d = d;
-                                }
-                            }
-                            let use_sprint = (dist_to_tgt > 5.0 && p_burst > 30.0)
-                                || (sc_urgent && dist_to_tgt > 2.0);
-                            let clearing_crowd = min_mate_d < 2.50 && dist_to_tgt > 1.20;
+                            let paint_urgent = p_ref.paint_timer_ds >= 15;
+                            let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+                            let a_max = 4.8
+                                + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.0;
+                            let v_jog = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                &self.tunables,
+                                snap,
+                            ) * SpeedMode::Jog.tempo_scale();
+                            // 超出慢跑 0.8s 覆盖距离且体能允许，或处于进攻时间/三秒紧迫状态时全速跑位
+                            let use_sprint = paint_urgent
+                                || (sc_urgent && dist_to_tgt > 0.50)
+                                || (p_burst > 30.0 && dist_to_tgt > v_jog * 0.8 + (v_jog * v_jog) / (2.0 * a_max));
                             (
                                 if use_sprint {
                                     SpeedMode::Sprint
-                                } else if clearing_crowd {
-                                    SpeedMode::Closeout
-                                } else if dist_to_tgt > 0.40 {
+                                } else if dist_to_tgt > 0.30 {
                                     SpeedMode::Jog
                                 } else {
                                     SpeedMode::HoldGround
@@ -820,22 +817,23 @@ impl SimulationEngine {
                             [rim_xy.0, rim_xy.1],
                         ),
                         IntentKind::TransitionBack => {
+                            // 退防：落后于球或尚未到达落位制动区时全速冲刺，到位后由 L1 连续到达包络自然减速
                             let my_d_rim = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
                             let ball_d_rim =
                                 libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
-                            let behind_ball = my_d_rim > ball_d_rim - 1.5;
-                            let need_sprint = behind_ball || dist_to_tgt > 3.5;
+                            let behind_ball = my_d_rim > ball_d_rim - 1.0;
+                            let need_sprint = behind_ball || dist_to_tgt > 1.20;
                             (
                                 if need_sprint {
                                     SpeedMode::Sprint
-                                } else if dist_to_tgt > 0.60 {
+                                } else if dist_to_tgt > 0.35 {
                                     SpeedMode::Jog
                                 } else {
                                     SpeedMode::HoldGround
                                 },
                                 if need_sprint {
                                     Some(PlayerActionState::Sprint)
-                                } else if dist_to_tgt > 0.60 {
+                                } else if dist_to_tgt > 0.35 {
                                     Some(PlayerActionState::Jog)
                                 } else {
                                     None
@@ -926,15 +924,25 @@ impl SimulationEngine {
                                 let open_hip = sprint && dist_to_tgt > 0.35;
                                 (sprint, open_hip)
                             } else {
+                                // DenyPass 可达性转髋律：用滑步包络与 0.35s 覆盖尺度统一判断，消除 2.2/2.6 魔法阈值
+                                let def_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+                                let my_max_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                    &self.tunables,
+                                    def_snap,
+                                );
+                                let def_profile = crate::engine::l1_physics::physics::LocomotionProfile::from_tunables(
+                                    &self.tunables.physics,
+                                )
+                                .for_player(def_snap);
+                                let slide_reach = my_max_spd * def_profile.lateral_cap * (if was_slide { 0.34 } else { 0.26 });
                                 let my_dist_rim =
                                     libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
-                                let thresh = if was_slide { 2.60 } else { 2.20 };
                                 let bc_chase = ball_dist_rim > self.geom.half_length_m
-                                    && (my_dist_rim > ball_dist_rim - 1.2 || dist_to_tgt > 2.2);
-                                let sprint = (ball_dist_rim <= self.geom.half_length_m && dist_to_tgt > thresh)
+                                    && (my_dist_rim > ball_dist_rim - 1.0 || dist_to_tgt > slide_reach);
+                                let sprint = dist_to_tgt > slide_reach
                                     || bc_chase
                                     || self.state.team_states[team_idx].intentional_foul_mode;
-                                (sprint, sprint && dist_to_tgt > 1.8)
+                                (sprint, sprint && dist_to_tgt > 0.50)
                             };
                             let face_tgt = if h.intent.kind == IntentKind::DenyPass {
                                 let man_b = if h.intent.target_slot < 10 {
@@ -978,36 +986,46 @@ impl SimulationEngine {
                             false,
                             [tx, ty],
                         ),
-                        IntentKind::HelpRim => (
-                            if dist_to_tgt > 2.60 {
-                                SpeedMode::Closeout
-                            } else {
-                                SpeedMode::DefSlide
-                            },
-                            Some(PlayerActionState::DefSlide),
-                            false,
-                            ball_xy,
-                        ),
-                        IntentKind::StuntRecover => {
-                            let face_tgt = if h.intent.target_slot < 10 {
+                        IntentKind::HelpRim | IntentKind::StuntRecover => {
+                            // 协防轮转与退防补位同样遵循可达性转髋律：
+                            // 超出滑步单拍/制动可达区时果断转髋全速冲刺，到位附近自然切回盯球/见球见人滑步。
+                            let def_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+                            let my_max_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                &self.tunables,
+                                def_snap,
+                            );
+                            let def_profile = crate::engine::l1_physics::physics::LocomotionProfile::from_tunables(
+                                &self.tunables.physics,
+                            )
+                            .for_player(def_snap);
+                            let was_slide = self.state.players[usize::from(roster)].action_state
+                                == PlayerActionState::DefSlide;
+                            let slide_reach = my_max_spd * def_profile.lateral_cap * (if was_slide { 0.34 } else { 0.26 });
+                            let need_sprint = dist_to_tgt > slide_reach;
+                            let square_face = if h.intent.kind == IntentKind::StuntRecover && h.intent.target_slot < 10 {
                                 off_ball_def_face_target(
                                     my_xy,
                                     ball_xy,
                                     Some(&h.belief.actors[usize::from(h.intent.target_slot)]),
                                 )
                             } else {
-                                // 三秒区 tap-out（target_slot == 0xFF，含投篮飞行中）保持盯球
                                 ball_xy
                             };
                             (
-                                if dist_to_tgt > 2.60 {
-                                    SpeedMode::Closeout
-                                } else {
+                                if need_sprint {
+                                    SpeedMode::Sprint
+                                } else if dist_to_tgt > 0.20 {
                                     SpeedMode::DefSlide
+                                } else {
+                                    SpeedMode::HoldGround
                                 },
-                                Some(PlayerActionState::DefSlide),
+                                Some(if need_sprint {
+                                    PlayerActionState::Sprint
+                                } else {
+                                    PlayerActionState::DefSlide
+                                }),
                                 false,
-                                face_tgt,
+                                if need_sprint { [tx, ty] } else { square_face },
                             )
                         }
                         IntentKind::FightOverScreen | IntentKind::GoUnderScreen => {

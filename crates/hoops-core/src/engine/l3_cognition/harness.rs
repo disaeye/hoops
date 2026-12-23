@@ -484,7 +484,7 @@ impl SpeedMode {
             Self::Idle | Self::HoldGround => 0.0,
             Self::Jog => 0.40,
             Self::DefSlide => 1.0,
-            Self::Closeout => 0.86,
+            Self::Closeout => 1.0,
             Self::Sprint => 1.0,
         }
     }

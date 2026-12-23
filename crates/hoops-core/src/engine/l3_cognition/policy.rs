@@ -91,6 +91,8 @@ impl SimulationEngine {
         let def_3s_urgent = !is_offense
             && self.ruleset.clocks.defensive_3sec_enabled
             && self.state.players[usize::from(roster)].paint_timer_ds >= 12;
+        let off_3s_urgent = is_offense
+            && self.state.players[usize::from(roster)].paint_timer_ds >= 15;
         // 防守端仅在真实紧急事件（防三秒、主防持球、传球在空、持球突破/起投/呼掩护、队友 SwitchCall 语音或正在扑防换防）下即刻重决策，
         // 平稳无球落位防守恢复受 `HelpDefenseIq` 驱动的异步认知节拍 `next_decision_tick`
         let def_urgent = !is_offense && {
@@ -193,6 +195,7 @@ impl SimulationEngine {
         if !is_handler
             && !domain_changed
             && !offball_crowded
+            && !off_3s_urgent
             && !def_urgent
             && !called_for_screen_urgent
             && sim_tick < self.player_harnesses[slot].next_decision_tick
@@ -219,6 +222,7 @@ impl SimulationEngine {
 
         let in_commit = !domain_changed
             && !def_3s_urgent
+            && !off_3s_urgent
             && !called_for_screen_urgent
             && !(offball_crowded
                 && (prev_kind == IntentKind::HoldSpace

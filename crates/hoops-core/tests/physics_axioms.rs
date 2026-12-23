@@ -1415,3 +1415,211 @@ fn axiom_equal_attribute_backcourt_1v1_defender_contains_and_turns_hip() {
         "defender stayed locked in pure backpedal instead of opening hips to stay ahead: max cos(facing)={max_def_facing_cos:.3}"
     );
 }
+
+// ============================================================================
+// Group 7: L1 Rule-Blindness, No Duplicate Avoidance, No Discrete Tick Freeze
+// ============================================================================
+
+#[test]
+fn axiom_l1_is_rule_blind_no_halfcourt_wall_or_paint_hijack() {
+    // 1. Half-court line is a rule line (L2), NOT an L1 invisible wall.
+    //    A frontcourt ball handler commanded toward backcourt must cross x = 0 freely.
+    let mut eng = make_l1_test_engine(1201);
+    park_all_players_far(&mut eng);
+    equalize_slot_pair_attributes(&mut eng, 0, 5, 82);
+    let r0 = usize::from(eng.state.team_states[0].active_lineup_slots[0]);
+    eng.state.possession_side = Some(CommandSide::Home);
+    eng.state.ball_in_frontcourt = true;
+    eng.state.ball.owner_slot = Some(0);
+    eng.state.ball.ball_state = hoops_core::enums::BallState::Dribble;
+    eng.state.players[r0].x_m = 1.0;
+    eng.state.players[r0].y_m = 0.0;
+    eng.state.players[r0].vx_m_s = 0.0;
+    eng.state.players[r0].vy_m_s = 0.0;
+    eng.state.players[r0].facing_rad = core::f64::consts::PI; // facing -x
+    eng.state.ball.position_m = [1.0, 0.0, 0.9];
+
+    for _ in 0..8 {
+        eng.player_harnesses[0].motor.active = true;
+        eng.player_harnesses[0].motor.target_xy = [-4.0, 0.0];
+        eng.player_harnesses[0].motor.facing_rad = core::f64::consts::PI;
+        eng.player_harnesses[0].motor.speed_mode =
+            hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+        eng.player_harnesses[0].motor.action_override = None;
+        eng.step_l1_kinematics_only();
+    }
+    assert!(
+        eng.state.players[r0].x_m < 0.0 && eng.state.players[r0].vx_m_s < -1.0,
+        "L1 erected an invisible half-court wall: x_m={:.3}, vx={:.3}",
+        eng.state.players[r0].x_m,
+        eng.state.players[r0].vx_m_s
+    );
+
+    // 2. 3-second lane timers are L2 rules + L3 cognition, NEVER L1 target hijacks.
+    let mut eng2 = make_l1_test_engine(1202);
+    park_all_players_far(&mut eng2);
+    equalize_slot_pair_attributes(&mut eng2, 1, 6, 82);
+    eng2.state.possession_side = Some(CommandSide::Home);
+    eng2.state.ball_in_frontcourt = true;
+    eng2.state.ball.owner_slot = Some(0);
+    eng2.ruleset.clocks.defensive_3sec_enabled = true;
+
+    let r_off = usize::from(eng2.state.team_states[0].active_lineup_slots[1]);
+    let r_def = usize::from(eng2.state.team_states[1].active_lineup_slots[1]);
+    // Both inside the +x paint, commanded to stay/move deeper toward (+12.0, 0.0)
+    eng2.state.players[r_off].x_m = 10.5;
+    eng2.state.players[r_off].y_m = 0.0;
+    eng2.state.players[r_off].facing_rad = 0.0;
+    eng2.state.players[r_off].paint_timer_ds = 25;
+
+    eng2.state.players[r_def].x_m = 10.5;
+    eng2.state.players[r_def].y_m = 1.6;
+    eng2.state.players[r_def].facing_rad = 0.0;
+    eng2.state.players[r_def].paint_timer_ds = 25;
+
+    eng2.player_harnesses[1].motor.active = true;
+    eng2.player_harnesses[1].motor.target_xy = [12.0, 0.0];
+    eng2.player_harnesses[1].motor.facing_rad = 0.0;
+    eng2.player_harnesses[1].motor.speed_mode =
+        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+
+    eng2.player_harnesses[6].motor.active = true;
+    eng2.player_harnesses[6].motor.target_xy = [12.0, 1.6];
+    eng2.player_harnesses[6].motor.facing_rad = 0.0;
+    eng2.player_harnesses[6].motor.speed_mode =
+        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+
+    eng2.step_l1_kinematics_only();
+
+    assert!(
+        eng2.state.players[r_off].vx_m_s > 0.3 && eng2.state.players[r_off].vy_m_s.abs() < 1.0e-6,
+        "L1 hijacked offensive player's target due to paint_timer_ds: v=({:.3}, {:.3})",
+        eng2.state.players[r_off].vx_m_s,
+        eng2.state.players[r_off].vy_m_s
+    );
+    assert!(
+        eng2.state.players[r_def].vx_m_s > 0.3 && eng2.state.players[r_def].vy_m_s.abs() < 1.0e-6,
+        "L1 hijacked defensive player's target due to paint_timer_ds: v=({:.3}, {:.3})",
+        eng2.state.players[r_def].vx_m_s,
+        eng2.state.players[r_def].vy_m_s
+    );
+}
+
+#[test]
+fn axiom_l1_has_no_duplicate_teammate_repulsion() {
+    // Teammate spacing belongs solely to L3 (apply_local_potential_field) and rigid-body CCD.
+    // L1 must NOT inject phantom lateral repulsion between non-colliding teammates 1.2m apart.
+    let mut eng = make_l1_test_engine(1203);
+    park_all_players_far(&mut eng);
+    equalize_slot_pair_attributes(&mut eng, 1, 2, 82);
+    eng.state.possession_side = Some(CommandSide::Home);
+    eng.state.ball_in_frontcourt = true;
+    eng.state.ball.owner_slot = Some(0);
+
+    let r1 = usize::from(eng.state.team_states[0].active_lineup_slots[1]);
+    let r2 = usize::from(eng.state.team_states[0].active_lineup_slots[2]);
+    eng.state.players[r1].x_m = 5.0;
+    eng.state.players[r1].y_m = 0.0;
+    eng.state.players[r1].facing_rad = 0.0;
+    eng.state.players[r2].x_m = 5.0;
+    eng.state.players[r2].y_m = 1.2;
+    eng.state.players[r2].facing_rad = 0.0;
+
+    eng.player_harnesses[1].motor.active = true;
+    eng.player_harnesses[1].motor.target_xy = [10.0, 0.0];
+    eng.player_harnesses[1].motor.facing_rad = 0.0;
+    eng.player_harnesses[1].motor.speed_mode =
+        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+
+    eng.player_harnesses[2].motor.active = true;
+    eng.player_harnesses[2].motor.target_xy = [5.0, 1.2];
+    eng.player_harnesses[2].motor.facing_rad = 0.0;
+    eng.player_harnesses[2].motor.speed_mode =
+        hoops_core::engine::l3_cognition::SpeedMode::HoldGround;
+
+    eng.step_l1_kinematics_only();
+
+    assert!(
+        eng.state.players[r1].vx_m_s > 0.3 && eng.state.players[r1].vy_m_s.abs() < 1.0e-6,
+        "L1 injected duplicate teammate avoidance lateral velocity: v=({:.4}, {:.4})",
+        eng.state.players[r1].vx_m_s,
+        eng.state.players[r1].vy_m_s
+    );
+}
+
+#[test]
+fn axiom_l1_has_no_discrete_catch_freeze_or_tick_recovery_penalty() {
+    // 1. No hardcoded catch freeze (hold_plant: pass_age <= 7 && p_timer + pass_age == 9).
+    let mut eng = make_l1_test_engine(1204);
+    park_all_players_far(&mut eng);
+    equalize_slot_pair_attributes(&mut eng, 0, 5, 82);
+    let r0 = usize::from(eng.state.team_states[0].active_lineup_slots[0]);
+    let r1 = eng.state.team_states[0].active_lineup_slots[1];
+    eng.state.sim_tick = 11;
+    eng.state.possession_side = Some(CommandSide::Home);
+    eng.state.ball_in_frontcourt = true;
+    eng.state.ball.owner_slot = Some(0);
+    eng.state.ball.last_pass_completed_tick = 10;
+    eng.state.ball.last_passer_roster_idx = Some(r1);
+    eng.state.players[r0].x_m = 6.0;
+    eng.state.players[r0].y_m = 0.0;
+    eng.state.players[r0].facing_rad = 0.0;
+    eng.state.players[r0].action_state = PlayerActionState::Catch;
+    eng.state.players[r0].action_timer_ds = 8; // pass_age(1) + p_timer(8) == 9
+    eng.state.players[r0].footwork.gather_tick = Some(10);
+    eng.state.players[r0].footwork.dribble_status =
+        hoops_core::enums::DribbleStatus::LiveTripleThreat;
+
+    eng.player_harnesses[0].motor.active = true;
+    eng.player_harnesses[0].motor.target_xy = [11.0, 0.0];
+    eng.player_harnesses[0].motor.facing_rad = 0.0;
+    eng.player_harnesses[0].motor.speed_mode =
+        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+    eng.step_l1_kinematics_only();
+
+    assert!(
+        eng.state.players[r0].vx_m_s > 0.3,
+        "L1 froze newly caught receiver with hardcoded hold_plant: vx={:.4}",
+        eng.state.players[r0].vx_m_s
+    );
+
+    // 2. No discrete contact_recovery_ticks penalty on L1 ground acceleration or turn rate.
+    let run_one = |rec_ticks: u8| -> (f64, f64, f64) {
+        let mut e = make_l1_test_engine(1205);
+        park_all_players_far(&mut e);
+        equalize_slot_pair_attributes(&mut e, 1, 6, 82);
+        let r = usize::from(e.state.team_states[1].active_lineup_slots[1]);
+        e.state.possession_side = Some(CommandSide::Home);
+        e.state.ball.owner_slot = Some(0);
+        e.state.players[r].x_m = 4.0;
+        e.state.players[r].y_m = 0.0;
+        e.state.players[r].facing_rad = 0.0;
+        e.state.players[r].contact_recovery_ticks = rec_ticks;
+
+        e.player_harnesses[6].motor.active = true;
+        e.player_harnesses[6].motor.target_xy = [9.0, 3.0];
+        e.player_harnesses[6].motor.facing_rad = 1.2;
+        e.player_harnesses[6].motor.speed_mode =
+            hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+        e.step_l1_kinematics_only();
+        (
+            e.state.players[r].vx_m_s,
+            e.state.players[r].vy_m_s,
+            e.state.players[r].facing_rad,
+        )
+    };
+    let (vx0, vy0, f0) = run_one(0);
+    let (vx4, vy4, f4) = run_one(4);
+    assert!(
+        (vx0 - vx4).abs() < 1.0e-9 && (vy0 - vy4).abs() < 1.0e-9 && (f0 - f4).abs() < 1.0e-9,
+        "L1 applied discrete contact_recovery_ticks penalty: rec=0 -> ({vx0:.4},{vy0:.4},f={f0:.4}) vs rec=4 -> ({vx4:.4},{vy4:.4},f={f4:.4})"
+    );
+}
+
+#[test]
+fn axiom_l3_closeout_has_no_artificial_tempo_discount() {
+    assert!(
+        (hoops_core::engine::l3_cognition::SpeedMode::Closeout.tempo_scale() - 1.0).abs() < 1.0e-12,
+        "SpeedMode::Closeout must not cap sprint speed below 1.0; braking is governed by L1 arrival kinematics"
+    );
+}
