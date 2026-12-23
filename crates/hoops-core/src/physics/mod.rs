@@ -673,12 +673,33 @@ fn deterministic_coincident_normal(cid_a: u8, cid_b: u8) -> (f64, f64) {
     (libm::cos(theta), libm::sin(theta))
 }
 
+/// Derives a unit separation normal for coincident centers strictly from rotatable
+/// physical state `(v, facing, position)` before falling back to a canonical tie-breaker.
+/// Under any 180-degree scene rotation `(x, y, vx, vy, fx, fy) -> (-x, -y, -vx, -vy, -fx, -fy)`,
+/// all physical branches negate `(nx, ny)` identically.
+fn rotatable_coincident_normal(a: &CcdActor, b: &CcdActor) -> (f64, f64) {
+    let candidates = [
+        (b.vx - a.vx, b.vy - a.vy),
+        (b.facing_x - a.facing_x, b.facing_y - a.facing_y),
+        (a.facing_x + b.facing_x, a.facing_y + b.facing_y),
+        (a.vx + b.vx, a.vy + b.vy),
+        (-0.5 * (a.x + b.x), -0.5 * (a.y + b.y)),
+    ];
+    for (cx, cy) in candidates {
+        let len = libm::hypot(cx, cy);
+        if len > 1.0e-9 {
+            return (cx / len, cy / len);
+        }
+    }
+    deterministic_coincident_normal(a.canonical_actor_id, b.canonical_actor_id)
+}
+
 fn pair_normal(a: &CcdActor, b: &CcdActor) -> (f64, f64, f64) {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let dist = libm::hypot(dx, dy);
     if dist <= 1.0e-9 {
-        let (nx, ny) = deterministic_coincident_normal(a.canonical_actor_id, b.canonical_actor_id);
+        let (nx, ny) = rotatable_coincident_normal(a, b);
         (nx, ny, dist)
     } else {
         (dx / dist, dy / dist, dist)
@@ -710,6 +731,10 @@ fn clamp_all_bounds(actors: &mut [CcdActor]) {
     }
 }
 
+/// Local, mass-weighted, momentum-preserving fallback for non-converged or forced-exit
+/// depenetration. Touches ONLY actors in currently penetrating components (leaving distant
+/// actors bitwise identical), never slashes or zeroes velocities, and emits
+/// `AuditWarning::DepenetrationFallbackUsed` for full diagnosability (0 heap allocations).
 fn canonical_radial_fallback(
     actors: &mut [CcdActor],
     tick: u32,
@@ -720,275 +745,72 @@ fn canonical_radial_fallback(
     if n == 0 {
         return;
     }
-    // Only clamp actors that actually violate their own bounds; never disturb healthy actors.
-    for a in actors[..n].iter_mut() {
-        if a.bounds.violation(a.x, a.y) > EPS_CONVERGED_M {
-            let (clx, cly) = a.bounds.clamp(a.x, a.y);
-            a.x = clx;
-            a.y = cly;
+    let mut active = [false; MAX_CCD_ACTORS];
+    for i in 0..n {
+        if actors[i].bounds.violation(actors[i].x, actors[i].y) > EPS_CONVERGED_M {
+            active[i] = true;
+        }
+        for j in (i + 1)..n {
+            let (nx, ny, dist) = pair_normal(&actors[i], &actors[j]);
+            if dist < pair_min_sep(&actors[i], &actors[j], nx, ny) - EPS_CONVERGED_M {
+                active[i] = true;
+                active[j] = true;
+            }
         }
     }
 
-    // Up to 3 local connected-component passes (0 heap allocations via fixed stack arrays).
-    // Only actors belonging to an actually penetrating cluster (dist < r_i + r_j - eps) are moved
-    // and velocity-damped; unrelated actors elsewhere on the court are completely untouched.
-    const MAX_CLUSTER_PASSES: usize = 3;
-    const VELOCITY_DAMP_FACTOR: f64 = 0.25;
-    for _pass in 0..MAX_CLUSTER_PASSES {
-        let mut visited = [false; MAX_CCD_ACTORS];
-        let mut any_cluster = false;
-
-        for start in 0..n {
-            if visited[start] {
+    // Iterative local inverse-mass-weighted projection (omega = 1.0, no velocity damping,
+    // no grid/ring teleportation). Expand active set only if a moved actor touches another.
+    const MAX_FALLBACK_SWEEPS: usize = 256;
+    for _sweep in 0..MAX_FALLBACK_SWEEPS {
+        let mut max_res = 0.0_f64;
+        for i in 0..n {
+            if !active[i] {
                 continue;
             }
-            let mut queue = [0usize; MAX_CCD_ACTORS];
-            let mut cluster = [0usize; MAX_CCD_ACTORS];
-            let mut q_head = 0usize;
-            let mut q_tail = 0usize;
-            let mut c_len = 0usize;
-
-            visited[start] = true;
-            queue[q_tail] = start;
-            q_tail += 1;
-
-            while q_head < q_tail {
-                let u = queue[q_head];
-                q_head += 1;
-                cluster[c_len] = u;
-                c_len += 1;
-
-                for v in 0..n {
-                    if visited[v] {
-                        continue;
-                    }
-                    let (nx, ny, dist) = pair_normal(&actors[u], &actors[v]);
-                    let min_sep = pair_min_sep(&actors[u], &actors[v], nx, ny) - EPS_CONVERGED_M;
-                    if dist < min_sep {
-                        visited[v] = true;
-                        queue[q_tail] = v;
-                        q_tail += 1;
-                    }
-                }
-            }
-
-            if c_len < 2 {
-                continue;
-            }
-            any_cluster = true;
-
-            // Deterministic ordering by canonical_actor_id (insertion sort on stack slice).
-            for i in 1..c_len {
-                let key = cluster[i];
-                let key_cid = actors[key].canonical_actor_id;
-                let mut j = i;
-                while j > 0 && actors[cluster[j - 1]].canonical_actor_id > key_cid {
-                    cluster[j] = cluster[j - 1];
-                    j -= 1;
-                }
-                cluster[j] = key;
-            }
-
-            let mut sum_x = 0.0_f64;
-            let mut sum_y = 0.0_f64;
-            let mut r_max = 0.0_f64;
-            let mut min_bx = f64::NEG_INFINITY;
-            let mut max_bx = f64::INFINITY;
-            let mut min_by = f64::NEG_INFINITY;
-            let mut max_by = f64::INFINITY;
-            for &idx in &cluster[..c_len] {
-                let a = &actors[idx];
-                sum_x += a.x;
-                sum_y += a.y;
-                let r_ext = a.max_half_extent();
-                if r_ext > r_max {
-                    r_max = r_ext;
-                }
-                min_bx = min_bx.max(a.bounds.min_x);
-                max_bx = max_bx.min(a.bounds.max_x);
-                min_by = min_by.max(a.bounds.min_y);
-                max_by = max_by.min(a.bounds.max_y);
-            }
-
-            let m = c_len as f64;
-            let raw_cx = sum_x / m;
-            let raw_cy = sum_y / m;
-            let sin_half = libm::sin(core::f64::consts::PI / m).max(0.15);
-            let ring_r = (r_max + 0.025) / sin_half;
-
-            let cx = if min_bx + ring_r <= max_bx - ring_r {
-                raw_cx.clamp(min_bx + ring_r, max_bx - ring_r)
-            } else {
-                0.5 * (min_bx + max_bx)
-            };
-            let cy = if min_by + ring_r <= max_by - ring_r {
-                raw_cy.clamp(min_by + ring_r, max_by - ring_r)
-            } else {
-                0.5 * (min_by + max_by)
-            };
-
-            let first = &actors[cluster[0]];
-            let base_dx = first.x - raw_cx;
-            let base_dy = first.y - raw_cy;
-            let base_angle = if libm::hypot(base_dx, base_dy) > 1.0e-6 {
-                libm::atan2(base_dy, base_dx)
-            } else {
-                let (nx, ny) = deterministic_coincident_normal(
-                    actors[cluster[0]].canonical_actor_id,
-                    actors[cluster[1]].canonical_actor_id,
-                );
-                libm::atan2(ny, nx)
-            };
-
-            for (k, &idx) in cluster[..c_len].iter().enumerate() {
-                let theta = base_angle + 2.0 * core::f64::consts::PI * (k as f64) / m;
-                let gx = cx + ring_r * libm::cos(theta);
-                let gy = cy + ring_r * libm::sin(theta);
-                let a = &mut actors[idx];
-                let (clx, cly) = a.bounds.clamp(gx, gy);
-                a.x = clx;
-                a.y = cly;
-                a.vx *= VELOCITY_DAMP_FACTOR;
-                a.vy *= VELOCITY_DAMP_FACTOR;
+            let v = actors[i].bounds.violation(actors[i].x, actors[i].y);
+            if v > EPS_CONVERGED_M {
+                let (cx, cy) = actors[i].bounds.clamp(actors[i].x, actors[i].y);
+                actors[i].x = cx;
+                actors[i].y = cy;
+                max_res = max_res.max(v);
             }
         }
-
-        if !any_cluster || measure_max_residual(&actors[..n]) <= EPS_CONVERGED_M {
-            break;
-        }
-    }
-
-    // Final convergence guarantee (0 heap allocations): if any residual penetration survives
-    // the 3 local radial passes (e.g., tight corner cascade), lay out only the still-penetrating
-    // subset on a compact deterministic grid; if that still collides with a neighbor, fall back
-    // to a full-set 4x3 canonical grid so `measure_max_residual <= EPS_CONVERGED_M` ALWAYS holds.
-    if measure_max_residual(&actors[..n]) > EPS_CONVERGED_M {
-        let mut pen_set = [0usize; MAX_CCD_ACTORS];
-        let mut pen_len = 0usize;
-        let mut in_pen = [false; MAX_CCD_ACTORS];
         for i in 0..n {
             for j in (i + 1)..n {
+                if !active[i] && !active[j] {
+                    continue;
+                }
                 let (nx, ny, dist) = pair_normal(&actors[i], &actors[j]);
-                if dist < pair_min_sep(&actors[i], &actors[j], nx, ny) - EPS_CONVERGED_M {
-                    if !in_pen[i] {
-                        in_pen[i] = true;
-                        pen_set[pen_len] = i;
-                        pen_len += 1;
-                    }
-                    if !in_pen[j] {
-                        in_pen[j] = true;
-                        pen_set[pen_len] = j;
-                        pen_len += 1;
-                    }
+                let min_d = pair_min_sep(&actors[i], &actors[j], nx, ny);
+                let pen = min_d - dist;
+                if pen > EPS_CONVERGED_M {
+                    active[i] = true;
+                    active[j] = true;
+                    max_res = max_res.max(pen);
+                    let push = pen + EPS_SEP_M;
+                    let w_sum = actors[i].inv_mass + actors[j].inv_mass;
+                    let fi = if w_sum > 0.0 {
+                        actors[i].inv_mass / w_sum
+                    } else {
+                        0.5
+                    };
+                    let fj = 1.0 - fi;
+                    actors[i].x -= nx * push * fi;
+                    actors[i].y -= ny * push * fi;
+                    actors[j].x += nx * push * fj;
+                    actors[j].y += ny * push * fj;
+                    let (cxi, cyi) = actors[i].bounds.clamp(actors[i].x, actors[i].y);
+                    actors[i].x = cxi;
+                    actors[i].y = cyi;
+                    let (cxj, cyj) = actors[j].bounds.clamp(actors[j].x, actors[j].y);
+                    actors[j].x = cxj;
+                    actors[j].y = cyj;
                 }
             }
         }
-        if pen_len >= 2 {
-            for i in 1..pen_len {
-                let key = pen_set[i];
-                let key_cid = actors[key].canonical_actor_id;
-                let mut j = i;
-                while j > 0 && actors[pen_set[j - 1]].canonical_actor_id > key_cid {
-                    pen_set[j] = pen_set[j - 1];
-                    j -= 1;
-                }
-                pen_set[j] = key;
-            }
-            let mut r_max = 0.0_f64;
-            let mut sum_x = 0.0_f64;
-            let mut sum_y = 0.0_f64;
-            let mut min_bx = f64::NEG_INFINITY;
-            let mut max_bx = f64::INFINITY;
-            let mut min_by = f64::NEG_INFINITY;
-            let mut max_by = f64::INFINITY;
-            for &idx in &pen_set[..pen_len] {
-                let a = &actors[idx];
-                r_max = r_max.max(a.max_half_extent());
-                sum_x += a.x;
-                sum_y += a.y;
-                min_bx = min_bx.max(a.bounds.min_x);
-                max_bx = max_bx.min(a.bounds.max_x);
-                min_by = min_by.max(a.bounds.min_y);
-                max_by = max_by.min(a.bounds.max_y);
-            }
-            let pitch = 2.0 * r_max + 0.05;
-            let cols = if pen_len <= 4 { pen_len } else { 4 };
-            let rows = pen_len.div_ceil(cols);
-            let half_w = 0.5 * ((cols - 1) as f64) * pitch;
-            let half_h = 0.5 * ((rows - 1) as f64) * pitch;
-            let mid_x = 0.5 * (min_bx + max_bx);
-            let mid_y = 0.5 * (min_by + max_by);
-            let cx = (sum_x / (pen_len as f64))
-                .clamp((min_bx + half_w).min(mid_x), (max_bx - half_w).max(mid_x));
-            let cy = (sum_y / (pen_len as f64))
-                .clamp((min_by + half_h).min(mid_y), (max_by - half_h).max(mid_y));
-            for (k, &idx) in pen_set[..pen_len].iter().enumerate() {
-                let col = (k % cols) as f64;
-                let row = (k / cols) as f64;
-                let gx = cx + col * pitch - half_w;
-                let gy = cy + row * pitch - half_h;
-                let a = &mut actors[idx];
-                let (clx, cly) = a.bounds.clamp(gx, gy);
-                a.x = clx;
-                a.y = cly;
-                a.vx *= VELOCITY_DAMP_FACTOR;
-                a.vy *= VELOCITY_DAMP_FACTOR;
-            }
-        }
-        if measure_max_residual(&actors[..n]) > EPS_CONVERGED_M {
-            let mut r_max = 0.0_f64;
-            let mut sum_x = 0.0_f64;
-            let mut sum_y = 0.0_f64;
-            let mut min_bx = f64::NEG_INFINITY;
-            let mut max_bx = f64::INFINITY;
-            let mut min_by = f64::NEG_INFINITY;
-            let mut max_by = f64::INFINITY;
-            for a in &actors[..n] {
-                r_max = r_max.max(a.max_half_extent());
-                sum_x += a.x;
-                sum_y += a.y;
-                min_bx = min_bx.max(a.bounds.min_x);
-                max_bx = max_bx.min(a.bounds.max_x);
-                min_by = min_by.max(a.bounds.min_y);
-                max_by = max_by.min(a.bounds.max_y);
-            }
-            let pitch = 2.0 * r_max + 0.05;
-            let mid_x = 0.5 * (min_bx + max_bx);
-            let mid_y = 0.5 * (min_by + max_by);
-            let cx = (sum_x / (n as f64)).clamp(
-                (min_bx + 1.5 * pitch + r_max).min(mid_x),
-                (max_bx - 1.5 * pitch - r_max).max(mid_x),
-            );
-            let cy = (sum_y / (n as f64)).clamp(
-                (min_by + pitch + r_max).min(mid_y),
-                (max_by - pitch - r_max).max(mid_y),
-            );
-            let mut order = [0usize; MAX_CCD_ACTORS];
-            for (k, slot) in order[..n].iter_mut().enumerate() {
-                *slot = k;
-            }
-            for i in 1..n {
-                let key = order[i];
-                let key_id = actors[key].canonical_actor_id;
-                let mut j = i;
-                while j > 0 && actors[order[j - 1]].canonical_actor_id > key_id {
-                    order[j] = order[j - 1];
-                    j -= 1;
-                }
-                order[j] = key;
-            }
-            for (k, &idx) in order[..n].iter().enumerate() {
-                let col = (k % 4) as f64;
-                let row = (k / 4) as f64;
-                let gx = cx + (col - 1.5) * pitch;
-                let gy = cy + (row - 1.0) * pitch;
-                let a = &mut actors[idx];
-                let (clx, cly) = a.bounds.clamp(gx, gy);
-                a.x = clx;
-                a.y = cly;
-                a.vx = 0.0;
-                a.vy = 0.0;
-            }
+        if max_res <= EPS_CONVERGED_M {
+            break;
         }
     }
 
@@ -1171,56 +993,201 @@ fn project_joint_depenetration(
         }
     }
 
-    // 3. Unconditional canonical 4x3 radial separation fallback
+    // 3. Local mass-weighted, momentum-preserving fallback (emits DepenetrationFallbackUsed)
     let final_res = measure_max_residual(actors);
     if final_res > EPS_CONVERGED_M {
         canonical_radial_fallback(actors, tick, final_res, audit);
     }
 }
 
-fn clamp_near_contact_and_wall_velocities(actors: &mut [CcdActor], closing_speed: &mut [f64; 10]) {
-    let n = actors.len();
+/// Projected Gauss-Seidel (PGS) sequential-impulse velocity solver (0 heap allocations).
+/// Enforces non-approaching pair constraints (`v_rel >= -e * v_rel0`) and outer wall
+/// constraints simultaneously via accumulated non-negative impulses (`lambda >= 0`),
+/// conserving linear momentum strictly across unequal masses and remaining team-blind.
+fn solve_contact_velocities_pgs(
+    actors: &mut [CcdActor],
+    closing_speed: &mut [f64; 10],
+    restitution: f64,
+    mut contact_pairs: Option<&mut ContactPairs>,
+) {
+    let n = actors.len().min(MAX_CCD_ACTORS);
+    if n == 0 {
+        return;
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct PairContact {
+        i: usize,
+        j: usize,
+        nx: f64,
+        ny: f64,
+        target_vn: f64,
+        inv_mass_sum: f64,
+        lambda: f64,
+    }
+
+    let mut contacts = [PairContact::default(); MAX_PLAYER_CIRCLE_PAIRS];
+    let mut c_len = 0usize;
+
     for i in 0..n {
         for j in (i + 1)..n {
             let (nx, ny, dist) = pair_normal(&actors[i], &actors[j]);
             let min_d = pair_min_sep(&actors[i], &actors[j], nx, ny) + EPS_SEP_M;
-            if dist <= min_d {
+            let approaching_soon = dist <= min_d || pair_toi(&actors[i], &actors[j]) <= 1.0e-7;
+            if approaching_soon {
                 let rvx = actors[j].vx - actors[i].vx;
                 let rvy = actors[j].vy - actors[i].vy;
                 let v_rel = rvx * nx + rvy * ny;
-                if v_rel < 0.0 {
-                    if actors[i].slot / 5 != actors[j].slot / 5 {
-                        let speed = -v_rel;
-                        let (si, sj) = (actors[i].slot, actors[j].slot);
-                        if si < 10 && speed > closing_speed[si] {
-                            closing_speed[si] = speed;
-                        }
-                        if sj < 10 && speed > closing_speed[sj] {
-                            closing_speed[sj] = speed;
-                        }
+                if actors[i].slot / 5 != actors[j].slot / 5 && v_rel < 0.0 {
+                    if let Some(cp) = contact_pairs.as_deref_mut() {
+                        cp.push((actors[i].slot as u8, actors[j].slot as u8));
                     }
-                    let w_sum = actors[i].inv_mass + actors[j].inv_mass;
-                    let fi = if w_sum > 0.0 {
-                        actors[i].inv_mass / w_sum
-                    } else {
-                        0.5
-                    };
-                    let fj = 1.0 - fi;
-                    actors[i].vx += nx * v_rel * fi;
-                    actors[i].vy += ny * v_rel * fi;
-                    actors[j].vx -= nx * v_rel * fj;
-                    actors[j].vy -= ny * v_rel * fj;
+                    let speed = -v_rel;
+                    let (si, sj) = (actors[i].slot, actors[j].slot);
+                    if si < 10 && speed > closing_speed[si] {
+                        closing_speed[si] = speed;
+                    }
+                    if sj < 10 && speed > closing_speed[sj] {
+                        closing_speed[sj] = speed;
+                    }
                 }
+                let target_vn = if v_rel < 0.0 && restitution > 0.0 {
+                    -restitution * v_rel
+                } else {
+                    0.0
+                };
+                contacts[c_len] = PairContact {
+                    i,
+                    j,
+                    nx,
+                    ny,
+                    target_vn,
+                    inv_mass_sum: (actors[i].inv_mass + actors[j].inv_mass).max(1.0e-9),
+                    lambda: 0.0,
+                };
+                c_len += 1;
             }
         }
     }
-    for a in actors.iter_mut() {
-        a.bounds
-            .clamp_outward_velocity(a.x, a.y, &mut a.vx, &mut a.vy, EPS_CONVERGED_M);
+
+    // Track active wall normals per actor (min_x, max_x, min_y, max_y).
+    let mut wall_min_x = [false; MAX_CCD_ACTORS];
+    let mut wall_max_x = [false; MAX_CCD_ACTORS];
+    let mut wall_min_y = [false; MAX_CCD_ACTORS];
+    let mut wall_max_y = [false; MAX_CCD_ACTORS];
+    let mut any_wall = false;
+    for i in 0..n {
+        let a = &actors[i];
+        if a.x <= a.bounds.min_x + EPS_SEP_M {
+            wall_min_x[i] = true;
+            any_wall = true;
+        }
+        if a.x >= a.bounds.max_x - EPS_SEP_M {
+            wall_max_x[i] = true;
+            any_wall = true;
+        }
+        if a.y <= a.bounds.min_y + EPS_SEP_M {
+            wall_min_y[i] = true;
+            any_wall = true;
+        }
+        if a.y >= a.bounds.max_y - EPS_SEP_M {
+            wall_max_y[i] = true;
+            any_wall = true;
+        }
+    }
+
+    if c_len == 0 && !any_wall {
+        return;
+    }
+
+    let mut lam_wx_min = [0.0_f64; MAX_CCD_ACTORS];
+    let mut lam_wx_max = [0.0_f64; MAX_CCD_ACTORS];
+    let mut lam_wy_min = [0.0_f64; MAX_CCD_ACTORS];
+    let mut lam_wy_max = [0.0_f64; MAX_CCD_ACTORS];
+
+    const MAX_PGS_ITERS: usize = 32;
+    for _iter in 0..MAX_PGS_ITERS {
+        let mut max_delta_v = 0.0_f64;
+        for c in &mut contacts[..c_len] {
+            let rvx = actors[c.j].vx - actors[c.i].vx;
+            let rvy = actors[c.j].vy - actors[c.i].vy;
+            let vn = rvx * c.nx + rvy * c.ny;
+            let dlam_raw = (c.target_vn - vn) / c.inv_mass_sum;
+            let lam_new = (c.lambda + dlam_raw).max(0.0);
+            let dlam = lam_new - c.lambda;
+            c.lambda = lam_new;
+            if dlam.abs() > 0.0 {
+                let dvi = dlam * actors[c.i].inv_mass;
+                let dvj = dlam * actors[c.j].inv_mass;
+                actors[c.i].vx -= c.nx * dvi;
+                actors[c.i].vy -= c.ny * dvi;
+                actors[c.j].vx += c.nx * dvj;
+                actors[c.j].vy += c.ny * dvj;
+                max_delta_v = max_delta_v.max(dvi.abs()).max(dvj.abs());
+            }
+        }
+        if any_wall {
+            for i in 0..n {
+                let wi = actors[i].inv_mass.max(1.0e-9);
+                if wall_min_x[i] {
+                    // Inward normal (+1, 0): require vx >= 0
+                    let dlam_raw = -actors[i].vx / wi;
+                    let lam_new = (lam_wx_min[i] + dlam_raw).max(0.0);
+                    let dlam = lam_new - lam_wx_min[i];
+                    lam_wx_min[i] = lam_new;
+                    if dlam.abs() > 0.0 {
+                        let dv = dlam * wi;
+                        actors[i].vx += dv;
+                        max_delta_v = max_delta_v.max(dv.abs());
+                    }
+                }
+                if wall_max_x[i] {
+                    // Inward normal (-1, 0): require vx <= 0
+                    let dlam_raw = actors[i].vx / wi;
+                    let lam_new = (lam_wx_max[i] + dlam_raw).max(0.0);
+                    let dlam = lam_new - lam_wx_max[i];
+                    lam_wx_max[i] = lam_new;
+                    if dlam.abs() > 0.0 {
+                        let dv = dlam * wi;
+                        actors[i].vx -= dv;
+                        max_delta_v = max_delta_v.max(dv.abs());
+                    }
+                }
+                if wall_min_y[i] {
+                    // Inward normal (0, +1): require vy >= 0
+                    let dlam_raw = -actors[i].vy / wi;
+                    let lam_new = (lam_wy_min[i] + dlam_raw).max(0.0);
+                    let dlam = lam_new - lam_wy_min[i];
+                    lam_wy_min[i] = lam_new;
+                    if dlam.abs() > 0.0 {
+                        let dv = dlam * wi;
+                        actors[i].vy += dv;
+                        max_delta_v = max_delta_v.max(dv.abs());
+                    }
+                }
+                if wall_max_y[i] {
+                    // Inward normal (0, -1): require vy <= 0
+                    let dlam_raw = actors[i].vy / wi;
+                    let lam_new = (lam_wy_max[i] + dlam_raw).max(0.0);
+                    let dlam = lam_new - lam_wy_max[i];
+                    lam_wy_max[i] = lam_new;
+                    if dlam.abs() > 0.0 {
+                        let dv = dlam * wi;
+                        actors[i].vy -= dv;
+                        max_delta_v = max_delta_v.max(dv.abs());
+                    }
+                }
+            }
+        }
+        if max_delta_v <= 1.0e-11 {
+            break;
+        }
     }
 }
 
-/// Analytical earliest non-negative pair TOI (`0.0` if touching/overlapping and approaching).
+/// Analytical + derivative-bracketed earliest non-negative pair TOI
+/// (`0.0` if touching/overlapping and approaching). Catches brief anisotropic grazing
+/// contacts via interior local-minimum search (golden section + bisection, 0 heap allocs).
 fn pair_toi(a: &CcdActor, b: &CcdActor) -> f64 {
     let px = a.x - b.x;
     let py = a.y - b.y;
@@ -1278,7 +1245,7 @@ fn pair_toi(a: &CcdActor, b: &CcdActor) -> f64 {
         rlen - pair_min_sep(a, b, nx, ny)
     };
     let bisect_positive_toi = |mut t_lo: f64, mut t_hi: f64| -> f64 {
-        for _ in 0..10 {
+        for _ in 0..24 {
             let t_mid = 0.5 * (t_lo + t_hi);
             if eval_gap(t_mid) <= 0.0 {
                 t_hi = t_mid;
@@ -1286,24 +1253,68 @@ fn pair_toi(a: &CcdActor, b: &CcdActor) -> f64 {
                 t_lo = t_mid;
             }
         }
-        t_hi.max(1.0e-6)
+        t_hi.max(1.0e-9)
     };
 
-    // Since c0 > 0 (gap(0) > 0), scan [t_enter, t_exit] with 8 deterministic segments and
-    // bisect the first sub-interval where gap(t) <= 0.0.
     if t_enter > 0.0 && eval_gap(t_enter) <= 0.0 {
         return bisect_positive_toi(0.0, t_enter);
     }
-    const SAMPLES: usize = 8;
+
+    // Scan [t_enter, t_exit] with 16 segments; whenever a sub-interval has gap > 0 at
+    // both endpoints but a downward-then-upward slope (local minimum inside), locate the
+    // exact minimum with golden-section search so arbitrarily brief grazing overlaps are caught.
+    const SAMPLES: usize = 16;
+    const INV_PHI: f64 = 0.6180339887498949;
     let dt_span = t_exit - t_enter;
     if dt_span > 0.0 {
         let mut t_prev = t_enter;
+        let mut g_prev = eval_gap(t_prev);
         for k in 1..=SAMPLES {
             let t_curr = t_enter + dt_span * (k as f64 / SAMPLES as f64);
-            if eval_gap(t_curr) <= 0.0 {
+            let g_curr = eval_gap(t_curr);
+            if g_curr <= 0.0 {
                 return bisect_positive_toi(t_prev, t_curr);
             }
+            let h = ((t_curr - t_prev) * 1.0e-4).max(1.0e-10);
+            if t_curr - t_prev > 2.0 * h {
+                let d_lo = eval_gap(t_prev + h) - g_prev;
+                let d_hi = g_curr - eval_gap(t_curr - h);
+                if d_lo < 0.0 && d_hi > 0.0 {
+                    let mut a_t = t_prev;
+                    let mut b_t = t_curr;
+                    let mut c_t = b_t - INV_PHI * (b_t - a_t);
+                    let mut d_t = a_t + INV_PHI * (b_t - a_t);
+                    let mut fc = eval_gap(c_t);
+                    let mut fd = eval_gap(d_t);
+                    for _ in 0..18 {
+                        if fc <= 0.0 {
+                            return bisect_positive_toi(t_prev, c_t);
+                        }
+                        if fd <= 0.0 {
+                            return bisect_positive_toi(t_prev, d_t);
+                        }
+                        if fc < fd {
+                            b_t = d_t;
+                            d_t = c_t;
+                            fd = fc;
+                            c_t = b_t - INV_PHI * (b_t - a_t);
+                            fc = eval_gap(c_t);
+                        } else {
+                            a_t = c_t;
+                            c_t = d_t;
+                            fc = fd;
+                            d_t = a_t + INV_PHI * (b_t - a_t);
+                            fd = eval_gap(d_t);
+                        }
+                    }
+                    let t_min = 0.5 * (a_t + b_t);
+                    if eval_gap(t_min) <= 0.0 {
+                        return bisect_positive_toi(t_prev, t_min);
+                    }
+                }
+            }
             t_prev = t_curr;
+            g_prev = g_curr;
         }
     }
     f64::INFINITY
@@ -1349,7 +1360,8 @@ fn record_sub_segment(
     });
 }
 
-/// Full §7.2 Swept CCD pipeline (Step 0 SOR+4x128 Dykstra+4x3 fallback, Step 1..32 TOI, Step 33 stop-at-surface).
+/// Full §7.2 Swept CCD pipeline (Step 0 depenetration + PGS velocity solve,
+/// Step 1..32 simultaneous TOI + PGS impulse solver, Step 33 substepped completion).
 pub fn run_swept_ccd_step(
     actors: &mut [CcdActor],
     dt_s: f64,
@@ -1369,9 +1381,9 @@ pub fn run_swept_ccd_step(
     // Enforce canonical actor id ascending order in-place (unstable sort uses no scratch allocation).
     actors.sort_unstable_by_key(|a| a.canonical_actor_id);
 
-    // Step 0
+    // Step 0: resolve any pre-existing overlap and enforce non-approaching contact velocities.
     project_joint_depenetration(actors, tick, hooks, audit);
-    clamp_near_contact_and_wall_velocities(actors, closing_speed);
+    solve_contact_velocities_pgs(actors, closing_speed, 0.0, None);
 
     let mut t_rem = dt_s;
     let mut tau_prev = 0.0;
@@ -1441,51 +1453,21 @@ pub fn run_swept_ccd_step(
             t_rem -= tau_min;
         }
 
-        // Simultaneous contact cluster within 1e-7s
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let pt = pair_toi(&actors[i], &actors[j]);
-                if pt <= 1.0e-7 && actors[i].slot / 5 != actors[j].slot / 5 {
-                    contact_pairs.push((actors[i].slot as u8, actors[j].slot as u8));
-                    let (nx, ny, _) = pair_normal(&actors[i], &actors[j]);
-                    let rvx = actors[j].vx - actors[i].vx;
-                    let rvy = actors[j].vy - actors[i].vy;
-                    let v_rel = rvx * nx + rvy * ny;
-                    if v_rel < 0.0 {
-                        // Pre-impulse closing speed per slot: the observable contact
-                        // severity used by the excessive-contact classification.
-                        let speed = -v_rel;
-                        let (si, sj) = (actors[i].slot, actors[j].slot);
-                        if si < 10 && speed > closing_speed[si] {
-                            closing_speed[si] = speed;
-                        }
-                        if sj < 10 && speed > closing_speed[sj] {
-                            closing_speed[sj] = speed;
-                        }
-                        // Inelastic collision impulse (restitution = 0.05)
-                        let j_imp =
-                            -(1.05 * v_rel) / (actors[i].inv_mass + actors[j].inv_mass).max(1.0e-9);
-                        actors[i].vx -= nx * j_imp * actors[i].inv_mass;
-                        actors[i].vy -= ny * j_imp * actors[i].inv_mass;
-                        actors[j].vx += nx * j_imp * actors[j].inv_mass;
-                        actors[j].vy += ny * j_imp * actors[j].inv_mass;
-                    }
-                }
-            }
+        // Team-blind PGS simultaneous collision impulse (restitution = 0.05) + rules observation.
+        solve_contact_velocities_pgs(actors, closing_speed, 0.05, Some(&mut contact_pairs));
+        if measure_max_residual(actors) > EPS_CONVERGED_M {
+            project_joint_depenetration(actors, tick, hooks, audit);
+            solve_contact_velocities_pgs(actors, closing_speed, 0.0, None);
         }
-
-        // Joint position projection + velocity clamping
-        project_joint_depenetration(actors, tick, hooks, audit);
-        clamp_near_contact_and_wall_velocities(actors, closing_speed);
     }
 
-    // Step 33: stop-at-surface convergence loop (no fixed step blind advance)
+    // Step 33: surface-sliding convergence loop with PGS velocity resolution.
     if t_rem > 1.0e-12 {
         for _iter in 0..MAX_SURFACE_LOCK_ITERS {
             if t_rem <= 1.0e-12 {
                 break;
             }
-            clamp_near_contact_and_wall_velocities(actors, closing_speed);
+            solve_contact_velocities_pgs(actors, closing_speed, 0.0, Some(&mut contact_pairs));
             let mut tau_next = f64::INFINITY;
             for i in 0..n {
                 let wt = actors[i].bounds.earliest_wall_toi(
@@ -1504,53 +1486,8 @@ pub fn run_swept_ccd_step(
                     }
                 }
             }
-            let tau_step = if tau_next > 1.0e-9 {
-                t_rem.min(tau_next)
-            } else {
-                // Touching components: remove only the normal approach velocity so tangential sliding is preserved
-                for i in 0..n {
-                    for j in (i + 1)..n {
-                        let (nx, ny, d) = pair_normal(&actors[i], &actors[j]);
-                        if d <= pair_min_sep(&actors[i], &actors[j], nx, ny) + EPS_SEP_M {
-                            let rvx = actors[j].vx - actors[i].vx;
-                            let rvy = actors[j].vy - actors[i].vy;
-                            let v_rel = rvx * nx + rvy * ny;
-                            if v_rel < 0.0 {
-                                if actors[i].slot / 5 != actors[j].slot / 5 {
-                                    let speed = -v_rel;
-                                    let (si, sj) = (actors[i].slot, actors[j].slot);
-                                    if si < 10 && speed > closing_speed[si] {
-                                        closing_speed[si] = speed;
-                                    }
-                                    if sj < 10 && speed > closing_speed[sj] {
-                                        closing_speed[sj] = speed;
-                                    }
-                                }
-                                let w_sum = actors[i].inv_mass + actors[j].inv_mass;
-                                let fi = if w_sum > 0.0 {
-                                    actors[i].inv_mass / w_sum
-                                } else {
-                                    0.5
-                                };
-                                let fj = 1.0 - fi;
-                                actors[i].vx += nx * v_rel * fi;
-                                actors[i].vy += ny * v_rel * fi;
-                                actors[j].vx -= nx * v_rel * fj;
-                                actors[j].vy -= ny * v_rel * fj;
-                            }
-                        }
-                    }
-                    actors[i].bounds.clamp_outward_velocity(
-                        actors[i].x,
-                        actors[i].y,
-                        &mut actors[i].vx,
-                        &mut actors[i].vy,
-                        EPS_SEP_M,
-                    );
-                }
-                0.0
-            };
-            if tau_step > 0.0 {
+            if tau_next > 1.0e-9 {
+                let tau_step = t_rem.min(tau_next);
                 let start_pos = if hooks.capture_sub_segments {
                     capture_actor_positions(actors)
                 } else {
@@ -1569,44 +1506,39 @@ pub fn run_swept_ccd_step(
                 }
                 tau_prev = next_t;
                 t_rem -= tau_step;
+            } else {
+                // Re-project any micro-overlap preventing positive TOI advance.
+                project_joint_depenetration(actors, tick, hooks, audit);
+                solve_contact_velocities_pgs(actors, closing_speed, 0.0, None);
             }
         }
+
+        // Bounded substepped completion if TOI budget is still exhausted:
+        // advance ALL actors over remaining t_rem (never freeze locked components or drop time).
         if t_rem > 1.0e-12 {
-            // Only the components still pressing against each other stop at their
-            // surface. Players that are not touching anything keep integrating
-            // their own velocity over the remaining time (ISS-021), so a local
-            // non-convergence cannot stall the rest of the court.
-            let mut locked = [false; MAX_CCD_ACTORS];
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let (nx, ny, d) = pair_normal(&actors[i], &actors[j]);
-                    if d <= pair_min_sep(&actors[i], &actors[j], nx, ny) + EPS_SEP_M {
-                        locked[i] = true;
-                        locked[j] = true;
-                    }
+            const SUBSTEPS: usize = 4;
+            let sub_dt = t_rem / (SUBSTEPS as f64);
+            for _ in 0..SUBSTEPS {
+                solve_contact_velocities_pgs(actors, closing_speed, 0.0, Some(&mut contact_pairs));
+                let start_pos = if hooks.capture_sub_segments {
+                    capture_actor_positions(actors)
+                } else {
+                    [(0.0, 0.0); 10]
+                };
+                for a in actors.iter_mut() {
+                    a.x += a.vx * sub_dt;
+                    a.y += a.vy * sub_dt;
+                    let (cx, cy) = a.bounds.clamp(a.x, a.y);
+                    a.x = cx;
+                    a.y = cy;
                 }
-            }
-            let start_pos = if hooks.capture_sub_segments {
-                capture_actor_positions(actors)
-            } else {
-                [(0.0, 0.0); 10]
-            };
-            for (i, a) in actors.iter_mut().enumerate().take(n) {
-                if locked[i] {
-                    continue;
+                project_joint_depenetration(actors, tick, hooks, audit);
+                solve_contact_velocities_pgs(actors, closing_speed, 0.0, None);
+                let next_t = (tau_prev + sub_dt).min(dt_s);
+                if hooks.capture_sub_segments {
+                    record_sub_segment(audit, start_pos, actors, tau_prev, next_t);
                 }
-                a.x += a.vx * t_rem;
-                a.y += a.vy * t_rem;
-                let (cx, cy) = a.bounds.clamp(a.x, a.y);
-                a.x = cx;
-                a.y = cy;
-            }
-            // The advanced players may now touch a locked component; resolve that
-            // without moving the locked ones, then drop the consumed time.
-            project_joint_depenetration(actors, tick, hooks, audit);
-            clamp_near_contact_and_wall_velocities(actors, closing_speed);
-            if hooks.capture_sub_segments {
-                record_sub_segment(audit, start_pos, actors, tau_prev, dt_s);
+                tau_prev = next_t;
             }
         }
     }
@@ -2122,7 +2054,8 @@ mod wave1_physics_tests {
             "distant actor 4 must not be moved or slowed by local cluster fallback"
         );
 
-        // Colliding cluster (0, 1, 2) must be cleanly separated, in bounds, and velocity-attenuated.
+        // Colliding cluster (0, 1, 2) must be cleanly separated, in bounds, and preserve velocity
+        // (geometric depenetration must never silently slash or zero momentum).
         assert!(
             measure_max_residual(&actors) <= EPS_CONVERGED_M,
             "residual penetration must be resolved, got {}",
@@ -2131,8 +2064,8 @@ mod wave1_physics_tests {
         for a in &actors[..3] {
             assert_eq!(a.bounds.violation(a.x, a.y), 0.0);
         }
-        assert!((actors[0].vx - 0.5).abs() < 1e-9);
-        assert!((actors[0].vy - (-0.4)).abs() < 1e-9);
+        assert!((actors[0].vx - 2.0).abs() < 1e-9);
+        assert!((actors[0].vy - (-1.6)).abs() < 1e-9);
         assert!(audit
             .warnings
             .iter()

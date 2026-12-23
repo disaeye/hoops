@@ -900,7 +900,9 @@ impl SimulationEngine {
                 }
                 let faking = p.pump_fake_ticks > 0;
                 p.pump_fake_ticks = p.pump_fake_ticks.saturating_sub(1);
-                let airborne = p.z_m > 0.0 || p.vz_m_s > 0.0;
+                let airborne = p.z_m > 0.0
+                    || p.vz_m_s > 0.0
+                    || ((self.transient_airborne_tick_mask & (1_u32 << r)) != 0);
                 let is_grounded_shot_prep = is_handler && !airborne && is_shot_ground_prep;
                 let dx = eff_tx - p.x_m;
                 let dy = eff_ty - p.y_m;
@@ -1170,16 +1172,9 @@ impl SimulationEngine {
 
                 let holding_screen = is_off && desired_action == Some(PlayerActionState::SetScreen);
                 let rad = snap.physical.collision_radius_m();
-                let is_grounded_ball_handler = self.state.ball.owner_slot == Some(slot_idx as u8)
-                    && p.z_m <= 0.02
-                    && p.vz_m_s <= 0.0
-                    && !p.oob_reentry_pending
-                    && !self.geom.is_out_of_bounds(p.x_m, p.y_m);
-                let bounds = if is_grounded_ball_handler {
-                    self.geom.inbounds_nav_bounds(rad)
-                } else {
-                    self.geom.playable_bounds(rad)
-                };
+                // Sideline is a rule line, not a physical wall: ball-handler and off-ball
+                // players share the exact same arena runoff bounds; L2 rules adjudicate OOB.
+                let bounds = self.geom.playable_bounds(rad);
                 let cid = canonical_actor_id(self.canonical_team_ids[team_idx], rank);
                 if is_off {
                     if !airborne && reentry.is_none() {

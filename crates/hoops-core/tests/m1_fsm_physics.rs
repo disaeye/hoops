@@ -3219,7 +3219,7 @@ fn airborne_holder_landing_before_release_triggers_travel() {
     set_clocks_exact_ds(&mut engine.state, 6_000, Some(200));
     let roster = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
     let player = &mut engine.state.players[roster];
-    player.x_m = 0.0;
+    player.x_m = 4.0;
     player.y_m = 0.0;
     player.z_m = 0.1;
     player.vz_m_s = -1.0;

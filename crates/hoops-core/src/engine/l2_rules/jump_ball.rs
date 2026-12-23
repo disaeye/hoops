@@ -309,7 +309,7 @@ impl SimulationEngine {
                 front_half_m,
                 side_half_m,
                 inv_mass: 1.0 / snap.physical.weight_kg.max(55.0),
-                bounds: self.geom.inbounds_nav_bounds(radius),
+                bounds: self.geom.playable_bounds(radius),
             };
             count += 1;
         }

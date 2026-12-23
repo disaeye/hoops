@@ -387,6 +387,7 @@ impl SimulationEngine {
             transient_epv_centi: [0; 10],
             transient_debug_flags: [0; 10],
             transient_contact_closing_m_s: [0.0; 10],
+            transient_airborne_tick_mask: 0,
             transient_def_rule_idx: 0xFFFF,
             body_screen_contacts: [0; 10],
             moving_screen_attempt: [false; 10],

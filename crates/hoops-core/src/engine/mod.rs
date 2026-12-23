@@ -211,6 +211,9 @@ pub struct SimulationEngine {
     /// Pre-impulse closing speed of the latest cross-team contact per slot (m/s);
     /// transient per tick, never hashed or serialized.
     transient_contact_closing_m_s: [f64; 10],
+    /// Bitmask of roster indices that started the current tick airborne (z > 0 or vz > 0).
+    /// Prevents premature ground braking/steering on the landing tick before horizontal CCD completes.
+    transient_airborne_tick_mask: u32,
     transient_def_rule_idx: u16,
     body_screen_contacts: [u8; 10],
     moving_screen_attempt: [bool; 10],
