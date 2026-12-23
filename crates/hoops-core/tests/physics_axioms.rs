@@ -1696,3 +1696,58 @@ fn axiom_l1_respects_l3_motor_for_pass_receiver_and_screen_facing() {
         eng2.state.players[r_scr].facing_rad
     );
 }
+
+#[test]
+fn axiom_l1_shot_rebound_kinematics_obeys_motor_plan_without_rule_or_matchup_overrides() {
+    // Zero-AI L1 axiom: step_shot_or_rebound_kinematics must strictly follow the caller's
+    // ShotReboundMotorPlan without reading defense_plans matchups, paint_timer_ds, or ball_pos.
+    let mut eng = make_l1_test_engine(1208);
+    park_all_players_far(&mut eng);
+    eng.state.possession_side = Some(CommandSide::Home);
+    eng.state.ball.position_m = [11.5, 0.0, 2.8]; // ball near +x rim
+
+    let r_def = usize::from(eng.state.team_states[1].active_lineup_slots[0]);
+    eng.state.players[r_def].x_m = 6.0;
+    eng.state.players[r_def].y_m = 0.0;
+    eng.state.players[r_def].vx_m_s = 0.0;
+    eng.state.players[r_def].vy_m_s = 0.0;
+    eng.state.players[r_def].facing_rad = 0.0;
+    eng.state.players[r_def].paint_timer_ds = 25; // would trigger 3-sec override if L1 peeked
+
+    let mut plans = [hoops_core::engine::ShotReboundMotorPlan::default(); 10];
+    for team_idx in 0..2 {
+        for p_pos in 0..5 {
+            let slot = team_idx * 5 + p_pos;
+            let r = usize::from(eng.state.team_states[team_idx].active_lineup_slots[p_pos]);
+            plans[slot] = hoops_core::engine::ShotReboundMotorPlan {
+                target_xy: [eng.state.players[r].x_m, eng.state.players[r].y_m],
+                tempo: 0.9,
+                facing_rad: eng.state.players[r].facing_rad,
+                prefer_box_out_pose: false,
+                rebound_jump_vz: None,
+            };
+        }
+    }
+    // Command defender (slot 5) to move purely in -y direction (away from rim & ball) and face -PI/2.
+    plans[5].target_xy = [6.0, -4.0];
+    plans[5].tempo = 1.0;
+    plans[5].facing_rad = -core::f64::consts::FRAC_PI_2;
+
+    eng.step_shot_or_rebound_kinematics(&plans).unwrap();
+
+    assert!(
+        eng.state.players[r_def].vy_m_s < -0.5,
+        "L1 shot/rebound kinematics must obey plan.target_xy (-y), got vy={:.4}",
+        eng.state.players[r_def].vy_m_s
+    );
+    assert!(
+        eng.state.players[r_def].vx_m_s.abs() < 1.0e-3,
+        "L1 shot/rebound kinematics must not inject rim/matchup x-bias, got vx={:.4}",
+        eng.state.players[r_def].vx_m_s
+    );
+    assert!(
+        eng.state.players[r_def].facing_rad < -0.1,
+        "L1 shot/rebound kinematics must obey plan.facing_rad (-PI/2), got facing={:.4}",
+        eng.state.players[r_def].facing_rad
+    );
+}

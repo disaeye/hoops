@@ -18,6 +18,7 @@ use crate::{commands::*, config_ir::*, enums::*, events::*, state::*, tunables::
 use thiserror::Error;
 // --- 四层架构显式物理分目录（L4 -> L3 -> L2 -> L1） ---
 mod l1_physics;
+pub use l1_physics::physics::ShotReboundMotorPlan;
 mod l2_rules;
 pub mod l3_cognition;
 pub mod l4_coach;

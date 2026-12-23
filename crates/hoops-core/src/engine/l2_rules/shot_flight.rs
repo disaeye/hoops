@@ -166,7 +166,8 @@ impl SimulationEngine {
         // 投篮飞行期每拍驱动攻防全部 10 名球员运行 L3 认知闭环（更新 WorldBelief、重评冲板/卡位/退防并转译 MotorCommand）
         self.step_l3_cognition(shooter_team_idx, def_idx);
         self.step_player_vertical_kinematics();
-        self.step_shot_or_rebound_kinematics(shooter_team_idx, def_idx, true)?;
+        let reb_plans = self.plan_shot_or_rebound_motor_plans(shooter_team_idx, def_idx, true);
+        self.step_shot_or_rebound_kinematics(&reb_plans)?;
         let mut hand_tracks: [Option<ShotHandTrack>; 5] = [None; 5];
         for (p_pos, start_hand) in start_hands.into_iter().enumerate() {
             let Some((

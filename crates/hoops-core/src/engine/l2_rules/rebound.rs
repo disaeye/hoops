@@ -331,7 +331,8 @@ impl SimulationEngine {
         }
 
         // Move players aggressively toward loose ball / rebounding spots
-        self.step_shot_or_rebound_kinematics(prior_off_idx, 1 - prior_off_idx, false)?;
+        let reb_plans = self.plan_shot_or_rebound_motor_plans(prior_off_idx, 1 - prior_off_idx, false);
+        self.step_shot_or_rebound_kinematics(&reb_plans)?;
 
         // Update player OOB reentry status after horizontal movement
         for team_idx in 0..2 {

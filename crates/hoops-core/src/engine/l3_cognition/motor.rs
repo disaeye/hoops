@@ -1888,6 +1888,446 @@ impl SimulationEngine {
     }
 }
 
+impl SimulationEngine {
+    /// L3 投篮飞行与篮板争抢目标规划（0-alloc、180°主客对称）：
+    /// 统一处理冲板分配（`CrashAssignments`）、防守人卡位/追球分工、防守三秒退禁区让渡、
+    /// 界外球放行判断、`ReboundTarget` 与 `ReboundJump` 策略钩子，并产出纯运动指令交给 L1 执行。
+    pub(in crate::engine) fn plan_shot_or_rebound_motor_plans(
+        &mut self,
+        off_idx: usize,
+        def_idx: usize,
+        during_shot_flight: bool,
+    ) -> [crate::engine::l1_physics::physics::ShotReboundMotorPlan; 10] {
+        use crate::engine::l1_physics::physics::{
+            predict_rebound_intercept, NavigationVelocity, ShotReboundMotorPlan,
+        };
+        use crate::enums::{BackboardContact, ScrambleOrigin};
+        use crate::execution_hooks;
+        use crate::physics::projectile::BallGroundParams;
+
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let ball_pos = self.state.ball.position_m;
+        let ball_velocity = self.state.ball.velocity_m_s;
+        let ball_xy = (ball_pos[0], ball_pos[1]);
+        let nav_b = self.geom.inbounds_nav_bounds(0.45);
+        let carom_active = !during_shot_flight
+            || self.state.ball.rim_touched_this_shot
+            || self.state.ball.backboard_contact_this_shot != BackboardContact::None;
+        let [ground_restitution, ground_tangential_keep, ground_roll_decel] =
+            self.tunables.physics.ball_ground_params;
+        let rebound_intercept_xy = if carom_active {
+            predict_rebound_intercept(
+                ball_pos,
+                ball_velocity,
+                2.55,
+                BallGroundParams {
+                    restitution: ground_restitution,
+                    tangential_keep: ground_tangential_keep,
+                    roll_decel_m_s2: ground_roll_decel,
+                },
+                nav_b,
+            )
+        } else {
+            ball_xy
+        };
+        let can_jump_for_rebound = !during_shot_flight
+            && !matches!(
+                self.state.scramble_origin,
+                Some(ScrambleOrigin::FromLoosePass { .. })
+            );
+
+        let crash_cnt = (self.teams[off_idx].tactics.orb_crash_count as usize).min(3);
+        let mut ranked_crashers = [(usize::MAX, f64::NEG_INFINITY); 5];
+        for (slot, &roster) in self.state.team_states[off_idx]
+            .active_lineup_slots
+            .iter()
+            .enumerate()
+        {
+            if roster == ROSTER_IDX_NONE {
+                continue;
+            }
+            let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
+            let player = &self.state.players[usize::from(roster)];
+            let distance = libm::hypot(player.x_m - rim_xy.0, player.y_m - rim_xy.1);
+            let priority = snap.tendencies.crash_orb
+                + f64::from(snap.attributes[AttrIdx::OffensiveRebound]) / 99.0
+                - 0.08 * distance;
+            ranked_crashers[slot] = (slot, priority);
+        }
+        ranked_crashers.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut default_crash = [false; 5];
+        let mut l3_crash_count = 0usize;
+        for &(p_pos, _) in &ranked_crashers {
+            if p_pos == usize::MAX || l3_crash_count >= crash_cnt {
+                continue;
+            }
+            let h_slot = off_idx * 5 + p_pos;
+            if self.player_harnesses[h_slot].motor.crash_board {
+                default_crash[p_pos] = true;
+                l3_crash_count += 1;
+            }
+        }
+        if l3_crash_count < crash_cnt {
+            for &(slot, _) in &ranked_crashers {
+                if l3_crash_count >= crash_cnt {
+                    break;
+                }
+                if slot != usize::MAX && !default_crash[slot] {
+                    default_crash[slot] = true;
+                    l3_crash_count += 1;
+                }
+            }
+        }
+        let team = self.team_policy_observation(off_idx);
+        let observation = execution_hooks::CrashObservation {
+            team,
+            max_crashers: crash_cnt as u8,
+            shot_in_flight: during_shot_flight,
+        };
+        let proposed = execution_hooks::decide_without_rng(
+            self.policies
+                .at::<execution_hooks::CrashAssignments>(team.side),
+            &observation,
+            &[],
+            &default_crash,
+            |defaults| Some(*defaults),
+            |mask| {
+                mask.iter().filter(|&&assigned| assigned).count() <= crash_cnt
+                    && mask
+                        .iter()
+                        .zip(team.lineup)
+                        .all(|(&assigned, r)| !assigned || r.is_some())
+            },
+        );
+        let crash = self
+            .accept_policy::<execution_hooks::CrashAssignments>(off_idx, proposed)
+            .unwrap_or(default_crash);
+
+        let mut ranked_defenders = [(usize::MAX, f64::INFINITY); 5];
+        for (p_pos, &roster) in self.state.team_states[def_idx]
+            .active_lineup_slots
+            .iter()
+            .enumerate()
+        {
+            if roster == ROSTER_IDX_NONE {
+                continue;
+            }
+            let p = &self.state.players[usize::from(roster)];
+            let d = libm::hypot(
+                rebound_intercept_xy.0 - p.x_m,
+                rebound_intercept_xy.1 - p.y_m,
+            );
+            ranked_defenders[p_pos] = (p_pos, d);
+        }
+        ranked_defenders.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut def_pursue_intercept = [false; 5];
+        let max_def_pursuers = if during_shot_flight { 2 } else { 3 };
+        for &(p_pos, _) in ranked_defenders.iter().take(max_def_pursuers) {
+            if p_pos == usize::MAX {
+                break;
+            }
+            def_pursue_intercept[p_pos] = true;
+        }
+
+        let mut plans = [ShotReboundMotorPlan::default(); 10];
+        for team_idx in 0..2 {
+            let is_off = team_idx == off_idx;
+            for (p_pos, &is_crashing) in crash.iter().enumerate() {
+                let slot = team_idx * 5 + p_pos;
+                let r = self.state.team_states[team_idx].active_lineup_slots[p_pos];
+                if r == ROSTER_IDX_NONE {
+                    continue;
+                }
+                let rank = (r as usize) - team_idx * 15;
+                let snap = &self.teams[team_idx].players[rank];
+                let mut box_target = ROSTER_IDX_NONE;
+                let mut def_holding_boxout = false;
+                let (raw_tx, raw_ty) = if during_shot_flight && !carom_active {
+                    if is_off {
+                        if is_crashing {
+                            let m = self.player_harnesses[slot].motor;
+                            if m.crash_board {
+                                (m.target_xy[0], m.target_xy[1])
+                            } else {
+                                let side_off = if p_pos % 2 == 1 { -1.55 } else { 1.55 };
+                                (rim_xy.0 - attack_dir * 1.65, side_off)
+                            }
+                        } else {
+                            (rim_xy.0 - attack_dir * 7.2, ((p_pos as f64) - 1.0) * 2.8)
+                        }
+                    } else if self.ruleset.clocks.defensive_3sec_enabled
+                        && self.state.players[r as usize].paint_timer_ds >= 18
+                        && self.player_harnesses[slot].motor.active
+                        && self.player_harnesses[slot].intent.kind == IntentKind::StuntRecover
+                    {
+                        let m = self.player_harnesses[slot].motor;
+                        (m.target_xy[0], m.target_xy[1])
+                    } else {
+                        let opp_pos =
+                            (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
+                        let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
+                        let (mx, my) = if opp_r != ROSTER_IDX_NONE {
+                            (
+                                self.state.players[opp_r as usize].x_m,
+                                self.state.players[opp_r as usize].y_m,
+                            )
+                        } else {
+                            (rim_xy.0 - attack_dir * 2.5, 0.0)
+                        };
+                        box_target = opp_r;
+                        let vx = rim_xy.0 - mx;
+                        let vy = rim_xy.1 - my;
+                        let vn = libm::hypot(vx, vy).max(0.4);
+                        let (m_wt, r_wt) = if vn > 5.0 { (0.34, 0.66) } else { (0.25, 0.75) };
+                        let box_x =
+                            (mx + (vx / vn) * 0.80) * m_wt + (rim_xy.0 - attack_dir * 0.92) * r_wt;
+                        let box_y = (my + (vy / vn) * 0.85) * m_wt;
+                        (box_x, box_y)
+                    }
+                } else if is_off && crash[p_pos] {
+                    rebound_intercept_xy
+                } else if !is_off {
+                    if def_pursue_intercept[p_pos] {
+                        rebound_intercept_xy
+                    } else {
+                        let opp_pos =
+                            (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
+                        let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
+                        let p_cur = &self.state.players[r as usize];
+                        let d_self_to_int = libm::hypot(
+                            rebound_intercept_xy.0 - p_cur.x_m,
+                            rebound_intercept_xy.1 - p_cur.y_m,
+                        );
+                        if opp_r != ROSTER_IDX_NONE {
+                            let opp = &self.state.players[opp_r as usize];
+                            let d_self_to_opp =
+                                libm::hypot(opp.x_m - p_cur.x_m, opp.y_m - p_cur.y_m);
+                            let d_opp_to_int = libm::hypot(
+                                rebound_intercept_xy.0 - opp.x_m,
+                                rebound_intercept_xy.1 - opp.y_m,
+                            );
+                            if during_shot_flight || (d_self_to_opp <= 2.4 && d_opp_to_int <= 4.5) {
+                                box_target = opp_r;
+                                def_holding_boxout = true;
+                                let vx = rebound_intercept_xy.0 - opp.x_m;
+                                let vy = rebound_intercept_xy.1 - opp.y_m;
+                                let vn = libm::hypot(vx, vy).max(0.4);
+                                (opp.x_m + (vx / vn) * 0.85, opp.y_m + (vy / vn) * 0.85)
+                            } else if d_self_to_int <= 3.8 {
+                                rebound_intercept_xy
+                            } else {
+                                def_holding_boxout = true;
+                                (
+                                    (rebound_intercept_xy.0 + rim_xy.0) * 0.5,
+                                    (rebound_intercept_xy.1 + p_cur.y_m) * 0.5,
+                                )
+                            }
+                        } else {
+                            rebound_intercept_xy
+                        }
+                    }
+                } else {
+                    let p_cur = &self.state.players[r as usize];
+                    let dist_to_intercept = libm::hypot(
+                        rebound_intercept_xy.0 - p_cur.x_m,
+                        rebound_intercept_xy.1 - p_cur.y_m,
+                    );
+                    if !during_shot_flight && dist_to_intercept <= 4.2 {
+                        rebound_intercept_xy
+                    } else {
+                        (rim_xy.0 - attack_dir * 6.5, ((p_pos as f64) - 1.5) * 2.6)
+                    }
+                };
+
+                let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
+                    + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
+                        * (self.tunables.physics.max_offball_speed_min_max_m_s[1]
+                            - self.tunables.physics.max_offball_speed_min_max_m_s[0]);
+                let max_acc =
+                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                let (raw_tx, raw_ty) = if !during_shot_flight {
+                    let p_cur = &self.state.players[r as usize];
+                    let d_ball = libm::hypot(
+                        rebound_intercept_xy.0 - p_cur.x_m,
+                        rebound_intercept_xy.1 - p_cur.y_m,
+                    );
+                    let est_intercept_s =
+                        ((d_ball - 1.25).max(0.0) / max_spd.max(4.0)).clamp(0.10, 0.75);
+                    let opp_last_touch = self
+                        .state
+                        .ball
+                        .last_touched_by_slot
+                        .is_some_and(|s| usize::from(s) / 5 != team_idx);
+                    let playable = feasibility::is_loose_ball_playable_inbounds(
+                        &self.geom,
+                        [ball_pos[0], ball_pos[1]],
+                        [ball_velocity[0], ball_velocity[1]],
+                        est_intercept_s,
+                        0.25,
+                    );
+                    if !playable && opp_last_touch {
+                        nav_b.clamp(p_cur.x_m, p_cur.y_m)
+                    } else {
+                        (raw_tx, raw_ty)
+                    }
+                } else {
+                    (raw_tx, raw_ty)
+                };
+                let ([tx, ty], _) = {
+                    let p_cur = &self.state.players[r as usize];
+                    feasibility::project_nav_target(
+                        &self.geom,
+                        [p_cur.x_m, p_cur.y_m],
+                        [p_cur.vx_m_s, p_cur.vy_m_s],
+                        [raw_tx, raw_ty],
+                        max_acc,
+                        0.45,
+                        0.45,
+                    )
+                };
+                let reb_spd_scale = if !during_shot_flight {
+                    if !is_off {
+                        if def_holding_boxout {
+                            0.78
+                        } else {
+                            0.90
+                        }
+                    } else if is_crashing {
+                        0.90
+                    } else {
+                        0.80
+                    }
+                } else if is_off && is_crashing {
+                    0.88
+                } else if !is_off {
+                    if carom_active && def_pursue_intercept[p_pos] {
+                        0.90
+                    } else {
+                        0.84
+                    }
+                } else {
+                    0.82
+                };
+                let player = self.player_policy_observation(team_idx, r);
+                let observation = execution_hooks::ReboundObservation {
+                    player,
+                    ball_position_m: ball_pos,
+                    shot_in_flight: during_shot_flight,
+                    assigned_to_crash: is_off && crash[p_pos],
+                };
+                let defaults = execution_hooks::MovementChoice {
+                    target_m: [tx, ty],
+                    tempo: reb_spd_scale,
+                    action: None,
+                    cut: None,
+                };
+                let proposed = execution_hooks::decide_without_rng(
+                    self.policies.at_player::<execution_hooks::ReboundTarget>(
+                        player,
+                        self.player_policy_slot(player.roster),
+                    ),
+                    &observation,
+                    &[],
+                    &defaults,
+                    |value| Some(*value),
+                    |movement| {
+                        let [x, y] = movement.target_m;
+                        x.is_finite()
+                            && y.is_finite()
+                            && nav_b.clamp(x, y) == (x, y)
+                            && (0.0..=1.0).contains(&movement.tempo)
+                            && movement.action.is_none()
+                            && movement.cut.is_none()
+                    },
+                );
+                let movement = Self::accept_policy_at::<execution_hooks::ReboundTarget>(
+                    &mut self.first_policy_rejection,
+                    self.state.sim_tick,
+                    team_idx,
+                    proposed,
+                )
+                .unwrap_or(execution_hooks::MovementChoice {
+                    target_m: player.position_m,
+                    tempo: 0.0,
+                    action: None,
+                    cut: None,
+                });
+                let [mut tx, mut ty] = movement.target_m;
+                let mut reb_spd_scale = movement.tempo;
+                if let Some((rx, ry)) =
+                    NavigationVelocity::reentry_target(&self.geom, &self.state.players[r as usize])
+                {
+                    tx = rx;
+                    ty = ry;
+                    reb_spd_scale = reb_spd_scale.max(0.98);
+                }
+                let p = &self.state.players[r as usize];
+                let box_xy = if box_target != ROSTER_IDX_NONE {
+                    let o = &self.state.players[box_target as usize];
+                    Some((o.x_m, o.y_m))
+                } else {
+                    None
+                };
+                let facing_rad = if let Some((ox, oy)) = box_xy {
+                    libm::atan2(oy - p.y_m, ox - p.x_m)
+                } else if during_shot_flight
+                    && libm::hypot(rim_xy.0 - p.x_m, rim_xy.1 - p.y_m) > 0.2
+                {
+                    libm::atan2(rim_xy.1 - p.y_m, rim_xy.0 - p.x_m)
+                } else if libm::hypot(ball_xy.0 - p.x_m, ball_xy.1 - p.y_m) > 0.2 {
+                    libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
+                } else {
+                    p.facing_rad
+                };
+                let rebound_jump_vz = if can_jump_for_rebound {
+                    if let Some(jump_vz) =
+                        self.compute_rebound_jump_takeoff_if_reachable(team_idx, slot, r)
+                    {
+                        use execution_hooks::Reaction::{Jump, StayDown};
+                        let proposed = execution_hooks::decide_without_rng(
+                            self.policies.at_player::<execution_hooks::ReboundJump>(
+                                player,
+                                self.state.players[r as usize]
+                                    .on_court_slot
+                                    .map(|s| s % 5),
+                            ),
+                            &player,
+                            &[StayDown, Jump],
+                            &(),
+                            |_| Some(Jump),
+                            |_| true,
+                        );
+                        if Self::accept_policy_at::<execution_hooks::ReboundJump>(
+                            &mut self.first_policy_rejection,
+                            self.state.sim_tick,
+                            team_idx,
+                            proposed,
+                        ) == Some(Jump)
+                        {
+                            Some(jump_vz)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                plans[slot] = ShotReboundMotorPlan {
+                    target_xy: [tx, ty],
+                    tempo: reb_spd_scale,
+                    facing_rad,
+                    prefer_box_out_pose: !is_off,
+                    rebound_jump_vz,
+                };
+            }
+        }
+        plans
+    }
+}
+
 #[cfg(test)]
 mod potential_field_tests {
     use super::*;
