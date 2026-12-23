@@ -963,30 +963,15 @@ mod wave3_tests {
                 off_active[i] = true;
             }
         }
+        let _ = (&off_xy, &off_active);
         let kin_plans = engine.compute_kinematic_plans(
-            crate::engine::l1_physics::kinematics::KinematicPlanContext {
-                off_idx: 0,
-                def_idx: 1,
-                in_frontcourt: true,
-                owner_slot_opt: Some(0),
-                receiver_pos: None,
-                attack_dir,
-                rim_xy,
-            },
+            crate::engine::l1_physics::kinematics::KinematicPlanContext { off_idx: 0 },
         );
         let _ = engine.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
             off_idx: 0,
-            def_idx: 1,
-            in_frontcourt: true,
-            handler_is_driving: false,
             owner_slot_opt: Some(0),
-            receiver_pos: None,
             ball_xy: (5.0, 0.0),
-            attack_dir,
             rim_xy,
-            is_man_to_man: true,
-            off_xy: &off_xy,
-            off_active: &off_active,
             plans: &kin_plans.plans,
         });
 

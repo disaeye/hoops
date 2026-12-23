@@ -291,13 +291,6 @@ fn on_court(state: &GameState, roster: u8, slot: u8) -> bool {
         .is_some_and(|team| team.active_lineup_slots[usize::from(slot % 5)] == roster)
 }
 
-/// Local sight test: can a player at `origin` with `facing` see `target`?
-/// Used by the strict path so a facing decision never reads a position the
-/// player could not have seen.
-pub(crate) fn sight_line_clear(origin: [f64; 2], facing: f64, target: [f64; 2]) -> bool {
-    is_visible(origin, facing, target)
-}
-
 fn is_visible(origin: [f64; 2], facing: f64, target: [f64; 2]) -> bool {
     let dx = target[0] - origin[0];
     let dy = target[1] - origin[1];

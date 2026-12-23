@@ -1623,3 +1623,76 @@ fn axiom_l3_closeout_has_no_artificial_tempo_discount() {
         "SpeedMode::Closeout must not cap sprint speed below 1.0; braking is governed by L1 arrival kinematics"
     );
 }
+
+#[test]
+fn axiom_l1_respects_l3_motor_for_pass_receiver_and_screen_facing() {
+    // 1. L1 must NOT override a pass receiver's L3 MotorCommand with authoritative pass_ctx.target_pos_m.
+    let mut eng = make_l1_test_engine(1206);
+    park_all_players_far(&mut eng);
+    equalize_slot_pair_attributes(&mut eng, 1, 6, 82);
+    eng.state.possession_side = Some(CommandSide::Home);
+    eng.state.ball_in_frontcourt = true;
+    eng.state.ball.owner_slot = None;
+    let r1 = usize::from(eng.state.team_states[0].active_lineup_slots[1]);
+    eng.state.players[r1].x_m = 6.0;
+    eng.state.players[r1].y_m = 0.0;
+    eng.state.players[r1].facing_rad = 0.0;
+    eng.state.ball.pass_ctx = Some(hoops_core::state::PassFlightContext {
+        passer_slot: hoops_core::state::CourtSlot::new_checked(0),
+        target_slot: hoops_core::state::CourtSlot::new_checked(1),
+        pass_kind: 0,
+        is_extra_pass: false,
+        ticks_elapsed: 2,
+        total_flight_ticks: 10,
+        start_pos_m: [2.0, 0.0, 1.4],
+        target_pos_m: [6.0, 4.5, 1.4], // authoritative pass target is +y
+        intercepted_by: None,
+        will_bobble: false,
+    });
+
+    // L3 commands receiver to hold ground at (6.0, 0.0)
+    eng.player_harnesses[1].motor.active = true;
+    eng.player_harnesses[1].motor.target_xy = [6.0, 0.0];
+    eng.player_harnesses[1].motor.facing_rad = 0.0;
+    eng.player_harnesses[1].motor.speed_mode =
+        hoops_core::engine::l3_cognition::SpeedMode::HoldGround;
+    eng.step_l1_kinematics_only();
+
+    assert!(
+        eng.state.players[r1].vy_m_s.abs() < 1.0e-6,
+        "L1 omnisciently overrode pass receiver target from pass_ctx: vy={:.4}",
+        eng.state.players[r1].vy_m_s
+    );
+
+    // 2. L1 must NOT override SetScreen's L3 MotorCommand.facing_rad via global defender scan.
+    let mut eng2 = make_l1_test_engine(1207);
+    park_all_players_far(&mut eng2);
+    eng2.state.possession_side = Some(CommandSide::Home);
+    eng2.state.ball_in_frontcourt = true;
+    eng2.state.ball.owner_slot = Some(0);
+    let r_scr = usize::from(eng2.state.team_states[0].active_lineup_slots[4]);
+    let r_h = usize::from(eng2.state.team_states[0].active_lineup_slots[0]);
+    let r_def = usize::from(eng2.state.team_states[1].active_lineup_slots[0]);
+    eng2.state.players[r_h].x_m = 5.0;
+    eng2.state.players[r_h].y_m = 0.0;
+    eng2.state.players[r_def].x_m = 6.0;
+    eng2.state.players[r_def].y_m = 3.0; // defender in +y direction
+    eng2.state.players[r_scr].x_m = 6.0;
+    eng2.state.players[r_scr].y_m = 0.0;
+    eng2.state.players[r_scr].facing_rad = 0.0;
+
+    // L3 explicitly commands screener to face -y (-PI/2)
+    eng2.player_harnesses[4].motor.active = true;
+    eng2.player_harnesses[4].motor.target_xy = [6.0, 0.0];
+    eng2.player_harnesses[4].motor.facing_rad = -core::f64::consts::FRAC_PI_2;
+    eng2.player_harnesses[4].motor.speed_mode =
+        hoops_core::engine::l3_cognition::SpeedMode::HoldGround;
+    eng2.player_harnesses[4].motor.action_override = Some(PlayerActionState::SetScreen);
+    eng2.step_l1_kinematics_only();
+
+    assert!(
+        eng2.state.players[r_scr].facing_rad < -0.1,
+        "L1 overrode SetScreen motor.facing_rad via global defender scan: facing={:.4}",
+        eng2.state.players[r_scr].facing_rad
+    );
+}

@@ -129,7 +129,6 @@ pub(in crate::engine) struct KinematicTargetPlan {
     pub(in crate::engine) action_override: Option<PlayerActionState>,
     pub(in crate::engine) speed_scale: f64,
     pub(in crate::engine) sprint_flag: bool,
-    pub(in crate::engine) is_on_ball_def_slot: bool,
 }
 
 pub(in crate::engine) struct KinematicScreenContext<'a> {
@@ -151,12 +150,6 @@ pub(in crate::engine) struct ResolvedScreens {
 
 pub(in crate::engine) struct KinematicPlanContext {
     pub(in crate::engine) off_idx: usize,
-    pub(in crate::engine) def_idx: usize,
-    pub(in crate::engine) in_frontcourt: bool,
-    pub(in crate::engine) owner_slot_opt: Option<u8>,
-    pub(in crate::engine) receiver_pos: Option<usize>,
-    pub(in crate::engine) attack_dir: f64,
-    pub(in crate::engine) rim_xy: (f64, f64),
 }
 
 pub(in crate::engine) struct KinematicPlans {
@@ -165,17 +158,9 @@ pub(in crate::engine) struct KinematicPlans {
 
 pub(in crate::engine) struct CcdBuildContext<'a> {
     pub(in crate::engine) off_idx: usize,
-    pub(in crate::engine) def_idx: usize,
-    pub(in crate::engine) in_frontcourt: bool,
-    pub(in crate::engine) handler_is_driving: bool,
     pub(in crate::engine) owner_slot_opt: Option<u8>,
-    pub(in crate::engine) receiver_pos: Option<usize>,
     pub(in crate::engine) ball_xy: (f64, f64),
-    pub(in crate::engine) attack_dir: f64,
     pub(in crate::engine) rim_xy: (f64, f64),
-    pub(in crate::engine) is_man_to_man: bool,
-    pub(in crate::engine) off_xy: &'a [(f64, f64); 5],
-    pub(in crate::engine) off_active: &'a [bool; 5],
     pub(in crate::engine) plans: &'a [Option<KinematicTargetPlan>; 10],
 }
 
@@ -281,54 +266,8 @@ impl SimulationEngine {
         &mut self,
         ctx: KinematicPlanContext,
     ) -> KinematicPlans {
-        let KinematicPlanContext {
-            off_idx,
-            def_idx,
-            in_frontcourt,
-            owner_slot_opt,
-            receiver_pos,
-            attack_dir,
-            rim_xy,
-        } = ctx;
-        let _ = (in_frontcourt, attack_dir, rim_xy);
+        let KinematicPlanContext { off_idx } = ctx;
         let mut plans: [Option<KinematicTargetPlan>; 10] = [None; 10];
-        // 严格识别真实持球主防者：优先对位持球人的防守者，若发生换防或联防则取物理最近防守者。
-        let on_ball_def_pos: Option<usize> = owner_slot_opt
-            .filter(|&slot| usize::from(slot) / 5 == off_idx)
-            .and_then(|slot| {
-                let h_pos = usize::from(slot) % 5;
-                let h_roster = self.state.team_states[off_idx].active_lineup_slots[h_pos];
-                if h_roster == ROSTER_IDX_NONE {
-                    return None;
-                }
-                let hp = &self.state.players[usize::from(h_roster)];
-                let matchups = self.state.defense_plans[def_idx].matchups();
-                let mut matched_pos = None;
-                let mut matched_d = f64::INFINITY;
-                let mut nearest_pos = None;
-                let mut nearest_d = f64::INFINITY;
-                for (dp, &matched_off) in matchups.iter().enumerate() {
-                    let dr = self.state.team_states[def_idx].active_lineup_slots[dp];
-                    if dr == ROSTER_IDX_NONE {
-                        continue;
-                    }
-                    let dp_ref = &self.state.players[usize::from(dr)];
-                    let d = libm::hypot(dp_ref.x_m - hp.x_m, dp_ref.y_m - hp.y_m);
-                    if d < nearest_d {
-                        nearest_d = d;
-                        nearest_pos = Some(dp);
-                    }
-                    if usize::from(matched_off) == h_pos && d < matched_d {
-                        matched_d = d;
-                        matched_pos = Some(dp);
-                    }
-                }
-                match (matched_pos, nearest_pos) {
-                    (Some(mp), Some(np)) if np != mp && nearest_d + 1.0 < matched_d => Some(np),
-                    (Some(mp), _) => Some(mp),
-                    (None, np) => np,
-                }
-            });
 
         for team_idx in 0..2 {
             let is_off = team_idx == off_idx;
@@ -346,7 +285,8 @@ impl SimulationEngine {
                     let snap = &self.teams[team_idx].players[rank];
                     4.8 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.0
                 };
-                let (mut tx, mut ty) = if motor.active {
+                // 唯一控制通道：严格消费 L3 MotorCommand（迎球、三秒、半场边界均由 L3 认知决定，L1 绝不越权劫持）
+                let (tx, ty) = if motor.active {
                     let ([px, py], _) = feasibility::project_nav_target(
                         &self.geom,
                         [player_ref.x_m, player_ref.y_m],
@@ -360,78 +300,42 @@ impl SimulationEngine {
                 } else {
                     (player_ref.x_m, player_ref.y_m)
                 };
-                let mut act_ov = motor.action_override;
-                let mut spd_scale = motor.speed_mode.tempo_scale();
+                let act_ov = motor.action_override;
+                let spd_scale = motor.speed_mode.tempo_scale();
 
+                #[cfg(any(test, feature = "baseline-probe"))]
                 if is_off {
-                    let receiving = receiver_pos == Some(p_pos);
-                    // 接球者内核接球点优先
-                    if receiving {
-                        if let Some(pass) = self.state.ball.pass_ctx {
-                            let ([rx, ry], _) = feasibility::project_nav_target(
-                                &self.geom,
-                                [player_ref.x_m, player_ref.y_m],
-                                [player_ref.vx_m_s, player_ref.vy_m_s],
-                                [pass.target_pos_m[0], pass.target_pos_m[1]],
-                                max_decel,
-                                feasibility::PASS_CATCH_MARGIN_X_M,
-                                feasibility::PASS_CATCH_MARGIN_Y_M,
-                            );
-                            tx = rx;
-                            ty = ry;
-                            spd_scale = 0.96;
-                            act_ov = Some(PlayerActionState::Sprint);
-                        }
-                    }
-                    // L1 规则盲化：半场回线与三秒区均属 L2 规则 + L3 认知意识，L1 绝不劫持目标点
-                    #[cfg(any(test, feature = "baseline-probe"))]
-                    {
-                        baseline_probe::record_pipeline(
-                            self.state.sim_tick,
-                            slot_idx as u8,
-                            baseline_probe::stage::PRE_TARGET_SEP,
-                            tx,
-                            ty,
-                            player_ref.vx_m_s,
-                            player_ref.vy_m_s,
-                        );
-                        baseline_probe::record_pipeline(
-                            self.state.sim_tick,
-                            slot_idx as u8,
-                            baseline_probe::stage::POST_TARGET_SEP,
-                            tx,
-                            ty,
-                            player_ref.vx_m_s,
-                            player_ref.vy_m_s,
-                        );
-                    }
-                    #[cfg(test)]
-                    {
-                        self.transient_target_xy[slot_idx] = (tx, ty);
-                    }
-                    plans[slot_idx] = Some(KinematicTargetPlan {
-                        target_x_m: tx,
-                        target_y_m: ty,
-                        action_override: act_ov,
-                        speed_scale: spd_scale,
-                        sprint_flag: spd_scale >= 0.92,
-                        is_on_ball_def_slot: false,
-                    });
-                } else {
-                    let plan = KinematicTargetPlan {
-                        target_x_m: tx,
-                        target_y_m: ty,
-                        action_override: act_ov,
-                        speed_scale: spd_scale,
-                        sprint_flag: spd_scale >= 0.92,
-                        is_on_ball_def_slot: on_ball_def_pos == Some(p_pos),
-                    };
-                    #[cfg(test)]
-                    {
-                        self.transient_target_xy[slot_idx] = (plan.target_x_m, plan.target_y_m);
-                    }
-                    plans[slot_idx] = Some(plan);
+                    baseline_probe::record_pipeline(
+                        self.state.sim_tick,
+                        slot_idx as u8,
+                        baseline_probe::stage::PRE_TARGET_SEP,
+                        tx,
+                        ty,
+                        player_ref.vx_m_s,
+                        player_ref.vy_m_s,
+                    );
+                    baseline_probe::record_pipeline(
+                        self.state.sim_tick,
+                        slot_idx as u8,
+                        baseline_probe::stage::POST_TARGET_SEP,
+                        tx,
+                        ty,
+                        player_ref.vx_m_s,
+                        player_ref.vy_m_s,
+                    );
                 }
+                let _ = is_off;
+                #[cfg(test)]
+                {
+                    self.transient_target_xy[slot_idx] = (tx, ty);
+                }
+                plans[slot_idx] = Some(KinematicTargetPlan {
+                    target_x_m: tx,
+                    target_y_m: ty,
+                    action_override: act_ov,
+                    speed_scale: spd_scale,
+                    sprint_flag: spd_scale >= 0.92,
+                });
             }
         }
         KinematicPlans { plans }
@@ -443,20 +347,11 @@ impl SimulationEngine {
     ) -> CcdActorBatch {
         let CcdBuildContext {
             off_idx,
-            def_idx,
-            in_frontcourt,
-            handler_is_driving,
             owner_slot_opt,
-            receiver_pos,
             ball_xy,
-            attack_dir,
             rim_xy,
-            is_man_to_man,
-            off_xy,
-            off_active,
             plans,
         } = ctx;
-        let _ = (in_frontcourt, receiver_pos, attack_dir, off_xy, off_active);
         let actor_bounds = self.geom.playable_bounds(0.0);
         let mut actors = [CcdActor::placeholder(actor_bounds); MAX_CCD_ACTORS];
         let mut actor_count = 0usize;
@@ -480,7 +375,6 @@ impl SimulationEngine {
                     action_override: desired_action,
                     speed_scale,
                     sprint_flag,
-                    is_on_ball_def_slot,
                 }) = plans[slot_idx]
                 else {
                     continue;
@@ -493,7 +387,6 @@ impl SimulationEngine {
                 let rank = (r as usize).saturating_sub(offset);
                 let snap = &self.teams[team_idx].players[rank];
                 let is_handler = is_off && owner_slot_opt == Some(slot_idx as u8);
-                let strict_offball_actor = false;
                 let mut eff_tx = tx;
                 let mut eff_ty = ty;
                 let mut eff_speed_scale = speed_scale;
@@ -502,7 +395,6 @@ impl SimulationEngine {
                     let p = &mut self.state.players[r as usize];
                     if !is_off {
                         // L3 已统一承载感知过期与 HelpDefenseIq 认知节拍，L1 仅记录已提交坐标且不再叠加二次冻结延迟
-                        let _ = is_man_to_man;
                         p.help_committed_xy = [eff_tx, eff_ty];
                         p.help_target_valid = true;
                         p.help_reaction_timer_ds = 0;
@@ -541,43 +433,6 @@ impl SimulationEngine {
                 let pass_age = self.state.sim_tick.saturating_sub(last_pass_tick);
                 let has_last_passer = self.state.ball.last_passer_roster_idx.is_some();
                 let is_shot_ground_prep = self.is_player_in_shot_ground_prep(r);
-                let screen_face_target =
-                    if is_off && desired_action == Some(PlayerActionState::SetScreen) {
-                        // Prefer facing the defender nearest to the ball handler (chase defender)
-                        // using only public court positions; fall back to screener position if no owner.
-                        let sp = &self.state.players[r as usize];
-                        let ref_xy = self
-                            .state
-                            .ball
-                            .owner_slot
-                            .and_then(|s| {
-                                self.state.team_states[off_idx]
-                                    .active_lineup_slots
-                                    .get(usize::from(s) % 5)
-                                    .copied()
-                            })
-                            .filter(|&hr| hr != ROSTER_IDX_NONE)
-                            .map_or((sp.x_m, sp.y_m), |hr| {
-                                let hp = &self.state.players[usize::from(hr)];
-                                (hp.x_m, hp.y_m)
-                            });
-                        let mut best_d = f64::INFINITY;
-                        let mut best_xy: Option<(f64, f64)> = None;
-                        for &dr in &self.state.team_states[def_idx].active_lineup_slots {
-                            if dr == ROSTER_IDX_NONE {
-                                continue;
-                            }
-                            let dp = &self.state.players[usize::from(dr)];
-                            let d = libm::hypot(dp.x_m - ref_xy.0, dp.y_m - ref_xy.1);
-                            if d < best_d {
-                                best_d = d;
-                                best_xy = Some((dp.x_m, dp.y_m));
-                            }
-                        }
-                        best_xy
-                    } else {
-                        None
-                    };
                 let p = &mut self.state.players[r as usize];
                 let p_action = p.action_state;
                 let p_timer = p.action_timer_ds;
@@ -640,7 +495,7 @@ impl SimulationEngine {
                 }
                 let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
                 let fatigue = player_fatigue(p, &self.tunables);
-                let _ = (handler_is_driving, is_on_ball_def_slot, eff_sprint_flag);
+
                 let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
                 // 第一性原理 L1 地面速度上限：
                 // - 运球时（全场一致，不分前场/后场或动作标签）受拍球步频与控球几何约束；
@@ -699,15 +554,6 @@ impl SimulationEngine {
                 }
                 let cur_spd = libm::hypot(p.vx_m_s, p.vy_m_s);
 
-                // A strict off-ball actor only turns toward the ball it can
-                // actually see from where it stands; the authoritative position
-                // stays an execution input, never a facing cue.
-                let local_ball = !(strict_offball_actor
-                    && !crate::perception::sight_line_clear(
-                        [p.x_m, p.y_m],
-                        p.facing_rad,
-                        [ball_xy.0, ball_xy.1],
-                    ));
                 if is_handler
                     && cur_spd > 0.75
                     && !faking
@@ -718,24 +564,14 @@ impl SimulationEngine {
                     begin_live_dribble(p);
                 }
                 let motor_cmd = self.player_harnesses[slot_idx].motor;
-                let facing_target = if desired_action == Some(PlayerActionState::SetScreen) {
-                    if local_ball {
-                        if let Some((dx_f, dy_f)) = screen_face_target {
-                            libm::atan2(dy_f - p.y_m, dx_f - p.x_m)
-                        } else {
-                            libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
-                        }
-                    } else {
-                        p.facing_rad
-                    }
-                } else if is_handler
+                let facing_target = if is_handler
                     && (p_action == PlayerActionState::PostBackdown
                         || desired_action == Some(PlayerActionState::PostBackdown))
                 {
                     // 背身单打时背对篮筐
                     libm::atan2(p.y_m - rim_xy.1, p.x_m - rim_xy.0)
                 } else if motor_cmd.active && motor_cmd.facing_rad.is_finite() {
-                    // 优先消费 L3 下发的 MotorCommand.facing_rad，在物理转向角速度限制下平滑转向
+                    // 唯一朝向通道（含 SetScreen 面向追防者）：严格消费 L3 MotorCommand.facing_rad
                     motor_cmd.facing_rad
                 } else if is_handler {
                     if cur_spd > 0.75 && !faking && !is_grounded_shot_prep {
@@ -751,13 +587,11 @@ impl SimulationEngine {
                     }
                 } else if dist > 0.35 && cur_spd > 0.4 {
                     libm::atan2(p.vy_m_s, p.vx_m_s)
-                } else if local_ball {
-                    libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
                 } else {
-                    p.facing_rad
+                    libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
                 };
                 if !airborne && !use_skc_ground_prep {
-                    let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap, 0);
+                    let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap);
                     Self::turn_facing_toward(p, facing_target, turn_rate);
                 }
 
@@ -882,52 +716,16 @@ impl SimulationEngine {
             .possession_side
             .map(|s| if s == CommandSide::Home { 0usize } else { 1usize })
             .unwrap_or(0);
-        let def_idx = 1 - off_idx;
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let owner_slot_opt = self.state.ball.owner_slot;
         let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
-        let in_frontcourt = self.state.ball_in_frontcourt;
-        let handler_is_driving = owner_slot_opt
-            .and_then(|s| {
-                let r = self.state.team_states[usize::from(s) / 5].active_lineup_slots
-                    [usize::from(s) % 5];
-                (r != ROSTER_IDX_NONE).then(|| &self.state.players[usize::from(r)])
-            })
-            .is_some_and(|p| p.action_state == PlayerActionState::Drive && p.action_timer_ds > 0);
-        let mut off_xy = [(0.0_f64, 0.0_f64); 5];
-        let mut off_active = [false; 5];
-        for pos in 0..5 {
-            let r = self.state.team_states[off_idx].active_lineup_slots[pos];
-            if r != ROSTER_IDX_NONE {
-                let p = &self.state.players[usize::from(r)];
-                off_xy[pos] = (p.x_m, p.y_m);
-                off_active[pos] = true;
-            }
-        }
-
-        let plans = self.compute_kinematic_plans(KinematicPlanContext {
-            off_idx,
-            def_idx,
-            in_frontcourt,
-            owner_slot_opt,
-            receiver_pos: None,
-            attack_dir,
-            rim_xy,
-        });
+        let plans = self.compute_kinematic_plans(KinematicPlanContext { off_idx });
         let mut batch = self.build_ccd_actors(CcdBuildContext {
             off_idx,
-            def_idx,
-            in_frontcourt,
-            handler_is_driving,
             owner_slot_opt,
-            receiver_pos: None,
             ball_xy,
-            attack_dir,
             rim_xy,
-            is_man_to_man: true,
-            off_xy: &off_xy,
-            off_active: &off_active,
             plans: &plans.plans,
         });
         let _ = self.run_ccd_on_actors(&mut batch.actors[..batch.actor_count]);

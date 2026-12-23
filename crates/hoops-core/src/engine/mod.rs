@@ -1318,29 +1318,14 @@ impl SimulationEngine {
                 && h.intent.kind == crate::engine::l3_cognition::harness::IntentKind::Relocate
                 && h.intent.target_slot == r_slot as u8)
         });
-        let kinematic_plans = self.compute_kinematic_plans(KinematicPlanContext {
-            off_idx,
-            def_idx,
-            in_frontcourt,
-            owner_slot_opt,
-            receiver_pos: plan_receiver_pos,
-            attack_dir,
-            rim_xy,
-        });
+        let _ = (plan_receiver_pos, handler_is_driving, receiver_pos, &off_xy);
+        let kinematic_plans = self.compute_kinematic_plans(KinematicPlanContext { off_idx });
 
         let mut batch = self.build_ccd_actors(CcdBuildContext {
             off_idx,
-            def_idx,
-            in_frontcourt,
-            handler_is_driving,
             owner_slot_opt,
-            receiver_pos,
             ball_xy,
-            attack_dir,
             rim_xy,
-            is_man_to_man: !self.coach_intents[def_idx].shell_structure.is_zone(),
-            off_xy: &off_xy,
-            off_active: &off_active,
             plans: &kinematic_plans.plans,
         });
 

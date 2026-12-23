@@ -1,8 +1,8 @@
 //! L3 持球进攻可供性生成（Shoot / Drive / Pass / PostUp / CallScreen / Hold）。
 
 use super::shared::{
-    clock_reset_value, eval_belief_shot_epv, pass_lead_factor, scan_pass_lane, scan_rim_corridor,
-    situation_reset_value, OnBallCtx, BASE_OREB_RATE,
+    clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv, pass_lead_factor,
+    scan_pass_lane, scan_rim_corridor, situation_reset_value, OnBallCtx, BASE_OREB_RATE,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
@@ -1279,8 +1279,12 @@ impl SimulationEngine {
     }
 
     fn push_on_ball_post_up(&self, ctx: &OnBallCtx, out: &mut AffordanceSet) {
-        // 4. PostUp 机会：近筐/低位且具有身高或力量错位（已收球时不可背打运球）
-        if ctx.is_gathered || ctx.dist_rim > 4.5 || ctx.corridor.nearest_def_slot == 0xFF {
+        // 4. PostUp 机会：近筐/低位且具有身高或力量错位（已收球或进攻三秒临近时不可继续背打）
+        if ctx.is_gathered
+            || ctx.dist_rim > 4.5
+            || ctx.corridor.nearest_def_slot == 0xFF
+            || self.state.players[usize::from(ctx.roster)].paint_timer_ds >= 15
+        {
             return;
         }
         let dr = self.state.team_states[ctx.def_idx].active_lineup_slots
@@ -1493,7 +1497,11 @@ impl SimulationEngine {
                 && !ctx.my_in_backcourt
                 && ctx.dist_rim > self.geom.three_arc_radius_m + 1.0
                 && ctx.adv.def_set_index > 0.55);
-        let hold_target_xy = if advancing_to_init_zone {
+        let paint_3s_urgent = self.state.players[usize::from(ctx.roster)].paint_timer_ds >= 15;
+        let hold_target_xy = if paint_3s_urgent && !ctx.is_gathered {
+            // 持球人进攻三秒临近且仍有运球权：主动运出三秒区避免 L2 判罚进攻三秒失误
+            compute_paint_tap_out_xy(&self.geom, ctx.nav_bounds, ctx.my_xy, ctx.attack_dir)
+        } else if advancing_to_init_zone {
             let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
             let init_y = match coach.play_concept {
                 PlayConcept::HighPnrSpread | PlayConcept::HornsAction => {
@@ -1563,6 +1571,11 @@ impl SimulationEngine {
                     0.0
                 } else {
                     ctx.bc_urgency * 0.95
+                }
+                + if paint_3s_urgent && ctx.is_gathered {
+                    0.85
+                } else {
+                    0.0
                 },
             commit_ticks: 4,
             abort_mask: abort_flags::ALL_LIVE_EVENTS,

@@ -39,15 +39,13 @@ pub(in crate::engine) fn wrap_angle(rad: f64) -> f64 {
     r
 }
 
-/// 运动学各向异性参数：横移 / 后退相对前进的速度与加速度比例、恢复期转向惩罚
+/// 运动学各向异性参数：横移 / 后退相对前进的速度与加速度比例。
 #[derive(Debug, Clone, Copy)]
 pub(in crate::engine) struct LocomotionProfile {
     pub lateral_cap: f64,
     pub backward_cap: f64,
     pub lateral_acc: f64,
     pub backward_acc: f64,
-    #[allow(dead_code)]
-    pub recovery_penalty: f64,
 }
 
 impl LocomotionProfile {
@@ -57,7 +55,6 @@ impl LocomotionProfile {
             backward_cap: t.locomotion_params[1],
             lateral_acc: t.locomotion_params[2],
             backward_acc: t.locomotion_params[3],
-            recovery_penalty: t.locomotion_params[5],
         }
     }
 
@@ -67,12 +64,6 @@ impl LocomotionProfile {
         self.lateral_cap *= (0.7 + 0.3 * agility) / (0.7 + 0.3 * speed);
         self.lateral_acc *= 0.7 + 0.3 * agility;
         self
-    }
-
-    /// 第一性原理地面运动学：碰撞减速已由连续动量与 CCD 冲量承载，不再对地面加速/转向叠加离散 tick 折扣。
-    #[inline]
-    pub fn recovery_scale(&self, _recovery_ticks: u8) -> f64 {
-        1.0
     }
 }
 
@@ -120,7 +111,7 @@ impl NavigationVelocity {
         }
         // One decision tick plus the braking distance v²/(2a). Allow for the
         // weaker lateral plant and recovery without pretending it is a wall.
-        let a = max_acc * profile.recovery_scale(p.contact_recovery_ticks);
+        let a = max_acc;
         let (sin, cos) = (libm::sin(p.facing_rad).abs(), libm::cos(p.facing_rad).abs());
         let axis_acc = |forward: f64, lateral: f64| {
             a * (forward + lateral * profile.lateral_acc.min(1.0)) / (forward + lateral)
@@ -410,14 +401,10 @@ impl SimulationEngine {
             let cap_scale =
                 (w_fwd + w_lat * profile.lateral_cap + w_back * profile.backward_cap) / w_sum;
             let acc_scale = (w_fwd + w_lat * profile.lateral_acc + w_back * profile.backward_acc)
-                / w_sum
-                * profile.recovery_scale(p.contact_recovery_ticks);
+                / w_sum;
             (cap_spd * cap_scale, max_accel_m_s2 * acc_scale)
         } else {
-            (
-                cap_spd,
-                max_accel_m_s2 * profile.recovery_scale(p.contact_recovery_ticks),
-            )
+            (cap_spd, max_accel_m_s2)
         };
         // M28 第一性原理木地板运动学约束（遵循鞋底-木地板摩擦圆 μg 上限，无冰面滑行亦无超人瞬停）：
         // 1) 精确离散到达速度包络：直接以有效加速度 a_max 计算单步无过冲到达速度，
@@ -488,16 +475,14 @@ impl SimulationEngine {
         }
     }
 
-    /// 球员本拍的朝向角速度：基础角速度随横移敏捷属性缩放，平衡恢复期间下降
+    /// 球员本拍的朝向角速度：基础角速度随横移敏捷属性缩放。
     #[inline]
     pub(in crate::engine) fn turn_rate_for(
         t: &PhysicsTunables,
         snap: &CompiledPlayerSnapshot,
-        recovery_ticks: u8,
     ) -> f64 {
         let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
-        (t.locomotion_params[4] + 3.5 * agility)
-            * LocomotionProfile::from_tunables(t).recovery_scale(recovery_ticks)
+        t.locomotion_params[4] + 3.5 * agility
     }
 
     #[inline]
@@ -1765,11 +1750,11 @@ impl SimulationEngine {
                     6.4
                 };
                 let airborne = self.is_airborne_during_tick(r as usize);
-                let (rec_ticks, px, py) = {
+                let (_rec_ticks, px, py) = {
                     let p = &self.state.players[r as usize];
                     (p.contact_recovery_ticks, p.x_m, p.y_m)
                 };
-                let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap, rec_ticks);
+                let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap);
                 let profile =
                     LocomotionProfile::from_tunables(&self.tunables.physics).for_player(snap);
                 let navigation = if is_off && p_pos == inbounder_pos {
@@ -2231,7 +2216,7 @@ impl SimulationEngine {
                     reb_spd_scale = reb_spd_scale.max(0.98);
                 }
                 self.transient_target_xy[slot] = (tx, ty);
-                let (rec_ticks, box_xy, px, py) = {
+                let (box_xy, px, py) = {
                     let p = &self.state.players[r as usize];
                     let b = if box_target != ROSTER_IDX_NONE {
                         let o = &self.state.players[box_target as usize];
@@ -2239,9 +2224,9 @@ impl SimulationEngine {
                     } else {
                         None
                     };
-                    (p.contact_recovery_ticks, b, p.x_m, p.y_m)
+                    (b, p.x_m, p.y_m)
                 };
-                let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap, rec_ticks);
+                let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap);
                 let profile =
                     LocomotionProfile::from_tunables(&self.tunables.physics).for_player(snap);
                 let navigation = NavigationVelocity::for_player(
@@ -3112,31 +3097,13 @@ mod wave_b_tests {
             crate::engine::l3_cognition::harness::SpeedMode::DefSlide;
 
         let plans = eng.compute_kinematic_plans(
-            crate::engine::l1_physics::kinematics::KinematicPlanContext {
-                off_idx: 0,
-                def_idx: 1,
-                in_frontcourt: true,
-                owner_slot_opt: Some(0),
-                receiver_pos: None,
-                attack_dir: 1.0,
-                rim_xy: eng.geom.rim_xy(1.0),
-            },
+            crate::engine::l1_physics::kinematics::KinematicPlanContext { off_idx: 0 },
         );
-        let off_xy = [(4.0, -2.5); 5];
-        let off_active = [true; 5];
         let _ = eng.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
             off_idx: 0,
-            def_idx: 1,
-            in_frontcourt: true,
-            handler_is_driving: true,
             owner_slot_opt: Some(0),
-            receiver_pos: None,
             ball_xy: (4.0, -2.5),
-            attack_dir: 1.0,
             rim_xy: eng.geom.rim_xy(1.0),
-            is_man_to_man: true,
-            off_xy: &off_xy,
-            off_active: &off_active,
             plans: &plans.plans,
         });
 
@@ -3171,30 +3138,13 @@ mod wave_b_tests {
             crate::engine::l3_cognition::harness::SpeedMode::DefSlide;
 
         let plans2 = eng_drop.compute_kinematic_plans(
-            crate::engine::l1_physics::kinematics::KinematicPlanContext {
-                off_idx: 0,
-                def_idx: 1,
-                in_frontcourt: true,
-                owner_slot_opt: Some(0),
-                receiver_pos: None,
-                attack_dir: 1.0,
-                rim_xy: eng_drop.geom.rim_xy(1.0),
-            },
+            crate::engine::l1_physics::kinematics::KinematicPlanContext { off_idx: 0 },
         );
-        let off_xy2 = [(2.0, 0.0); 5];
         let _ = eng_drop.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
             off_idx: 0,
-            def_idx: 1,
-            in_frontcourt: true,
-            handler_is_driving: false,
             owner_slot_opt: Some(0),
-            receiver_pos: None,
             ball_xy: (2.0, 0.0),
-            attack_dir: 1.0,
             rim_xy: eng_drop.geom.rim_xy(1.0),
-            is_man_to_man: true,
-            off_xy: &off_xy2,
-            off_active: &off_active,
             plans: &plans2.plans,
         });
         assert_eq!(
@@ -3926,31 +3876,13 @@ mod wave_b_tests {
             eng.player_harnesses[5].motor.action_override = Some(PlayerActionState::DefSlide);
 
             let plans = eng.compute_kinematic_plans(
-                crate::engine::l1_physics::kinematics::KinematicPlanContext {
-                    off_idx: 0,
-                    def_idx: 1,
-                    in_frontcourt: true,
-                    owner_slot_opt: Some(0),
-                    receiver_pos: None,
-                    attack_dir: 1.0,
-                    rim_xy: eng.geom.rim_xy(1.0),
-                },
+                crate::engine::l1_physics::kinematics::KinematicPlanContext { off_idx: 0 },
             );
-            let off_xy = [(eng.state.players[off_r].x_m, eng.state.players[off_r].y_m); 5];
-            let off_active = [true; 5];
             let _ = eng.build_ccd_actors(crate::engine::l1_physics::kinematics::CcdBuildContext {
                 off_idx: 0,
-                def_idx: 1,
-                in_frontcourt: true,
-                handler_is_driving: true,
                 owner_slot_opt: Some(0),
-                receiver_pos: None,
                 ball_xy: (eng.state.players[off_r].x_m, eng.state.players[off_r].y_m),
-                attack_dir: 1.0,
                 rim_xy: eng.geom.rim_xy(1.0),
-                is_man_to_man: true,
-                off_xy: &off_xy,
-                off_active: &off_active,
                 plans: &plans.plans,
             });
             // Integrate positions 0.1s
