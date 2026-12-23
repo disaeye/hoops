@@ -483,7 +483,7 @@ impl SpeedMode {
         match self {
             Self::Idle | Self::HoldGround => 0.0,
             Self::Jog => 0.40,
-            Self::DefSlide => 0.70,
+            Self::DefSlide => 1.0,
             Self::Closeout => 0.86,
             Self::Sprint => 1.0,
         }

@@ -690,7 +690,7 @@ impl SimulationEngine {
                             }
                         }
                         IntentKind::PostUp => (
-                            SpeedMode::DefSlide,
+                            SpeedMode::Jog,
                             Some(PlayerActionState::PostBackdown),
                             false,
                             [rim_xy.0, rim_xy.1],
@@ -864,9 +864,11 @@ impl SimulationEngine {
                                 libm::hypot(rim_xy.0 - ball_xy[0], rim_xy.1 - ball_xy[1]);
                             let was_slide = self.state.players[usize::from(roster)].action_state
                                 == PlayerActionState::DefSlide;
-                            let use_sprint = if h.intent.kind == IntentKind::GuardBall {
-                                // 主防持球人：正对持球人且处于合理贴防半径内保持 DefSlide（维持 1v1 视觉追踪与横移对抗）；
-                                // 一旦被突破至身侧/身后（失去护筐身位优势）或距目标点/持球人拉开间隙，立即转髋冲刺回追/补防。
+                            let (use_sprint, open_hip_to_target) = if h.intent.kind == IntentKind::GuardBall {
+                                // 可达性驱动的 1v1 转髋控制律：
+                                // 比较「面向持球人时的 L1 各向异性可用极速」与「持球人当前向篮筐的推进速度」，
+                                // 面向持球人能守住拦截点时保持 DefSlide（维持视野与 LGP）；
+                                // 一旦倒车/滑步包络追不上持球人推进速度或已失身位，立即转髋朝目标点全速冲刺。
                                 let d_to_ball =
                                     libm::hypot(ball_xy[0] - my_xy[0], ball_xy[1] - my_xy[1]);
                                 let my_dist_rim =
@@ -874,24 +876,65 @@ impl SimulationEngine {
                                 let rim_margin = ball_dist_rim - my_dist_rim;
                                 let beaten_to_rim =
                                     rim_margin < (if was_slide { -0.10 } else { 0.05 });
+                                let def_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+                                let my_max_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                    &self.tunables,
+                                    def_snap,
+                                );
+                                let def_profile = crate::engine::l1_physics::physics::LocomotionProfile::from_tunables(
+                                    &self.tunables.physics,
+                                )
+                                .for_player(def_snap);
+                                let slide_cap_toward_tgt = if dist_to_tgt > 1.0e-4 && d_to_ball > 1.0e-4 {
+                                    let fbx = (ball_xy[0] - my_xy[0]) / d_to_ball;
+                                    let fby = (ball_xy[1] - my_xy[1]) / d_to_ball;
+                                    let tdx = (tx - my_xy[0]) / dist_to_tgt;
+                                    let tdy = (ty - my_xy[1]) / dist_to_tgt;
+                                    let c = (tdx * fbx + tdy * fby).clamp(-1.0, 1.0);
+                                    let w_fwd = c.max(0.0);
+                                    let w_back = (-c).max(0.0);
+                                    let w_lat = libm::sqrt((1.0 - c * c).max(0.0));
+                                    let w_sum = (w_fwd + w_lat + w_back).max(1.0e-9);
+                                    let cap_scale = (w_fwd
+                                        + w_lat * def_profile.lateral_cap
+                                        + w_back * def_profile.backward_cap)
+                                        / w_sum;
+                                    my_max_spd * cap_scale
+                                } else {
+                                    my_max_spd * def_profile.lateral_cap
+                                };
+                                let handler_advance_spd = if usize::from(h.intent.target_slot) < 10 {
+                                    let hb = &h.belief.actors[usize::from(h.intent.target_slot)];
+                                    let to_rim_len = ball_dist_rim.max(0.2);
+                                    let urx = (rim_xy.0 - ball_xy[0]) / to_rim_len;
+                                    let ury = (rim_xy.1 - ball_xy[1]) / to_rim_len;
+                                    (hb.vel_xy[0] * urx + hb.vel_xy[1] * ury).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                                // 倒车/滑步包络无法覆盖持球人推进速度（带小幅迟滞防抖）
+                                let outpaced_in_slide = dist_to_tgt > 0.35
+                                    && handler_advance_spd
+                                        > slide_cap_toward_tgt * (if was_slide { 0.92 } else { 0.82 });
                                 let tgt_thresh = if was_slide { 1.85 } else { 1.45 };
                                 let ball_thresh = if was_slide { 2.35 } else { 1.95 };
-                                let bc_chase = ball_dist_rim > self.geom.half_length_m
-                                    && (my_dist_rim > ball_dist_rim - 1.2 || dist_to_tgt > 2.2);
-                                beaten_to_rim
+                                let sprint = beaten_to_rim
+                                    || outpaced_in_slide
                                     || dist_to_tgt > tgt_thresh
                                     || d_to_ball > ball_thresh
-                                    || bc_chase
-                                    || self.state.team_states[team_idx].intentional_foul_mode
+                                    || self.state.team_states[team_idx].intentional_foul_mode;
+                                let open_hip = sprint && dist_to_tgt > 0.35;
+                                (sprint, open_hip)
                             } else {
                                 let my_dist_rim =
                                     libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
                                 let thresh = if was_slide { 2.60 } else { 2.20 };
                                 let bc_chase = ball_dist_rim > self.geom.half_length_m
                                     && (my_dist_rim > ball_dist_rim - 1.2 || dist_to_tgt > 2.2);
-                                (ball_dist_rim <= self.geom.half_length_m && dist_to_tgt > thresh)
+                                let sprint = (ball_dist_rim <= self.geom.half_length_m && dist_to_tgt > thresh)
                                     || bc_chase
-                                    || self.state.team_states[team_idx].intentional_foul_mode
+                                    || self.state.team_states[team_idx].intentional_foul_mode;
+                                (sprint, sprint && dist_to_tgt > 1.8)
                             };
                             let face_tgt = if h.intent.kind == IntentKind::DenyPass {
                                 let man_b = if h.intent.target_slot < 10 {
@@ -902,12 +945,12 @@ impl SimulationEngine {
                                 let lost_man = man_b.is_some_and(|mb| {
                                     mb.active && !mb.visible && mb.staleness_ticks >= 2
                                 });
-                                if !lost_man && use_sprint && dist_to_tgt > 2.2 {
+                                if !lost_man && open_hip_to_target {
                                     [tx, ty]
                                 } else {
                                     off_ball_def_face_target(my_xy, ball_xy, man_b)
                                 }
-                            } else if use_sprint && dist_to_tgt > 2.2 {
+                            } else if open_hip_to_target {
                                 [tx, ty]
                             } else {
                                 ball_xy

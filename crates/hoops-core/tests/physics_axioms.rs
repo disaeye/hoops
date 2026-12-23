@@ -1152,3 +1152,266 @@ fn axiom_full_5v5_quarter_zero_nan_zero_fallback_bounded_oob_and_deterministic()
         "player horizontal speed must stay physically bounded (max={vmax1:.2} m/s)"
     );
 }
+
+
+// ============================================================================
+// Group 6: Ground Locomotion Role-Blindness & Backcourt 1v1 Containment Axioms
+// ============================================================================
+
+fn equalize_slot_pair_attributes(eng: &mut SimulationEngine, slot_a: usize, slot_b: usize, val: u8) {
+    use hoops_core::config_ir::AttrIdx;
+    for slot in [slot_a, slot_b] {
+        let team_idx = slot / 5;
+        let r = usize::from(eng.state.team_states[team_idx].active_lineup_slots[slot % 5]);
+        let rank = r - team_idx * 15;
+        let snap = &mut eng.teams[team_idx].players[rank];
+        snap.attributes[AttrIdx::TopSpeed] = val;
+        snap.attributes[AttrIdx::Acceleration] = val;
+        snap.attributes[AttrIdx::LateralAgility] = val;
+        snap.attributes[AttrIdx::BallHandle] = val;
+        snap.attributes[AttrIdx::PerimeterDefense] = val;
+        snap.attributes[AttrIdx::HelpDefenseIq] = val;
+        let p = &mut eng.state.players[r];
+        p.burst_energy = 100.0;
+        p.contact_recovery_ticks = 0;
+    }
+}
+
+#[test]
+fn axiom_l1_ground_locomotion_is_role_blind_and_handler_dribble_bounded() {
+    // 1. Role-blind ground acceleration: equal-attribute off-ball defender, off-ball offensive
+    //    player, and driving ball-handler must share the same physical ground acceleration ceiling
+    //    (a dribbling handler must NOT receive a super-physical first-step burst above off-ball).
+    let measure_1tick_accel = |role: &str| -> f64 {
+        let mut eng = make_l1_test_engine(1101);
+        park_all_players_far(&mut eng);
+        equalize_slot_pair_attributes(&mut eng, 0, 5, 82);
+        let r0 = usize::from(eng.state.team_states[0].active_lineup_slots[0]);
+        let r5 = usize::from(eng.state.team_states[1].active_lineup_slots[0]);
+
+        let (test_slot, test_r) = match role {
+            "offball_def" => {
+                eng.state.possession_side = Some(CommandSide::Home);
+                eng.state.ball.owner_slot = Some(1);
+                let r1 = usize::from(eng.state.team_states[0].active_lineup_slots[1]);
+                eng.state.ball.position_m = [eng.state.players[r1].x_m, eng.state.players[r1].y_m, 1.0];
+                (5usize, r5)
+            }
+            "offball_off" => {
+                eng.state.possession_side = Some(CommandSide::Home);
+                eng.state.ball.owner_slot = Some(1);
+                let r1 = usize::from(eng.state.team_states[0].active_lineup_slots[1]);
+                eng.state.ball.position_m = [eng.state.players[r1].x_m, eng.state.players[r1].y_m, 1.0];
+                (0usize, r0)
+            }
+            "handler_drive" => {
+                eng.state.possession_side = Some(CommandSide::Home);
+                eng.state.ball.owner_slot = Some(0);
+                eng.state.ball.ball_state = hoops_core::enums::BallState::Dribble;
+                eng.state.ball.position_m = [-8.0, 0.0, 0.9];
+                eng.state.players[r0].action_state = PlayerActionState::Drive;
+                eng.state.players[r0].action_timer_ds = 6;
+                (0usize, r0)
+            }
+            _ => unreachable!(),
+        };
+
+        eng.state.players[test_r].x_m = -8.0;
+        eng.state.players[test_r].y_m = 0.0;
+        eng.state.players[test_r].vx_m_s = 0.0;
+        eng.state.players[test_r].vy_m_s = 0.0;
+        eng.state.players[test_r].facing_rad = 0.0; // facing +x
+
+        eng.player_harnesses[test_slot].motor.active = true;
+        eng.player_harnesses[test_slot].motor.target_xy = [8.0, 0.0];
+        eng.player_harnesses[test_slot].motor.facing_rad = 0.0;
+        eng.player_harnesses[test_slot].motor.speed_mode =
+            hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+        if role == "handler_drive" {
+            eng.player_harnesses[test_slot].motor.action_override = Some(PlayerActionState::Drive);
+        }
+
+        eng.step_l1_kinematics_only();
+        eng.state.players[test_r].vx_m_s
+    };
+
+    let dv_def = measure_1tick_accel("offball_def");
+    let dv_off = measure_1tick_accel("offball_off");
+    let dv_drive = measure_1tick_accel("handler_drive");
+
+    assert!(
+        (dv_def - dv_off).abs() < 1.0e-9,
+        "L1 ground acceleration must be role-blind: offball_def={dv_def:.6} vs offball_off={dv_off:.6}"
+    );
+    assert!(
+        dv_drive <= dv_def + 1.0e-9,
+        "dribbling handler must not accelerate faster than equal-attribute off-ball player: drive={dv_drive:.6} vs offball={dv_def:.6}"
+    );
+
+    // 2. Backcourt dribbling handler speed must still obey dribble-cadence cap (cannot bypass
+    //    dribble speed limit when action_state != Drive in backcourt).
+    let mut eng = make_l1_test_engine(1102);
+    park_all_players_far(&mut eng);
+    equalize_slot_pair_attributes(&mut eng, 0, 5, 82);
+    let r0 = usize::from(eng.state.team_states[0].active_lineup_slots[0]);
+    eng.state.possession_side = Some(CommandSide::Home);
+    eng.state.ball.owner_slot = Some(0);
+    eng.state.ball.ball_state = hoops_core::enums::BallState::Dribble;
+    eng.state.players[r0].x_m = -12.0;
+    eng.state.players[r0].y_m = 0.0;
+    eng.state.players[r0].facing_rad = 0.0;
+    eng.state.players[r0].action_state = PlayerActionState::Sprint; // non-Drive in backcourt
+    eng.state.ball.position_m = [-12.0, 0.0, 0.9];
+
+    let max_offball = eng.tunables.physics.max_offball_speed_min_max_m_s[0]
+        + (82.0 / 99.0)
+            * (eng.tunables.physics.max_offball_speed_min_max_m_s[1]
+                - eng.tunables.physics.max_offball_speed_min_max_m_s[0]);
+    let expected_dribble_cap = max_offball * (0.74 + 0.06 * (82.0 / 99.0));
+
+    for _ in 0..16 {
+        eng.player_harnesses[0].motor.active = true;
+        eng.player_harnesses[0].motor.target_xy = [10.0, 0.0];
+        eng.player_harnesses[0].motor.facing_rad = 0.0;
+        eng.player_harnesses[0].motor.speed_mode =
+            hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+        eng.player_harnesses[0].motor.action_override = Some(PlayerActionState::Sprint);
+        eng.step_l1_kinematics_only();
+    }
+    let final_v = eng.state.players[r0].vx_m_s;
+    assert!(
+        final_v <= expected_dribble_cap + 0.05,
+        "backcourt dribbling handler bypassed dribble speed cap: final_v={final_v:.3} > cap={expected_dribble_cap:.3}"
+    );
+}
+
+#[test]
+fn axiom_defslide_no_double_anisotropy_discount() {
+    // SpeedMode::DefSlide must not stack a 0.70 tempo discount on top of L1's anisotropy
+    // envelope (lateral_cap / backward_cap).
+    let run_slide = |start_xy: [f64; 2], target_xy: [f64; 2]| -> f64 {
+        let mut eng = make_l1_test_engine(1103);
+        park_all_players_far(&mut eng);
+        equalize_slot_pair_attributes(&mut eng, 0, 5, 82);
+        let r5 = usize::from(eng.state.team_states[1].active_lineup_slots[0]);
+        eng.state.possession_side = Some(CommandSide::Home);
+        eng.state.ball.owner_slot = Some(1);
+        let r1 = usize::from(eng.state.team_states[0].active_lineup_slots[1]);
+        eng.state.ball.position_m = [eng.state.players[r1].x_m, eng.state.players[r1].y_m, 1.0];
+
+        eng.state.players[r5].x_m = start_xy[0];
+        eng.state.players[r5].y_m = start_xy[1];
+        eng.state.players[r5].vx_m_s = 0.0;
+        eng.state.players[r5].vy_m_s = 0.0;
+        eng.state.players[r5].facing_rad = core::f64::consts::PI; // facing -x
+
+        let mut peak_v = 0.0_f64;
+        for _ in 0..16 {
+            eng.player_harnesses[5].motor.active = true;
+            eng.player_harnesses[5].motor.target_xy = target_xy;
+            eng.player_harnesses[5].motor.facing_rad = core::f64::consts::PI;
+            eng.player_harnesses[5].motor.speed_mode =
+                hoops_core::engine::l3_cognition::SpeedMode::DefSlide;
+            eng.player_harnesses[5].motor.action_override = Some(PlayerActionState::DefSlide);
+            eng.step_l1_kinematics_only();
+            let v = eng.state.players[r5]
+                .vx_m_s
+                .hypot(eng.state.players[r5].vy_m_s);
+            if v > peak_v {
+                peak_v = v;
+            }
+        }
+        peak_v
+    };
+
+    let eng_ref = make_l1_test_engine(1103);
+    let max_spd = eng_ref.tunables.physics.max_offball_speed_min_max_m_s[0]
+        + (82.0 / 99.0)
+            * (eng_ref.tunables.physics.max_offball_speed_min_max_m_s[1]
+                - eng_ref.tunables.physics.max_offball_speed_min_max_m_s[0]);
+    let lat_cap = eng_ref.tunables.physics.locomotion_params[0];
+    let back_cap = eng_ref.tunables.physics.locomotion_params[1];
+
+    let v_lat = run_slide([0.0, -5.8], [0.0, 6.0]); // pure lateral (+y while facing -x)
+    let v_back = run_slide([-5.0, 0.0], [10.0, 0.0]); // pure backpedal (+x while facing -x)
+
+    assert!(
+        v_lat >= max_spd * lat_cap * 0.90,
+        "DefSlide lateral speed double-discounted: v_lat={v_lat:.3} < 0.90 * {:.3}",
+        max_spd * lat_cap
+    );
+    assert!(
+        v_back >= max_spd * back_cap * 0.90,
+        "DefSlide backpedal speed double-discounted: v_back={v_back:.3} < 0.90 * {:.3}",
+        max_spd * back_cap
+    );
+}
+
+#[test]
+fn axiom_equal_attribute_backcourt_1v1_defender_contains_and_turns_hip() {
+    // Full-court press 1v1 with identical attributes (82 across the board):
+    // A dribbling handler starting at x=-10.5m pushing toward +x must NOT casually blow past
+    // an equal-attribute defender positioned 1.4m ahead at x=-9.1m facing the handler.
+    let mut eng = make_l1_test_engine(1104);
+    park_all_players_far(&mut eng);
+    equalize_slot_pair_attributes(&mut eng, 0, 5, 82);
+    // Park the other 8 players on the far opposite side/wing so this is a clean 1v1.
+    for pos in 1..5 {
+        let rh = usize::from(eng.state.team_states[0].active_lineup_slots[pos]);
+        let ra = usize::from(eng.state.team_states[1].active_lineup_slots[pos]);
+        eng.state.players[rh].x_m = 6.0 + pos as f64 * 1.2;
+        eng.state.players[rh].y_m = 5.5;
+        eng.state.players[ra].x_m = 6.5 + pos as f64 * 1.2;
+        eng.state.players[ra].y_m = 5.0;
+    }
+
+    let r0 = usize::from(eng.state.team_states[0].active_lineup_slots[0]);
+    let r5 = usize::from(eng.state.team_states[1].active_lineup_slots[0]);
+    eng.state.possession_side = Some(CommandSide::Home);
+    eng.state.ball.owner_slot = Some(0);
+    eng.state.ball.ball_state = hoops_core::enums::BallState::Dribble;
+    eng.state.ball.position_m = [-10.5, 0.0, 0.9];
+    eng.state.full_court_press[1] = true;
+
+    eng.state.players[r0].x_m = -10.5;
+    eng.state.players[r0].y_m = 0.0;
+    eng.state.players[r0].vx_m_s = 0.0;
+    eng.state.players[r0].vy_m_s = 0.0;
+    eng.state.players[r0].facing_rad = 0.0;
+
+    eng.state.players[r5].x_m = -9.1;
+    eng.state.players[r5].y_m = 0.0;
+    eng.state.players[r5].vx_m_s = 0.0;
+    eng.state.players[r5].vy_m_s = 0.0;
+    eng.state.players[r5].facing_rad = core::f64::consts::PI;
+
+    let mut sink = NullSimSink;
+    let mut min_rim_margin = f64::INFINITY;
+    let mut max_def_facing_cos = -1.0_f64;
+
+    for _ in 0..25 {
+        let _ = eng.step(&mut sink);
+        if eng.state.ball.owner_slot != Some(0) {
+            break;
+        }
+        let hx = eng.state.players[r0].x_m;
+        let dx = eng.state.players[r5].x_m;
+        let margin = dx - hx; // positive = defender stays between handler and +x rim
+        if margin < min_rim_margin {
+            min_rim_margin = margin;
+        }
+        let fcos = libm::cos(eng.state.players[r5].facing_rad);
+        if fcos > max_def_facing_cos {
+            max_def_facing_cos = fcos;
+        }
+    }
+
+    assert!(
+        min_rim_margin >= -0.35,
+        "equal-attribute defender was blown past in backcourt 1v1: min (def_x - handler_x) = {min_rim_margin:.3}m"
+    );
+    assert!(
+        max_def_facing_cos > -0.2,
+        "defender stayed locked in pure backpedal instead of opening hips to stay ahead: max cos(facing)={max_def_facing_cos:.3}"
+    );
+}

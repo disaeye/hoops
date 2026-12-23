@@ -949,47 +949,23 @@ impl SimulationEngine {
                 }
                 let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
                 let fatigue = player_fatigue(p, &self.tunables);
-                let is_drive = is_handler && p_action == PlayerActionState::Drive && p_timer > 0;
-                let is_handler_probe = is_handler
-                    && !is_drive
-                    && in_frontcourt
-                    && !eff_sprint_flag
-                    && !must_exit_paint[p_pos]
-                    && reentry.is_none();
+                let _ = (handler_is_driving, is_on_ball_def_slot, eff_sprint_flag);
                 let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
-                let ball_handle = f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
+                // 第一性原理 L1 地面速度上限：
+                // - 运球时（全场一致，不分前场/后场或动作标签）受拍球步频与控球几何约束；
+                // - 空手移动享有完整 max_spd * eff_speed_scale；
+                // - 横移/后撤减速完全交由 LocomotionProfile 各向异性包络单一承担。
                 let cap_spd = if use_skc_ground_prep {
                     cur_v
                 } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
-                } else if is_drive {
-                    // 运球冲刺受拍球步频与控球几何约束，显著低于空手冲刺（0.74–0.80× max_spd）
-                    player_max_drive_speed_mps(&self.tunables, snap)
-                } else if is_handler_probe {
-                    max_spd * eff_speed_scale.min(0.56)
+                } else if is_handler {
+                    player_max_drive_speed_mps(&self.tunables, snap) * eff_speed_scale
                 } else {
-                    // 空手防守回追享有完整 max_spd * eff_speed_scale，滑步横移/后撤由各向异性包络自然约束，不叠加 0.88 二次折损
                     max_spd * eff_speed_scale
                 };
-                let def_agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
-                let drive_first_step_burst = is_drive
-                    && p.burst_energy > 10.0
-                    && (cur_v < max_spd * 0.78
-                        || self.state.play_screen_contact_ds[off_idx] > 0
-                        || self.state.screen_ready_ticks[off_idx] > 0);
-                let max_acc = if drive_first_step_burst {
-                    (5.8 + acceleration * 2.0 + ball_handle * 1.0) * (1.0 - 0.18 * fatigue)
-                } else if is_drive {
-                    (5.0 + acceleration * 1.8 + ball_handle * 0.6) * (1.0 - 0.18 * fatigue)
-                } else if is_handler_probe {
-                    3.8 + acceleration * 1.4
-                } else if is_on_ball_def_slot && handler_is_driving {
-                    (4.6 + acceleration * 1.8 + def_agility * 0.8) * (1.0 - 0.18 * fatigue)
-                } else if is_on_ball_def_slot || eff_sprint_flag {
-                    4.8 + acceleration * 1.8
-                } else {
-                    3.8 + acceleration * 1.6
-                };
+                // 角色无关的统一地面推进加速度：仅由加速度属性与疲劳决定，彻底消除攻防角色特判
+                let max_acc = (4.8 + acceleration * 2.0) * (1.0 - 0.18 * fatigue);
                 let mut profile = locomotion.for_player(snap);
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;
                 profile.lateral_acc *= 1.0 - 0.22 * fatigue;
@@ -1215,6 +1191,81 @@ impl SimulationEngine {
             off_caps,
             off_holding_screen,
             off_navigation,
+        }
+    }
+}
+
+impl SimulationEngine {
+
+    /// Zero-AI single-tick L1 kinematics + swept CCD step consuming existing `player_harnesses[slot].motor`.
+    /// Intended for isolated ground-locomotion physics axiom tests without invoking L3/L4 cognition.
+    pub fn step_l1_kinematics_only(&mut self) {
+        let off_idx = self
+            .state
+            .possession_side
+            .map(|s| if s == CommandSide::Home { 0usize } else { 1usize })
+            .unwrap_or(0);
+        let def_idx = 1 - off_idx;
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let rim_xy = self.geom.rim_xy(attack_dir);
+        let owner_slot_opt = self.state.ball.owner_slot;
+        let ball_xy = (self.state.ball.position_m[0], self.state.ball.position_m[1]);
+        let in_frontcourt = self.state.ball_in_frontcourt;
+        let handler_is_driving = owner_slot_opt
+            .and_then(|s| {
+                let r = self.state.team_states[usize::from(s) / 5].active_lineup_slots
+                    [usize::from(s) % 5];
+                (r != ROSTER_IDX_NONE).then(|| &self.state.players[usize::from(r)])
+            })
+            .is_some_and(|p| p.action_state == PlayerActionState::Drive && p.action_timer_ds > 0);
+        let mut off_xy = [(0.0_f64, 0.0_f64); 5];
+        let mut off_active = [false; 5];
+        for pos in 0..5 {
+            let r = self.state.team_states[off_idx].active_lineup_slots[pos];
+            if r != ROSTER_IDX_NONE {
+                let p = &self.state.players[usize::from(r)];
+                off_xy[pos] = (p.x_m, p.y_m);
+                off_active[pos] = true;
+            }
+        }
+        let is_screen_or_dho = [false; 5];
+        let plans = self.compute_kinematic_plans(KinematicPlanContext {
+            off_idx,
+            def_idx,
+            in_frontcourt,
+            owner_slot_opt,
+            receiver_pos: None,
+            attack_dir,
+            rim_xy,
+        });
+        let mut batch = self.build_ccd_actors(CcdBuildContext {
+            off_idx,
+            def_idx,
+            in_frontcourt,
+            handler_is_driving,
+            owner_slot_opt,
+            receiver_pos: None,
+            ball_xy,
+            attack_dir,
+            rim_xy,
+            is_man_to_man: true,
+            off_xy: &off_xy,
+            off_active: &off_active,
+            plans: &plans.plans,
+            immediate_lane_exit: &plans.immediate_lane_exit,
+            must_exit_paint: &plans.must_exit_paint,
+            is_screen_or_dho: &is_screen_or_dho,
+        });
+        let _ = self.run_ccd_on_actors(&mut batch.actors[..batch.actor_count]);
+        for a in &batch.actors[..batch.actor_count] {
+            let r = self.state.team_states[a.slot / 5].active_lineup_slots[a.slot % 5];
+            if r != ROSTER_IDX_NONE {
+                let p = &mut self.state.players[usize::from(r)];
+                p.x_m = a.x;
+                p.y_m = a.y;
+                p.vx_m_s = a.vx;
+                p.vy_m_s = a.vy;
+            }
         }
     }
 }

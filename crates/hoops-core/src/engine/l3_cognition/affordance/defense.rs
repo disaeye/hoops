@@ -2336,18 +2336,32 @@ impl SimulationEngine {
         let near_sideline = libm::fabs(ctx.handler_xy[1]) > half_w - 3.2
             && ctx.handler_xy[0] * ctx.attack_dir < -0.8;
 
-        // 1. 主防持球人：贴身逼抢并略微封堵中路、诱导持球人走向边线陷阱
+        // 1. 主防持球人：基于观测速度的前瞻拦截几何（兼顾贴身延误与封中路迫边，避免高速推进下零前瞻被一步过）
         if ctx.is_on_ball {
-            let side_push = if ctx.handler_xy[1] > 1.0e-6 {
+            let hb = &belief.actors[ctx.handler_slot];
+            let h_spd = libm::hypot(hb.vel_xy[0], hb.vel_xy[1]);
+            let def_snap = &self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15];
+            let def_read = (0.5 * f64::from(def_snap.attributes[AttrIdx::PerimeterDefense])
+                + 0.5 * f64::from(def_snap.attributes[AttrIdx::HelpDefenseIq]))
+                / 99.0;
+            let t_lead = if !hb.dribble_gathered && h_spd > 0.8 {
+                0.16 + 0.12 * def_read.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let lead_x = ctx.handler_xy[0] + hb.vel_xy[0] * t_lead;
+            let lead_y = ctx.handler_xy[1] + hb.vel_xy[1] * t_lead;
+            let press_gap = (0.85 + 0.14 * h_spd).clamp(0.85, 1.85);
+            let side_push = if lead_y > 1.0e-6 {
                 -0.38
-            } else if ctx.handler_xy[1] < -1.0e-6 {
+            } else if lead_y < -1.0e-6 {
                 0.38
             } else {
                 -0.38 * ctx.attack_dir
             };
             let (gx, gy) = ctx.nav_bounds.clamp(
-                ctx.handler_xy[0] + ctx.attack_dir * 0.85,
-                ctx.handler_xy[1] + side_push,
+                lead_x + ctx.attack_dir * press_gap,
+                lead_y + side_push,
             );
             out.push(Affordance {
                 kind: IntentKind::GuardBall,
