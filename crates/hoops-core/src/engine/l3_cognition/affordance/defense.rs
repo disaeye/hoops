@@ -2,7 +2,8 @@
 
 use super::shared::{
     compute_paint_tap_out_xy, eval_belief_shot_epv, is_shooting_action_cue,
-    kinematic_arrival_time_s, DefenseCtx, BASE_POSS_EPV, HALFCOURT_BASE_EPV,
+    kinematic_arrival_time_s, sample_reachable_velocity_disk, DefenseCtx, BASE_POSS_EPV,
+    HALFCOURT_BASE_EPV,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l3_cognition::advantage::{AdvantageState, CourtSituation};
@@ -1094,7 +1095,7 @@ impl SimulationEngine {
             spacing_value: 0.0,
             coach_alignment: 0.0,
             risk_cost: eq.risk_cost,
-            commit_ticks: 6,
+            commit_ticks: 4,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::PASS_IN_FLIGHT
@@ -1735,8 +1736,8 @@ impl SimulationEngine {
         let or_ux = off_to_rim_x / off_to_rim_len;
         let or_uy = off_to_rim_y / off_to_rim_len;
 
-        // 连续失分函数 L_def(x)
-        let eval_loss = |pt: [f64; 2]| -> f64 {
+        // 静态连续失分场 L_static(p) = RimRisk(p) + ManShotEV(p) + Paint3SecBarrier(p)
+        let eval_static_loss = |pt: [f64; 2]| -> f64 {
             // (a) 护筐到达时间损失
             let d_help = libm::hypot(pt[0] - help_anchor_xy[0], pt[1] - help_anchor_xy[1]);
             let t_help = d_help / my_max_spd;
@@ -1774,15 +1775,11 @@ impl SimulationEngine {
                 0.0
             };
 
-            // (d) 真实动力学到达时间代价（包含当前速度惯性与逆向制动）
-            let dt_move =
-                kinematic_arrival_time_s(ctx.my_xy, my_vel, pt, my_max_spd, my_max_acc);
-            let kin_cost = 0.14 * dt_move;
-
-            rim_loss + man_loss + paint_barrier + kin_cost
+            rim_loss + man_loss + paint_barrier
         };
 
-        // 6. 0-alloc 18 点几何采样（乘以 ctx.attack_dir 保证等值平局下也严格 180° 主客对称）
+        // 6. 统一滚动时域可达集控制（Receding-Horizon Bellman MPC，0-alloc、严格 180° 主客对称）：
+        // 预评估 12 个终端防守均衡锚点（仅用于 Bellman Value-to-Go，不直接作为跨场瞬移目标输出）
         let lerp_clamp = |a: [f64; 2], b: [f64; 2], t: f64| -> [f64; 2] {
             let (x, y) = ctx
                 .nav_bounds
@@ -1806,14 +1803,7 @@ impl SimulationEngine {
             let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], -ad * paint_edge_y);
             [x, y]
         };
-        let clamp_pt = |x: f64, y: f64| -> [f64; 2] {
-            let (cx, cy) = ctx.nav_bounds.clamp(x, y);
-            [cx, cy]
-        };
-        let inertia_pt = clamp_pt(ctx.my_xy[0] + my_vel[0] * 0.25, ctx.my_xy[1] + my_vel[1] * 0.25);
-        let samples: [[f64; 2]; 18] = [
-            ctx.my_xy,
-            inertia_pt,
+        let terminal_anchors: [[f64; 2]; 12] = [
             lerp_clamp(off_lead_xy, help_anchor_xy, 0.08),
             lerp_clamp(off_lead_xy, help_anchor_xy, 0.22),
             lerp_clamp(off_lead_xy, help_anchor_xy, 0.38),
@@ -1826,40 +1816,75 @@ impl SimulationEngine {
             tri_clamp(0.20, 0.65, 0.15),
             tap_out_pos,
             tap_out_neg,
-            clamp_pt(ctx.my_xy[0] + ad * 0.70, ctx.my_xy[1]),
-            clamp_pt(ctx.my_xy[0] - ad * 0.70, ctx.my_xy[1]),
-            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] + ad * 0.70),
-            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] - ad * 0.70),
         ];
-
-        let mut best_xy = samples[0];
-        let mut best_loss = eval_loss(best_xy);
-        for &pt in &samples[1..] {
-            let loss = eval_loss(pt);
-            if loss + 1.0e-9 < best_loss {
-                best_loss = loss;
-                best_xy = pt;
-            }
-        }
-        // 1 步局部对称细化（±0.35m，按 attack_dir 定向保持严格 180° 对称）
-        let refine: [[f64; 2]; 4] = [
-            clamp_pt(best_xy[0] + ad * 0.35, best_xy[1]),
-            clamp_pt(best_xy[0] - ad * 0.35, best_xy[1]),
-            clamp_pt(best_xy[0], best_xy[1] + ad * 0.35),
-            clamp_pt(best_xy[0], best_xy[1] - ad * 0.35),
-        ];
-        for &pt in &refine {
-            let loss = eval_loss(pt);
-            if loss + 1.0e-9 < best_loss {
-                best_loss = loss;
-                best_xy = pt;
-            }
+        let mut terminal_loss = [0.0_f64; 12];
+        for g in 0..12 {
+            terminal_loss[g] = eval_static_loss(terminal_anchors[g]);
         }
 
-        // 7. 语义标签映射（仅用于诊断与姿态区分，底层坐标完全连续、零跳变）
-        let d_best_help = libm::hypot(best_xy[0] - help_anchor_xy[0], best_xy[1] - help_anchor_xy[1]);
-        let d_best_man = libm::hypot(best_xy[0] - off_lead_xy[0], best_xy[1] - off_lead_xy[1]);
-        let d_best_rim = libm::hypot(best_xy[0] - ctx.rim_xy.0, best_xy[1] - ctx.rim_xy.1);
+        // 在身体坐标系 0.45s 物理可达速度盘 R(x, v, tau) 上求解 Bellman 一步失分最小化
+        const DEF_MPC_TAU_S: f64 = 0.45;
+        let reachable = sample_reachable_velocity_disk(
+            ctx.my_xy,
+            my_vel,
+            my_max_spd,
+            my_max_acc,
+            DEF_MPC_TAU_S,
+            ctx.nav_bounds,
+            ctx.attack_dir,
+        );
+        let dv_scale = (my_max_acc * DEF_MPC_TAU_S).max(1.0);
+        let mut best_idx = 0usize;
+        let mut best_goal_idx = 0usize;
+        let mut best_loss = f64::INFINITY;
+
+        for (idx, &(x_next, v_next)) in reachable.iter().enumerate() {
+            let l_now = eval_static_loss(x_next);
+            let mut l_go = f64::INFINITY;
+            let mut g_best = 0usize;
+            for g in 0..12 {
+                let dt_go = kinematic_arrival_time_s(
+                    x_next,
+                    v_next,
+                    terminal_anchors[g],
+                    my_max_spd,
+                    my_max_acc,
+                );
+                let u_go = terminal_loss[g] + 0.24 * dt_go;
+                if u_go + 1.0e-9 < l_go {
+                    l_go = u_go;
+                    g_best = g;
+                }
+            }
+            let dv = libm::hypot(v_next[0] - my_vel[0], v_next[1] - my_vel[1]);
+            let dv_norm = dv / dv_scale;
+            let effort_pen = dv_norm * dv_norm * 0.010;
+            let j_loss = 0.35 * l_now + 0.65 * l_go + effort_pen;
+            if j_loss + 1.0e-9 < best_loss {
+                best_loss = j_loss;
+                best_idx = idx;
+                best_goal_idx = g_best;
+            }
+        }
+
+        let (best_next, best_vel) = reachable[best_idx];
+        let best_spd = libm::hypot(best_vel[0], best_vel[1]);
+        // 牛顿制动距离前馈（L1 停车控制器的精确逆映射）：x_cmd = x_next + (|v*| / (2 * a_max)) * v*
+        let brake_lead_s = best_spd / (2.0 * my_max_acc);
+        let (cmd_x, cmd_y) = ctx.nav_bounds.clamp(
+            best_next[0] + best_vel[0] * brake_lead_s,
+            best_next[1] + best_vel[1] * brake_lead_s,
+        );
+        let best_xy = [cmd_x, cmd_y];
+        let best_goal_xy = terminal_anchors[best_goal_idx];
+
+        // 7. 语义标签映射（基于 Bellman 终端最优锚点区分 HelpRim vs DenyPass，底层坐标完全连续、零跨场跳变）
+        let d_best_help =
+            libm::hypot(best_goal_xy[0] - help_anchor_xy[0], best_goal_xy[1] - help_anchor_xy[1]);
+        let d_best_man =
+            libm::hypot(best_goal_xy[0] - off_lead_xy[0], best_goal_xy[1] - off_lead_xy[1]);
+        let d_best_rim =
+            libm::hypot(best_goal_xy[0] - ctx.rim_xy.0, best_goal_xy[1] - ctx.rim_xy.1);
         let prev_was_help = self.player_harnesses[ctx.slot].intent.kind == IntentKind::HelpRim;
         let is_rim_help = if prev_was_help {
             rim_threat_p > 0.22

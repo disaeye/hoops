@@ -162,6 +162,18 @@ impl SimulationEngine {
             self.decide_player_intent(slot, off_idx, def_idx);
         }
 
+        // 写入只读防守遥测标志（bit 3: LowMan / HelpRim 护筐协防激活，供 G3 I-07 审计使用）
+        for d_pos in 0..5 {
+            let d_slot = def_idx * 5 + d_pos;
+            let h = &self.player_harnesses[d_slot];
+            let is_lowman = defensive_shell::ShellRole::from_u8(h.prev_shell_role)
+                == Some(defensive_shell::ShellRole::LowMan);
+            let is_helping_rim = h.intent.kind == IntentKind::HelpRim;
+            if is_lowman || is_helping_rim {
+                self.transient_debug_flags[d_slot] |= 1 << 3;
+            }
+        }
+
         // Stage 4: 将全部 10 名球员唯一的 ActiveIntent 转译为单一 MotorCommand（供 L1 运动学消费）
         self.translate_all_intents_to_motor(off_idx, def_idx);
     }
@@ -170,8 +182,24 @@ impl SimulationEngine {
     pub(in crate::engine) fn reset_harnesses_for_new_possession(&mut self) {
         let poss_id = self.state.possession_id;
         let tick = self.state.sim_tick;
-        for h in &mut self.player_harnesses {
+        let nav_bounds = self.geom.inbounds_nav_bounds_xy(
+            crate::engine::l1_physics::feasibility::NAV_MARGIN_X_M,
+            crate::engine::l1_physics::feasibility::NAV_MARGIN_Y_M,
+        );
+        for slot in 0..10 {
+            let team_idx = slot / 5;
+            let roster = self.state.team_states[team_idx].active_lineup_slots[slot % 5];
+            let (cur_xy, cur_vel) = if roster != crate::enums::ROSTER_IDX_NONE {
+                let p = &self.state.players[usize::from(roster)];
+                ([p.x_m, p.y_m], [p.vx_m_s, p.vy_m_s])
+            } else {
+                ([0.0, 0.0], [0.0, 0.0])
+            };
+            let (tx, ty) = nav_bounds.clamp(cur_xy[0] + cur_vel[0] * 0.25, cur_xy[1] + cur_vel[1] * 0.25);
+            let h = &mut self.player_harnesses[slot];
             h.reset_for_new_possession(poss_id, tick);
+            // 物理连续性：新回合瞬态过渡保持当前位置+惯性外推，消除目标清零到 (0,0) 导致的单帧刹停与跨场跳变
+            h.intent.target_xy = [tx, ty];
         }
     }
 }
