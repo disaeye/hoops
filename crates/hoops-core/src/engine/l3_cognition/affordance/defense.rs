@@ -1782,7 +1782,7 @@ impl SimulationEngine {
             rim_loss + man_loss + paint_barrier + kin_cost
         };
 
-        // 6. 0-alloc 17 点几何采样（严格 180° 主客对称）
+        // 6. 0-alloc 18 点几何采样（乘以 ctx.attack_dir 保证等值平局下也严格 180° 主客对称）
         let lerp_clamp = |a: [f64; 2], b: [f64; 2], t: f64| -> [f64; 2] {
             let (x, y) = ctx
                 .nav_bounds
@@ -1796,13 +1796,14 @@ impl SimulationEngine {
             );
             [x, y]
         };
+        let ad = ctx.attack_dir;
         let paint_edge_y = (self.geom.paint_width_m * 0.5 + 0.45).min(ctx.nav_bounds.max_y);
         let tap_out_pos = {
-            let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], paint_edge_y);
+            let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], ad * paint_edge_y);
             [x, y]
         };
         let tap_out_neg = {
-            let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], -paint_edge_y);
+            let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], -ad * paint_edge_y);
             [x, y]
         };
         let clamp_pt = |x: f64, y: f64| -> [f64; 2] {
@@ -1825,10 +1826,10 @@ impl SimulationEngine {
             tri_clamp(0.20, 0.65, 0.15),
             tap_out_pos,
             tap_out_neg,
-            clamp_pt(ctx.my_xy[0] + 0.70, ctx.my_xy[1]),
-            clamp_pt(ctx.my_xy[0] - 0.70, ctx.my_xy[1]),
-            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] + 0.70),
-            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] - 0.70),
+            clamp_pt(ctx.my_xy[0] + ad * 0.70, ctx.my_xy[1]),
+            clamp_pt(ctx.my_xy[0] - ad * 0.70, ctx.my_xy[1]),
+            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] + ad * 0.70),
+            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] - ad * 0.70),
         ];
 
         let mut best_xy = samples[0];
@@ -1840,12 +1841,12 @@ impl SimulationEngine {
                 best_xy = pt;
             }
         }
-        // 1 步局部对称细化（±0.35m）
+        // 1 步局部对称细化（±0.35m，按 attack_dir 定向保持严格 180° 对称）
         let refine: [[f64; 2]; 4] = [
-            clamp_pt(best_xy[0] + 0.35, best_xy[1]),
-            clamp_pt(best_xy[0] - 0.35, best_xy[1]),
-            clamp_pt(best_xy[0], best_xy[1] + 0.35),
-            clamp_pt(best_xy[0], best_xy[1] - 0.35),
+            clamp_pt(best_xy[0] + ad * 0.35, best_xy[1]),
+            clamp_pt(best_xy[0] - ad * 0.35, best_xy[1]),
+            clamp_pt(best_xy[0], best_xy[1] + ad * 0.35),
+            clamp_pt(best_xy[0], best_xy[1] - ad * 0.35),
         ];
         for &pt in &refine {
             let loss = eval_loss(pt);

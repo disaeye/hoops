@@ -1310,29 +1310,55 @@ impl SimulationEngine {
                 && !another_screener
                 && eligible_screener
             {
-                let rub_sign = crate::tactics::choose_screen_rub_sign(
-                    (handler_xy[0], handler_xy[1]),
-                    (my_xy[0], my_xy[1]),
-                    self.geom.half_width_m,
-                );
-                let scr_geom = crate::tactics::compute_ball_screen_geometry(
-                    (handler_xy[0], handler_xy[1]),
-                    (my_xy[0], my_xy[1]),
-                    self.state.players[usize::from(roster)].facing_rad,
-                    (h_def_xy[0], h_def_xy[1]),
-                    rim_xy,
-                    rub_sign,
-                );
-                let (mut screen_x, mut screen_y) =
-                    nav_bounds.clamp(scr_geom.anchor_xy.0, scr_geom.anchor_xy.1);
-                let s_to_h = libm::hypot(screen_x - handler_xy[0], screen_y - handler_xy[1]);
-                if s_to_h < 1.32 && s_to_h > 0.05 {
-                    let scale = 1.32 / s_to_h;
-                    (screen_x, screen_y) = nav_bounds.clamp(
-                        handler_xy[0] + (screen_x - handler_xy[0]) * scale,
-                        handler_xy[1] + (screen_y - handler_xy[1]) * scale,
+                // 物理掩护锚点锁定：已在为同一持球人执行 SetScreen 且旧锚点仍处于有效刚体掩护区间 (1.15..=2.60m) 内时，
+                // 锁定静态双脚落位锚点，杜绝随防守人微移逐 tick 重算锚点引发“掩护人绕持球人转圈”。
+                let locked_anchor = if harness.intent.kind == IntentKind::SetScreen
+                    && harness.intent.target_slot == handler_slot as u8
+                {
+                    let prev_xy = harness.intent.target_xy;
+                    let prev_to_h = libm::hypot(prev_xy[0] - handler_xy[0], prev_xy[1] - handler_xy[1]);
+                    let in_bounds = prev_xy[0].is_finite()
+                        && prev_xy[1].is_finite()
+                        && prev_xy[0] >= nav_bounds.min_x
+                        && prev_xy[0] <= nav_bounds.max_x
+                        && prev_xy[1] >= nav_bounds.min_y
+                        && prev_xy[1] <= nav_bounds.max_y;
+                    if in_bounds && (1.15..=2.60).contains(&prev_to_h) {
+                        Some((prev_xy[0], prev_xy[1]))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (screen_x, screen_y) = if let Some(anchor) = locked_anchor {
+                    anchor
+                } else {
+                    let rub_sign = crate::tactics::choose_screen_rub_sign(
+                        (handler_xy[0], handler_xy[1]),
+                        (my_xy[0], my_xy[1]),
+                        self.geom.half_width_m,
                     );
-                }
+                    let scr_geom = crate::tactics::compute_ball_screen_geometry(
+                        (handler_xy[0], handler_xy[1]),
+                        (my_xy[0], my_xy[1]),
+                        self.state.players[usize::from(roster)].facing_rad,
+                        (h_def_xy[0], h_def_xy[1]),
+                        rim_xy,
+                        rub_sign,
+                    );
+                    let (mut sx, mut sy) =
+                        nav_bounds.clamp(scr_geom.anchor_xy.0, scr_geom.anchor_xy.1);
+                    let s_to_h = libm::hypot(sx - handler_xy[0], sy - handler_xy[1]);
+                    if s_to_h < 1.32 && s_to_h > 0.05 {
+                        let scale = 1.32 / s_to_h;
+                        (sx, sy) = nav_bounds.clamp(
+                            handler_xy[0] + (sx - handler_xy[0]) * scale,
+                            handler_xy[1] + (sy - handler_xy[1]) * scale,
+                        );
+                    }
+                    (sx, sy)
+                };
                 let pressure_factor = ((max_h_def_d - h_def_d) / 1.35).clamp(0.0, 1.0) as f32;
                 let call_ev = if observer_in_frontcourt && called_me_for_screen {
                     0.28_f32
@@ -1465,7 +1491,27 @@ impl SimulationEngine {
                         }
                     }
                 }
-                if let Some((sh_slot, scr_xy, obs_gain)) = best_offball_target {
+                if let Some((sh_slot, raw_scr_xy, obs_gain)) = best_offball_target {
+                    let scr_xy = if harness.intent.kind == IntentKind::SetScreen
+                        && harness.intent.target_slot == sh_slot
+                    {
+                        let prev_xy = harness.intent.target_xy;
+                        let sh_xy = belief.actors[usize::from(sh_slot)].pos_xy;
+                        let prev_to_sh = libm::hypot(prev_xy[0] - sh_xy[0], prev_xy[1] - sh_xy[1]);
+                        let in_bounds = prev_xy[0].is_finite()
+                            && prev_xy[1].is_finite()
+                            && prev_xy[0] >= nav_bounds.min_x
+                            && prev_xy[0] <= nav_bounds.max_x
+                            && prev_xy[1] >= nav_bounds.min_y
+                            && prev_xy[1] <= nav_bounds.max_y;
+                        if in_bounds && (0.95..=2.60).contains(&prev_to_sh) {
+                            prev_xy
+                        } else {
+                            raw_scr_xy
+                        }
+                    } else {
+                        raw_scr_xy
+                    };
                     let coach_obs = &self.coach_intents[off_idx];
                     let split_align = if matches!(
                         coach_obs.play_concept,
@@ -1927,23 +1973,23 @@ impl SimulationEngine {
         let inertia_pt = clamp_fc(my_xy[0] + my_vel[0] * 0.28, my_xy[1] + my_vel[1] * 0.28);
         let candidate_spots: [[f64; 2]; 25] = [
             inertia_pt,
-            clamp_fc(my_xy[0] + 1.15, my_xy[1]),
-            clamp_fc(my_xy[0] - 1.15, my_xy[1]),
-            clamp_fc(my_xy[0], my_xy[1] + 1.15),
-            clamp_fc(my_xy[0], my_xy[1] - 1.15),
-            clamp_fc(rim_xy.0 - attack_dir * corner_dx, corner_y),
-            clamp_fc(rim_xy.0 - attack_dir * corner_dx, -corner_y),
-            sample_arc(arc_r, 1.18),
-            sample_arc(arc_r, -1.18),
-            sample_arc(arc_r, 0.78),
-            sample_arc(arc_r, -0.78),
-            sample_arc(arc_r, 0.40),
-            sample_arc(arc_r, -0.40),
+            clamp_fc(my_xy[0] + attack_dir * 1.15, my_xy[1]),
+            clamp_fc(my_xy[0] - attack_dir * 1.15, my_xy[1]),
+            clamp_fc(my_xy[0], my_xy[1] + attack_dir * 1.15),
+            clamp_fc(my_xy[0], my_xy[1] - attack_dir * 1.15),
+            clamp_fc(rim_xy.0 - attack_dir * corner_dx, attack_dir * corner_y),
+            clamp_fc(rim_xy.0 - attack_dir * corner_dx, -attack_dir * corner_y),
+            sample_arc(arc_r, attack_dir * 1.18),
+            sample_arc(arc_r, -attack_dir * 1.18),
+            sample_arc(arc_r, attack_dir * 0.78),
+            sample_arc(arc_r, -attack_dir * 0.78),
+            sample_arc(arc_r, attack_dir * 0.40),
+            sample_arc(arc_r, -attack_dir * 0.40),
             sample_arc(arc_r, 0.0),
-            clamp_fc(rim_xy.0 - attack_dir * dunk_dx, dunk_y),
-            clamp_fc(rim_xy.0 - attack_dir * dunk_dx, -dunk_y),
-            clamp_fc(rim_xy.0 - attack_dir * elbow_dx, dunk_y),
-            clamp_fc(rim_xy.0 - attack_dir * elbow_dx, -dunk_y),
+            clamp_fc(rim_xy.0 - attack_dir * dunk_dx, attack_dir * dunk_y),
+            clamp_fc(rim_xy.0 - attack_dir * dunk_dx, -attack_dir * dunk_y),
+            clamp_fc(rim_xy.0 - attack_dir * elbow_dx, attack_dir * dunk_y),
+            clamp_fc(rim_xy.0 - attack_dir * elbow_dx, -attack_dir * dunk_y),
             sample_arc(arc_r * 0.96, same_side * 1.02),
             clamp_fc(my_xy[0] + aux * 2.2, my_xy[1] + auy * 2.2),
             clamp_fc(my_xy[0] + aux * 3.2, my_xy[1] + auy * 3.2),

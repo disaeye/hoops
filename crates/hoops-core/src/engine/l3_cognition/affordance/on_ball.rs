@@ -1,8 +1,9 @@
 //! L3 持球进攻可供性生成（Shoot / Drive / Pass / PostUp / CallScreen / Hold）。
 
 use super::shared::{
-    clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv, pass_lead_factor,
-    scan_pass_lane, scan_rim_corridor, situation_reset_value, OnBallCtx, BASE_OREB_RATE,
+    clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv, kinematic_arrival_time_s,
+    pass_lead_factor, scan_pass_lane, scan_rim_corridor, situation_reset_value, OnBallCtx,
+    BASE_OREB_RATE,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
@@ -327,10 +328,11 @@ impl SimulationEngine {
     }
 
     fn push_on_ball_drive(&self, ctx: &OnBallCtx, out: &mut AffordanceSet) {
-        // 2. Drive（单货币物理前向推演）：
-        //    先计算纯几何突破终点（含掩护 Use/Reject 绕行与防撞队友），
-        //    再把球手和场上防守人前推 dt_drive，直接用 L2 结算器评估到达点的终结期望得分
-        //    (含罚球 Bonus 规则收益 + 前场篮板续值)，并扣除真实运球失误风险 P(tov)。
+        // 2. Drive（第一性原理多射线运动学前向推演，0-alloc、严格 180° 对称）：
+        //    围绕“持球人→篮筐”轴向展开 5 条对称突破射线 [-0.62, -0.31, 0.0, +0.31, +0.62] rad，
+        //    对每条射线独立评估物理阻挡截断、真实动力学到达时间 kinematic_arrival_time_s、
+        //    L2 到达点终结期望得分（含 Bonus 罚球与前场篮板续值）与运球失误风险 P(tov)，
+        //    让借掩护绕行、拒绝掩护（Reject Screen）与动量延续突破从物理场自然涌现。
         if ctx.is_gathered || ctx.dist_rim <= 1.65 {
             return;
         }
@@ -364,132 +366,29 @@ impl SimulationEngine {
         let ux = to_rim_x / to_rim_len;
         let uy = to_rim_y / to_rim_len;
 
-        let rel_dx = ctx.corridor.nearest_def_xy[0] - ctx.my_xy[0];
-        let rel_dy = ctx.corridor.nearest_def_xy[1] - ctx.my_xy[1];
-        let along = rel_dx * ux + rel_dy * uy;
-        let lateral = libm::fabs(rel_dx * uy - rel_dy * ux);
-        let cross = rel_dx * uy - rel_dy * ux;
-
-        let def_v_lat = if ctx.corridor.nearest_def_slot != 0xFF {
-            let ds = &belief.actors[usize::from(ctx.corridor.nearest_def_slot)];
-            if ds.active {
-                ds.vel_xy[0] * (-uy) + ds.vel_xy[1] * ux
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        let def_lat_committed = !ctx.my_in_backcourt
-            && ctx.dist_rim >= 3.4
-            && along > 0.15
-            && ctx.corridor.nearest_def_d < 2.85
-            && libm::fabs(def_v_lat) > 1.35;
-        let side_sign = if def_lat_committed {
-            if def_v_lat > 0.0 {
-                -1.0
-            } else {
-                1.0
-            }
-        } else if cross >= 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
-
-        let drive_step = if ctx.my_in_backcourt || ctx.dist_rim > 11.0 {
-            (ctx.dist_rim * 0.45).clamp(3.0, 6.0)
-        } else {
-            (ctx.dist_rim * 0.78).clamp(2.2, 5.2)
-        };
-        let lateral_shift = if ctx.dist_rim < 3.8 {
-            0.35
-        } else if ctx.my_in_backcourt {
-            0.50
-        } else if def_lat_committed {
-            1.05
-        } else {
-            0.68
-        };
-
-        let (mut drive_tx, mut drive_ty) = if let Some(sxy) = ctx.nearby_screener_xy {
-            let scr_cross = (sxy[0] - ctx.my_xy[0]) * uy - (sxy[1] - ctx.my_xy[1]) * ux;
-            let scr_side = if scr_cross > 1.0e-6 {
-                1.0
-            } else if scr_cross < -1.0e-6 {
-                -1.0
-            } else {
-                1.0
-            };
-            let def_overplaying_screen = (cross * scr_side) > 0.35 && lateral > 0.35;
-            if def_overplaying_screen {
-                ctx.nav_bounds.clamp(
-                    ctx.my_xy[0] + ux * 3.4 - uy * scr_side * 1.15,
-                    ctx.my_xy[1] + uy * 3.4 + ux * scr_side * 1.15,
-                )
-            } else {
-                ctx.nav_bounds.clamp(
-                    sxy[0] + ux * 2.8 - uy * (-scr_side) * 0.95,
-                    sxy[1] + uy * 2.8 + ux * (-scr_side) * 0.95,
-                )
-            }
-        } else if ctx.dist_rim < 3.4 {
-            ctx.nav_bounds.clamp(
-                ctx.rim_xy.0 - ctx.attack_dir * 0.85,
-                (ctx.my_xy[1] * 0.35).clamp(-1.4, 1.4),
-            )
-        } else {
-            ctx.nav_bounds.clamp(
-                ctx.my_xy[0] + ux * drive_step - uy * side_sign * lateral_shift,
-                ctx.my_xy[1] + uy * drive_step + ux * side_sign * lateral_shift,
-            )
-        };
-
-        // 避开无球队友身位
-        for t_pos in 0..5 {
-            let t_slot = ctx.off_idx * 5 + t_pos;
-            if t_slot == ctx.slot || !belief.actors[t_slot].active {
-                continue;
-            }
-            let txy = belief.actors[t_slot].pos_xy;
-            let d_t = libm::hypot(drive_tx - txy[0], drive_ty - txy[1]);
-            if d_t < 2.2 && d_t > 0.05 {
-                let push = (2.2 - d_t) * 0.60;
-                (drive_tx, drive_ty) = ctx.nav_bounds.clamp(
-                    drive_tx + ((drive_tx - txy[0]) / d_t) * push,
-                    drive_ty + ((drive_ty - txy[1]) / d_t) * push,
-                );
-            }
-        }
-
-        // 统计突破前进走廊上的稳定阻挡防守人
-        let mut path_blockers = 0u8;
-        for d_pos in 0..5 {
-            let d_slot = ctx.def_idx * 5 + d_pos;
-            let ds = &belief.actors[d_slot];
-            if !ds.active {
-                continue;
-            }
-            let vx = ds.pos_xy[0] - ctx.my_xy[0];
-            let vy = ds.pos_xy[1] - ctx.my_xy[1];
-            let proj = vx * ux + vy * uy;
-            if proj > 0.25 && proj < drive_step + 0.8 {
-                let perp = libm::fabs(vx * uy - vy * ux);
-                let spd = libm::hypot(ds.vel_xy[0], ds.vel_xy[1]);
-                let hung_on_screen = ctx.nearby_screener_xy.is_some_and(|sxy| {
-                    libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]) < 1.65
-                });
-                if !hung_on_screen
-                    && perp < 1.35
-                    && !(proj < 2.4 && spd > 2.2 && ctx.closeout_blowby > 0.25)
-                {
-                    path_blockers += 1;
-                }
-            }
-        }
-
         // 后场推反击：仅在转换未落位或 8 秒规则紧迫时爆发快推，面对已落位防线让位于受控 Hold 推进
         if ctx.my_in_backcourt {
+            let rel_dx = ctx.corridor.nearest_def_xy[0] - ctx.my_xy[0];
+            let rel_dy = ctx.corridor.nearest_def_xy[1] - ctx.my_xy[1];
+            let along = rel_dx * ux + rel_dy * uy;
+            let lateral = libm::fabs(rel_dx * uy - rel_dy * ux);
+            let cross = rel_dx * uy - rel_dy * ux;
+            let side_sign = if along > 0.15 && lateral < 1.35 {
+                if cross > 1.0e-6 {
+                    1.0
+                } else if cross < -1.0e-6 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let bc_step = (ctx.dist_rim * 0.45).clamp(3.0, 6.0);
+            let (drive_tx, drive_ty) = ctx.nav_bounds.clamp(
+                ctx.my_xy[0] + ux * bc_step - uy * side_sign * 0.50,
+                ctx.my_xy[1] + uy * bc_step + ux * side_sign * 0.50,
+            );
             let transition_open = (1.0 - ctx.adv.def_set_index) * 0.22;
             let advance_v = clock_reset_value(ctx.sc_ds.saturating_sub(15)) + transition_open;
             out.push(Affordance {
@@ -509,92 +408,25 @@ impl SimulationEngine {
             return;
         }
 
-        // 物理时间可行性：到达突破终点所需时间
-        let actual_step = libm::hypot(drive_tx - ctx.my_xy[0], drive_ty - ctx.my_xy[1]);
         let drive_speed_mps =
             crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(&self.tunables, snap);
-        let dt_drive = (actual_step / drive_speed_mps).clamp(0.25, 0.85);
-        let sc_after_ds = ctx.sc_ds.saturating_sub((dt_drive * 10.0) as u16);
+        let my_max_acc = 6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+        let my_vel = belief.actors[ctx.slot].vel_xy;
+        let drive_step = if ctx.dist_rim > 11.0 {
+            (ctx.dist_rim * 0.45).clamp(3.0, 6.0)
+        } else if ctx.dist_rim < 3.4 {
+            (ctx.dist_rim - 0.85).clamp(1.2, 2.8)
+        } else {
+            (ctx.dist_rim * 0.78).clamp(2.2, 5.2)
+        };
 
-        // 若进攻时间不足以完成突破（<=0.2s），突破物理不可行
-        if ctx.sc_ds < (dt_drive * 10.0) as u16 + 2 {
-            return;
-        }
-
-        // 前推终点处的真实终结期望得分（直接调用 L2 结算器）
         let fatigue_penalty = crate::rotation::player_fatigue(p_self, &self.tunables);
         let rhythm_score =
             p_self.rhythm_score + self.state.team_states[ctx.off_idx].team_momentum * 0.25;
-        // 刚体物理阻挡约束：若突破走廊存在未失衡的正面阻挡者且无掩护，不能“瞬移穿人”到达篮下；
-        // 预测到达点被截断在阻挡者前 0.85m 处。
-        let mut proj_end_x = drive_tx;
-        let mut proj_end_y = drive_ty;
         let coach_drive = &self.coach_intents[ctx.off_idx];
-        let screen_active_for_drive = ctx.nearby_screener_xy.is_some()
-            || (coach_drive.tactical_branch.is_pnr_read_phase()
-                && coach_drive.tactical_branch != TacticalBranch::PnrShortRollEscape
-                && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 14);
-        if !screen_active_for_drive && ctx.closeout_blowby < 0.25 && path_blockers >= 1 {
-            let mut min_blk_proj = actual_step;
-            for d_pos in 0..5 {
-                let d_slot = ctx.def_idx * 5 + d_pos;
-                let ds = &belief.actors[d_slot];
-                if !ds.active {
-                    continue;
-                }
-                let vx = ds.pos_xy[0] - ctx.my_xy[0];
-                let vy = ds.pos_xy[1] - ctx.my_xy[1];
-                let proj = vx * ux + vy * uy;
-                let perp = libm::fabs(vx * uy - vy * ux);
-                if proj > 0.25 && proj < min_blk_proj && perp < 1.35 {
-                    min_blk_proj = proj;
-                }
-            }
-            let stop_dist = (min_blk_proj - 0.85).max(0.0);
-            let (sx, sy) = ctx
-                .nav_bounds
-                .clamp(ctx.my_xy[0] + ux * stop_dist, ctx.my_xy[1] + uy * stop_dist);
-            proj_end_x = sx;
-            proj_end_y = sy;
-        }
-        let finish_eval = eval_belief_shot_epv(
-            &self.geom,
-            &self.tunables,
-            &self.badges,
-            self.shot_kinematics.as_ref(),
-            belief,
-            &self.state.team_states[ctx.def_idx].active_lineup_slots,
-            &self.teams[ctx.def_idx].players,
-            ctx.def_idx,
-            snap,
-            [proj_end_x, proj_end_y],
-            [ux * drive_speed_mps * 0.55, uy * drive_speed_mps * 0.55],
-            libm::atan2(ctx.rim_xy.1 - drive_ty, ctx.rim_xy.0 - drive_tx),
-            ctx.attack_dir,
-            false,
-            false,
-            dt_drive,
-            fatigue_penalty,
-            rhythm_score,
-            0.0,
-            false,
-        );
-        let p_miss = (1.0
-            - finish_eval.p_clean_make
-            - finish_eval.p_and1
-            - finish_eval.p_foul_miss
-            - finish_eval.p_blk_tov)
-            .clamp(0.0, 1.0);
-        let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * 0.55;
-        // 速度/横移错位与掩护/扑防失衡带来的真实物理分离收益
-        let separation_ev = (mobility_mismatch * 0.45
-            + ctx.closeout_blowby * 0.16
-            + if ctx.nearby_screener_xy.is_some() {
-                0.14
-            } else {
-                0.0
-            })
-        .clamp(-0.18, 0.34);
+        let pnr_read_active = coach_drive.tactical_branch.is_pnr_read_phase()
+            && coach_drive.tactical_branch != TacticalBranch::PnrShortRollEscape
+            && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 14;
 
         // 犯规罚球 Bonus 规则价值（进入 Bonus 后突破造犯规直接获得两次罚球期望得分）
         let bonus_active = crate::rules::is_team_in_bonus(
@@ -610,16 +442,173 @@ impl SimulationEngine {
             0.0
         };
 
-        // 真实运球失误风险 P(tov)：受控球能力、走廊阻挡者与贴防包夹数决定
-        let p_tov = (0.045
-            + (1.0 - ctx.handle_attr) * 0.075
-            + f32::from(path_blockers) * 0.065
-            + f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.12)
-            .clamp(0.04, 0.48);
+        const DRIVE_RAY_ANGLES: [f64; 5] = [-0.62, -0.31, 0.0, 0.31, 0.62];
+        let mut best_ray: Option<([f64; 2], f32, bool)> = None;
 
-        let v_finish = (finish_eval.epv_pts + oreb_ev + separation_ev + bonus_ft_ev).max(0.0);
-        // 纯物理收益：突破不再白拿“折损重置保底分”，必须凭真实到达点的得分期望赢过传球与掩护
-        let drive_net_ev = (1.0 - p_tov) * v_finish;
+        for &theta in &DRIVE_RAY_ANGLES {
+            let c = libm::cos(theta);
+            let s = libm::sin(theta);
+            let rx = ux * c - uy * s;
+            let ry = ux * s + uy * c;
+            let (mut cand_tx, mut cand_ty) = ctx
+                .nav_bounds
+                .clamp(ctx.my_xy[0] + rx * drive_step, ctx.my_xy[1] + ry * drive_step);
+
+            // 柔和避开非掩护无球队友身位（掩护人本身允许贴肩擦过）
+            for t_pos in 0..5 {
+                let t_slot = ctx.off_idx * 5 + t_pos;
+                if t_slot == ctx.slot || !belief.actors[t_slot].active {
+                    continue;
+                }
+                let txy = belief.actors[t_slot].pos_xy;
+                let is_active_screener = ctx.nearby_screener_xy.is_some_and(|sxy| {
+                    libm::hypot(txy[0] - sxy[0], txy[1] - sxy[1]) < 0.75
+                });
+                if is_active_screener {
+                    continue;
+                }
+                let d_t = libm::hypot(cand_tx - txy[0], cand_ty - txy[1]);
+                if d_t < 1.85 && d_t > 0.05 {
+                    let push = (1.85 - d_t) * 0.50;
+                    (cand_tx, cand_ty) = ctx.nav_bounds.clamp(
+                        cand_tx + ((cand_tx - txy[0]) / d_t) * push,
+                        cand_ty + ((cand_ty - txy[1]) / d_t) * push,
+                    );
+                }
+            }
+
+            let eff_dx = cand_tx - ctx.my_xy[0];
+            let eff_dy = cand_ty - ctx.my_xy[1];
+            let actual_step = libm::hypot(eff_dx, eff_dy);
+            if actual_step < 0.75 {
+                continue;
+            }
+            let eff_ux = eff_dx / actual_step;
+            let eff_uy = eff_dy / actual_step;
+
+            // 真实动力学到达时间（含当前速度惯性与变向制动代价）
+            let dt_kin = kinematic_arrival_time_s(
+                ctx.my_xy,
+                my_vel,
+                [cand_tx, cand_ty],
+                drive_speed_mps,
+                my_max_acc,
+            );
+            let dt_drive = dt_kin.clamp(0.25, 1.15);
+            if ctx.sc_ds < (dt_drive * 10.0) as u16 + 2 {
+                continue;
+            }
+            let sc_after_ds = ctx.sc_ds.saturating_sub((dt_drive * 10.0) as u16);
+
+            // 检查该射线是否贴近己方掩护墙（自然涌现“借掩护擦肩”与“拒绝掩护反切”）
+            let ray_uses_screen = ctx.nearby_screener_xy.is_some_and(|sxy| {
+                let sx = sxy[0] - ctx.my_xy[0];
+                let sy = sxy[1] - ctx.my_xy[1];
+                let s_proj = sx * eff_ux + sy * eff_uy;
+                let s_perp = libm::fabs(sx * eff_uy - sy * eff_ux);
+                s_proj > 0.15 && s_proj < actual_step + 0.6 && s_perp < 1.85
+            });
+
+            // 沿该射线走廊扫描真实刚体阻挡者
+            let mut ray_blockers = 0u8;
+            let mut min_blk_proj = actual_step;
+            for d_pos in 0..5 {
+                let d_slot = ctx.def_idx * 5 + d_pos;
+                let ds = &belief.actors[d_slot];
+                if !ds.active {
+                    continue;
+                }
+                let vx = ds.pos_xy[0] - ctx.my_xy[0];
+                let vy = ds.pos_xy[1] - ctx.my_xy[1];
+                let proj = vx * eff_ux + vy * eff_uy;
+                if proj > 0.25 && proj < actual_step + 0.8 {
+                    let perp = libm::fabs(vx * eff_uy - vy * eff_ux);
+                    let spd = libm::hypot(ds.vel_xy[0], ds.vel_xy[1]);
+                    let hung_on_screen = ray_uses_screen
+                        && ctx.nearby_screener_xy.is_some_and(|sxy| {
+                            libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]) < 1.65
+                        });
+                    if !hung_on_screen
+                        && perp < 1.35
+                        && !(proj < 2.4 && spd > 2.2 && ctx.closeout_blowby > 0.25)
+                    {
+                        ray_blockers += 1;
+                        if proj < min_blk_proj {
+                            min_blk_proj = proj;
+                        }
+                    }
+                }
+            }
+
+            // 刚体物理阻挡约束：若射线走廊存在未挂掩护的正面阻挡者，预测到达点截断在阻挡者前 0.85m
+            let ray_screen_active = ray_uses_screen || pnr_read_active;
+            let (proj_end_x, proj_end_y) =
+                if !ray_screen_active && ctx.closeout_blowby < 0.25 && ray_blockers >= 1 {
+                    let stop_dist = (min_blk_proj - 0.85).max(0.0);
+                    ctx.nav_bounds.clamp(
+                        ctx.my_xy[0] + eff_ux * stop_dist,
+                        ctx.my_xy[1] + eff_uy * stop_dist,
+                    )
+                } else {
+                    (cand_tx, cand_ty)
+                };
+
+            let finish_eval = eval_belief_shot_epv(
+                &self.geom,
+                &self.tunables,
+                &self.badges,
+                self.shot_kinematics.as_ref(),
+                belief,
+                &self.state.team_states[ctx.def_idx].active_lineup_slots,
+                &self.teams[ctx.def_idx].players,
+                ctx.def_idx,
+                snap,
+                [proj_end_x, proj_end_y],
+                [
+                    eff_ux * drive_speed_mps * 0.55,
+                    eff_uy * drive_speed_mps * 0.55,
+                ],
+                libm::atan2(ctx.rim_xy.1 - cand_ty, ctx.rim_xy.0 - cand_tx),
+                ctx.attack_dir,
+                false,
+                false,
+                dt_drive,
+                fatigue_penalty,
+                rhythm_score,
+                0.0,
+                false,
+            );
+            let p_miss = (1.0
+                - finish_eval.p_clean_make
+                - finish_eval.p_and1
+                - finish_eval.p_foul_miss
+                - finish_eval.p_blk_tov)
+                .clamp(0.0, 1.0);
+            let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * 0.55;
+            let separation_ev = (mobility_mismatch * 0.45
+                + ctx.closeout_blowby * 0.16
+                + if ray_uses_screen { 0.14 } else { 0.0 })
+            .clamp(-0.18, 0.34);
+
+            let p_tov = (0.045
+                + (1.0 - ctx.handle_attr) * 0.075
+                + f32::from(ray_blockers) * 0.065
+                + f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.12)
+                .clamp(0.04, 0.48);
+
+            let v_finish = (finish_eval.epv_pts + oreb_ev + separation_ev + bonus_ft_ev).max(0.0);
+            // 动力学时间代价：同等到达价值下优先沿现有速度惯性切入，抑制逐 tick 左右折返变向
+            let kin_time_pen = ((dt_kin as f32) - 0.35).max(0.0) * 0.14;
+            let ray_net_ev = ((1.0 - p_tov) * v_finish - kin_time_pen).max(0.0);
+
+            if best_ray.is_none_or(|b| ray_net_ev > b.1) {
+                best_ray = Some(([cand_tx, cand_ty], ray_net_ev, ray_screen_active));
+            }
+        }
+
+        let Some((best_xy, drive_net_ev, screen_active_for_drive)) = best_ray else {
+            return;
+        };
 
         // M61/M66.1 进攻端挡拆 Read & React（纯 WorldBelief）：仅在真实双人夹击（PnrShortRollEscape 或非挂掩护双人贴防）时惩罚硬突
         let true_blitz_trap = coach_drive.tactical_branch == TacticalBranch::PnrShortRollEscape
@@ -637,7 +626,7 @@ impl SimulationEngine {
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
-            target_xy: [drive_tx, drive_ty],
+            target_xy: best_xy,
             expected_value: drive_net_ev,
             spacing_value: 0.0,
             coach_alignment: drive_branch_align,
@@ -1369,7 +1358,7 @@ impl SimulationEngine {
         {
             return;
         }
-        let mut best_screener: Option<(u8, [f64; 2], f32)> = None;
+        let mut best_screener: Option<(u8, f32)> = None;
         for t_pos in 0..5 {
             let t_slot = ctx.off_idx * 5 + t_pos;
             if t_slot == ctx.slot || !belief.actors[t_slot].active {
@@ -1402,12 +1391,12 @@ impl SimulationEngine {
                 let s_score =
                     t_str * 0.40 + ((t_h - 190.0) / 30.0).clamp(0.0, 0.45) + role_scr_bonus
                         - (td as f32 * 0.04);
-                if best_screener.is_none_or(|b| s_score > b.2) {
-                    best_screener = Some((t_slot as u8, s_pos, s_score));
+                if best_screener.is_none_or(|b| s_score > b.1) {
+                    best_screener = Some((t_slot as u8, s_score));
                 }
             }
         }
-        if let Some((s_slot, s_xy, s_score)) = best_screener {
+        if let Some((s_slot, s_score)) = best_screener {
             let intent_wait_s = if harness.intent.kind == IntentKind::CallScreen {
                 f32::from(harness.intent.elapsed_ticks) * 0.1
             } else {
@@ -1447,11 +1436,9 @@ impl SimulationEngine {
             out.push(Affordance {
                 kind: IntentKind::CallScreen,
                 target_slot: s_slot,
+                // 呼唤掩护时原地持球稳住锚点，杜绝迎向掩护人漂移导致掩护几何锚点漂移与互相绕圈
                 target_xy: {
-                    let (cx, cy) = ctx.nav_bounds.clamp(
-                        ctx.my_xy[0] * 0.8 + s_xy[0] * 0.2,
-                        ctx.my_xy[1] * 0.8 + s_xy[1] * 0.2,
-                    );
+                    let (cx, cy) = ctx.nav_bounds.clamp(ctx.my_xy[0], ctx.my_xy[1]);
                     [cx, cy]
                 },
                 expected_value: call_ev,
