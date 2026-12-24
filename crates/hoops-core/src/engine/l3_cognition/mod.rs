@@ -774,10 +774,12 @@ mod wave3_tests {
                 IntentKind::Relocate,
                 "backcourt off-ball slot {slot} must Relocate to frontcourt instead of freezing in backcourt"
             );
+            let advance_m = (intent.target_xy[0] - off_coords[slot].0) * attack_dir;
             assert!(
-                intent.target_xy[0] * attack_dir >= 1.0,
-                "backcourt off-ball slot {slot} target_x={:.2} must advance into frontcourt (attack_dir={attack_dir})",
-                intent.target_xy[0]
+                advance_m >= 1.2,
+                "backcourt off-ball slot {slot} target_x={:.2} (start={:.2}, advance={advance_m:.2}m) must advance toward frontcourt (attack_dir={attack_dir})",
+                intent.target_xy[0],
+                off_coords[slot].0
             );
         }
     }

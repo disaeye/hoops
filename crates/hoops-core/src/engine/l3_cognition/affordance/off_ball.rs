@@ -8,8 +8,9 @@
 
 use super::shared::{
     clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv, in_drive_corridor,
-    is_in_corner_trap, is_shooting_action_cue, kinematic_arrival_time_s, screener_quality,
-    BASE_OREB_RATE, BASE_POSS_EPV,
+    is_in_corner_trap, is_shooting_action_cue, kinematic_arrival_time_s,
+    sample_reachable_velocity_disk, screen_detour_m, screener_quality, BASE_OREB_RATE,
+    BASE_POSS_EPV,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
@@ -1632,13 +1633,13 @@ impl SimulationEngine {
         rim_xy: (f64, f64),
         my_xy: [f64; 2],
         nav_bounds: PlayableBounds,
-        dist_rim: f64,
-        _handler_slot: usize,
+        _dist_rim: f64,
+        handler_slot: usize,
         has_handler: bool,
         handler_xy: [f64; 2],
         handler_is_driving: bool,
-        nearest_mate_d: f64,
-        nearest_mate_xy: [f64; 2],
+        _nearest_mate_d: f64,
+        _nearest_mate_xy: [f64; 2],
         three_attr: f32,
         sc_ds: u16,
         base_v: f32,
@@ -1883,10 +1884,50 @@ impl SimulationEngine {
                         }
                     }
                 }
-                if min_lane_def_spot < 0.95 {
-                    -0.18_f32
-                } else if min_lane_def_spot >= 1.55 {
-                    0.10_f32
+                // 连续光滑传球视野梯度（随持球人/防守轴线移动自然牵引无球人 Drift / Lift，消除阶跃死区）
+                (((min_lane_def_spot - 1.15) / 0.85).clamp(-1.0, 1.0) as f32) * 0.16
+            } else {
+                0.0_f32
+            };
+
+            // 刚体掩护绕行几何收益：任意静止/设障队友截断最近防守人到 cand_xy 的扑防线段时，
+            // 防守人被迫绕行掩护墙，使 Curl（绕掩护切筐）与 Flare（绕掩护外弹）从刚体几何自然涌现
+            let screen_rub_epv = if !c_in_backcourt {
+                let mut nearest_def_xy: Option<[f64; 2]> = None;
+                let mut nearest_def_d = 99.0_f64;
+                for d_pos in 0..5 {
+                    let ds = &belief.actors[def_idx * 5 + d_pos];
+                    if !ds.active {
+                        continue;
+                    }
+                    let dd = libm::hypot(ds.pos_xy[0] - cand_xy[0], ds.pos_xy[1] - cand_xy[1]);
+                    if dd < nearest_def_d {
+                        nearest_def_d = dd;
+                        nearest_def_xy = Some(ds.pos_xy);
+                    }
+                }
+                if let Some(dxy) = nearest_def_xy {
+                    if nearest_def_d < 4.5 {
+                        let mut max_detour = 0.0_f64;
+                        for t_pos in 0..5 {
+                            let t_slot = off_idx * 5 + t_pos;
+                            if t_slot == slot || t_slot == handler_slot || !belief.actors[t_slot].active {
+                                continue;
+                            }
+                            let ts = &belief.actors[t_slot];
+                            let t_spd = libm::hypot(ts.vel_xy[0], ts.vel_xy[1]);
+                            let is_wall = ts.action_cue == PlayerActionState::SetScreen as u8 || t_spd < 0.85;
+                            if is_wall {
+                                let dt = screen_detour_m(dxy, cand_xy, ts.pos_xy, 0.95);
+                                if dt > max_detour {
+                                    max_detour = dt;
+                                }
+                            }
+                        }
+                        ((max_detour / 1.4).clamp(0.0, 1.0) as f32) * 0.28
+                    } else {
+                        0.0_f32
+                    }
                 } else {
                     0.0_f32
                 }
@@ -1895,7 +1936,7 @@ impl SimulationEngine {
             };
 
             (
-                shot_threat + pass_window + corner_relief + pass_lane_pen
+                shot_threat + pass_window + corner_relief + pass_lane_pen + screen_rub_epv
                     - crowd_pen
                     - claimed_pen
                     - path_cross_pen
@@ -1904,8 +1945,11 @@ impl SimulationEngine {
             )
         };
 
-        // 连续无球进攻 EPV 势能场 U_off(x, v) = eval_spot_epv(x) - lambda_t * dt_kin(x)
-        // 彻底移除无状态 4! 槽位洗牌、后场 lateral_rate 限宽与 HoldSpace 僵直锁死（0-alloc、180° 主客对称）。
+        // 统一滚动时域物理可达集控制（Receding-Horizon Bellman MPC，0-alloc、严格 180° 主客对称）：
+        // 动作空间 = 身体坐标系 0.45s 物理可达速度盘 R(x, v, tau)；
+        // 目标泛函 = J(x', v') = 0.35 * V_now(x') + 0.65 * max_g [V(g) - lambda_go * t_kin(x', v' -> g)] - effort_pen。
+        // 所有 Relocate / HoldSpace / 转换推进 / Drift / Lift / Curl / Flare 均由同一连续优化器涌现，
+        // 物理上彻底杜绝远距地标跨半场瞬移与前/后场硬编码分叉。
         let my_vel = belief.actors[slot].vel_xy;
         let my_max_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
             &self.tunables,
@@ -1925,19 +1969,7 @@ impl SimulationEngine {
             my_xy,
         );
         let need_separate = cur_min_mate < OFF_BALL_SEPARATE_NEED_M;
-        let in_bad_midrange = !my_in_backcourt
-            && dist_rim > 2.6
-            && !self.geom.is_three_pointer(my_xy[0], my_xy[1], attack_dir)
-            && three_attr >= 0.66;
 
-        let away_dx = my_xy[0] - nearest_mate_xy[0];
-        let away_dy = my_xy[1] - nearest_mate_xy[1];
-        let away_len = libm::hypot(away_dx, away_dy).max(0.05);
-        let (aux, auy) = if nearest_mate_d < 90.0 {
-            (away_dx / away_len, away_dy / away_len)
-        } else {
-            (0.0, if my_xy[1] > 1.0e-6 { 1.0 } else if my_xy[1] < -1.0e-6 { -1.0 } else { attack_dir })
-        };
         let clamp_fc = |x: f64, y: f64| -> [f64; 2] {
             let (cx, cy) = nav_bounds.clamp(x, y);
             let x_fc = if attack_dir > 0.0 {
@@ -1962,21 +1994,9 @@ impl SimulationEngine {
         let dunk_dx = (self.geom.restricted_area_radius_m + 0.35).max(1.55);
         let dunk_y = (self.geom.paint_width_m * 0.5 + 0.25).min(nav_bounds.max_y - 0.5);
         let elbow_dx = (self.geom.paint_length_m - self.geom.rim_offset_m + 0.35).max(3.8);
-        let same_side = if my_xy[1] > 1.0e-6 {
-            1.0
-        } else if my_xy[1] < -1.0e-6 {
-            -1.0
-        } else {
-            attack_dir
-        };
 
-        let inertia_pt = clamp_fc(my_xy[0] + my_vel[0] * 0.28, my_xy[1] + my_vel[1] * 0.28);
-        let candidate_spots: [[f64; 2]; 25] = [
-            inertia_pt,
-            clamp_fc(my_xy[0] + attack_dir * 1.15, my_xy[1]),
-            clamp_fc(my_xy[0] - attack_dir * 1.15, my_xy[1]),
-            clamp_fc(my_xy[0], my_xy[1] + attack_dir * 1.15),
-            clamp_fc(my_xy[0], my_xy[1] - attack_dir * 1.15),
+        // 1. 预评估 14 个前场终端价值锚点（仅用于计算 Bellman Value-to-Go，不直接作为瞬移目标输出）
+        let terminal_regions: [[f64; 2]; 14] = [
             clamp_fc(rim_xy.0 - attack_dir * corner_dx, attack_dir * corner_y),
             clamp_fc(rim_xy.0 - attack_dir * corner_dx, -attack_dir * corner_y),
             sample_arc(arc_r, attack_dir * 1.18),
@@ -1990,98 +2010,80 @@ impl SimulationEngine {
             clamp_fc(rim_xy.0 - attack_dir * dunk_dx, -attack_dir * dunk_y),
             clamp_fc(rim_xy.0 - attack_dir * elbow_dx, attack_dir * dunk_y),
             clamp_fc(rim_xy.0 - attack_dir * elbow_dx, -attack_dir * dunk_y),
-            sample_arc(arc_r * 0.96, same_side * 1.02),
-            clamp_fc(my_xy[0] + aux * 2.2, my_xy[1] + auy * 2.2),
-            clamp_fc(my_xy[0] + aux * 3.2, my_xy[1] + auy * 3.2),
-            clamp_fc(my_xy[0] - auy * 2.4, my_xy[1] + aux * 2.4),
-            clamp_fc(my_xy[0] + auy * 2.4, my_xy[1] - aux * 2.4),
-            clamp_fc(my_xy[0] - h_uy * 2.6, my_xy[1] + h_ux * 2.6),
-            clamp_fc(my_xy[0] + h_uy * 2.6, my_xy[1] - h_ux * 2.6),
+            clamp_fc(rim_xy.0 - attack_dir * 1.45, 0.0),
         ];
-
-        // 真实动力学时间代价权重（后场转换期轻权重鼓励沿速度方向顺势拉开宽翼/底角，前场半场阵地计入完整变向与制动代价）
-        let lambda_t = if my_in_backcourt {
-            0.12_f32
-        } else {
-            0.24_f32
-        };
-        let eval_u_off = |pt: [f64; 2], check_claim: bool| -> f32 {
-            let (val, _) = eval_spot_epv(pt, check_claim);
-            let dt_move =
-                kinematic_arrival_time_s(my_xy, my_vel, pt, my_max_spd, my_max_acc) as f32;
-            val - lambda_t * dt_move
-        };
-
-        let cur_u = eval_u_off(my_xy, false);
-        let mut best_spot = candidate_spots[0];
-        let mut best_u = f32::NEG_INFINITY;
-        // 前场时将当前站位纳入同一连续竞争（零硬冻结阈值，只有新落位真实净增益 > 移动动力学代价才漂移）
-        if !my_in_backcourt {
-            best_spot = my_xy;
-            best_u = cur_u;
-        }
-        for &c_xy in &candidate_spots {
-            let u = eval_u_off(c_xy, true);
-            if u > best_u + 1.0e-6 {
-                best_u = u;
-                best_spot = c_xy;
-            }
-        }
-        // 1 步局部对称细化（±0.45m），消除离散采样点间的阶跃跳动
-        let refine: [[f64; 2]; 4] = [
-            clamp_fc(best_spot[0] + 0.45, best_spot[1]),
-            clamp_fc(best_spot[0] - 0.45, best_spot[1]),
-            clamp_fc(best_spot[0], best_spot[1] + 0.45),
-            clamp_fc(best_spot[0], best_spot[1] - 0.45),
-        ];
-        for &r_xy in &refine {
-            let u = eval_u_off(r_xy, true);
-            if u > best_u + 1.0e-6 {
-                best_u = u;
-                best_spot = r_xy;
-            }
+        let mut terminal_vals = [0.0_f32; 14];
+        for i in 0..14 {
+            terminal_vals[i] = eval_spot_epv(terminal_regions[i], true).0;
         }
 
-        // 连续排斥微调，确保远离任意 < 3.4m 队友
-        let mut rep_x = 0.0_f64;
-        let mut rep_y = 0.0_f64;
-        for t_pos in 0..5 {
-            let t_slot = off_idx * 5 + t_pos;
-            if t_slot == slot || !belief.actors[t_slot].active {
-                continue;
+        // 2. 在身体坐标系 0.45s 物理可达速度盘 R(x, v, tau) 上求解 Bellman 一步最优控制
+        const MPC_TAU_S: f64 = 0.45;
+        let reachable = sample_reachable_velocity_disk(
+            my_xy,
+            my_vel,
+            my_max_spd,
+            my_max_acc,
+            MPC_TAU_S,
+            nav_bounds,
+            attack_dir,
+        );
+        let dv_scale = (my_max_acc * MPC_TAU_S).max(1.0);
+        let mut best_idx = 0usize;
+        let mut best_j = f32::NEG_INFINITY;
+        let mut stop_j = 0.0_f32;
+
+        for (idx, &(x_next, v_next)) in reachable.iter().enumerate() {
+            let (v_now, _) = eval_spot_epv(x_next, false);
+            let mut v_go = f32::NEG_INFINITY;
+            for g in 0..14 {
+                let dt_go = kinematic_arrival_time_s(
+                    x_next,
+                    v_next,
+                    terminal_regions[g],
+                    my_max_spd,
+                    my_max_acc,
+                ) as f32;
+                let u_go = terminal_vals[g] - 0.22 * dt_go;
+                if u_go > v_go {
+                    v_go = u_go;
+                }
             }
-            let ts = &belief.actors[t_slot];
-            let dx = best_spot[0] - ts.pos_xy[0];
-            let dy = best_spot[1] - ts.pos_xy[1];
-            let d = libm::hypot(dx, dy);
-            if d < 3.4 {
-                let (ux, uy) = if d > 0.08 {
-                    (dx / d, dy / d)
-                } else {
-                    (0.0, if slot > t_slot { 1.0 } else { -1.0 })
-                };
-                let push = (3.4 - d) * 0.85;
-                rep_x += ux * push;
-                rep_y += uy * push;
+            let dv = libm::hypot(v_next[0] - my_vel[0], v_next[1] - my_vel[1]);
+            let dv_norm = (dv / dv_scale) as f32;
+            let effort_pen = dv_norm * dv_norm * 0.022;
+            let j = 0.35 * v_now + 0.65 * v_go - effort_pen;
+            if idx == 0 {
+                stop_j = j;
             }
-        }
-        if libm::hypot(rep_x, rep_y) > 0.05 {
-            best_spot = clamp_fc(best_spot[0] + rep_x, best_spot[1] + rep_y);
+            if j > best_j + 1.0e-6 {
+                best_j = j;
+                best_idx = idx;
+            }
         }
 
-        // 连续无球均衡发射：已在最优点半径内（<= 0.45m）则稳脚待投（HoldSpace），否则平滑漂移/落位（Relocate，无 ARRIVED_TARGET 强制打断）
+        let (best_next, best_vel) = reachable[best_idx];
+        let best_spd = libm::hypot(best_vel[0], best_vel[1]);
+        // 牛顿制动距离前馈（L1 停车控制器的精确逆映射）：x_cmd = x_next + (|v*| / (2 * a_max)) * v*
+        // 保证 L1 忠实跟踪 MPC 最优速度 v* 而不在 0.45s 前瞻点处提前触发减速制动；v*=0 时自动退化为原地停步
+        let brake_lead_s = best_spd / (2.0 * my_max_acc);
+        let (cmd_x, cmd_y) = nav_bounds.clamp(
+            best_next[0] + best_vel[0] * brake_lead_s,
+            best_next[1] + best_vel[1] * brake_lead_s,
+        );
+        let best_spot = [cmd_x, cmd_y];
+
         let sc_hold_feasible = sc_ds >= 20;
         let hold_base = if sc_hold_feasible {
             base_v
         } else {
             base_v * 0.85
         };
-        let move_dist = libm::hypot(best_spot[0] - my_xy[0], best_spot[1] - my_xy[1]);
-        let stay_at_opt = !my_in_backcourt
+        let stay_at_opt = best_idx == 0
+            && best_spd < 0.35
+            && !my_in_backcourt
             && !need_separate
-            && !cur_in_drive_lane
-            && !in_bad_midrange
-            && move_dist <= 0.45;
+            && !cur_in_drive_lane;
         let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
 
         if !stay_at_opt {
@@ -2089,11 +2091,11 @@ impl SimulationEngine {
                 kind: IntentKind::Relocate,
                 target_slot: 0xFF,
                 target_xy: best_spot,
-                expected_value: (hold_base + best_u.clamp(-0.60, 0.72)).max(0.05),
+                expected_value: (hold_base + best_j.clamp(-0.60, 0.72)).max(0.05),
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: 0.02 + screen_defer,
-                commit_ticks: 5,
+                commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT
@@ -2112,7 +2114,7 @@ impl SimulationEngine {
             kind: IntentKind::HoldSpace,
             target_slot: 0xFF,
             target_xy: my_xy,
-            expected_value: (hold_base + cur_u.clamp(-0.90, 0.65)).max(0.05),
+            expected_value: (hold_base + stop_j.clamp(-0.90, 0.65)).max(0.05),
             spacing_value: 0.0,
             coach_alignment: 0.0,
             risk_cost: hold_risk + screen_defer,

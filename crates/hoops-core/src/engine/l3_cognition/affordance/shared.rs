@@ -661,6 +661,132 @@ pub(in crate::engine::l3_cognition) fn kinematic_arrival_time_s(
     t_brake + t_turn + t_fwd
 }
 
+/// 身体坐标系下的物理可达速度盘采样（15 点，0-alloc、严格 180° 主客对称）：
+/// 给定当前状态 `(my_xy, my_vel)`、最大速度 `max_spd`、最大加速度 `max_acc` 与控制时域 `tau_s`，
+/// 返回 15 个满足 L1 动力学约束 `|v' - v| <= max_acc * tau_s` 且 `|v'| <= max_spd` 的 `(x_next, v_next)`：
+/// - `[0]`：物理可停/最大制动候选（`|v| <= dv_max` 时为 `v'=0`，否则沿 `-v` 最大制动）
+/// - `[1]`：惯性延续（保持当前速度 `v'=v`）
+/// - `[2..12]`：围绕参考轴（当前速度方向或 `attack_dir`）的 10 个对称加速度边界方向（前向扇区 22.5° 精细分辨率，半径 `dv_max`）
+/// - `[12..15]`：沿参考轴 `0, +0.55, -0.55` rad 的半幅加速度（半径 `0.45 * dv_max`），支持精细低速微调
+#[inline]
+pub(in crate::engine::l3_cognition) fn sample_reachable_velocity_disk(
+    my_xy: [f64; 2],
+    my_vel: [f64; 2],
+    max_spd: f64,
+    max_acc: f64,
+    tau_s: f64,
+    nav_bounds: PlayableBounds,
+    attack_dir: f64,
+) -> [([f64; 2], [f64; 2]); 15] {
+    let vmax = max_spd.max(1.0);
+    let amax = max_acc.max(2.0);
+    let tau = tau_s.clamp(0.15, 1.20);
+    let dv_max = amax * tau;
+
+    let v_norm = libm::hypot(my_vel[0], my_vel[1]);
+    let (ref_x, ref_y) = if v_norm > 0.25 {
+        (my_vel[0] / v_norm, my_vel[1] / v_norm)
+    } else {
+        (attack_dir, 0.0)
+    };
+
+    let make_state = |raw_vx: f64, raw_vy: f64| -> ([f64; 2], [f64; 2]) {
+        let spd = libm::hypot(raw_vx, raw_vy);
+        let (vx, vy) = if spd > vmax {
+            let s = vmax / spd;
+            (raw_vx * s, raw_vy * s)
+        } else {
+            (raw_vx, raw_vy)
+        };
+        let (nx, ny) = nav_bounds.clamp(
+            my_xy[0] + 0.5 * (my_vel[0] + vx) * tau,
+            my_xy[1] + 0.5 * (my_vel[1] + vy) * tau,
+        );
+        ([nx, ny], [vx, vy])
+    };
+
+    // [0] 物理可停 / 最大制动
+    let stop_state = if v_norm <= dv_max {
+        make_state(0.0, 0.0)
+    } else {
+        let rem = (v_norm - dv_max) / v_norm;
+        make_state(my_vel[0] * rem, my_vel[1] * rem)
+    };
+    // [1] 惯性延续
+    let inertia_state = make_state(my_vel[0], my_vel[1]);
+
+    let mut out = [stop_state; 15];
+    out[0] = stop_state;
+    out[1] = inertia_state;
+
+    // [2..12] 10 个对称加速度边界方向（前向扇区含 ±22.5° 精细转向，满足 R(pi)R(theta) = R(theta)R(pi)）
+    const RING_ANGLES: [f64; 10] = [
+        0.0,
+        core::f64::consts::FRAC_PI_8,
+        -core::f64::consts::FRAC_PI_8,
+        core::f64::consts::FRAC_PI_4,
+        -core::f64::consts::FRAC_PI_4,
+        core::f64::consts::FRAC_PI_2,
+        -core::f64::consts::FRAC_PI_2,
+        3.0 * core::f64::consts::FRAC_PI_4,
+        -3.0 * core::f64::consts::FRAC_PI_4,
+        core::f64::consts::PI,
+    ];
+    for (i, &theta) in RING_ANGLES.iter().enumerate() {
+        let c = libm::cos(theta);
+        let s = libm::sin(theta);
+        let ax = ref_x * c - ref_y * s;
+        let ay = ref_x * s + ref_y * c;
+        out[2 + i] = make_state(my_vel[0] + ax * dv_max, my_vel[1] + ay * dv_max);
+    }
+
+    // [12..15] 3 个半幅精细加速方向（支持沿弧线柔和 Drift / Lift）
+    const FINE_ANGLES: [f64; 3] = [0.0, 0.55, -0.55];
+    for (i, &theta) in FINE_ANGLES.iter().enumerate() {
+        let c = libm::cos(theta);
+        let s = libm::sin(theta);
+        let ax = ref_x * c - ref_y * s;
+        let ay = ref_x * s + ref_y * c;
+        out[12 + i] = make_state(my_vel[0] + ax * dv_max * 0.45, my_vel[1] + ay * dv_max * 0.45);
+    }
+
+    out
+}
+
+/// 刚体掩护绕行附加路径长度（米，0-alloc、严格 180° 对称）：
+/// 当防守人 `def_xy` 直线扑向目标 `target_xy` 的线段被静止掩护人 `screener_xy`（刚体有效半径 `body_r`）截断时，
+/// 返回防守人绕开掩护墙所需的几何绕行增量（`>= 0.0`），让 Curl / Flare 空位从刚体几何自然涌现。
+#[inline]
+pub(in crate::engine::l3_cognition) fn screen_detour_m(
+    def_xy: [f64; 2],
+    target_xy: [f64; 2],
+    screener_xy: [f64; 2],
+    body_r: f64,
+) -> f64 {
+    let dx = target_xy[0] - def_xy[0];
+    let dy = target_xy[1] - def_xy[1];
+    let seg_len = libm::hypot(dx, dy);
+    if seg_len < 0.25 {
+        return 0.0;
+    }
+    let ux = dx / seg_len;
+    let uy = dy / seg_len;
+    let sx = screener_xy[0] - def_xy[0];
+    let sy = screener_xy[1] - def_xy[1];
+    let proj = sx * ux + sy * uy;
+    if proj <= 0.15 || proj >= seg_len - 0.15 {
+        return 0.0;
+    }
+    let perp = libm::fabs(sx * uy - sy * ux);
+    if perp >= body_r {
+        return 0.0;
+    }
+    let d1 = libm::hypot(proj, body_r);
+    let d2 = libm::hypot(seg_len - proj, body_r);
+    let arc_extra = (d1 + d2 - seg_len).max(0.0);
+    arc_extra + (body_r - perp) * 0.85
+}
+
 #[cfg(test)]
 mod pass_lane_tests {
     use super::*;
@@ -712,5 +838,27 @@ mod pass_lane_tests {
             (t_a - t_b).abs() < 1e-12,
             "kinematic_arrival_time_s must be exact 180-deg symmetric: {t_a} vs {t_b}"
         );
+    }
+
+    #[test]
+    fn reachable_velocity_disk_and_screen_detour_are_exact_180_symmetric() {
+        let bounds = PlayableBounds {
+            min_x: -13.5,
+            max_x: 13.5,
+            min_y: -7.2,
+            max_y: 7.2,
+        };
+        let a = sample_reachable_velocity_disk([3.2, -1.8], [2.4, 1.1], 7.5, 8.2, 0.65, bounds, 1.0);
+        let b = sample_reachable_velocity_disk([-3.2, 1.8], [-2.4, -1.1], 7.5, 8.2, 0.65, bounds, -1.0);
+        for i in 0..15 {
+            assert!((a[i].0[0] + b[i].0[0]).abs() < 1e-12, "x mismatch at {i}");
+            assert!((a[i].0[1] + b[i].0[1]).abs() < 1e-12, "y mismatch at {i}");
+            assert!((a[i].1[0] + b[i].1[0]).abs() < 1e-12, "vx mismatch at {i}");
+            assert!((a[i].1[1] + b[i].1[1]).abs() < 1e-12, "vy mismatch at {i}");
+        }
+        let d_a = screen_detour_m([2.0, 1.0], [6.0, 1.0], [4.0, 1.2], 0.95);
+        let d_b = screen_detour_m([-2.0, -1.0], [-6.0, -1.0], [-4.0, -1.2], 0.95);
+        assert!(d_a > 0.5, "screen blocking direct path must yield positive detour: {d_a}");
+        assert!((d_a - d_b).abs() < 1e-12, "screen_detour_m must be exact 180-deg symmetric");
     }
 }
