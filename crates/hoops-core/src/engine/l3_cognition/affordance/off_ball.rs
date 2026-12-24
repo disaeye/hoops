@@ -8,15 +8,13 @@
 
 use super::shared::{
     clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv, in_drive_corridor,
-    is_in_corner_trap, is_shooting_action_cue, screener_quality, SpacingEval, BASE_OREB_RATE,
-    BASE_POSS_EPV,
+    is_in_corner_trap, is_shooting_action_cue, kinematic_arrival_time_s, screener_quality,
+    BASE_OREB_RATE, BASE_POSS_EPV,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
 use crate::engine::l3_cognition::advantage::AdvantageState;
-use crate::engine::l3_cognition::floor_spacing::{
-    assign_floor_slot_for_off_ball, OFF_BALL_SEPARATE_NEED_M,
-};
+use crate::engine::l3_cognition::floor_spacing::OFF_BALL_SEPARATE_NEED_M;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 use crate::engine::l3_cognition::perception::wrap_angle;
 use crate::engine::l4_coach::coach_intent::TacticalBranch;
@@ -1589,7 +1587,7 @@ impl SimulationEngine {
         my_xy: [f64; 2],
         nav_bounds: PlayableBounds,
         dist_rim: f64,
-        handler_slot: usize,
+        _handler_slot: usize,
         has_handler: bool,
         handler_xy: [f64; 2],
         handler_is_driving: bool,
@@ -1603,7 +1601,6 @@ impl SimulationEngine {
         out: &mut AffordanceSet,
     ) {
         let belief = &self.player_harnesses[slot].belief;
-        let coach = &self.coach_intents[off_idx];
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
         let def_roster = &self.teams[def_idx].players;
         let def_lineup = &self.state.team_states[def_idx].active_lineup_slots;
@@ -1653,19 +1650,15 @@ impl SimulationEngine {
                     min_m = d_eff;
                 }
                 if check_path_and_claim {
-                    if d_eff < 4.8 {
-                        if d_eff + 0.45 < my_d_to_spot {
-                            claimed_pen = claimed_pen.max(0.75);
-                        } else if libm::fabs(d_eff - my_d_to_spot) <= 0.45 && t_slot < slot {
-                            claimed_pen = claimed_pen.max(0.55);
-                        }
-                    } else if my_d_to_spot > 4.8 {
-                        if d_eff + 0.60 < my_d_to_spot {
-                            let rel_pen = (((my_d_to_spot - d_eff) / 3.5).clamp(0.16, 0.50)) as f32;
-                            claimed_pen = claimed_pen.max(rel_pen);
-                        } else if libm::fabs(d_eff - my_d_to_spot) <= 0.60 && t_slot < slot {
-                            claimed_pen = claimed_pen.max(0.32);
-                        }
+                    // 连续光滑的队友占位折扣（消除 4.8m 处的 0.75 阶跃悬崖导致的跨场目标跳变）
+                    let advantage_m = my_d_to_spot - d_eff;
+                    let prox_scale = ((7.5 - d_eff) / 4.5).clamp(0.25, 1.0);
+                    if advantage_m > 0.20 {
+                        let pen = (((advantage_m - 0.20) / 3.2).clamp(0.0, 1.0) * 0.65 * prox_scale) as f32;
+                        claimed_pen = claimed_pen.max(pen);
+                    } else if advantage_m > -0.25 && t_slot < slot {
+                        let pen = (0.28 * prox_scale) as f32;
+                        claimed_pen = claimed_pen.max(pen);
                     }
                     if my_d_to_spot > 1.2 {
                         let vx = ts.pos_xy[0] - my_xy[0];
@@ -1865,38 +1858,17 @@ impl SimulationEngine {
             )
         };
 
-        // 4! 几何互斥槽位分配（仅用于物理防撞车，不再叠加角色/战术名义分）
-        let mut team_three_attrs = [0.68_f32; 5];
-        for (o_pos, three_slot) in team_three_attrs.iter_mut().enumerate() {
-            let r = self.state.team_states[off_idx].active_lineup_slots[o_pos];
-            if r != ROSTER_IDX_NONE {
-                *three_slot = f32::from(
-                    self.teams[off_idx].players[usize::from(r) % 15].attributes
-                        [AttrIdx::ThreePoint],
-                ) / 99.0;
-            }
-        }
-        let floor_assign = assign_floor_slot_for_off_ball(
-            belief,
-            &self.geom,
-            coach.play_concept,
-            &coach.slot_roles,
-            &team_three_attrs,
-            slot,
-            off_idx,
-            def_idx,
-            attack_dir,
-            rim_xy,
-            nav_bounds,
-            handler_slot,
-            has_handler,
-            handler_xy,
-            handler_is_driving,
-        );
-        let assigned_xy = floor_assign.tactical_xy;
-        let dist_to_assigned = libm::hypot(assigned_xy[0] - my_xy[0], assigned_xy[1] - my_xy[1]);
+        // 连续无球进攻 EPV 势能场 U_off(x, v) = eval_spot_epv(x) - lambda_t * dt_kin(x)
+        // 彻底移除无状态 4! 槽位洗牌、后场 lateral_rate 限宽与 HoldSpace 僵直锁死（0-alloc、180° 主客对称）。
+        let my_vel = belief.actors[slot].vel_xy;
+        let my_max_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+            &self.tunables,
+            snap,
+        )
+        .max(4.5);
+        let my_max_acc = 6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
 
-        let (cur_spot_val, cur_min_mate) = eval_spot_epv(my_xy, false);
+        let (_, cur_min_mate) = eval_spot_epv(my_xy, false);
         let my_in_backcourt = my_xy[0] * attack_dir <= 0.5;
         let cur_in_drive_lane = in_drive_corridor(
             handler_is_driving,
@@ -1906,17 +1878,11 @@ impl SimulationEngine {
             h_to_rim_len,
             my_xy,
         );
-        let spacing = SpacingEval {
-            cur_spot_val,
-            cur_min_mate,
-            my_in_backcourt,
-            cur_in_drive_lane,
-            need_separate: cur_min_mate < OFF_BALL_SEPARATE_NEED_M,
-            in_bad_midrange: !my_in_backcourt
-                && dist_rim > 2.6
-                && !self.geom.is_three_pointer(my_xy[0], my_xy[1], attack_dir)
-                && three_attr >= 0.66,
-        };
+        let need_separate = cur_min_mate < OFF_BALL_SEPARATE_NEED_M;
+        let in_bad_midrange = !my_in_backcourt
+            && dist_rim > 2.6
+            && !self.geom.is_three_pointer(my_xy[0], my_xy[1], attack_dir)
+            && three_attr >= 0.66;
 
         let away_dx = my_xy[0] - nearest_mate_xy[0];
         let away_dy = my_xy[1] - nearest_mate_xy[1];
@@ -1924,7 +1890,7 @@ impl SimulationEngine {
         let (aux, auy) = if nearest_mate_d < 90.0 {
             (away_dx / away_len, away_dy / away_len)
         } else {
-            (0.0, if my_xy[1] >= 0.0 { 1.0 } else { -1.0 })
+            (0.0, if my_xy[1] > 1.0e-6 { 1.0 } else if my_xy[1] < -1.0e-6 { -1.0 } else { attack_dir })
         };
         let clamp_fc = |x: f64, y: f64| -> [f64; 2] {
             let (cx, cy) = nav_bounds.clamp(x, y);
@@ -1950,9 +1916,21 @@ impl SimulationEngine {
         let dunk_dx = (self.geom.restricted_area_radius_m + 0.35).max(1.55);
         let dunk_y = (self.geom.paint_width_m * 0.5 + 0.25).min(nav_bounds.max_y - 0.5);
         let elbow_dx = (self.geom.paint_length_m - self.geom.rim_offset_m + 0.35).max(3.8);
-        let same_side = if my_xy[1] >= 0.0 { 1.0 } else { -1.0 };
+        let same_side = if my_xy[1] > 1.0e-6 {
+            1.0
+        } else if my_xy[1] < -1.0e-6 {
+            -1.0
+        } else {
+            attack_dir
+        };
 
-        let candidate_spots: [[f64; 2]; 20] = [
+        let inertia_pt = clamp_fc(my_xy[0] + my_vel[0] * 0.28, my_xy[1] + my_vel[1] * 0.28);
+        let candidate_spots: [[f64; 2]; 25] = [
+            inertia_pt,
+            clamp_fc(my_xy[0] + 1.15, my_xy[1]),
+            clamp_fc(my_xy[0] - 1.15, my_xy[1]),
+            clamp_fc(my_xy[0], my_xy[1] + 1.15),
+            clamp_fc(my_xy[0], my_xy[1] - 1.15),
             clamp_fc(rim_xy.0 - attack_dir * corner_dx, corner_y),
             clamp_fc(rim_xy.0 - attack_dir * corner_dx, -corner_y),
             sample_arc(arc_r, 1.18),
@@ -1975,59 +1953,49 @@ impl SimulationEngine {
             clamp_fc(my_xy[0] + h_uy * 2.6, my_xy[1] - h_ux * 2.6),
         ];
 
+        // 真实动力学时间代价权重（后场转换期轻权重鼓励沿速度方向顺势拉开宽翼/底角，前场半场阵地计入完整变向与制动代价）
+        let lambda_t = if my_in_backcourt {
+            0.12_f32
+        } else {
+            0.24_f32
+        };
+        let eval_u_off = |pt: [f64; 2], check_claim: bool| -> f32 {
+            let (val, _) = eval_spot_epv(pt, check_claim);
+            let dt_move =
+                kinematic_arrival_time_s(my_xy, my_vel, pt, my_max_spd, my_max_acc) as f32;
+            val - lambda_t * dt_move
+        };
+
+        let cur_u = eval_u_off(my_xy, false);
         let mut best_spot = candidate_spots[0];
-        let mut best_spot_sel_score = f32::NEG_INFINITY;
-        let mut best_spot_raw_val = f32::NEG_INFINITY;
-        let move_rate = if spacing.my_in_backcourt {
-            0.015_f32
-        } else {
-            0.055_f32
-        };
-        let move_cap = if spacing.my_in_backcourt {
-            0.40_f32
-        } else {
-            0.46_f32
-        };
-        let lateral_rate = if spacing.my_in_backcourt {
-            0.038_f32
-        } else {
-            0.014_f32
-        };
-        for (a_idx, &a_xy) in [assigned_xy, floor_assign.assigned_slot.xy]
-            .iter()
-            .enumerate()
-        {
-            let (val, _) = eval_spot_epv(a_xy, false);
-            let move_cost = (libm::hypot(a_xy[0] - my_xy[0], a_xy[1] - my_xy[1]) as f32
-                * (move_rate * 0.72))
-                .min(move_cap * 0.75);
-            // 球队级互斥槽位锚点仅用于候选点选择，不泄漏进单一货币 EPV
-            let raw_val = val - move_cost;
-            let deconflict_bias = if a_idx == 0 { 0.34_f32 } else { 0.22_f32 };
-            let sel_score = raw_val + deconflict_bias;
-            if sel_score > best_spot_sel_score {
-                best_spot_sel_score = sel_score;
-                best_spot_raw_val = raw_val;
-                best_spot = a_xy;
-            }
+        let mut best_u = f32::NEG_INFINITY;
+        // 前场时将当前站位纳入同一连续竞争（零硬冻结阈值，只有新落位真实净增益 > 移动动力学代价才漂移）
+        if !my_in_backcourt {
+            best_spot = my_xy;
+            best_u = cur_u;
         }
         for &c_xy in &candidate_spots {
-            let (val, _) = eval_spot_epv(c_xy, true);
-            let move_cost = (libm::hypot(c_xy[0] - my_xy[0], c_xy[1] - my_xy[1]) as f32
-                * move_rate)
-                .min(move_cap);
-            let lateral_cost = libm::fabs(c_xy[1] - my_xy[1]) as f32 * lateral_rate;
-            // 候选微调点偏离自身互斥槽位过远时施加平滑锚点回拉（仅用于点位选择）
-            let d_from_assigned = libm::hypot(c_xy[0] - assigned_xy[0], c_xy[1] - assigned_xy[1]);
-            let slot_drift_pen = (((d_from_assigned - 3.6).max(0.0) as f32) * 0.14).min(0.65);
-            let raw_val = val - move_cost - lateral_cost;
-            let sel_score = raw_val - slot_drift_pen;
-            if sel_score > best_spot_sel_score {
-                best_spot_sel_score = sel_score;
-                best_spot_raw_val = raw_val;
+            let u = eval_u_off(c_xy, true);
+            if u > best_u + 1.0e-6 {
+                best_u = u;
                 best_spot = c_xy;
             }
         }
+        // 1 步局部对称细化（±0.45m），消除离散采样点间的阶跃跳动
+        let refine: [[f64; 2]; 4] = [
+            clamp_fc(best_spot[0] + 0.45, best_spot[1]),
+            clamp_fc(best_spot[0] - 0.45, best_spot[1]),
+            clamp_fc(best_spot[0], best_spot[1] + 0.45),
+            clamp_fc(best_spot[0], best_spot[1] - 0.45),
+        ];
+        for &r_xy in &refine {
+            let u = eval_u_off(r_xy, true);
+            if u > best_u + 1.0e-6 {
+                best_u = u;
+                best_spot = r_xy;
+            }
+        }
+
         // 连续排斥微调，确保远离任意 < 3.4m 队友
         let mut rep_x = 0.0_f64;
         let mut rep_y = 0.0_f64;
@@ -2055,72 +2023,54 @@ impl SimulationEngine {
             best_spot = clamp_fc(best_spot[0] + rep_x, best_spot[1] + rep_y);
         }
 
-        // 单一货币 Relocate vs HoldSpace 竞争（均为 base_v + spot_epv_delta - cost）
+        // 连续无球均衡发射：已在最优点半径内（<= 0.45m）则稳脚待投（HoldSpace），否则平滑漂移/落位（Relocate，无 ARRIVED_TARGET 强制打断）
         let sc_hold_feasible = sc_ds >= 20;
         let hold_base = if sc_hold_feasible {
             base_v
         } else {
             base_v * 0.85
         };
-        if spacing.my_in_backcourt
-            || spacing.need_separate
-            || spacing.cur_in_drive_lane
-            || spacing.in_bad_midrange
-            || dist_to_assigned > 2.60
-            || best_spot_raw_val
-                > spacing.cur_spot_val + if dist_to_assigned <= 2.2 { 0.38 } else { 0.22 }
-        {
-            // 刚完成掩护分离时，掩护人与持球人天然相距较近，避免 Relocate 劫持 Roll / PopOut
-            let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
-            let move_risk = 0.03 + screen_defer;
+        let move_dist = libm::hypot(best_spot[0] - my_xy[0], best_spot[1] - my_xy[1]);
+        let stay_at_opt = !my_in_backcourt
+            && !need_separate
+            && !cur_in_drive_lane
+            && !in_bad_midrange
+            && move_dist <= 0.45;
+        let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
+
+        if !stay_at_opt {
             out.push(Affordance {
                 kind: IntentKind::Relocate,
                 target_slot: 0xFF,
                 target_xy: best_spot,
-                expected_value: hold_base + best_spot_raw_val.clamp(-0.60, 0.65),
+                expected_value: (hold_base + best_u.clamp(-0.60, 0.72)).max(0.05),
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
-                risk_cost: move_risk,
+                risk_cost: 0.02 + screen_defer,
                 commit_ticks: 5,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT
-                    | abort_flags::SHOT_RELEASED
-                    | abort_flags::ARRIVED_TARGET,
+                    | abort_flags::SHOT_RELEASED,
             });
         }
-
-        let good_spot = !spacing.my_in_backcourt
-            && !spacing.need_separate
-            && !spacing.cur_in_drive_lane
-            && !spacing.in_bad_midrange
-            && (self.geom.is_in_frontcourt_three_range(
-                my_xy[0],
-                my_xy[1],
-                attack_dir,
-                (self.geom.three_arc_radius_m + 1.55).max(8.6),
-            ) || dist_rim < 2.8);
-        let rhythm_bonus = if good_spot { 0.08_f32 } else { 0.0_f32 };
-        let crowd_risk = if spacing.cur_min_mate < 2.25 {
-            1.25_f32
-        } else if spacing.cur_min_mate < 2.75 || spacing.cur_in_drive_lane {
-            0.70_f32
-        } else if spacing.need_separate {
-            0.28_f32
+        // 同货币保留当前站位基准候选（零硬冻结加成，仅当当前站位本身就是连续最优点时胜出）
+        let hold_risk = if my_in_backcourt {
+            0.45_f32
+        } else if need_separate || cur_in_drive_lane {
+            0.35_f32
         } else {
-            0.0_f32
-        } + if spacing.my_in_backcourt { 0.45 } else { 0.0 };
-
+            0.02_f32
+        };
         out.push(Affordance {
             kind: IntentKind::HoldSpace,
             target_slot: 0xFF,
             target_xy: my_xy,
-            expected_value: (hold_base + spacing.cur_spot_val.clamp(-0.90, 0.55) + rhythm_bonus)
-                .max(0.05),
+            expected_value: (hold_base + cur_u.clamp(-0.90, 0.65)).max(0.05),
             spacing_value: 0.0,
             coach_alignment: 0.0,
-            risk_cost: crowd_risk,
-            commit_ticks: 7,
+            risk_cost: hold_risk + screen_defer,
+            commit_ticks: 4,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::PASS_IN_FLIGHT

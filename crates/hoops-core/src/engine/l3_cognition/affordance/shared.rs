@@ -136,17 +136,6 @@ pub(super) struct OnBallCtx {
     pub approaching_screener: bool,
 }
 
-/// 无球进攻空间势场评估摘要（0-alloc, `Copy`）。
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SpacingEval {
-    pub cur_spot_val: f32,
-    pub cur_min_mate: f64,
-    pub my_in_backcourt: bool,
-    pub cur_in_drive_lane: bool,
-    pub need_separate: bool,
-    pub in_bad_midrange: bool,
-}
-
 /// 防守可供性提取的共享只读上下文（含壳层分类 `shell`，0-alloc, `Copy`）。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DefenseCtx {
