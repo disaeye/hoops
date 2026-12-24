@@ -1,8 +1,8 @@
 //! L3 防守可供性生成（BoxOut / StuntRecover / ContestShot / IntentionalFoul / RotateCloseout / GuardBall / PnR / DenyPass / SwitchAssign / HelpRim）。
 
 use super::shared::{
-    compute_paint_tap_out_xy, eval_belief_shot_epv, is_shooting_action_cue, DefenseCtx,
-    HelpDecisionMetrics, BASE_POSS_EPV, HALFCOURT_BASE_EPV,
+    compute_paint_tap_out_xy, eval_belief_shot_epv, is_shooting_action_cue,
+    kinematic_arrival_time_s, DefenseCtx, BASE_POSS_EPV, HALFCOURT_BASE_EPV,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l3_cognition::advantage::{AdvantageState, CourtSituation};
@@ -14,6 +14,17 @@ use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use crate::physics::PlayableBounds;
 use hoops_spec::AttrIdx;
+
+#[derive(Clone, Copy)]
+struct OffBallDefEquilibrium {
+    kind: IntentKind,
+    target_xy: [f64; 2],
+    expected_value: f32,
+    risk_cost: f32,
+    rim_threat_p: f64,
+    help_dup_pen: f32,
+    help_anchor_xy: [f64; 2],
+}
 
 impl SimulationEngine {
     #[allow(clippy::too_many_arguments)]
@@ -238,7 +249,7 @@ impl SimulationEngine {
             });
         if self.ruleset.clocks.defensive_3sec_enabled
             && !closely_guarding_any
-            && own_paint_ds_early >= 14
+            && own_paint_ds_early >= 22
         {
             let tap_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
             out.push(Affordance {
@@ -1053,235 +1064,59 @@ impl SimulationEngine {
             ctx.my_off_xy[1] + my_off_belief.vel_xy[1] * off_t_lead,
         );
 
-        let to_rim_x = ctx.rim_xy.0 - off_lead_x;
-        let to_rim_y = ctx.rim_xy.1 - off_lead_y;
-        let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
-        let ux = to_rim_x / to_rim_len;
-        let uy = to_rim_y / to_rim_len;
-
-        // 基础无球站位：由传球飞行时间 × 防守扑防可达距离反推强侧一传位三分射手最大安全间距，避免 1.89–2.45m 放空
-        let dist_off_to_ball = libm::hypot(
-            off_lead_x - ctx.handler_xy[0],
-            off_lead_y - ctx.handler_xy[1],
-        );
-        let pass_flight_t = (dist_off_to_ball / 15.5).clamp(0.15, 0.65);
-        let closeout_reach = pass_flight_t * 4.2;
-        // 球-你-人（Ball-You-Man）弱侧安全间隙：离球越远、传球飞行越久且对位投手引力越弱，防守人可安全沉入协防三角
-        let weak_grav_scale = (1.0 - f64::from(ctx.shooter_gravity) * 0.52).clamp(0.42, 1.0);
-        let weak_side_gap =
-            (((dist_off_to_ball - 4.8).max(0.0) * 0.20) * weak_grav_scale).min(1.20);
-        let base_off_gap = 2.12
-            - f64::from(ctx.shooter_gravity) * 1.28
-            - f64::from(coach.perimeter_pressure) * 0.22
-            + weak_side_gap;
-        let pass_prox = ((8.5 - dist_off_to_ball) / 3.0).clamp(0.0, 1.0);
-        let grav_weight = ((f64::from(ctx.shooter_gravity) - 0.32) / 0.45).clamp(0.0, 1.0);
-        let tight_cap = (0.90 + closeout_reach * (1.0 - f64::from(ctx.shooter_gravity) * 0.72))
-            .clamp(0.90, 1.60);
-        let one_pass_blend = pass_prox * grav_weight;
-        let one_pass_cap = 3.15 * (1.0 - one_pass_blend) + tight_cap * one_pass_blend;
-        let off_gap = base_off_gap
-            .min(one_pass_cap)
-            .clamp(0.88, 3.15)
-            .min(to_rim_len * 0.74);
-        // 微微向球-筐方向偏置（帮助视野兼顾人与球）
-        let to_ball_x = ctx.handler_xy[0] - off_lead_x;
-        let to_ball_y = ctx.handler_xy[1] - off_lead_y;
-        let to_ball_len = libm::hypot(to_ball_x, to_ball_y).max(0.2);
-        let own_paint_ds = self.state.players[usize::from(ctx.roster)].paint_timer_ds;
-        let (mut raw_sx, mut raw_sy) = (
-            off_lead_x + ux * off_gap * 0.78 + (to_ball_x / to_ball_len) * off_gap * 0.22,
-            off_lead_y + uy * off_gap * 0.78 + (to_ball_y / to_ball_len) * off_gap * 0.22,
-        );
-        // 转换护筐原则（Protect Basket）：球尚在推进转换阶段且己方对位人远远拖在球后时，
-        // 已退防到前场的无球防守人优先保护禁区与球-筐走廊，绝不离开篮下跑去中场盯防拖尾非威胁点
+        let to_rim_len = libm::hypot(ctx.rim_xy.0 - off_lead_x, ctx.rim_xy.1 - off_lead_y).max(0.2);
         let handler_dist_rim_ob = libm::hypot(
             ctx.rim_xy.0 - ctx.handler_xy[0],
             ctx.rim_xy.1 - ctx.handler_xy[1],
         );
-        let in_transition_push = handler_dist_rim_ob > self.geom.three_arc_radius_m + 1.2;
-        let trans_ramp =
-            ((handler_dist_rim_ob - (self.geom.three_arc_radius_m + 1.2)) / 2.2).clamp(0.0, 1.0);
-        if in_transition_push
-            && (to_rim_len > handler_dist_rim_ob + 1.5 || ctx.shell.role == ShellRole::LowMan)
-        {
-            let paint_guard_x = ctx.rim_xy.0 - ctx.attack_dir * 2.65;
-            let paint_guard_y =
-                (ctx.handler_xy[1] * 0.35 + ctx.my_off_xy[1] * 0.18).clamp(-2.4, 2.4);
-            let protect_pull = if ctx.shell.role == ShellRole::LowMan {
-                // 转换护筐仍须尊重已提前落位三分线内的射手：
-                // 拖尾/非射手 -> 优先保护篮筐；球已推进至前场附近且射手已先期落位三分线 -> 平滑按射手引力收紧外线对位，避免阶跃跳变或后场推进误放空篮下。
-                let ahead_range_ramp =
-                    ((self.geom.three_arc_radius_m + 1.8 - to_rim_len) / 1.8).clamp(0.0, 1.0);
-                let ahead_of_ball_ramp = ((handler_dist_rim_ob - to_rim_len) / 1.5).clamp(0.0, 1.0);
-                let ball_fc_ramp = ((14.5 - handler_dist_rim_ob) / 3.0).clamp(0.0, 1.0);
-                let shooter_home_factor = ahead_range_ramp * ahead_of_ball_ramp * ball_fc_ramp;
-                let shooter_home_target =
-                    (1.0 - f64::from(ctx.shooter_gravity) * 0.72).clamp(0.22, 1.0);
-                let shooter_home_scale = 1.0 + (shooter_home_target - 1.0) * shooter_home_factor;
-                0.76 * trans_ramp * shooter_home_scale
-            } else {
-                ((to_rim_len - handler_dist_rim_ob - 1.5) / 4.5).clamp(0.0, 0.80) * trans_ramp
-            };
-            raw_sx = raw_sx * (1.0 - protect_pull) + paint_guard_x * protect_pull;
-            raw_sy = raw_sy * (1.0 - protect_pull) + paint_guard_y * protect_pull;
-        }
+        let dist_off_to_ball = libm::hypot(
+            off_lead_x - ctx.handler_xy[0],
+            off_lead_y - ctx.handler_xy[1],
+        );
+        let own_paint_ds = self.state.players[usize::from(ctx.roster)].paint_timer_ds;
 
-        // NailHelper 向罚球线钉子位适度内收；LowMan 在弱侧二传位建立真实护筐三角（受跨场传球飞行时间约束，
-        // 并按 1.0 - trans_ramp 连续过渡，消除转换/半场边界处的目标跳变与双重拉拽）
-        let halfcourt_blend = 1.0 - trans_ramp;
-        let help_agg_scale = 0.75 + f64::from(coach.help_aggressiveness) * 0.45;
-        let active_help_threat = ctx.handler_is_driving
-            || ctx.shell.handler_beat_primary
-            || ctx.shell.rim_help_triggered;
-        if ctx.shell.role == ShellRole::NailHelper {
-            // 罚球线钉子位收口：无主动突破/护筐威胁时保持外线扑防距离，突破或护筐触发时再深收封锁中路
-            let nail_scale = if active_help_threat { 0.68 } else { 0.28 };
-            let nail_pull = ((1.0 - f64::from(ctx.shooter_gravity) * 0.45).clamp(0.28, 0.76)
-                * nail_scale
-                * help_agg_scale)
-                .clamp(0.0, 0.70)
-                * halfcourt_blend;
-            raw_sx = raw_sx * (1.0 - nail_pull) + ctx.shell.nail_xy[0] * nail_pull;
-            raw_sy = raw_sy * (1.0 - nail_pull) + ctx.shell.nail_xy[1] * nail_pull;
-        } else if ctx.shell.role == ShellRole::LowMan && ctx.my_off_xy[0] * ctx.attack_dir > 1.0 {
-            let ball_far = ((dist_off_to_ball - 3.8) / 4.2).clamp(0.22, 1.0);
-            let grav_relax = (1.0 - f64::from(ctx.shooter_gravity) * 0.42).clamp(0.42, 0.90);
-            let drive_mult = if active_help_threat { 0.88 } else { 0.36 };
-            let frontcourt_ramp = ((ctx.my_off_xy[0] * ctx.attack_dir - 1.0) / 1.5).clamp(0.0, 1.0);
-            let sink_pull = (ball_far * grav_relax * drive_mult * help_agg_scale).clamp(0.16, 0.76)
-                * halfcourt_blend
-                * frontcourt_ramp;
-            let low_anchor_x = ctx.rim_xy.0 - ctx.attack_dir * 2.25;
-            raw_sx = raw_sx * (1.0 - sink_pull) + low_anchor_x * sink_pull;
-            raw_sy *= 1.0 - sink_pull * 0.75;
-        }
-        // 半场无球最大安全脱离半径约束（平稳半场严格收紧，防止静置内收漏射手；仅在真实突破/护筐威胁时放宽协防半径）
-        if halfcourt_blend > 0.0 {
-            let base_leash = (2.45 - f64::from(ctx.shooter_gravity) * 0.95).clamp(1.50, 2.45);
-            let far_ramp = ((dist_off_to_ball - 5.0) / 3.8).clamp(0.0, 1.0);
-            let max_help_leash = if ctx.shell.role == ShellRole::LowMan {
-                let low_far_ramp = ((dist_off_to_ball - 3.8) / 2.2).clamp(0.0, 1.0);
-                let low_cap = if active_help_threat { 4.65 } else { 3.35 };
-                let low_leash =
-                    (low_cap - f64::from(ctx.shooter_gravity) * 0.85).clamp(2.45, low_cap);
-                base_leash + (low_leash - base_leash) * low_far_ramp
-            } else if ctx.shell.role == ShellRole::NailHelper {
-                let nail_cap = if active_help_threat { 3.55 } else { 2.95 };
-                let nail_leash =
-                    (nail_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.15, nail_cap);
-                base_leash + (nail_leash - base_leash) * far_ramp.max(0.45)
-            } else {
-                let weak_cap = if active_help_threat { 3.25 } else { 2.85 };
-                let weak_leash =
-                    (weak_cap - f64::from(ctx.shooter_gravity) * 0.75).clamp(2.10, weak_cap);
-                base_leash + (weak_leash - base_leash) * far_ramp
-            };
-            let dx_off = raw_sx - off_lead_x;
-            let dy_off = raw_sy - off_lead_y;
-            let d_off = libm::hypot(dx_off, dy_off);
-            if d_off > max_help_leash {
-                let scale = max_help_leash / d_off;
-                let clamped_x = off_lead_x + dx_off * scale;
-                let clamped_y = off_lead_y + dy_off * scale;
-                raw_sx = raw_sx * (1.0 - halfcourt_blend) + clamped_x * halfcourt_blend;
-                raw_sy = raw_sy * (1.0 - halfcourt_blend) + clamped_y * halfcourt_blend;
-            }
-        }
-        // 回场规则约束（NBA Rule 10 Sec IX）：球权已进入前场后，进攻方不可合法回传后场；
-        // 若对位人（或视野外过期信念）滞留对方后场，防守人固守己方前场护筐/钉子位，绝不反向奔回对方后场追防无威胁点
-        if self.state.ball_in_frontcourt && off_lead_x * ctx.attack_dir < 0.5 {
-            raw_sx = ctx.rim_xy.0 - ctx.attack_dir * 3.80;
-            raw_sy = (ctx.handler_xy[1] * 0.25).clamp(-2.2, 2.2);
-        }
-        // 无球主动顶防（Bump the Cutter）：对位进攻人高速空切冲筐时提前半步抢占切入线给予身体对抗
-        let off_b_cut = &belief.actors[ctx.my_off_slot];
-        if off_b_cut.active {
-            let cut_v_rim = off_b_cut.vel_xy[0] * ux + off_b_cut.vel_xy[1] * uy;
-            let d_me_to_off = libm::hypot(off_lead_x - ctx.my_xy[0], off_lead_y - ctx.my_xy[1]);
-            if cut_v_rim > 1.8 && d_me_to_off < 2.4 && to_rim_len > 2.0 {
-                let extra_lead = (0.16 - off_t_lead).max(0.0);
-                let (bump_x, bump_y) = ctx.nav_bounds.clamp(
-                    off_lead_x + off_b_cut.vel_xy[0] * extra_lead,
-                    off_lead_y + off_b_cut.vel_xy[1] * extra_lead,
-                );
-                raw_sx = raw_sx * 0.35 + bump_x * 0.65;
-                raw_sy = raw_sy * 0.35 + bump_y * 0.65;
-            }
-        }
-        // M11 防守壳层最小间距不变量：非夹击/非换防态时，若无球选位与己方协防队友落点 < 1.85m 则做温和排斥拉开
-        let mut sep_x = 0.0_f64;
-        let mut sep_y = 0.0_f64;
-        for d_pos in 0..5 {
-            let d_slot = ctx.def_idx * 5 + d_pos;
-            if d_slot == ctx.slot || !belief.actors[d_slot].active {
-                continue;
-            }
-            let dxy = belief.actors[d_slot].pos_xy;
-            let dx = raw_sx - dxy[0];
-            let dy = raw_sy - dxy[1];
-            let dd = libm::hypot(dx, dy);
-            if dd < 1.85 {
-                let (sux, suy) = if dd > 0.08 {
-                    (dx / dd, dy / dd)
-                } else {
-                    (
-                        0.0,
-                        ctx.attack_dir * if (ctx.slot % 5) > d_pos { 1.0 } else { -1.0 },
-                    )
-                };
-                let push = (1.85 - dd) * 0.45;
-                sep_x += sux * push;
-                sep_y += suy * push;
-            }
-        }
-        let (sx, sy) = ctx.nav_bounds.clamp(raw_sx + sep_x, raw_sy + sep_y);
-        let mut stay_xy = [sx, sy];
-        if own_paint_ds >= 15
-            && self.geom.footprint_intersects_paint(
-                stay_xy[0],
-                stay_xy[1],
-                ctx.attack_dir,
-                0.0,
-                0.35,
-            )
-        {
-            let clear_y = (self.geom.paint_width_m * 0.5 + 0.65).min(ctx.nav_bounds.max_y);
-            let side_y = if ctx.my_xy[1] >= 0.0 {
-                clear_y
-            } else {
-                -clear_y
-            };
-            stay_xy[1] = side_y;
-        }
-
-        // 留守外线锁射手（DenyPass / StayHome）：锚定对位人的真实信念出手 EPV 与射手引力，读秒末段外线贴锁加成
-        let off_threat_anchor = if ctx.my_off_shot_epv > 0.05 {
-            ctx.my_off_shot_epv.clamp(0.45, 1.45) * 0.42 + ctx.shooter_gravity * 0.28
-        } else {
-            ctx.shooter_gravity * 0.42
-        };
-        let late_stay_bonus = if ctx.adv.situation == CourtSituation::LateClock {
-            0.08_f32
-        } else {
-            0.0_f32
-        };
-        let stay_value = HALFCOURT_BASE_EPV * 0.56 + off_threat_anchor + late_stay_bonus;
+        // 连续失分最小化场（L_def）：用单一连续均衡点取代离散 DenyPass / HelpRim / StuntRecover 乒乓。
+        // 无 ARRIVED_TARGET 与 HANDLER_DRIVING 强行打断，防守人随球/突破风险平滑收缩或外扩驻留。
+        let eq = self.solve_off_ball_defense_equilibrium(
+            ctx,
+            [off_lead_x, off_lead_y],
+            own_paint_ds,
+        );
         out.push(Affordance {
-            kind: IntentKind::DenyPass,
-            target_slot: ctx.my_off_slot as u8,
-            target_xy: stay_xy,
-            expected_value: stay_value,
+            kind: eq.kind,
+            target_slot: if eq.kind == IntentKind::HelpRim {
+                ctx.handler_slot as u8
+            } else {
+                ctx.my_off_slot as u8
+            },
+            target_xy: eq.target_xy,
+            expected_value: eq.expected_value,
             spacing_value: 0.0,
             coach_alignment: 0.0,
-            risk_cost: 0.04,
-            commit_ticks: 7,
+            risk_cost: eq.risk_cost,
+            commit_ticks: 6,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
-                | abort_flags::HANDLER_DRIVING
                 | abort_flags::PASS_IN_FLIGHT
                 | abort_flags::SHOT_RELEASED,
         });
+        // 当已有更近队友覆盖护筐时，保留带去重惩罚的 HelpRim 候选用于决策可解释性与去重不变式验证（不会胜出触发扎堆）
+        if eq.kind != IntentKind::HelpRim && eq.rim_threat_p > 0.30 && eq.help_dup_pen > 0.0 {
+            out.push(Affordance {
+                kind: IntentKind::HelpRim,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: eq.help_anchor_xy,
+                expected_value: (eq.expected_value - 0.12).max(0.05),
+                spacing_value: 0.0,
+                coach_alignment: 0.0,
+                risk_cost: eq.risk_cost + eq.help_dup_pen,
+                commit_ticks: 6,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED,
+            });
+        }
 
         // M61 对称挡拆掩护人防守响应：实时求值 pnr_rules，按 Drop/Ice/Blitz/HighShowAndRecover/Switch 执行大个子半边职责
         let guarding_called_screener = ctx.handler_calling_screen
@@ -1731,363 +1566,342 @@ impl SimulationEngine {
             }
         }
 
-        // 面对突破/内线威胁/公开挡拆与顺下信号的壳层分工协防博弈（杜绝全队同时向球收缩）
-        let drive_threat = ctx.shell.rim_help_triggered
-            || ctx.shell.handler_penetrating_perimeter
-            || guarding_called_screener
-            || guarding_active_screener
-            || ctx.my_off_slip_or_roll
-            || ctx.any_roller_visible;
-        if drive_threat {
-            let metrics = self.compute_help_decision_metrics(ctx, own_paint_ds);
-            self.push_defense_help_and_stunt(
-                ctx,
-                &metrics,
-                guarding_called_screener || guarding_active_screener,
-                dist_off_to_ball,
-                out,
+        // 公开 CallScreen 预备态：持球人已发出掩护信号但掩护人尚在移动途中，掩护人防守提前准备沉退/延误
+        if !guarding_active_screener && guarding_called_screener {
+            let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
+            let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
+            let h_to_rim_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.25);
+            let h_ux = h_to_rim_x / h_to_rim_len;
+            let h_uy = h_to_rim_y / h_to_rim_len;
+            let (drop_x, drop_y) = ctx.nav_bounds.clamp(
+                ctx.my_off_xy[0] + h_ux * 2.10,
+                ctx.my_off_xy[1] + h_uy * 2.10,
             );
+            out.push(Affordance {
+                kind: IntentKind::HelpRim,
+                target_slot: ctx.my_off_slot as u8,
+                target_xy: [drop_x, drop_y],
+                expected_value: eq.expected_value + 0.04,
+                spacing_value: 0.0,
+                coach_alignment: 0.10,
+                risk_cost: 0.06,
+                commit_ticks: 4,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED,
+            });
+            let (hedge_x, hedge_y) = ctx.nav_bounds.clamp(
+                ctx.my_off_xy[0] + h_ux * 0.90,
+                ctx.my_off_xy[1] + h_uy * 0.90,
+            );
+            out.push(Affordance {
+                kind: IntentKind::StuntRecover,
+                target_slot: ctx.handler_slot as u8,
+                target_xy: [hedge_x, hedge_y],
+                expected_value: eq.expected_value + 0.02,
+                spacing_value: 0.0,
+                coach_alignment: 0.08,
+                risk_cost: 0.08,
+                commit_ticks: 4,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED,
+            });
         }
     }
 
-    fn compute_help_decision_metrics(
+    /// 连续无球防守失分最小化求解器（0-alloc、180°主客对称、纯 WorldBelief）：
+    /// 最小化 `L_def(x) = P_rim * RimRisk(x) + P_pass * ManShotEV(x) + Paint3SecBarrier(x) + TimeCost(dt)`。
+    fn solve_off_ball_defense_equilibrium(
         &self,
         ctx: &DefenseCtx,
+        off_lead_xy: [f64; 2],
         own_paint_ds: u16,
-    ) -> HelpDecisionMetrics {
+    ) -> OffBallDefEquilibrium {
         let belief = &self.player_harnesses[ctx.slot].belief;
+        let coach = &self.coach_intents[ctx.def_idx];
         let snap = &self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15];
-        let handler_dist_rim = libm::hypot(
-            ctx.rim_xy.0 - ctx.handler_xy[0],
-            ctx.rim_xy.1 - ctx.handler_xy[1],
-        );
-        let help_iq = f32::from(snap.attributes[AttrIdx::HelpDefenseIq]) / 99.0;
-        let blk = f32::from(snap.attributes[AttrIdx::Block]) / 99.0;
-        let my_dist_rim = libm::hypot(ctx.rim_xy.0 - ctx.my_xy[0], ctx.rim_xy.1 - ctx.my_xy[1]);
-        let rim_reachability = ((7.5 - my_dist_rim).max(0.0) / 6.0) as f32;
-        // 持球人威胁强度：融合距筐几何推进与防守方对持球人的真实信念出手 EPV（对称阅读进攻威胁）
-        let dist_threat_scale = ((14.0 - handler_dist_rim) / 8.0).clamp(0.15, 1.0) as f32;
-        let epv_threat_lift =
-            ((ctx.handler_shot_epv - HALFCOURT_BASE_EPV) * 0.22).clamp(-0.12, 0.22);
-        let threat_intensity = (if ctx.handler_is_driving {
-            0.85_f32 * dist_threat_scale
-        } else {
-            ((5.5 - handler_dist_rim) / 4.0).clamp(0.2, 0.8) as f32
-        } + epv_threat_lift)
-            .clamp(0.10, 1.05);
+        let my_vel = belief.actors[ctx.slot].vel_xy;
+        let my_max_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+            &self.tunables,
+            snap,
+        )
+        .max(4.5);
+        let my_max_acc = 6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
 
-        // 放空自己对位射手的期望失分代价：以对位人真实接球投篮 EPV 与射手引力共同计价
-        let epv_leave_term = if ctx.my_off_shot_epv > 0.05 {
-            (ctx.my_off_shot_epv * 0.52).clamp(0.18, 0.92)
+        // 1. 突破/篮下威胁强度 P_rim（完全连续，零硬阈值阶跃）
+        let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
+        let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
+        let h_dist_rim = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
+        let h_vel = if ctx.has_handler && ctx.handler_slot < 10 {
+            belief.actors[ctx.handler_slot].vel_xy
         } else {
-            ctx.shooter_gravity * ctx.shooter_gravity * 0.92
+            [0.0, 0.0]
         };
-        let leave_shooter_cost = (0.55 * epv_leave_term
-            + 0.45 * (ctx.shooter_gravity * ctx.shooter_gravity * 0.92))
-            .clamp(0.05, 1.05);
+        let h_vel_toward_rim =
+            ((h_vel[0] * h_to_rim_x + h_vel[1] * h_to_rim_y) / h_dist_rim).max(0.0);
+        // 持球主防人是否已失位落后
+        let handler_pos = ctx.handler_slot % 5;
+        let onball_def_slot = (0..5)
+            .find(|&dp| usize::from(ctx.eff_matchups[dp]).min(4) == handler_pos)
+            .map(|dp| ctx.def_idx * 5 + dp);
+        let primary_beaten = onball_def_slot.is_some_and(|ds| {
+            belief.actors[ds].active && {
+                let dxy = belief.actors[ds].pos_xy;
+                let d_rim = libm::hypot(ctx.rim_xy.0 - dxy[0], ctx.rim_xy.1 - dxy[1]);
+                d_rim > h_dist_rim - 0.15
+            }
+        });
+        let drive_depth_p = ((7.8 - h_dist_rim) / 4.8).clamp(0.0, 1.0);
+        let drive_speed_p = (h_vel_toward_rim / 5.5).clamp(0.0, 1.0);
+        let drive_boost = if ctx.handler_is_driving { 0.32 } else { 0.0 }
+            + if primary_beaten { 0.25 } else { 0.0 }
+            + if ctx.any_roller_visible || ctx.my_off_slip_or_roll {
+                0.22
+            } else {
+                0.0
+            };
+        let rim_threat_p = if ctx.has_handler && h_dist_rim < 11.5 {
+            (drive_depth_p * (0.45 + 0.55 * drive_speed_p) + drive_boost * drive_depth_p)
+                .clamp(0.0, 1.0)
+        } else if !ctx.has_handler && belief.ball.in_flight && !belief.ball.is_shot && h_dist_rim < 11.5 {
+            // 传球飞行中保持连续护筐风险（避免每次 0.4s 传球导致护筐场瞬间跌零引起往返折返）
+            (drive_depth_p * 0.50).clamp(0.08, 0.55)
+        } else if ctx.has_handler {
+            // 转换期持球人尚在远端，仍有基础护筐底噪
+            0.18
+        } else {
+            0.05
+        };
 
-        // 自身油漆区计时意识（NBA 防守三秒违例代价 ≈ 1 罚 + 对手球权，超过 1.6s 时自然拉出禁区重置）
-        let def_3s_risk = if own_paint_ds >= 16 {
-            ((f32::from(own_paint_ds) - 14.0) * 0.14).min(1.60)
+        // 2. 去中心化护筐覆盖检测（仅基于 WorldBelief，排除主防人）
+        let my_dist_rim = libm::hypot(ctx.rim_xy.0 - ctx.my_xy[0], ctx.rim_xy.1 - ctx.my_xy[1]);
+        let mut closer_rim_helpers = 0u8;
+        for d_pos in 0..5 {
+            let ds = ctx.def_idx * 5 + d_pos;
+            if ds == ctx.slot || Some(ds) == onball_def_slot || !belief.actors[ds].active {
+                continue;
+            }
+            let dxy = belief.actors[ds].pos_xy;
+            let dr = libm::hypot(ctx.rim_xy.0 - dxy[0], ctx.rim_xy.1 - dxy[1]);
+            if dr < 3.4 && dr + 0.35 < my_dist_rim {
+                closer_rim_helpers = closer_rim_helpers.saturating_add(1);
+            }
+        }
+        let help_dedup_scale = match closer_rim_helpers {
+            0 => 1.0,
+            1 => 0.24,
+            _ => 0.10,
+        };
+        let help_dup_pen = match closer_rim_helpers {
+            0 => 0.0_f32,
+            1 => 0.65_f32,
+            _ => 0.95_f32,
+        };
+
+        // 3. 篮下护筐锚点（沿持球人→篮筐连线距篮筐约 1.55m）
+        let (hx_int, hy_int) = ctx.nav_bounds.clamp(
+            ctx.rim_xy.0 - (h_to_rim_x / h_dist_rim) * 1.55,
+            ctx.rim_xy.1 - (h_to_rim_y / h_dist_rim) * 1.55,
+        );
+        let help_anchor_xy = [hx_int, hy_int];
+
+        // 4. 对位人接球投射威胁（在后场或远离三分线时自然衰减）
+        let off_dist_rim = libm::hypot(ctx.rim_xy.0 - off_lead_xy[0], ctx.rim_xy.1 - off_lead_xy[1]);
+        let dist_off_to_ball =
+            libm::hypot(off_lead_xy[0] - ctx.handler_xy[0], off_lead_xy[1] - ctx.handler_xy[1]);
+        let pass_flight_t = (dist_off_to_ball / 15.5).clamp(0.15, 0.72);
+        let range_factor = ((11.2 - off_dist_rim) / 3.5).clamp(0.05, 1.0);
+        let man_shot_epv = ((f64::from(ctx.my_off_shot_epv).max(f64::from(ctx.shooter_gravity) * 1.15))
+            * range_factor)
+            .clamp(0.08, 1.50);
+        // 越靠近球且越在射程内，传球到对位人的即时威胁越高
+        let pass_prox = ((11.0 - dist_off_to_ball) / 8.0).clamp(0.25, 1.0);
+        let pressure_scale = 0.85 + 0.30 * f64::from(coach.perimeter_pressure);
+        let man_weight = pass_prox * man_shot_epv * pressure_scale;
+
+        // 5. 防守三秒连续势垒参数
+        let def3s_active = self.ruleset.clocks.defensive_3sec_enabled && own_paint_ds >= 10;
+        let def3s_urgency = if def3s_active {
+            ((f64::from(own_paint_ds) - 10.0) / 10.0).clamp(0.0, 2.5)
         } else {
             0.0
         };
+        let off_to_rim_x = ctx.rim_xy.0 - off_lead_xy[0];
+        let off_to_rim_y = ctx.rim_xy.1 - off_lead_xy[1];
+        let off_to_rim_len = libm::hypot(off_to_rim_x, off_to_rim_y).max(0.2);
+        let or_ux = off_to_rim_x / off_to_rim_len;
+        let or_uy = off_to_rim_y / off_to_rim_len;
 
-        // 去中心化护框协防去重（仅读 WorldBelief，不偷读队友意图）：
-        // 若已有更近队友处于护框位或正向篮筐收缩，显著衰减自身 HelpRim 效用，根除多人扎堆油漆区
-        let mut rim_helpers_closer = 0u8;
-        let handler_off_pos = ctx.handler_slot % 5;
-        for d_pos in 0..5 {
-            let d_slot = ctx.def_idx * 5 + d_pos;
-            if d_slot == ctx.slot
-                || !belief.actors[d_slot].active
-                || (ctx.has_handler
-                    && usize::from(ctx.eff_matchups[d_pos]).min(4) == handler_off_pos)
-            {
-                continue;
-            }
-            let ds = &belief.actors[d_slot];
-            let to_rim_dx = ctx.rim_xy.0 - ds.pos_xy[0];
-            let to_rim_dy = ctx.rim_xy.1 - ds.pos_xy[1];
-            let td_rim = libm::hypot(to_rim_dx, to_rim_dy);
-            let vel_to_rim = if td_rim > 0.2 {
-                (ds.vel_xy[0] * to_rim_dx + ds.vel_xy[1] * to_rim_dy) / td_rim
+        // 连续失分函数 L_def(x)
+        let eval_loss = |pt: [f64; 2]| -> f64 {
+            // (a) 护筐到达时间损失
+            let d_help = libm::hypot(pt[0] - help_anchor_xy[0], pt[1] - help_anchor_xy[1]);
+            let t_help = d_help / my_max_spd;
+            let rim_loss = rim_threat_p
+                * help_dedup_scale
+                * (1.30 + 0.35 * f64::from(coach.help_aggressiveness))
+                * (t_help / (t_help + 0.52));
+
+            // (b) 扑防对位人时间差损失（与传球飞行时间直接对抗）
+            let d_man = libm::hypot(pt[0] - off_lead_xy[0], pt[1] - off_lead_xy[1]);
+            let t_close = d_man / my_max_spd;
+            let close_deficit = (t_close - pass_flight_t * 0.62).max(0.0);
+            let open_frac = close_deficit / (close_deficit + 0.30);
+            // 贴防内侧间距（保持在人与篮筐之间，避免绕到进攻人身后）
+            let rel_x = pt[0] - off_lead_xy[0];
+            let rel_y = pt[1] - off_lead_xy[1];
+            let along_rim = rel_x * or_ux + rel_y * or_uy;
+            let wrong_side_pen = if along_rim < 0.55 {
+                (0.55 - along_rim) * 0.28
             } else {
                 0.0
             };
-            if td_rim + 0.35 < my_dist_rim && (td_rim < 3.4 || (td_rim < 5.0 && vel_to_rim > 0.8)) {
-                rim_helpers_closer += 1;
-            }
-        }
-        let help_dup_pen = (f32::from(rim_helpers_closer) * 0.58).min(1.20);
+            // 球-你-人微幅偏向球侧（保持视野兼顾球与人）
+            let d_ball_pt = libm::hypot(pt[0] - ctx.handler_xy[0], pt[1] - ctx.handler_xy[1]);
+            let vision_bias = (d_ball_pt / 24.0) * 0.05;
+            let man_loss = man_weight * (0.14 + 0.86 * open_frac) + wrong_side_pen + vision_bias;
 
-        HelpDecisionMetrics {
-            help_iq,
-            blk,
-            rim_reachability,
-            handler_dist_rim,
-            threat_intensity,
-            leave_shooter_cost,
-            def_3s_risk,
-            rim_helpers_closer,
-            help_dup_pen,
-        }
-    }
+            // (c) 防守三秒连续势垒
+            let paint_barrier = if def3s_urgency > 0.0
+                && self.geom.is_in_paint(pt[0], pt[1], ctx.attack_dir, 0.20)
+                && d_man > 1.25
+            {
+                0.55 * def3s_urgency * def3s_urgency
+            } else {
+                0.0
+            };
 
-    fn push_defense_help_and_stunt(
-        &self,
-        ctx: &DefenseCtx,
-        metrics: &HelpDecisionMetrics,
-        guarding_active_screener: bool,
-        dist_off_to_ball: f64,
-        out: &mut AffordanceSet,
-    ) {
-        let mem = &self.player_harnesses[ctx.slot].memory;
-        let coach = &self.coach_intents[ctx.def_idx];
+            // (d) 真实动力学到达时间代价（包含当前速度惯性与逆向制动）
+            let dt_move =
+                kinematic_arrival_time_s(ctx.my_xy, my_vel, pt, my_max_spd, my_max_acc);
+            let kin_cost = 0.14 * dt_move;
 
-        // A. HelpRim（深度协防护框）：首要职责归属弱侧 LowMan（或掩护者主防/应急无护框者补位），
-        //    强侧一传位与弱侧外线射手盯防者严守外线纪律，不盲目收缩油漆区。
-        let allow_help_rim = match ctx.shell.role {
-            ShellRole::LowMan => {
-                ctx.shell.rim_help_triggered
-                    || ctx.shell.handler_beat_primary
-                    || guarding_active_screener
-                    || ctx.my_off_slip_or_roll
-            }
-            ShellRole::NailHelper => {
-                guarding_active_screener
-                    || ctx.my_off_slip_or_roll
-                    || (metrics.rim_helpers_closer == 0
-                        && metrics.handler_dist_rim < 4.2
-                        && (ctx.shell.handler_beat_primary || metrics.handler_dist_rim < 3.4))
-            }
-            ShellRole::StrongSideDeny => {
-                guarding_active_screener
-                    || ctx.my_off_slip_or_roll
-                    || (metrics.rim_helpers_closer == 0
-                        && metrics.handler_dist_rim < 3.0
-                        && ctx.shell.handler_beat_primary)
-            }
-            ShellRole::WeakSidePerimeter => {
-                guarding_active_screener
-                    || ctx.my_off_slip_or_roll
-                    || (metrics.rim_helpers_closer == 0
-                        && metrics.handler_dist_rim < 3.6
-                        && (ctx.shell.handler_beat_primary || metrics.handler_dist_rim < 3.0))
-            }
-            ShellRole::OnBall => false,
+            rim_loss + man_loss + paint_barrier + kin_cost
         };
-        let my_off_actor = &self.player_harnesses[ctx.slot].belief.actors[ctx.my_off_slot];
-        let screener_set_ramp = if guarding_active_screener
-            && my_off_actor.active
-            && my_off_actor.action_cue == PlayerActionState::SetScreen as u8
-        {
-            (1.0 - f32::from(my_off_actor.staleness_ticks) * 0.25).clamp(0.0, 1.0)
+
+        // 6. 0-alloc 17 点几何采样（严格 180° 主客对称）
+        let lerp_clamp = |a: [f64; 2], b: [f64; 2], t: f64| -> [f64; 2] {
+            let (x, y) = ctx
+                .nav_bounds
+                .clamp(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+            [x, y]
+        };
+        let tri_clamp = |w_off: f64, w_help: f64, w_ball: f64| -> [f64; 2] {
+            let (x, y) = ctx.nav_bounds.clamp(
+                off_lead_xy[0] * w_off + help_anchor_xy[0] * w_help + ctx.handler_xy[0] * w_ball,
+                off_lead_xy[1] * w_off + help_anchor_xy[1] * w_help + ctx.handler_xy[1] * w_ball,
+            );
+            [x, y]
+        };
+        let paint_edge_y = (self.geom.paint_width_m * 0.5 + 0.45).min(ctx.nav_bounds.max_y);
+        let tap_out_pos = {
+            let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], paint_edge_y);
+            [x, y]
+        };
+        let tap_out_neg = {
+            let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], -paint_edge_y);
+            [x, y]
+        };
+        let clamp_pt = |x: f64, y: f64| -> [f64; 2] {
+            let (cx, cy) = ctx.nav_bounds.clamp(x, y);
+            [cx, cy]
+        };
+        let inertia_pt = clamp_pt(ctx.my_xy[0] + my_vel[0] * 0.25, ctx.my_xy[1] + my_vel[1] * 0.25);
+        let samples: [[f64; 2]; 18] = [
+            ctx.my_xy,
+            inertia_pt,
+            lerp_clamp(off_lead_xy, help_anchor_xy, 0.08),
+            lerp_clamp(off_lead_xy, help_anchor_xy, 0.22),
+            lerp_clamp(off_lead_xy, help_anchor_xy, 0.38),
+            lerp_clamp(off_lead_xy, help_anchor_xy, 0.55),
+            lerp_clamp(off_lead_xy, help_anchor_xy, 0.75),
+            lerp_clamp(off_lead_xy, help_anchor_xy, 0.95),
+            tri_clamp(0.65, 0.20, 0.15),
+            tri_clamp(0.45, 0.35, 0.20),
+            tri_clamp(0.30, 0.50, 0.20),
+            tri_clamp(0.20, 0.65, 0.15),
+            tap_out_pos,
+            tap_out_neg,
+            clamp_pt(ctx.my_xy[0] + 0.70, ctx.my_xy[1]),
+            clamp_pt(ctx.my_xy[0] - 0.70, ctx.my_xy[1]),
+            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] + 0.70),
+            clamp_pt(ctx.my_xy[0], ctx.my_xy[1] - 0.70),
+        ];
+
+        let mut best_xy = samples[0];
+        let mut best_loss = eval_loss(best_xy);
+        for &pt in &samples[1..] {
+            let loss = eval_loss(pt);
+            if loss + 1.0e-9 < best_loss {
+                best_loss = loss;
+                best_xy = pt;
+            }
+        }
+        // 1 步局部对称细化（±0.35m）
+        let refine: [[f64; 2]; 4] = [
+            clamp_pt(best_xy[0] + 0.35, best_xy[1]),
+            clamp_pt(best_xy[0] - 0.35, best_xy[1]),
+            clamp_pt(best_xy[0], best_xy[1] + 0.35),
+            clamp_pt(best_xy[0], best_xy[1] - 0.35),
+        ];
+        for &pt in &refine {
+            let loss = eval_loss(pt);
+            if loss + 1.0e-9 < best_loss {
+                best_loss = loss;
+                best_xy = pt;
+            }
+        }
+
+        // 7. 语义标签映射（仅用于诊断与姿态区分，底层坐标完全连续、零跳变）
+        let d_best_help = libm::hypot(best_xy[0] - help_anchor_xy[0], best_xy[1] - help_anchor_xy[1]);
+        let d_best_man = libm::hypot(best_xy[0] - off_lead_xy[0], best_xy[1] - off_lead_xy[1]);
+        let d_best_rim = libm::hypot(best_xy[0] - ctx.rim_xy.0, best_xy[1] - ctx.rim_xy.1);
+        let prev_was_help = self.player_harnesses[ctx.slot].intent.kind == IntentKind::HelpRim;
+        let is_rim_help = if prev_was_help {
+            rim_threat_p > 0.22
+                && help_dup_pen == 0.0
+                && d_best_help < d_best_man + 0.55
+                && d_best_rim < 4.6
+        } else {
+            rim_threat_p > 0.34
+                && help_dup_pen == 0.0
+                && d_best_help + 0.35 < d_best_man
+                && d_best_rim < 4.2
+        };
+        let kind = if is_rim_help {
+            IntentKind::HelpRim
+        } else {
+            IntentKind::DenyPass
+        };
+        let late_stay_bonus = if ctx.adv.situation == CourtSituation::LateClock {
+            0.08_f32
         } else {
             0.0_f32
         };
-        if allow_help_rim {
-            // 真实挡拆 Drop 沉退站位（C⁰ 连续、180° 对称）：
-            // 对位掩护大个时按持球人距筐距离、Drop 偏置与掩护人顺下距筐进度平滑构建 [1.65m, 3.65m] Drop 口袋，
-            // 兼顾干扰急停中投/抛投与保护顺下扣篮；持球人深入或掩护人顺下逼近篮筐时连续回缩至 1.65m 护筐位。
-            let my_off_dist_rim = libm::hypot(
-                ctx.rim_xy.0 - ctx.my_off_xy[0],
-                ctx.rim_xy.1 - ctx.my_off_xy[1],
-            );
-            let roll_retract_ramp = if ctx.my_off_slip_or_roll {
-                ((my_off_dist_rim - 3.0) / 2.2).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let drop_blend = if guarding_active_screener {
-                let perim_ramp = ((metrics.handler_dist_rim - 4.2) / 3.5).clamp(0.0, 1.0);
-                let drop_scale = ((f64::from(coach.pnr_drop_bias) - 0.25) / 0.45).clamp(0.0, 1.0);
-                perim_ramp * drop_scale * roll_retract_ramp
-            } else {
-                0.0
-            };
-            let drop_pocket_depth = 1.65 + drop_blend * 2.00;
-            let drop_y_scale = 0.35 + 0.13 * drop_blend;
-            let (hrx, hry) = ctx.nav_bounds.clamp(
-                ctx.rim_xy.0 - ctx.attack_dir * drop_pocket_depth,
-                (ctx.handler_xy[1] * drop_y_scale).clamp(-2.4, 2.4),
-            );
-            let help_rim_xy = [hrx, hry];
-            let pnr_drop_awareness = if guarding_active_screener { 0.18 } else { 0.0 };
-            let roller_tag_awareness = if ctx.my_off_slip_or_roll {
-                0.16_f32
-            } else if ctx.any_roller_visible {
-                0.10_f32 * metrics.rim_reachability
-            } else {
-                0.0
-            };
-            // 空门护筐真实 EPV 差值：篮下无人护筐时的空篮期望 (~1.38 PPP) 显著高于横传弱侧底角三分 (~0.96 PPP)，
-            // 持球人越接近篮筐且油漆区无更近协防人时，LowMan 与应急补位人的护筐边际收益连续上升。
-            let empty_paint_urgency =
-                if metrics.rim_helpers_closer == 0 && ctx.shell.rim_help_triggered {
-                    let prox = ((5.8 - metrics.handler_dist_rim).clamp(0.0, 3.8) / 3.8) as f32;
-                    let beat_boost = if ctx.shell.handler_beat_primary {
-                        0.16_f32
-                    } else {
-                        0.0
-                    };
-                    if ctx.shell.role == ShellRole::LowMan {
-                        0.22 + prox * 0.36 + beat_boost
-                    } else {
-                        prox * 0.30 + beat_boost
-                    }
-                } else if ctx.shell.role == ShellRole::LowMan && ctx.shell.rim_help_triggered {
-                    0.12_f32
-                } else {
-                    0.0
-                };
-            let transition_rim_urgency = if ctx.adv.situation == CourtSituation::Transition
-                && ctx.shell.role == ShellRole::LowMan
-                && metrics.handler_dist_rim < 9.5
-            {
-                0.14_f32
-            } else {
-                0.0_f32
-            };
-            let help_rim_benefit = 0.55
-                + metrics.threat_intensity * 0.52
-                + metrics.rim_reachability * 0.25
-                + metrics.blk * 0.16
-                + metrics.help_iq * 0.12
-                + pnr_drop_awareness
-                + roller_tag_awareness
-                + empty_paint_urgency
-                + transition_rim_urgency;
-            // 边际 EPV 权衡：当 LowMan（或空门应急补位人）面对无人补防的直杀篮下时，
-            // 放空弱侧射手的真实边际敞口经横传风险与 X-Out 轮转折扣后低于目送空篮，坚决收缩护筐。
-            // 连续应急斜坡：主防失位或持球人逼近篮下 3.0m 时完全启动护筐折扣；
-            // 主防未失位且球在 4.0m 外时保持高放空代价，避免为夹击已被控制的突破手而白放底角顶级射手，同时消除 3.2m 边界跳变。
-            let emergency_blend = if ctx.shell.handler_beat_primary {
-                1.0_f32
-            } else {
-                ((4.0 - metrics.handler_dist_rim) / 1.0).clamp(0.0, 1.0) as f32
-            };
-            let help_leave_cost = if metrics.rim_helpers_closer == 0 && ctx.shell.rim_help_triggered
-            {
-                if ctx.shell.role == ShellRole::LowMan {
-                    let (emerg_m, contain_m) = if ctx.shell.weak_side_xout_ready {
-                        (0.22_f32, 0.62_f32)
-                    } else {
-                        (0.32_f32, 0.78_f32)
-                    };
-                    metrics.leave_shooter_cost
-                        * (contain_m + (emerg_m - contain_m) * emergency_blend)
-                } else {
-                    metrics.leave_shooter_cost * 0.42
-                }
-            } else {
-                // 对位掩护人正在定桩设障而非底角等球投三分，执行 Drop 沉退时的外线放空边际代价随可见度连续折扣
-                metrics.leave_shooter_cost * (0.65 - 0.40 * screener_set_ramp)
-            };
-            out.push(Affordance {
-                kind: IntentKind::HelpRim,
-                target_slot: ctx.handler_slot as u8,
-                target_xy: help_rim_xy,
-                expected_value: help_rim_benefit,
-                spacing_value: 0.0,
-                coach_alignment: 0.0,
-                risk_cost: help_leave_cost
-                    + mem.foul_trouble_caution * 0.12
-                    + metrics.def_3s_risk
-                    + metrics.help_dup_pen,
-                commit_ticks: 6,
-                abort_mask: abort_flags::POSSESSION_CHANGED
-                    | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::PASS_IN_FLIGHT
-                    | abort_flags::SHOT_RELEASED
-                    | abort_flags::ARRIVED_TARGET,
-            });
-        }
+        // 将最小失分映射为同货币防守效用（无协防/不站位时的未干扰威胁减去最优站位残余失分 = 实际挽回的 EPV）
+        let rim_uncontested = rim_threat_p
+            * help_dedup_scale
+            * (1.30 + 0.35 * f64::from(coach.help_aggressiveness));
+        let uncontested_threat = man_weight + rim_uncontested;
+        let saved_epv = (uncontested_threat - best_loss).max(0.0) as f32;
+        let expected_value =
+            (HALFCOURT_BASE_EPV * 0.34 + saved_epv * 0.72 + late_stay_bonus).max(0.25);
+        let risk_cost = 0.04_f32;
 
-        // B. StuntRecover（假协防/钉子位延误回撤）：首要由 NailHelper 在突破越过外线平面时触发，
-        //    其余角色仅在面对掩护延误或强侧近距离突破时触发，杜绝无球防守人原地乱晃。
-        let allow_stunt = match ctx.shell.role {
-            ShellRole::NailHelper => {
-                ctx.shell.handler_penetrating_perimeter || guarding_active_screener
-            }
-            ShellRole::LowMan => {
-                ctx.shell.handler_penetrating_perimeter
-                    || guarding_active_screener
-                    || ctx.any_roller_visible
-            }
-            ShellRole::StrongSideDeny => {
-                guarding_active_screener
-                    || (ctx.shell.handler_penetrating_perimeter
-                        && metrics.handler_dist_rim < 4.5
-                        && dist_off_to_ball < 4.2)
-            }
-            ShellRole::WeakSidePerimeter => guarding_active_screener || ctx.any_roller_visible,
-            ShellRole::OnBall => false,
-        };
-        if allow_stunt {
-            let (stx, sty) = if ctx.shell.role == ShellRole::NailHelper && !guarding_active_screener
-            {
-                ctx.nav_bounds.clamp(
-                    ctx.my_off_xy[0] * 0.45
-                        + ctx.shell.nail_xy[0] * 0.35
-                        + ctx.handler_xy[0] * 0.20,
-                    ctx.my_off_xy[1] * 0.45
-                        + ctx.shell.nail_xy[1] * 0.35
-                        + ctx.handler_xy[1] * 0.20,
-                )
-            } else if guarding_active_screener {
-                // 挡拆高延误/夹击（High Show / Blitz）：随 pnr_blitz_bias 平滑前顶至掩护上沿（持球人近筐侧 1.05m），
-                // 真正延误持球人出球并迫使短顺下，而非滞留在掩护人身后
-                let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];
-                let h_to_rim_y = ctx.rim_xy.1 - ctx.handler_xy[1];
-                let h_to_rim_len = libm::hypot(h_to_rim_x, h_to_rim_y).max(0.2);
-                let hedge_x = ctx.handler_xy[0] + (h_to_rim_x / h_to_rim_len) * 1.05;
-                let hedge_y = ctx.handler_xy[1] + (h_to_rim_y / h_to_rim_len) * 1.05;
-                let soft_x = ctx.my_off_xy[0] * 0.55 + ctx.handler_xy[0] * 0.45;
-                let soft_y = ctx.my_off_xy[1] * 0.55 + ctx.handler_xy[1] * 0.45;
-                let blitz_ramp = ((f64::from(coach.pnr_blitz_bias) - 0.30) / 0.40).clamp(0.0, 1.0);
-                ctx.nav_bounds.clamp(
-                    soft_x * (1.0 - blitz_ramp) + hedge_x * blitz_ramp,
-                    soft_y * (1.0 - blitz_ramp) + hedge_y * blitz_ramp,
-                )
-            } else {
-                ctx.nav_bounds.clamp(
-                    ctx.my_off_xy[0] * 0.55 + ctx.handler_xy[0] * 0.45,
-                    ctx.my_off_xy[1] * 0.55 + ctx.handler_xy[1] * 0.45,
-                )
-            };
-            let stunt_xy = [stx, sty];
-            let pnr_hedge_awareness = if guarding_active_screener {
-                0.18
-            } else if ctx.any_roller_visible {
-                0.06_f32
-            } else {
-                0.0
-            };
-            let stunt_benefit = 0.62
-                + metrics.threat_intensity * 0.34
-                + metrics.help_iq * 0.14
-                + pnr_hedge_awareness;
-            let stunt_leave_cost = metrics.leave_shooter_cost * (0.22 - 0.10 * screener_set_ramp);
-            out.push(Affordance {
-                kind: IntentKind::StuntRecover,
-                target_slot: ctx.my_off_slot as u8,
-                target_xy: stunt_xy,
-                expected_value: stunt_benefit,
-                spacing_value: 0.0,
-                coach_alignment: 0.0,
-                risk_cost: stunt_leave_cost,
-                commit_ticks: 5,
-                abort_mask: abort_flags::POSSESSION_CHANGED
-                    | abort_flags::BALL_OWNER_CHANGED
-                    | abort_flags::PASS_IN_FLIGHT
-                    | abort_flags::SHOT_RELEASED
-                    | abort_flags::ARRIVED_TARGET,
-            });
+        OffBallDefEquilibrium {
+            kind,
+            target_xy: best_xy,
+            expected_value,
+            risk_cost,
+            rim_threat_p,
+            help_dup_pen,
+            help_anchor_xy,
         }
     }
 
-    /// M63：联防动态随球联动与防区接管（支持 Zone23 / Zone32 / Zone131，0-alloc、180° Home/Away 严格对称）。
     fn push_defense_zone(&self, ctx: &DefenseCtx, out: &mut AffordanceSet) {
         use crate::engine::l4_coach::coach_intent::DefensiveShellStructure;
 

@@ -180,19 +180,6 @@ pub(super) struct DefenseCtx {
     pub my_off_shot_epv: f32,
 }
 
-/// 无球协防与假协防决策共享物理度量（0-alloc, `Copy`）。
-#[derive(Debug, Clone, Copy)]
-pub(super) struct HelpDecisionMetrics {
-    pub help_iq: f32,
-    pub blk: f32,
-    pub rim_reachability: f32,
-    pub handler_dist_rim: f64,
-    pub threat_intensity: f32,
-    pub leave_shooter_cost: f32,
-    pub def_3s_risk: f32,
-    pub rim_helpers_closer: u8,
-    pub help_dup_pen: f32,
-}
 
 /// 仅通过 `WorldBelief` 扫描最近防守人与方向性护框走廊（Directional Rim-Protection Corridor）。
 #[inline]
@@ -634,6 +621,57 @@ pub(super) fn eval_belief_shot_epv(
     }
 }
 
+/// 闭式物理到达时间估算（秒，0-alloc、严格 180° 旋转对称）：
+/// 计入当前速度矢量 `my_vel` 沿目标方向的逆向制动与折返距离、横向动量偏转时间，以及前向加速/巡航行程。
+/// 用于为连续价值/风险场提供真实的动力学切换代价，自然抑制高频折返抖动。
+#[inline]
+pub(in crate::engine::l3_cognition) fn kinematic_arrival_time_s(
+    my_xy: [f64; 2],
+    my_vel: [f64; 2],
+    target_xy: [f64; 2],
+    max_spd: f64,
+    max_acc: f64,
+) -> f64 {
+    let dx = target_xy[0] - my_xy[0];
+    let dy = target_xy[1] - my_xy[1];
+    let dist = libm::hypot(dx, dy);
+    let vmax = max_spd.max(1.0);
+    let amax = max_acc.max(1.0);
+    if dist < 1.0e-4 {
+        // 停在原地仍需制动当前速度
+        let cur_spd = libm::hypot(my_vel[0], my_vel[1]);
+        return (cur_spd / amax) * 0.5;
+    }
+    let ux = dx / dist;
+    let uy = dy / dist;
+    let v_par = my_vel[0] * ux + my_vel[1] * uy;
+    let vx_perp = my_vel[0] - v_par * ux;
+    let vy_perp = my_vel[1] - v_par * uy;
+    let v_perp = libm::hypot(vx_perp, vy_perp);
+
+    // 1. 若当前速度背离目标，须先制动再反向加速，产生额外制动时间与折返距离
+    let (t_brake, d_eff, v0) = if v_par < 0.0 {
+        let tb = (-v_par) / amax;
+        let d_rev = (v_par * v_par) / (2.0 * amax);
+        (tb, dist + d_rev, 0.0)
+    } else {
+        (0.0, dist, v_par.min(vmax))
+    };
+
+    // 2. 横向动量偏转时间（受地面最大加速度约束）
+    let t_turn = (v_perp / amax) * 0.65;
+
+    // 3. 前向梯形/三角形速度剖面闭式时间
+    let d_to_vmax = ((vmax * vmax - v0 * v0).max(0.0)) / (2.0 * amax);
+    let t_fwd = if d_eff >= d_to_vmax {
+        (vmax - v0) / amax + (d_eff - d_to_vmax) / vmax
+    } else {
+        let v_peak = libm::sqrt((v0 * v0 + 2.0 * amax * d_eff).max(0.0));
+        (v_peak - v0) / amax
+    };
+    t_brake + t_turn + t_fwd
+}
+
 #[cfg(test)]
 mod pass_lane_tests {
     use super::*;
@@ -668,6 +706,22 @@ mod pass_lane_tests {
         assert!(
             target_def < 0.70,
             "defender running shoulder-to-shoulder with receiver must stay tight at catch time (got {target_def:.2}m)"
+        );
+    }
+
+    #[test]
+    fn kinematic_arrival_time_penalizes_reversal_and_is_180_symmetric() {
+        let t_fwd = kinematic_arrival_time_s([0.0, 0.0], [5.0, 0.0], [4.0, 0.0], 7.5, 8.0);
+        let t_rev = kinematic_arrival_time_s([0.0, 0.0], [-5.0, 0.0], [4.0, 0.0], 7.5, 8.0);
+        assert!(
+            t_rev > t_fwd + 0.8,
+            "reversing from 5 m/s must cost >0.8s more than continuing forward: fwd={t_fwd:.3}, rev={t_rev:.3}"
+        );
+        let t_a = kinematic_arrival_time_s([2.5, -1.3], [3.2, 1.4], [-3.1, 4.2], 7.5, 8.0);
+        let t_b = kinematic_arrival_time_s([-2.5, 1.3], [-3.2, -1.4], [3.1, -4.2], 7.5, 8.0);
+        assert!(
+            (t_a - t_b).abs() < 1e-12,
+            "kinematic_arrival_time_s must be exact 180-deg symmetric: {t_a} vs {t_b}"
         );
     }
 }
