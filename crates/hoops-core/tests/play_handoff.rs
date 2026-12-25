@@ -2,72 +2,11 @@ mod common;
 
 use common::make_init_spec_with_ruleset;
 use hoops_core::rules::set_clocks_exact_ds;
-use hoops_core::state::RoleBindings;
-use hoops_core::tactics::assign_playbook_roles;
 use hoops_core::*;
 
-/// Legacy replay tick 765 provides the geometry and the actual handler: away
-/// White, global slot 6; the next scripted assignment is a weak corner spacer.
-fn white_766(graph: bool, paint_urgent: bool) -> (SimulationEngine, VecSimSink) {
-    let mut spec = make_init_spec_with_ruleset(76, RuleSet::nba_default(), "h", "a", 12);
-    let pool: Vec<_> = (0..5u8)
-        .map(|p| (p, &spec.away_team.players[usize::from(p)]))
-        .collect();
-    let bindings = assign_playbook_roles(&spec.playbooks[0], &pool);
-    let owner_role = bindings.iter().position(|&p| p == 1).unwrap();
-    let creator_role = if owner_role == 0 { 1 } else { 0 };
-    let a = (0, 1, 2, 0, 0.0, 0.0, 0.82);
-    let mut next = [a; 5];
-    next[creator_role] = (1, 5, 1, 4, 0.5, 0.0, 0.96);
-    let id = spec.playbooks[0].play_id;
-    let previous = spec.playbooks[0].phases[0];
-    spec.playbooks[0].phases[0] = CompiledPlayPhase {
-        max_duration_ds: 30,
-        exit_trigger_kind: PhaseExitTriggerKind::TimerFallbackOnly,
-        exit_target_role: creator_role as u8,
-        exit_fallback_ds: 24,
-        ..previous
-    };
-    spec.playbooks[0].phases.push(CompiledPlayPhase {
-        actions: next,
-        exit_target_role: creator_role as u8,
-        exit_trigger_kind: PhaseExitTriggerKind::OnPassCompleted,
-        ..previous
-    });
-    if graph {
-        let map = |a: (u8, u8, u8, u8, f64, f64, f64)| CompiledActionV2 {
-            action_kind: PlayActionKindV2::from_u8(a.0).unwrap(),
-            anchor_kind: a.1,
-            side_tag: a.2,
-            target_role: a.3,
-            dx_m: a.4,
-            dy_m: a.5,
-            tempo: a.6,
-            screen_angle_rad: 0.0,
-            cut_kind: 0,
-        };
-        let graph = CompiledPlaybookGraphV2 {
-            play_id: id,
-            initial_node: 0,
-            nodes: vec![
-                CompiledPlayNodeV2 {
-                    node_id: 0,
-                    actions: previous.actions.map(map),
-                    max_duration_ds: 24,
-                    fallback_node: Some(1),
-                },
-                CompiledPlayNodeV2 {
-                    node_id: 1,
-                    actions: next.map(map),
-                    max_duration_ds: 40,
-                    fallback_node: None,
-                },
-            ],
-            edges: vec![],
-        };
-        graph.validate().unwrap();
-        spec.playbook_graphs.push(graph);
-    }
+/// Frozen live-ball geometry from the White paint-exit regression (tick 766).
+fn white_766() -> (SimulationEngine, VecSimSink) {
+    let spec = make_init_spec_with_ruleset(76, RuleSet::nba_default(), "h", "a", 12);
     let mut sink = VecSimSink::default();
     let mut e = SimulationEngine::new(&spec, &mut sink).unwrap();
     e.state.sim_tick = 766;
@@ -78,10 +17,8 @@ fn white_766(graph: bool, paint_urgent: bool) -> (SimulationEngine, VecSimSink) 
     e.state.ball.last_team_control_side = Some(CommandSide::Away);
     e.state.ball.ball_state = BallState::Dribble;
     e.state.ball.position_m = [-12.382, -3.596, 1.079];
-    e.state.active_play_id[1] = id;
     e.state.play_phase_idx[1] = 0;
     e.state.play_phase_elapsed_ds[1] = 23;
-    e.state.slot_bindings[1] = RoleBindings::from_raw_slots(bindings);
     set_clocks_exact_ds(&mut e.state, 6451, Some(167));
     e.state.game_clock_running = true;
     e.state.shot_clock_running = true;
@@ -108,13 +45,13 @@ fn white_766(graph: bool, paint_urgent: bool) -> (SimulationEngine, VecSimSink) 
     white.vy_m_s = 3.6;
     white.action_state = PlayerActionState::Dribble;
     white.footwork.dribble_status = DribbleStatus::Dribbling;
-    white.paint_timer_ds = if paint_urgent { 17 } else { 0 };
+    white.paint_timer_ds = 17;
     (e, sink)
 }
 
 #[test]
-fn paint_exit_overrides_the_handoff_target() {
-    let (mut e, mut sink) = white_766(false, true);
+fn urgent_paint_exit_targets_outside_the_lane() {
+    let (mut e, mut sink) = white_766();
     let white = &mut e.state.players[16];
     white.x_m = -11.1;
     white.y_m = -1.9;

@@ -1469,6 +1469,21 @@ fn defensive_three_seconds_awards_one_free_throw_with_frontcourt_reset_clock() {
         )));
 }
 
+/// Advance the real prep phase, stopping one tick before the 12-tick release
+/// so each case can position its lane occupants at the instant being tested.
+fn prepare_free_throw_release(engine: &mut SimulationEngine, sink: &mut VecSimSink) {
+    let prep_stage = engine.state.ft_sub_stage;
+    assert!(matches!(prep_stage, 0 | 3));
+    assert_eq!(engine.state.ft_stage_ticks, 0);
+    for _ in 0..11 {
+        assert!(matches!(
+            engine.step(sink),
+            StepStatus::TickCompleted { .. }
+        ));
+        assert_eq!(engine.state.ft_sub_stage, prep_stage);
+    }
+}
+
 #[test]
 fn free_throw_lane_violation_outcomes_follow_league_rules() {
     fn resolve_live_last_free_throw(
@@ -1496,10 +1511,7 @@ fn free_throw_lane_violation_outcomes_follow_league_rules() {
             is_technical_or_flagrant: false,
             on_complete: PostFtOutcome::LiveReboundOnLastMiss,
         });
-        for _ in 0..4 {
-            let status = engine.step(&mut sink);
-            assert!(matches!(status, StepStatus::TickCompleted { .. }));
-        }
+        prepare_free_throw_release(&mut engine, &mut sink);
 
         let home_lineup = engine.state.team_states[0].active_lineup_slots;
         let away_lineup = engine.state.team_states[1].active_lineup_slots;
@@ -1598,12 +1610,7 @@ fn free_throw_lane_violation_outcomes_follow_league_rules() {
     )));
     // The replacement attempt is itself an official FTA and carries bit1, even though
     // the defense no longer violates on the retry; the cancelled miss above stays excluded.
-    for _ in 0..4 {
-        assert!(matches!(
-            nba_defensive_miss.step(&mut nba_miss_sink),
-            StepStatus::TickCompleted { .. }
-        ));
-    }
+    prepare_free_throw_release(&mut nba_defensive_miss, &mut nba_miss_sink);
     let retry_shooter = nba_defensive_miss.state.ft_series_queue.items
         [usize::from(nba_defensive_miss.state.ft_series_queue.len) - 1]
         .unwrap()
@@ -1846,10 +1853,7 @@ fn light_players_in_free_throw_lane_slots_are_not_violators() {
             is_technical_or_flagrant: false,
             on_complete: PostFtOutcome::LiveReboundOnLastMiss,
         });
-        for _ in 0..4 {
-            let status = engine.step(&mut sink);
-            assert!(matches!(status, StepStatus::TickCompleted { .. }));
-        }
+        prepare_free_throw_release(&mut engine, &mut sink);
         // 所有非罚球人都变成 79 kg（碰撞半径 0.246 m）：旧的足迹判定会把他们当成离开槽位。
         for team_idx in 0..2 {
             for &roster in &engine.state.team_states[team_idx].active_lineup_slots {

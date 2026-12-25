@@ -264,7 +264,11 @@ fn axiom_unequal_mass_opposing_head_on_conserves_momentum_and_no_energy_gain() {
     };
     let pairs = run_swept_ccd_step(&mut actors, dt, 1, hooks, &mut audit, &mut [0.0; 10]);
 
-    assert_eq!(pairs.len(), 1, "head-on opposing collision must be reported");
+    assert_eq!(
+        pairs.len(),
+        1,
+        "head-on opposing collision must be reported"
+    );
     assert_no_overlap_and_in_bounds(&actors, 1.0e-4);
     assert_sub_segments_cover_full_step(&audit, dt);
 
@@ -636,12 +640,24 @@ fn axiom_determinism_and_180_symmetry_open_court_multi_contact() {
     let dt = 0.1;
     let bounds = default_bounds(0.32);
     let base = vec![
-        make_actor(0, 0, 1.00, 0.20, 4.5, 0.8, 82.0, 0.28, 0.8, 0.6, 0.22, 0.32, bounds),
-        make_actor(1, 1, 2.15, 0.85, -3.5, -2.0, 96.0, 0.28, -0.6, 0.8, 0.24, 0.30, bounds),
-        make_actor(2, 2, 1.55, -0.65, 0.5, 5.2, 108.0, 0.29, 0.0, 1.0, 0.25, 0.31, bounds),
-        make_actor(5, 5, 1.75, 0.25, -4.2, 0.5, 91.0, 0.28, -1.0, 0.0, 0.22, 0.32, bounds),
-        make_actor(6, 6, 2.45, -0.15, -5.0, 2.2, 115.0, 0.30, -0.7, -0.7, 0.26, 0.32, bounds),
-        make_actor(7, 7, 1.25, 1.05, 2.2, -4.8, 78.0, 0.27, 0.5, -0.8660254, 0.21, 0.29, bounds),
+        make_actor(
+            0, 0, 1.00, 0.20, 4.5, 0.8, 82.0, 0.28, 0.8, 0.6, 0.22, 0.32, bounds,
+        ),
+        make_actor(
+            1, 1, 2.15, 0.85, -3.5, -2.0, 96.0, 0.28, -0.6, 0.8, 0.24, 0.30, bounds,
+        ),
+        make_actor(
+            2, 2, 1.55, -0.65, 0.5, 5.2, 108.0, 0.29, 0.0, 1.0, 0.25, 0.31, bounds,
+        ),
+        make_actor(
+            5, 5, 1.75, 0.25, -4.2, 0.5, 91.0, 0.28, -1.0, 0.0, 0.22, 0.32, bounds,
+        ),
+        make_actor(
+            6, 6, 2.45, -0.15, -5.0, 2.2, 115.0, 0.30, -0.7, -0.7, 0.26, 0.32, bounds,
+        ),
+        make_actor(
+            7, 7, 1.25, 1.05, 2.2, -4.8, 78.0, 0.27, 0.5, -0.8660254, 0.21, 0.29, bounds,
+        ),
     ];
     assert_no_overlap_and_in_bounds(&base, 0.0);
 
@@ -652,9 +668,30 @@ fn axiom_determinism_and_180_symmetry_open_court_multi_contact() {
     let mut audit_a = AuditGroundTruthRecord::default();
     let mut audit_b = AuditGroundTruthRecord::default();
     let mut audit_rot = AuditGroundTruthRecord::default();
-    run_swept_ccd_step(&mut run_a, dt, 1, CcdDebugHooks::default(), &mut audit_a, &mut [0.0; 10]);
-    run_swept_ccd_step(&mut run_b, dt, 1, CcdDebugHooks::default(), &mut audit_b, &mut [0.0; 10]);
-    run_swept_ccd_step(&mut run_rot, dt, 1, CcdDebugHooks::default(), &mut audit_rot, &mut [0.0; 10]);
+    run_swept_ccd_step(
+        &mut run_a,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_a,
+        &mut [0.0; 10],
+    );
+    run_swept_ccd_step(
+        &mut run_b,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_b,
+        &mut [0.0; 10],
+    );
+    run_swept_ccd_step(
+        &mut run_rot,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_rot,
+        &mut [0.0; 10],
+    );
 
     assert_bitwise_equal(&run_a, &run_b, "open_court_rerun");
     assert_rotated_180_equal(&run_a, &run_rot, 1.0e-9, "open_court_180_symmetry");
@@ -680,9 +717,30 @@ fn axiom_180_symmetry_wall_and_corner_contact() {
     let mut audit_a = AuditGroundTruthRecord::default();
     let mut audit_b = AuditGroundTruthRecord::default();
     let mut audit_rot = AuditGroundTruthRecord::default();
-    run_swept_ccd_step(&mut run_a, dt, 1, CcdDebugHooks::default(), &mut audit_a, &mut [0.0; 10]);
-    run_swept_ccd_step(&mut run_b, dt, 1, CcdDebugHooks::default(), &mut audit_b, &mut [0.0; 10]);
-    run_swept_ccd_step(&mut run_rot, dt, 1, CcdDebugHooks::default(), &mut audit_rot, &mut [0.0; 10]);
+    run_swept_ccd_step(
+        &mut run_a,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_a,
+        &mut [0.0; 10],
+    );
+    run_swept_ccd_step(
+        &mut run_b,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_b,
+        &mut [0.0; 10],
+    );
+    run_swept_ccd_step(
+        &mut run_rot,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_rot,
+        &mut [0.0; 10],
+    );
 
     assert_bitwise_equal(&run_a, &run_b, "wall_corner_rerun");
     assert_rotated_180_equal(&run_a, &run_rot, 1.0e-9, "wall_corner_180_symmetry");
@@ -708,9 +766,30 @@ fn axiom_180_symmetry_coincident_degenerate_start() {
     let mut audit_a = AuditGroundTruthRecord::default();
     let mut audit_b = AuditGroundTruthRecord::default();
     let mut audit_rot = AuditGroundTruthRecord::default();
-    run_swept_ccd_step(&mut run_a, dt, 1, CcdDebugHooks::default(), &mut audit_a, &mut [0.0; 10]);
-    run_swept_ccd_step(&mut run_b, dt, 1, CcdDebugHooks::default(), &mut audit_b, &mut [0.0; 10]);
-    run_swept_ccd_step(&mut run_rot, dt, 1, CcdDebugHooks::default(), &mut audit_rot, &mut [0.0; 10]);
+    run_swept_ccd_step(
+        &mut run_a,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_a,
+        &mut [0.0; 10],
+    );
+    run_swept_ccd_step(
+        &mut run_b,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_b,
+        &mut [0.0; 10],
+    );
+    run_swept_ccd_step(
+        &mut run_rot,
+        dt,
+        1,
+        CcdDebugHooks::default(),
+        &mut audit_rot,
+        &mut [0.0; 10],
+    );
 
     assert_bitwise_equal(&run_a, &run_b, "coincident_rerun");
     assert_rotated_180_equal(&run_a, &run_rot, 1.0e-9, "coincident_180_symmetry");
@@ -760,7 +839,9 @@ fn axiom_l1_contact_preserves_real_inv_mass_under_braced_stances() {
         let inv_a: f64 = 1.0 / 118.0;
         let mut actors = [
             make_actor(0, 0, 2.0, 0.0, 2.5, 0.4, 82.0, r, 1.0, 0.0, r, r, bounds),
-            make_actor(5, 5, 2.62, 0.0, -1.8, -0.2, 118.0, r, -1.0, 0.0, r, r, bounds),
+            make_actor(
+                5, 5, 2.62, 0.0, -1.8, -0.2, 118.0, r, -1.0, 0.0, r, r, bounds,
+            ),
         ];
         let _ = eng.resolve_body_contact_mechanics(&mut actors);
 
@@ -798,7 +879,9 @@ fn axiom_l1_airborne_body_contact_conserves_total_momentum_with_zero_ground_impu
 
     let mut actors = [
         make_actor(0, 0, 1.0, 0.2, 4.2, 0.9, 78.0, r, 1.0, 0.0, r, r, bounds),
-        make_actor(5, 5, 1.62, 0.25, -1.5, -0.4, 122.0, r, -1.0, 0.0, r, r, bounds),
+        make_actor(
+            5, 5, 1.62, 0.25, -1.5, -0.4, 122.0, r, -1.0, 0.0, r, r, bounds,
+        ),
     ];
     let p_before = total_momentum(&actors);
     let j_ground = eng.resolve_body_contact_mechanics(&mut actors);
@@ -827,10 +910,30 @@ fn axiom_l1_grounded_contact_momentum_delta_equals_bounded_ground_impulse() {
     let r = 0.30;
     let bounds = default_bounds(r);
     let scenarios = [
-        (PlayerActionState::SetScreen, PlayerActionState::NavScreen, 0.2, -4.5),
-        (PlayerActionState::BoxOut, PlayerActionState::Sprint, 0.0, -4.0),
-        (PlayerActionState::PostBackdown, PlayerActionState::DefSlide, 1.8, 0.0),
-        (PlayerActionState::Drive, PlayerActionState::DefSlide, 4.4, -0.5),
+        (
+            PlayerActionState::SetScreen,
+            PlayerActionState::NavScreen,
+            0.2,
+            -4.5,
+        ),
+        (
+            PlayerActionState::BoxOut,
+            PlayerActionState::Sprint,
+            0.0,
+            -4.0,
+        ),
+        (
+            PlayerActionState::PostBackdown,
+            PlayerActionState::DefSlide,
+            1.8,
+            0.0,
+        ),
+        (
+            PlayerActionState::Drive,
+            PlayerActionState::DefSlide,
+            4.4,
+            -0.5,
+        ),
     ];
 
     for (idx, (act_h, act_a, vxh, vxa)) in scenarios.into_iter().enumerate() {
@@ -849,8 +952,12 @@ fn axiom_l1_grounded_contact_momentum_delta_equals_bounded_ground_impulse() {
 
         let masses = [84.0, 114.0];
         let mut actors = [
-            make_actor(0, 0, 3.0, 0.5, vxh, 0.6, masses[0], r, 1.0, 0.0, r, r, bounds),
-            make_actor(5, 5, 3.62, 0.5, vxa, -0.4, masses[1], r, -1.0, 0.0, r, r, bounds),
+            make_actor(
+                0, 0, 3.0, 0.5, vxh, 0.6, masses[0], r, 1.0, 0.0, r, r, bounds,
+            ),
+            make_actor(
+                5, 5, 3.62, 0.5, vxa, -0.4, masses[1], r, -1.0, 0.0, r, r, bounds,
+            ),
         ];
         let p_before = total_momentum(&actors);
         let j_ground = eng.resolve_body_contact_mechanics(&mut actors);
@@ -886,16 +993,52 @@ fn axiom_l1_two_ledger_contact_is_180_symmetric_and_bitwise_deterministic() {
         let rh = usize::from(eng.state.team_states[0].active_lineup_slots[0]);
         let ra = usize::from(eng.state.team_states[1].active_lineup_slots[0]);
         eng.state.players[rh].action_state = PlayerActionState::Drive;
-        eng.state.players[rh].facing_rad = if flip > 0.0 { 0.0 } else { core::f64::consts::PI };
+        eng.state.players[rh].facing_rad = if flip > 0.0 {
+            0.0
+        } else {
+            core::f64::consts::PI
+        };
         eng.state.players[rh].z_m = 0.0;
         eng.state.players[ra].action_state = PlayerActionState::BoxOut;
-        eng.state.players[ra].facing_rad = if flip > 0.0 { core::f64::consts::PI } else { 0.0 };
+        eng.state.players[ra].facing_rad = if flip > 0.0 {
+            core::f64::consts::PI
+        } else {
+            0.0
+        };
         eng.state.players[ra].lgp_established_tick = Some(0);
         eng.state.players[ra].z_m = 0.0;
 
         let mut actors = vec![
-            make_actor(0, 0, 2.0 * flip, 0.8 * flip, 3.8 * flip, -0.7 * flip, 88.0, r, flip, 0.0, r, r, bounds),
-            make_actor(5, 5, 2.62 * flip, 0.8 * flip, -1.2 * flip, 0.5 * flip, 108.0, r, -flip, 0.0, r, r, bounds),
+            make_actor(
+                0,
+                0,
+                2.0 * flip,
+                0.8 * flip,
+                3.8 * flip,
+                -0.7 * flip,
+                88.0,
+                r,
+                flip,
+                0.0,
+                r,
+                r,
+                bounds,
+            ),
+            make_actor(
+                5,
+                5,
+                2.62 * flip,
+                0.8 * flip,
+                -1.2 * flip,
+                0.5 * flip,
+                108.0,
+                r,
+                -flip,
+                0.0,
+                r,
+                r,
+                bounds,
+            ),
         ];
         let jg = eng.resolve_body_contact_mechanics(&mut actors);
         (actors, jg)
@@ -920,7 +1063,6 @@ fn axiom_l1_two_ledger_contact_is_180_symmetric_and_bitwise_deterministic() {
         );
     }
 }
-
 
 // ============================================================================
 // Group 5: Sideline as Rule Line (Not Wall), Ballistic Takeoff & Landing Tick
@@ -1050,14 +1192,15 @@ fn axiom_ball_handler_and_offball_cross_sideline_identically_and_l2_adjudicates_
     );
 }
 
-
 // ============================================================================
 // Group 6: Full 5v5 Live Simulation Physical Integrity & Bitwise Determinism
 // ============================================================================
 
 #[test]
 fn axiom_full_5v5_quarter_zero_nan_zero_fallback_bounded_oob_and_deterministic() {
-    use hoops_core::{AuditWarning, GameRecordEventPayload, RuleCode, StepStatus, VecSimSink, ROSTER_IDX_NONE};
+    use hoops_core::{
+        AuditWarning, GameRecordEventPayload, RuleCode, StepStatus, VecSimSink, ROSTER_IDX_NONE,
+    };
 
     let run_quarter = |seed: u64| {
         let spec = common::make_init_spec(seed);
@@ -1122,9 +1265,19 @@ fn axiom_full_5v5_quarter_zero_nan_zero_fallback_bounded_oob_and_deterministic()
                 )
             })
             .count();
-        let score = (eng.state.team_states[0].score_on_court, eng.state.team_states[1].score_on_court);
+        let score = (
+            eng.state.team_states[0].score_on_court,
+            eng.state.team_states[1].score_on_court,
+        );
         let final_hash = eng.last_hashes.0;
-        (ticks, score, oob_count, fallback_warnings, max_speed, final_hash)
+        (
+            ticks,
+            score,
+            oob_count,
+            fallback_warnings,
+            max_speed,
+            final_hash,
+        )
     };
 
     let (t1, s1, oob1, fb1, vmax1, h1) = run_quarter(2026);
@@ -1153,12 +1306,16 @@ fn axiom_full_5v5_quarter_zero_nan_zero_fallback_bounded_oob_and_deterministic()
     );
 }
 
-
 // ============================================================================
 // Group 6: Ground Locomotion Role-Blindness & Backcourt 1v1 Containment Axioms
 // ============================================================================
 
-fn equalize_slot_pair_attributes(eng: &mut SimulationEngine, slot_a: usize, slot_b: usize, val: u8) {
+fn equalize_slot_pair_attributes(
+    eng: &mut SimulationEngine,
+    slot_a: usize,
+    slot_b: usize,
+    val: u8,
+) {
     use hoops_core::config_ir::AttrIdx;
     for slot in [slot_a, slot_b] {
         let team_idx = slot / 5;
@@ -1194,14 +1351,16 @@ fn axiom_l1_ground_locomotion_is_role_blind_and_handler_dribble_bounded() {
                 eng.state.possession_side = Some(CommandSide::Home);
                 eng.state.ball.owner_slot = Some(1);
                 let r1 = usize::from(eng.state.team_states[0].active_lineup_slots[1]);
-                eng.state.ball.position_m = [eng.state.players[r1].x_m, eng.state.players[r1].y_m, 1.0];
+                eng.state.ball.position_m =
+                    [eng.state.players[r1].x_m, eng.state.players[r1].y_m, 1.0];
                 (5usize, r5)
             }
             "offball_off" => {
                 eng.state.possession_side = Some(CommandSide::Home);
                 eng.state.ball.owner_slot = Some(1);
                 let r1 = usize::from(eng.state.team_states[0].active_lineup_slots[1]);
-                eng.state.ball.position_m = [eng.state.players[r1].x_m, eng.state.players[r1].y_m, 1.0];
+                eng.state.ball.position_m =
+                    [eng.state.players[r1].x_m, eng.state.players[r1].y_m, 1.0];
                 (0usize, r0)
             }
             "handler_drive" => {
@@ -1480,14 +1639,12 @@ fn axiom_l1_is_rule_blind_no_halfcourt_wall_or_paint_hijack() {
     eng2.player_harnesses[1].motor.active = true;
     eng2.player_harnesses[1].motor.target_xy = [12.0, 0.0];
     eng2.player_harnesses[1].motor.facing_rad = 0.0;
-    eng2.player_harnesses[1].motor.speed_mode =
-        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+    eng2.player_harnesses[1].motor.speed_mode = hoops_core::engine::l3_cognition::SpeedMode::Sprint;
 
     eng2.player_harnesses[6].motor.active = true;
     eng2.player_harnesses[6].motor.target_xy = [12.0, 1.6];
     eng2.player_harnesses[6].motor.facing_rad = 0.0;
-    eng2.player_harnesses[6].motor.speed_mode =
-        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+    eng2.player_harnesses[6].motor.speed_mode = hoops_core::engine::l3_cognition::SpeedMode::Sprint;
 
     eng2.step_l1_kinematics_only();
 
@@ -1528,8 +1685,7 @@ fn axiom_l1_has_no_duplicate_teammate_repulsion() {
     eng.player_harnesses[1].motor.active = true;
     eng.player_harnesses[1].motor.target_xy = [10.0, 0.0];
     eng.player_harnesses[1].motor.facing_rad = 0.0;
-    eng.player_harnesses[1].motor.speed_mode =
-        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+    eng.player_harnesses[1].motor.speed_mode = hoops_core::engine::l3_cognition::SpeedMode::Sprint;
 
     eng.player_harnesses[2].motor.active = true;
     eng.player_harnesses[2].motor.target_xy = [5.0, 1.2];
@@ -1573,8 +1729,7 @@ fn axiom_l1_has_no_discrete_catch_freeze_or_tick_recovery_penalty() {
     eng.player_harnesses[0].motor.active = true;
     eng.player_harnesses[0].motor.target_xy = [11.0, 0.0];
     eng.player_harnesses[0].motor.facing_rad = 0.0;
-    eng.player_harnesses[0].motor.speed_mode =
-        hoops_core::engine::l3_cognition::SpeedMode::Sprint;
+    eng.player_harnesses[0].motor.speed_mode = hoops_core::engine::l3_cognition::SpeedMode::Sprint;
     eng.step_l1_kinematics_only();
 
     assert!(

@@ -207,15 +207,7 @@ fn decision_diagnostic_probe_supports_all_ten_slots_cooldown_wave_fields_and_max
             }
             other => panic!("unexpected role: {other}"),
         }
-        if matches!(
-            rec.perception.play_concept.as_str(),
-            "FiveOutMotion"
-                | "HighPnrSpread"
-                | "HornsAction"
-                | "FourOutOneIn"
-                | "SplitAction"
-                | "PostIso"
-        ) {
+        if !rec.perception.play_concept.is_empty() {
             seen_play_concept = true;
         }
         if rec.perception.on_ball_advantage > 0.0
@@ -257,7 +249,10 @@ fn decision_diagnostic_probe_supports_all_ten_slots_cooldown_wave_fields_and_max
         seen_shell_role,
         "expected real Wave B ShellRole on defenders"
     );
-    assert!(seen_play_concept, "expected real Wave C PlayConcept");
+    assert!(
+        seen_play_concept,
+        "expected non-empty tactical action label"
+    );
     assert!(seen_real_advantage, "expected real AdvantageState metrics");
     assert!(seen_veto_or_applied, "expected Stage 5 execution backfill");
 

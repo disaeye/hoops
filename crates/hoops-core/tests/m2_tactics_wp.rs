@@ -1,7 +1,7 @@
 mod common;
 
-use common::{make_badges, make_defense, make_playbook, make_player};
-use hoops_core::engine::{ato_window_is_open, select_offensive_play};
+use common::{make_badges, make_defense, make_player};
+use hoops_core::engine::ato_window_is_open;
 use hoops_core::physics::CourtGeometry;
 use hoops_core::resolve::{
     apply_badges_for_hook, compute_rebound_weight, compute_shot_probabilities, shot_form_at,
@@ -11,37 +11,11 @@ use hoops_core::tactics::*;
 use hoops_core::*;
 
 #[test]
-fn test_m2_functional_profile_role_assignment_and_bayesian_adaptation() {
+fn test_m2_functional_profile_and_bayesian_adaptation() {
     let p_guard = make_player("guard", 0, false, 88, 90);
-    let p_wing = make_player("wing", 1, false, 85, 86);
-    let p_fwd = make_player("fwd", 2, false, 78, 80);
-    let p_pf = make_player("pf", 3, true, 72, 76);
     let p_c = make_player("center", 4, true, 60, 70);
     assert!(p_guard.functional.guard_tiers[0]);
     assert!(!p_c.functional.guard_tiers[0]);
-
-    // K! role assignment across K in 2..=5 with bijectivity
-    let pb = make_playbook("spread_pnr");
-    let pool = [
-        (0, &p_guard),
-        (1, &p_wing),
-        (2, &p_fwd),
-        (3, &p_pf),
-        (4, &p_c),
-    ];
-    for k in 2..=5 {
-        let binding = assign_playbook_roles(&pb, &pool[..k]);
-        let mut seen = [false; 5];
-        let mut assigned = 0usize;
-        for &slot in &binding {
-            if slot != ROSTER_IDX_NONE {
-                assert!(!seen[slot as usize], "duplicate slot assignment for k={k}");
-                seen[slot as usize] = true;
-                assigned += 1;
-            }
-        }
-        assert_eq!(assigned, k);
-    }
 
     // Bayesian defensive coverage escalation -> cooldown -> revert / deescalate
     let gp = make_defense("drop_base");
@@ -702,53 +676,7 @@ fn test_m2_drive_and_react_and_offball_screen_reads() {
 }
 
 #[test]
-fn ato_window_shifts_play_selection_toward_the_quick_three() {
-    // Two plays: a normal half-court set and the ATO quick three.
-    let spread = make_playbook("spread_pnr");
-    let ato = make_playbook("ato_quick_three");
-    let playbooks = vec![spread.clone(), ato.clone()];
-    let weights = vec![
-        ("spread_pnr".to_owned(), 1.0_f64),
-        ("ato_quick_three".to_owned(), 0.05_f64),
-    ];
-    // A previous play that is not in the candidate list so neither candidate is
-    // damped by the anti-repetition factor.
-    let previous = PlayId::new("other_play").unwrap();
-
-    let mut ato_hits = 0usize;
-    let mut normal_hits = 0usize;
-    for step in 0..1000usize {
-        let sample = step as f64 / 1000.0;
-        let in_ato = select_offensive_play(&playbooks, &weights, previous, 100, true, sample);
-        let outside = select_offensive_play(&playbooks, &weights, previous, 100, false, sample);
-        if in_ato.as_str() == "ato_quick_three" {
-            ato_hits += 1;
-        }
-        if outside.as_str() == "ato_quick_three" {
-            normal_hits += 1;
-        }
-    }
-    assert!(
-        ato_hits > normal_hits,
-        "the ATO window must favour the quick three: ato={ato_hits} normal={normal_hits}"
-    );
-
-    // A specific sample inside the widened band selects the ATO play only when
-    // the ATO window is active.
-    let sample = 0.92;
-    let in_ato = select_offensive_play(&playbooks, &weights, previous, 100, true, sample);
-    let outside = select_offensive_play(&playbooks, &weights, previous, 100, false, sample);
-    assert_eq!(
-        in_ato.as_str(),
-        "ato_quick_three",
-        "the ATO window must select the quick three inside its widened band"
-    );
-    assert_ne!(
-        outside.as_str(),
-        "ato_quick_three",
-        "outside the ATO window the same draw must not pick the quick three"
-    );
-
+fn ato_window_uses_the_shot_clock_or_timeout_inbound() {
     // The ATO window is entered either by a short shot clock or an ATO inbound.
     let max_ds = hoops_core::engine::ATO_SELECTION_MAX_SHOT_CLOCK_DS;
     assert!(

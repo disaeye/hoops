@@ -18,11 +18,6 @@ fn configure_five_out_tactics(spec: &mut MatchInitSpecV2) {
     spec.home_team.tactics.transition_push = 76;
     spec.home_team.tactics.default_spacing = 86;
     spec.home_team.tactics.orb_crash_count = 1;
-    spec.home_team.tactics.play_weights = vec![
-        ("spread_pnr".to_owned(), 0.40),
-        ("five_out_delay".to_owned(), 0.35),
-        ("horns_flare".to_owned(), 0.25),
-    ];
     for p in &mut spec.home_team.players[0..5] {
         p.attributes[AttrIdx::ThreePoint] = 88;
         p.attributes[AttrIdx::CatchAndShoot] = 88;
@@ -108,7 +103,7 @@ fn counterfactual_5_determinism_probe_zero_side_effect_and_int1_checkpoint_compa
         intent: None,
         player_harnesses: None,
         coach_intents: None,
-        play_ledgers: None,
+        action_ledgers: None,
         ..eng_off.capture_checkpoint_snapshot()
     };
     let mut legacy_int1_bytes = base_no_intent.try_to_canonical_le_bytes().unwrap();

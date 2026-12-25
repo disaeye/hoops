@@ -122,53 +122,13 @@ pub fn make_team(team_id: &str, roster_size: usize) -> CompiledTeamSnapshot {
             transition_push: 60,
             default_spacing: 70,
             primary_handlers: InlinePlayerList::from_slice(&[0, 1]).unwrap(),
-            play_weights: vec![("spread_pnr".to_owned(), 1.0)],
             orb_crash_count: 1,
-            defensive_gameplan_id: GameplanId::new("drop_base").unwrap(),
             sag_off_3pt_threshold: 65,
             foul_up_three_policy: FoulUpThreePolicy::Under6sIfBonus,
             matchup_overrides: vec![],
             full_court_press_clutch: false,
-            rotation_script: CompiledRotationScript::default(),
         },
         players,
-    }
-}
-
-pub fn make_playbook(play_id: &str) -> CompiledPlaybook {
-    CompiledPlaybook {
-        play_id: PlayId::new(play_id).unwrap(),
-        min_shot_clock_ds: 80,
-        allow_mirror: true,
-        role_priority: [0, 1, 2, 3, 4],
-        slot_weights: [
-            vec![(14, 0.5), (15, 0.5)],
-            vec![(7, 0.6), (9, 0.4)],
-            vec![(7, 0.5), (17, 0.5)],
-            vec![(61, 0.6), (7, 0.4)],
-            vec![(18, 0.6), (26, 0.4)],
-        ],
-        initial_positions: [
-            (1, 0, -2.0, 0.0),
-            (2, 1, 0.0, 0.0),
-            (3, 2, 0.0, 0.0),
-            (4, 1, 0.0, 0.0),
-            (5, 0, 0.0, 0.0),
-        ],
-        phases: vec![CompiledPlayPhase {
-            base_epv: 1.06,
-            max_duration_ds: 60,
-            exit_trigger_kind: PhaseExitTriggerKind::TimerFallbackOnly,
-            exit_target_role: 0,
-            exit_fallback_ds: 50,
-            actions: [
-                (0, 1, 0, 0, 0.0, 0.0, 1.0),
-                (1, 3, 1, 1, 0.0, 0.0, 0.8),
-                (1, 3, 2, 2, 0.0, 0.0, 0.8),
-                (2, 2, 1, 3, 0.0, 0.0, 0.8),
-                (3, 5, 0, 4, 0.0, 0.0, 0.9),
-            ],
-        }],
     }
 }
 
@@ -197,6 +157,7 @@ pub fn make_defense(id: &str) -> CompiledDefenseGameplan {
             on_ball_action: 0,
             help_rule: 0,
         }],
+        offball_screen_rules: Vec::new(),
         adaptation_triggers: vec![CompiledAdaptationTrigger {
             watch_coverage: PnrCoverageKind::Drop,
             min_possessions: 6,
@@ -211,6 +172,13 @@ pub fn make_defense(id: &str) -> CompiledDefenseGameplan {
             cooldown_possessions: 2,
             escalate_to_coverage: PnrCoverageKind::Blitz,
         }],
+        domino_rotation: [0, 1, 2, 3, 4],
+        opponent_adjustments: Vec::new(),
+        lineup_constraints: None,
+        closing_lineup_ranks: None,
+        stagger_groups: Vec::new(),
+        sideline_trap_enabled: false,
+        possession_platoons: Vec::new(),
     }
 }
 
@@ -231,7 +199,6 @@ pub fn make_init_spec_with_ruleset(
     roster_size: usize,
 ) -> MatchInitSpecV2 {
     let tunables = EngineTunables::default();
-    let playbooks = vec![make_playbook("spread_pnr")];
     let defenses = vec![make_defense("drop_base")];
     let badges = make_badges();
     let home_team = make_team(home_id, roster_size);
@@ -242,14 +209,14 @@ pub fn make_init_spec_with_ruleset(
     let config_hashes = ConfigHashes {
         ruleset_sha256: sha256_bytes(&ruleset.to_canonical_le_bytes()),
         tunables_sha256: sha256_bytes(&tunables.to_canonical_le_bytes()),
-        playbooks_sha256: sha256_bytes(&playbooks.to_canonical_le_bytes()),
+        playbooks_sha256: sha256_bytes(&[]),
         defenses_sha256: sha256_bytes(&defenses.to_canonical_le_bytes()),
         badges_sha256: sha256_bytes(&badges.to_canonical_le_bytes()),
         rosters_sha256: sha256_bytes(&roster_bytes),
     };
 
     MatchInitSpecV2 {
-        schema_version: 2,
+        schema_version: MATCH_INIT_SCHEMA_VERSION,
         engine_semver: "0.1.0".to_owned(),
         engine_git_sha: "dev".to_owned(),
         rustc_version_sha256: [0x11; 32],
@@ -261,71 +228,16 @@ pub fn make_init_spec_with_ruleset(
         config_hashes,
         ruleset,
         tunables,
-        playbooks,
         defenses,
         badges,
         home_team,
         away_team,
         state_hash_mode: StateHashMode::PerTickRolling,
-        playbook_graphs: Vec::new(),
-        defense_strategy: None,
+        tactical_catalog: None,
         shot_kinematics: None,
     }
 }
 
 pub fn make_init_spec(seed: u64) -> MatchInitSpecV2 {
     make_init_spec_with_ruleset(seed, RuleSet::nba_default(), "alpha_home", "beta_away", 12)
-}
-
-/// Build a V2 action-graph action tuple for playbook-graph fixtures.
-pub fn make_graph_action(
-    action_kind: PlayActionKindV2,
-    anchor_kind: u8,
-    side_tag: u8,
-    target_role: u8,
-    tempo: f64,
-) -> CompiledActionV2 {
-    CompiledActionV2 {
-        action_kind,
-        anchor_kind,
-        side_tag,
-        target_role,
-        dx_m: 0.0,
-        dy_m: 0.0,
-        tempo,
-        screen_angle_rad: 0.0,
-        cut_kind: 0,
-    }
-}
-
-/// Build a five-action graph node: role 0 holds the ball, the rest anchor.
-pub fn make_graph_node(
-    node_id: u8,
-    max_duration_ds: u16,
-    fallback_node: Option<u8>,
-    screens: &[(u8, u8)],
-) -> CompiledPlayNodeV2 {
-    let mut actions = [make_graph_action(PlayActionKindV2::DribbleHold, 4, 0, 0, 0.9); 5];
-    for (role, action) in actions.iter_mut().enumerate() {
-        *action = match screens.get(role) {
-            Some((target_role, _angle)) => {
-                make_graph_action(PlayActionKindV2::SetScreen, 4, 0, *target_role, 0.9)
-            }
-            None => make_graph_action(PlayActionKindV2::SpaceAnchor, 4, 0, 0, 0.9),
-        };
-        if let Some((_, angle)) = screens.get(role) {
-            action.screen_angle_rad = f64::from(*angle) * 0.1;
-        }
-    }
-    CompiledPlayNodeV2 {
-        node_id,
-        actions,
-        max_duration_ds,
-        fallback_node,
-    }
-}
-
-/// Attach a compiled play graph to a spec so the engine can run it.
-pub fn attach_play_graph(spec: &mut MatchInitSpecV2, graph: CompiledPlaybookGraphV2) {
-    spec.playbook_graphs.push(graph);
 }

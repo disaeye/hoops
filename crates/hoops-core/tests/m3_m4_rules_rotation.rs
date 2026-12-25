@@ -788,7 +788,6 @@ fn p16_live_scene(
     handler_xy: (f64, f64),
     handler_action: PlayerActionState,
 ) -> (SimulationEngine, VecSimSink) {
-    let play_id = spec.playbooks[0].play_id;
     let mut sink = VecSimSink::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
     engine.state.game_phase = GamePhase::LiveBall;
@@ -806,7 +805,6 @@ fn p16_live_scene(
         BallState::Dribble
     };
     engine.state.ball.position_m = [handler_xy.0, handler_xy.1, 1.0];
-    engine.state.active_play_id[0] = play_id;
     engine.state.play_phase_idx[0] = 0;
     engine.state.transition_window_ds[0] = 0;
     let handler = &mut engine.state.players[0];
@@ -847,21 +845,11 @@ fn p16_live_scene(
 fn p16_team_strategy(
     adjustments: Vec<CompiledOpponentAdjustmentV2>,
     sideline_trap: bool,
-) -> CompiledTeamDefenseStrategyV2 {
-    CompiledTeamDefenseStrategyV2 {
-        domino_rotation: [0, 1, 2, 3, 4],
+) -> CompiledDefenseGameplan {
+    CompiledDefenseGameplan {
         opponent_adjustments: adjustments,
-        lineup_constraints: CompiledLineupConstraintsV2 {
-            min_primary_creators: 0,
-            min_spacers: 0,
-            min_point_of_attack: 0,
-            min_rim_protectors: 0,
-            closing_five_small_ball_exempt: false,
-        },
-        closing_lineup_ranks: None,
-        stagger_groups: Vec::new(),
         sideline_trap_enabled: sideline_trap,
-        possession_platoons: Vec::new(),
+        ..common::make_defense("drop_base")
     }
 }
 
@@ -879,15 +867,12 @@ fn hack_target_fouls_only_the_configured_target_and_charges_its_guard() {
     fn scene(target: Option<u8>) -> (SimulationEngine, VecSimSink) {
         let mut spec = make_init_spec_with_ruleset(123, RuleSet::nba_default(), "h", "a", 12);
         spec.intentional_foul_policy = IntentionalFoulPolicy::ForceEnabled;
-        spec.defense_strategy = Some(CompiledDefenseStrategyV2 {
-            teams: [
-                None,
-                Some(p16_team_strategy(
-                    vec![p16_adjustment(OpponentAdjustmentV2::HackTarget, target)],
-                    false,
-                )),
-            ],
-        });
+        let mut away = p16_team_strategy(
+            vec![p16_adjustment(OpponentAdjustmentV2::HackTarget, target)],
+            false,
+        );
+        away.gameplan_id = GameplanId::new("away_hack").unwrap();
+        spec.defenses.push(away);
         let (mut engine, sink) = p16_live_scene(spec, (0.0, 0.0), PlayerActionState::Dribble);
         engine.state.possession_tick = 5;
         // Stage 2 re-derives intentional_foul_mode from the match-level policy
@@ -939,13 +924,11 @@ fn hack_target_fouls_only_the_configured_target_and_charges_its_guard() {
 fn possession_platoons_follow_the_upcoming_possession_side_in_the_clutch() {
     // Pair [0, 10]: rank 0 is the offensive specialist, rank 10 the stopper.
     let mut spec = make_init_spec_with_ruleset(130, RuleSet::nba_default(), "h", "a", 12);
-    let strategy = CompiledTeamDefenseStrategyV2 {
+    let strategy = CompiledDefenseGameplan {
         possession_platoons: vec![[0, 10]],
         ..p16_team_strategy(Vec::new(), false)
     };
-    spec.defense_strategy = Some(CompiledDefenseStrategyV2 {
-        teams: [Some(strategy.clone()), None],
-    });
+    spec.defenses[0] = strategy.clone();
     let mut sink = VecSimSink::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
     for p in engine.state.players.iter_mut() {
@@ -1069,8 +1052,7 @@ fn handler_walks_the_ball_up_after_a_restart_but_pushes_in_transition() {
     /// Home slot 0 brings the ball up from its own backcourt; returns the
     /// handler's mean speed toward the frontcourt over live ticks 5..15.
     fn advance_speed(transition_window: u8) -> f64 {
-        let mut spec = make_init_spec_with_ruleset(133, RuleSet::nba_default(), "h", "a", 12);
-        spec.defense_strategy = None;
+        let spec = make_init_spec_with_ruleset(133, RuleSet::nba_default(), "h", "a", 12);
         let (mut engine, mut sink) = p16_live_scene(spec, (-9.0, 0.0), PlayerActionState::Dribble);
         engine.state.ball_in_frontcourt = false;
         engine.state.transition_window_ds[0] = transition_window;
@@ -1165,7 +1147,7 @@ fn p16_plan(
     engine: &SimulationEngine,
     quarter: u8,
     clock: u16,
-    strategy: Option<&CompiledTeamDefenseStrategyV2>,
+    strategy: Option<&CompiledDefenseGameplan>,
     opponent: Option<(&CompiledTeamSnapshot, [u8; 5])>,
 ) -> SubstitutionPlan {
     p16_plan_for(engine, quarter, clock, strategy, opponent, None)
@@ -1175,7 +1157,7 @@ fn p16_plan_for(
     engine: &SimulationEngine,
     quarter: u8,
     clock: u16,
-    strategy: Option<&CompiledTeamDefenseStrategyV2>,
+    strategy: Option<&CompiledDefenseGameplan>,
     opponent: Option<(&CompiledTeamSnapshot, [u8; 5])>,
     upcoming_offense: Option<CommandSide>,
 ) -> SubstitutionPlan {
@@ -1191,7 +1173,8 @@ fn p16_plan_for(
         ruleset: &engine.ruleset,
         tunables: &engine.tunables,
         canonical_team_id: engine.canonical_team_ids[0],
-        defense_strategy: strategy,
+        defense_gameplan: strategy,
+        rotation_script: None,
         opponent,
         upcoming_offense,
     })
@@ -1201,7 +1184,7 @@ fn p16_plan_for(
 fn closing_lineup_stagger_groups_and_guard_tier_coverage_shape_the_rotation() {
     // Closing lineup: in Q4 inside the window the named five replaces the
     // starters at tier P4; outside the window the same strategy plans nothing.
-    let closing = CompiledTeamDefenseStrategyV2 {
+    let closing = CompiledDefenseGameplan {
         closing_lineup_ranks: Some([5, 6, 7, 8, 9]),
         ..p16_team_strategy(Vec::new(), false)
     };
@@ -1219,7 +1202,7 @@ fn closing_lineup_stagger_groups_and_guard_tier_coverage_shape_the_rotation() {
 
     // Stagger group [0, 1]: the fatigued starter 0 may only rest while its
     // partner 1 is on court.
-    let stagger = CompiledTeamDefenseStrategyV2 {
+    let stagger = CompiledDefenseGameplan {
         stagger_groups: vec![[0, 1]],
         ..p16_team_strategy(Vec::new(), false)
     };
@@ -1251,14 +1234,24 @@ fn closing_lineup_stagger_groups_and_guard_tier_coverage_shape_the_rotation() {
     }
     engine.state.players[3].on_court_slot = None;
     engine.state.players[4].on_court_slot = None;
-    let tiers = p16_team_strategy(Vec::new(), false);
+    let constraints = CompiledLineupConstraintsV2 {
+        min_primary_creators: 0,
+        min_spacers: 0,
+        min_point_of_attack: 0,
+        min_rim_protectors: 0,
+        closing_five_small_ball_exempt: false,
+    };
+    let tiers = CompiledDefenseGameplan {
+        lineup_constraints: Some(constraints),
+        ..p16_team_strategy(Vec::new(), false)
+    };
     let away_lineup = engine.state.team_states[1].active_lineup_slots;
     let check = check_lineup_constraints(
         &[0, 1, 2, 5, 6],
         &engine.state.players,
         &engine.teams[0],
         0,
-        &tiers.lineup_constraints,
+        &constraints,
         Some((&engine.teams[1], away_lineup)),
         false,
     );
@@ -1310,7 +1303,8 @@ fn test_m3_m4_10_replay_equivalence_native_vs_wasm_host_and_rotation_locks() {
         ruleset: &eng_rot.ruleset,
         tunables: &eng_rot.tunables,
         canonical_team_id: eng_rot.canonical_team_ids[0],
-        defense_strategy: None,
+        defense_gameplan: None,
+        rotation_script: None,
         opponent: None,
         upcoming_offense: None,
     });

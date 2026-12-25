@@ -89,8 +89,33 @@ fn m65_1_real_match_populates_observed_coverage_from_world_belief_and_bounds_ada
     assert_eq!(engine.intent.observed_coverage, [u8::MAX, u8::MAX]);
 
     let mut ever_observed = [false; 2];
+    let mut request_id = 1u64;
     for _ in 0..2400 {
-        engine.step(&mut sink);
+        match engine.step(&mut sink) {
+            StepStatus::AwaitingPostWhistle { ruling_id, .. } => {
+                let epoch = engine
+                    .state
+                    .active_pending_ruling
+                    .as_ref()
+                    .map_or(0, |ruling| ruling.window_epoch);
+                let _ = engine.accept_slice_command(
+                    IngressCommand {
+                        side: CommandSide::System,
+                        phase: CommandPhase::PostWhistle,
+                        client_request_id: request_id,
+                        apply_at_tick: None,
+                        payload: CommandPayload::System(SystemCommand::CloseChallengeWindow {
+                            ruling_id,
+                            window_epoch: epoch,
+                        }),
+                    },
+                    &mut sink,
+                );
+                request_id += 1;
+            }
+            StepStatus::Finished { .. } | StepStatus::Aborted { .. } => break,
+            _ => {}
+        }
         for (t, obs) in ever_observed.iter_mut().enumerate() {
             if engine.intent.observed_coverage[t] != u8::MAX {
                 *obs = true;
@@ -105,8 +130,8 @@ fn m65_1_real_match_populates_observed_coverage_from_world_belief_and_bounds_ada
     let total_poss = engine.state.possession_id.max(1);
     for t in 0..2 {
         assert!(
-            engine.play_ledgers[t].last_adaptation_possession_id == u32::MAX
-                || engine.play_ledgers[t].last_adaptation_possession_id <= total_poss,
+            engine.action_ledgers[t].last_adaptation_possession_id == u32::MAX
+                || engine.action_ledgers[t].last_adaptation_possession_id <= total_poss,
             "adaptation possession id must stay bounded by live possession_id"
         );
     }

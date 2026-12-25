@@ -11,21 +11,79 @@ fn configs_dir() -> PathBuf {
 }
 
 #[test]
+fn offball_screen_rules_cover_all_coverages_and_reject_deep_predicates() {
+    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    let coverage_of = |id: &str| {
+        bundle
+            .defenses
+            .iter()
+            .find(|plan| plan.gameplan_id.as_str() == id)
+            .unwrap()
+            .offball_screen_rules[0]
+            .coverage
+    };
+    assert_eq!(coverage_of("drop_base"), OffBallScreenCoverage::ChaseOver);
+    assert_eq!(
+        coverage_of("mile_high_drop"),
+        OffBallScreenCoverage::ChaseOver
+    );
+    assert_eq!(coverage_of("switch_all"), OffBallScreenCoverage::Switch);
+    assert_eq!(coverage_of("blitz_heavy"), OffBallScreenCoverage::TopLock);
+    assert_eq!(coverage_of("zone_2_3"), OffBallScreenCoverage::GoUnder);
+
+    let mut raw: hoops_config::loader::RawDefenseFile =
+        toml::from_str(include_str!("../../../configs/defenses/drop_base.toml")).unwrap();
+    raw.offball_screen_rules[0].style = Some(OffBallScreenStyle::PinDown);
+    raw.offball_screen_rules[0].predicates = vec![hoops_config::loader::RawPredicateExpr::Cmp {
+        subject: 4,
+        metric_key: RawMetricKey::Name("shot_clock_ds".to_owned()),
+        op: 0,
+        val: 80.0,
+    }];
+    let compiled = compile_defense(raw).unwrap();
+    assert_eq!(
+        compiled.offball_screen_rules[0].style,
+        Some(OffBallScreenStyle::PinDown)
+    );
+    assert_eq!(compiled.offball_screen_rules[0].predicates.len(), 1);
+    let decoded =
+        CompiledDefenseGameplan::from_canonical_le_bytes(&compiled.to_canonical_le_bytes())
+            .unwrap();
+    assert_eq!(decoded, compiled);
+
+    let mut raw: hoops_config::loader::RawDefenseFile =
+        toml::from_str(include_str!("../../../configs/defenses/drop_base.toml")).unwrap();
+    raw.offball_screen_rules[0].predicates = vec![hoops_config::loader::RawPredicateExpr::Not {
+        inner: Box::new(hoops_config::loader::RawPredicateExpr::Not {
+            inner: Box::new(hoops_config::loader::RawPredicateExpr::Not {
+                inner: Box::new(hoops_config::loader::RawPredicateExpr::Not {
+                    inner: Box::new(hoops_config::loader::RawPredicateExpr::Not {
+                        inner: Box::new(hoops_config::loader::RawPredicateExpr::Cmp {
+                            subject: 4,
+                            metric_key: RawMetricKey::Name("shot_clock_ds".to_owned()),
+                            op: 0,
+                            val: 80.0,
+                        }),
+                    }),
+                }),
+            }),
+        }),
+    }];
+    assert!(compile_defense(raw).is_err());
+}
+
+#[test]
 fn test_load_all_workspace_configs_and_deterministic_hashes() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     assert_eq!(bundle.nba_ruleset.rule_id, "nba_2023_24");
     assert_eq!(bundle.fiba_ruleset.rule_id, "fiba_2024");
-    assert_eq!(bundle.playbooks.len(), 8);
-    assert_eq!(bundle.defenses.len(), 4);
+    assert_eq!(bundle.defenses.len(), 5);
     assert_eq!(bundle.teams.len(), 4);
     assert_eq!(bundle.badges.len(), 8);
-
-    // Verify SlotMetricKey ascending order in all compiled playbooks
-    for pb in &bundle.playbooks {
-        for sw in &pb.slot_weights {
-            assert!(sw.windows(2).all(|w| w[0].0 < w[1].0));
-        }
-    }
+    assert_eq!(bundle.tactical_catalog().spacings.len(), 6);
+    assert_eq!(bundle.tactical_catalog().actions.len(), 12);
+    assert_eq!(bundle.tactical_catalog().read_rule_sets.len(), 4);
+    assert_eq!(bundle.tactical_catalog().team_gameplans.len(), 4);
 
     let spec1 = bundle
         .build_match_init_spec(
@@ -46,11 +104,22 @@ fn test_load_all_workspace_configs_and_deterministic_hashes() {
         )
         .unwrap();
     assert_eq!(spec1.config_hashes, spec2.config_hashes);
+    assert!(spec1.tactical_catalog.is_some());
     assert!(spec1.to_canonical_le_bytes().len() <= MAX_INIT_SPEC_BYTES);
-
-    // Run a short 50-tick simulation from compiled MatchInitSpecV2
     let mut sink = VecSimSink::default();
-    let mut eng = SimulationEngine::new(&spec1, &mut sink).unwrap();
+    let engine = SimulationEngine::new(&spec1, &mut sink).unwrap();
+    let regular = engine
+        .tactical_context(0, GameSituation::RegularHalfcourt)
+        .expect("home tactical context");
+    let clutch = engine
+        .tactical_context(1, GameSituation::Clutch)
+        .expect("away clutch tactical context");
+    assert_eq!(regular.spacing_id, clutch.spacing_id);
+    assert_eq!(regular.action_id, clutch.action_id);
+    assert_eq!(regular.read_rule_set_id, clutch.read_rule_set_id);
+
+    let mut eng = engine;
+
     let mut cmds = Vec::new();
     for _ in 0..50 {
         let _ = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
@@ -59,144 +128,204 @@ fn test_load_all_workspace_configs_and_deterministic_hashes() {
 }
 
 #[test]
-fn compiled_play_graph_reaches_the_init_spec_and_the_engine() {
-    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
-    // The ATO quick-three playbook carries the opt-in V2 branch graph.
-    let ato = bundle
-        .playbook_graphs
-        .iter()
-        .find(|graph| graph.play_id.as_str() == "ato_quick_three")
-        .expect("the ATO playbook must declare a V2 graph");
-    assert_eq!(ato.initial_node, 0);
-    assert!(
-        ato.nodes.len() >= 2,
-        "the ATO graph needs at least two nodes"
-    );
-    assert!(
-        !ato.edges.is_empty(),
-        "the ATO graph must declare conditional edges"
-    );
-    // Every node must be reachable and the graph must be a DAG.
-    ato.validate()
-        .expect("the compiled ATO graph must be valid");
+fn team_file_rejects_missing_gameplan_and_legacy_defense_key() {
+    use hoops_config::loader::RawTeamFile;
 
-    let spec = bundle
-        .build_match_init_spec(
-            "nba",
-            "boston_five_out",
-            "mile_high_hub",
-            42,
-            StateHashMode::Disabled,
-        )
-        .unwrap();
-    assert!(
-        spec.playbook_graphs
-            .iter()
-            .any(|graph| graph.play_id.as_str() == "ato_quick_three"),
-        "the compiled graph must be carried into the init spec"
-    );
-    // The graph must survive the canonical init-spec encoding.
-    let bytes = spec.to_canonical_le_bytes();
-    assert!(bytes.len() <= MAX_INIT_SPEC_BYTES);
-    let decoded = MatchInitSpecV2::from_canonical_le_bytes(&bytes).expect("init spec round trip");
-    assert_eq!(decoded, spec);
-    assert_eq!(decoded.playbook_graphs.len(), spec.playbook_graphs.len());
+    let team_toml = include_str!("../../../configs/teams/boston_five_out.toml");
+    let (header, rest) = team_toml.split_once("[gameplan]").unwrap();
+    let (_, tactics) = rest.split_once("[tactics]").unwrap();
+    let undeclared = format!("{header}[tactics]{tactics}");
+    let error = toml::from_str::<RawTeamFile>(&undeclared).unwrap_err();
+    assert!(error.message().contains("missing field `gameplan`"));
 
-    // The engine must accept the graph and use it at runtime.
-    let mut sink = VecSimSink::default();
-    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-    let mut cmds = Vec::new();
-    for _ in 0..50 {
-        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
-    }
-    assert!(sink.public_frames.len() >= 50);
+    let duplicated = team_toml.replace(
+        "[tactics]",
+        "[tactics]\ndefensive_gameplan_id = \"switch_all\"",
+    );
+    let error = toml::from_str::<RawTeamFile>(&duplicated).unwrap_err();
+    assert!(error
+        .message()
+        .contains("unknown field `defensive_gameplan_id`"));
 }
 
 #[test]
-fn compiled_defense_strategy_reaches_the_init_spec_and_the_engine() {
+fn declared_gameplans_follow_team_identity_when_home_and_away_swap() {
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
-    // The away team declares the P1.6 defense strategy extension.
-    let strategy = bundle
-        .team_defense_strategies
-        .get("mile_high_hub")
-        .expect("the away team must declare a defense strategy");
-    assert_eq!(
-        strategy.domino_rotation,
-        [1, 2, 3, 4, 0],
-        "the domino rotation must compile from the TOML"
+    let build = |home, away| {
+        bundle
+            .build_production_match_init_spec("nba", home, away, 42, StateHashMode::Disabled)
+            .unwrap()
+    };
+    let forward = build("boston_five_out", "mile_high_hub");
+    let reverse = build("mile_high_hub", "boston_five_out");
+    let plans = &forward.tactical_catalog.as_ref().unwrap().team_gameplans;
+    let reversed = &reverse.tactical_catalog.as_ref().unwrap().team_gameplans;
+    assert_eq!(plans.len(), 2);
+    assert_eq!(reversed.len(), 2);
+    for (side, plan) in plans.iter().enumerate() {
+        assert_eq!(usize::from(plan.team_id), side);
+        let mut expected = plan.clone();
+        expected.team_id = (1 - side) as u16;
+        assert_eq!(reversed[1 - side], expected);
+        assert_eq!(plan.role_defs.len(), 6);
+        assert_eq!(plan.situational_profiles.len(), 8);
+        assert_eq!(plan.rotation_script.stints.len(), 3);
+        assert!(
+            plan.situational_profiles
+                .iter()
+                .any(|profile| profile.matchup_hunt.is_some())
+                == (side == 1)
+        );
+        let defense_id = if side == 0 {
+            "switch_all"
+        } else {
+            "mile_high_drop"
+        };
+        assert_eq!(
+            forward.defenses[usize::from(plan.defense_gameplan_id)]
+                .gameplan_id
+                .as_str(),
+            defense_id
+        );
+        assert_eq!(
+            plan.situational_profiles[0]
+                .tempo_profile
+                .crash_offensive_rebounders,
+            (side + 1) as u8
+        );
+    }
+    assert_ne!(
+        forward.config_hashes.playbooks_sha256,
+        reverse.config_hashes.playbooks_sha256
     );
-    assert_eq!(strategy.opponent_adjustments.len(), 4);
-    assert_eq!(strategy.closing_lineup_ranks, Some([0, 1, 2, 3, 4]));
-    assert_eq!(strategy.stagger_groups, vec![[0, 4], [2, 3]]);
-    assert!(strategy.sideline_trap_enabled);
-    assert_eq!(strategy.possession_platoons, vec![[1, 6]]);
     assert_eq!(
-        strategy.lineup_constraints.min_primary_creators, 1,
-        "the lineup constraints must compile from the TOML"
+        MatchInitSpecV2::from_canonical_le_bytes(&reverse.to_canonical_le_bytes()).unwrap(),
+        reverse
     );
-    strategy.validate().expect("the strategy must be valid");
+}
 
+#[test]
+fn team_tactics_reject_removed_play_weights() {
+    use hoops_config::loader::RawTeamFile;
+
+    let input = include_str!("../../../configs/teams/boston_five_out.toml")
+        .replace("[tactics]", "[tactics]\nplay_weights = []");
+    let error = toml::from_str::<RawTeamFile>(&input).expect_err("legacy key must fail");
+    assert!(error.message().contains("unknown field `play_weights`"));
+}
+
+#[test]
+fn defense_overrides_and_invalid_catalog_are_rejected() {
+    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     let spec = bundle
-        .build_match_init_spec(
+        .build_production_match_init_spec(
             "nba",
-            "boston_five_out",
-            "mile_high_hub",
+            "twin_towers_grit",
+            "bay_motion_split",
             42,
             StateHashMode::Disabled,
         )
         .unwrap();
-    let defense_strategy = spec
-        .defense_strategy
-        .as_ref()
-        .expect("the strategy must be carried into the init spec");
-    // Index 0 is Home, index 1 is Away; only the away team plays one here.
-    assert!(defense_strategy.teams[0].is_none());
-    assert!(defense_strategy.teams[1].is_some());
-
-    // The strategy must survive the canonical init-spec encoding.
-    let bytes = spec.to_canonical_le_bytes();
-    assert!(bytes.len() <= MAX_INIT_SPEC_BYTES);
-    let decoded = MatchInitSpecV2::from_canonical_le_bytes(&bytes).expect("strategy round trip");
-    assert_eq!(decoded, spec);
+    let plan = &spec.tactical_catalog.as_ref().unwrap().team_gameplans[0];
+    assert_eq!(plan.defense_situational_overrides.len(), 1);
     assert_eq!(
-        decoded.defense_strategy.as_ref().unwrap().teams[1]
-            .as_ref()
-            .unwrap()
-            .domino_rotation,
-        [1, 2, 3, 4, 0]
+        plan.defense_situational_overrides[0].situation,
+        GameSituation::Clutch
     );
-    let decoded_strategy = decoded.defense_strategy.as_ref().unwrap().teams[1]
-        .as_ref()
-        .unwrap();
-    assert_eq!(decoded_strategy.closing_lineup_ranks, Some([0, 1, 2, 3, 4]));
-    assert_eq!(decoded_strategy.stagger_groups, vec![[0, 4], [2, 3]]);
-    assert!(decoded_strategy.sideline_trap_enabled);
-    assert_eq!(decoded_strategy.possession_platoons, vec![[1, 6]]);
-    assert!(decoded_strategy
-        .opponent_adjustments
+    assert_eq!(
+        spec.defenses[usize::from(plan.defense_situational_overrides[0].defense_gameplan_id)]
+            .gameplan_id
+            .as_str(),
+        "zone_2_3"
+    );
+    assert_eq!(
+        MatchInitSpecV2::from_canonical_le_bytes(&spec.to_canonical_le_bytes()).unwrap(),
+        spec
+    );
+
+    let mut invalid = spec.clone();
+    invalid.tactical_catalog.as_mut().unwrap().actions[0].step_count = 0;
+    assert!(matches!(
+        MatchInitSpecV2::from_canonical_le_bytes(&invalid.to_canonical_le_bytes()),
+        Err(DecodeError::InvalidFieldValue { .. })
+    ));
+    assert!(matches!(
+        SimulationEngine::new(&invalid, &mut NullSimSink),
+        Err(EngineInitError::InvalidTacticalCatalog)
+    ));
+}
+
+#[test]
+fn unified_defense_gameplan_round_trips_and_stays_team_specific() {
+    let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
+    let build = |home, away| {
+        bundle
+            .build_production_match_init_spec("nba", home, away, 42, StateHashMode::Disabled)
+            .unwrap()
+    };
+    let inspect = |spec: &MatchInitSpecV2, id: GameplanId| {
+        spec.defenses
+            .iter()
+            .find(|plan| plan.gameplan_id == id)
+            .unwrap()
+            .clone()
+    };
+    let spec = build("bay_motion_split", "mile_high_hub");
+    let bytes = spec.to_canonical_le_bytes();
+    let decoded = MatchInitSpecV2::from_canonical_le_bytes(&bytes).unwrap();
+    assert_eq!(decoded, spec);
+    let baseline = inspect(&decoded, decoded.team_defense_gameplan_id(0));
+    let customized = inspect(&decoded, decoded.team_defense_gameplan_id(1));
+    assert!(!baseline.offball_screen_rules.is_empty());
+    assert_eq!(
+        baseline.offball_screen_rules[0].coverage,
+        OffBallScreenCoverage::ChaseOver
+    );
+    assert_eq!(
+        customized.offball_screen_rules[0].coverage,
+        OffBallScreenCoverage::ChaseOver
+    );
+    assert!(baseline
+        .pnr_rules
         .iter()
-        .any(|adjustment| {
-            adjustment.adjustment == OpponentAdjustmentV2::DoubleOnCatch
-                && adjustment.target == Some(0)
-        }));
-    assert!(decoded_strategy
+        .any(|r| r.rule_id.as_str() == "ice_side_drop"));
+    assert!(baseline.lineup_constraints.is_none());
+    assert!(baseline.opponent_adjustments.is_empty());
+    assert_eq!(customized.domino_rotation, [1, 2, 3, 4, 0]);
+    assert_eq!(
+        customized.lineup_constraints.unwrap().min_primary_creators,
+        1
+    );
+    assert_eq!(customized.closing_lineup_ranks, Some([0, 1, 2, 3, 4]));
+    assert_eq!(customized.stagger_groups, vec![[0, 4], [2, 3]]);
+    assert!(customized.sideline_trap_enabled);
+    assert_eq!(customized.possession_platoons, vec![[1, 6]]);
+    assert_eq!(customized.opponent_adjustments.len(), 4);
+    assert!(customized.opponent_adjustments.iter().any(|adjustment| {
+        adjustment.adjustment == OpponentAdjustmentV2::DoubleOnCatch && adjustment.target == Some(0)
+    }));
+    assert!(customized
         .opponent_adjustments
         .iter()
         .any(|adjustment| { adjustment.adjustment == OpponentAdjustmentV2::HackTarget }));
+    let reverse = build("mile_high_hub", "bay_motion_split");
+    assert_eq!(
+        inspect(&reverse, reverse.team_defense_gameplan_id(0)),
+        customized
+    );
 
-    // The engine must accept the strategy.
     let mut sink = VecSimSink::default();
-    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
+    let mut engine = SimulationEngine::new(&decoded, &mut sink).unwrap();
     let mut cmds = Vec::new();
     for _ in 0..50 {
-        let _ = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+        step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
     }
     assert!(sink.public_frames.len() >= 50);
 }
 
 #[test]
-fn attribute_keys_follow_wire_order_and_bind_real_playbook_roles() {
-    use hoops_core::tactics::{assign_playbook_roles, eval_role_weight_metric, eval_slot_metric};
+fn attribute_keys_follow_wire_order() {
+    use hoops_core::tactics::eval_slot_metric;
 
     let bundle = ConfigBundle::load_from_dir(&configs_dir()).unwrap();
     let spec = bundle
@@ -221,28 +350,12 @@ fn attribute_keys_follow_wire_order_and_bind_real_playbook_roles() {
         probe.attributes.to_canonical_le_bytes(),
         (0_u8..38).collect::<Vec<_>>()
     );
-    for key in 0..=6 {
-        assert!((0.0..=100.0).contains(&eval_role_weight_metric(hub, key)));
-    }
     assert_eq!(eval_slot_metric(hub, 1), hub.physical.wingspan_cm);
-
-    let play = bundle
-        .playbooks
-        .iter()
-        .find(|p| p.play_id.as_str() == "high_post_hub")
-        .unwrap();
-    let players = spec.home_team.players[..5]
-        .iter()
-        .enumerate()
-        .map(|(slot, player)| (slot as u8, player))
-        .collect::<Vec<_>>();
-    assert_eq!(assign_playbook_roles(play, &players)[4], 4);
-    assert!(hub.display_name.contains("Jokic"));
 }
 
 #[test]
-fn slot_metric_keys_use_single_wire_namespace_and_normalize_physical_roles() {
-    use hoops_core::tactics::{eval_role_weight_metric, eval_slot_metric};
+fn slot_metric_keys_use_single_wire_namespace() {
+    use hoops_core::tactics::eval_slot_metric;
 
     assert_eq!(AttrIdx::FIRST_METRIC_KEY, 7);
     assert_eq!(AttrIdx::LAST_METRIC_KEY, 44);
@@ -259,7 +372,40 @@ fn slot_metric_keys_use_single_wire_namespace_and_normalize_physical_roles() {
     assert_eq!(metric_key_from_name("wingspan_cm"), Some(1));
     assert_eq!(metric_key_from_name("standing_reach_cm"), Some(2));
     assert_eq!(metric_key_from_name("not_a_metric"), None);
-    assert!(resolve_metric_key(&RawMetricKey::Id(70)).is_err());
+    for (name, metric) in [
+        (
+            "observed_pnr_coverage",
+            OffensiveContextMetric::ObservedPnrCoverage,
+        ),
+        (
+            "defender_gap_to_shooter_m",
+            OffensiveContextMetric::DefenderGapToShooterM,
+        ),
+        (
+            "handler_double_teamed",
+            OffensiveContextMetric::HandlerDoubleTeamed,
+        ),
+        (
+            "matchup_speed_diff",
+            OffensiveContextMetric::MatchupSpeedDiff,
+        ),
+        ("defense_is_zone", OffensiveContextMetric::DefenseIsZone),
+        (
+            "defense_is_pressing",
+            OffensiveContextMetric::DefenseIsPressing,
+        ),
+        (
+            "paint_defender_count",
+            OffensiveContextMetric::PaintDefenderCount,
+        ),
+    ] {
+        assert_eq!(metric_key_from_name(name), Some(metric as u16));
+        assert_eq!(
+            resolve_metric_key(&RawMetricKey::Id(metric as u16)).ok(),
+            Some(metric as u16)
+        );
+    }
+    assert!(resolve_metric_key(&RawMetricKey::Id(OffensiveContextMetric::LAST_KEY + 1)).is_err());
 
     let mut player = ConfigBundle::load_from_dir(&configs_dir())
         .unwrap()
@@ -280,21 +426,6 @@ fn slot_metric_keys_use_single_wire_namespace_and_normalize_physical_roles() {
     player.physical.weight_kg = 78.0;
     player.physical.age = 18;
     assert_eq!(eval_slot_metric(&player, 0), 180.0);
-    assert_eq!(eval_role_weight_metric(&player, 0), 0.0);
-    assert_eq!(eval_role_weight_metric(&player, 1), 0.0);
-    assert_eq!(eval_role_weight_metric(&player, 2), 0.0);
-    assert_eq!(eval_role_weight_metric(&player, 3), 0.0);
-    assert_eq!(eval_role_weight_metric(&player, 4), 0.0);
-    player.physical.height_cm = 218.0;
-    player.physical.wingspan_cm = 235.0;
-    player.physical.standing_reach_cm = 290.0;
-    player.physical.weight_kg = 128.0;
-    player.physical.age = 42;
-    assert_eq!(eval_role_weight_metric(&player, 0), 100.0);
-    assert_eq!(eval_role_weight_metric(&player, 1), 100.0);
-    assert_eq!(eval_role_weight_metric(&player, 2), 100.0);
-    assert_eq!(eval_role_weight_metric(&player, 3), 100.0);
-    assert_eq!(eval_role_weight_metric(&player, 4), 100.0);
 }
 
 #[derive(Default)]
@@ -604,7 +735,12 @@ fn nba_zone_defense_clears_the_lane() {
             StateHashMode::Disabled,
         )
         .unwrap();
-    spec.away_team.tactics.defensive_gameplan_id = GameplanId::new("zone_2_3").unwrap();
+    let zone_idx = spec
+        .defenses
+        .iter()
+        .position(|plan| plan.gameplan_id.as_str() == "zone_2_3")
+        .unwrap() as u16;
+    spec.tactical_catalog.as_mut().unwrap().team_gameplans[1].defense_gameplan_id = zone_idx;
     let mut sink = FullGameChecks::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
     let mut commands = Vec::new();

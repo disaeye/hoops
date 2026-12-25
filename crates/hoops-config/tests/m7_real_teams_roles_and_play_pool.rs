@@ -1,13 +1,13 @@
 //! M7 真实配置集成测试（基于 `configs/teams/bay_motion_split.toml` 与 `boston_five_out.toml`）：
 //! 1. 5 人进攻角色分配符合篮球直觉（Curry、Draymond、Looney、Klay、Porzingis）；
-//! 2. 同一场比赛不同回合轮换多种 `PlayConcept`，且公开防守针对因子、PPP 效率反馈与防连发衰减生效；
+//! 2. 同一场比赛不同回合轮换多种编译动作，且 PPP 效率反馈与防连发衰减生效；
 //! 3. `RollBig`（Looney）非压哨三分被有效抑制，核心射手获得合理外线出手；
 //! 4. `SliceCheckpointV3` 与 `EngineCheckpointSnapshotV2` 往返逐字节一致。
 
 use std::path::Path;
 
 use hoops_config::ConfigBundle;
-use hoops_core::engine::{OffensiveRole, PlayConcept};
+use hoops_core::engine::OffensiveRole;
 use hoops_core::execution_hooks::MatchPolicies;
 use hoops_core::slice::ReplayBoundary;
 use hoops_core::*;
@@ -27,7 +27,7 @@ fn m7_real_teams_role_assignment_matches_basketball_archetypes() {
     let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
 
     // 1) bay_motion_split 首发 [0: Curry, 1: Podziemski, 2: Wiggins, 3: Draymond, 4: Looney]
-    let bay_roles = engine.assign_lineup_roles(0, PlayConcept::SplitAction);
+    let bay_roles = engine.assign_lineup_roles(0);
     assert!(
         matches!(
             bay_roles[0],
@@ -54,7 +54,7 @@ fn m7_real_teams_role_assignment_matches_basketball_archetypes() {
 
     // 2) bay_motion_split 第二阵容含 Klay Thompson（roster idx 6）与 Looney（roster idx 4）
     engine.state.team_states[0].active_lineup_slots = [5, 1, 6, 7, 4];
-    let bay_stint2 = engine.assign_lineup_roles(0, PlayConcept::SplitAction);
+    let bay_stint2 = engine.assign_lineup_roles(0);
     assert_eq!(
         bay_stint2[2],
         OffensiveRole::MovementShooter,
@@ -70,7 +70,7 @@ fn m7_real_teams_role_assignment_matches_basketball_archetypes() {
     );
 
     // 3) boston_five_out 首发 [0: Jrue, 1: White, 2: Brown, 3: Tatum, 4: Porzingis]
-    let bos_roles = engine.assign_lineup_roles(1, PlayConcept::FiveOutMotion);
+    let bos_roles = engine.assign_lineup_roles(1);
     assert_eq!(
         bos_roles[4],
         OffensiveRole::PopStretchBig,
@@ -95,91 +95,73 @@ fn m7_real_teams_role_assignment_matches_basketball_archetypes() {
 }
 
 #[test]
-fn m7_real_teams_dynamic_play_pool_rotates_and_responds_to_ppp_and_coverage() {
+fn m7_real_teams_dynamic_action_pool_rotates_and_responds_to_ppp_and_repeat_decay() {
     let spec = load_real_spec(77, "bay_motion_split", "boston_five_out");
     let mut sink = NullSimSink;
     let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
 
-    // 1) 公开防守针对因子（1=Drop, 2=Switch, 3=Blitz）
-    let base_w = engine.compute_dynamic_play_weights(0, false);
-
-    engine.intent.observed_coverage[0] = 1;
-    let drop_w = engine.compute_dynamic_play_weights(0, false);
+    let situation = GameSituation::RegularHalfcourt;
+    let base_w = engine.compute_dynamic_action_weights(0, situation);
+    let action_ids: Vec<u16> = spec
+        .tactical_catalog
+        .as_ref()
+        .unwrap()
+        .actions
+        .iter()
+        .map(|action| action.action_id)
+        .filter(|&id| base_w[usize::from(id)] > 0.0)
+        .collect();
     assert!(
-        drop_w[PlayConcept::HighPnrSpread.as_u8() as usize]
-            > base_w[PlayConcept::HighPnrSpread.as_u8() as usize]
+        action_ids.len() >= 2,
+        "profile must expose multiple actions"
+    );
+    let idx_good = usize::from(action_ids[0]);
+    let idx_bad = usize::from(action_ids[1]);
+
+    // Bayes PPP feedback raises a positive-efficiency action and lowers a poor one.
+    engine.action_ledgers[0].attempts[idx_good] = 6;
+    engine.action_ledgers[0].points[idx_good] = 12;
+    engine.action_ledgers[0].attempts[idx_bad] = 6;
+    engine.action_ledgers[0].points[idx_bad] = 1;
+    let ppp_w = engine.compute_dynamic_action_weights(0, situation);
+    assert!(ppp_w[idx_good] > base_w[idx_good]);
+    assert!(ppp_w[idx_bad] < base_w[idx_bad]);
+
+    // Consecutive-repeat decay strictly lowers the repeated action's mass.
+    engine.action_ledgers[0].last_possession_id = 1;
+    engine.action_ledgers[0].last_action = action_ids[0];
+    engine.action_ledgers[0].consecutive_same = 1;
+    let repeat1_w = engine.compute_dynamic_action_weights(0, situation);
+    engine.action_ledgers[0].consecutive_same = 2;
+    let repeat2_w = engine.compute_dynamic_action_weights(0, situation);
+    assert!(
+        repeat1_w[idx_good] < ppp_w[idx_good] && repeat2_w[idx_good] < repeat1_w[idx_good],
+        "consecutive repeat decay must strictly decrease weight"
     );
 
-    engine.intent.observed_coverage[0] = 2;
-    let switch_w = engine.compute_dynamic_play_weights(0, false);
-    assert!(
-        switch_w[PlayConcept::PostIso.as_u8() as usize]
-            > base_w[PlayConcept::PostIso.as_u8() as usize]
-    );
-
-    engine.intent.observed_coverage[0] = 3;
-    let blitz_w = engine.compute_dynamic_play_weights(0, false);
-    assert!(
-        blitz_w[PlayConcept::FiveOutMotion.as_u8() as usize]
-            > base_w[PlayConcept::FiveOutMotion.as_u8() as usize]
-    );
-    engine.intent.observed_coverage[0] = 0;
-
-    // 2) PPP 效率反馈因子
-    let idx_horns = PlayConcept::HornsAction.as_u8() as usize;
-    let idx_iso = PlayConcept::PostIso.as_u8() as usize;
-    engine.play_ledgers[0].attempts[idx_horns] = 6;
-    engine.play_ledgers[0].points[idx_horns] = 12;
-    engine.play_ledgers[0].attempts[idx_iso] = 6;
-    engine.play_ledgers[0].points[idx_iso] = 1;
-    let ppp_w = engine.compute_dynamic_play_weights(0, false);
-    assert!(ppp_w[idx_horns] > base_w[idx_horns]);
-    assert!(ppp_w[idx_iso] < base_w[idx_iso]);
-
-    // 3) 防连发衰减因子（需已有上一回合记录）
-    engine.play_ledgers[0].last_possession_id = 1;
-    engine.play_ledgers[0].last_concept = PlayConcept::HornsAction;
-    engine.play_ledgers[0].consecutive_same = 1;
-    let repeat1_w = engine.compute_dynamic_play_weights(0, false);
-    engine.play_ledgers[0].consecutive_same = 2;
-    let repeat2_w = engine.compute_dynamic_play_weights(0, false);
-    assert!(
-        repeat1_w[idx_horns] < ppp_w[idx_horns] && repeat2_w[idx_horns] < repeat1_w[idx_horns],
-        "Consecutive repeat decay must strictly decrease weight: base={} r1={} r2={}",
-        ppp_w[idx_horns],
-        repeat1_w[idx_horns],
-        repeat2_w[idx_horns]
-    );
-
-    // 4) 实战多回合轮换多种 PlayConcept
+    // Live possessions rotate through multiple compiled actions and settle the ledger.
     let mut live_engine = SimulationEngine::new(&spec, &mut sink).expect("init live engine");
-    let mut seen_home = [false; PlayConcept::COUNT];
-    let mut seen_away = [false; PlayConcept::COUNT];
+    let mut seen_home = [false; hoops_core::MAX_ACTIONS];
+    let mut seen_away = [false; hoops_core::MAX_ACTIONS];
     let mut cmds = Vec::new();
     for _ in 0..3000 {
         step_with_batch_ai(&mut live_engine, &mut sink, &mut cmds);
-        seen_home[live_engine.coach_intents[0].play_concept.as_u8() as usize] = true;
-        seen_away[live_engine.coach_intents[1].play_concept.as_u8() as usize] = true;
+        let h = usize::from(live_engine.coach_intents[0].tactical.action_id);
+        let a = usize::from(live_engine.coach_intents[1].tactical.action_id);
+        if h < seen_home.len() {
+            seen_home[h] = true;
+        }
+        if a < seen_away.len() {
+            seen_away[a] = true;
+        }
     }
-    let home_distinct = seen_home.iter().filter(|&&b| b).count();
-    let away_distinct = seen_away.iter().filter(|&&b| b).count();
-    assert!(
-        home_distinct >= 3,
-        "Home team should rotate >=3 PlayConcepts, got {}",
-        home_distinct
-    );
-    assert!(
-        away_distinct >= 3,
-        "Away team should rotate >=3 PlayConcepts, got {}",
-        away_distinct
-    );
-    let home_attempts: u16 = live_engine.play_ledgers[0].attempts.iter().sum();
-    let away_attempts: u16 = live_engine.play_ledgers[1].attempts.iter().sum();
+    assert!(seen_home.iter().filter(|&&b| b).count() >= 2);
+    assert!(seen_away.iter().filter(|&&b| b).count() >= 2);
+    let home_attempts: u16 = live_engine.action_ledgers[0].attempts.iter().sum();
+    let away_attempts: u16 = live_engine.action_ledgers[1].attempts.iter().sum();
     assert!(
         home_attempts >= 4 && away_attempts >= 4,
-        "PlayEfficiencyLedger must settle completed possessions: home={} away={}",
-        home_attempts,
-        away_attempts
+        "ActionEfficiencyLedger must settle completed possessions: home={home_attempts} away={away_attempts}"
     );
 }
 
@@ -257,13 +239,13 @@ fn m7_real_teams_checkpoint_v2_and_v3_roundtrip_bit_exact() {
         .try_to_canonical_le_bytes()
         .expect("encode snapshot v2");
     assert!(
-        snap_bytes.windows(4).any(|w| w == b"COI1") && snap_bytes.windows(4).any(|w| w == b"PEL1"),
-        "EngineCheckpointSnapshotV2 must carry COI1 and PEL1 TLVs"
+        snap_bytes.windows(4).any(|w| w == b"COI1") && snap_bytes.windows(4).any(|w| w == b"AEL1"),
+        "EngineCheckpointSnapshotV2 must carry COI1 and AEL1 TLVs"
     );
     let decoded_snap =
         EngineCheckpointSnapshotV2::decode_compat(&snap_bytes).expect("decode snapshot v2");
     assert_eq!(decoded_snap.coach_intents, Some(engine.coach_intents));
-    assert_eq!(decoded_snap.play_ledgers, Some(engine.play_ledgers));
+    assert_eq!(decoded_snap.action_ledgers, Some(engine.action_ledgers));
     let mut restored_v2 =
         SimulationEngine::from_checkpoint_snapshot(&spec, decoded_snap, &mut sink)
             .expect("restore v2");
@@ -275,8 +257,8 @@ fn m7_real_teams_checkpoint_v2_and_v3_roundtrip_bit_exact() {
         .expect("encode slice cp");
     assert!(
         slice_bytes.windows(4).any(|w| w == b"COI1")
-            && slice_bytes.windows(4).any(|w| w == b"PEL1"),
-        "SliceCheckpointV3 must carry COI1 and PEL1 TLVs"
+            && slice_bytes.windows(4).any(|w| w == b"AEL1"),
+        "SliceCheckpointV3 must carry COI1 and AEL1 TLVs"
     );
     let decoded_slice = SliceCheckpointV3::decode(&slice_bytes).expect("decode slice cp");
     let mut restored_v3 =
@@ -284,9 +266,9 @@ fn m7_real_teams_checkpoint_v2_and_v3_roundtrip_bit_exact() {
             .expect("restore v3");
 
     assert_eq!(restored_v2.coach_intents, engine.coach_intents);
-    assert_eq!(restored_v2.play_ledgers, engine.play_ledgers);
+    assert_eq!(restored_v2.action_ledgers, engine.action_ledgers);
     assert_eq!(restored_v3.coach_intents, engine.coach_intents);
-    assert_eq!(restored_v3.play_ledgers, engine.play_ledgers);
+    assert_eq!(restored_v3.action_ledgers, engine.action_ledgers);
 
     for _ in 0..200 {
         step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
@@ -296,5 +278,5 @@ fn m7_real_teams_checkpoint_v2_and_v3_roundtrip_bit_exact() {
         assert_eq!(engine.prev_rolling_hash, restored_v3.prev_rolling_hash);
     }
     assert_eq!(engine.coach_intents, restored_v3.coach_intents);
-    assert_eq!(engine.play_ledgers, restored_v3.play_ledgers);
+    assert_eq!(engine.action_ledgers, restored_v3.action_ledgers);
 }

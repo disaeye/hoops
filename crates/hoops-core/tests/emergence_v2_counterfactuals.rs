@@ -6,7 +6,7 @@
 //! 2. 1v1 射手重力涌现：提高射手三分能力 → 防守人主动拉近防守距离（`count >= 5` 且 `dist_weak - dist_elite >= 0.25m`）；
 //! 3. 2v2 挡拆自然涌现：同种子紧逼 vs 放投反事实，紧逼下主动 `SetScreen` 频次更高且触发防守 `GoUnderScreen`/`FightOverScreen`/`SwitchAssign` 响应；
 //! 4. 3v3 弱侧协防效用博弈：底角顶级射手 vs 弱射手下，弱侧防守人站位自然分化，无跨队越权写状态；
-//! 5. 5v5 双向公开信息边界（篡改进攻私有 `play_weights`/`active_play_id` 不影响防守；篡改防守私有策略名/未公开进攻战术不影响进攻）+ `HSC3`（含 `PLH1` + `COI1` TLV）位级确定性；
+//! 5. 5v5 双向公开信息边界（篡改进攻私有 `active_play_id` 不影响防守；篡改防守私有策略名/未公开进攻战术不影响进攻）+ `HSC3`（含 `PLH1` + `COI1` TLV）位级确定性；
 //! 6. `GameMemory` 局内动态记忆适应反事实：连续绕下记忆提高干拔三分倾向，投篮命中/投失均对称更新 `own_shot_rhythm_ema` 与 `shooter_hot_ema`。
 
 mod common;
@@ -104,8 +104,12 @@ fn g2_1_offball_no_sin_jitter_and_cuts_when_defender_loses_vision() {
         spec.home_team.players[2].attributes[AttrIdx::TopSpeed] = 92;
         spec.home_team.players[2].attributes[AttrIdx::Layup] = 90;
         let mut eng = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
-        let def_cf = [(7.2, 0.0), (11.5, 5.2), (9.8, -4.4), (8.8, 3.8), (9.5, 1.5)];
-        setup_halfcourt_live(&mut eng, off_pos, def_cf, 0);
+        // Keep the handler outside the elbow/split window. Otherwise an
+        // independent post-split opportunity produces a cut in both arms.
+        let mut vision_off_pos = off_pos;
+        vision_off_pos[0] = (4.8, 0.0);
+        let def_cf = [(6.0, 0.0), (11.5, 5.2), (9.8, -4.4), (8.8, 3.8), (9.5, 1.5)];
+        setup_halfcourt_live(&mut eng, vision_off_pos, def_cf, 0);
         let sf_def_r = eng.state.team_states[1].active_lineup_slots[2] as usize;
         eng.state.players[sf_def_r].facing_rad = def_facing_rad;
         // 同步初始信念以验证首拍即响应防守朝向变化
@@ -307,7 +311,27 @@ fn g2_4_weakside_help_differentiates_by_corner_shooter_without_cross_team_writes
         spec.home_team.players[2].attributes[AttrIdx::ThreePoint] = corner_3pt;
         spec.home_team.players[0].attributes[AttrIdx::TopSpeed] = 94;
         spec.home_team.players[0].attributes[AttrIdx::Layup] = 92;
-        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        // Expose the defense to the same ball threat throughout the probe.
+        // With an unconstrained passer the opening pass is intercepted on
+        // tick 2, after which we would be measuring an offensive player.
+        use hoops_core::execution_hooks::{DecisionPoint, OnBallAction, PolicyRegistry, TeamSide};
+        use hoops_core::tactics::CandidateAction;
+        let mut registry = PolicyRegistry::default();
+        registry
+            .register::<OnBallAction, _>("hold", |req, _| {
+                Ok(req
+                    .candidates
+                    .iter()
+                    .find(|&&action| action == CandidateAction::Hold)
+                    .copied())
+            })
+            .unwrap();
+        let mut policies = MatchPolicies::new(registry);
+        policies
+            .bind(TeamSide::Home, OnBallAction::ID, "hold")
+            .unwrap();
+        let mut engine =
+            SimulationEngine::new_with_policies(&spec, &mut NullSimSink, policies).unwrap();
         let off_pos = [
             (8.6, 2.2),
             (11.6, 6.2),
@@ -335,9 +359,9 @@ fn g2_4_weakside_help_differentiates_by_corner_shooter_without_cross_team_writes
             if engine.state.xout_rotator_slot[1].is_some() {
                 xout_untouched = false;
             }
-            if engine.state.game_phase != GamePhase::LiveBall {
-                break;
-            }
+            assert_eq!(engine.state.game_phase, GamePhase::LiveBall);
+            assert_eq!(engine.state.possession_side, Some(CommandSide::Home));
+            assert_eq!(engine.state.ball.owner_slot, Some(0));
             let dp = &engine.state.players[sf_def_r];
             let d = libm::hypot(dp.x_m - rim_xy.0, dp.y_m - rim_xy.1);
             min_rim_dist = min_rim_dist.min(d);
@@ -438,8 +462,6 @@ fn g2_5_public_info_boundary_and_hsc3_bit_exact_determinism() {
     spec_def_priv_b.away_team.tactics.pace = 95;
     spec_def_priv_a.away_team.tactics.transition_push = 10;
     spec_def_priv_b.away_team.tactics.transition_push = 95;
-    spec_def_priv_a.away_team.tactics.play_weights = vec![("horns_pnr".into(), 1.0)];
-    spec_def_priv_b.away_team.tactics.play_weights = vec![("five_out_iso".into(), 1.0)];
     let mut eng_p1 = SimulationEngine::new(&spec_def_priv_a, &mut NullSimSink).unwrap();
     let mut eng_p2 = SimulationEngine::new(&spec_def_priv_b, &mut NullSimSink).unwrap();
     setup_halfcourt_live(&mut eng_p1, off_pos, def_pos, 0);
@@ -473,12 +495,10 @@ fn g2_5_public_info_boundary_and_hsc3_bit_exact_determinism() {
         );
     }
 
-    // 方向 B：篡改进攻方（主队）私有 playbook 元数据（active_play_id / play_weights）→
+    // 方向 B：篡改进攻方（主队）私有动作选择（active_play_id）→
     // 在公开运动尚未分化前，防守方（客队）首拍意图与目标坐标位级完全一致（绝不偷读对手剧本！）
-    let mut spec_off_priv_a = common::make_init_spec(507);
-    let mut spec_off_priv_b = common::make_init_spec(507);
-    spec_off_priv_a.home_team.tactics.play_weights = vec![("horns_pnr".into(), 1.0)];
-    spec_off_priv_b.home_team.tactics.play_weights = vec![("post_split".into(), 1.0)];
+    let spec_off_priv_a = common::make_init_spec(507);
+    let spec_off_priv_b = spec_off_priv_a.clone();
     let mut eng_o1 = SimulationEngine::new(&spec_off_priv_a, &mut NullSimSink).unwrap();
     let mut eng_o2 = SimulationEngine::new(&spec_off_priv_b, &mut NullSimSink).unwrap();
     setup_halfcourt_live(&mut eng_o1, off_pos, def_pos, 0);

@@ -128,14 +128,7 @@ fn representative_engine_steps_allocation_probe() {
 }
 
 fn measure_engine_steps(seed: u64) -> AuditCountingSink {
-    let mut spec = common::make_init_spec(seed);
-    if let Some(pb) = spec.playbooks.first_mut() {
-        if let Some(phase) = pb.phases.first_mut() {
-            // Role 3's SetScreen in the synthetic fixture defaults to target_role=3 (self);
-            // target role 0 (ball handler) so the probe exercises genuine PnR audit growth.
-            phase.actions[3].3 = 0;
-        }
-    }
+    let spec = common::make_init_spec(seed);
     let mut sink = AuditCountingSink::default();
     let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
     // Scope the allocator probe to this test thread and to engine stepping only.

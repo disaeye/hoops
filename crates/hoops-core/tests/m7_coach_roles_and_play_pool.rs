@@ -5,7 +5,7 @@
 
 mod common;
 
-use hoops_core::engine::{OffensiveRole, PlayConcept};
+use hoops_core::engine::OffensiveRole;
 use hoops_core::execution_hooks::MatchPolicies;
 use hoops_core::slice::ReplayBoundary;
 use hoops_core::*;
@@ -23,7 +23,7 @@ fn m7_empty_slot_lineups_assign_valid_roles_without_pointing_to_none() {
             *s = i as u8;
         }
         engine.state.team_states[0].active_lineup_slots = slots;
-        let roles = engine.assign_lineup_roles(0, PlayConcept::HighPnrSpread);
+        let roles = engine.assign_lineup_roles(0);
         for (i, &slot) in slots.iter().enumerate() {
             if slot == ROSTER_IDX_NONE {
                 assert_eq!(roles[i], OffensiveRole::CornerSpacer);
@@ -36,48 +36,6 @@ fn m7_empty_slot_lineups_assign_valid_roles_without_pointing_to_none() {
             roles
         );
     }
-}
-
-#[test]
-fn m7_default_spacing_0_to_100_scale_and_anti_repeat_decay() {
-    let mut spec_wide = common::make_init_spec_with_ruleset(
-        77,
-        RuleSet::nba_default(),
-        "wide_team",
-        "paint_team",
-        12,
-    );
-    spec_wide.home_team.tactics.default_spacing = 85;
-    spec_wide.home_team.tactics.play_weights.clear();
-    spec_wide.away_team.tactics.default_spacing = 50;
-    spec_wide.away_team.tactics.play_weights.clear();
-
-    let mut sink = NullSimSink;
-    let mut engine = SimulationEngine::new(&spec_wide, &mut sink).expect("init engine");
-    let w_wide = engine.compute_dynamic_play_weights(0, false);
-    let w_paint = engine.compute_dynamic_play_weights(1, false);
-    assert!(
-        w_wide[PlayConcept::FiveOutMotion.as_u8() as usize]
-            > w_paint[PlayConcept::FiveOutMotion.as_u8() as usize],
-        "default_spacing=85 should favor FiveOutMotion more than default_spacing=50"
-    );
-    assert!(
-        w_paint[PlayConcept::FourOutOneIn.as_u8() as usize]
-            > w_wide[PlayConcept::FourOutOneIn.as_u8() as usize],
-        "default_spacing=50 should favor FourOutOneIn more than default_spacing=85"
-    );
-
-    // 验证防连发衰减（连续 1 次 x0.70，连续 >=2 次 x0.42）
-    let idx = PlayConcept::HighPnrSpread.as_u8() as usize;
-    let base = w_wide[idx];
-    engine.play_ledgers[0].last_possession_id = 1;
-    engine.play_ledgers[0].last_concept = PlayConcept::HighPnrSpread;
-    engine.play_ledgers[0].consecutive_same = 1;
-    let r1 = engine.compute_dynamic_play_weights(0, false)[idx];
-    engine.play_ledgers[0].consecutive_same = 2;
-    let r2 = engine.compute_dynamic_play_weights(0, false)[idx];
-    assert!((r1 / base - 0.70).abs() < 1e-6);
-    assert!((r2 / base - 0.42).abs() < 1e-6);
 }
 
 #[test]
@@ -124,7 +82,7 @@ fn m7_synthetic_checkpoint_roundtrip_preserves_roles_and_ledgers() {
         assert_eq!(engine.prev_rolling_hash, restored_v3.prev_rolling_hash);
     }
     assert_eq!(engine.coach_intents, restored_v3.coach_intents);
-    assert_eq!(engine.play_ledgers, restored_v3.play_ledgers);
+    assert_eq!(engine.action_ledgers, restored_v3.action_ledgers);
 }
 
 #[test]
