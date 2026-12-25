@@ -1069,7 +1069,6 @@ table.box-table th:first-child, table.box-table td:first-child {
   .team-pill strong { font-size: 17px; }
   .team-name { font-size: 11px; line-height: 1.2; }
   .team-tag { display: none; }
-  .speed-pills { display: none; }
 
   .card { padding: 10px; }
   .court-card { padding: 7px 8px 8px; gap: 6px; }
@@ -1116,7 +1115,7 @@ table.box-table th:first-child, table.box-table td:first-child {
   .decisions-list { max-height: min(52vh, 380px); }
 
   .coach-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ctrl-row:has(select) { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .ctrl-row:not(.sub-row):has(select) { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .ctrl-row select { width: 100%; }
 }
 
@@ -2125,4 +2124,162 @@ body.focus-mode .layout {
   grid-template-columns: 1fr !important;
   max-width: 1480px;
   margin: 0 auto;
+}
+
+/* ---- Mobile & Tablet Adaptation (<=1024px, <=640px, landscape) ---- */
+@media (max-width: 1024px) {
+  /* Use the single horizontal mobile-nav pill bar instead of duplicating drawer-tabs */
+  .drawer-tabs {
+    display: none !important;
+  }
+
+  /* Keep drawer-pane unboxed inside display:contents .left-col so mobile-card ordering works */
+  .drawer-pane,
+  .drawer-pane.active {
+    display: contents !important;
+  }
+
+  /* Match cards inside .drawer-pane (previously only direct children of .left-col) */
+  .left-col .card[data-mobile-card],
+  .left-col .tactics-config-panel {
+    order: 5;
+  }
+
+  /* Hide inactive cards; keep #player-diag-panel visible only when actively inspecting a player */
+  .left-col .card[data-mobile-card]:not(.mobile-active):not(.player-diag-panel) {
+    display: none !important;
+  }
+  .left-col #player-diag-panel:not([data-diag-active="true"]) {
+    display: none !important;
+  }
+
+  /* Show historical simulations list below launcher under the Match mobile tab */
+  .left-col .launcher.mobile-active ~ .sims-list {
+    display: block !important;
+  }
+
+  /* Show pre-match tactical configurator alongside coach panel under the Tactics mobile tab */
+  .left-col .tactics-config-panel {
+    display: none;
+  }
+  .left-col .coach-panel.mobile-active ~ .tactics-config-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 640px) {
+  /* Compact 5v5 on-court HUD: two clean horizontally scrollable rows on phones */
+  .on-court-hud {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 6px 8px;
+  }
+  .hud-team-strip {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 1px;
+  }
+  .hud-team-strip::-webkit-scrollbar { display: none; }
+  .hud-player-chip {
+    min-height: 30px;
+    padding: 4px 8px;
+    flex-shrink: 0;
+  }
+
+  /* Clean two-row playback controls with zero horizontal overflow */
+  .playback-left {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    align-items: center;
+  }
+  .playback-left #btn-play-pause {
+    grid-column: 1;
+    width: 100%;
+  }
+  .playback-left .step-pills {
+    grid-column: 2;
+    justify-content: center;
+  }
+  .playback-left #btn-live-tail {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .playback-left .speed-pills {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    width: 100%;
+  }
+  .playback-left .speed-chip {
+    width: 100%;
+    text-align: center;
+    padding: 6px 4px;
+  }
+
+  .playback-right {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+    width: 100%;
+  }
+  .playback-right > .chip-btn,
+  .playback-right .view-popover > summary {
+    width: 100%;
+    text-align: center;
+    justify-content: center;
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 6px;
+  }
+
+  /* Keep View & Export popover strictly within the phone viewport */
+  .view-popover {
+    position: static;
+  }
+  .view-popover-menu {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    min-width: 0;
+    width: auto;
+    max-height: 70dvh;
+    overflow-y: auto;
+    z-index: 80;
+  }
+
+  /* Substitution row stacks cleanly into 2 lines on narrow phones */
+  .sub-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 6px;
+    align-items: center;
+  }
+  .sub-row #btn-sub {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  /* Tactical action chips have comfortable touch targets */
+  .tac-action-chip {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  /* Hide desktop keyboard-only shortcuts hint inside popover on touch devices */
+  .popover-shortcuts {
+    display: none;
+  }
+
+  /* Focus mode still works cleanly on mobile (hides nav & inspector, maximizes court) */
+  body.focus-mode .mobile-nav {
+    display: none !important;
+  }
 }

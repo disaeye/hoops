@@ -2444,7 +2444,10 @@ function closePlayerDiagnosis() {
   state.playerDiag.info = null;
   renderer.setSelectedSlot(null);
   const panel = $('player-diag-panel');
-  if (panel) panel.hidden = true;
+  if (panel) {
+    panel.hidden = true;
+    delete panel.dataset.diagActive;
+  }
   state.lastDrawnIdx = -1;
   drawCurrent();
 }
@@ -2477,6 +2480,7 @@ async function fetchPlayerDiagnosis(slot, info = null, tickOverride = null) {
   drawCurrent();
 
   panel.hidden = false;
+  panel.dataset.diagActive = 'true';
   if (document.body.classList.contains('focus-mode')) {
     setFocusMode(false);
   }
