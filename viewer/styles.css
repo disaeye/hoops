@@ -996,9 +996,11 @@ table.box-table th:first-child, table.box-table td:first-child {
     color: #fff;
   }
 
-  /* P0 fix: never hide #player-diag-panel via .mobile-active; rely on its [hidden] attribute */
+  /* P0 fix: never hide #player-diag-panel via .mobile-active; rely on [data-diag-active] */
   .data-tabs .tab-bar,
-  .left-col > .card:not(.mobile-active):not(.player-diag-panel),
+  .left-col .card[data-mobile-card]:not(.mobile-active):not(.player-diag-panel),
+  .left-col .sims-list,
+  .left-col .tactics-config-panel,
   .data-tabs:not(.mobile-active) { display: none; }
 
   /* Enlarged touch scrubber target for tablets & phones */
@@ -1101,7 +1103,7 @@ table.box-table th:first-child, table.box-table td:first-child {
     flex-wrap: nowrap;
     gap: 6px;
   }
-  .playback-left #btn-play-pause { flex: 1 1 auto; }
+  .playback-left #btn-play-pause { flex: 0 0 auto; width: auto; }
   .playback-right {
     width: 100%;
     gap: 5px 6px;
@@ -2140,23 +2142,57 @@ body.focus-mode .layout {
 /* ---- Mobile & Tablet Adaptation (<=1024px, <=640px, landscape) ---- */
 @media (max-width: 1024px) {
   html, body {
-    overflow-x: hidden;
+    overflow-x: clip;
   }
+
+  /* Clean single-column flex stack; keeps sticky topbar working on iOS Safari */
+  .layout,
+  body.inspector-collapsed .layout {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  /* Unbox structural wrappers so explicit order governs the whole mobile page */
+  .left-col,
+  .center-col,
+  .drawer-pane,
+  .drawer-pane.active,
+  body.inspector-collapsed .left-col {
+    display: contents !important;
+  }
+
+  .layout .card {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: break-word;
+  }
+
+  /* Explicit vertical order for every mobile container (fixes #sims-panel jumping to top) */
+  .action-status { order: 1; width: 100%; }
+  .court-card { order: 2; }
+  .player-diag-panel { order: 3; }
+  .mobile-nav {
+    order: 4;
+    flex: 0 0 auto;
+    align-self: stretch;
+    width: 100%;
+    max-width: 100%;
+  }
+  .left-col .card[data-mobile-card]:not(.player-diag-panel),
+  .data-tabs { order: 5; }
+  .left-col .sims-list,
+  .left-col .tactics-config-panel { order: 6; }
 
   /* Single scrollable mobile pill bar; hide duplicated desktop drawer-tabs */
   .drawer-tabs {
     display: none !important;
-  }
-
-  /* Unbox drawer-pane inside display:contents .left-col so grid ordering stays clean */
-  .drawer-pane,
-  .drawer-pane.active {
-    display: contents !important;
-  }
-
-  .left-col .card[data-mobile-card],
-  .left-col .tactics-config-panel {
-    order: 5;
   }
 
   /* Hide inactive cards; keep #player-diag-panel visible only when actively inspecting a player */
@@ -2166,13 +2202,19 @@ body.focus-mode .layout {
   .left-col #player-diag-panel:not([data-diag-active="true"]) {
     display: none !important;
   }
-
-  /* Show historical simulations list below launcher under the Match mobile tab */
-  .left-col .launcher.mobile-active ~ .sims-list {
-    display: block !important;
+  .data-tabs:not(.mobile-active) {
+    display: none !important;
   }
 
-  /* Show pre-match tactical configurator alongside coach panel under the Tactics mobile tab */
+  /* Show historical simulations list below launcher under the Match mobile tab */
+  .left-col .sims-list {
+    display: none;
+  }
+  .left-col .launcher.mobile-active ~ .sims-list {
+    display: block;
+  }
+
+  /* Show pre-match tactical configurator below coach panel under the Tactics mobile tab */
   .left-col .tactics-config-panel {
     display: none;
   }
@@ -2180,6 +2222,25 @@ body.focus-mode .layout {
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  /* Constrain all scrollable data containers so nothing overflows viewport horizontally */
+  .court-stage,
+  .on-court-hud,
+  .scrubber-bar,
+  .pbp-list,
+  .sims-container,
+  .box-table-scroll,
+  .decisions-list,
+  .diag-pre,
+  .models-list {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .box-table-scroll,
+  .decisions-list,
+  .diag-pre {
+    overflow-x: auto;
   }
 }
 
