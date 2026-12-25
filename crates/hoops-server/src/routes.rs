@@ -436,11 +436,82 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
                     })
                 })
                 .collect();
+            let halfcourt_profile = bundle.team_gameplan_for_team(t.team_id.as_str()).and_then(|gp| {
+                gp.situational_profiles
+                    .iter()
+                    .find(|p| p.situation == hoops_core::GameSituation::RegularHalfcourt)
+                    .or_else(|| gp.situational_profiles.first())
+            });
+            let default_spacing_id = halfcourt_profile
+                .and_then(|p| bundle.spacing_names().get(usize::from(p.spacing_id)))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let default_read_rule_set_id = halfcourt_profile
+                .and_then(|p| bundle.read_rule_set_names().get(usize::from(p.read_rule_set_id)))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let default_actions: Vec<_> = halfcourt_profile
+                .map(|p| {
+                    p.action_weights
+                        .iter()
+                        .filter_map(|(aid, weight)| {
+                            bundle.tactical_catalog().action(*aid).map(|act| {
+                                serde_json::json!({
+                                    "action_id": act.name.as_str(),
+                                    "weight": weight,
+                                })
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             serde_json::json!({
                 "team_id": t.team_id,
                 "pace": t.tactics.pace,
+                "full_court_press_clutch": t.tactics.full_court_press_clutch,
                 "defensive_gameplan_id": bundle.defense_gameplan_id_for_team(t.team_id.as_str()).unwrap_or(""),
+                "default_spacing_id": default_spacing_id,
+                "default_read_rule_set_id": default_read_rule_set_id,
+                "default_actions": default_actions,
                 "players": players,
+            })
+        })
+        .collect();
+
+    let spacings: Vec<_> = bundle
+        .tactical_catalog()
+        .spacings
+        .iter()
+        .map(|s| {
+            let name = bundle
+                .spacing_names()
+                .get(usize::from(s.topology_id))
+                .map(|n| n.as_str())
+                .unwrap_or("");
+            serde_json::json!({
+                "topology_id": s.topology_id,
+                "spacing_id": name,
+                "drift_gain": s.drift_gain,
+                "lift_gain": s.lift_gain,
+                "fill_behind_gain": s.fill_behind_gain,
+            })
+        })
+        .collect();
+
+    let read_rule_sets: Vec<_> = bundle
+        .tactical_catalog()
+        .read_rule_sets
+        .iter()
+        .map(|rs| {
+            let name = bundle
+                .read_rule_set_names()
+                .get(usize::from(rs.read_rule_set_id))
+                .map(|n| n.as_str())
+                .unwrap_or("");
+            serde_json::json!({
+                "id": rs.read_rule_set_id,
+                "read_rule_set_id": name,
+                "rule_count": rs.rules.len(),
             })
         })
         .collect();
@@ -453,6 +524,7 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
             serde_json::json!({
                 "action_id": p.name.as_str(),
                 "min_shot_clock_ds": p.min_shot_clock_ds,
+                "step_count": p.step_count,
             })
         })
         .collect();
@@ -472,6 +544,8 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
     Json(serde_json::json!({
         "rules": rules,
         "teams": teams,
+        "spacings": spacings,
+        "read_rule_sets": read_rule_sets,
         "actions": actions,
         "defenses": defenses,
         "badges": bundle.badges.iter().map(|b| &b.badge_id).collect::<Vec<_>>(),
@@ -506,6 +580,26 @@ pub struct CreateSimulationRequest {
     pub away_decision: Option<TeamDecisionBinding>,
     #[serde(default)]
     pub referee_decision: Option<ModelDecisionBinding>,
+    #[serde(default)]
+    pub home_tactics: Option<TeamTacticsOverride>,
+    #[serde(default)]
+    pub away_tactics: Option<TeamTacticsOverride>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TeamTacticsOverride {
+    #[serde(default)]
+    pub spacing_id: Option<String>,
+    #[serde(default)]
+    pub read_rule_set_id: Option<String>,
+    #[serde(default)]
+    pub defense_gameplan_id: Option<String>,
+    #[serde(default)]
+    pub pace: Option<u8>,
+    #[serde(default)]
+    pub full_court_press_clutch: Option<bool>,
+    #[serde(default)]
+    pub action_weights: Option<Vec<(String, f32)>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -578,7 +672,16 @@ async fn create_simulation_handler(
             )
             .map_err(|e| ApiError::bad_request("InvalidMatchConfig", e.to_string()))?
     };
-    // Keep custom_init_spec_json callers aligned with production physics and config hashes.
+    if req.home_tactics.is_some() || req.away_tactics.is_some() {
+        let snapshot = state.config_snapshot().await;
+        if let Some(ov) = req.home_tactics.as_ref() {
+            apply_team_tactics_override(&snapshot.bundle, &mut init_spec, 0, ov)?;
+        }
+        if let Some(ov) = req.away_tactics.as_ref() {
+            apply_team_tactics_override(&snapshot.bundle, &mut init_spec, 1, ov)?;
+        }
+    }
+    // Keep custom_init_spec_json & tactics-override callers aligned with production physics and config hashes.
     hoops_config::ensure_production_shot_kinematics(&mut init_spec)
         .map_err(|e| ApiError::bad_request("InvalidMatchConfig", e.to_string()))?;
 
@@ -1910,4 +2013,118 @@ async fn decisions_handler(
         "count": 0,
         "decisions": [],
     })))
+}
+
+fn apply_team_tactics_override(
+    bundle: &ConfigBundle,
+    spec: &mut MatchInitSpecV2,
+    side: usize,
+    ov: &TeamTacticsOverride,
+) -> Result<(), ApiError> {
+    let team_snap = if side == 0 {
+        &mut spec.home_team
+    } else {
+        &mut spec.away_team
+    };
+    if let Some(pace) = ov.pace {
+        team_snap.tactics.pace = pace.clamp(10, 100);
+    }
+    if let Some(fcp) = ov.full_court_press_clutch {
+        team_snap.tactics.full_court_press_clutch = fcp;
+    }
+    let Some(catalog) = spec.tactical_catalog.as_mut() else {
+        return Ok(());
+    };
+    let Some(gameplan) = catalog.team_gameplans.get_mut(side) else {
+        return Ok(());
+    };
+    if let Some(def_id) = ov.defense_gameplan_id.as_deref().filter(|s| !s.is_empty()) {
+        let idx = spec
+            .defenses
+            .iter()
+            .position(|d| d.gameplan_id.as_str() == def_id)
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "InvalidTacticsOverride",
+                    format!("unknown defense_gameplan_id: {def_id}"),
+                )
+            })?;
+        gameplan.defense_gameplan_id = idx as u16;
+    }
+    let resolved_spacing = if let Some(sp_id) = ov.spacing_id.as_deref().filter(|s| !s.is_empty()) {
+        let idx = bundle
+            .spacing_names()
+            .iter()
+            .position(|name| name == sp_id)
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "InvalidTacticsOverride",
+                    format!("unknown spacing_id: {sp_id}"),
+                )
+            })?;
+        Some(idx as u16)
+    } else {
+        None
+    };
+    let resolved_read_set = if let Some(rs_id) = ov.read_rule_set_id.as_deref().filter(|s| !s.is_empty()) {
+        let idx = bundle
+            .read_rule_set_names()
+            .iter()
+            .position(|name| name == rs_id)
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "InvalidTacticsOverride",
+                    format!("unknown read_rule_set_id: {rs_id}"),
+                )
+            })?;
+        Some(idx as u16)
+    } else {
+        None
+    };
+    let resolved_actions = if let Some(weights) = ov.action_weights.as_ref() {
+        let mut compiled = Vec::new();
+        for (action_name, weight) in weights {
+            if !weight.is_finite() || *weight <= 0.0 {
+                continue;
+            }
+            let act = catalog
+                .actions
+                .iter()
+                .find(|a| a.name.as_str() == action_name.as_str())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "InvalidTacticsOverride",
+                        format!("unknown action_id: {action_name}"),
+                    )
+                })?;
+            compiled.push((act.action_id, *weight));
+        }
+        if compiled.is_empty() {
+            None
+        } else {
+            Some(compiled)
+        }
+    } else {
+        None
+    };
+    let profile_idx = gameplan
+        .situational_profiles
+        .iter()
+        .position(|p| p.situation == hoops_core::GameSituation::RegularHalfcourt)
+        .or_else(|| (!gameplan.situational_profiles.is_empty()).then_some(0));
+    if let Some(profile) = profile_idx.and_then(|idx| gameplan.situational_profiles.get_mut(idx)) {
+        if let Some(sp) = resolved_spacing {
+            profile.spacing_id = sp;
+        }
+        if let Some(rs) = resolved_read_set {
+            profile.read_rule_set_id = rs;
+        }
+        if let Some(actions) = resolved_actions {
+            profile.action_weights = actions;
+        }
+    }
+    catalog
+        .validate()
+        .map_err(|e| ApiError::bad_request("InvalidTacticsOverride", e.to_string()))?;
+    Ok(())
 }

@@ -1791,3 +1791,338 @@ table.box-table th:first-child, table.box-table td:first-child {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ---- Decluttered Broadcast Studio Layout: 4-Tab Drawer, 5v5 HUD, Popover, Focus Mode & Tactical Configurator ---- */
+.sr-only-select {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.inspector-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 4px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.drawer-tab {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 7px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.drawer-tab:hover {
+  color: var(--text);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.drawer-tab.active {
+  background: rgba(249, 115, 22, 0.18);
+  color: #fdba74;
+  box-shadow: inset 0 0 0 1px rgba(249, 115, 22, 0.35);
+}
+
+.drawer-pane {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-pane.active {
+  display: flex;
+}
+
+/* Compact 5v5 On-Court Live HUD */
+.on-court-hud {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  background: rgba(13, 17, 24, 0.92);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+.hud-team-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.hud-player-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.hud-team-strip.home .hud-num { color: #93c5fd; font-weight: 700; }
+.hud-team-strip.away .hud-num { color: #fca5a5; font-weight: 700; }
+
+.hud-player-chip:hover {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: var(--border-strong);
+}
+
+.hud-player-chip.has-ball {
+  border-color: rgba(250, 204, 21, 0.72);
+  background: rgba(250, 204, 21, 0.12);
+}
+
+.hud-player-chip.selected {
+  border-color: rgba(249, 115, 22, 0.85);
+  box-shadow: 0 0 0 1px rgba(249, 115, 22, 0.45);
+}
+
+.hud-foul-tag {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fca5a5;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+
+/* Playback step / possession buttons */
+.step-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+}
+
+.icon-chip {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
+  padding: 4px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.icon-chip:hover {
+  background: rgba(148, 163, 184, 0.16);
+}
+
+/* View & Export Popover */
+.view-popover {
+  position: relative;
+}
+
+.view-popover > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.view-popover > summary::-webkit-details-marker { display: none; }
+
+.view-popover-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 60;
+  min-width: 268px;
+  padding: 12px;
+  background: #111827;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.popover-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.popover-label {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.popover-shortcuts {
+  font-size: 11px;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  line-height: 1.45;
+}
+
+/* Collapsible optional sections */
+.collapsible-section {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: rgba(15, 23, 42, 0.42);
+  margin: 8px 0;
+}
+
+.collapsible-section > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.collapsible-section[open] > summary {
+  color: var(--text);
+  margin-bottom: 8px;
+}
+
+/* Pre-match Tactical Configurator */
+.tac-side-toggle {
+  display: inline-flex;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.tac-side-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.tac-side-btn.active {
+  background: rgba(249, 115, 22, 0.2);
+  color: #fdba74;
+}
+
+.tac-custom-badge {
+  margin: 6px 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: rgba(249, 115, 22, 0.14);
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  color: #fdba74;
+}
+
+.tac-pace-row {
+  margin-top: 8px;
+}
+
+.tac-actions-block {
+  margin-top: 10px;
+}
+
+.tac-actions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.tac-actions-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.tac-action-chip {
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.tac-action-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.tac-action-chip.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.6);
+  color: #dbeafe;
+}
+
+.sub-row {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr auto;
+  gap: 5px;
+  align-items: center;
+}
+
+.sub-arrow {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.adv-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Focus Watch Mode: hide side drawer and bottom data tabs so 2D court fills viewport */
+body.focus-mode #inspector-drawer,
+body.focus-mode .data-tabs {
+  display: none !important;
+}
+
+body.focus-mode .layout {
+  grid-template-columns: 1fr !important;
+  max-width: 1480px;
+  margin: 0 auto;
+}

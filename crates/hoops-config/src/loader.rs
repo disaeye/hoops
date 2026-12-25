@@ -238,6 +238,8 @@ pub struct ConfigBundle {
     pub tunables: EngineTunables,
     pub badges: Vec<BadgeDef>,
     tactical_catalog: CompiledTacticalCatalog,
+    spacing_names: Vec<String>,
+    read_rule_set_names: Vec<String>,
     tactical_team_indexes: BTreeMap<String, usize>,
     pub defenses: Vec<CompiledDefenseGameplan>,
     pub teams: Vec<CompiledTeamSnapshot>,
@@ -328,7 +330,11 @@ impl ConfigBundle {
             .map(|p| read_toml::<RawTeamFile>(&p))
             .collect::<Result<Vec<_>, _>>()?;
         raw_teams.sort_by(|a, b| a.team_id.cmp(&b.team_id));
-        let tactical_catalog = crate::tactical::load_tactical_catalog(root, &raw_teams, &defenses)?;
+        let loaded_tactics =
+            crate::tactical::load_tactical_catalog_with_names(root, &raw_teams, &defenses)?;
+        let tactical_catalog = loaded_tactics.catalog;
+        let spacing_names = loaded_tactics.spacing_names;
+        let read_rule_set_names = loaded_tactics.read_rule_set_names;
         let tactical_team_indexes = raw_teams
             .iter()
             .enumerate()
@@ -361,6 +367,8 @@ impl ConfigBundle {
             tunables,
             badges: badges_file.badges,
             tactical_catalog,
+            spacing_names,
+            read_rule_set_names,
             tactical_team_indexes,
             defenses,
             teams,
@@ -370,6 +378,19 @@ impl ConfigBundle {
 
     pub fn tactical_catalog(&self) -> &CompiledTacticalCatalog {
         &self.tactical_catalog
+    }
+
+    pub fn spacing_names(&self) -> &[String] {
+        &self.spacing_names
+    }
+
+    pub fn read_rule_set_names(&self) -> &[String] {
+        &self.read_rule_set_names
+    }
+
+    pub fn team_gameplan_for_team(&self, team_id: &str) -> Option<&CompiledTeamGameplan> {
+        let index = *self.tactical_team_indexes.get(team_id)?;
+        self.tactical_catalog.team_gameplans.get(index)
     }
 
     pub fn defense_gameplan_id_for_team(&self, team_id: &str) -> Option<&str> {

@@ -429,11 +429,17 @@ fn compile_team_gameplan(
     })
 }
 
-pub(crate) fn load_tactical_catalog(
+pub(crate) struct LoadedTacticalCatalog {
+    pub catalog: CompiledTacticalCatalog,
+    pub spacing_names: Vec<String>,
+    pub read_rule_set_names: Vec<String>,
+}
+
+pub(crate) fn load_tactical_catalog_with_names(
     root: &Path,
     teams: &[RawTeamFile],
     defenses: &[CompiledDefenseGameplan],
-) -> Result<CompiledTacticalCatalog, ConfigError> {
+) -> Result<LoadedTacticalCatalog, ConfigError> {
     let spacing_raw = sorted_toml_files(&root.join("spacings"))?
         .into_iter()
         .map(|p| read_toml::<RawSpacingTopology>(&p))
@@ -623,5 +629,17 @@ pub(crate) fn load_tactical_catalog(
     catalog
         .validate()
         .map_err(|error| ConfigError::Validation(format!("invalid tactical catalog: {error}")))?;
-    Ok(catalog)
+    let mut spacing_names = vec![String::new(); spacing_ids.len()];
+    for (name, id) in spacing_ids {
+        spacing_names[usize::from(id)] = name;
+    }
+    let mut read_rule_set_names = vec![String::new(); read_ids.len()];
+    for (name, id) in read_ids {
+        read_rule_set_names[usize::from(id)] = name;
+    }
+    Ok(LoadedTacticalCatalog {
+        catalog,
+        spacing_names,
+        read_rule_set_names,
+    })
 }

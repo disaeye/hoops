@@ -5,6 +5,18 @@ import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
 import { displayPlayerName } from './display-name.js';
 import {
+  ACTION_NAMES_ZH,
+  DEFENSE_NAMES_ZH,
+  TacticsConfigurator,
+  syncSubstitutionControls,
+} from './tactics-ui.js';
+import {
+  findPrevPossessionIndex,
+  findNextPossessionIndex,
+  bindWatchShortcuts,
+  renderOnCourtHud,
+} from './watch-controls.js';
+import {
   HTTP_FRAME_BATCH_SIZE,
   HTTP_POLL_BASE_MS,
   classifyHttpFrameStatus,
@@ -18,10 +30,7 @@ const TEAM_NAMES_ZH = {
   boston_five_out: '波士顿五外', bay_motion_split: '湾区传切',
   mile_high_hub: '丹佛高位', twin_towers_grit: '铁血双塔',
 };
-const ACTION_NAMES_ZH = { zoom_dho: 'Zoom 手递手' };
-const DEFENSE_NAMES_ZH = {
-  drop_base: '沉退保护篮筐', mile_high_drop: '丹佛沉退', switch_all: '全员换防', blitz_heavy: '强侧夹击', zone_2_3: '2-3 联防',
-};
+const tacticsConfig = new TacticsConfigurator();
 const MODE_NAMES_ZH = { live: '实时直播', batch_full_trace: '完整录像', batch_fast: '极速统计' };
 const LIFECYCLE_ZH = { running: '进行中', finished: '已完成', aborted: '已中止' };
 const LIVE_FRAME_LIMIT = 40000;
@@ -165,6 +174,7 @@ async function loadCatalog() {
   if (teams.length > 1) $('cfg-away').selectedIndex = 1;
   populate($('coach-play'), cat.actions.map((action) => [action.action_id, action.action_id]), ACTION_NAMES_ZH);
   populate($('coach-def'), cat.defenses.map((defense) => [defense.gameplan_id, defense.gameplan_id]), DEFENSE_NAMES_ZH);
+  tacticsConfig.init(cat, $('cfg-home').value, $('cfg-away').value);
   updateLaunchFields();
 }
 
@@ -191,6 +201,7 @@ function updateLaunchFields() {
     const other = $(id === 'cfg-home' ? 'cfg-away' : 'cfg-home').value;
     for (const option of $(id).options) option.disabled = option.value === other;
   }
+  tacticsConfig.onTeamsChanged($('cfg-home').value, $('cfg-away').value);
   if (!state.sim && state.catalog) {
     renderer.setRule($('cfg-rule').value);
     if (viewer3d) viewer3d.setRule($('cfg-rule').value);
@@ -620,10 +631,14 @@ function drawCurrent() {
     renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects, state.frames[idx + 2] ?? null);
   }
   updateCoachSidecar(sample);
+  renderOnCourtHud($('on-court-hud'), first, state.header, state.playerDiag.slot, (slot) => {
+    void fetchPlayerDiagnosis(slot);
+  });
   if (state.lastDrawnIdx !== idx) {
     state.lastDrawnIdx = idx;
     updateSliderUi(idx);
     syncPbpHighlight(first.tick);
+    syncSubstitutionControls(first, state.header, state.catalog, coachSide(), state.sim);
   }
 }
 
@@ -1590,6 +1605,7 @@ $('launch-form').onsubmit = async (event) => {
     ...(homeModelId ? { home_decision: { model_profile_id: homeModelId, kinds: teamKinds } } : {}),
     ...(awayModelId ? { away_decision: { model_profile_id: awayModelId, kinds: teamKinds } } : {}),
     ...(refereeModelId && refereeEnabled ? { referee_decision: { model_profile_id: refereeModelId } } : {}),
+    ...tacticsConfig.getLaunchOverrides(),
   };
   state.launching = true;
   setNotice(mode === 'live' ? '正在启动直播。' : '正在运行批量模拟。');
@@ -1901,6 +1917,12 @@ $('btn-set-play').onclick = () => sendCoachCommand({ cmd: 'set_offensive_play', 
 $('btn-set-def').onclick = () => sendCoachCommand({ cmd: 'set_defensive_gameplan', gameplan_id: $('coach-def').value }, '防守方案指令已接受。');
 $('coach-pace').oninput = (event) => { $('coach-pace-val').textContent = event.target.value; };
 $('btn-set-pace').onclick = () => sendCoachCommand({ cmd: 'set_pace_and_pressure', pace: Number($('coach-pace').value), full_court_press: $('coach-press').checked }, '节奏和防守压力指令已接受。');
+$('btn-sub')?.addEventListener('click', () => {
+  const outPlayer = Number($('coach-sub-out')?.value);
+  const inPlayer = Number($('coach-sub-in')?.value);
+  if (!Number.isInteger(outPlayer) || !Number.isInteger(inPlayer)) return;
+  return sendCoachCommand({ cmd: 'substitute', out_player: outPlayer, in_player: inPlayer }, '换人指令已接受，将在下一次死球生效。');
+});
 $('btn-forfeit').onclick = () => {
   const side = state.auth.role === 'home' ? '主队' : '客队';
   if (window.confirm(`确认代表${side}认输并结束比赛？`)) return sendCoachCommand({}, '弃权指令已接受，正在归档。', 'forfeit');
@@ -2231,7 +2253,76 @@ function showPanel(panel) {
   if (panel === 'models') void refreshModels().catch((error) => setNotice(`读取模型配置失败：${error.message}`, true));
   if (panel === 'decisions') void refreshDecisions().catch((error) => setNotice(`读取决策日志失败：${error.message}`, true));
 }
-for (const button of document.querySelectorAll('.mnav-btn')) button.onclick = () => showPanel(button.dataset.panel);
+function setDrawerTab(tabKey) {
+  for (const btn of document.querySelectorAll('.drawer-tab')) {
+    const active = btn.dataset.drawerTab === tabKey;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  for (const pane of document.querySelectorAll('.drawer-pane')) {
+    pane.classList.toggle('active', pane.dataset.drawerPane === tabKey);
+  }
+  if (tabKey === 'advanced') void refreshModels().catch(() => {});
+  if (tabKey === 'match') void refreshSimList();
+}
+for (const btn of document.querySelectorAll('.drawer-tab')) {
+  btn.addEventListener('click', () => setDrawerTab(btn.dataset.drawerTab));
+}
+
+function setFocusMode(enabled) {
+  document.body.classList.toggle('focus-mode', enabled);
+  const btn = $('btn-focus-mode');
+  if (btn) {
+    btn.classList.toggle('active', enabled);
+    btn.setAttribute('aria-pressed', String(enabled));
+  }
+  requestAnimationFrame(drawCurrent);
+}
+$('btn-focus-mode')?.addEventListener('click', () => {
+  setFocusMode(!document.body.classList.contains('focus-mode'));
+});
+
+function jumpToFrameIndex(targetIdx) {
+  if (!state.frames.length) return;
+  const clamped = Math.max(0, Math.min(state.frames.length - 1, Math.floor(targetIdx)));
+  state.liveFollow = false;
+  state.paused = true;
+  state.buffering = false;
+  drawAt(clamped);
+  updateControls();
+}
+
+$('btn-step-prev')?.addEventListener('click', () => jumpToFrameIndex(Math.floor(state.playhead) - 1));
+$('btn-step-next')?.addEventListener('click', () => jumpToFrameIndex(Math.floor(state.playhead) + 1));
+$('btn-poss-prev')?.addEventListener('click', () => jumpToFrameIndex(findPrevPossessionIndex(state.frames, state.playhead)));
+$('btn-poss-next')?.addEventListener('click', () => jumpToFrameIndex(findNextPossessionIndex(state.frames, state.playhead)));
+
+bindWatchShortcuts({
+  togglePlay: () => {
+    if (!$('btn-play-pause')?.disabled) togglePlayback();
+  },
+  stepFrame: (delta) => jumpToFrameIndex(Math.floor(state.playhead) + delta),
+  prevPossession: () => jumpToFrameIndex(findPrevPossessionIndex(state.frames, state.playhead)),
+  nextPossession: () => jumpToFrameIndex(findNextPossessionIndex(state.frames, state.playhead)),
+  setSpeed: (speed) => {
+    state.replaySpeed = speed;
+    if ($('replay-speed')) $('replay-speed').value = String(speed);
+    syncSpeedPills();
+    updateControls();
+  },
+  toggleFocus: () => setFocusMode(!document.body.classList.contains('focus-mode')),
+  toggleOverlays: () => $('btn-tactical-overlays')?.click(),
+});
+
+for (const button of document.querySelectorAll('.mnav-btn')) {
+  button.onclick = () => {
+    const k = button.dataset.panel;
+    if (k === 'launch' || k === 'sims') setDrawerTab('match');
+    else if (k === 'coach') setDrawerTab('tactics');
+    else if (k === 'models') setDrawerTab('advanced');
+    showPanel(k);
+  };
+}
 for (const button of document.querySelectorAll('.tab')) button.onclick = () => showPanel(button.dataset.tab.slice(4));
 
 for (const evtName of ['wheel', 'pointerdown', 'touchstart']) {
@@ -2386,9 +2477,13 @@ async function fetchPlayerDiagnosis(slot, info = null, tickOverride = null) {
   drawCurrent();
 
   panel.hidden = false;
+  if (document.body.classList.contains('focus-mode')) {
+    setFocusMode(false);
+  }
   if (document.body.classList.contains('inspector-collapsed')) {
     setInspectorCollapsed(false);
   }
+  setDrawerTab('diag');
   if (shouldScrollDiag && tickOverride === null && window.matchMedia('(max-width: 1024px)').matches) {
     panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }

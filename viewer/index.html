@@ -48,27 +48,23 @@
     </div>
 
     <div class="server-pill">
-      <a href="./blind-test.html" class="btn-link" target="_blank" rel="noopener noreferrer">A/B 盲测</a>
       <select id="role-select" aria-label="当前操作身份" title="选择当前操作身份" disabled>
         <option value="home">主队教练</option>
         <option value="away">客队教练</option>
         <option value="spectator">观战视角</option>
       </select>
       <span id="conn-status" class="status-dot">初始化中</span>
-      <button id="btn-inspector-toggle" class="chip-btn active" type="button" aria-pressed="true" title="展开或收起控制台面板">控制台</button>
+      <button id="btn-inspector-toggle" class="chip-btn active" type="button" aria-pressed="true" title="展开或收起右侧面板">控制台</button>
     </div>
   </header>
 
   <main class="layout">
     <nav class="mobile-nav" aria-label="功能面板切换">
-      <button class="mnav-btn active" data-panel="launch" aria-pressed="true" aria-controls="launch-panel">新建对局</button>
-      <button class="mnav-btn" data-panel="sims" aria-pressed="false" aria-controls="sims-panel">对局列表</button>
-      <button class="mnav-btn" data-panel="coach" aria-pressed="false" aria-controls="coach-panel">临场执教</button>
-      <button class="mnav-btn" data-panel="pbp" aria-pressed="false" aria-controls="tab-pbp">文字战报</button>
-      <button class="mnav-btn" data-panel="box" aria-pressed="false" aria-controls="tab-box">技术统计</button>
-      <button class="mnav-btn" data-panel="models" aria-pressed="false" aria-controls="models-panel">模型配置</button>
-      <button class="mnav-btn" data-panel="decisions" aria-pressed="false" aria-controls="tab-decisions">决策日志</button>
-      <button class="mnav-btn" data-panel="diag" aria-pressed="false" aria-controls="tab-diag">系统状态</button>
+      <button class="mnav-btn active" data-panel="launch" aria-pressed="true" aria-controls="launch-panel">对局</button>
+      <button class="mnav-btn" data-panel="coach" aria-pressed="false" aria-controls="coach-panel">战术</button>
+      <button class="mnav-btn" data-panel="pbp" aria-pressed="false" aria-controls="tab-pbp">战报</button>
+      <button class="mnav-btn" data-panel="box" aria-pressed="false" aria-controls="tab-box">统计</button>
+      <button class="mnav-btn" data-panel="models" aria-pressed="false" aria-controls="models-panel">高级</button>
     </nav>
     <p id="action-status" class="action-status" role="status" hidden></p>
 
@@ -96,6 +92,8 @@
           <canvas id="court-canvas-3d" class="hidden" aria-label="3D 比赛转播画面"></canvas>
         </div>
 
+        <div id="on-court-hud" class="on-court-hud" aria-label="在场十人实时状态" hidden></div>
+
         <div class="scrubber-bar">
           <div class="slider-wrap">
             <div class="timeline-track">
@@ -107,47 +105,65 @@
 
           <div class="scrubber-actions">
             <div class="playback-left">
-              <button id="btn-play-pause" class="btn-secondary" type="button" disabled>播放画面</button>
+              <button id="btn-play-pause" class="btn-secondary" type="button" title="播放/暂停 (Space)" disabled>播放画面</button>
+              <div class="step-pills" role="group" aria-label="单帧与回合跳转">
+                <button id="btn-poss-prev" class="icon-chip" type="button" title="上一回合 (Shift+←)">⟪</button>
+                <button id="btn-step-prev" class="icon-chip" type="button" title="后退 1 帧 / 0.1s (←)">‹</button>
+                <button id="btn-step-next" class="icon-chip" type="button" title="前进 1 帧 / 0.1s (→)">›</button>
+                <button id="btn-poss-next" class="icon-chip" type="button" title="下一回合 (Shift+→)">⟫</button>
+              </div>
               <button id="btn-live-tail" class="btn-accent hidden" type="button">回到实时</button>
               <div class="speed-pills" role="group" aria-label="播放速度">
-                <button class="speed-chip" type="button" data-speed="0.5" aria-pressed="false">0.5x</button>
-                <button class="speed-chip active" type="button" data-speed="1" aria-pressed="true">1x</button>
-                <button class="speed-chip" type="button" data-speed="2" aria-pressed="false">2x</button>
-                <button class="speed-chip" type="button" data-speed="4" aria-pressed="false">4x</button>
+                <button class="speed-chip" type="button" data-speed="0.5" aria-pressed="false" title="0.5x (键1)">0.5x</button>
+                <button class="speed-chip active" type="button" data-speed="1" aria-pressed="true" title="1x (键2)">1x</button>
+                <button class="speed-chip" type="button" data-speed="2" aria-pressed="false" title="2x (键3)">2x</button>
+                <button class="speed-chip" type="button" data-speed="4" aria-pressed="false" title="4x (键4)">4x</button>
               </div>
-              <label class="inline-select speed-select-wrap">
-                <select id="replay-speed" aria-label="展示倍率" disabled>
-                  <option value="0.5">0.5x 慢放</option>
-                  <option value="1" selected>1x 正常</option>
-                  <option value="2">2x</option>
-                  <option value="4">4x</option>
-                </select>
-              </label>
+              <select id="replay-speed" class="sr-only-select" aria-label="展示倍率" disabled>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+              </select>
             </div>
 
             <div class="playback-right">
-              <div class="view-mode-pills" role="group" aria-label="画面视角">
-                <button class="view-chip active" type="button" data-view-mode="tactical2d" aria-pressed="true">战术 2D</button>
-                <button class="view-chip" type="button" data-view-mode="broadcast3d" aria-pressed="false">转播 3D</button>
-                <button class="view-chip" type="button" data-view-mode="2k3d" aria-pressed="false">2K 视角</button>
-              </div>
-              <button id="btn-tactical-overlays" class="chip-btn" type="button" aria-pressed="false" title="切换战术分析叠加层">战术叠加层</button>
-              <label class="inline-check debug-check">
-                <input id="chk-debug" type="checkbox" disabled /> 复盘叠加
-              </label>
-              <label class="inline-select">缓冲
-                <select id="buffer-mode">
-                  <option value="12">1.2s</option>
-                  <option value="25" selected>2.5s</option>
-                  <option value="50">5.0s</option>
-                  <option value="0">0s</option>
-                </select>
-              </label>
-              <span id="buffer-badge" class="buffer-badge">缓冲 0.0s</span>
-              <div class="dl-links">
-                <a id="dl-replay" class="btn-link hidden" target="_blank">下载录像 .hreplay</a>
-                <a id="dl-frames" class="btn-link hidden" target="_blank">下载帧流 .hframes.zst</a>
-              </div>
+              <button id="btn-tactical-overlays" class="chip-btn" type="button" aria-pressed="false" title="战术叠加层 (O)">战术叠加</button>
+              <button id="btn-focus-mode" class="chip-btn" type="button" aria-pressed="false" title="专注观赛模式 (F)">专注观赛</button>
+              <details id="view-settings-popover" class="view-popover">
+                <summary class="chip-btn" title="视角、缓冲与录像导出">⚙ 视图</summary>
+                <div class="view-popover-menu">
+                  <div class="popover-section">
+                    <span class="popover-label">画面视角</span>
+                    <div class="view-mode-pills" role="group" aria-label="画面视角">
+                      <button class="view-chip active" type="button" data-view-mode="tactical2d" aria-pressed="true">战术 2D</button>
+                      <button class="view-chip" type="button" data-view-mode="broadcast3d" aria-pressed="false">转播 3D</button>
+                      <button class="view-chip" type="button" data-view-mode="2k3d" aria-pressed="false">2K 视角</button>
+                    </div>
+                  </div>
+                  <div class="popover-section popover-row">
+                    <label class="inline-check debug-check">
+                      <input id="chk-debug" type="checkbox" disabled /> 复盘叠加
+                    </label>
+                    <label class="inline-select">缓冲
+                      <select id="buffer-mode">
+                        <option value="12">1.2s</option>
+                        <option value="25" selected>2.5s</option>
+                        <option value="50">5.0s</option>
+                        <option value="0">0s</option>
+                      </select>
+                    </label>
+                    <span id="buffer-badge" class="buffer-badge">缓冲 0.0s</span>
+                  </div>
+                  <div class="popover-section dl-links">
+                    <a id="dl-replay" class="btn-link hidden" target="_blank">下载 .hreplay</a>
+                    <a id="dl-frames" class="btn-link hidden" target="_blank">下载 .hframes.zst</a>
+                  </div>
+                  <div class="popover-shortcuts">
+                    Space 播放 · ←/→ 单帧 · Shift+←/→ 回合 · 1-4 倍速 · O 叠加 · F 专注
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
 
@@ -166,32 +182,33 @@
 
       <div class="card data-tabs">
         <div class="tab-bar">
-          <button class="tab active" data-tab="tab-pbp" aria-pressed="true" aria-controls="tab-pbp">实时文字战报</button>
-          <button class="tab" data-tab="tab-box" aria-pressed="false" aria-controls="tab-box">技术统计表</button>
+          <button class="tab active" data-tab="tab-pbp" aria-pressed="true" aria-controls="tab-pbp">文字战报</button>
+          <button class="tab" data-tab="tab-box" aria-pressed="false" aria-controls="tab-box">技术统计</button>
           <button class="tab" data-tab="tab-decisions" aria-pressed="false" aria-controls="tab-decisions">决策日志</button>
-          <button class="tab" data-tab="tab-diag" aria-pressed="false" aria-controls="tab-diag">节点状态与诊断</button>
+          <button class="tab" data-tab="tab-diag" aria-pressed="false" aria-controls="tab-diag">节点状态</button>
         </div>
         <div id="tab-pbp" class="tab-pane active">
           <div id="pbp-list" class="pbp-list">
             <div class="empty-hint">暂无比赛事件，点击“开始模拟”开启实时推演。</div>
           </div>
-          <div class="narrative-tools">
-            <label>复盘筛选
-              <select id="narr-filter">
-                <option value="all">全部段落</option>
-                <option value="home">主队回合</option>
-                <option value="away">客队回合</option>
-                <option value="deadball">死球</option>
-                <option value="screen">掩护就位（己方，已载入窗口）</option>
-                <option value="epv">EPV ≥ 1.00（己方，已载入窗口）</option>
-              </select>
-            </label>
-            <button id="btn-bookmark" class="btn-secondary" type="button">收藏本拍</button>
-          </div>
-          <h3>叙述复盘（30 ds 段落，点击跳转）</h3>
-          <div id="narrative-list" class="pbp-list"><div class="empty-hint">暂无叙述复盘。</div></div>
-          <h3>书签</h3>
-          <div id="bookmark-list" class="pbp-list"><div class="empty-hint">尚无书签。</div></div>
+          <details class="collapsible-section narrative-collapse">
+            <summary>叙述复盘与书签</summary>
+            <div class="narrative-tools">
+              <label>复盘筛选
+                <select id="narr-filter">
+                  <option value="all">全部段落</option>
+                  <option value="home">主队回合</option>
+                  <option value="away">客队回合</option>
+                  <option value="deadball">死球</option>
+                  <option value="screen">掩护就位（己方）</option>
+                  <option value="epv">EPV ≥ 1.00（己方）</option>
+                </select>
+              </label>
+              <button id="btn-bookmark" class="btn-secondary" type="button">收藏本拍</button>
+            </div>
+            <div id="narrative-list" class="pbp-list"><div class="empty-hint">暂无叙述复盘。</div></div>
+            <div id="bookmark-list" class="pbp-list"><div class="empty-hint">尚无书签。</div></div>
+          </details>
         </div>
         <div id="tab-box" class="tab-pane">
           <div id="box-container" class="box-container">
@@ -200,9 +217,9 @@
         </div>
         <div id="tab-decisions" class="tab-pane">
           <div class="panel-heading">
-            <div id="decisions-summary" class="panel-note">暂无决策记录。启动直播并运行后将实时展示代码/模型决策轨迹。</div>
+            <div id="decisions-summary" class="panel-note">暂无决策记录。</div>
             <div class="decisions-toolbar">
-              <label class="inline-select">角色筛选
+              <label class="inline-select">角色
                 <select id="decisions-role-filter" aria-label="按决策角色筛选">
                   <option value="all">全部</option>
                   <option value="coach">教练</option>
@@ -210,7 +227,7 @@
                   <option value="referee">裁判</option>
                 </select>
               </label>
-              <button id="btn-refresh-decisions" class="btn-secondary" type="button">刷新决策</button>
+              <button id="btn-refresh-decisions" class="btn-secondary" type="button">刷新</button>
             </div>
           </div>
           <div id="decisions-list" class="decisions-list">
@@ -220,202 +237,271 @@
         <div id="tab-diag" class="tab-pane">
           <div id="diag-summary" class="diag-summary"></div>
           <details class="diag-details">
-            <summary>查看原始健康检查数据（JSON）</summary>
+            <summary>原始健康检查 JSON</summary>
             <pre id="diag-json" class="diag-pre"></pre>
           </details>
         </div>
       </div>
     </section>
 
-    <section class="left-col" id="inspector-drawer" aria-label="模拟与执教控制面板">
-      <div class="card player-diag-panel" id="player-diag-panel" hidden>
-        <div class="player-diag-head">
-          <div class="player-diag-title-wrap">
-            <span class="player-diag-badge" id="player-diag-badge">--</span>
-            <div>
-              <h2 id="player-diag-title">五段式因果诊断</h2>
-              <div class="player-diag-meta" id="player-diag-meta">点击球场任意球员查看实时诊断</div>
-            </div>
-          </div>
-          <div class="player-diag-actions">
-            <button id="btn-player-diag-refresh" class="btn-secondary btn-xs" type="button" title="按当前帧刷新诊断">刷新</button>
-            <button id="btn-player-diag-close" class="btn-secondary btn-xs" type="button" aria-label="关闭球员诊断面板">✕</button>
-          </div>
-        </div>
-        <div id="player-diag-status" class="player-diag-status" hidden></div>
-        <div id="player-diag-body" class="player-diag-body"></div>
+    <section class="left-col inspector-shell" id="inspector-drawer" aria-label="模拟与执教控制面板">
+      <div class="drawer-tabs" role="tablist" aria-label="控制台分区">
+        <button class="drawer-tab active" type="button" data-drawer-tab="match" aria-selected="true">对局</button>
+        <button class="drawer-tab" type="button" data-drawer-tab="tactics" aria-selected="false">战术</button>
+        <button class="drawer-tab" type="button" data-drawer-tab="diag" aria-selected="false">诊断</button>
+        <button class="drawer-tab" type="button" data-drawer-tab="advanced" aria-selected="false">高级</button>
       </div>
-      <div class="card launcher mobile-active" id="launch-panel" data-mobile-card="launch">
-        <h2>启动对局</h2>
-        <form id="launch-form">
-          <fieldset id="launch-fields" disabled>
-            <div class="form-grid">
-              <label>模拟模式
-                <select id="cfg-mode">
-                  <option value="live">实时直播</option>
-                  <option value="full_trace">完整批量录像</option>
-                  <option value="fast_batch">极速批量统计</option>
-                </select>
-              </label>
-              <label>联赛规则
-                <select id="cfg-rule" required></select>
-              </label>
-              <label>主队
-                <select id="cfg-home" required></select>
-              </label>
-              <label>客队
-                <select id="cfg-away" required></select>
-              </label>
-              <label>随机种子
-                <input id="cfg-seed" type="number" value="42" min="1" max="9007199254740991" required />
-              </label>
-              <label id="cfg-max-ticks-field" hidden>批量模拟最大帧数
-                <input id="cfg-max-ticks" type="number" value="1200" min="50" max="200000" required disabled />
-              </label>
-              <label>主队决策引擎
-                <select id="cfg-home-decision">
-                  <option value="">内置代码引擎</option>
-                </select>
-              </label>
-              <label>客队决策引擎
-                <select id="cfg-away-decision">
-                  <option value="">内置代码引擎</option>
-                </select>
-              </label>
-            </div>
-            <div class="decision-kinds-box" role="group" aria-label="模型接管决策域">
-              <div class="decision-kinds-title">模型接管决策域（选择外部模型时生效）</div>
-              <div class="decision-tier">
-                <div class="decision-tier-head">
-                  <span class="tier-name">教练层</span>
-                  <span class="freq-tag freq-low">低频</span>
-                </div>
-                <div class="decision-kinds-grid">
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="play_call" checked /> 进攻战术</label>
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defense_scheme" checked /> 防守策略</label>
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="substitution" checked /> 人员轮换</label>
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="game_management" checked /> 暂停/挑战</label>
-                </div>
-              </div>
-              <div class="decision-tier">
-                <div class="decision-tier-head">
-                  <span class="tier-name">球员层</span>
-                  <span class="freq-tag freq-high">高频</span>
-                </div>
-                <div class="decision-kinds-grid">
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="on_ball_decision" /> 持球决策</label>
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="off_ball_decision" /> 无球意图</label>
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defensive_decision" /> 防守意图</label>
-                </div>
-              </div>
-              <div class="decision-tier">
-                <div class="decision-tier-head">
-                  <span class="tier-name">裁判层</span>
-                  <span class="freq-tag freq-event">事件驱动</span>
-                </div>
-                <div class="decision-kinds-grid">
-                  <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="referee_call" /> 裁判灰区吹罚</label>
-                </div>
-                <label class="referee-model-field">裁判决策引擎
-                  <select id="cfg-referee-decision">
-                    <option value="">内置代码引擎</option>
+
+      <!-- TAB 1: 对局（新建 + 历史列表） -->
+      <div class="drawer-pane active" data-drawer-pane="match">
+        <div class="card launcher mobile-active" id="launch-panel" data-mobile-card="launch">
+          <h2>启动对局</h2>
+          <form id="launch-form">
+            <fieldset id="launch-fields" disabled>
+              <div class="form-grid">
+                <label>模拟模式
+                  <select id="cfg-mode">
+                    <option value="live">实时直播</option>
+                    <option value="full_trace">完整批量录像</option>
+                    <option value="fast_batch">极速批量统计</option>
                   </select>
                 </label>
+                <label>联赛规则
+                  <select id="cfg-rule" required></select>
+                </label>
+                <label>主队
+                  <select id="cfg-home" required></select>
+                </label>
+                <label>客队
+                  <select id="cfg-away" required></select>
+                </label>
+                <label>随机种子
+                  <input id="cfg-seed" type="number" value="42" min="1" max="9007199254740991" required />
+                </label>
+                <label id="cfg-max-ticks-field" hidden>批量最大帧数
+                  <input id="cfg-max-ticks" type="number" value="1200" min="50" max="200000" required disabled />
+                </label>
+              </div>
+              <p id="tac-custom-badge" class="tac-custom-badge" hidden></p>
+              <details id="launch-ai-details" class="collapsible-section">
+                <summary>外部 AI 模型接管（可选）</summary>
+                <div class="form-grid">
+                  <label>主队决策引擎
+                    <select id="cfg-home-decision">
+                      <option value="">内置代码引擎</option>
+                    </select>
+                  </label>
+                  <label>客队决策引擎
+                    <select id="cfg-away-decision">
+                      <option value="">内置代码引擎</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="decision-kinds-box" role="group" aria-label="模型接管决策域">
+                  <div class="decision-tier">
+                    <div class="decision-tier-head">
+                      <span class="tier-name">教练层</span>
+                      <span class="freq-tag freq-low">低频</span>
+                    </div>
+                    <div class="decision-kinds-grid">
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="play_call" checked /> 进攻战术</label>
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defense_scheme" checked /> 防守策略</label>
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="substitution" checked /> 人员轮换</label>
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="game_management" checked /> 暂停/挑战</label>
+                    </div>
+                  </div>
+                  <div class="decision-tier">
+                    <div class="decision-tier-head">
+                      <span class="tier-name">球员层</span>
+                      <span class="freq-tag freq-high">高频</span>
+                    </div>
+                    <div class="decision-kinds-grid">
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="on_ball_decision" /> 持球决策</label>
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="off_ball_decision" /> 无球意图</label>
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="defensive_decision" /> 防守意图</label>
+                    </div>
+                  </div>
+                  <div class="decision-tier">
+                    <div class="decision-tier-head">
+                      <span class="tier-name">裁判层</span>
+                      <span class="freq-tag freq-event">事件驱动</span>
+                    </div>
+                    <div class="decision-kinds-grid">
+                      <label class="inline-check"><input type="checkbox" class="cfg-dec-kind" value="referee_call" /> 裁判灰区吹罚</label>
+                    </div>
+                    <label class="referee-model-field">裁判决策引擎
+                      <select id="cfg-referee-decision">
+                        <option value="">内置代码引擎</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              </details>
+              <button id="btn-launch" type="submit" class="btn-primary">开始模拟</button>
+            </fieldset>
+          </form>
+        </div>
+
+        <div class="card sims-list" id="sims-panel" data-mobile-card="sims">
+          <div class="panel-heading">
+            <h2>对局记录</h2>
+            <button id="btn-refresh-sims" class="btn-secondary btn-xs" disabled>刷新</button>
+          </div>
+          <div id="sims-container" class="sims-container"></div>
+        </div>
+      </div>
+
+      <!-- TAB 2: 战术（临场执教 + 赛前战术配置器） -->
+      <div class="drawer-pane" data-drawer-pane="tactics">
+        <div class="card coach-panel" id="coach-panel" data-mobile-card="coach">
+          <h2>临场执教</h2>
+          <div id="challenge-banner" class="challenge-banner hidden"></div>
+          <p id="coach-status" class="panel-note">选择进行中的直播后可执教。</p>
+          <div id="coach-sidecar" class="coach-sidecar" aria-live="polite">
+            <span class="panel-note">己方战术读数：暂无数据。</span>
+          </div>
+          <fieldset class="coach-controls" id="coach-fields" disabled>
+            <div class="ctrl-row">
+              <select id="coach-play" aria-label="进攻动作"></select>
+              <button id="btn-set-play" class="btn-secondary">执行动作</button>
+            </div>
+            <div class="ctrl-row">
+              <select id="coach-def" aria-label="防守方案"></select>
+              <button id="btn-set-def" class="btn-secondary">切换防守</button>
+            </div>
+            <div class="ctrl-row pace-row">
+              <label class="inline-check">节奏 <input id="coach-pace" type="range" min="10" max="100" value="60" /><span id="coach-pace-val">60</span></label>
+              <label class="inline-check"><input id="coach-press" type="checkbox" /> 紧逼</label>
+              <button id="btn-set-pace" class="btn-secondary">应用</button>
+            </div>
+            <div class="ctrl-row sub-row">
+              <select id="coach-sub-out" aria-label="换下球员" title="选择换下球员"></select>
+              <span class="sub-arrow" aria-hidden="true">⇄</span>
+              <select id="coach-sub-in" aria-label="换上球员" title="选择换上球员"></select>
+              <button id="btn-sub" class="btn-secondary" type="button">换人</button>
+            </div>
+            <div class="btn-row coach-btns">
+              <button id="btn-timeout" class="btn-accent">叫暂停</button>
+              <button id="btn-challenge" class="btn-warn">发起挑战</button>
+              <button id="btn-withdraw" class="btn-secondary">撤回挑战</button>
+              <button id="btn-forfeit" class="btn-danger">弃权</button>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="card tactics-config-panel" id="tactics-config-panel">
+          <div class="panel-heading">
+            <h2>赛前战术配置</h2>
+            <div class="tac-side-toggle" role="group" aria-label="配置哪支球队">
+              <button class="tac-side-btn active" type="button" data-side="home" aria-pressed="true">主队</button>
+              <button class="tac-side-btn" type="button" data-side="away" aria-pressed="false">客队</button>
+            </div>
+          </div>
+          <p class="panel-note">修改后点击“对局 → 开始模拟”即按自定义战术开赛。</p>
+          <div class="form-grid">
+            <label class="span-2">站位拓扑 (Spacing)
+              <select id="tac-spacing"></select>
+            </label>
+            <label class="span-2">进攻阅读规则 (Offense Reads)
+              <select id="tac-reads"></select>
+            </label>
+            <label class="span-2">基础防守方案 (Defense)
+              <select id="tac-defense"></select>
+            </label>
+          </div>
+          <div class="ctrl-row pace-row tac-pace-row">
+            <label class="inline-check">进攻节奏 <input id="tac-pace" type="range" min="10" max="100" value="60" /><span id="tac-pace-val">60</span></label>
+            <label class="inline-check"><input id="tac-fcp" type="checkbox" /> 关键时刻紧逼</label>
+          </div>
+          <div class="tac-actions-block">
+            <div class="tac-actions-head">
+              <span>主打进攻动作池（点击启停）</span>
+              <button id="btn-tac-reset" class="btn-secondary btn-xs" type="button">恢复默认</button>
+            </div>
+            <div id="tac-actions-chips" class="tac-actions-chips"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: 球员诊断 -->
+      <div class="drawer-pane" data-drawer-pane="diag">
+        <div class="card player-diag-panel" id="player-diag-panel">
+          <div class="player-diag-head">
+            <div class="player-diag-title-wrap">
+              <span class="player-diag-badge" id="player-diag-badge">--</span>
+              <div>
+                <h2 id="player-diag-title">五段式因果诊断</h2>
+                <div class="player-diag-meta" id="player-diag-meta">点击球场或下方 5v5 状态条中的任意球员</div>
               </div>
             </div>
-            <button id="btn-launch" type="submit" class="btn-primary">开始模拟</button>
-          </fieldset>
-        </form>
+            <div class="player-diag-actions">
+              <button id="btn-player-diag-refresh" class="btn-secondary btn-xs" type="button" title="按当前帧刷新诊断">刷新</button>
+              <button id="btn-player-diag-close" class="btn-secondary btn-xs" type="button" aria-label="关闭球员诊断面板">✕</button>
+            </div>
+          </div>
+          <div id="player-diag-status" class="player-diag-status" hidden></div>
+          <div id="player-diag-body" class="player-diag-body">
+            <div class="empty-hint">在 2D 球场或下方 5v5 阵容条中点击任意球员，即可查看感知、信念、候选动作 EPV 与执行约束。</div>
+          </div>
+        </div>
       </div>
 
-      <div class="card coach-panel" id="coach-panel" data-mobile-card="coach">
-        <h2>临场执教控制台</h2>
-        <div id="challenge-banner" class="challenge-banner hidden"></div>
-        <p id="coach-status" class="panel-note">选择进行中的直播后可执教。</p>
-        <div id="coach-sidecar" class="coach-sidecar" aria-live="polite">
-          <span class="panel-note">己方 Sidecar：暂无数据。</span>
+      <!-- TAB 4: 高级（外部模型配置 + 盲测入口） -->
+      <div class="drawer-pane" data-drawer-pane="advanced">
+        <div class="card models-panel" id="models-panel" data-mobile-card="models">
+          <div class="panel-heading">
+            <h2>决策模型配置</h2>
+            <div class="adv-head-actions">
+              <a href="./blind-test.html" class="btn-link" target="_blank" rel="noopener noreferrer">A/B 盲测</a>
+              <button id="btn-refresh-models" class="btn-secondary btn-xs" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="models-list" class="models-list">
+            <div class="empty-hint">暂未配置外部模型，当前所有决策由内置代码引擎执行。</div>
+          </div>
+          <form id="model-form" class="model-form">
+            <input id="mdl-id" type="hidden" value="" />
+            <div class="form-grid">
+              <label>配置名称
+                <input id="mdl-name" type="text" placeholder="例如：TypeSafe Jev / GPT-4o" required />
+              </label>
+              <label>调用协议
+                <select id="mdl-protocol">
+                  <option value="systemone">SystemOne (/v1/systemone)</option>
+                  <option value="openai">OpenAI Chat Completions</option>
+                  <option value="openai_decisions">OpenAI Decisions (/v1/decisions)</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="anthropic">Anthropic Messages</option>
+                  <option value="openai_compatible">OpenAI Compatible</option>
+                </select>
+              </label>
+              <label class="span-2">Base URL
+                <input id="mdl-base-url" type="url" placeholder="https://api.typesafe.ai" required />
+              </label>
+              <label class="span-2">API Key
+                <input id="mdl-api-key" type="password" autocomplete="off" placeholder="留空表示不修改已保存 Key" />
+              </label>
+              <label>Model ID
+                <input id="mdl-model-id" type="text" placeholder="jev-latest" required />
+              </label>
+              <label>超时 (ms)
+                <input id="mdl-timeout" type="number" value="10000" min="500" max="120000" required />
+              </label>
+              <label>Temperature
+                <input id="mdl-temp" type="number" value="0.1" min="0" max="2" step="0.05" required />
+              </label>
+              <label>Max Tokens
+                <input id="mdl-max-tokens" type="number" value="256" min="16" max="4096" required />
+              </label>
+            </div>
+            <div class="btn-row model-form-btns">
+              <button id="btn-save-model" type="submit" class="btn-primary">保存配置</button>
+              <button id="btn-test-model" type="button" class="btn-accent">测试模型</button>
+              <button id="btn-reset-model" type="button" class="btn-secondary">清空</button>
+            </div>
+          </form>
+          <div id="model-test-result" class="model-test-result hidden"></div>
         </div>
-        <fieldset class="coach-controls" id="coach-fields" disabled>
-          <div class="btn-row coach-btns">
-            <button id="btn-timeout" class="btn-accent">叫暂停</button>
-            <button id="btn-challenge" class="btn-warn">发起挑战</button>
-            <button id="btn-withdraw" class="btn-secondary">撤回挑战</button>
-            <button id="btn-forfeit" class="btn-danger">认输弃权</button>
-          </div>
-          <div class="ctrl-row">
-            <select id="coach-play" aria-label="进攻战术"></select>
-            <button id="btn-set-play" class="btn-secondary">切换战术</button>
-          </div>
-          <div class="ctrl-row">
-            <select id="coach-def" aria-label="防守方案"></select>
-            <button id="btn-set-def" class="btn-secondary">切换防守</button>
-          </div>
-          <div class="ctrl-row pace-row">
-            <label class="inline-check">节奏 <input id="coach-pace" type="range" min="10" max="100" value="60" /><span id="coach-pace-val">60</span></label>
-            <label class="inline-check"><input id="coach-press" type="checkbox" /> 全场紧逼</label>
-            <button id="btn-set-pace" class="btn-secondary">应用设置</button>
-          </div>
-        </fieldset>
-      </div>
-
-      <div class="card sims-list" id="sims-panel" data-mobile-card="sims">
-        <div class="panel-heading">
-          <h2>对局记录</h2>
-          <button id="btn-refresh-sims" class="btn-secondary" disabled>刷新列表</button>
-        </div>
-        <div id="sims-container" class="sims-container"></div>
-      </div>
-
-      <div class="card models-panel" id="models-panel" data-mobile-card="models">
-        <div class="panel-heading">
-          <h2>决策模型配置</h2>
-          <button id="btn-refresh-models" class="btn-secondary" type="button">刷新</button>
-        </div>
-        <div id="models-list" class="models-list">
-          <div class="empty-hint">暂未配置外部模型，当前所有决策由内置代码引擎执行。</div>
-        </div>
-        <form id="model-form" class="model-form">
-          <input id="mdl-id" type="hidden" value="" />
-          <div class="form-grid">
-            <label>配置名称
-              <input id="mdl-name" type="text" placeholder="例如：TypeSafe Jev / GPT-4o" required />
-            </label>
-            <label>调用协议
-              <select id="mdl-protocol">
-                <option value="systemone">SystemOne (/v1/systemone)</option>
-                <option value="openai">OpenAI Chat Completions</option>
-                <option value="openai_decisions">OpenAI Decisions (/v1/decisions)</option>
-                <option value="gemini">Google Gemini</option>
-                <option value="anthropic">Anthropic Messages</option>
-                <option value="openai_compatible">OpenAI Compatible</option>
-              </select>
-            </label>
-            <label class="span-2">Base URL
-              <input id="mdl-base-url" type="url" placeholder="https://api.typesafe.ai" required />
-            </label>
-            <label class="span-2">API Key
-              <input id="mdl-api-key" type="password" autocomplete="off" placeholder="留空表示不修改已保存 Key（本地模型可留空）" />
-            </label>
-            <label>Model ID
-              <input id="mdl-model-id" type="text" placeholder="jev-latest" required />
-            </label>
-            <label>超时 (ms)
-              <input id="mdl-timeout" type="number" value="10000" min="500" max="120000" required />
-            </label>
-            <label>Temperature
-              <input id="mdl-temp" type="number" value="0.1" min="0" max="2" step="0.05" required />
-            </label>
-            <label>Max Tokens
-              <input id="mdl-max-tokens" type="number" value="256" min="16" max="4096" required />
-            </label>
-          </div>
-          <div class="btn-row model-form-btns">
-            <button id="btn-save-model" type="submit" class="btn-primary">保存配置</button>
-            <button id="btn-test-model" type="button" class="btn-accent">测试模型</button>
-            <button id="btn-reset-model" type="button" class="btn-secondary">清空表单</button>
-          </div>
-        </form>
-        <div id="model-test-result" class="model-test-result hidden"></div>
       </div>
     </section>
   </main>
