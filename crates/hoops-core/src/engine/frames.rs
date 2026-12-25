@@ -144,8 +144,10 @@ impl SimulationEngine {
                 // foul evaluation. A moving or airborne attempt is not a planted
                 // screen cue on the public court.
                 let screen_attempt = p.action_state == PlayerActionState::SetScreen;
-                let moving_screen =
-                    screen_attempt && p.vx_m_s * p.vx_m_s + p.vy_m_s * p.vy_m_s > 0.75 * 0.75;
+                let moving_screen = screen_attempt
+                    && !crate::engine::l1_physics::screens::is_screen_legally_planted_speed(
+                        p.vx_m_s, p.vy_m_s,
+                    );
                 let planted_screen = screen_attempt
                     && self.state.game_phase == GamePhase::LiveBall
                     && p.z_m <= 0.02
@@ -261,13 +263,23 @@ impl SimulationEngine {
             b_flags |= 1 << 6;
         }
 
+        let (display_side, display_clock) =
+            match (self.state.game_phase, self.state.inbound_context.as_ref()) {
+                (GamePhase::InboundSetup, Some(inb)) => (
+                    Some(inb.side),
+                    inb.pending_shot_clock_ds
+                        .filter(|&sc| self.state.game_clock_ds > sc),
+                ),
+                _ => (self.state.possession_side, self.state.shot_clock_ds),
+            };
+
         let pub_frame = PublicFrameV1 {
             tick,
             quarter: self.state.quarter,
             game_clock_ds: self.state.game_clock_ds,
-            shot_clock_ds: encode_shot_clock_opt(self.state.shot_clock_ds),
+            shot_clock_ds: encode_shot_clock_opt(display_clock),
             game_phase: self.state.game_phase as u8,
-            possession_side: self.state.possession_side.map_or(2, |s| s as u8),
+            possession_side: display_side.map_or(2, |s| s as u8),
             score_home: self.state.team_states[0].score_on_court,
             score_away: self.state.team_states[1].score_on_court,
             ball_x_mm: bx,
@@ -281,10 +293,8 @@ impl SimulationEngine {
 
         let off_idx = offense.unwrap_or(0);
         let active_play_idx = self
-            .playbooks
-            .iter()
-            .position(|p| p.play_id == self.state.active_play_id[off_idx])
-            .map_or(0xFFFF, |i| i as u16);
+            .active_tactical_action(off_idx)
+            .map_or(u16::MAX, |action| action.action_id);
         let active_def_rule_idx = self.transient_def_rule_idx;
 
         let dbg_frame = DebugOverlayFrameV1 {
@@ -394,5 +404,49 @@ mod footwork_telemetry_tests {
 
         let unset = footwork_telemetry(&ground_catch, 0);
         assert_eq!((unset.pivot_x_mm, unset.pivot_y_mm), (i16::MIN, i16::MIN));
+    }
+
+    #[test]
+    fn inbound_setup_frame_projects_inbound_side_and_valid_pending_shot_clock() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            hoops_spec::RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut eng = SimulationEngine::new(&spec, &mut crate::NullSimSink).expect("init engine");
+        eng.state.game_phase = GamePhase::InboundSetup;
+        eng.state.possession_side = Some(CommandSide::Home);
+        eng.state.shot_clock_ds = Some(140);
+        eng.state.game_clock_ds = 600;
+        eng.state.inbound_context = Some(crate::state::InboundContext {
+            side: CommandSide::Away,
+            spot: hoops_spec::enums::InboundSpot::BackcourtEndline,
+            sideline_side: hoops_spec::enums::CourtSideLine::TableSide,
+            allow_endline_run: true,
+            stop_clock_until_touch: true,
+            inbound_ball_at_disposal: true,
+            inbound_touched_court_player: false,
+            inbound_5s_timer_ds: 0,
+            original_spot: hoops_spec::enums::InboundSpot::BackcourtEndline,
+            pending_shot_clock_ds: Some(240),
+            is_period_start_arrow_inbound: false,
+            allow_both_sides_advance: false,
+            post_made_fg: true,
+            post_made_last_ft: false,
+        });
+
+        let (pf, _) = eng.build_frames(10);
+        // Display frame projects inbound side & pending 24.0s clock without mutating internal state.
+        assert_eq!(pf.possession_side, CommandSide::Away as u8);
+        assert_eq!(pf.shot_clock_ds, 240);
+        assert_eq!(eng.state.possession_side, Some(CommandSide::Home));
+
+        // When game clock <= pending shot clock, shot clock must be turned off (0xFFFF).
+        eng.state.game_clock_ds = 200;
+        let (pf_off, _) = eng.build_frames(11);
+        assert_eq!(pf_off.possession_side, CommandSide::Away as u8);
+        assert_eq!(pf_off.shot_clock_ds, 0xFFFF);
     }
 }

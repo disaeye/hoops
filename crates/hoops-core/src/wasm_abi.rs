@@ -138,7 +138,7 @@ pub unsafe fn host_dealloc(ptr: *mut u8, size: usize) {
 }
 
 pub fn host_engine_from_manifest(spec_bytes: &[u8]) -> u32 {
-    let init_spec = match MatchInitSpecV2::decode_compat(spec_bytes) {
+    let init_spec = match MatchInitSpecV2::from_canonical_le_bytes(spec_bytes) {
         Ok(s) => s,
         Err(_) => return 0,
     };
@@ -173,7 +173,7 @@ pub fn host_engine_destroy(handle: u32) {
 /// `capture_checkpoint_snapshot`, so a long match can be checked in shards that
 /// each continue from the same state a continuous run reached.
 pub fn host_engine_from_checkpoint(spec_bytes: &[u8], checkpoint_bytes: &[u8]) -> u32 {
-    let init_spec = match MatchInitSpecV2::decode_compat(spec_bytes) {
+    let init_spec = match MatchInitSpecV2::from_canonical_le_bytes(spec_bytes) {
         Ok(s) => s,
         Err(_) => return 0,
     };
@@ -334,7 +334,8 @@ pub fn host_engine_capture_checkpoint(handle: u32) -> Option<Vec<u8>> {
     let bytes = h
         .engine
         .capture_checkpoint_snapshot()
-        .to_canonical_le_bytes();
+        .try_to_canonical_le_bytes()
+        .ok()?;
     h.wasm_sink.last_checkpoint_bytes = bytes.clone();
     Some(bytes)
 }
@@ -584,10 +585,16 @@ pub unsafe extern "C" fn hoops_engine_capture_checkpoint_ptr(
     let mut guard = lock_handles();
     match guard.1.get_mut(&handle) {
         Some(h) => {
-            let bytes = h
+            let Ok(bytes) = h
                 .engine
                 .capture_checkpoint_snapshot()
-                .to_canonical_le_bytes();
+                .try_to_canonical_le_bytes()
+            else {
+                if !out_len.is_null() {
+                    *out_len = 0;
+                }
+                return core::ptr::null();
+            };
             h.wasm_sink.last_checkpoint_bytes = bytes;
             if !out_len.is_null() {
                 *out_len = h.wasm_sink.last_checkpoint_bytes.len() as u32;

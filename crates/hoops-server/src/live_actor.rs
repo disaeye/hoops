@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
 #[cfg(feature = "live-trace")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -186,6 +185,14 @@ pub enum ActorControlMsg {
     GetSnapshotState {
         reply: oneshot::Sender<LiveSnapshotQuery>,
     },
+    /// Lightweight frame-range query for live REST `/frames?from_tick=&to_tick=`:
+    /// clones only the public header, overlapping sealed chunk paths, and in-range
+    /// tail frames/events without cloning boxscore, auth header, debug frames, or full PBP.
+    GetFrameRange {
+        from_tick: u32,
+        to_tick: u32,
+        reply: oneshot::Sender<LiveFrameRangeQuery>,
+    },
     /// Hot view for the live Viewer polls: the boxscore plus only the events after
     /// `after_event_seq` (bounded by `limit`, at most 1,000) with the same partition
     /// semantics as `GET /events`. No headers, tail frames or debug frames are cloned.
@@ -202,6 +209,13 @@ pub enum ActorControlMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct LiveFrameRangeQuery {
+    pub header_pub: Hps1Header,
+    pub tail_frames: Vec<PublicFrameV1>,
+    pub events: Vec<GameRecordEventV1>,
+    pub sealed_chunk_paths: Vec<(u32, u16, String)>,
+}
+
 pub struct LiveSnapshotQuery {
     pub header_pub: Hps1Header,
     pub header_auth: Hps1Header,
@@ -229,6 +243,7 @@ pub struct LiveMatchHandle {
     pub header_auth: Hps1Header,
     pub ctrl_tx: mpsc::Sender<ActorControlMsg>,
     pub sealing_rx: watch::Receiver<SealingFlushProgress>,
+    pub decision_tape: Arc<std::sync::RwLock<Vec<hoops_core::DecisionRecord>>>,
 }
 
 impl LiveMatchHandle {
@@ -314,6 +329,24 @@ impl LiveMatchHandle {
         rx.await
             .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor dropped reply"))
     }
+
+    pub async fn query_frame_range(
+        &self,
+        from_tick: u32,
+        to_tick: u32,
+    ) -> Result<LiveFrameRangeQuery, ApiError> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(ActorControlMsg::GetFrameRange {
+                from_tick,
+                to_tick,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor has terminated"))?;
+        rx.await
+            .map_err(|_| ApiError::gone("MatchActorStopped", "simulation actor dropped reply"))
+    }
 }
 
 pub struct LiveMatchSpawnRequest {
@@ -325,6 +358,7 @@ pub struct LiveMatchSpawnRequest {
     pub quotas: Arc<ServerQuotas>,
     pub wal: SharedDurableWalStore,
     pub archive_store: Arc<ArchiveStore>,
+    pub decision_router: hoops_core::DecisionRouter,
 }
 
 pub async fn spawn_live_match(
@@ -358,6 +392,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         quotas,
         wal,
         archive_store,
+        decision_router,
     } = req;
     if !matches!(pace_multiplier, 1 | 2 | 4 | 5) {
         return Err(ApiError::bad_request(
@@ -394,8 +429,11 @@ pub(crate) async fn spawn_live_match_with_clock(
     let guards = vec![g_player, g_sys, g_ev, g_tail];
 
     let mut init_sink = VecSimSink::default();
-    let engine = SimulationEngine::new(&init_spec, &mut init_sink)
-        .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?;
+    let mut engine = Box::new(
+        SimulationEngine::new(&init_spec, &mut init_sink)
+            .map_err(|e| ApiError::bad_request("EngineInitError", format!("{e:?}")))?,
+    );
+    engine.set_decision_router(decision_router);
 
     let header_pub = Hps1Header::from_init_spec(&init_spec, StreamVisibility::PublicOnly);
     let header_auth = Hps1Header::from_init_spec(&init_spec, StreamVisibility::AuthoritativeFull);
@@ -423,6 +461,9 @@ pub(crate) async fn spawn_live_match_with_clock(
         film_room_policy: 1,
     };
 
+    let shared_decision_tape: Arc<std::sync::RwLock<Vec<hoops_core::DecisionRecord>>> =
+        Arc::new(std::sync::RwLock::new(engine.decision_tape().to_vec()));
+    let actor_decision_tape = Arc::clone(&shared_decision_tape);
     let init_frame = *init_sink
         .public_frames
         .first()
@@ -431,7 +472,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         .debug_frames
         .first()
         .unwrap_or(&engine.last_debug_frame);
-    let cp0 = LiveServiceCheckpointV1 {
+    let cp0 = Box::new(LiveServiceCheckpointV1 {
         schema_version: 1,
         sim_id: sim_id.clone(),
         cp_gen: 0,
@@ -439,7 +480,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         wal_applied_seq: 0,
         sim_wal_applied_seq: 0,
         service_timer: ServiceTimerState::default(),
-        engine_checkpoint: engine.capture_checkpoint_snapshot(),
+        engine_checkpoint: Box::new(engine.capture_checkpoint_snapshot()),
         boxscore_state: boxscore.clone(),
         unsealed_tail_frames: vec![init_frame],
         unsealed_debug_frames: vec![init_dbg],
@@ -453,7 +494,7 @@ pub(crate) async fn spawn_live_match_with_clock(
         events_snapshot: init_sink.events.clone(),
         state_hash_checkpoints: vec![(0, engine.last_hashes.2)],
         missing_frame_ranges: Vec::new(),
-    };
+    });
 
     // Registration writes three files and fsyncs the manifest; keep it off the runtime.
     let init_spec_arc = Arc::new(init_spec);
@@ -468,7 +509,7 @@ pub(crate) async fn spawn_live_match_with_clock(
     .map_err(|e| ApiError::insufficient_storage("WalRegistrationFailed", e.to_string()))?;
 
     let (ctrl_tx, ctrl_rx) = mpsc::channel(256);
-    let (stream_tx, _) = broadcast::channel(512);
+    let (stream_tx, _) = broadcast::channel(4096);
     let (sealing_tx, sealing_rx) = watch::channel(SealingFlushProgress::default());
 
     let handle = LiveMatchHandle {
@@ -480,9 +521,10 @@ pub(crate) async fn spawn_live_match_with_clock(
         header_auth: header_auth.clone(),
         ctrl_tx,
         sealing_rx,
+        decision_tape: shared_decision_tape,
     };
 
-    let actor = LiveActor {
+    let actor = Box::new(LiveActor {
         sim_id,
         lease_epoch,
         pace_multiplier,
@@ -522,9 +564,10 @@ pub(crate) async fn spawn_live_match_with_clock(
         last_published_event_seq: cp0.durable_published_event_seq,
         finished: false,
         finished_record: None,
+        decision_tape: actor_decision_tape,
         #[cfg(feature = "live-trace")]
         trace: LiveTrace::from_env(),
-    };
+    });
 
     // The actor task returns its terminal record on natural finish (None on abort or
     // lease loss); the caller reaps the handle and promotes the record when it exits.
@@ -541,7 +584,7 @@ struct LiveActor {
     lease_epoch: u64,
     pace_multiplier: u8,
     init_spec: Arc<MatchInitSpecV2>,
-    engine: SimulationEngine,
+    engine: Box<SimulationEngine>,
     clock: Arc<dyn ServiceClock>,
     header_pub: Hps1Header,
     header_auth: Hps1Header,
@@ -577,6 +620,7 @@ struct LiveActor {
     finished: bool,
     /// Terminal record handed back from `run` on natural finish (never on abort).
     finished_record: Option<BatchResultRecord>,
+    decision_tape: Arc<std::sync::RwLock<Vec<hoops_core::DecisionRecord>>>,
     #[cfg(feature = "live-trace")]
     trace: LiveTrace,
 }
@@ -637,10 +681,9 @@ impl LiveTrace {
 impl LiveActor {
     async fn run(mut self) -> Option<BatchResultRecord> {
         let clock = Arc::clone(&self.clock);
-        // Keep production pacing on Tokio's monotonic interval. Only the explicit
-        // test clock uses a manually advanced deadline for stepping.
-        let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
-        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 10 Hz is simulation time (dt = 0.1s) only. In production, the simulation
+        // engine runs at full speed with no lead-buffer watermark or wall-clock cap;
+        // start/pause is controlled exclusively via SetPlaybackPaused.
         #[cfg(any(test, feature = "test-clock"))]
         let manual_pacing = clock.manual_pacing();
         #[cfg(not(any(test, feature = "test-clock")))]
@@ -683,6 +726,40 @@ impl LiveActor {
                                 finished: self.finished,
                             });
                         }
+                        Some(ActorControlMsg::GetFrameRange {
+                            from_tick,
+                            to_tick,
+                            reply,
+                        }) => {
+                            let sealed_chunk_paths = self
+                                .sealed_chunk_paths
+                                .iter()
+                                .filter(|(start, count, _)| {
+                                    *start <= to_tick
+                                        && start.saturating_add(u32::from(*count).saturating_sub(1))
+                                            >= from_tick
+                                })
+                                .cloned()
+                                .collect();
+                            let tail_frames = self
+                                .open_tail_frames
+                                .iter()
+                                .filter(|f| f.tick >= from_tick && f.tick <= to_tick)
+                                .copied()
+                                .collect();
+                            let events = self
+                                .events_with_pbp
+                                .iter()
+                                .filter(|(e, _)| e.tick >= from_tick && e.tick <= to_tick)
+                                .map(|(e, _)| e.clone())
+                                .collect();
+                            let _ = reply.send(LiveFrameRangeQuery {
+                                header_pub: self.header_pub.clone(),
+                                tail_frames,
+                                events,
+                                sealed_chunk_paths,
+                            });
+                        }
                         Some(ActorControlMsg::GetLiveView {
                             after_event_seq,
                             limit,
@@ -714,7 +791,6 @@ impl LiveActor {
                         Some(ActorControlMsg::SetPlaybackPaused { paused, reply }) => {
                             let result = self.set_playback_paused(paused);
                             if result.is_ok() && !paused && !playback_running {
-                                tick_interval.reset();
                                 next_manual_tick = clock.now_ms().saturating_add(100);
                             }
                             let _ = reply.send(result);
@@ -743,19 +819,24 @@ impl LiveActor {
                     }
                 }
 
-                // (3) 10 Hz simulation step timer (paused during WindowClose / GrantConfirm / DeadTimeDwell)
+                // (3) Unthrottled full-speed simulation stepping in production (pause/resume via SetPlaybackPaused)
                 _ = async {
                     if manual_pacing {
                         clock.sleep_until(next_manual_tick).await;
                     } else {
-                        tick_interval.tick().await;
+                        tokio::task::yield_now().await;
                     }
                 }, if playback_running && !self.finished && self.service_timer.kind == ServiceTimerKind::None as u8 => {
                     if manual_pacing {
                         let elapsed = clock.now_ms().saturating_sub(next_manual_tick);
                         next_manual_tick = next_manual_tick.saturating_add((elapsed / 100 + 1).saturating_mul(100));
                     }
-                    let lease_lost = self.handle_step_batch().await;
+                    let step_limit = if manual_pacing {
+                        self.pace_multiplier.clamp(1, 5)
+                    } else {
+                        5
+                    };
+                    let lease_lost = self.handle_step_batch(step_limit, manual_pacing).await;
                     if lease_lost || self.finished {
                         break;
                     }
@@ -1267,10 +1348,15 @@ impl LiveActor {
         self.broadcast_window();
 
         // Advance Stage 8 completion step after closing window
-        self.handle_step_batch().await
+        #[cfg(any(test, feature = "test-clock"))]
+        let manual_pacing = self.clock.manual_pacing();
+        #[cfg(not(any(test, feature = "test-clock")))]
+        let manual_pacing = false;
+        self.handle_step_batch(self.pace_multiplier.clamp(1, 5), manual_pacing)
+            .await
     }
 
-    async fn handle_step_batch(&mut self) -> bool {
+    async fn handle_step_batch(&mut self, target_steps: u8, enable_deadtime_dwell: bool) -> bool {
         if self.finished {
             return false;
         }
@@ -1280,10 +1366,18 @@ impl LiveActor {
         let mut steps_taken = 0u8;
         let mut new_timer = ServiceTimerState::default();
 
-        let target_steps = self.pace_multiplier.clamp(1, 5);
+        let target_steps = target_steps.clamp(1, 5);
+        let batch_started = std::time::Instant::now();
         for _ in 0..target_steps {
             let st = self.engine.step(&mut sink);
             steps_taken += 1;
+            if let Ok(mut guard) = self.decision_tape.write() {
+                let engine_tape = self.engine.decision_tape();
+                let prev_len = guard.len();
+                if engine_tape.len() > prev_len {
+                    guard.extend_from_slice(&engine_tape[prev_len..]);
+                }
+            }
 
             match st {
                 StepStatus::AwaitingPostWhistle {
@@ -1323,31 +1417,39 @@ impl LiveActor {
                     return true;
                 }
                 StepStatus::TickCompleted { .. } => {
-                    // Flush-on-DeadTime if 0x17 DeadTime emitted this tick
-                    if let Some(dt_ds) = sink.events.iter().rev().find_map(|e| {
-                        if e.tick == self.engine.last_public_frame.tick {
-                            if let hoops_core::GameRecordEventPayload::DeadTime {
-                                duration_ds,
-                                ..
-                            } = e.payload
-                            {
-                                Some(duration_ds)
+                    // Flush-on-DeadTime only for manual test clocks; in production
+                    // keep pre-computing frames during ordinary dead time so slow
+                    // decision models refill the lead buffer without stalling.
+                    if enable_deadtime_dwell {
+                        if let Some(dt_ds) = sink.events.iter().rev().find_map(|e| {
+                            if e.tick == self.engine.last_public_frame.tick {
+                                if let hoops_core::GameRecordEventPayload::DeadTime {
+                                    duration_ds,
+                                    ..
+                                } = e.payload
+                                {
+                                    Some(duration_ds)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
-                        } else {
-                            None
+                        }) {
+                            let dwell_ms =
+                                (dt_ds as u64 * 100).div_ceil(self.pace_multiplier as u64);
+                            new_timer = ServiceTimerState {
+                                kind: ServiceTimerKind::DeadTimeDwell as u8,
+                                ruling_id: 0,
+                                window_epoch: 0,
+                                request_seq: 0,
+                                deadline_wall_ms: self.clock.now_ms() + dwell_ms.min(8_000),
+                                paused_open_remaining_ms: 0,
+                            };
+                            break;
                         }
-                    }) {
-                        let dwell_ms = (dt_ds as u64 * 100).div_ceil(self.pace_multiplier as u64);
-                        new_timer = ServiceTimerState {
-                            kind: ServiceTimerKind::DeadTimeDwell as u8,
-                            ruling_id: 0,
-                            window_epoch: 0,
-                            request_seq: 0,
-                            deadline_wall_ms: self.clock.now_ms() + dwell_ms.min(8_000),
-                            paused_open_remaining_ms: 0,
-                        };
+                    }
+                    if !enable_deadtime_dwell && batch_started.elapsed().as_millis() >= 25 {
                         break;
                     }
                 }
@@ -1484,6 +1586,7 @@ impl LiveActor {
         while ev_idx < sink.events.len() {
             let ev = &sink.events[ev_idx];
             if ev.event_seq > self.last_published_event_seq {
+                self.boxscore.apply_event(ev);
                 let pbp = self.pbp_context.render(&self.header_pub, ev);
                 self.events_all.push(ev.clone());
                 self.open_tail_events.push(ev.clone());
@@ -1633,7 +1736,7 @@ impl LiveActor {
             return Ok(());
         }
         self.cp_gen += 1;
-        let cp = LiveServiceCheckpointV1 {
+        let cp = Box::new(LiveServiceCheckpointV1 {
             schema_version: 1,
             sim_id: self.sim_id.clone(),
             cp_gen: self.cp_gen,
@@ -1641,7 +1744,7 @@ impl LiveActor {
             wal_applied_seq: wal_seq,
             sim_wal_applied_seq: sim_wal_seq,
             service_timer: self.service_timer,
-            engine_checkpoint: self.engine.capture_checkpoint_snapshot(),
+            engine_checkpoint: Box::new(self.engine.capture_checkpoint_snapshot()),
             boxscore_state: self.boxscore.clone(),
             unsealed_tail_frames: self.open_tail_frames.clone(),
             unsealed_debug_frames: self.open_tail_debug.clone(),
@@ -1655,7 +1758,7 @@ impl LiveActor {
             events_snapshot: self.open_tail_events.clone(),
             state_hash_checkpoints: self.state_hash_checkpoints.clone(),
             missing_frame_ranges: self.missing_frame_ranges.clone(),
-        };
+        });
         self.wal
             .save_and_register_checkpoint(&self.sim_id, self.lease_epoch, &cp)
             .await

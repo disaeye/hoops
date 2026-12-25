@@ -1,0 +1,55 @@
+{
+  "id": "2v2_high_pnr",
+  "description": "高位 2v2 挡拆沙箱：PG + C 掩护配合与防挡拆沉退/换防博弈",
+  "rule": "nba",
+  "home_team": "boston_five_out",
+  "away_team": "mile_high_hub",
+  "seed": 42,
+  "duration_ticks": 300,
+  "active_mask": [17, 17],
+  "lock_lineups": true,
+  "possession_side": "home",
+  "shot_clock_ds": 160,
+  "phase": "live_play",
+  "players": [
+    {
+      "side": "home",
+      "slot": 0,
+      "x": 4.8,
+      "y": 0.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "yaw": 0.0,
+      "has_ball": true
+    },
+    {
+      "side": "home",
+      "slot": 4,
+      "x": 6.8,
+      "y": -1.6,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 0,
+      "x": 6.3,
+      "y": 0.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "yaw": 3.141592653589793,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 4,
+      "x": 9.2,
+      "y": -1.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "yaw": 3.141592653589793,
+      "has_ball": false
+    }
+  ]
+}

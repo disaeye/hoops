@@ -10,6 +10,7 @@ pub mod canonical_le_bytes;
 pub mod commands;
 pub mod config_ir;
 pub mod enums;
+pub mod tactical_ir;
 pub mod tunables;
 pub mod wire_schema_v1;
 
@@ -17,4 +18,5 @@ pub use canonical_le_bytes::*;
 pub use commands::*;
 pub use config_ir::*;
 pub use enums::*;
+pub use tactical_ir::*;
 pub use tunables::*;

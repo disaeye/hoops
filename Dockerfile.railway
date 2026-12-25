@@ -1,0 +1,20 @@
+# Fast runtime-only Dockerfile used by GitHub Actions after compiling hoops-server on ubuntu-24.04.
+# Uses ubuntu:24.04 so glibc matches the GitHub Actions runner exactly.
+FROM ubuntu:24.04
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY hoops-server /usr/local/bin/hoops-server
+COPY configs /app/configs
+COPY viewer /app/viewer
+
+RUN chmod +x /usr/local/bin/hoops-server && mkdir -p /data
+
+ENV PORT=31110
+ENV RUST_LOG=hoops_server=info,tower_http=info
+EXPOSE 31110
+
+CMD ["sh", "-c", "exec hoops-server --bind 0.0.0.0:${PORT:-31110} --configs-dir /app/configs --viewer-dir /app/viewer --data-dir ${DATA_DIR:-/data} --jwt-secret \"${HOOPS_JWT_SECRET:-hoops-railway-default-change-me}\" --allow-demo-auth"]

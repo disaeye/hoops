@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -676,5 +676,299 @@ impl ArchiveStore {
         tokio::task::spawn_blocking(move || store.write_atomic_artifact(&rel_path, &bytes))
             .await
             .map_err(|e| std::io::Error::other(format!("artifact write task panicked: {e}")))?
+    }
+
+    /// Reclaim disk space by pruning oldest terminal archives (by age, count, and
+    /// total bytes), orphan directories, and stale `.tmp` files. Never removes
+    /// `Running` matches, non-terminal archive states, or IDs in `active_sim_ids`.
+    pub fn prune_old_archives(
+        &self,
+        max_retained: usize,
+        max_age_secs: u64,
+        max_total_bytes: u64,
+        orphan_grace_secs: u64,
+        active_sim_ids: &HashSet<String>,
+    ) -> ArchivePruneReport {
+        let now_ms = now_wall_ms();
+        let max_age_ms = max_age_secs.saturating_mul(1_000);
+        let orphan_cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(orphan_grace_secs));
+        let mut report = ArchivePruneReport::default();
+
+        let mut map = self.lock_entries();
+
+        let mut terminal_candidates: Vec<(String, u64, u64)> = Vec::new();
+        let mut non_terminal_bytes: u64 = 0;
+        for (sim_id, ent) in map.iter() {
+            let dir_bytes = dir_size_bytes(&self.base_dir.join(sim_id));
+            if !active_sim_ids.contains(sim_id)
+                && ent.lifecycle != MatchLifecycleState::Running
+                && ent.archive_status.is_terminal()
+            {
+                terminal_candidates.push((sim_id.clone(), ent.created_wall_ms, dir_bytes));
+            } else {
+                non_terminal_bytes = non_terminal_bytes.saturating_add(dir_bytes);
+            }
+        }
+
+        // Oldest first so age, count, and total-byte caps always evict oldest matches.
+        terminal_candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut to_remove: Vec<(String, u64)> = Vec::new();
+        let mut kept: Vec<(String, u64, u64)> = Vec::with_capacity(terminal_candidates.len());
+
+        for (sim_id, created_ms, bytes) in terminal_candidates {
+            if max_age_ms > 0 && now_ms.saturating_sub(created_ms) > max_age_ms {
+                to_remove.push((sim_id, bytes));
+            } else {
+                kept.push((sim_id, created_ms, bytes));
+            }
+        }
+
+        if max_retained > 0 && kept.len() > max_retained {
+            let excess = kept.len() - max_retained;
+            for (sim_id, _, bytes) in kept.drain(0..excess) {
+                to_remove.push((sim_id, bytes));
+            }
+        }
+
+        let mut total_bytes = non_terminal_bytes
+            .saturating_add(kept.iter().map(|(_, _, b)| *b).sum::<u64>());
+        if max_total_bytes > 0 && total_bytes > max_total_bytes {
+            for (sim_id, _, bytes) in kept.drain(..) {
+                if total_bytes <= max_total_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_sub(bytes);
+                to_remove.push((sim_id, bytes));
+            }
+        }
+
+        let mut removed_ids = HashSet::with_capacity(to_remove.len());
+        for (sim_id, bytes) in to_remove {
+            map.remove(&sim_id);
+            let sim_dir = self.base_dir.join(&sim_id);
+            if sim_dir.exists() && fs::remove_dir_all(&sim_dir).is_ok() {
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+            }
+            removed_ids.insert(sim_id.clone());
+            report.removed_sim_ids.push(sim_id);
+        }
+
+        #[cfg(unix)]
+        if !removed_ids.is_empty() {
+            let mut cache = self
+                .frame_projections
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cache.fifo.retain(|e| {
+                !e.uri
+                    .split_once('/')
+                    .is_some_and(|(id, _)| removed_ids.contains(id))
+            });
+            cache.bytes = cache.fifo.iter().map(|e| e.bytes.len()).sum();
+        }
+
+        // Clean orphan directories and stale `.tmp` files outside tracked/active entries.
+        if let Ok(read_dir) = fs::read_dir(&self.base_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let is_stale = orphan_grace_secs == 0
+                    || orphan_cutoff.is_some_and(|cutoff| {
+                        meta.modified().is_ok_and(|mtime| mtime <= cutoff)
+                    });
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if meta.is_file() && name_str.ends_with(".tmp") && is_stale {
+                    let sz = meta.len();
+                    if fs::remove_file(&path).is_ok() {
+                        report.removed_tmp_files += 1;
+                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(sz);
+                    }
+                    continue;
+                }
+                if meta.is_dir() {
+                    if !map.contains_key(name_str)
+                        && !active_sim_ids.contains(name_str)
+                        && is_stale
+                    {
+                        let sz = dir_size_bytes(&path);
+                        if fs::remove_dir_all(&path).is_ok() {
+                            report.removed_orphan_dirs += 1;
+                            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(sz);
+                        }
+                    } else if let Ok(inner) = fs::read_dir(&path) {
+                        for f in inner.flatten() {
+                            let fpath = f.path();
+                            let fname = f.file_name();
+                            if !fname.to_string_lossy().ends_with(".tmp") {
+                                continue;
+                            }
+                            if let Ok(fmeta) = fs::symlink_metadata(&fpath) {
+                                let fstale = orphan_grace_secs == 0
+                                    || orphan_cutoff.is_some_and(|cutoff| {
+                                        fmeta.modified().is_ok_and(|mtime| mtime <= cutoff)
+                                    });
+                                if fmeta.is_file() && fstale {
+                                    let sz = fmeta.len();
+                                    if fs::remove_file(&fpath).is_ok() {
+                                        report.removed_tmp_files += 1;
+                                        report.reclaimed_bytes =
+                                            report.reclaimed_bytes.saturating_add(sz);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        report
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivePruneReport {
+    pub removed_sim_ids: Vec<String>,
+    pub removed_orphan_dirs: usize,
+    pub removed_tmp_files: usize,
+    pub reclaimed_bytes: u64,
+}
+
+impl ArchivePruneReport {
+    pub fn is_empty(&self) -> bool {
+        self.removed_sim_ids.is_empty()
+            && self.removed_orphan_dirs == 0
+            && self.removed_tmp_files == 0
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(
+        sim_id: &str,
+        created_wall_ms: u64,
+        lifecycle: MatchLifecycleState,
+        archive_status: ArchiveStatus,
+    ) -> SimulationDirectoryEntry {
+        SimulationDirectoryEntry {
+            sim_id: sim_id.to_owned(),
+            kind: SimulationKind::BatchFullTrace,
+            owner_user_id: "u1".to_owned(),
+            home_participant_id: "h".to_owned(),
+            away_participant_id: "a".to_owned(),
+            rule_id: "default".to_owned(),
+            home_team_id: "t1".to_owned(),
+            away_team_id: "t2".to_owned(),
+            pace_multiplier: 1,
+            playback_paused: false,
+            lease_epoch: 1,
+            owner_node_id: "n1".to_owned(),
+            lifecycle,
+            abort_reason: None,
+            archive_status,
+            published_artifact_uri: None,
+            published_replay_uri: None,
+            published_debug_uri: None,
+            score_home: 0,
+            score_away: 0,
+            quarter: 4,
+            game_clock_ds: 0,
+            game_phase: 0,
+            last_tick: 100,
+            created_wall_ms,
+        }
+    }
+
+    #[test]
+    fn prune_keeps_running_and_evicts_oldest_by_count_age_and_bytes() {
+        let base = std::env::temp_dir().join(format!("hoops_prune_test_{}", uuid::Uuid::new_v4()));
+        let store = ArchiveStore::new(&base).unwrap();
+        let now = now_wall_ms();
+
+        // 1. Running match must never be removed even if old
+        let running = make_entry(
+            "sim_running",
+            now.saturating_sub(100_000_000),
+            MatchLifecycleState::Running,
+            ArchiveStatus::ArchiveLiveHealthy,
+        );
+        store.write_atomic_artifact("sim_running/data.bin", &[1u8; 64]).unwrap();
+        store.insert_entry(running);
+
+        // 2. Old terminal match (should be evicted by age)
+        let old = make_entry(
+            "sim_old",
+            now.saturating_sub(10 * 3600 * 1000),
+            MatchLifecycleState::Finished,
+            ArchiveStatus::ArchiveComplete {
+                published_artifact_uri: "sim_old/data.bin".to_owned(),
+                published_replay_uri: "sim_old/data.bin".to_owned(),
+            },
+        );
+        store.write_atomic_artifact("sim_old/data.bin", &[2u8; 64]).unwrap();
+        store.insert_entry(old);
+
+        // 3. Three recent terminal matches (keep newest 2 by count, then byte cap keeps 1)
+        for (idx, id) in ["sim_a", "sim_b", "sim_c"].iter().enumerate() {
+            let ent = make_entry(
+                id,
+                now.saturating_sub((3 - idx as u64) * 10_000),
+                MatchLifecycleState::Finished,
+                ArchiveStatus::ArchiveComplete {
+                    published_artifact_uri: format!("{id}/data.bin"),
+                    published_replay_uri: format!("{id}/data.bin"),
+                },
+            );
+            store.write_atomic_artifact(&format!("{id}/data.bin"), &[3u8; 100]).unwrap();
+            store.insert_entry(ent);
+        }
+
+        // 4. Orphan dir and stale .tmp file
+        fs::create_dir_all(base.join("orphan_dir")).unwrap();
+        fs::write(base.join("orphan_dir/junk.bin"), vec![9u8; 32]).unwrap();
+        fs::write(base.join("sim_c/partial.tmp"), vec![8u8; 16]).unwrap();
+
+        let report = store.prune_old_archives(2, 3600, 200, 0, &HashSet::new());
+        assert!(report.removed_sim_ids.contains(&"sim_old".to_owned()));
+        assert!(report.removed_sim_ids.contains(&"sim_a".to_owned()));
+        assert!(report.removed_sim_ids.contains(&"sim_b".to_owned()));
+        assert_eq!(report.removed_orphan_dirs, 1);
+        assert_eq!(report.removed_tmp_files, 1);
+
+        assert!(store.get_entry("sim_running").is_some());
+        assert!(base.join("sim_running").exists());
+        assert!(store.get_entry("sim_c").is_some());
+        assert!(base.join("sim_c").exists());
+        assert!(!base.join("sim_c/partial.tmp").exists());
+        assert!(!base.join("orphan_dir").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

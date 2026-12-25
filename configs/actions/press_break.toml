@@ -1,0 +1,14 @@
+action_id = "press_break"
+min_shot_clock_ds = 0
+
+[[steps]]
+advance_on = { kind = "pass_completed", role = "primary_creator", timeout_ds = 18 }
+primitives = [
+  { kind = "inbound_clear", inbounder = "secondary_handler", primary_receiver = "primary_creator", safety_receiver = "hub_big" },
+]
+
+[[steps]]
+advance_on = { kind = "timeout_ds", ds = 18 }
+primitives = [
+  { kind = "dho", handler = "hub_big", receiver = "primary_creator", fake_keep = false },
+]

@@ -1,43 +1,107 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
-import { CourtRenderer, PHASE_NAMES } from './renderer.js';
+import { CourtRenderer, PHASE_NAMES, formatDiagnoseStages } from './renderer.js';
+import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
-import { PlaybackEffects, scoreEventsByTick } from './playback-fx.js';
+import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
 import { displayPlayerName } from './display-name.js';
+import {
+  ACTION_NAMES_ZH,
+  DEFENSE_NAMES_ZH,
+  TacticsConfigurator,
+  syncSubstitutionControls,
+} from './tactics-ui.js';
+import {
+  findPrevPossessionIndex,
+  findNextPossessionIndex,
+  bindWatchShortcuts,
+  renderOnCourtHud,
+} from './watch-controls.js';
+import {
+  HTTP_FRAME_BATCH_SIZE,
+  HTTP_POLL_BASE_MS,
+  classifyHttpFrameStatus,
+  computeLayerCapabilities,
+  findActivePbpIndex,
+  nextHttpFrameRange,
+} from './live-transport.js';
 
 const RULE_NAMES_ZH = { nba: 'NBA · 48 分钟', fiba: 'FIBA · 40 分钟' };
 const TEAM_NAMES_ZH = {
   boston_five_out: '波士顿五外', bay_motion_split: '湾区传切',
   mile_high_hub: '丹佛高位', twin_towers_grit: '铁血双塔',
 };
-const PLAYBOOK_NAMES_ZH = {
-  spread_pnr: '拉开空间挡掩护', horns_flare: '牛角外弹掩护', split_action: '弱侧无球传切',
-  high_post_hub: '高位策应', five_out_delay: '五外手递手', spain_pnr: '西班牙挡掩护',
-  post_iso: '低位单打', ato_quick_three: '暂停后三分', freelance: '自由流动进攻',
-};
-const DEFENSE_NAMES_ZH = {
-  drop_base: '沉退保护篮筐', switch_all: '全员换防', blitz_heavy: '强侧夹击', zone_2_3: '2-3 联防',
-};
+const tacticsConfig = new TacticsConfigurator();
 const MODE_NAMES_ZH = { live: '实时直播', batch_full_trace: '完整录像', batch_fast: '极速统计' };
 const LIFECYCLE_ZH = { running: '进行中', finished: '已完成', aborted: '已中止' };
-const LIVE_FRAME_LIMIT = 6000;
+const LIVE_FRAME_LIMIT = 40000;
 const ARCHIVE_WINDOW = 1800;
 const ARCHIVE_PREFETCH_TICKS = 30;
 const playbackEffects = new PlaybackEffects();
 const $ = (id) => document.getElementById(id);
 const canvas = $('court-canvas');
+const canvas3d = $('court-canvas-3d');
 const renderer = new CourtRenderer(canvas);
+let viewer3d = null;
+let activeViewMode = 'tactical2d';
+
+function setViewMode(mode) {
+  if (mode === 'broadcast3d' || mode === '2k3d') {
+    if (!viewer3d && canvas3d) {
+      try {
+        viewer3d = new Viewer3D(canvas3d);
+      } catch (err) {
+        console.warn('WebGL 3D viewer unavailable, falling back to 2D:', err);
+        activeViewMode = 'tactical2d';
+        return;
+      }
+    }
+    if (viewer3d) {
+      const activeRule = state.sim?.rule_id || $('cfg-rule')?.value || renderer.ruleId;
+      if (activeRule) viewer3d.setRule(activeRule);
+      activeViewMode = mode;
+      viewer3d.setCameraMode(mode);
+      canvas.classList.add('hidden');
+      canvas3d.classList.remove('hidden');
+      viewer3d.resize();
+    }
+  } else {
+    activeViewMode = 'tactical2d';
+    if (canvas3d) canvas3d.classList.add('hidden');
+    canvas.classList.remove('hidden');
+  }
+  document.querySelectorAll('.view-chip').forEach((btn) => {
+    const isAct = btn.dataset.viewMode === activeViewMode;
+    btn.classList.toggle('active', isAct);
+    btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+  });
+  drawCurrent();
+}
+document.querySelectorAll('.view-chip').forEach((btn) => {
+  btn.addEventListener('click', () => setViewMode(btn.dataset.viewMode));
+});
+const WS_RECOVERY_PROBE_MS = 15000;
+const PBP_SCROLL_HOLD_MS = 4000;
+
 const state = {
-  auth: null, catalog: null, sim: null, ws: null, ready: false, retry: 0, retryTimer: null,
+  auth: null, catalog: null, sim: null, ws: null, probeWs: null,
+  transportMode: 'idle', ready: false, framesReady: false, sessionSynced: false,
+  coachTelemetryAvailable: false, retry: 0, retryTimer: null,
+  httpPollTimer: null, httpPollBackoffMs: HTTP_POLL_BASE_MS, wsProbeTimer: null,
   selection: null, selecting: false, launching: false, changingRole: false, submitting: false,
   refreshing: false, controllingPlayback: false, loadingArchive: false, archiveTask: null,
   archived: false, archiveEnd: 0, header: null, frames: [], previewFrame: null, debugFrames: null,
   liveFollow: true, paused: true, livePaused: false, freezeTick: null, playhead: 0,
-  livePace: 1, replaySpeed: 1, lastDrawnIdx: -1, lastRafMs: 0,
+  livePace: 1, replaySpeed: 1, bufferTargetTicks: 25, buffering: false,
+  simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
+  lastDrawnIdx: -1, lastRafMs: 0,
   activeChallenge: null, clientReqSeq: 0, latestEvents: [], afterEventSeq: 0, pollTimer: null,
+  pbpAsc: [], pbpNodes: [], pbpActiveIdx: -1, pbpUserScrolledUntilMs: 0, archiveEventsLoaded: false,
   archiveCache: null, archivePrefetch: null, atArchiveEnd: false, seekTimer: null, resumeAfterSeek: false,
   scoreEvents: new Map(),
   // Own-side coach sidecars by tick (live 0x03 composites and post-game SCD1 bundles).
   sidecarByTick: new Map(), coachPanelKey: null, narrative: [], narrativeFilter: 'all', bookmarks: [],
+  models: [], decisions: [], decisionRoleFilter: 'all',
+  playerDiag: { slot: null, info: null, timer: null, abort: null, lastTick: null },
 };
 
 function labelOf(dict, key) {
@@ -67,11 +131,11 @@ function setConnStatus(text) {
   $('conn-status').textContent = text;
 }
 
-async function apiFetch(path, { body, signal, auth = state.auth } = {}) {
+async function apiFetch(path, { body, method, signal, auth = state.auth } = {}) {
   const headers = new Headers();
   if (auth) headers.set('Authorization', `Bearer ${auth.token}`);
   if (body) headers.set('Content-Type', 'application/json');
-  const res = await fetch(path, { headers, signal, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) });
+  const res = await fetch(path, { headers, signal, method: method ?? (body ? 'POST' : 'GET'), body: body && JSON.stringify(body) });
   if (!res.ok) {
     const data = (res.headers.get('content-type') ?? '').includes('application/json') ? await res.json() : null;
     const error = new Error(data?.error?.message ?? data?.reason ?? `请求失败（HTTP ${res.status}）`);
@@ -108,8 +172,9 @@ async function loadCatalog() {
   populate($('cfg-home'), teams, TEAM_NAMES_ZH);
   populate($('cfg-away'), teams, TEAM_NAMES_ZH);
   if (teams.length > 1) $('cfg-away').selectedIndex = 1;
-  populate($('coach-play'), cat.playbooks.map((play) => [play.play_id, play.play_id]), PLAYBOOK_NAMES_ZH);
+  populate($('coach-play'), cat.actions.map((action) => [action.action_id, action.action_id]), ACTION_NAMES_ZH);
   populate($('coach-def'), cat.defenses.map((defense) => [defense.gameplan_id, defense.gameplan_id]), DEFENSE_NAMES_ZH);
+  tacticsConfig.init(cat, $('cfg-home').value, $('cfg-away').value);
   updateLaunchFields();
 }
 
@@ -130,16 +195,16 @@ async function refreshHealth() {
 
 function updateLaunchFields() {
   const live = $('cfg-mode').value === 'live';
-  $('cfg-pace-field').hidden = !live;
-  $('cfg-pace').disabled = !live;
   $('cfg-max-ticks-field').hidden = live;
   $('cfg-max-ticks').disabled = live;
   for (const id of ['cfg-home', 'cfg-away']) {
     const other = $(id === 'cfg-home' ? 'cfg-away' : 'cfg-home').value;
     for (const option of $(id).options) option.disabled = option.value === other;
   }
+  tacticsConfig.onTeamsChanged($('cfg-home').value, $('cfg-away').value);
   if (!state.sim && state.catalog) {
     renderer.setRule($('cfg-rule').value);
+    if (viewer3d) viewer3d.setRule($('cfg-rule').value);
     $('court-title').textContent = `${renderer.court.name} 球场`;
     resetScore();
     drawAt(0);
@@ -153,13 +218,82 @@ function formatClock(ds) {
 function updateScorebug(frame) {
   $('sb-quarter').textContent = frame.quarter <= 4 ? `第 ${frame.quarter} 节` : `加时 ${frame.quarter - 4}`;
   $('sb-game-clock').textContent = formatClock(frame.game_clock_ds);
-  $('sb-shot-clock').textContent = frame.shot_clock_ds < 0xfffe ? (frame.shot_clock_ds / 10).toFixed(1) : '—';
+  const scEl = $('sb-shot-clock');
+  const scValid = frame.shot_clock_ds < 0xfffe;
+  scEl.textContent = scValid ? (frame.shot_clock_ds / 10).toFixed(1) : '—';
+  scEl.classList.toggle('sc-crit', scValid && frame.shot_clock_ds <= 20);
+  scEl.classList.toggle('sc-warn', scValid && frame.shot_clock_ds > 20 && frame.shot_clock_ds <= 50);
   $('sb-home-score').textContent = frame.score_home;
   $('sb-away-score').textContent = frame.score_away;
   $('sb-phase').textContent = frame.game_phase === 1 && frame.possession_side === 2 && frame.ball_state === 4
     ? '拨球争抢' : PHASE_NAMES[frame.game_phase];
   $('sb-tick').textContent = frame.tick ?? '—';
   $('sb-poss').textContent = ['球权：主队', '球权：客队', '球权：争球中'][frame.possession_side] ?? '球权：—';
+  $('sb-poss-home')?.classList.toggle('active', frame.possession_side === 0);
+  $('sb-poss-away')?.classList.toggle('active', frame.possession_side === 1);
+}
+
+let timelineMarkers = [];
+let timelineMarkersKey = '';
+let inspectorUserToggled = false;
+
+function setInspectorCollapsed(collapsed) {
+  document.body.classList.toggle('inspector-collapsed', collapsed);
+  const btn = $('btn-inspector-toggle');
+  if (btn) {
+    btn.classList.toggle('active', !collapsed);
+    btn.setAttribute('aria-pressed', String(!collapsed));
+  }
+  requestAnimationFrame(() => {
+    state.lastDrawnIdx = -1;
+    drawCurrent();
+  });
+}
+
+function updateTimelineMarkersFromPbp(items) {
+  const out = timelineMarkersFromPbp(items);
+  if (out.length || !state.archived) {
+    timelineMarkers = out;
+    timelineMarkersKey = '';
+    if (state.frames.length > 0) {
+      const firstTick = state.frames[0].tick;
+      const lastTick = state.archived ? state.archiveEnd : state.frames.at(-1).tick;
+      renderTimelineMarkers(firstTick, lastTick);
+    }
+  }
+}
+
+function renderTimelineMarkers(firstTick, lastTick) {
+  const host = $('timeline-markers');
+  if (!host) return;
+  const span = Math.max(1, lastTick - firstTick);
+  const key = `${firstTick}:${lastTick}:${timelineMarkers.length}`;
+  if (key === timelineMarkersKey) return;
+  timelineMarkersKey = key;
+  host.innerHTML = '';
+  if (!timelineMarkers.length || lastTick <= firstTick) return;
+  const frag = document.createDocumentFragment();
+  const stride = Math.max(1, Math.ceil(timelineMarkers.length / 180));
+  for (let i = 0; i < timelineMarkers.length; i += stride) {
+    const m = timelineMarkers[i];
+    if (m.tick < firstTick || m.tick > lastTick) continue;
+    const pct = ((m.tick - firstTick) / span) * 100;
+    const dot = document.createElement('span');
+    dot.className = `tl-mark ${m.kind === 'score' && m.pts >= 3 ? 'score-three' : m.kind}`;
+    dot.style.left = `${pct.toFixed(2)}%`;
+    frag.appendChild(dot);
+  }
+  host.appendChild(frag);
+}
+
+function syncSpeedPills() {
+  const cur = String(state.replaySpeed);
+  for (const btn of document.querySelectorAll('.speed-chip')) {
+    const active = btn.dataset.speed === cur;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+    btn.disabled = $('replay-speed').disabled;
+  }
 }
 
 function resetScore() {
@@ -168,8 +302,14 @@ function resetScore() {
   $('sb-home-name').textContent = teamName(sim?.home_team_id, '主队');
   $('sb-away-name').textContent = teamName(sim?.away_team_id, '客队');
   updateScorebug(sim ?? { quarter: 1, game_clock_ds: (rule?.quarter_sec ?? 720) * 10, score_home: 0, score_away: 0, shot_clock_ds: 0xffff, game_phase: 0 });
-  $('tick-slider').min = $('tick-slider').max = $('tick-slider').value = '0';
+  const slider = $('tick-slider');
+  slider.min = slider.max = slider.value = '0';
+  slider.style.setProperty('--played-pct', '0%');
+  slider.style.setProperty('--buffered-pct', '0%');
   $('slider-label').textContent = '暂无帧';
+  timelineMarkers = [];
+  timelineMarkersKey = '';
+  if ($('timeline-markers')) $('timeline-markers').innerHTML = '';
 }
 
 function liveRunning() {
@@ -187,25 +327,160 @@ function canControlLive() {
   return isParticipant() && state.sim.owner_user_id === state.auth.sub;
 }
 
+function bufferedAheadTicks() {
+  if (!state.frames.length) return 0;
+  return Math.max(0, (state.frames.length - 1) - state.playhead);
+}
+
+function updateEngineBar(live, busy, frozen) {
+  const pill = $('sim-state-pill');
+  const frontier = $('sim-frontier');
+  const rateEl = $('sim-rate');
+  const simBtn = $('btn-sim-pause');
+  const badge = $('buffer-badge');
+  const sim = state.sim;
+  const latestTick = state.archived
+    ? state.archiveEnd
+    : (state.frames.length ? state.frames.at(-1).tick : (sim?.last_tick ?? 0));
+  frontier.textContent = sim ? `已推演 ${latestTick} 帧` : '已推演 0 帧';
+
+  const now = performance.now();
+  const streaming = live && state.ready && !frozen;
+  const expectedTps = state.replaySpeed * 10;
+  const slowEngine = streaming
+    && state.simConnectedAtMs > 0
+    && (now - state.simConnectedAtMs) >= 1200
+    && state.simRateTps !== null
+    && state.simRateTps < expectedTps * 0.85;
+
+  let pillText = '等待中';
+  let pillCls = 'idle';
+  if (!sim) {
+    pillText = '等待中';
+    pillCls = 'idle';
+  } else if (sim.lifecycle === 'aborted') {
+    pillText = '已中止';
+    pillCls = 'aborted';
+  } else if (sim.lifecycle === 'finished') {
+    pillText = '已完赛';
+    pillCls = 'finished';
+  } else if (live) {
+    if (!state.ready) {
+      pillText = '同步中';
+      pillCls = 'idle';
+    } else if (frozen) {
+      pillText = '已暂停';
+      pillCls = 'paused';
+    } else if (slowEngine) {
+      pillText = '慢速推演中';
+      pillCls = 'slow';
+    } else {
+      pillText = '推演中';
+      pillCls = 'running';
+    }
+  }
+  pill.textContent = pillText;
+  pill.className = `engine-pill ${pillCls}`;
+
+  if (streaming && state.simRateTps !== null) {
+    rateEl.textContent = `${state.simRateTps.toFixed(1)} 帧/秒`;
+  } else if (live && frozen) {
+    rateEl.textContent = '0.0 帧/秒';
+  } else {
+    rateEl.textContent = '— 帧/秒';
+  }
+
+  const canPauseSim = live && state.ready && canControlLive();
+  simBtn.disabled = busy || state.controllingPlayback || !canPauseSim;
+  simBtn.textContent = frozen ? '继续模拟' : '暂停模拟';
+  simBtn.title = canPauseSim ? '暂停或继续后端引擎模拟（不影响本地画面回看）' : '仅主/客队对局发起者可在直播时控制模拟引擎';
+
+  const avail = bufferedAheadTicks();
+  if (!sim || !state.frames.length) {
+    badge.textContent = '缓冲 0.0s';
+    badge.className = 'buffer-badge';
+  } else if (state.archived) {
+    badge.textContent = '录像回放';
+    badge.className = 'buffer-badge';
+  } else if (live && state.buffering && !frozen) {
+    const target = Math.max(1, state.bufferTargetTicks);
+    badge.textContent = `缓冲中 ${Math.min(target, Math.floor(avail))}/${target} 帧`;
+    badge.className = 'buffer-badge buffering';
+  } else if (live && frozen) {
+    badge.textContent = `引擎已暂停 · 余 ${Math.floor(avail)} 帧`;
+    badge.className = 'buffer-badge';
+  } else if (live) {
+    const sec = (avail / Math.max(1, expectedTps)).toFixed(1);
+    badge.textContent = `缓冲 +${sec}s`;
+    badge.className = avail >= state.bufferTargetTicks ? 'buffer-badge healthy' : 'buffer-badge';
+  } else {
+    badge.textContent = '等待录像';
+    badge.className = 'buffer-badge';
+  }
+}
+
 function updatePlaybackControls(live, busy, reviewing, frozen) {
   const anyFrames = state.frames.length > 0;
-  const liveControl = live && !reviewing && canControlLive();
   const play = $('btn-play-pause');
-  play.disabled = busy || state.controllingPlayback || !anyFrames || (liveControl && !state.ready);
-  play.title = liveControl ? '暂停或继续服务器模拟' : '控制当前页面的画面播放';
-  if (liveControl) play.textContent = frozen ? '继续模拟' : '暂停模拟';
-  else if (live && !reviewing && frozen) {
-    play.textContent = '回看画面';
-    play.disabled = busy || state.frames.length < 2;
-  } else play.textContent = state.paused ? '播放画面' : '暂停画面';
+  play.disabled = busy || !anyFrames;
+  play.title = '仅控制当前页面的比赛画面播放与暂停（不影响后端模拟）';
+  play.textContent = state.paused ? '播放画面' : '暂停画面';
   const slider = $('tick-slider');
-  slider.disabled = state.selecting || state.changingRole || state.controllingPlayback || !anyFrames || slider.max === slider.min;
-  $('replay-speed').disabled = busy || !anyFrames || (live && !reviewing);
+  slider.disabled = state.selecting || state.changingRole || !anyFrames || slider.max === slider.min;
+  $('replay-speed').disabled = busy || !anyFrames;
+  syncSpeedPills();
+  $('buffer-mode').disabled = busy || state.archived;
   const liveTail = $('btn-live-tail');
-  liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow));
+  const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(85, state.bufferTargetTicks + 55);
+  liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow && !behindLive));
   liveTail.textContent = state.ready ? '回到实时' : '重新连接';
-  liveTail.disabled = busy || state.controllingPlayback || (!state.ready && Boolean(state.ws));
+  liveTail.disabled = busy || (!state.ready && (Boolean(state.ws) || state.transportMode === 'http'));
   $('chk-debug').disabled = busy || !state.archived || !state.sim.published_debug_uri || state.auth.role === 'spectator';
+  updateLayerControls(anyFrames);
+  updateEngineBar(live, busy, frozen);
+}
+
+const TACTICAL_LAYER_IDS = ['lyr-cone', 'lyr-screen', 'lyr-matchup', 'lyr-trail', 'lyr-gravity', 'lyr-pass'];
+
+function syncTacticalOverlaysState() {
+  const anyOn = TACTICAL_LAYER_IDS.some((id) => {
+    const el = $(id);
+    return Boolean(el && !el.disabled && el.checked);
+  });
+  if (renderer.tacticalOverlays !== anyOn) {
+    renderer.tacticalOverlays = anyOn;
+    renderer.resetLabelLayout();
+  }
+  const btn = $('btn-tactical-overlays');
+  if (btn) {
+    btn.classList.toggle('active', anyOn);
+    btn.setAttribute('aria-pressed', String(anyOn));
+  }
+}
+
+function updateLayerControls(anyFrames = state.frames.length > 0) {
+  const caps = computeLayerCapabilities({
+    anyFrames,
+    hasSidecars: state.sidecarByTick.size > 0,
+    coachTelemetryAvailable: state.coachTelemetryAvailable,
+    archivedDebug: state.archived && renderer.showDebug,
+    isSpectator: state.auth?.role === 'spectator',
+  });
+  for (const [id, cap] of Object.entries(caps)) {
+    const el = $(id);
+    if (!el) continue;
+    el.disabled = !cap.enabled;
+    if (!cap.enabled) {
+      el.checked = false;
+      renderer.layers[id.slice(4)] = false;
+    }
+    const label = el.closest('label');
+    if (label) {
+      label.title = cap.reason;
+      label.classList.toggle('disabled', !cap.enabled);
+    }
+  }
+  syncTacticalOverlaysState();
 }
 
 function updateCoachControls(live, busy, reviewing, frozen) {
@@ -233,7 +508,9 @@ function updateCoachControls(live, busy, reviewing, frozen) {
   else if (!state.ready) status.textContent = '等待直播连接。';
   else if (frozen) status.textContent = '继续模拟后可提交战术和球队暂停指令。';
   else if (waitingForRuling) status.textContent = '等待裁决结束后可提交战术和球队暂停指令。';
-  else status.textContent = '指令由服务器按比赛规则处理。';
+  else if (state.transportMode === 'http' || state.transportMode === 'recovering') {
+    status.textContent = 'HTTP 降级直播中：可通过 REST 提交战术/暂停指令（无实时 Sidecar 与挑战推送）。';
+  } else status.textContent = '指令由服务器按比赛规则处理。';
 }
 
 function courtStatus(live, reviewing, frozen) {
@@ -246,7 +523,11 @@ function courtStatus(live, reviewing, frozen) {
   if (!live) return sim.archive_status.status === 'archive_failed' ? '录像无法载入' : '正在准备录像';
   if (!state.ready) return '正在等待直播帧';
   if (reviewing) return '直播回看';
-  return frozen ? '模拟已暂停' : '直播进行中';
+  if (state.buffering && !frozen) return '画面缓冲中（引擎推演中）';
+  if (frozen) return '模拟已暂停';
+  return (state.transportMode === 'http' || state.transportMode === 'recovering')
+    ? '直播进行中（HTTP 降级）'
+    : '直播进行中';
 }
 
 function updateDownloadLinks(busy) {
@@ -280,13 +561,23 @@ function updateSliderUi(idx) {
   const frame = state.frames[idx];
   if (!frame) return;
   const slider = $('tick-slider');
+  const firstTick = state.archived ? 0 : state.frames[0].tick;
   const lastTick = state.archived ? state.archiveEnd : state.frames.at(-1).tick;
-  slider.min = state.archived ? '0' : String(state.frames[0].tick);
+  const bufferedEndTick = state.frames.at(-1).tick;
+  slider.min = String(firstTick);
   slider.max = String(lastTick);
+  const span = Math.max(1, lastTick - firstTick);
+  const playedPct = Math.max(0, Math.min(100, ((frame.tick - firstTick) / span) * 100));
+  const bufferedPct = Math.max(playedPct, Math.min(100, ((bufferedEndTick - firstTick) / span) * 100));
+  slider.style.setProperty('--played-pct', `${playedPct.toFixed(2)}%`);
+  slider.style.setProperty('--buffered-pct', `${bufferedPct.toFixed(2)}%`);
   if (state.seekTimer === null && !state.loadingArchive) {
     slider.value = String(frame.tick);
-    $('slider-label').textContent = `${frame.tick} / ${lastTick} 帧`;
+    $('slider-label').textContent = liveRunning()
+      ? `展示 ${frame.tick} / 已推演 ${lastTick} 帧`
+      : `${frame.tick} / ${lastTick} 帧`;
   }
+  renderTimelineMarkers(firstTick, lastTick);
   updateScorebug(frame);
 }
 
@@ -320,7 +611,11 @@ function drawAt(idx) {
 
 function drawCurrent() {
   if (!state.frames.length || (state.previewFrame && !state.ready && state.liveFollow)) {
-    renderer.render(state.previewFrame, state.header);
+    if (activeViewMode !== 'tactical2d' && viewer3d) {
+      viewer3d.render(state.previewFrame, state.header);
+    } else {
+      renderer.render(state.previewFrame, state.header);
+    }
     updateCoachSidecar(null);
     return;
   }
@@ -330,11 +625,20 @@ function drawCurrent() {
   const start = Math.max(0, state.lastDrawnIdx);
   playbackEffects.consume(state.frames, start, idx, state.scoreEvents);
   const effects = playbackEffects.at(first.tick + alpha);
-  renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects);
+  if (activeViewMode !== 'tactical2d' && viewer3d) {
+    viewer3d.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects);
+  } else {
+    renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects, state.frames[idx + 2] ?? null);
+  }
   updateCoachSidecar(sample);
+  renderOnCourtHud($('on-court-hud'), first, state.header, state.playerDiag.slot, (slot) => {
+    void fetchPlayerDiagnosis(slot);
+  });
   if (state.lastDrawnIdx !== idx) {
     state.lastDrawnIdx = idx;
     updateSliderUi(idx);
+    syncPbpHighlight(first.tick);
+    syncSubstitutionControls(first, state.header, state.catalog, coachSide(), state.sim);
   }
 }
 
@@ -343,16 +647,45 @@ function stepRaf(now) {
   // cue before the first draw following a delayed compositor frame.
   const elapsed = state.lastRafMs ? Math.min(0.10, (now - state.lastRafMs) / 1000) : 0;
   state.lastRafMs = now;
-  const catchingUp = liveRunning() && !state.ready && state.liveFollow;
-  if (state.frames.length && !catchingUp && !state.paused && !state.loadingArchive && !(state.liveFollow && state.livePaused)) {
+  const live = liveRunning();
+  const catchingUp = live && !state.ready && state.liveFollow;
+  if (state.frames.length && !catchingUp && !state.paused && !state.loadingArchive) {
     const last = state.frames.length - 1;
     const prev = Math.floor(state.playhead);
     let nextWindowTick = null;
-    if (liveRunning() && state.liveFollow) {
-      const lag = last - state.playhead;
-      const lead = Math.max(1, state.livePace * 0.45);
-      if (lag > 28) drawAt(Math.max(0, last - Math.ceil(lead)));
-      else state.playhead = Math.min(last, state.playhead + elapsed * state.livePace * 10 * Math.max(0.65, Math.min(1.45, 1 + (lag - lead) * 0.12)));
+    if (live) {
+      const avail = last - state.playhead;
+      const targetBuf = state.livePaused ? 0 : state.bufferTargetTicks;
+      if (state.buffering) {
+        if (state.livePaused || targetBuf === 0 || avail >= targetBuf) {
+          state.buffering = false;
+          updateControls();
+        }
+      } else if (!state.livePaused && targetBuf > 0 && avail <= 0.05) {
+        state.buffering = true;
+        updateControls();
+      }
+      if (!state.buffering) {
+        let rate = state.replaySpeed * 10;
+        if (state.liveFollow && !state.livePaused && targetBuf === 0) {
+          const lead = Math.max(1, state.livePace * 0.45);
+          if (avail > 28) drawAt(Math.max(0, last - Math.ceil(lead)));
+          else rate = state.livePace * 10 * Math.max(0.65, Math.min(1.45, 1 + (avail - lead) * 0.12));
+        } else if (state.liveFollow && !state.livePaused && targetBuf > 0) {
+          // Elastic low-watermark time-scale: smoothly ease speed instead of hard freezing
+          // when slow decision-model ticks briefly narrow the buffer.
+          const lowMark = Math.max(4, targetBuf * 0.45);
+          if (avail < lowMark) {
+            const ratio = Math.max(0, avail / lowMark);
+            rate *= 0.78 + 0.22 * ratio;
+          }
+        }
+        state.playhead = Math.min(last, state.playhead + elapsed * rate);
+        if (state.livePaused && state.playhead >= last) {
+          state.paused = true;
+          updateControls();
+        }
+      }
     } else {
       state.playhead = Math.min(last, state.playhead + elapsed * state.replaySpeed * 10);
       if (state.archived && state.playhead >= last - ARCHIVE_PREFETCH_TICKS && state.frames[last].tick < state.archiveEnd) {
@@ -369,8 +702,19 @@ function stepRaf(now) {
         }
       }
     }
-    if (prev !== Math.floor(state.playhead) || state.playhead < last || nextWindowTick !== null) drawCurrent();
+    if (!state.buffering && (prev !== Math.floor(state.playhead) || state.playhead < last || nextWindowTick !== null)) {
+      drawCurrent();
+    }
     if (nextWindowTick !== null) void seekArchive(nextWindowTick, false, $('chk-debug').checked, true);
+  }
+  if (live && state.ready && now - state.lastTelemetryMs >= 250) {
+    state.lastTelemetryMs = now;
+    if (!state.livePaused && state.simSamples.length) {
+      const lastSample = state.simSamples.at(-1);
+      if (now - lastSample.t > 2500) state.simRateTps = 0;
+    }
+    const busy = state.changingRole || state.selecting || state.loadingArchive || state.launching;
+    updateEngineBar(live, busy, state.livePaused);
   }
   requestAnimationFrame(stepRaf);
 }
@@ -383,14 +727,53 @@ function emptyHint(id, text) {
 }
 
 function renderPbpList(items) {
+  state.pbpActiveIdx = -1;
   if (!items.length) {
+    state.pbpAsc = [];
+    state.pbpNodes = [];
     emptyHint('pbp-list', '等待比赛事件。');
     return;
   }
-  const entries = items.toReversed().map((item) => element('div', [
-    element('span', `#${item.event_seq} · 帧 ${item.tick}`, 'pbp-meta'), item.pbp_zh,
-  ], 'pbp-item'));
-  $('pbp-list').replaceChildren(...entries);
+  const sorted = items.slice().sort((a, b) => (a.tick - b.tick) || (a.event_seq - b.event_seq));
+  state.pbpAsc = sorted;
+  const nodesByAsc = new Array(sorted.length);
+  const domOrder = [];
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const item = sorted[i];
+    const row = element('div', [
+      element('span', `#${item.event_seq} · 帧 ${item.tick}`, 'pbp-meta'),
+      item.pbp_zh,
+    ], 'pbp-item');
+    row.title = `点击跳转到第 ${item.tick} 帧`;
+    row.onclick = () => jumpToDecisionTick(item.tick);
+    nodesByAsc[i] = row;
+    domOrder.push(row);
+  }
+  state.pbpNodes = nodesByAsc;
+  $('pbp-list').replaceChildren(...domOrder);
+  const curTick = state.frames[Math.floor(state.playhead)]?.tick;
+  if (Number.isFinite(curTick)) syncPbpHighlight(curTick, false);
+}
+
+function syncPbpHighlight(currentTick, allowScroll = true) {
+  if (!state.pbpAsc.length || !state.pbpNodes.length) return;
+  const idx = findActivePbpIndex(state.pbpAsc, currentTick);
+  if (idx === state.pbpActiveIdx) return;
+  if (state.pbpActiveIdx >= 0 && state.pbpNodes[state.pbpActiveIdx]) {
+    state.pbpNodes[state.pbpActiveIdx].classList.remove('active');
+  }
+  state.pbpActiveIdx = idx;
+  if (idx < 0 || !state.pbpNodes[idx]) return;
+  const activeNode = state.pbpNodes[idx];
+  activeNode.classList.add('active');
+  if (!allowScroll || performance.now() < state.pbpUserScrolledUntilMs) return;
+  const list = $('pbp-list');
+  if (!list || list.clientHeight <= 0) return;
+  const top = activeNode.offsetTop;
+  const bottom = top + activeNode.offsetHeight;
+  if (top < list.scrollTop || bottom > list.scrollTop + list.clientHeight) {
+    list.scrollTop = Math.max(0, top - Math.floor((list.clientHeight - activeNode.offsetHeight) / 3));
+  }
 }
 
 function renderBoxScore(box) {
@@ -453,13 +836,18 @@ async function refreshSimList() {
 }
 
 function openMobilePanel(panelKey) {
+  let activeNavBtn = null;
   for (const button of document.querySelectorAll('.mnav-btn')) {
     const active = button.dataset.panel === panelKey;
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
+    if (active) activeNavBtn = button;
+  }
+  if (activeNavBtn && window.matchMedia('(max-width: 1024px)').matches) {
+    activeNavBtn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
   }
   for (const card of document.querySelectorAll('[data-mobile-card]')) card.classList.toggle('mobile-active', card.dataset.mobileCard === panelKey);
-  const dataTab = ['pbp', 'box', 'diag'].includes(panelKey);
+  const dataTab = ['pbp', 'box', 'decisions', 'diag'].includes(panelKey);
   document.querySelector('.data-tabs').classList.toggle('mobile-active', dataTab);
   if (!dataTab) return;
   const id = `tab-${panelKey}`;
@@ -471,13 +859,33 @@ function openMobilePanel(panelKey) {
   for (const pane of document.querySelectorAll('.tab-pane')) pane.classList.toggle('active', pane.id === id);
 }
 
+function stopHttpPolling() {
+  clearTimeout(state.httpPollTimer);
+  state.httpPollTimer = null;
+  state.httpPollBackoffMs = HTTP_POLL_BASE_MS;
+}
+
+function stopWsProbe() {
+  clearTimeout(state.wsProbeTimer);
+  state.wsProbeTimer = null;
+  const probe = state.probeWs;
+  state.probeWs = null;
+  probe?.close();
+}
+
 function closeWs() {
   const ws = state.ws;
   state.ws = null;
   state.ready = false;
+  state.framesReady = false;
+  state.sessionSynced = false;
+  state.coachTelemetryAvailable = false;
+  state.transportMode = 'idle';
   ws?.close();
   clearTimeout(state.retryTimer);
   state.retryTimer = null;
+  stopHttpPolling();
+  stopWsProbe();
 }
 
 function stopSelection() {
@@ -508,9 +916,18 @@ function showLivePauseFrame(tick) {
 function applyLivePlayback(paused, tick = null) {
   state.livePaused = paused;
   state.freezeTick = paused ? tick : null;
-  if (state.liveFollow) {
-    state.paused = paused;
-    if (paused && state.ready && state.frames.length) showLivePauseFrame(tick);
+  if (paused) {
+    state.buffering = false;
+    state.simSamples = [];
+    if (state.liveFollow && state.ready && state.frames.length) {
+      showLivePauseFrame(tick);
+      state.paused = true;
+    }
+  } else {
+    state.simSamples = [];
+    state.simRateTps = null;
+    state.simConnectedAtMs = performance.now();
+    if (state.liveFollow) state.paused = false;
   }
   updateControls();
 }
@@ -525,12 +942,17 @@ async function selectSimulation(sim, launched = false) {
     sim, selecting: true, archived: false, archiveEnd: 0, loadingArchive: false,
     header: null, frames: [], previewFrame: null, debugFrames: null, liveFollow: true, paused: true,
     livePaused: Boolean(sim.playback_paused), freezeTick: null, playhead: 0, retry: 0,
+    buffering: false, simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
+    bufferTargetTicks: Number($('buffer-mode').value),
     livePace: sim.pace_multiplier, latestEvents: [], afterEventSeq: 0, activeChallenge: null,
+    pbpAsc: [], pbpNodes: [], pbpActiveIdx: -1, pbpUserScrolledUntilMs: 0, archiveEventsLoaded: false,
+    transportMode: 'idle', ready: false, framesReady: false, sessionSynced: false, coachTelemetryAvailable: false,
     atArchiveEnd: false, archiveCache: null, resumeAfterSeek: false, scoreEvents: new Map(),
   });
   $('chk-debug').checked = false;
   renderer.showDebug = false;
   renderer.setRule(sim.rule_id);
+  if (viewer3d) viewer3d.setRule(sim.rule_id);
   $('court-title').textContent = `${renderer.court.name} 球场`;
   resetScore();
   drawAt(0);
@@ -539,6 +961,13 @@ async function selectSimulation(sim, launched = false) {
   openMobilePanel(sim.kind === 'batch_fast' ? 'box' : 'pbp');
   updateControls();
   setNotice('');
+  if (window.innerWidth > 1024 && !inspectorUserToggled) {
+    if (sim.kind === 'live' && isParticipant()) {
+      setInspectorCollapsed(false);
+    } else if (sim.kind !== 'batch_fast') {
+      setInspectorCollapsed(true);
+    }
+  }
   if (matchMedia('(max-width: 1024px)').matches && sim.kind !== 'batch_fast') {
     $('court-panel').scrollIntoView({ block: 'nearest' });
   }
@@ -583,18 +1012,23 @@ async function loadLivePreview(tick, selection) {
   }
 }
 
-function connectLiveWs(selection, fromTick = null) {
-  if (selection.signal.aborted || !liveRunning()) return;
-  closeWs();
+function buildLiveWsUrl(fromTick = null) {
   const url = new URL(`/api/v1/ws/simulations/${encodeURIComponent(state.sim.sim_id)}`, window.location.href);
   url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const last = state.frames.at(-1);
   url.searchParams.set('from_tick', String(fromTick ?? (last ? last.tick + 1 : (state.sim.last_tick ?? 0))));
   url.searchParams.set('after_event_seq', String(state.afterEventSeq));
   url.searchParams.set('token', state.auth.token);
-  const ws = new WebSocket(url);
+  return url;
+}
+
+function connectLiveWs(selection, fromTick = null) {
+  if (selection.signal.aborted || !liveRunning()) return;
+  closeWs();
+  const ws = new WebSocket(buildLiveWsUrl(fromTick));
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
+  state.transportMode = 'connecting';
   setConnStatus('连接直播中');
   updateControls();
 
@@ -612,17 +1046,210 @@ function connectLiveWs(selection, fromTick = null) {
     if (state.ws !== ws || selection.signal.aborted) return;
     state.ws = null;
     state.ready = false;
+    state.framesReady = false;
+    state.sessionSynced = false;
+    state.coachTelemetryAvailable = false;
     state.activeChallenge = null;
-    updateControls();
-    if (!liveRunning()) return;
-    if (event.code === 1000 && event.reason === 'MatchFinished') {
-      setConnStatus('直播结束，正在载入录像');
+    if (!liveRunning()) {
+      state.transportMode = 'closed';
+      updateControls();
       return;
     }
-    setConnStatus(`直播已断开（${event.code}）`);
-    if (state.retry < 3) {
+    if (event.code === 1000 && event.reason === 'MatchFinished') {
+      state.transportMode = 'closed';
+      setConnStatus('直播结束，正在载入录像');
+      updateControls();
+      return;
+    }
+    if (state.retry < 2) {
       state.retry += 1;
+      state.transportMode = 'connecting';
+      setConnStatus(`直播重连中（${state.retry}/2 · ${event.code}）`);
+      updateControls();
       state.retryTimer = setTimeout(() => connectLiveWs(selection), state.retry * 700);
+    } else {
+      startHttpFramePolling(selection, event.code);
+    }
+  };
+}
+
+function startHttpFramePolling(selection, closeCode = null) {
+  if (selection.signal.aborted || !liveRunning()) return;
+  stopHttpPolling();
+  stopWsProbe();
+  state.transportMode = 'http';
+  state.coachTelemetryAvailable = false;
+  state.activeChallenge = null;
+  state.httpPollBackoffMs = HTTP_POLL_BASE_MS;
+  setConnStatus(closeCode ? `HTTP 降级直播中（WS ${closeCode}）` : 'HTTP 降级直播中');
+  updateControls();
+  void pollHttpFramesOnce(selection);
+  scheduleWsRecoveryProbe(selection);
+}
+
+async function pollHttpFramesOnce(selection) {
+  const { signal } = selection;
+  if (signal.aborted || !liveRunning() || (state.transportMode !== 'http' && state.transportMode !== 'recovering')) {
+    return;
+  }
+  const lastTick = state.frames.length ? state.frames.at(-1).tick : null;
+  const { fromTick, toTick } = nextHttpFrameRange(lastTick, state.sim?.last_tick ?? 0, HTTP_FRAME_BATCH_SIZE);
+  const path = `${simPath()}/frames?format=raw&from_tick=${fromTick}&to_tick=${toTick}`;
+  let retryMs = HTTP_POLL_BASE_MS;
+  try {
+    const headers = new Headers();
+    if (state.auth) headers.set('Authorization', `Bearer ${state.auth.token}`);
+    const res = await fetch(path, { headers, signal });
+    if (signal.aborted || state.selection !== selection || (state.transportMode !== 'http' && state.transportMode !== 'recovering')) {
+      return;
+    }
+    let errorCode = null;
+    if (!res.ok && (res.headers.get('content-type') ?? '').includes('application/json')) {
+      const data = await res.json().catch(() => null);
+      errorCode = data?.error?.code ?? null;
+    }
+    const decision = classifyHttpFrameStatus(res.status, errorCode, state.httpPollBackoffMs);
+    if (decision.action === 'decode') {
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (signal.aborted || state.selection !== selection || (state.transportMode !== 'http' && state.transportMode !== 'recovering')) {
+        return;
+      }
+      const bundle = decodeHps1PlusRawBundle(bytes);
+      state.header ??= bundle.header;
+      const wasReady = state.framesReady;
+      if (!wasReady && bundle.frames.length) {
+        state.framesReady = true;
+        state.ready = true;
+        state.sessionSynced = true;
+        state.previewFrame = null;
+        state.simSamples = [];
+        state.simRateTps = null;
+        state.simConnectedAtMs = performance.now();
+        applyLivePlayback(Boolean(state.sim?.playback_paused), state.sim?.last_tick ?? null);
+      }
+      for (const frame of bundle.frames) ingestFrame(frame);
+      if (!wasReady && state.frames.length) {
+        if (state.liveFollow) {
+          const lead = state.livePaused ? 0 : Math.min(state.bufferTargetTicks, Math.max(0, state.frames.length - 1));
+          drawAt(Math.max(0, state.frames.length - 1 - lead));
+        } else {
+          updateSliderUi(Math.floor(state.playhead));
+        }
+        setConnStatus('直播已连接（HTTP 降级）');
+        updateControls();
+      }
+      state.httpPollBackoffMs = decision.retryMs;
+      retryMs = decision.retryMs;
+    } else if (decision.action === 'hold_cursor') {
+      retryMs = decision.retryMs;
+    } else if (decision.action === 'stop_aborted') {
+      stopHttpPolling();
+      stopWsProbe();
+      state.transportMode = 'closed';
+      state.paused = true;
+      setConnStatus('对局已中止');
+      updateControls();
+      return;
+    } else if (decision.action === 'stop_auth') {
+      stopHttpPolling();
+      stopWsProbe();
+      state.transportMode = 'closed';
+      setConnStatus('直播鉴权失败');
+      setNotice(`HTTP 直播鉴权失败（HTTP ${res.status}），请重新切换身份或刷新页面。`, true);
+      updateControls();
+      return;
+    } else {
+      state.httpPollBackoffMs = decision.retryMs;
+      retryMs = decision.retryMs;
+      if (!liveRunning()) {
+        stopHttpPolling();
+        stopWsProbe();
+        return;
+      }
+    }
+  } catch (error) {
+    if (signal.aborted || state.selection !== selection) return;
+    const fallback = classifyHttpFrameStatus(0, null, state.httpPollBackoffMs);
+    state.httpPollBackoffMs = fallback.retryMs;
+    retryMs = fallback.retryMs;
+  }
+  if (!signal.aborted && state.selection === selection && liveRunning() && (state.transportMode === 'http' || state.transportMode === 'recovering')) {
+    state.httpPollTimer = setTimeout(() => void pollHttpFramesOnce(selection), retryMs);
+  }
+}
+
+function scheduleWsRecoveryProbe(selection) {
+  stopWsProbe();
+  if (selection.signal.aborted || !liveRunning() || state.transportMode !== 'http') return;
+  state.wsProbeTimer = setTimeout(() => attemptWsRecovery(selection), WS_RECOVERY_PROBE_MS);
+}
+
+function attemptWsRecovery(selection) {
+  if (selection.signal.aborted || !liveRunning() || state.transportMode !== 'http') return;
+  const probe = new WebSocket(buildLiveWsUrl());
+  probe.binaryType = 'arraybuffer';
+  state.probeWs = probe;
+  state.transportMode = 'recovering';
+
+  const bufferedPackets = [];
+  let pendingSync = null;
+
+  probe.onmessage = ({ data }) => {
+    if (state.probeWs !== probe || selection.signal.aborted) return;
+    if (typeof data === 'string') {
+      const evt = JSON.parse(data);
+      if (evt.type === 'session_sync') pendingSync = evt;
+      else if (evt.type === 'catch_up_complete') {
+        // Seamless handoff from HTTP fallback back to live WebSocket.
+        stopHttpPolling();
+        clearTimeout(state.wsProbeTimer);
+        state.wsProbeTimer = null;
+        state.probeWs = null;
+        state.ws = probe;
+        state.transportMode = 'ws';
+        state.retry = 0;
+        probe.onmessage = ({ data: liveData }) => {
+          if (state.ws !== probe) return;
+          try {
+            if (typeof liveData === 'string') handleLiveTransport(JSON.parse(liveData));
+            else handleLivePacket(new Uint8Array(liveData));
+          } catch (error) {
+            setNotice(`直播数据读取失败：${error.message}`, true);
+            probe.close(4000, 'Invalid stream');
+          }
+        };
+        probe.onclose = (closeEvt) => {
+          if (state.ws !== probe || selection.signal.aborted) return;
+          state.ws = null;
+          state.ready = false;
+          state.framesReady = false;
+          state.sessionSynced = false;
+          state.coachTelemetryAvailable = false;
+          state.activeChallenge = null;
+          if (!liveRunning()) return;
+          if (closeEvt.code === 1000 && closeEvt.reason === 'MatchFinished') {
+            state.transportMode = 'closed';
+            setConnStatus('直播结束，正在载入录像');
+            updateControls();
+            return;
+          }
+          startHttpFramePolling(selection, closeEvt.code);
+        };
+        for (const pkt of bufferedPackets) handleLivePacket(pkt);
+        if (pendingSync) handleLiveTransport(pendingSync);
+        handleLiveTransport(evt);
+      }
+    } else {
+      bufferedPackets.push(new Uint8Array(data));
+    }
+  };
+
+  probe.onclose = () => {
+    if (state.probeWs !== probe) return;
+    state.probeWs = null;
+    if (!selection.signal.aborted && liveRunning() && state.transportMode === 'recovering') {
+      state.transportMode = 'http';
+      scheduleWsRecoveryProbe(selection);
     }
   };
 }
@@ -630,16 +1257,25 @@ function connectLiveWs(selection, fromTick = null) {
 function handleLiveTransport(event) {
   switch (event.type) {
     case 'session_sync':
+      state.sessionSynced = true;
       state.livePace = event.pace_multiplier;
       state.activeChallenge = event.active_challenge_window;
       applyLivePlayback(event.playback_paused, event.last_published_frame_tick);
       break;
     case 'catch_up_complete':
+      state.transportMode = 'ws';
       state.ready = true;
+      state.framesReady = true;
+      state.coachTelemetryAvailable = coachSide() !== null;
       state.retry = 0;
       state.previewFrame = null;
-      if (state.liveFollow) drawAt(state.frames.length - 1);
-      else updateSliderUi(Math.floor(state.playhead));
+      state.simSamples = [];
+      state.simRateTps = null;
+      state.simConnectedAtMs = performance.now();
+      if (state.liveFollow) {
+        const lead = state.livePaused ? 0 : Math.min(state.bufferTargetTicks, Math.max(0, state.frames.length - 1));
+        drawAt(Math.max(0, state.frames.length - 1 - lead));
+      } else updateSliderUi(Math.floor(state.playhead));
       setConnStatus('直播已连接');
       updateControls();
       break;
@@ -692,6 +1328,15 @@ function ingestFrame(frame) {
     if (!state.previewFrame && state.frames.length === 1) drawAt(0);
     return;
   }
+  const now = performance.now();
+  state.simSamples.push({ t: now, tick: frame.tick });
+  while (state.simSamples.length > 2 && now - state.simSamples[0].t > 2500) {
+    state.simSamples.shift();
+  }
+  if (state.simSamples.length >= 2) {
+    const dt = (now - state.simSamples[0].t) / 1000;
+    if (dt >= 0.3) state.simRateTps = (frame.tick - state.simSamples[0].tick) / dt;
+  }
   if (state.frames.length === 1) drawAt(state.frames.length - 1);
   else if (state.liveFollow && state.freezeTick === frame.tick) showLivePauseFrame(frame.tick);
   else updateSliderUi(Math.floor(state.playhead));
@@ -712,17 +1357,19 @@ async function refreshSimDetails(selection, first = false) {
       state.narrative = [];
       emptyHint('narrative-list', '叙述复盘在比赛结束后可用。');
     }
-    if (!state.ready && liveRunning() && !state.ws) applyLivePlayback(Boolean(sim.playback_paused), sim.last_tick);
+    if (liveRunning() && (!state.ready && !state.ws || state.transportMode === 'http' || state.transportMode === 'recovering')) {
+      if (Boolean(sim.playback_paused) !== state.livePaused || !state.sessionSynced) {
+        applyLivePlayback(Boolean(sim.playback_paused), sim.last_tick);
+      }
+    }
     if (sim.lifecycle === 'finished' && sim.kind !== 'batch_fast' && sim.published_artifact_uri && !state.archived) {
       const tick = state.frames[Math.floor(state.playhead)]?.tick ?? 0;
-      const following = state.liveFollow;
+      const wasPaused = state.paused;
       closeWs();
       state.activeChallenge = null;
-      state.paused = true;
       state.archiveEnd = sim.last_tick;
-      let archiveTick = 0;
-      if (sim.kind === 'live' && !first) archiveTick = following ? sim.last_tick : tick;
-      const loaded = await seekArchive(archiveTick, true);
+      const archiveTick = (sim.kind === 'live' && !first) ? tick : 0;
+      const loaded = await seekArchive(archiveTick, wasPaused || first || archiveTick >= sim.last_tick);
       if (signal.aborted) return;
       if (loaded) setConnStatus('录像已载入');
       void refreshSimList();
@@ -731,16 +1378,28 @@ async function refreshSimDetails(selection, first = false) {
       setConnStatus('批量统计已完成');
     }
 
+    const needFullArchiveEvents = sim.kind !== 'batch_fast' && sim.lifecycle === 'finished' && !state.archiveEventsLoaded;
+    const eventsQuery = needFullArchiveEvents
+      ? `${base}/events?after_event_seq=0`
+      : `${base}/events?after_event_seq=${state.afterEventSeq}&limit=90`;
     const [box, report] = await Promise.all([
       apiJson(`${base}/boxscore`, { signal }),
-      sim.kind === 'batch_fast' ? null : apiJson(`${base}/events?after_event_seq=${state.afterEventSeq}&limit=90`, { signal }),
+      sim.kind === 'batch_fast' ? null : apiJson(eventsQuery, { signal }),
     ]);
     if (signal.aborted) return;
     renderBoxScore(box);
-    if (report?.events.length) {
-      state.latestEvents = state.latestEvents.concat(report.events).slice(-90);
+    if (needFullArchiveEvents && report) {
+      state.archiveEventsLoaded = true;
+      state.latestEvents = report.events ?? [];
+      state.afterEventSeq = state.latestEvents.length ? state.latestEvents.at(-1).event_seq : 0;
+      renderPbpList(state.latestEvents);
+      if (!state.archived) updateTimelineMarkersFromPbp(state.latestEvents);
+    } else if (report?.events.length) {
+      state.latestEvents = state.latestEvents.concat(report.events);
+      if (state.latestEvents.length > 2000) state.latestEvents = state.latestEvents.slice(-2000);
       state.afterEventSeq = report.events.at(-1).event_seq;
       renderPbpList(state.latestEvents);
+      if (!state.archived) updateTimelineMarkersFromPbp(state.latestEvents);
     } else if (report && first) renderPbpList([]);
     updateControls();
   } catch (error) {
@@ -824,6 +1483,9 @@ async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').ch
     if (coachError) setNotice(`己方 Sidecar 读取失败：${coachError.message}`, true);
     state.archiveCache = loaded;
     state.scoreEvents = scoreEventsByTick(decoded.events);
+    timelineMarkers = timelineMarkersFromEvents(decoded.events);
+    timelineMarkersKey = '';
+    renderer.setPassEvents(passEventsByTick(decoded.events));
     state.archived = true;
     state.previewFrame = null;
     state.header = decoded.header;
@@ -883,37 +1545,45 @@ async function sendCoachCommand(body, success, endpoint = 'commands') {
   }
 }
 
-async function togglePlayback() {
-  if ($('btn-play-pause').disabled) return;
-  if (liveRunning() && state.liveFollow && canControlLive()) {
-    const selection = state.selection;
-    state.controllingPlayback = true;
-    updateControls();
-    try {
-      const out = await apiJson(`${simPath()}/playback`, { body: { paused: !state.livePaused }, signal: selection.signal });
-      if (!selection.signal.aborted) {
-        applyLivePlayback(out.paused, out.tick);
-        setNotice(out.paused ? '模拟已暂停。' : '模拟已继续。');
-      }
-    } catch (error) {
-      if (!selection.signal.aborted) setNotice(`控制模拟失败：${error.message}`, true);
-    } finally {
-      state.controllingPlayback = false;
-      updateControls();
+async function toggleSimPlayback() {
+  if ($('btn-sim-pause').disabled || !liveRunning() || !canControlLive()) return;
+  const selection = state.selection;
+  state.controllingPlayback = true;
+  updateControls();
+  try {
+    const out = await apiJson(`${simPath()}/playback`, { body: { paused: !state.livePaused }, signal: selection.signal });
+    if (!selection.signal.aborted) {
+      applyLivePlayback(out.paused, out.tick);
+      setNotice(out.paused ? '引擎模拟已暂停（仍可自由回看已推演画面）。' : '引擎模拟已继续。');
     }
-    return;
+  } catch (error) {
+    if (!selection.signal.aborted) setNotice(`控制模拟失败：${error.message}`, true);
+  } finally {
+    state.controllingPlayback = false;
+    updateControls();
   }
-  if (liveRunning() && state.liveFollow) {
-    state.liveFollow = false;
-    state.paused = !state.livePaused;
-    if (state.livePaused) drawAt(Math.max(0, state.frames.length - 1 - 50));
-  } else if (state.archived && state.seekTimer !== null) {
+}
+
+function togglePlayback() {
+  if ($('btn-play-pause').disabled) return;
+  if (state.archived && state.seekTimer !== null) {
     state.resumeAfterSeek = !state.resumeAfterSeek;
     state.paused = !state.resumeAfterSeek;
   } else if (state.archived && state.paused && state.atArchiveEnd) {
     void seekArchive(0, false);
+  } else if (liveRunning() && state.liveFollow && !state.paused) {
+    state.liveFollow = false;
+    state.paused = true;
+    state.buffering = false;
+  } else if (state.paused) {
+    if (state.frames.length >= 2 && state.playhead >= state.frames.length - 1 && (!liveRunning() || state.livePaused)) {
+      drawAt(Math.max(0, state.frames.length - 1 - 50));
+    }
+    state.paused = false;
+    state.buffering = false;
   } else {
-    state.paused = !state.paused;
+    state.paused = true;
+    state.buffering = false;
   }
   updateControls();
 }
@@ -922,10 +1592,20 @@ $('launch-form').onsubmit = async (event) => {
   event.preventDefault();
   if ($('launch-fields').disabled) return;
   const mode = $('cfg-mode').value;
+  const selectedKinds = Array.from(document.querySelectorAll('.cfg-dec-kind:checked')).map((el) => el.value);
+  const teamKinds = selectedKinds.filter((k) => k !== 'referee_call');
+  const refereeEnabled = selectedKinds.includes('referee_call');
+  const homeModelId = $('cfg-home-decision').value;
+  const awayModelId = $('cfg-away-decision').value;
+  const refereeModelId = $('cfg-referee-decision').value;
   const body = {
     mode, rule_id: $('cfg-rule').value, home_team_id: $('cfg-home').value,
     away_team_id: $('cfg-away').value, seed: $('cfg-seed').valueAsNumber,
-    ...(mode === 'live' ? { pace_multiplier: Number($('cfg-pace').value) } : { max_ticks: $('cfg-max-ticks').valueAsNumber }),
+    ...(mode === 'live' ? { pace_multiplier: 1 } : { max_ticks: $('cfg-max-ticks').valueAsNumber }),
+    ...(homeModelId ? { home_decision: { model_profile_id: homeModelId, kinds: teamKinds } } : {}),
+    ...(awayModelId ? { away_decision: { model_profile_id: awayModelId, kinds: teamKinds } } : {}),
+    ...(refereeModelId && refereeEnabled ? { referee_decision: { model_profile_id: refereeModelId } } : {}),
+    ...tacticsConfig.getLaunchOverrides(),
   };
   state.launching = true;
   setNotice(mode === 'live' ? '正在启动直播。' : '正在运行批量模拟。');
@@ -943,19 +1623,63 @@ $('launch-form').onsubmit = async (event) => {
 
 for (const id of ['cfg-mode', 'cfg-rule', 'cfg-home', 'cfg-away']) $(id).onchange = updateLaunchFields;
 $('btn-refresh-sims').onclick = refreshSimList;
+$('btn-sim-pause').onclick = toggleSimPlayback;
 $('btn-play-pause').onclick = togglePlayback;
 $('btn-live-tail').onclick = () => {
   if (!liveRunning()) return;
   state.liveFollow = true;
-  state.paused = state.livePaused;
-  if (state.frames.length) drawAt(state.frames.length - 1);
+  state.paused = false;
+  state.buffering = false;
+  if (state.frames.length) {
+    const lead = state.livePaused ? 0 : Math.min(state.bufferTargetTicks, state.frames.length - 1);
+    drawAt(Math.max(0, state.frames.length - 1 - lead));
+  }
   if (!state.ready) {
     state.retry = 0;
     connectLiveWs(state.selection);
   }
   updateControls();
 };
-$('replay-speed').onchange = (event) => { state.replaySpeed = Number(event.target.value); };
+$('replay-speed').onchange = (event) => {
+  state.replaySpeed = Number(event.target.value);
+  syncSpeedPills();
+  updateControls();
+};
+for (const btn of document.querySelectorAll('.speed-chip')) {
+  btn.onclick = () => {
+    const val = btn.dataset.speed;
+    $('replay-speed').value = val;
+    state.replaySpeed = Number(val);
+    syncSpeedPills();
+    updateControls();
+  };
+}
+$('btn-tactical-overlays')?.addEventListener('click', () => {
+  const strip = $('tactical-layers-strip');
+  const next = strip ? strip.hidden : !renderer.tacticalOverlays;
+  if (strip) strip.hidden = !next;
+  for (const id of TACTICAL_LAYER_IDS) {
+    const el = $(id);
+    const key = id.slice(4);
+    if (!el) continue;
+    const on = next && !el.disabled;
+    el.checked = on;
+    renderer.layers[key] = on;
+  }
+  syncTacticalOverlaysState();
+  renderer.resetLabelLayout();
+  state.lastDrawnIdx = -1;
+  drawCurrent();
+});
+$('btn-inspector-toggle')?.addEventListener('click', () => {
+  inspectorUserToggled = true;
+  setInspectorCollapsed(!document.body.classList.contains('inspector-collapsed'));
+});
+$('buffer-mode').onchange = (event) => {
+  state.bufferTargetTicks = Number(event.target.value);
+  if (state.bufferTargetTicks === 0) state.buffering = false;
+  updateControls();
+};
 $('tick-slider').oninput = (event) => {
   const tick = Number(event.target.value);
   state.liveFollow = false;
@@ -972,13 +1696,19 @@ $('tick-slider').oninput = (event) => {
     }, 80);
   } else drawAt(frameIndex(tick));
   updateControls();
+  if (state.playerDiag.slot !== null) {
+    schedulePlayerDiagnosisRefresh(tick);
+  }
 };
 $('chk-debug').onchange = (event) => {
   void seekArchive(state.frames[Math.floor(state.playhead)].tick, state.paused, event.target.checked);
 };
-for (const id of ['lyr-cone', 'lyr-screen', 'lyr-matchup', 'lyr-trail', 'lyr-gravity', 'lyr-pass']) {
+for (const id of TACTICAL_LAYER_IDS) {
   $(id).onchange = (event) => {
+    if (event.target.disabled) event.target.checked = false;
     renderer.layers[id.slice(4)] = event.target.checked;
+    syncTacticalOverlaysState();
+    renderer.resetLabelLayout();
     state.lastDrawnIdx = -1;
     drawCurrent();
   };
@@ -1007,7 +1737,12 @@ function updateCoachSidecar(sample) {
     return;
   }
   if (!sidecar) {
-    box.replaceChildren(element('span', state.frames.length ? '本拍无己方 Sidecar（直播连接后或完赛勾选复盘叠加层后可用）。' : '暂无数据。', 'panel-note'));
+    const sidecarMsg = !state.frames.length
+      ? '暂无数据。'
+      : (state.transportMode === 'http' || state.transportMode === 'recovering')
+        ? 'HTTP 降级直播不包含己方 Sidecar（WS 恢复后或完赛勾选复盘叠加层后可用）。'
+        : '本拍无己方 Sidecar（直播连接后或完赛勾选复盘叠加层后可用）。';
+    box.replaceChildren(element('span', sidecarMsg, 'panel-note'));
     return;
   }
   const decision = decisionValid
@@ -1182,26 +1917,430 @@ $('btn-set-play').onclick = () => sendCoachCommand({ cmd: 'set_offensive_play', 
 $('btn-set-def').onclick = () => sendCoachCommand({ cmd: 'set_defensive_gameplan', gameplan_id: $('coach-def').value }, '防守方案指令已接受。');
 $('coach-pace').oninput = (event) => { $('coach-pace-val').textContent = event.target.value; };
 $('btn-set-pace').onclick = () => sendCoachCommand({ cmd: 'set_pace_and_pressure', pace: Number($('coach-pace').value), full_court_press: $('coach-press').checked }, '节奏和防守压力指令已接受。');
+$('btn-sub')?.addEventListener('click', () => {
+  const outPlayer = Number($('coach-sub-out')?.value);
+  const inPlayer = Number($('coach-sub-in')?.value);
+  if (!Number.isInteger(outPlayer) || !Number.isInteger(inPlayer)) return;
+  return sendCoachCommand({ cmd: 'substitute', out_player: outPlayer, in_player: inPlayer }, '换人指令已接受，将在下一次死球生效。');
+});
 $('btn-forfeit').onclick = () => {
   const side = state.auth.role === 'home' ? '主队' : '客队';
   if (window.confirm(`确认代表${side}认输并结束比赛？`)) return sendCoachCommand({}, '弃权指令已接受，正在归档。', 'forfeit');
+};
+
+const PROTOCOL_LABELS = {
+  systemone: 'SystemOne',
+  openai: 'OpenAI',
+  openai_decisions: 'OpenAI Decisions',
+  gemini: 'Gemini',
+  anthropic: 'Anthropic',
+  openai_compatible: 'OpenAI Compatible',
+};
+const PROTOCOL_HINTS = {
+  systemone: { baseUrl: 'https://api.typesafe.ai', modelId: 'jev-latest' },
+  openai: { baseUrl: 'https://api.openai.com/v1', modelId: 'gpt-4o-mini' },
+  openai_decisions: { baseUrl: 'https://api.openai.com/v1', modelId: 'gpt-4o-mini' },
+  gemini: { baseUrl: 'https://generativelanguage.googleapis.com', modelId: 'gemini-2.5-flash' },
+  anthropic: { baseUrl: 'https://api.anthropic.com', modelId: 'claude-3-5-haiku-latest' },
+  openai_compatible: { baseUrl: 'http://127.0.0.1:11434/v1', modelId: 'qwen2.5:7b' },
+};
+const DECISION_KIND_ZH = {
+  play_call: '进攻战术',
+  defense_scheme: '防守策略',
+  substitution: '人员轮换',
+  game_management: '暂停/挑战',
+  on_ball_decision: '持球决策',
+  off_ball_decision: '无球意图',
+  defensive_decision: '防守意图',
+  defensive_reaction: '防守意图',
+  referee_call: '裁判灰区吹罚',
+};
+
+function decisionRole(kind) {
+  if (kind === 'referee_call') return 'referee';
+  if (kind === 'on_ball_decision' || kind === 'off_ball_decision' || kind === 'defensive_decision' || kind === 'defensive_reaction') {
+    return 'player';
+  }
+  return 'coach';
+}
+
+function jumpToDecisionTick(tick) {
+  if (!Number.isFinite(tick)) return;
+  state.liveFollow = false;
+  state.paused = true;
+  state.resumeAfterSeek = false;
+  if (state.archived) {
+    clearTimeout(state.seekTimer);
+    state.seekTimer = null;
+    const clamped = Math.max(0, Math.min(state.archiveEnd, tick));
+    $('tick-slider').value = String(clamped);
+    $('slider-label').textContent = `${clamped} / ${state.archiveEnd} 帧`;
+    void seekArchive(clamped, true, $('chk-debug').checked);
+  } else if (state.frames.length) {
+    drawAt(frameIndex(tick));
+  }
+  updateControls();
+}
+
+function updateProtocolPlaceholders() {
+  const proto = $('mdl-protocol').value;
+  const hint = PROTOCOL_HINTS[proto] ?? PROTOCOL_HINTS.systemone;
+  $('mdl-base-url').placeholder = hint.baseUrl;
+  $('mdl-model-id').placeholder = hint.modelId;
+}
+
+function resetModelForm() {
+  $('mdl-id').value = '';
+  $('mdl-name').value = '';
+  $('mdl-protocol').value = 'systemone';
+  $('mdl-base-url').value = '';
+  $('mdl-api-key').value = '';
+  $('mdl-model-id').value = '';
+  $('mdl-timeout').value = '10000';
+  $('mdl-temp').value = '0.1';
+  $('mdl-max-tokens').value = '256';
+  updateProtocolPlaceholders();
+}
+
+function fillModelForm(model) {
+  $('mdl-id').value = model.id;
+  $('mdl-name').value = model.name;
+  $('mdl-protocol').value = model.protocol;
+  $('mdl-base-url').value = model.base_url;
+  $('mdl-api-key').value = '';
+  $('mdl-model-id').value = model.model_id;
+  $('mdl-timeout').value = String(model.timeout_ms ?? 10000);
+  $('mdl-temp').value = String(model.temperature ?? 0.1);
+  $('mdl-max-tokens').value = String(model.max_tokens ?? 256);
+  updateProtocolPlaceholders();
+  setNotice(`正在编辑模型「${model.name}」（API Key 留空将保留原密钥）。`);
+}
+
+function readModelFormPayload() {
+  const id = $('mdl-id').value.trim() || `mdl_${Date.now().toString(36)}`;
+  return {
+    id,
+    name: $('mdl-name').value.trim(),
+    protocol: $('mdl-protocol').value,
+    base_url: $('mdl-base-url').value.trim(),
+    api_key: $('mdl-api-key').value.trim(),
+    model_id: $('mdl-model-id').value.trim(),
+    timeout_ms: Number($('mdl-timeout').value) || 10000,
+    temperature: Number($('mdl-temp').value) || 0.1,
+    max_tokens: Number($('mdl-max-tokens').value) || 256,
+    extra_headers: {},
+  };
+}
+
+function renderModelTestResult(res) {
+  const box = $('model-test-result');
+  box.classList.remove('hidden');
+  box.classList.toggle('error', !res.ok);
+  const lines = [];
+  if (res.ok) {
+    lines.push(`✅ 测试通过 · ${PROTOCOL_LABELS[res.protocol] ?? res.protocol} · HTTP ${res.http_status ?? 200} · ${res.latency_ms} ms`);
+    lines.push(`Endpoint: ${res.endpoint_url}`);
+    lines.push(`结构化决策输出：${res.selected_action ?? '—'}${res.confidence != null ? `（置信度 ${(res.confidence * 100).toFixed(1)}%）` : ''}`);
+    if (res.rationale) lines.push(`理由：${res.rationale}`);
+    if (res.probabilities) {
+      const probs = Object.entries(res.probabilities).map(([k, v]) => `${k}=${(v * 100).toFixed(1)}%`).join(', ');
+      lines.push(`动作分布：${probs}`);
+    }
+  } else {
+    lines.push(`❌ 测试失败 · ${PROTOCOL_LABELS[res.protocol] ?? res.protocol}${res.http_status ? ` · HTTP ${res.http_status}` : ''} · ${res.latency_ms} ms`);
+    lines.push(`Endpoint: ${res.endpoint_url}`);
+    lines.push(`错误：${res.error ?? '未知错误'}`);
+  }
+  box.replaceChildren(...lines.map((line) => element('div', line)));
+}
+
+function populateDecisionEngineSelects() {
+  for (const selId of ['cfg-home-decision', 'cfg-away-decision', 'cfg-referee-decision']) {
+    const sel = $(selId);
+    const prev = sel.value;
+    const opts = [new Option('内置代码引擎', '')];
+    for (const m of state.models) {
+      opts.push(new Option(`[${PROTOCOL_LABELS[m.protocol] ?? m.protocol}] ${m.name} (${m.model_id})`, m.id));
+    }
+    sel.replaceChildren(...opts);
+    if (state.models.some((m) => m.id === prev)) sel.value = prev;
+  }
+}
+
+function renderModelsList() {
+  const container = $('models-list');
+  populateDecisionEngineSelects();
+  if (!state.models.length) {
+    container.replaceChildren(element('div', '暂未配置外部模型，当前所有决策由内置代码引擎执行。', 'empty-hint'));
+    return;
+  }
+  const nodes = state.models.map((m) => {
+    const btnEdit = element('button', '编辑', 'btn-secondary');
+    btnEdit.type = 'button';
+    btnEdit.onclick = () => fillModelForm(m);
+
+    const btnTest = element('button', '测试', 'btn-accent');
+    btnTest.type = 'button';
+    btnTest.onclick = async () => {
+      setNotice(`正在测试模型「${m.name}」...`);
+      try {
+        const res = await apiJson(`/api/v1/models/${encodeURIComponent(m.id)}/test`, { body: {} });
+        renderModelTestResult(res);
+        setNotice(res.ok ? `模型「${m.name}」测试通过（${res.latency_ms} ms）。` : `模型「${m.name}」测试失败。`, !res.ok);
+      } catch (err) {
+        setNotice(`模型测试请求失败：${err.message}`, true);
+      }
+    };
+
+    const btnDel = element('button', '删除', 'btn-danger');
+    btnDel.type = 'button';
+    btnDel.onclick = async () => {
+      if (!window.confirm(`确认删除模型配置「${m.name}」？`)) return;
+      try {
+        await apiJson(`/api/v1/models/${encodeURIComponent(m.id)}`, { method: 'DELETE' });
+        if ($('mdl-id').value === m.id) resetModelForm();
+        await refreshModels();
+        setNotice(`已删除模型「${m.name}」。`);
+      } catch (err) {
+        setNotice(`删除模型失败：${err.message}`, true);
+      }
+    };
+
+    return element('div', [
+      element('div', [
+        element('strong', m.name),
+        element('span', PROTOCOL_LABELS[m.protocol] ?? m.protocol, 'model-proto-badge'),
+      ], 'model-item-head'),
+      element('div', [
+        element('span', `${m.model_id} · ${m.base_url} ·`),
+        element('span', `Key: ${m.api_key_masked || '无'}`, 'model-key'),
+      ], 'model-item-meta'),
+      element('div', [btnEdit, btnTest, btnDel], 'model-item-actions'),
+    ], 'model-item');
+  });
+  container.replaceChildren(...nodes);
+}
+
+async function refreshModels() {
+  const data = await apiJson('/api/v1/models');
+  state.models = data.models ?? [];
+  renderModelsList();
+}
+
+function renderDecisionsList() {
+  const list = state.decisions ?? [];
+  const roleFilter = state.decisionRoleFilter ?? 'all';
+  const filtered = roleFilter === 'all' ? list : list.filter((r) => decisionRole(r.kind) === roleFilter);
+  let modelCount = 0;
+  let fallbackCount = 0;
+  for (const r of filtered) {
+    const src = r.source?.kind ?? '';
+    if (src === 'model') modelCount += 1;
+    else if (src === 'model_fallback') fallbackCount += 1;
+  }
+  const roleNote = roleFilter === 'all' ? '' : ` · 当前筛选 ${filtered.length}/${list.length} 条`;
+  $('decisions-summary').textContent = `共 ${filtered.length} 条决策（模型直出 ${modelCount} · 回退代码 ${fallbackCount} · 代码引擎 ${filtered.length - modelCount - fallbackCount}${roleNote}）`;
+  if (!filtered.length) {
+    $('decisions-list').replaceChildren(
+      element('div', list.length ? '当前角色筛选条件下暂无决策记录。' : '本场对局暂无已记录的统一决策轨迹。', 'empty-hint'),
+    );
+    return;
+  }
+  const recent = filtered.slice(-120).reverse();
+  const table = document.createElement('table');
+  table.className = 'decisions-table';
+  const thead = element('thead', [
+    element('tr', ['帧号', '球队', '决策域', '节拍', '来源', '选定动作', '耗时/置信度', '说明'].map((h) => element('th', h))),
+  ]);
+  const tbody = element('tbody', recent.map((rec) => {
+    const src = rec.source?.kind ?? 'code';
+    const srcClass = src === 'model' ? 'model' : src === 'model_fallback' ? 'fallback' : 'code';
+    const srcLabel = src === 'model' ? '模型' : src === 'model_fallback' ? '回退' : '代码';
+    const teamLabel = rec.kind === 'referee_call' ? '裁判' : (rec.side === 'home' ? '主队' : '客队');
+    const kindLabel = DECISION_KIND_ZH[rec.kind] ?? rec.kind;
+    const cadenceLabel = rec.cadence_ticks != null ? `${rec.cadence_ticks} 拍` : '—';
+    const latency = rec.source?.latency_ms ?? 0;
+    const meta = `${latency}ms${rec.confidence != null ? ` / ${(rec.confidence * 100).toFixed(0)}%` : ''}`;
+    const detail = rec.rationale
+      ?? (rec.source?.reason ? `回退原因：${rec.source.reason}` : null)
+      ?? (rec.source?.model_id ? `${rec.source.protocol ?? ''}:${rec.source.model_id}` : (rec.source?.engine ?? ''));
+    const tick = Number(rec.tick ?? 0);
+    const row = element('tr', [
+      element('td', String(tick)),
+      element('td', teamLabel),
+      element('td', kindLabel),
+      element('td', cadenceLabel),
+      element('td', [element('span', srcLabel, `src-badge ${srcClass}`)]),
+      element('td', rec.action_id ?? '—'),
+      element('td', meta),
+      element('td', detail),
+    ], 'decision-row');
+    row.title = `点击跳转到第 ${tick} 帧`;
+    row.onclick = () => jumpToDecisionTick(tick);
+    return row;
+  }));
+  table.append(thead, tbody);
+  $('decisions-list').replaceChildren(table);
+}
+
+async function refreshDecisions() {
+  if (!state.sim) {
+    state.decisions = [];
+    $('decisions-summary').textContent = '请先选择或启动一场对局。';
+    $('decisions-list').replaceChildren(element('div', '暂无决策记录。', 'empty-hint'));
+    return;
+  }
+  const data = await apiJson(`${simPath()}/decisions`);
+  state.decisions = data.decisions ?? [];
+  renderDecisionsList();
+}
+
+$('mdl-protocol').onchange = updateProtocolPlaceholders;
+$('btn-reset-model').onclick = () => {
+  resetModelForm();
+  $('model-test-result').classList.add('hidden');
+};
+$('btn-refresh-models').onclick = () => void refreshModels().catch((e) => setNotice(`刷新模型列表失败：${e.message}`, true));
+$('btn-refresh-decisions').onclick = () => void refreshDecisions().catch((e) => setNotice(`刷新决策日志失败：${e.message}`, true));
+$('decisions-role-filter').onchange = (event) => {
+  state.decisionRoleFilter = event.target.value;
+  renderDecisionsList();
+};
+$('cfg-referee-decision').onchange = (event) => {
+  const refChk = document.querySelector('.cfg-dec-kind[value="referee_call"]');
+  if (refChk && event.target.value) refChk.checked = true;
+};
+
+$('model-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const payload = readModelFormPayload();
+  const isEdit = Boolean($('mdl-id').value.trim());
+  try {
+    if (isEdit) {
+      await apiJson(`/api/v1/models/${encodeURIComponent(payload.id)}`, { method: 'PUT', body: payload });
+    } else {
+      await apiJson('/api/v1/models', { method: 'POST', body: payload });
+    }
+    await refreshModels();
+    resetModelForm();
+    setNotice(`模型配置「${payload.name}」已保存。`);
+  } catch (err) {
+    setNotice(`保存模型配置失败：${err.message}`, true);
+  }
+};
+
+$('btn-test-model').onclick = async () => {
+  const payload = readModelFormPayload();
+  if (!payload.base_url || !payload.model_id) {
+    setNotice('请先填写 Base URL 和 Model ID 后再测试模型。', true);
+    return;
+  }
+  if (!payload.name) payload.name = payload.model_id;
+  setNotice('正在向模型发送标准篮球决策测试请求...');
+  try {
+    const res = await apiJson('/api/v1/models/test', { body: payload });
+    renderModelTestResult(res);
+    setNotice(res.ok ? `模型连通性与结构化决策测试通过（${res.latency_ms} ms）。` : `模型测试失败：${res.error ?? ''}`, !res.ok);
+  } catch (err) {
+    setNotice(`模型测试请求失败：${err.message}`, true);
+  }
 };
 
 function showPanel(panel) {
   openMobilePanel(panel);
   if (panel === 'diag') void refreshHealth().catch((error) => setNotice(`读取系统状态失败：${error.message}`, true));
   if (panel === 'sims') void refreshSimList();
+  if (panel === 'models') void refreshModels().catch((error) => setNotice(`读取模型配置失败：${error.message}`, true));
+  if (panel === 'decisions') void refreshDecisions().catch((error) => setNotice(`读取决策日志失败：${error.message}`, true));
 }
-for (const button of document.querySelectorAll('.mnav-btn')) button.onclick = () => showPanel(button.dataset.panel);
+function setDrawerTab(tabKey) {
+  for (const btn of document.querySelectorAll('.drawer-tab')) {
+    const active = btn.dataset.drawerTab === tabKey;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  for (const pane of document.querySelectorAll('.drawer-pane')) {
+    pane.classList.toggle('active', pane.dataset.drawerPane === tabKey);
+  }
+  if (tabKey === 'advanced') void refreshModels().catch(() => {});
+  if (tabKey === 'match') void refreshSimList();
+}
+for (const btn of document.querySelectorAll('.drawer-tab')) {
+  btn.addEventListener('click', () => setDrawerTab(btn.dataset.drawerTab));
+}
+
+function setFocusMode(enabled) {
+  document.body.classList.toggle('focus-mode', enabled);
+  const btn = $('btn-focus-mode');
+  if (btn) {
+    btn.classList.toggle('active', enabled);
+    btn.setAttribute('aria-pressed', String(enabled));
+  }
+  requestAnimationFrame(drawCurrent);
+}
+$('btn-focus-mode')?.addEventListener('click', () => {
+  setFocusMode(!document.body.classList.contains('focus-mode'));
+});
+
+function jumpToFrameIndex(targetIdx) {
+  if (!state.frames.length) return;
+  const clamped = Math.max(0, Math.min(state.frames.length - 1, Math.floor(targetIdx)));
+  state.liveFollow = false;
+  state.paused = true;
+  state.buffering = false;
+  drawAt(clamped);
+  updateControls();
+}
+
+$('btn-step-prev')?.addEventListener('click', () => jumpToFrameIndex(Math.floor(state.playhead) - 1));
+$('btn-step-next')?.addEventListener('click', () => jumpToFrameIndex(Math.floor(state.playhead) + 1));
+$('btn-poss-prev')?.addEventListener('click', () => jumpToFrameIndex(findPrevPossessionIndex(state.frames, state.playhead)));
+$('btn-poss-next')?.addEventListener('click', () => jumpToFrameIndex(findNextPossessionIndex(state.frames, state.playhead)));
+
+bindWatchShortcuts({
+  togglePlay: () => {
+    if (!$('btn-play-pause')?.disabled) togglePlayback();
+  },
+  stepFrame: (delta) => jumpToFrameIndex(Math.floor(state.playhead) + delta),
+  prevPossession: () => jumpToFrameIndex(findPrevPossessionIndex(state.frames, state.playhead)),
+  nextPossession: () => jumpToFrameIndex(findNextPossessionIndex(state.frames, state.playhead)),
+  setSpeed: (speed) => {
+    state.replaySpeed = speed;
+    if ($('replay-speed')) $('replay-speed').value = String(speed);
+    syncSpeedPills();
+    updateControls();
+  },
+  toggleFocus: () => setFocusMode(!document.body.classList.contains('focus-mode')),
+  toggleOverlays: () => $('btn-tactical-overlays')?.click(),
+});
+
+for (const button of document.querySelectorAll('.mnav-btn')) {
+  button.onclick = () => {
+    const k = button.dataset.panel;
+    if (k === 'launch' || k === 'sims') setDrawerTab('match');
+    else if (k === 'coach') setDrawerTab('tactics');
+    else if (k === 'models') setDrawerTab('advanced');
+    showPanel(k);
+  };
+}
 for (const button of document.querySelectorAll('.tab')) button.onclick = () => showPanel(button.dataset.tab.slice(4));
 
-new ResizeObserver(drawCurrent).observe(canvas);
+for (const evtName of ['wheel', 'pointerdown', 'touchstart']) {
+  $('pbp-list')?.addEventListener(evtName, () => {
+    state.pbpUserScrolledUntilMs = performance.now() + PBP_SCROLL_HOLD_MS;
+  }, { passive: true });
+}
+const courtResizeObserver = new ResizeObserver(drawCurrent);
+courtResizeObserver.observe(canvas);
+if (canvas3d) courtResizeObserver.observe(canvas3d);
 openMobilePanel('launch');
 updateControls();
 requestAnimationFrame(stepRaf);
 try {
   state.auth = await acquireToken('home');
   await loadCatalog();
+  updateProtocolPlaceholders();
+  void refreshModels().catch(() => {});
   setConnStatus('就绪');
   void refreshSimList();
 } catch (error) {
@@ -1209,3 +2348,217 @@ try {
   setNotice(`页面初始化失败：${error.message}`, true);
 }
 updateControls();
+
+
+// ---- M2: Five-Stage Player Causal Diagnosis Controller ----
+function currentDisplayTick() {
+  if (state.frames.length) {
+    const idx = Math.max(0, Math.min(state.frames.length - 1, Math.floor(state.playhead)));
+    return state.frames[idx]?.tick ?? 1;
+  }
+  return state.previewFrame?.tick ?? 1;
+}
+
+function setPlayerDiagStatus(text, isError = false) {
+  const el = $('player-diag-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('error', Boolean(isError));
+  el.hidden = !text;
+}
+
+function renderPlayerDiagBody(record) {
+  const body = $('player-diag-body');
+  if (!body) return;
+  body.replaceChildren();
+  const stages = formatDiagnoseStages(record);
+  for (const stage of stages) {
+    const sec = document.createElement('div');
+    sec.className = 'diag-stage';
+    const head = document.createElement('div');
+    head.className = 'diag-stage-title';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = stage.title;
+    const tagSpan = document.createElement('span');
+    tagSpan.className = `diag-stage-tag${stage.tagKind && stage.tagKind !== 'info' ? ` ${stage.tagKind}` : ''}`;
+    tagSpan.textContent = stage.tag;
+    head.append(titleSpan, tagSpan);
+    sec.appendChild(head);
+
+    if (Array.isArray(stage.candidates)) {
+      const list = document.createElement('div');
+      list.className = 'diag-cand-list';
+      if (!stage.candidates.length) {
+        const empty = document.createElement('div');
+        empty.className = 'diag-cand-sub';
+        empty.textContent = '冷却期跳过重新评估（保持当前意图）';
+        list.appendChild(empty);
+      } else {
+        for (const cand of stage.candidates) {
+          const row = document.createElement('div');
+          row.className = `diag-cand-row${cand.action === stage.chosenAction ? ' chosen' : ''}`;
+          const left = document.createElement('div');
+          const act = document.createElement('div');
+          act.className = 'diag-cand-action';
+          act.textContent = cand.action + (cand.target_slot != null ? ` → 槽位 ${cand.target_slot}` : '');
+          const sub = document.createElement('div');
+          sub.className = 'diag-cand-sub';
+          const ev = Number.isFinite(cand.expected_value) ? cand.expected_value.toFixed(2) : '0.00';
+          const sp = Number.isFinite(cand.spacing_value) ? cand.spacing_value.toFixed(2) : '0.00';
+          const rk = Number.isFinite(cand.risk_cost) ? cand.risk_cost.toFixed(2) : '0.00';
+          sub.textContent = `EPV ${ev} · 空间 ${sp} · 风险 -${rk}`;
+          left.append(act, sub);
+          const sc = document.createElement('div');
+          sc.className = 'diag-cand-score';
+          sc.textContent = Number.isFinite(cand.score) ? cand.score.toFixed(3) : '—';
+          row.append(left, sc);
+          list.appendChild(row);
+        }
+      }
+      sec.appendChild(list);
+    } else if (Array.isArray(stage.items)) {
+      const grid = document.createElement('div');
+      grid.className = 'diag-kv-grid';
+      for (const [k, v] of stage.items) {
+        const kv = document.createElement('div');
+        kv.className = 'diag-kv';
+        const ks = document.createElement('span');
+        ks.textContent = k;
+        const vs = document.createElement('span');
+        vs.textContent = String(v);
+        kv.append(ks, vs);
+        grid.appendChild(kv);
+      }
+      sec.appendChild(grid);
+    }
+    body.appendChild(sec);
+  }
+}
+
+function closePlayerDiagnosis() {
+  clearTimeout(state.playerDiag.timer);
+  state.playerDiag.timer = null;
+  state.playerDiag.abort?.abort();
+  state.playerDiag.abort = null;
+  state.playerDiag.slot = null;
+  state.playerDiag.info = null;
+  renderer.setSelectedSlot(null);
+  const panel = $('player-diag-panel');
+  if (panel) {
+    panel.hidden = true;
+    delete panel.dataset.diagActive;
+  }
+  state.lastDrawnIdx = -1;
+  drawCurrent();
+}
+
+function schedulePlayerDiagnosisRefresh(tickOverride = null) {
+  if (state.playerDiag.slot === null) return;
+  clearTimeout(state.playerDiag.timer);
+  state.playerDiag.timer = setTimeout(() => {
+    state.playerDiag.timer = null;
+    if (state.playerDiag.slot !== null) {
+      void fetchPlayerDiagnosis(state.playerDiag.slot, state.playerDiag.info, tickOverride);
+    }
+  }, 180);
+}
+
+async function fetchPlayerDiagnosis(slot, info = null, tickOverride = null) {
+  const panel = $('player-diag-panel');
+  const badge = $('player-diag-badge');
+  const title = $('player-diag-title');
+  const meta = $('player-diag-meta');
+  const body = $('player-diag-body');
+  if (!panel) return;
+
+  const shouldScrollDiag = panel.hidden || state.playerDiag.slot !== slot;
+  state.playerDiag.slot = slot;
+  if (info) state.playerDiag.info = info;
+  const cachedInfo = info || state.playerDiag.info || renderer.lastPlayerGeom.find((g) => g.slot === slot);
+  renderer.setSelectedSlot(slot);
+  state.lastDrawnIdx = -1;
+  drawCurrent();
+
+  panel.hidden = false;
+  panel.dataset.diagActive = 'true';
+  if (document.body.classList.contains('focus-mode')) {
+    setFocusMode(false);
+  }
+  if (document.body.classList.contains('inspector-collapsed')) {
+    setInspectorCollapsed(false);
+  }
+  setDrawerTab('diag');
+  if (shouldScrollDiag && tickOverride === null && window.matchMedia('(max-width: 1024px)').matches) {
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  const isAway = slot >= 5;
+  const tick = Math.max(1, Number(tickOverride ?? currentDisplayTick()) || 1);
+  state.playerDiag.lastTick = tick;
+  if (badge) {
+    badge.textContent = cachedInfo?.jersey ? `#${cachedInfo.jersey}` : `S${slot}`;
+    badge.classList.toggle('away', isAway);
+  }
+  if (title) {
+    const teamLabel = isAway ? '客队' : '主队';
+    title.textContent = `${cachedInfo?.name || `槽位 ${slot}`} · 五段式诊断`;
+    if (meta) meta.textContent = `${teamLabel} · 槽位 ${slot} · 第 ${tick} 帧`;
+  }
+
+  if (!state.sim?.sim_id) {
+    if (body) body.replaceChildren();
+    setPlayerDiagStatus('仅在线仿真支持实时 5 段式诊断', false);
+    return;
+  }
+
+  state.playerDiag.abort?.abort();
+  const ctrl = new AbortController();
+  state.playerDiag.abort = ctrl;
+  setPlayerDiagStatus(`正在从 HCKP 检查点恢复并诊断第 ${tick} 帧…`, false);
+
+  try {
+    const data = await apiJson(
+      `${simPath()}/diagnose?tick=${encodeURIComponent(tick)}&slot=${encodeURIComponent(slot)}&window=1`,
+      { signal: ctrl.signal },
+    );
+    if (ctrl.signal.aborted) return;
+    const rec = Array.isArray(data.records) && data.records.length ? data.records[0] : null;
+    if (!rec) {
+      if (body) body.replaceChildren();
+      setPlayerDiagStatus(`第 ${tick} 帧未捕获到槽位 ${slot} 的活球决策记录（可能处于死球/暂停阶段）。`, false);
+      return;
+    }
+    if (title && rec.player_name) {
+      title.textContent = `${rec.player_name} · 五段式诊断`;
+    }
+    if (meta) {
+      const teamLabel = rec.team_side === 1 ? '客队' : '主队';
+      meta.textContent = `${teamLabel} · 槽位 ${rec.player_slot} · 第 ${rec.tick} 帧 · 回合 #${rec.possession_id}`;
+    }
+    setPlayerDiagStatus('', false);
+    renderPlayerDiagBody(rec);
+  } catch (error) {
+    if (ctrl.signal.aborted || error?.name === 'AbortError') return;
+    if (body) body.replaceChildren();
+    if (error?.status === 403 || error?.code === 'DiagnoseForbiddenBeforeMatchEnd') {
+      setPlayerDiagStatus('对局尚未结束：非管理员角色需等待比赛完成后再触发按需 5 段式诊断。', true);
+    } else {
+      setPlayerDiagStatus(`诊断失败：${error?.message || '未知错误'}`, true);
+    }
+  }
+}
+
+canvas?.addEventListener('click', (event) => {
+  const hit = renderer.hitTestPlayer(event.clientX, event.clientY);
+  if (hit) {
+    void fetchPlayerDiagnosis(hit.slot, hit);
+  }
+});
+
+$('btn-player-diag-refresh')?.addEventListener('click', () => {
+  if (state.playerDiag.slot !== null) {
+    void fetchPlayerDiagnosis(state.playerDiag.slot, state.playerDiag.info);
+  }
+});
+
+$('btn-player-diag-close')?.addEventListener('click', closePlayerDiagnosis);

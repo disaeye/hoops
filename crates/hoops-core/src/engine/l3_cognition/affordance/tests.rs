@@ -1,0 +1,1188 @@
+//! L3 可供性提取单元测试与子模块零硬编码源码静态扫描。
+
+mod wave4b2_tests {
+    use super::super::*;
+    use crate::config_ir::RuleSet;
+    use crate::engine::l3_cognition::harness::{ActiveIntent, PublicCue};
+    use crate::enums::{CommandSide, GamePhase, PlayerActionState};
+    use crate::model::NullSimSink;
+    use hoops_spec::AttrIdx;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.play_screen_contact_ds = [0, 0];
+        engine
+    }
+
+    #[test]
+    fn call_screen_cue_boosts_set_screen_in_fov_and_not_outside_fov() {
+        let mut engine = make_live_engine(101);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Handler (slot 0) at (5.5, 0.0), defender (slot 5) tight at (6.7, 0.0).
+        // Teammate big (slot 4) at (9.5, 1.5), other teammates spaced far on wings/corners.
+        let off_coords = [
+            (5.5, 0.0),
+            (6.0, 6.2),
+            (6.0, -6.2),
+            (11.8, -5.8),
+            (9.5, 1.5),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.action_state = PlayerActionState::Idle;
+        }
+        let def_coords = [
+            (6.7, 0.0),
+            (7.5, 5.5),
+            (7.5, -5.5),
+            (11.2, -5.0),
+            (10.5, 1.5),
+        ];
+        for (i, &(x, y)) in def_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.facing_rad = core::f64::consts::PI;
+        }
+        // Make slot 4 a capable big screener.
+        let big_rank = usize::from(h[4]) % 15;
+        engine.teams[0].players[big_rank].physical.height_cm = 211.0;
+        engine.teams[0].players[big_rank].physical.weight_kg = 112.0;
+        engine.teams[0].players[big_rank].attributes[AttrIdx::Strength] = 88;
+
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [5.5, 0.0, 1.0];
+
+        // Baseline: handler holds (no CallScreen), slot 4 faces handler -> observe baseline SetScreen EV.
+        engine.state.players[usize::from(h[4])].facing_rad = core::f64::consts::PI;
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::Hold,
+            target_slot: 0xFF,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let base_set = engine.extract_affordances(4, 0, 1);
+        let base_screen = base_set
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::SetScreen)
+            .expect("baseline SetScreen affordance should exist");
+        let base_ev = base_screen.expected_value;
+
+        // Case A: Handler broadcasts CallScreen targeting slot 4, slot 4 faces handler (IN FOV).
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::CallScreen,
+            target_slot: 4,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+        assert_eq!(
+            engine.player_harnesses[4].belief.actors[0].signal_cue,
+            PublicCue::CallScreen as u8
+        );
+        let in_fov_set = engine.extract_affordances(4, 0, 1);
+        let in_fov_screen = in_fov_set
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::SetScreen)
+            .expect("in-FOV SetScreen affordance should exist");
+        assert!(
+            in_fov_screen.expected_value > base_ev + 0.25,
+            "CallScreen inside FOV must boost SetScreen EV: in_fov={} vs base={}",
+            in_fov_screen.expected_value,
+            base_ev
+        );
+
+        // Case B: Turn slot 4 AWAY from handler (OUTSIDE visual FOV) but still within 16m audio radius:
+        // M57 Court Audio Call channel delivers teammate vocal CallScreen even when facing away!
+        engine.player_harnesses[4].belief.last_update_tick = 0;
+        engine.state.players[usize::from(h[4])].facing_rad = 0.0; // facing away (+x)
+        engine.state.sim_tick = 3;
+        engine.update_all_player_beliefs();
+        assert!(!engine.player_harnesses[4].belief.actors[0].visible);
+        assert_eq!(
+            engine.player_harnesses[4].belief.actors[0].signal_cue,
+            PublicCue::CallScreen as u8
+        );
+        // Case C: Move handler beyond 16m hearing radius while slot 4 faces away -> neither visual nor audio!
+        engine.player_harnesses[4].belief.last_update_tick = 0;
+        engine.state.players[usize::from(h[0])].x_m = -9.0;
+        engine.state.sim_tick = 4;
+        engine.update_all_player_beliefs();
+        assert!(!engine.player_harnesses[4].belief.actors[0].visible);
+        assert_eq!(
+            engine.player_harnesses[4].belief.actors[0].signal_cue,
+            PublicCue::None as u8
+        );
+    }
+
+    #[test]
+    fn defender_reacts_symmetrically_to_observed_call_screen_and_slip_or_roll() {
+        let mut engine = make_live_engine(102);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Place handler (slot 0) at (5.5, 0.0), screener (slot 4) at (8.5, 1.0),
+        // screener's defender (slot 9, matchup -> pos 4) at (10.2, 1.0) facing toward ball (-x = PI).
+        let off_coords = [
+            (5.5, 0.0),
+            (6.0, 6.2),
+            (6.0, -6.2),
+            (11.8, -5.8),
+            (8.5, 1.0),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+        let def_coords = [
+            (6.7, 0.0),
+            (7.5, 5.5),
+            (7.5, -5.5),
+            (11.2, -5.0),
+            (10.2, 2.2),
+        ];
+        for (i, &(x, y)) in def_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.facing_rad = core::f64::consts::PI;
+        }
+        engine.state.defense_plans[1].matchups_mut()[4] = 4;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [5.5, 0.0, 1.0];
+
+        // Baseline: handler holds (no CallScreen, handler dist rim > 5.2m) -> defender 9 has no HelpRim/StuntRecover.
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::Hold,
+            target_slot: 0xFF,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let base_def = engine.extract_affordances(9, 0, 1);
+        assert!(
+            !base_def
+                .as_slice()
+                .iter()
+                .any(|a| a.kind == IntentKind::HelpRim),
+            "baseline perimeter hold should not trigger HelpRim for screener defender"
+        );
+
+        // Handler visibly signals CallScreen targeting slot 4 -> defender 9 sees it in FOV and elevates HelpRim/StuntRecover readiness.
+        engine.player_harnesses[0].intent = ActiveIntent {
+            kind: IntentKind::CallScreen,
+            target_slot: 4,
+            ..ActiveIntent::default()
+        };
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+        assert_eq!(
+            engine.player_harnesses[9].belief.actors[0].signal_cue,
+            PublicCue::CallScreen as u8
+        );
+        let cue_def = engine.extract_affordances(9, 0, 1);
+        assert!(
+            cue_def
+                .as_slice()
+                .iter()
+                .any(|a| a.kind == IntentKind::HelpRim),
+            "screener defender observing CallScreen must evaluate HelpRim/Drop readiness"
+        );
+        assert!(
+            cue_def
+                .as_slice()
+                .iter()
+                .any(|a| a.kind == IntentKind::StuntRecover),
+            "screener defender observing CallScreen must evaluate StuntRecover/Hedge readiness"
+        );
+    }
+}
+
+mod wave_a_tests {
+    use super::super::*;
+    use crate::config_ir::RuleSet;
+    use crate::engine::l3_cognition::policy;
+    use crate::enums::{BallState, CommandSide, GamePhase, PlayerActionState};
+    use crate::model::NullSimSink;
+    use hoops_spec::AttrIdx;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.shot_clock_ds = Some(180);
+        engine.state.play_screen_contact_ds = [0, 0];
+        engine
+    }
+
+    #[test]
+    fn open_under_rim_picks_shoot_over_3pt_pass_and_corridor_contest_triggers_kickout() {
+        let mut engine = make_live_engine(201);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+
+        // Give handler solid layup, teammate 1 elite 3PT in wide-open corner
+        let h0_rank = usize::from(h[0]) % 15;
+        let h1_rank = usize::from(h[1]) % 15;
+        engine.teams[0].players[h0_rank].attributes[AttrIdx::Layup] = 84;
+        engine.teams[0].players[h0_rank].tendencies.pass_vs_shoot = 0.50;
+        engine.teams[0].players[h0_rank].tendencies.drive_vs_pullup = 0.50;
+        engine.teams[0].players[h1_rank].attributes[AttrIdx::ThreePoint] = 92;
+
+        // Handler under the rim (1.6m from rim); open 3PT shooter in corner
+        let handler_xy = (rim_xy.0 - attack_dir * 1.6, 0.2);
+        let off_coords = [
+            handler_xy,
+            (rim_xy.0 - attack_dir * 1.4, -6.5), // wide-open 3PT corner shooter
+            (rim_xy.0 - attack_dir * 7.6, 4.5),
+            (rim_xy.0 - attack_dir * 7.8, -3.8),
+            (rim_xy.0 - attack_dir * 6.5, 5.8),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let pl = &mut engine.state.players[usize::from(h[i])];
+            pl.x_m = x;
+            pl.y_m = y;
+            pl.vx_m_s = 0.0;
+            pl.vy_m_s = 0.0;
+            pl.action_state = PlayerActionState::Idle;
+        }
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [handler_xy.0, handler_xy.1, 1.1];
+
+        // Case A: Defender is BEHIND the shooter (chasedown, within 2.8m of rim but NOT in finish corridor!)
+        // Under radial-only rim_protectors + Pass bonus inflation, this used to wrongly pass out to 3PT.
+        let def_behind = [
+            (handler_xy.0 - attack_dir * 1.1, 0.4), // trailing BEHIND shooter, ~2.7m from rim
+            (rim_xy.0 - attack_dir * 5.2, -3.5),
+            (rim_xy.0 - attack_dir * 7.2, 4.0),
+            (rim_xy.0 - attack_dir * 7.4, -3.2),
+            (rim_xy.0 - attack_dir * 5.8, 4.8),
+        ];
+        for (i, &(x, y)) in def_behind.iter().enumerate() {
+            let pl = &mut engine.state.players[usize::from(a[i])];
+            pl.x_m = x;
+            pl.y_m = y;
+            pl.vx_m_s = 0.0;
+            pl.vy_m_s = 0.0;
+        }
+        engine.state.sim_tick = 10;
+        engine.player_harnesses[0].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+        let aff_open = engine.extract_affordances(0, 0, 1);
+        let shoot_open = aff_open
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Shoot)
+            .expect("Shoot affordance must exist");
+        let pass_open = aff_open
+            .as_slice()
+            .iter()
+            .filter(|c| c.kind == IntentKind::Pass)
+            .max_by(|a, b| policy::affordance_utility(a).total_cmp(&policy::affordance_utility(b)))
+            .expect("Pass affordance must exist");
+        let u_shoot_open = policy::affordance_utility(shoot_open);
+        let u_pass_open = policy::affordance_utility(pass_open);
+        assert!(
+            u_shoot_open > u_pass_open + 0.10,
+            "open under-rim Shoot ({u_shoot_open:.3}) must decisively beat perimeter 3PT Pass ({u_pass_open:.3}) when defender is behind shooter"
+        );
+
+        // Case B: Two directional rim protectors collapse directly INTO the finish corridor in front of shooter
+        engine.state.players[usize::from(a[0])].x_m = rim_xy.0 - attack_dir * 0.75;
+        engine.state.players[usize::from(a[0])].y_m = 0.15;
+        engine.state.players[usize::from(a[1])].x_m = rim_xy.0 - attack_dir * 0.95;
+        engine.state.players[usize::from(a[1])].y_m = 0.45;
+        engine.state.sim_tick = 11;
+        engine.player_harnesses[0].belief.last_update_tick = 0;
+        engine.update_all_player_beliefs();
+        let aff_contested = engine.extract_affordances(0, 0, 1);
+        let shoot_cont = aff_contested
+            .as_slice()
+            .iter()
+            .find(|c| c.kind == IntentKind::Shoot)
+            .expect("Shoot affordance must exist");
+        let pass_cont = aff_contested
+            .as_slice()
+            .iter()
+            .filter(|c| c.kind == IntentKind::Pass)
+            .max_by(|a, b| policy::affordance_utility(a).total_cmp(&policy::affordance_utility(b)))
+            .expect("Pass affordance must exist");
+        let u_shoot_cont = policy::affordance_utility(shoot_cont);
+        let u_pass_cont = policy::affordance_utility(pass_cont);
+        assert!(
+            u_pass_cont > u_shoot_cont,
+            "directional rim-corridor contest must make kickout Pass ({u_pass_cont:.3}) beat contested Shoot ({u_shoot_cont:.3}) on pure EPV"
+        );
+    }
+
+    #[test]
+    fn set_halfcourt_logo_handler_advances_dribble_instead_of_premature_logo_pass() {
+        let mut engine = make_live_engine(202);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+
+        // Handler at logo (~11.5m from rim), set half-court defense already back in frontcourt
+        let handler_xy = (rim_xy.0 - attack_dir * 11.5, 0.3);
+        let off_coords = [
+            handler_xy,
+            (rim_xy.0 - attack_dir * 6.8, 5.2),
+            (rim_xy.0 - attack_dir * 6.8, -5.2),
+            (rim_xy.0 - attack_dir * 2.0, 6.4),
+            (rim_xy.0 - attack_dir * 2.0, -6.4),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let pl = &mut engine.state.players[usize::from(h[i])];
+            pl.x_m = x;
+            pl.y_m = y;
+            pl.vx_m_s = 0.0;
+            pl.vy_m_s = 0.0;
+        }
+        // All 5 defenders set in frontcourt guarding their matchups
+        let def_coords = [
+            (rim_xy.0 - attack_dir * 8.2, 0.2), // primary defender waiting at top of arc
+            (rim_xy.0 - attack_dir * 6.0, 4.4),
+            (rim_xy.0 - attack_dir * 6.0, -4.4),
+            (rim_xy.0 - attack_dir * 2.2, 5.1),
+            (rim_xy.0 - attack_dir * 2.2, -5.1),
+        ];
+        for (i, &(x, y)) in def_coords.iter().enumerate() {
+            let pl = &mut engine.state.players[usize::from(a[i])];
+            pl.x_m = x;
+            pl.y_m = y;
+            pl.vx_m_s = 0.0;
+            pl.vy_m_s = 0.0;
+        }
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [handler_xy.0, handler_xy.1, 1.1];
+        engine.state.sim_tick = 15;
+        engine.player_harnesses[0].belief.last_update_tick = 0;
+        engine.player_harnesses[0].next_decision_tick = 0;
+        engine.update_all_player_beliefs();
+        engine.decide_player_intent(0, 0, 1);
+
+        let intent = engine.player_harnesses[0].intent;
+        assert_eq!(
+            intent.kind,
+            IntentKind::Hold,
+            "logo handler against set defense must use controlled Hold dribble (not explosive Drive or premature Pass) into initiation zone, got {:?}",
+            intent.kind
+        );
+        let target_dist_rim = libm::hypot(
+            rim_xy.0 - intent.target_xy[0],
+            rim_xy.1 - intent.target_xy[1],
+        );
+        assert!(
+            (6.5..=8.8).contains(&target_dist_rim),
+            "logo handler controlled Hold target must land in initiation zone (~7.0-8.5m from rim), got {target_dist_rim:.2}m"
+        );
+    }
+
+    #[test]
+    fn defensive_shell_prevents_multiple_defenders_chasing_guarded_pass_or_collapsing() {
+        let mut engine = make_live_engine(203);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
+        let rim_xy = engine.geom.rim_xy(attack_dir);
+
+        // 5-out formation: handler on right wing (+y), pass flying to guarded strong-side corner
+        let off_coords = [
+            (rim_xy.0 - attack_dir * 6.5, 4.5),  // 0: passer (right wing)
+            (rim_xy.0 - attack_dir * 1.8, 6.2),  // 1: strong-side corner (receiver)
+            (rim_xy.0 - attack_dir * 7.2, -1.6), // 2: weak-side slot
+            (rim_xy.0 - attack_dir * 5.8, -5.6), // 3: weak-side wing
+            (rim_xy.0 - attack_dir * 1.8, -6.2), // 4: weak-side corner
+        ];
+        // Defender 1 (slot 6) is ALREADY tightly guarding receiver 1 (1.1m away)!
+        let def_coords = [
+            (rim_xy.0 - attack_dir * 5.6, 3.8),  // 5: OnBall
+            (rim_xy.0 - attack_dir * 2.1, 5.15), // 6: StrongSideDeny (already 1.09m from receiver 1!)
+            (rim_xy.0 - attack_dir * 6.0, -1.2), // 7: NailHelper
+            (rim_xy.0 - attack_dir * 4.9, -4.5), // 8: WeakSidePerimeter
+            (rim_xy.0 - attack_dir * 2.4, -4.4), // 9: LowMan
+        ];
+        for i in 0..5 {
+            engine.state.players[usize::from(h[i])].x_m = off_coords[i].0;
+            engine.state.players[usize::from(h[i])].y_m = off_coords[i].1;
+            engine.state.players[usize::from(a[i])].x_m = def_coords[i].0;
+            engine.state.players[usize::from(a[i])].y_m = def_coords[i].1;
+        }
+        *engine.state.defense_plans[1].matchups_mut() = [0, 1, 2, 3, 4];
+
+        // Part A: Midair pass flying to ALREADY-GUARDED receiver 1 -> NO non-responsible defender chases it!
+        engine.state.ball.ball_state = BallState::PassFlight;
+        engine.state.ball.owner_slot = None;
+        engine.state.ball.position_m = [rim_xy.0 - attack_dir * 4.5, 5.2, 1.4];
+        engine.state.ball.velocity_m_s = [attack_dir * 7.5, 2.8, 0.0];
+        engine.state.sim_tick = 20;
+        engine.update_all_player_beliefs();
+
+        for d_slot in [5usize, 7, 8, 9] {
+            let aff = engine.extract_affordances(d_slot, 0, 1);
+            assert!(
+                !aff.as_slice().iter().any(|c| c.kind == IntentKind::RotateCloseout),
+                "non-responsible defender slot {d_slot} must NOT chase midair pass to an already-guarded receiver"
+            );
+        }
+
+        // Part B: Perimeter hold/drive at 7.5m -> StrongSideDeny (slot 6) and WeakSidePerimeter (slot 8)
+        // must NOT collapse into HelpRim!
+        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [off_coords[0].0, off_coords[0].1, 1.1];
+        engine.state.players[usize::from(h[0])].action_state = PlayerActionState::Drive;
+        engine.state.sim_tick = 21;
+        for d_slot in 5..10 {
+            engine.player_harnesses[d_slot].belief.last_update_tick = 0;
+        }
+        engine.update_all_player_beliefs();
+
+        for d_slot in [6usize, 8] {
+            let aff = engine.extract_affordances(d_slot, 0, 1);
+            assert!(
+                !aff.as_slice().iter().any(|c| c.kind == IntentKind::HelpRim),
+                "perimeter shell defender slot {d_slot} must NOT collapse into HelpRim on a 7.9m wing drive"
+            );
+        }
+    }
+}
+
+mod modularity_guard_tests {
+    fn strip_rust_comments(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        let mut block_depth = 0usize;
+        let mut in_line_comment = false;
+        while i < bytes.len() {
+            if in_line_comment {
+                if bytes[i] == b'\n' {
+                    in_line_comment = false;
+                    out.push('\n');
+                }
+                i += 1;
+            } else if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+            } else {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn affordance_submodules_keep_zero_hardcoding_invariants() {
+        let sources = [
+            ("shared.rs", include_str!("shared.rs")),
+            ("on_ball.rs", include_str!("on_ball.rs")),
+            ("off_ball.rs", include_str!("off_ball.rs")),
+            ("defense.rs", include_str!("defense.rs")),
+        ];
+        for (name, raw) in sources {
+            let clean = strip_rust_comments(raw);
+            for forbidden in [
+                "match slot % 5",
+                "slot % 5 >= 3",
+                "!self.state.ball_in_frontcourt",
+                "!in_frontcourt",
+                "&& self.state.ball_in_frontcourt",
+                "elapsed_ticks >= 6",
+                "elapsed_ticks >= 10",
+            ] {
+                assert!(
+                    !clean.contains(forbidden),
+                    "affordance/{name} must not contain hardcoded pattern: {forbidden}"
+                );
+            }
+        }
+    }
+}
+
+mod m8_architecture_tests {
+    use super::super::shared::eval_belief_shot_epv;
+    use super::super::*;
+    use crate::config_ir::RuleSet;
+    use crate::enums::{CommandSide, GamePhase, PlayerActionState};
+    use crate::model::NullSimSink;
+    use crate::OffensiveRole;
+    use hoops_spec::AttrIdx;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine
+    }
+
+    #[test]
+    fn eval_belief_shot_epv_reflects_contest_and_catch_and_shoot_imbalance() {
+        let mut engine = make_live_engine(801);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+
+        // Place shooter (slot 0) on the 3PT arc facing the rim; defender (slot 5) either far or tight.
+        let shooter_xy = [5.8, 0.0];
+        engine.state.players[usize::from(h[0])].x_m = shooter_xy[0];
+        engine.state.players[usize::from(h[0])].y_m = shooter_xy[1];
+        engine.state.players[usize::from(h[0])].facing_rad = 0.0;
+        let shooter_rank = usize::from(h[0]) % 15;
+        engine.teams[0].players[shooter_rank].attributes[AttrIdx::ThreePoint] = 95;
+
+        // Far defender (wide open)
+        for (i, &def_r) in a.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(def_r)];
+            p.x_m = 10.5;
+            p.y_m = -4.0 + i as f64 * 2.0;
+        }
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+        let snap = &engine.teams[0].players[shooter_rank];
+
+        let open_cs = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [0.0, 0.0],
+            0.0,
+            1.0,
+            true,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.25,
+            false,
+        );
+        let moving_pullup = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [4.5, 2.5],
+            1.2,
+            1.0,
+            false,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.0,
+            false,
+        );
+        assert!(
+            open_cs.epv_pts > moving_pullup.epv_pts + 0.08,
+            "planted open C&S 3PT EPV ({:.3}) must exceed off-balance moving pullup ({:.3})",
+            open_cs.epv_pts,
+            moving_pullup.epv_pts
+        );
+
+        // Now move primary defender tight onto shooter -> EPV must drop sharply
+        engine.state.players[usize::from(a[0])].x_m = shooter_xy[0] + 0.85;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+        let snap = &engine.teams[0].players[shooter_rank];
+        let contested_cs = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [0.0, 0.0],
+            0.0,
+            1.0,
+            true,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.25,
+            false,
+        );
+        assert!(
+            open_cs.epv_pts > contested_cs.epv_pts + 0.15 && contested_cs.c_geom > open_cs.c_geom,
+            "tight contest must raise c_geom ({:.2} vs {:.2}) and drop EPV ({:.3} vs {:.3})",
+            contested_cs.c_geom,
+            open_cs.c_geom,
+            contested_cs.epv_pts,
+            open_cs.epv_pts
+        );
+
+        // Fast-closing defender at short range (d0 = 1.0m, closing at 5.5 m/s over 0.60s horizon)
+        // must stay on the approach side (>= 0.42m) without inverting alignment or collapsing c_geom.
+        engine.state.players[usize::from(a[0])].x_m = shooter_xy[0] + 1.0;
+        engine.state.players[usize::from(a[0])].y_m = 0.0;
+        engine.state.players[usize::from(a[0])].vx_m_s = -5.5;
+        engine.state.players[usize::from(a[0])].vy_m_s = 0.0;
+        engine.state.players[usize::from(a[0])].facing_rad = core::f64::consts::PI;
+        engine.state.sim_tick = 3;
+        engine.update_all_player_beliefs();
+        let snap = &engine.teams[0].players[shooter_rank];
+        let fast_closeout = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            shooter_xy,
+            [0.0, 0.0],
+            0.0,
+            1.0,
+            true,
+            false,
+            0.60,
+            0.0,
+            0.0,
+            0.25,
+            false,
+        );
+        assert!(
+            fast_closeout.c_geom >= contested_cs.c_geom * 0.85,
+            "fast short-range closeout must not invert alignment: fast_c={:.3} vs static_c={:.3}",
+            fast_closeout.c_geom,
+            contested_cs.c_geom
+        );
+
+        // Paint floater (is_post_up=false, CloseTouch>=78) vs PostUp (is_post_up=true) parity:
+        // high CloseTouch + low MidRange must yield higher EPV on driving floater than post-up jumper.
+        let rim = engine.geom.rim_xy(1.0);
+        let paint_xy = [rim.0 - 3.2, 0.8];
+        engine.teams[0].players[shooter_rank].attributes[AttrIdx::CloseTouch] = 92;
+        engine.teams[0].players[shooter_rank].attributes[AttrIdx::MidRange] = 60;
+        let snap = &engine.teams[0].players[shooter_rank];
+        let floater_eval = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            paint_xy,
+            [2.0, 0.0],
+            0.0,
+            1.0,
+            false,
+            false,
+            0.34,
+            0.0,
+            0.0,
+            0.0,
+            false,
+        );
+        let post_eval = eval_belief_shot_epv(
+            &engine.geom,
+            &engine.tunables,
+            &engine.badges,
+            engine.shot_kinematics.as_ref(),
+            &engine.player_harnesses[0].belief,
+            &engine.state.team_states[1].active_lineup_slots,
+            &engine.teams[1].players,
+            1,
+            snap,
+            paint_xy,
+            [2.0, 0.0],
+            0.0,
+            1.0,
+            false,
+            true,
+            0.34,
+            0.0,
+            0.0,
+            0.0,
+            false,
+        );
+        assert!(
+            floater_eval.epv_pts > post_eval.epv_pts + 0.05,
+            "is_post_up=false must classify high-CloseTouch paint shot as Floater ({:.3}) > PostUp Jumper ({:.3})",
+            floater_eval.epv_pts,
+            post_eval.epv_pts
+        );
+    }
+
+    #[test]
+    fn off_ball_offensive_intents_subscribe_to_pass_in_flight() {
+        let mut engine = make_live_engine(802);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let off_coords = [
+            (5.5, 0.0),
+            (7.0, 5.5),
+            (7.0, -5.5),
+            (11.5, -5.5),
+            (9.5, 1.5),
+        ];
+        for (i, &(x, y)) in off_coords.iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.action_state = PlayerActionState::Idle;
+        }
+        for i in 0..5 {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = off_coords[i].0 + 1.4;
+            p.y_m = off_coords[i].1;
+        }
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.position_m = [5.5, 0.0, 1.0];
+        engine.state.sim_tick = 1;
+        engine.update_all_player_beliefs();
+
+        for slot in 1..5 {
+            let set = engine.extract_affordances(slot, 0, 1);
+            assert!(set.len > 0, "off-ball slot {slot} must have affordances");
+            for aff in set.as_slice() {
+                assert!(
+                    (aff.abort_mask & abort_flags::PASS_IN_FLIGHT) != 0,
+                    "off-ball affordance {:?} on slot {} must subscribe to PASS_IN_FLIGHT (mask={:#x})",
+                    aff.kind,
+                    slot,
+                    aff.abort_mask
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn role_binding_is_attribute_based_and_assigns_every_active_slot() {
+        let mut engine = make_live_engine(803);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let r0 = usize::from(h[0]) % 15;
+        engine.teams[0].players[r0].attributes[AttrIdx::ThreePoint] = 98;
+        engine.teams[0].players[r0].attributes[AttrIdx::BallHandle] = 94;
+        engine.teams[0].players[r0].attributes[AttrIdx::PassAccuracy] = 88;
+        engine.teams[0].players[r0].attributes[AttrIdx::TopSpeed] = 96;
+        engine.teams[0].players[r0].physical.height_cm = 188.0;
+        let r4 = usize::from(h[4]) % 15;
+        engine.teams[0].players[r4].attributes[AttrIdx::ThreePoint] = 72;
+        engine.teams[0].players[r4].attributes[AttrIdx::BallHandle] = 70;
+        engine.teams[0].players[r4].attributes[AttrIdx::PassAccuracy] = 88;
+        engine.teams[0].players[r4].attributes[AttrIdx::PassVision] = 90;
+        engine.teams[0].players[r4].physical.height_cm = 203.0;
+
+        let roles = engine.assign_lineup_roles(0);
+        assert_eq!(roles[4], OffensiveRole::HighPostHub);
+        assert_eq!(roles[0], OffensiveRole::PrimaryInitiator);
+        for role in roles {
+            assert!(matches!(
+                role,
+                OffensiveRole::PrimaryInitiator
+                    | OffensiveRole::SecondaryCreator
+                    | OffensiveRole::MovementShooter
+                    | OffensiveRole::CornerSpacer
+                    | OffensiveRole::RollBig
+                    | OffensiveRole::PopStretchBig
+                    | OffensiveRole::HighPostHub
+            ));
+        }
+    }
+}
+
+mod m9_m10_architecture_tests {
+    use super::super::*;
+    use crate::config_ir::RuleSet;
+    use crate::enums::{CommandSide, DribbleStatus, GamePhase, PlayerActionState};
+    use crate::model::NullSimSink;
+    use crate::physics::shot::ShotBasket;
+    use crate::resolve::ShotForm;
+    use crate::{DefensiveRole, IntendedOutcomeClass};
+    use hoops_spec::AttrIdx;
+
+    fn make_live_engine(seed: u64) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine
+    }
+
+    #[test]
+    fn defensive_role_assignment_is_orthogonal_and_home_away_symmetric() {
+        let engine = make_live_engine(901);
+        let r0 = engine.assign_defensive_roles(0);
+        let r1 = engine.assign_defensive_roles(1);
+        assert!(r0.contains(&DefensiveRole::RimAnchor));
+        assert!(r0.contains(&DefensiveRole::PoaStopper));
+        assert!(r0.contains(&DefensiveRole::OffBallChaser));
+        assert!(r0.contains(&DefensiveRole::Roamer));
+        // Symmetric default rosters must produce symmetric defensive role distributions
+        let count_role = |arr: [DefensiveRole; 5], target: DefensiveRole| {
+            arr.iter().filter(|&&r| r == target).count()
+        };
+        assert_eq!(
+            count_role(r0, DefensiveRole::RimAnchor),
+            count_role(r1, DefensiveRole::RimAnchor)
+        );
+        assert_eq!(
+            count_role(r0, DefensiveRole::PoaStopper),
+            count_role(r1, DefensiveRole::PoaStopper)
+        );
+    }
+
+    #[test]
+    fn floater_arc_is_higher_than_jumper_and_rim_out_stays_missed() {
+        let basket = ShotBasket {
+            rim_xy: (12.73, 0.0),
+            rim_z: 3.048,
+            attack_dir: 1.0,
+        };
+        let from = [9.73, 0.0, 2.35];
+        let v_floater = basket.launch_field_goal_with_miss_u(
+            from,
+            IntendedOutcomeClass::Swish,
+            ShotForm::Floater,
+            0.0,
+        );
+        let v_jumper = basket.launch_field_goal_with_miss_u(
+            from,
+            IntendedOutcomeClass::Swish,
+            ShotForm::Jumper,
+            0.0,
+        );
+        assert!(
+            v_floater[2] > v_jumper[2] + 0.45,
+            "Floater vz ({:.3}) must significantly exceed Jumper vz ({:.3})",
+            v_floater[2],
+            v_jumper[2]
+        );
+        for miss_u in [0.05, 0.25, 0.50, 0.75, 0.95] {
+            let mut pos = from;
+            let mut vel = basket.launch_field_goal_with_miss_u(
+                from,
+                IntendedOutcomeClass::RimOut,
+                ShotForm::Floater,
+                miss_u,
+            );
+            let mut terminal = crate::physics::shot::ShotTerminal::InFlight;
+            let mut touched_rim = false;
+            for _ in 0..35 {
+                let adv = basket.advance(&mut pos, &mut vel, touched_rim);
+                touched_rim |= adv.rim_touched;
+                terminal = adv.terminal;
+                if matches!(
+                    terminal,
+                    crate::physics::shot::ShotTerminal::Made
+                        | crate::physics::shot::ShotTerminal::Missed
+                ) {
+                    break;
+                }
+            }
+            assert_eq!(
+                terminal,
+                crate::physics::shot::ShotTerminal::Missed,
+                "Floater RimOut must stay Missed at miss_u={miss_u}"
+            );
+        }
+    }
+
+    #[test]
+    fn dribble_bounce_touches_floor_below_carry_ceiling_with_lateral_hand_offset() {
+        let mut engine = make_live_engine(902);
+        let r = engine.state.team_states[0].active_lineup_slots[0];
+        engine.state.ball.owner_slot = Some(0);
+        {
+            let p = &mut engine.state.players[usize::from(r)];
+            p.x_m = 2.0;
+            p.y_m = 1.0;
+            p.z_m = 0.0;
+            p.facing_rad = 0.0;
+            p.vx_m_s = 3.0;
+            p.vy_m_s = 0.0;
+            p.action_state = PlayerActionState::Dribble;
+            p.footwork.dribble_status = DribbleStatus::Dribbling;
+            p.dribble_cycle_ds = 0;
+        }
+        engine.sync_ball_with_owner();
+        let trough = engine.state.ball.position_m;
+        assert!(
+            trough[2] <= 0.18,
+            "Dribble trough z ({:.3}) should approach floor",
+            trough[2]
+        );
+        assert!(
+            (trough[1] - 1.0).abs() >= 0.20,
+            "Dribble lateral offset ({:.3}) should shift to dribbling hand",
+            (trough[1] - 1.0).abs()
+        );
+        // Peak at half cadence
+        engine.state.players[usize::from(r)].dribble_cycle_ds = 2;
+        engine.sync_ball_with_owner();
+        let peak = engine.state.ball.position_m;
+        assert!(
+            peak[2] > 0.75 && peak[2] < 1.14,
+            "Dribble peak z ({:.3}) must be realistic and below 1.14m carry ceiling",
+            peak[2]
+        );
+    }
+
+    #[test]
+    fn bonus_and_speed_mismatch_boost_drive_expected_value() {
+        let mut engine = make_live_engine(903);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let h0 = usize::from(h[0]);
+        let a0 = usize::from(a[0]);
+        engine.state.players[h0].x_m = 6.2;
+        engine.state.players[h0].y_m = 0.0;
+        engine.state.players[a0].x_m = 7.9;
+        engine.state.players[a0].y_m = 0.0;
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.sim_tick = 2;
+        engine.update_all_player_beliefs();
+
+        let rim_xy = engine.geom.rim_xy(1.0);
+        let mut base_out = AffordanceSet::default();
+        engine.extract_on_ball_affordances(0, h[0], 0, 1, 1.0, rim_xy, &mut base_out);
+        let base_drive_ev = base_out
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::Drive)
+            .expect("base drive")
+            .expected_value;
+
+        // Put away team in bonus + make defender slow big vs quick guard
+        engine.state.team_states[1].period_team_fouls = 5;
+        engine.teams[0].players[h0 % 15].attributes[AttrIdx::TopSpeed] = 95;
+        engine.teams[0].players[h0 % 15].attributes[AttrIdx::LateralAgility] = 94;
+        engine.teams[1].players[a0 % 15].attributes[AttrIdx::TopSpeed] = 55;
+        engine.teams[1].players[a0 % 15].attributes[AttrIdx::LateralAgility] = 52;
+        let mut boost_out = AffordanceSet::default();
+        engine.extract_on_ball_affordances(0, h[0], 0, 1, 1.0, rim_xy, &mut boost_out);
+        let boost_drive_ev = boost_out
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::Drive)
+            .expect("boost drive")
+            .expected_value;
+
+        assert!(
+            boost_drive_ev > base_drive_ev + 0.08,
+            "Bonus + speed mismatch must raise Drive EV: base={:.3} boost={:.3}",
+            base_drive_ev,
+            boost_drive_ev
+        );
+    }
+
+    #[test]
+    fn m45_frontcourt_backcourt_rule_boundary_is_symmetric_and_blocks_backcourt_pass() {
+        for (off_idx, attack_dir) in [(0usize, 1.0_f64), (1usize, -1.0_f64)] {
+            let def_idx = 1 - off_idx;
+            let mut engine = make_live_engine(945 + off_idx as u64);
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            engine.state.backcourt_8s_timer_ds = 0;
+            let h_slot = off_idx * 5;
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+            let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+            let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+            let off_coords = [
+                (attack_dir * 0.25, 0.2),
+                (-attack_dir * 2.5, 1.2),
+                (attack_dir * 6.5, 4.5),
+                (attack_dir * 9.5, -6.8),
+                (attack_dir * 7.5, -2.0),
+            ];
+            for (i, (x, y)) in off_coords.into_iter().enumerate() {
+                let p = &mut engine.state.players[usize::from(off_lineup[i])];
+                p.x_m = x;
+                p.y_m = y;
+                p.vx_m_s = 0.0;
+                p.vy_m_s = 0.0;
+                p.facing_rad = if attack_dir > 0.0 {
+                    0.0
+                } else {
+                    core::f64::consts::PI
+                };
+            }
+            for (i, (x, y)) in off_coords.into_iter().enumerate() {
+                let p = &mut engine.state.players[usize::from(def_lineup[i])];
+                p.x_m = x + attack_dir * 1.4;
+                p.y_m = y * 0.7;
+                p.vx_m_s = 0.0;
+                p.vy_m_s = 0.0;
+            }
+            engine.state.sim_tick += 1;
+            engine.update_all_player_beliefs();
+            let set = engine.extract_affordances(h_slot, off_idx, def_idx);
+            let backcourt_mate_slot = (off_idx * 5 + 1) as u8;
+            for a in set.as_slice() {
+                if a.kind == IntentKind::Pass {
+                    assert_ne!(
+                        a.target_slot, backcourt_mate_slot,
+                        "frontcourt handler (off_idx={off_idx}) must never pass into backcourt"
+                    );
+                    assert!(
+                        a.target_xy[0] * attack_dir > 0.35,
+                        "frontcourt pass landing must stay in frontcourt: {:?}",
+                        a.target_xy
+                    );
+                }
+                if matches!(a.kind, IntentKind::Hold | IntentKind::Drive) {
+                    assert!(
+                        a.target_xy[0] * attack_dir >= 0.49,
+                        "frontcourt {:?} target must respect midcourt rule boundary: {:?}",
+                        a.kind,
+                        a.target_xy
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m45_corner_spacing_does_not_penalize_center_axis_teammate() {
+        let mut engine = make_live_engine(946);
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.ball.owner_slot = Some(0);
+        let h = engine.state.team_states[0].active_lineup_slots;
+        let a = engine.state.team_states[1].active_lineup_slots;
+        let h_coords = [
+            (5.5, 0.20),
+            (12.0, 6.85),
+            (6.0, -4.2),
+            (11.8, -6.85),
+            (9.0, -1.8),
+        ];
+        for (i, (x, y)) in h_coords.into_iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(h[i])];
+            p.x_m = x;
+            p.y_m = y;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+        for (i, (x, y)) in h_coords.into_iter().enumerate() {
+            let p = &mut engine.state.players[usize::from(a[i])];
+            p.x_m = x + 1.1;
+            p.y_m = y * 0.85;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+        engine.state.sim_tick += 1;
+        engine.update_all_player_beliefs();
+        let s1 = engine.extract_affordances(1, 0, 1);
+        let v_with_center_mate = s1
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::HoldSpace)
+            .expect("HoldSpace with y=+0.20")
+            .expected_value;
+        engine.state.players[usize::from(h[0])].y_m = -0.20;
+        engine.state.sim_tick += 1;
+        engine.update_all_player_beliefs();
+        let s2 = engine.extract_affordances(1, 0, 1);
+        let v_with_neg_center_mate = s2
+            .as_slice()
+            .iter()
+            .find(|a| a.kind == IntentKind::HoldSpace)
+            .expect("HoldSpace with y=-0.20")
+            .expected_value;
+        assert!(
+            (v_with_center_mate - v_with_neg_center_mate).abs() < 0.05,
+            "corner EPV must not suffer false same-half penalty from center-axis teammate (y=+0.20 vs -0.20): {v_with_center_mate:.4} vs {v_with_neg_center_mate:.4}"
+        );
+    }
+}

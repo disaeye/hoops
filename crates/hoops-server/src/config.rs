@@ -24,12 +24,12 @@ pub const LIVE_SYSTEM_CMD_RESERVE_BYTES: usize = 20 * 1024;
 pub const LIVE_EVENT_LOG_BUF_BYTES: usize = 320 * 1024;
 pub const LIVE_EVENT_LOG_MAX_COUNT: usize = 8_192;
 
-pub const WS_QUEUE_MAX_MSGS: usize = 80;
-pub const WS_QUEUE_MAX_BYTES: usize = 256 * 1024;
-pub const WS_HWM_MSGS: usize = 15;
-pub const WS_HWM_BYTES: usize = 128 * 1024;
-pub const WS_LWM_MSGS: usize = 4;
-pub const WS_LWM_BYTES: usize = 32 * 1024;
+pub const WS_QUEUE_MAX_MSGS: usize = 4_096;
+pub const WS_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const WS_HWM_MSGS: usize = 1_024;
+pub const WS_HWM_BYTES: usize = 1024 * 1024;
+pub const WS_LWM_MSGS: usize = 256;
+pub const WS_LWM_BYTES: usize = 256 * 1024;
 pub const WS_STALL_TIMEOUT_MS: u64 = 5_000;
 pub const CLOSE_FRAME_WRITE_TIMEOUT_MS: u64 = 500;
 
@@ -42,6 +42,14 @@ pub const PHASE_A_MAX_WALL_MS: u64 = 15_000;
 pub const PHASE_B_MAX_WALL_MS: u64 = 10_000;
 
 pub const DEFAULT_DEV_JWT_SECRET: &str = "hoops-dev-hs256-secret";
+
+/// Disk retention defaults for published match archives (prevents unbounded
+/// volume growth across Railway redeploys).
+pub const DEFAULT_MAX_RETAINED_ARCHIVES: usize = 30;
+pub const DEFAULT_ARCHIVE_MAX_AGE_HOURS: u64 = 72;
+pub const DEFAULT_ARCHIVE_MAX_TOTAL_MB: u64 = 256;
+pub const ARCHIVE_PRUNE_INTERVAL_SECS: u64 = 15 * 60;
+pub const ARCHIVE_ORPHAN_GRACE_SECS: u64 = 60 * 60;
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -76,6 +84,18 @@ pub struct ServerConfig {
     /// On Unix, enable SIGHUP to validate and reload configs for future matches (loopback only)
     #[arg(long, default_value_t = false)]
     pub dev_reload: bool,
+
+    /// Maximum number of finished/aborted match archives kept on disk (0 disables count cap)
+    #[arg(long, default_value_t = DEFAULT_MAX_RETAINED_ARCHIVES)]
+    pub max_retained_archives: usize,
+
+    /// Maximum age in hours for finished/aborted match archives on disk (0 disables age cap)
+    #[arg(long, default_value_t = DEFAULT_ARCHIVE_MAX_AGE_HOURS)]
+    pub archive_max_age_hours: u64,
+
+    /// Maximum total disk size in MiB across archived matches (0 disables size cap)
+    #[arg(long, default_value_t = DEFAULT_ARCHIVE_MAX_TOTAL_MB)]
+    pub archive_max_total_mb: u64,
 }
 
 impl Default for ServerConfig {
@@ -88,6 +108,9 @@ impl Default for ServerConfig {
             jwt_secret: DEFAULT_DEV_JWT_SECRET.to_owned(),
             allow_demo_auth: false,
             dev_reload: false,
+            max_retained_archives: DEFAULT_MAX_RETAINED_ARCHIVES,
+            archive_max_age_hours: DEFAULT_ARCHIVE_MAX_AGE_HOURS,
+            archive_max_total_mb: DEFAULT_ARCHIVE_MAX_TOTAL_MB,
         }
     }
 }
@@ -104,5 +127,25 @@ impl ServerConfig {
 
     pub fn demo_auth_enabled(&self) -> bool {
         self.is_loopback_bind() || self.allow_demo_auth
+    }
+
+    /// Apply Railway/container environment variable overrides for archive retention
+    /// without requiring extra CLI flags in Dockerfile CMD.
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("HOOPS_MAX_RETAINED_ARCHIVES") {
+            if let Ok(parsed) = v.trim().parse::<usize>() {
+                self.max_retained_archives = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("HOOPS_ARCHIVE_MAX_AGE_HOURS") {
+            if let Ok(parsed) = v.trim().parse::<u64>() {
+                self.archive_max_age_hours = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("HOOPS_ARCHIVE_MAX_TOTAL_MB") {
+            if let Ok(parsed) = v.trim().parse::<u64>() {
+                self.archive_max_total_mb = parsed;
+            }
+        }
     }
 }

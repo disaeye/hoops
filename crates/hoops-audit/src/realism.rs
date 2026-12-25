@@ -140,11 +140,23 @@ pub fn evaluate_realism_batch(
     base_seed: u64,
     max_ticks: usize,
 ) -> RealismMetricsReport {
-    let per_game: Vec<GameSample> = (0..games)
-        .into_par_iter()
+    let specs: Vec<MatchInitSpecV2> = (0..games)
         .map(|i| {
             let mut spec = spec_template.clone();
             spec.seed = base_seed.wrapping_add(i as u64);
+            spec.state_hash_mode = hoops_core::StateHashMode::Disabled;
+            spec
+        })
+        .collect();
+    evaluate_realism_specs(&specs, max_ticks)
+}
+
+pub fn evaluate_realism_specs(specs: &[MatchInitSpecV2], max_ticks: usize) -> RealismMetricsReport {
+    let games = specs.len();
+    let per_game: Vec<GameSample> = specs
+        .par_iter()
+        .map(|spec_in| {
+            let mut spec = spec_in.clone();
             spec.state_hash_mode = hoops_core::StateHashMode::Disabled;
             let mut sink = VecSimSink::default();
             let mut eng = SimulationEngine::new(&spec, &mut sink).unwrap();

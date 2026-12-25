@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use hoops_config::ConfigBundle;
-use hoops_core::decision::MatchPolicies;
+use hoops_core::execution_hooks::MatchPolicies;
 use hoops_core::journal::PossessionJournal;
 use hoops_core::slice::{
     run_period_transition, run_slice, ReplayBoundary, ReplaySegment, SliceBoundary, SliceRunInput,
@@ -17,10 +17,27 @@ use hoops_output::slice_archive::{
 };
 
 #[test]
+fn old_slice_initialization_schema_is_rejected() {
+    for bytes in [
+        include_bytes!("fixtures/slice/nba.hslice").as_slice(),
+        include_bytes!("fixtures/slice/fiba.hslice").as_slice(),
+    ] {
+        assert!(matches!(
+            SliceArchive::from_bytes(bytes),
+            Err(hoops_output::slice_archive::SliceArchiveError::Decode(
+                hoops_core::DecodeError::UnsupportedVersion { version: 2 }
+            ))
+        ));
+    }
+}
+
+// Generated with slice-export --possession 1 --forfeit-at 550, using NBA/42
+// and FIBA/7. The old fixtures above remain frozen as rejection probes.
+#[test]
 fn frozen_slice_archives_decode_and_validate_metadata() {
     let fixtures: &[(&[u8], u64)] = &[
-        (include_bytes!("fixtures/slice/nba.hslice"), 42),
-        (include_bytes!("fixtures/slice/fiba.hslice"), 7),
+        (include_bytes!("fixtures/slice/nba-v3.hslice"), 42),
+        (include_bytes!("fixtures/slice/fiba-v3.hslice"), 7),
     ];
     for &(bytes, seed) in fixtures {
         let archive = SliceArchive::from_bytes(bytes).expect("valid frozen slice format");
@@ -233,11 +250,11 @@ fn current_engine_slices_replay_and_chain_identically() {
 #[test]
 #[ignore = "read-only diagnostic; prints the first field that disagrees"]
 fn diag_frozen_fixture_field_mismatch() {
-    let fixtures: &[(&[u8], u64, u32, u32)] = &[
-        (include_bytes!("fixtures/slice/nba.hslice"), 42, 16, 64),
-        (include_bytes!("fixtures/slice/fiba.hslice"), 7, 16, 209),
+    let fixtures: &[(&[u8], u64)] = &[
+        (include_bytes!("fixtures/slice/nba-v3.hslice"), 42),
+        (include_bytes!("fixtures/slice/fiba-v3.hslice"), 7),
     ];
-    for &(bytes, seed, first, last) in fixtures {
+    for &(bytes, seed) in fixtures {
         let archive = SliceArchive::from_bytes(bytes).expect("valid frozen slice");
         let expected = &archive.slices[0];
         let run = match run_slice(SliceRunInput {
@@ -254,7 +271,7 @@ fn diag_frozen_fixture_field_mismatch() {
             }
         };
         eprintln!(
-            "{seed}: ticks run=({},{}) pre-split gate expected=({first},{last})",
+            "{seed}: ticks run=({},{})",
             run.start_tick, run.last_completed_tick
         );
         eprintln!(
@@ -304,8 +321,8 @@ fn diag_frozen_fixture_field_mismatch() {
 #[ignore = "read-only diagnostic; prints the first differing state fields"]
 fn diag_frozen_fixture_end_state_diff() {
     let fixtures: &[(&[u8], u64)] = &[
-        (include_bytes!("fixtures/slice/nba.hslice"), 42),
-        (include_bytes!("fixtures/slice/fiba.hslice"), 7),
+        (include_bytes!("fixtures/slice/nba-v3.hslice"), 42),
+        (include_bytes!("fixtures/slice/fiba-v3.hslice"), 7),
     ];
     for &(bytes, seed) in fixtures {
         let archive = SliceArchive::from_bytes(bytes).expect("valid frozen slice");

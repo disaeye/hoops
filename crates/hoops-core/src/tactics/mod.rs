@@ -1,10 +1,38 @@
 use crate::model::SUB_DS_UNITS;
 use crate::physics::CourtGeometry;
 use crate::resolve::{
-    compute_pass_intercept_prob, compute_shot_probabilities, shot_form_at, weak_hand_finish,
-    ShotEvalInputs, ShotOutcomeProbs,
+    compute_pass_intercept_prob, compute_shot_probabilities, shot_form_in_context,
+    weak_hand_finish, ShotEvalInputs, ShotOutcomeProbs,
 };
 use crate::{commands::*, config_ir::*, enums::*, state::*, tunables::*};
+
+pub mod duel_1v1;
+pub use duel_1v1::{
+    drive_corridor_endpoint, evaluate_drive_arrival_advantage, evaluate_pump_fake_duel,
+    evaluate_shot_window_at_release, DriveArrivalAdvantage, DuelPlayerKinematics,
+    PumpFakeDuelAssessment, ShotWindowAssessment,
+};
+
+pub mod pnr_2v2;
+pub use pnr_2v2::{
+    choose_screen_rub_sign, compute_ball_screen_geometry, compute_screener_release_target,
+    evaluate_pnr_2v2_read, observe_pnr_coverage_public, ObservedPnrCoverage, Pnr2v2Read,
+    PnrScreenGeometry, PublicPnrPlayer, ScreenerReleaseKind,
+};
+
+pub mod advantage_3v3;
+pub use advantage_3v3::{
+    compute_offball_sightline_relocation, evaluate_advantage_3v3_read, Advantage3v3Read,
+    Public3v3Player, TeammateAdvantageRead,
+};
+
+pub mod team_identity_5v5;
+pub use team_identity_5v5::{
+    compute_closer_score, evaluate_clutch_hierarchy, evaluate_defensive_identity_modulation,
+    evaluate_offensive_identity, is_high_post_hub_player, is_interior_post_player,
+    ClutchHierarchyRead, DefensiveIdentityModulation, OffBallIdentityModulation,
+    OffensiveIdentityModulation, TeamIdentityProfile,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -434,104 +462,6 @@ pub fn eval_slot_metric(player: &CompiledPlayerSnapshot, key: u16) -> f64 {
         68 => player.tendencies.crash_orb * 100.0,
         69 => player.tendencies.gamble_steal * 100.0,
         _ => 0.0,
-    }
-}
-
-/// 将身体指标缩放到 `0..=100`，用于和球员能力加权求和。
-pub fn eval_role_weight_metric(player: &CompiledPlayerSnapshot, key: u16) -> f64 {
-    let (min, max) = match key {
-        0 => (180.0, 218.0),
-        1 => (175.0, 235.0),
-        2 => (235.0, 290.0),
-        3 => (78.0, 128.0),
-        4 => (18.0, 42.0),
-        5 => (0.0, 1.0),
-        6 => (0.0, 4.0),
-        _ => return eval_slot_metric(player, key),
-    };
-    100.0 * ((eval_slot_metric(player, key) - min) / (max - min)).clamp(0.0, 1.0)
-}
-
-/// Deterministic K! bijective slot assignment for K in 2..=5 active offensive players (§5.2).
-/// Returns `[roster_slot_or_0xFF; 5]` indexed by playbook role index `0..5`.
-pub fn assign_playbook_roles(
-    playbook: &CompiledPlaybook,
-    active_players: &[(u8, &CompiledPlayerSnapshot)], // (team_slot 0..5, snap)
-) -> [u8; 5] {
-    let scores = playbook_role_scores(playbook, active_players);
-    assign_playbook_roles_from_scores(playbook, active_players, &scores)
-}
-
-/// Compute the exact input to the role permutation search without allocating.
-pub(crate) fn playbook_role_scores(
-    playbook: &CompiledPlaybook,
-    active_players: &[(u8, &CompiledPlayerSnapshot)],
-) -> [[f64; 5]; 5] {
-    let k = active_players.len().min(5);
-    // Priority-ordered roles: first K roles in `playbook.role_priority`
-    let mut scores = [[0.0_f64; 5]; 5]; // scores[role_slot][player_idx]
-    for (r_pos, row) in scores.iter_mut().take(k).enumerate() {
-        let role_id = playbook.role_priority[r_pos] as usize;
-        let weights = &playbook.slot_weights[role_id.min(4)];
-        for (p_idx, &(_, snap)) in active_players.iter().take(k).enumerate() {
-            let mut s = 0.0;
-            for &(m_key, w) in weights {
-                s += w * eval_role_weight_metric(snap, m_key);
-            }
-            row[p_idx] = s;
-        }
-    }
-    scores
-}
-
-/// Resolve a binding from scores produced by `playbook_role_scores`.
-pub(crate) fn assign_playbook_roles_from_scores(
-    playbook: &CompiledPlaybook,
-    active_players: &[(u8, &CompiledPlayerSnapshot)],
-    scores: &[[f64; 5]; 5],
-) -> [u8; 5] {
-    let k = active_players.len().min(5);
-    if k == 0 {
-        return [ROSTER_IDX_NONE; 5];
-    }
-    let mut perm: [usize; 5] = [0, 1, 2, 3, 4];
-    let mut best_perm = perm;
-    let mut best_score = f64::NEG_INFINITY;
-
-    permute_eval(k, 0, &mut perm, scores, &mut best_score, &mut best_perm);
-
-    let mut binding = [ROSTER_IDX_NONE; 5];
-    for r_pos in 0..k {
-        let role_id = (playbook.role_priority[r_pos] as usize).min(4);
-        let p_slot = active_players[best_perm[r_pos]].0;
-        binding[role_id] = p_slot;
-    }
-    binding
-}
-
-fn permute_eval(
-    k: usize,
-    pos: usize,
-    perm: &mut [usize; 5],
-    scores: &[[f64; 5]; 5],
-    best_score: &mut f64,
-    best_perm: &mut [usize; 5],
-) {
-    if pos == k {
-        let mut tot = 0.0;
-        for r in 0..k {
-            tot += scores[r][perm[r]];
-        }
-        if tot > *best_score {
-            *best_score = tot;
-            *best_perm = *perm;
-        }
-        return;
-    }
-    for i in pos..k {
-        perm.swap(pos, i);
-        permute_eval(k, pos + 1, perm, scores, best_score, best_perm);
-        perm.swap(pos, i);
     }
 }
 
@@ -1408,6 +1338,7 @@ pub struct EpvEvaluator<'a> {
     pub badges: &'a [BadgeDef],
     pub shot_clock_ds: Option<u16>,
     pub attack_dir: f64,
+    pub shot_kinematics: Option<&'a crate::ShotKinematicsConfigV1>,
 }
 
 /// Per-candidate shot evaluation context for [`EpvEvaluator::epv_shoot_at`].
@@ -1429,70 +1360,114 @@ impl<'a> EpvEvaluator<'a> {
         (n_ft as f64) * p_ft + (1.0 - p_ft) * p_orb_ft * self.tunables.decision.epv_putback
     }
 
-    pub fn epv_shoot_at(&self, shooter: &CompiledPlayerSnapshot, ctx: EpvShotContext) -> f64 {
-        let EpvShotContext {
-            x_m,
-            y_m,
-            c_geom,
-            def_interior,
-            def_block,
-            fatigue_pen,
-            rhythm,
-            p_orb,
-            p_orb_ft,
-        } = ctx;
-        let zone = self.geom.shot_zone(x_m, y_m, self.attack_dir);
-        let is_three = self.geom.is_three_pointer(x_m, y_m, self.attack_dir);
-        let dist = self.geom.dist_to_rim(x_m, y_m, self.attack_dir);
+    /// Build [`ShotEvalInputs`] for the current ball handler's immediate shot decision.
+    /// Aligns decision-side `is_catch_and_shoot`, `form`, `assist_quality`, and `clutch`
+    /// with resolution-side `release_field_goal` semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_current_handler_shot_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        ctx: EpvShotContext,
+        is_catch_and_shoot: bool,
+        form_override: Option<crate::resolve::ShotForm>,
+        assist_quality: f64,
+        clutch: bool,
+        imbalance_logit_pen: f64,
+    ) -> ShotEvalInputs {
+        let zone = self.geom.shot_zone(ctx.x_m, ctx.y_m, self.attack_dir);
+        let is_three = self
+            .geom
+            .is_three_pointer(ctx.x_m, ctx.y_m, self.attack_dir);
+        let dist = self.geom.dist_to_rim(ctx.x_m, ctx.y_m, self.attack_dir);
+        let form = form_override.unwrap_or_else(|| {
+            shot_form_in_context(shooter, dist, ctx.y_m, is_catch_and_shoot, false)
+        });
+        ShotEvalInputs {
+            form,
+            weak_hand_finish: weak_hand_finish(
+                shooter.physical.dominant_hand,
+                ctx.y_m,
+                self.attack_dir,
+            ),
+            clutch,
+            assist_quality,
+            zone,
+            is_three,
+            dist_to_rim_m: dist,
+            is_catch_and_shoot,
+            c_geom: ctx.c_geom,
+            backboard_angle_factor: if self.shot_kinematics.is_some()
+                && form == crate::resolve::ShotForm::Dunk
+            {
+                0.0
+            } else {
+                self.geom
+                    .backboard_angle_factor(ctx.x_m, ctx.y_m, self.attack_dir, is_three)
+            },
+            fatigue_penalty: ctx.fatigue_pen,
+            rhythm_score: ctx.rhythm,
+            release_foul: false,
+            allow_release_block: true,
+            imbalance_logit_pen,
+        }
+    }
+
+    /// Build [`ShotEvalInputs`] for a projected off-the-dribble drive finish (`is_catch_and_shoot: false`).
+    pub fn build_drive_finish_shot_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        ctx: EpvShotContext,
+    ) -> ShotEvalInputs {
+        self.build_current_handler_shot_inputs(shooter, ctx, false, None, 0.0, false, 0.0)
+    }
+
+    /// Build [`ShotEvalInputs`] for a projected catch-and-shoot attempt after a pass (`is_catch_and_shoot: true`).
+    pub fn build_projected_catch_shot_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        ctx: EpvShotContext,
+    ) -> ShotEvalInputs {
+        self.build_current_handler_shot_inputs(shooter, ctx, true, None, 0.0, false, 0.0)
+    }
+
+    pub fn epv_shoot_with_inputs(
+        &self,
+        shooter: &CompiledPlayerSnapshot,
+        inputs: ShotEvalInputs,
+        ctx: EpvShotContext,
+    ) -> f64 {
+        let is_three = inputs.is_three;
         let probs = compute_shot_probabilities(
             shooter,
             self.tunables,
             self.badges,
-            ShotEvalInputs {
-                form: shot_form_at(shooter, dist),
-                weak_hand_finish: weak_hand_finish(
-                    shooter.physical.dominant_hand,
-                    y_m,
-                    self.attack_dir,
-                ),
-                clutch: false,
-                assist_quality: 0.0,
-                zone,
-                is_three,
-                dist_to_rim_m: dist,
-                is_catch_and_shoot: true,
-                c_geom,
-                backboard_angle_factor: self.geom.backboard_angle_factor(
-                    x_m,
-                    y_m,
-                    self.attack_dir,
-                    is_three,
-                ),
-                fatigue_penalty: fatigue_pen,
-                rhythm_score: rhythm,
-                release_foul: false,
-            },
-            def_interior,
-            def_block,
+            inputs,
+            ctx.def_interior,
+            ctx.def_block,
         );
         let v_pts = if is_three { 3.0 } else { 2.0 };
         let p_ft = (0.50 + 0.42 * (shooter.attributes[AttrIdx::FreeThrow] as f64 / 99.0))
             .clamp(0.45, 0.95);
-        let e_ft_1 = self.epv_ft(p_ft, p_orb_ft, 1);
-        let e_ft_v = self.epv_ft(p_ft, p_orb_ft, if is_three { 3 } else { 2 });
+        let e_ft_1 = self.epv_ft(p_ft, ctx.p_orb_ft, 1);
+        let e_ft_v = self.epv_ft(p_ft, ctx.p_orb_ft, if is_three { 3 } else { 2 });
 
         let base_epv = probs.p_clean_make * v_pts
             + probs.p_and1 * (v_pts + e_ft_1)
             + probs.p_foul_miss * e_ft_v
-            + probs.p_clean_miss * p_orb * self.tunables.decision.epv_putback
+            + probs.p_clean_miss * ctx.p_orb * self.tunables.decision.epv_putback
             - probs.p_blk_tov * self.tunables.decision.epv_opp_transition;
 
         // Suppress unrealistic backcourt heaves unless end-of-clock desperation (<= 2.5s)
-        if (x_m * self.attack_dir) < -0.5 && self.shot_clock_ds.is_none_or(|sc| sc > 25) {
+        if (ctx.x_m * self.attack_dir) < -0.5 && self.shot_clock_ds.is_none_or(|sc| sc > 25) {
             base_epv * 0.12
         } else {
             base_epv
         }
+    }
+
+    pub fn epv_shoot_at(&self, shooter: &CompiledPlayerSnapshot, ctx: EpvShotContext) -> f64 {
+        let inputs = self.build_projected_catch_shot_inputs(shooter, ctx);
+        self.epv_shoot_with_inputs(shooter, inputs, ctx)
     }
 
     pub fn epv_drive_with_cached_best_pass(
@@ -1531,20 +1506,24 @@ impl<'a> EpvEvaluator<'a> {
         let p_survive = (1.0 - p_steal_drive) * (1.0 - p_charge_cond);
 
         let c_end = def_c_geom_fn(end_x, end_y);
-        let shoot_val = self.epv_shoot_at(
-            h_snap,
-            EpvShotContext {
-                x_m: end_x,
-                y_m: end_y,
-                c_geom: c_end,
-                def_interior: 72.0,
-                def_block: 68.0,
-                fatigue_pen: 0.0,
-                rhythm: 0.0,
-                p_orb: 0.25,
-                p_orb_ft: 0.14,
-            },
-        ) * dist_factor;
+        let drive_shot_ctx = EpvShotContext {
+            x_m: end_x,
+            y_m: end_y,
+            c_geom: c_end,
+            def_interior: 72.0,
+            def_block: 68.0,
+            fatigue_pen: 0.0,
+            rhythm: 0.0,
+            p_orb: 0.25,
+            p_orb_ft: 0.14,
+        };
+        let drive_inputs = if self.shot_kinematics.is_some() {
+            self.build_drive_finish_shot_inputs(h_snap, drive_shot_ctx)
+        } else {
+            self.build_projected_catch_shot_inputs(h_snap, drive_shot_ctx)
+        };
+        let shoot_val =
+            self.epv_shoot_with_inputs(h_snap, drive_inputs, drive_shot_ctx) * dist_factor;
 
         if d == 0 {
             return p_survive * shoot_val
@@ -1611,20 +1590,19 @@ impl<'a> EpvEvaluator<'a> {
             compute_pass_intercept_prob(p_snap, t_snap, def_dist_est, reach_eff, self.tunables);
         let d_rem = d - 1;
         let c_t = def_c_geom_fn(tx, ty);
-        let shoot_t = self.epv_shoot_at(
-            t_snap,
-            EpvShotContext {
-                x_m: tx,
-                y_m: ty,
-                c_geom: c_t,
-                def_interior: 70.0,
-                def_block: 65.0,
-                fatigue_pen: 0.0,
-                rhythm: 0.0,
-                p_orb: 0.24,
-                p_orb_ft: 0.14,
-            },
-        );
+        let catch_ctx = EpvShotContext {
+            x_m: tx,
+            y_m: ty,
+            c_geom: c_t,
+            def_interior: 70.0,
+            def_block: 65.0,
+            fatigue_pen: 0.0,
+            rhythm: 0.0,
+            p_orb: 0.24,
+            p_orb_ft: 0.14,
+        };
+        let catch_inputs = self.build_projected_catch_shot_inputs(t_snap, catch_ctx);
+        let shoot_t = self.epv_shoot_with_inputs(t_snap, catch_inputs, catch_ctx);
         let mut best_drive_t = f64::NEG_INFINITY;
         for corr in 0..4 {
             let dv = self.epv_drive(target_idx, corr, d_rem, off_team, def_c_geom_fn);
@@ -1645,20 +1623,19 @@ impl<'a> EpvEvaluator<'a> {
                     }
                     let &(_, k_snap, kx, ky) = &off_team[k];
                     let c_k = (def_c_geom_fn(kx, ky) * 0.8).clamp(0.0, 1.0);
-                    let shoot_k = self.epv_shoot_at(
-                        k_snap,
-                        EpvShotContext {
-                            x_m: kx,
-                            y_m: ky,
-                            c_geom: c_k,
-                            def_interior: 68.0,
-                            def_block: 62.0,
-                            fatigue_pen: 0.0,
-                            rhythm: 0.0,
-                            p_orb: 0.24,
-                            p_orb_ft: 0.14,
-                        },
-                    );
+                    let extra_ctx = EpvShotContext {
+                        x_m: kx,
+                        y_m: ky,
+                        c_geom: c_k,
+                        def_interior: 68.0,
+                        def_block: 62.0,
+                        fatigue_pen: 0.0,
+                        rhythm: 0.0,
+                        p_orb: 0.24,
+                        p_orb_ft: 0.14,
+                    };
+                    let extra_inputs = self.build_projected_catch_shot_inputs(k_snap, extra_ctx);
+                    let shoot_k = self.epv_shoot_with_inputs(k_snap, extra_inputs, extra_ctx);
                     let drive_k = self.epv_drive(k, 0, 0, off_team, def_c_geom_fn);
                     let extra = self.tunables.decision.epv_gamma_extra
                         * ((1.0 - p_int * 0.5) * (1.0 - p_bob * 0.5) * shoot_k.max(drive_k)
@@ -2303,4 +2280,80 @@ mod help_triangle_tests {
         .1;
         assert_eq!(full_help, hi);
     }
+}
+
+/// Phase J: Quantified speed/perimeter and size/post mismatch advantage between an
+/// offensive player and their primary defender.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MismatchAdvantage {
+    /// Speed & ball-handle blow-by edge on the perimeter (`0.0..=0.28`).
+    pub perimeter_drive_edge: f64,
+    /// Height & strength seal edge near the paint (`0.0..=0.28`).
+    pub post_seal_edge: f64,
+}
+
+/// Evaluates offensive-vs-defensive attribute/physical mismatch edge deterministically.
+#[inline]
+pub fn assess_mismatch_advantage(
+    off_snap: &CompiledPlayerSnapshot,
+    def_snap: &CompiledPlayerSnapshot,
+    dist_rim_m: f64,
+) -> MismatchAdvantage {
+    let perimeter_drive_edge = if dist_rim_m > 3.2 {
+        let speed_gap = f64::from(off_snap.attributes[AttrIdx::TopSpeed])
+            - f64::from(def_snap.attributes[AttrIdx::TopSpeed]);
+        let perim_gap = f64::from(off_snap.attributes[AttrIdx::BallHandle])
+            - f64::from(def_snap.attributes[AttrIdx::PerimeterDefense]);
+        (((speed_gap - 8.0).max(0.0) / 30.0) * 0.16 + ((perim_gap - 10.0).max(0.0) / 35.0) * 0.14)
+            .clamp(0.0, 0.28)
+    } else {
+        0.0
+    };
+    let post_seal_edge = if dist_rim_m <= 4.8 {
+        let height_gap_cm = off_snap.physical.height_cm - def_snap.physical.height_cm;
+        let strength_gap = f64::from(off_snap.attributes[AttrIdx::Strength])
+            - f64::from(def_snap.attributes[AttrIdx::InteriorDefense]);
+        (((height_gap_cm - 7.0).max(0.0) / 20.0) * 0.16
+            + ((strength_gap - 8.0).max(0.0) / 30.0) * 0.14)
+            .clamp(0.0, 0.28)
+    } else {
+        0.0
+    };
+    MismatchAdvantage {
+        perimeter_drive_edge,
+        post_seal_edge,
+    }
+}
+
+/// Phase K: Evaluates finite-sight advantage-transfer ("one-more" / drive-and-kick)
+/// pass value when help defense collapses, gated by the handler's facing cone and `PassVision`.
+#[inline]
+pub fn assess_advantage_transfer_pass(
+    handler_pos_xy: (f64, f64),
+    handler_facing_rad: f64,
+    handler_pass_vision: u8,
+    target_pos_xy: (f64, f64),
+    target_c_geom: f64,
+    target_is_three: bool,
+    help_collapsed: bool,
+) -> f64 {
+    if !help_collapsed || target_c_geom >= 0.22 {
+        return 0.0;
+    }
+    let dx = target_pos_xy.0 - handler_pos_xy.0;
+    let dy = target_pos_xy.1 - handler_pos_xy.1;
+    if libm::hypot(dx, dy) < 1.0e-6 {
+        return 0.0;
+    }
+    let angle_to_target = libm::atan2(dy, dx);
+    let sight_err = crate::physics::wrap_angle_pi(angle_to_target - handler_facing_rad).abs();
+    let vision_norm = (f64::from(handler_pass_vision) / 99.0).clamp(0.0, 1.0);
+    let half_cone = 1.45 + 0.75 * vision_norm;
+    let visibility = if sight_err <= half_cone {
+        1.0
+    } else {
+        (1.0 - (sight_err - half_cone) / 0.85).clamp(0.15, 1.0)
+    };
+    let base = if target_is_three { 0.12 } else { 0.08 };
+    base * (0.55 + 0.45 * vision_norm) * visibility
 }

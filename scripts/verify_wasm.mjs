@@ -1,22 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { parseArgs } from 'node:util';
-import { assertStepStatus, HTR_HEADER_BYTES, HTR_RECORD_BYTES, validateNativeTrace } from './wasm_trace.mjs';
-import { createSystemCommandDriver, lastHashes } from './wasm_step.mjs';
+import { assertStepStatus, HTR_HEADER_BYTES, HTR_RECORD_BYTES, validateCommandJournal, validateNativeTrace } from './wasm_trace.mjs';
+import { createReplayCommandDriver, lastHashes } from './wasm_step.mjs';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
 const { values, positionals } = parseArgs({
-  options: { wasm: { type: 'string' }, 'require-finished': { type: 'boolean' } },
+  options: { commands: { type: 'string' }, wasm: { type: 'string' }, 'require-finished': { type: 'boolean' } },
   allowPositionals: true,
 });
-assert(positionals.length <= 2, 'usage: verify_wasm.mjs [spec.bin] [native.htr] [--wasm path] [--require-finished]');
+assert(positionals.length <= 2 && values.commands, 'usage: verify_wasm.mjs [spec.bin] [native.htr] --commands journal.json [--wasm path] [--require-finished]');
 const WASM_PATH = values.wasm ?? path.join(ROOT, 'target/wasm32-unknown-unknown/release/hoops_core.wasm');
 const SPEC_PATH = positionals[0] ?? path.join(ROOT, 'target/verify/hoops_wasm_spec.bin');
 const HTR_PATH = positionals[1] ?? path.join(ROOT, 'target/verify/hoops_native.htr');
 const specBytes = fs.readFileSync(SPEC_PATH);
 const htrBytes = fs.readFileSync(HTR_PATH);
 const tickCount = validateNativeTrace(htrBytes, specBytes);
+const journal = validateCommandJournal(JSON.parse(fs.readFileSync(values.commands, 'utf8')), htrBytes, tickCount);
 assert(!values['require-finished'] || tickCount > 1, 'a full-match trace must advance beyond tick 0');
 
 const EXPECTED_EXPORTS = [
@@ -106,7 +109,7 @@ const handle = ex.hoops_engine_from_manifest(specPtr, specBytes.length);
 ex.hoops_wasm_dealloc(specPtr, specBytes.length);
 assert.notEqual(handle, 0, 'hoops_engine_from_manifest failed');
 
-const driver = createSystemCommandDriver(ex, mem, handle);
+const driver = createReplayCommandDriver(ex, mem, handle, journal);
 
 const pagesAfterInit = mem.buffer.byteLength / 65536;
 assert.ok(pagesAfterInit <= 64, `Pages after init ${pagesAfterInit} > 64`);
@@ -127,7 +130,7 @@ const checkHashes = (t) => {
 
 checkHashes(0);
 for (let t = 1; t < tickCount; t++) {
-  const st = driver.step();
+  const st = driver.step(t);
   assertStepStatus(st, t, tickCount - 1, values['require-finished']);
   checkHashes(t);
 }

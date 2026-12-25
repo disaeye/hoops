@@ -505,9 +505,10 @@ fn resolve_play_id(init_spec: &MatchInitSpecV2, idx: u16) -> Option<String> {
         return None;
     }
     init_spec
-        .playbooks
-        .get(idx as usize)
-        .map(|p| p.play_id.as_str().to_owned())
+        .tactical_catalog
+        .as_ref()?
+        .action(idx)
+        .map(|action| action.name.as_str().to_owned())
 }
 
 fn resolve_gameplan_id(init_spec: &MatchInitSpecV2, idx: u16) -> Option<String> {
@@ -694,33 +695,10 @@ impl<'a> AnalyticsProjector<'a> {
             off_live_frames: [0u32; 2],
             def_3s_count: [0u16; 2],
             poss_open: None,
-            active_play_id: [
-                init_spec
-                    .home_team
-                    .tactics
-                    .play_weights
-                    .first()
-                    .map(|(id, _)| id.clone()),
-                init_spec
-                    .away_team
-                    .tactics
-                    .play_weights
-                    .first()
-                    .map(|(id, _)| id.clone()),
-            ],
+            active_play_id: [None, None],
             active_def_id: [
-                init_spec
-                    .home_team
-                    .tactics
-                    .defensive_gameplan_id
-                    .as_str()
-                    .to_owned(),
-                init_spec
-                    .away_team
-                    .tactics
-                    .defensive_gameplan_id
-                    .as_str()
-                    .to_owned(),
+                init_spec.team_defense_gameplan_id(0).as_str().to_owned(),
+                init_spec.team_defense_gameplan_id(1).as_str().to_owned(),
             ],
             open_poss_play: None,
             open_poss_def: None,

@@ -106,6 +106,39 @@ impl TeamDefensePlan {
         &mut self.matchups
     }
 
+    /// 尝试执行防守换防对位交换：若教练锁定了对位且任一参与防守人为锁定防守人，则拒绝交换。
+    pub(crate) fn try_switch_matchup(
+        &mut self,
+        pos_idx: usize,
+        target_off_pos: usize,
+        switched_def_mask: u8,
+        def_lineup: [u8; 5],
+        off_lineup: [u8; 5],
+    ) -> Option<(usize, usize)> {
+        let [lock_def, lock_off] = self.manual_matchup_lock;
+        let lock_active = lock_def != ROSTER_IDX_NONE
+            && lock_off != ROSTER_IDX_NONE
+            && def_lineup.contains(&lock_def)
+            && off_lineup.contains(&lock_off);
+        if lock_active && def_lineup[pos_idx] == lock_def {
+            return None;
+        }
+        if usize::from(self.matchups[pos_idx]) == target_off_pos {
+            return None;
+        }
+        let other_def = self
+            .matchups
+            .iter()
+            .position(|&m| usize::from(m) == target_off_pos)?;
+        if (switched_def_mask & (1u8 << other_def)) != 0
+            || (lock_active && def_lineup[other_def] == lock_def)
+        {
+            return None;
+        }
+        self.matchups.swap(pos_idx, other_def);
+        Some((other_def, usize::from(self.matchups[other_def])))
+    }
+
     pub(crate) fn set_matchups(&mut self, matchups: [u8; 5]) {
         self.matchups = matchups;
     }

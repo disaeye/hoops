@@ -8,12 +8,121 @@
 //! commitments. Whether it also enters the per-tick `StateHash` is a separate
 //! wire-revision decision: hashing it would change the identity of every
 //! frozen replay, so it is deliberately not hashed here.
-use crate::decision::SetPieceRoles;
+use crate::execution_hooks::SetPieceRoles;
 use crate::intent::MoveCommitment;
 use crate::model::FollowPlayTarget;
 use crate::perception::{AssignedRole, CoachInstruction, PlayerMemory};
 use crate::screen_intent::ScreenProgress;
 use crate::CommandSide;
+use serde::{Deserialize, Serialize};
+
+/// General offensive play lifecycle status driven by objective basketball state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayStatus {
+    #[default]
+    Forming,
+    Executing,
+    AdvantageCreated,
+    Completed,
+    Broken,
+    Expired,
+}
+
+impl PlayStatus {
+    #[inline]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Broken | Self::Expired)
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forming => "forming",
+            Self::Executing => "executing",
+            Self::AdvantageCreated => "advantage_created",
+            Self::Completed => "completed",
+            Self::Broken => "broken",
+            Self::Expired => "expired",
+        }
+    }
+
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Forming => 0,
+            Self::Executing => 1,
+            Self::AdvantageCreated => 2,
+            Self::Completed => 3,
+            Self::Broken => 4,
+            Self::Expired => 5,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Forming),
+            1 => Some(Self::Executing),
+            2 => Some(Self::AdvantageCreated),
+            3 => Some(Self::Completed),
+            4 => Some(Self::Broken),
+            5 => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// Pre-catch perception snapshot gathered by the targeted receiver while a pass is in flight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreCatchScan {
+    pub possession_id: u32,
+    pub receiver_roster: u8,
+    pub scan_tick: u32,
+    /// Quantized nearest defender distance in centimeters (`u16::MAX` = none).
+    pub nearest_def_cm: u16,
+    /// Quantized radial closing speed of nearest defender toward receiver in cm/s (positive = closing in).
+    pub closing_speed_cm_s: i16,
+    /// True when pre-catch perception shows an open catch-and-shoot or immediate attack lane.
+    pub open_read: bool,
+}
+
+/// Objective basketball trigger that interrupts a persistent hold/play commitment or opens an immediate decision window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentInterruptReason {
+    PlayCompleted,
+    PlayBroken,
+    PlayExpired,
+    OpenWindow,
+    DoubleTeamTrap,
+    ShotClockUrgency,
+    GameClockUrgency,
+    ScreenReadyOrContact,
+    PreCatchOpenRead,
+    HoldIntervalElapsed,
+    DribbleGatheredOrPaint,
+    HolderChanged,
+}
+
+impl IntentInterruptReason {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlayCompleted => "play_completed",
+            Self::PlayBroken => "play_broken",
+            Self::PlayExpired => "play_expired",
+            Self::OpenWindow => "open_window",
+            Self::DoubleTeamTrap => "double_team_trap",
+            Self::ShotClockUrgency => "shot_clock_urgency",
+            Self::GameClockUrgency => "game_clock_urgency",
+            Self::ScreenReadyOrContact => "screen_ready_or_contact",
+            Self::PreCatchOpenRead => "pre_catch_open_read",
+            Self::HoldIntervalElapsed => "hold_interval_elapsed",
+            Self::DribbleGatheredOrPaint => "dribble_gathered_or_paint",
+            Self::HolderChanged => "holder_changed",
+        }
+    }
+}
 
 /// On-ball switch read from public court observation; carried in checkpoints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,6 +290,14 @@ pub struct EngineIntentState {
     pub inbound_roles: Option<(CommandSide, [u8; 5], SetPieceRoles)>,
     /// Strict-policy actor commitments (movement/route ownership per player).
     pub strict_policy: Option<Box<StrictPolicyState>>,
+    /// General offensive play lifecycle status per side (`PlayStatus`).
+    pub play_status: [PlayStatus; 2],
+    /// Pre-catch scan snapshot per side captured while a pass is in flight.
+    pub pre_catch_scan: [Option<PreCatchScan>; 2],
+    /// Quantized nearest defender distance (cm) when the active `HoldCommitment` was accepted.
+    pub hold_accepted_min_def_cm: [u16; 2],
+    /// Whether an open pass outlet already existed when the active `HoldCommitment` was accepted.
+    pub hold_accepted_open_outlet: [bool; 2],
 }
 
 impl EngineIntentState {

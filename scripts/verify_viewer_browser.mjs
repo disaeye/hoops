@@ -87,16 +87,16 @@ try {
   assert(await viewportFits());
 
   const playback = page.waitForResponse((response) => response.url().endsWith('/playback') && response.ok());
-  await loc('#btn-play-pause').click();
+  await loc('#btn-sim-pause').click();
   const stopped = await (await playback).json();
   assert.equal(stopped.paused, true);
   await waitTick('at', stopped.tick);
   await new Promise((resolve) => setTimeout(resolve, 400));
   assert.equal(newestTick, stopped.tick, '服务端暂停后不得继续发送新帧');
-  await waitText('#btn-play-pause', '继续模拟');
+  await waitText('#btn-sim-pause', '继续模拟');
   await panel('coach');
   assert(await loc('#btn-set-play').isDisabled());
-  await loc('#btn-play-pause').click();
+  await loc('#btn-sim-pause').click();
   await waitTick('after', stopped.tick);
   await waitEnabled('#btn-set-play');
   for (const [button, cmd] of [['#btn-set-play', 'set_offensive_play'], ['#btn-set-def', 'set_defensive_gameplan'], ['#btn-set-pace', 'set_pace_and_pressure']]) {
@@ -168,13 +168,13 @@ try {
   await panel('coach');
   await waitEnabled('#btn-challenge');
   const stoppedReview = page.waitForResponse((response) => response.url().endsWith('/playback') && response.ok());
-  await loc('#btn-play-pause').click();
+  await loc('#btn-sim-pause').click();
   const reviewTick = (await (await stoppedReview).json()).tick;
   await waitTick('at', reviewTick);
   await new Promise((resolve) => setTimeout(resolve, 350));
   assert.equal(newestTick, reviewTick);
   assert(await loc('#btn-challenge').isDisabled());
-  await loc('#btn-play-pause').click();
+  await loc('#btn-sim-pause').click();
   await waitEnabled('#btn-challenge');
   const challenge = page.waitForResponse((response) => response.url().endsWith('/commands') && response.request().postDataJSON().cmd === 'challenge_call');
   await loc('#btn-challenge').click();

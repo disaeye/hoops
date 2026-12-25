@@ -14,6 +14,12 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+    #[error("JSON parse error in {path}: {source}")]
+    Json {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("validation error: {0}")]
     Validation(String),
     #[error("unknown reference '{kind}' = '{id}'")]

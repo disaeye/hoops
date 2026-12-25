@@ -1,7 +1,7 @@
 mod common;
 
 use common::make_init_spec;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     DecisionPointId, JumpTap, MatchPolicies, PolicyRegistry, StrictOffBall, TapDirection, TeamSide,
 };
 use hoops_core::journal::PossessionJournal;
@@ -64,7 +64,8 @@ fn check_slices(policies: impl Fn() -> MatchPolicies, strict: bool) {
     let mut inputs = vec![pending.take().unwrap()];
     let mut offset = 0;
     let mut pieces = 0;
-    let mut saw_extension_on_input = false;
+    let mut saw_plh1_on_input = false;
+    let mut saw_coi1_on_input = false;
     loop {
         let mut expected = VecSimSink::default();
         if pieces == 0 {
@@ -106,7 +107,10 @@ fn check_slices(policies: impl Fn() -> MatchPolicies, strict: bool) {
         assert_eq!(output.outputs.hashes, expected.hashes);
         assert_eq!(output.outputs.anchored_commands, expected.anchored_commands);
         let encoded = boundary.checkpoint.encode().unwrap();
-        saw_extension_on_input |= encoded.windows(4).any(|w| w == b"SPS1");
+        // Emergence v2 persists L3 player harnesses (PLH1) and L4 coach intents (COI1)
+        // across slice checkpoint boundaries instead of deprecated SPS1 spacing slots.
+        saw_plh1_on_input |= encoded.windows(4).any(|w| w == b"PLH1");
+        saw_coi1_on_input |= encoded.windows(4).any(|w| w == b"COI1");
         let independently_restored = SliceBoundary {
             checkpoint: SliceCheckpointV3::decode(&encoded).unwrap(),
             journal: serde_json::from_slice(&serde_json::to_vec(&boundary.journal).unwrap())
@@ -150,7 +154,14 @@ fn check_slices(policies: impl Fn() -> MatchPolicies, strict: bool) {
     }
     assert!(pieces >= 2);
     assert_eq!(offset, inputs.len());
-    assert_eq!(saw_extension_on_input, strict);
+    assert!(
+        saw_plh1_on_input,
+        "slice checkpoints must preserve PLH1 harness state across boundaries"
+    );
+    assert!(
+        saw_coi1_on_input,
+        "slice checkpoints must preserve COI1 coach intent state across boundaries"
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::make_init_spec;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     CallTimeout, DecisionPointId, FullCourtPress, MatchPolicies, PolicyLifecycleNotice,
     PolicyRegistry, PolicySwitchError, SwitchPolicyBinding, TeamSide, TimeoutChoice,
 };
@@ -66,7 +66,9 @@ fn safe_switches_use_sequence_order_and_leave_anchored_commands_alone() {
     assert_eq!(
         e.enqueue_policy_switch(switch(DecisionPointId::CallTimeout, "press", tick))
             .unwrap_err(),
-        PolicySwitchError::Reference(hoops_core::decision::PolicyReferenceError::IncompatiblePoint)
+        PolicySwitchError::Reference(
+            hoops_core::execution_hooks::PolicyReferenceError::IncompatiblePoint
+        )
     );
     assert_eq!(
         e.enqueue_policy_switch(switch(DecisionPointId::CallTimeout, "call", tick))

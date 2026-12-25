@@ -2,7 +2,7 @@
 
 use std::io::Read;
 
-use hoops_core::decision::{DecisionPointId, SwitchPolicyBinding, TeamSide};
+use hoops_core::execution_hooks::{DecisionPointId, SwitchPolicyBinding, TeamSide};
 use hoops_core::journal::{PossessionJournal, PossessionJournalEntry};
 use hoops_core::slice::{
     ReplayPosition, ReplaySegment, SliceBoundary, SliceRunOutput, SliceStopReason,

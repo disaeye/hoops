@@ -1,6 +1,6 @@
 //! Deterministic sideband control. The frozen player/system command queue is not modified.
-use super::{SimulationEngine, MAX_SIM_TICKS};
-use crate::decision::{
+use crate::engine::{SimulationEngine, MAX_SIM_TICKS};
+use crate::execution_hooks::{
     DecisionPointId, PolicyBindingApplied, PolicyBindingSnapshot, PolicyLifecycleNotice,
     PolicySwitchError, SwitchPolicyBinding, TeamSide,
 };
@@ -137,7 +137,7 @@ impl SimulationEngine {
         &self.policy_binding_audit
     }
 
-    pub(super) fn apply_ready_policy_switches(&mut self) {
+    pub(in crate::engine) fn apply_ready_policy_switches(&mut self) {
         let control_boundary = core::mem::take(&mut self.policy_control_boundary);
         if self.pending_policy_switches.is_empty() {
             return;
@@ -218,7 +218,7 @@ impl SimulationEngine {
             .then_some(side)
     }
 
-    pub(super) fn finish_policy_control_boundary(&mut self, tick: u32) {
+    pub(in crate::engine) fn finish_policy_control_boundary(&mut self, tick: u32) {
         for event in self.current_tick_events.as_slice() {
             let (possession_id, side) = match event.payload {
                 GameRecordEventPayload::PeriodStarted { .. } => {

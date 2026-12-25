@@ -1,0 +1,36 @@
+{
+  "id": "1v1_iso_top",
+  "description": "弧顶 1v1 单打沙箱：检验 1v1 突破/投篮决策、防线整备度缩放与死球弧顶 Check-Ball 恢复",
+  "rule": "nba",
+  "home_team": "boston_five_out",
+  "away_team": "mile_high_hub",
+  "seed": 42,
+  "duration_ticks": 300,
+  "active_mask": [1, 1],
+  "lock_lineups": true,
+  "possession_side": "home",
+  "shot_clock_ds": 140,
+  "phase": "live_play",
+  "players": [
+    {
+      "side": "home",
+      "slot": 0,
+      "x": 5.0,
+      "y": 0.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "yaw": 0.0,
+      "has_ball": true
+    },
+    {
+      "side": "away",
+      "slot": 0,
+      "x": 6.6,
+      "y": 0.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "yaw": 3.141592653589793,
+      "has_ball": false
+    }
+  ]
+}

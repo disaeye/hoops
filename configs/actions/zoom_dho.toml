@@ -1,0 +1,14 @@
+action_id = "zoom_dho"
+min_shot_clock_ds = 90
+
+[[steps]]
+advance_on = { kind = "screen_planted", timeout_ds = 22 }
+primitives = [
+  { kind = "off_ball_screen", screener = "hub_big", beneficiary = "movement_shooter", style = "pin_down" },
+]
+
+[[steps]]
+advance_on = { kind = "dho_handoff", timeout_ds = 25 }
+primitives = [
+  { kind = "dho", handler = "hub_big", receiver = "movement_shooter", fake_keep = true },
+]

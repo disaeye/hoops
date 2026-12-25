@@ -1,0 +1,8 @@
+target/
+data/
+.git/
+node_modules/
+docs/
+scripts/
+*.hreplay
+*.hframes.zst

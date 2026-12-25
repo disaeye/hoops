@@ -28,7 +28,7 @@ kind = "Cmp"
 subject = 1
 metric_key = "three_point"
 op = 0
-val = 82.0
+val = 91.0
 
 [[pnr_rules]]
 rule_id = "switch_like_size"
@@ -52,7 +52,7 @@ kind = "Cmp"
 subject = 1
 metric_key = "three_point"
 op = 3
-val = 82.0
+val = 91.0
 
 [[adaptation_triggers]]
 watch_coverage = "Drop"
@@ -67,3 +67,7 @@ deescalate_min_possessions = 5
 threat_absent_three_point_lt = 65
 cooldown_possessions = 2
 escalate_to_coverage = "HighShowAndRecover"
+
+# Fallback coverage for off-ball screens (schema is exercised in T1; execution is wired in T4).
+[[offball_screen_rules]]
+coverage = "chase_over"

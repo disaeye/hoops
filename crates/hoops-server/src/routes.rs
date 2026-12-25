@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use hoops_config::ConfigBundle;
 use hoops_core::{
@@ -65,6 +65,8 @@ pub struct AppState {
     pub live_handles: Arc<RwLock<BTreeMap<String, LiveMatchHandle>>>,
     pub batch_results: Arc<RwLock<BTreeMap<String, StoredBatchEntry>>>,
     pub batch_results_seq: Arc<AtomicU64>,
+    pub model_store: Arc<crate::llm::ModelStore>,
+    pub http_client: reqwest::Client,
 }
 
 pub struct ConfigSnapshot {
@@ -124,7 +126,7 @@ fn load_config_snapshot(
 
 /// Approximate in-memory footprint of the loaded configuration bundle, measured as
 /// the canonical byte length of every compiled component (rulesets, tunables, badges,
-/// playbooks, playbook graphs, defense strategies/gameplans, team snapshots). It
+/// tactical catalog, defense gameplans and team snapshots). It
 /// backs the `config_cache_used_bytes` metric and the config-cache quota reservation.
 fn estimate_config_bundle_bytes(bundle: &ConfigBundle) -> usize {
     let mut total = 0usize;
@@ -135,15 +137,7 @@ fn estimate_config_bundle_bytes(bundle: &ConfigBundle) -> usize {
     for badge in &bundle.badges {
         add(badge.to_canonical_le_bytes());
     }
-    for playbook in &bundle.playbooks {
-        add(playbook.to_canonical_le_bytes());
-    }
-    for graph in &bundle.playbook_graphs {
-        add(graph.to_canonical_le_bytes());
-    }
-    for strategy in bundle.team_defense_strategies.values() {
-        add(strategy.to_canonical_le_bytes());
-    }
+    add(bundle.tactical_catalog().to_canonical_le_bytes());
     for defense in &bundle.defenses {
         add(defense.to_canonical_le_bytes());
     }
@@ -230,8 +224,9 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
     )?));
     let wal = SharedDurableWalStore::open(cfg.data_dir.join("wal"))?;
     let archive_store = Arc::new(ArchiveStore::new(cfg.data_dir.join("archives"))?);
+    let model_store = Arc::new(crate::llm::ModelStore::open(&cfg.data_dir));
 
-    Ok(AppState {
+    let state = AppState {
         dev_reload_path: cfg.dev_reload.then(|| cfg.configs_dir.clone()),
         config: cfg,
         bundle,
@@ -244,7 +239,53 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
         live_handles: Arc::new(RwLock::new(BTreeMap::new())),
         batch_results: Arc::new(RwLock::new(BTreeMap::new())),
         batch_results_seq: Arc::new(AtomicU64::new(1)),
-    })
+        model_store,
+        http_client: reqwest::Client::new(),
+    };
+    state.prune_storage().await;
+    Ok(state)
+}
+
+impl AppState {
+    pub async fn prune_storage(&self) {
+        let active_sim_ids: std::collections::HashSet<String> = {
+            let handles = self.live_handles.read().await;
+            handles.keys().cloned().collect()
+        };
+        let archive_store = Arc::clone(&self.archive_store);
+        let max_retained = self.config.max_retained_archives;
+        let max_age_secs = self.config.archive_max_age_hours.saturating_mul(3600);
+        let max_total_bytes = self.config.archive_max_total_mb.saturating_mul(1024 * 1024);
+        let report = tokio::task::spawn_blocking(move || {
+            archive_store.prune_old_archives(
+                max_retained,
+                max_age_secs,
+                max_total_bytes,
+                crate::config::ARCHIVE_ORPHAN_GRACE_SECS,
+                &active_sim_ids,
+            )
+        })
+        .await;
+        match report {
+            Ok(report) if !report.is_empty() => {
+                if !report.removed_sim_ids.is_empty() {
+                    let mut batch = self.batch_results.write().await;
+                    for sim_id in &report.removed_sim_ids {
+                        batch.remove(sim_id);
+                    }
+                }
+                tracing::info!(
+                    removed_archives = report.removed_sim_ids.len(),
+                    removed_orphan_dirs = report.removed_orphan_dirs,
+                    removed_tmp_files = report.removed_tmp_files,
+                    reclaimed_mb = format!("{:.2}", report.reclaimed_bytes as f64 / (1024.0 * 1024.0)),
+                    "pruned old simulation archives"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "archive prune task failed"),
+        }
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -286,12 +327,33 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::whatif::whatif_handler),
         )
         .route(
+            "/api/v1/simulations/{sim_id}/diagnose",
+            get(crate::whatif::diagnose_handler),
+        )
+        .route(
             "/api/v1/simulations/{sim_id}/narrative",
             get(narrative_handler),
         )
         .route(
             "/api/v1/simulations/{sim_id}/analytics",
             get(crate::whatif::analytics_handler),
+        )
+        .route(
+            "/api/v1/models",
+            get(list_models_handler).post(upsert_model_handler),
+        )
+        .route("/api/v1/models/test", post(test_model_draft_handler))
+        .route(
+            "/api/v1/models/{model_id}",
+            put(update_model_handler).delete(delete_model_handler),
+        )
+        .route(
+            "/api/v1/models/{model_id}/test",
+            post(test_model_saved_handler),
+        )
+        .route(
+            "/api/v1/simulations/{sim_id}/decisions",
+            get(decisions_handler),
         )
         .route("/api/v1/ws/simulations/{sim_id}", get(ws_handler))
         .with_state(state);
@@ -354,6 +416,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
     let live_count = state.live_handles.read().await.len();
     let ws_count = state.quotas.ws_connections.load(Ordering::Relaxed);
     let (wal_seq, wal_batches, wal_lat_us) = state.wal.stats();
+    let wal_breakdown = state.wal.latency_breakdown();
     Json(serde_json::json!({
         "ok": true,
         "bind": state.config.bind,
@@ -364,6 +427,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
         "wal_seq": wal_seq,
         "wal_batches": wal_batches,
         "wal_last_latency_us": wal_lat_us,
+        "wal_latency_breakdown": wal_breakdown,
         "pools": {
             "batch_used_bytes": state.quotas.batch_pool.used(),
             "batch_cap_bytes": state.quotas.batch_pool.cap(),
@@ -416,23 +480,95 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
                     })
                 })
                 .collect();
+            let halfcourt_profile = bundle.team_gameplan_for_team(t.team_id.as_str()).and_then(|gp| {
+                gp.situational_profiles
+                    .iter()
+                    .find(|p| p.situation == hoops_core::GameSituation::RegularHalfcourt)
+                    .or_else(|| gp.situational_profiles.first())
+            });
+            let default_spacing_id = halfcourt_profile
+                .and_then(|p| bundle.spacing_names().get(usize::from(p.spacing_id)))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let default_read_rule_set_id = halfcourt_profile
+                .and_then(|p| bundle.read_rule_set_names().get(usize::from(p.read_rule_set_id)))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let default_actions: Vec<_> = halfcourt_profile
+                .map(|p| {
+                    p.action_weights
+                        .iter()
+                        .filter_map(|(aid, weight)| {
+                            bundle.tactical_catalog().action(*aid).map(|act| {
+                                serde_json::json!({
+                                    "action_id": act.name.as_str(),
+                                    "weight": weight,
+                                })
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             serde_json::json!({
                 "team_id": t.team_id,
                 "pace": t.tactics.pace,
-                "defensive_gameplan_id": t.tactics.defensive_gameplan_id.as_str(),
+                "full_court_press_clutch": t.tactics.full_court_press_clutch,
+                "defensive_gameplan_id": bundle.defense_gameplan_id_for_team(t.team_id.as_str()).unwrap_or(""),
+                "default_spacing_id": default_spacing_id,
+                "default_read_rule_set_id": default_read_rule_set_id,
+                "default_actions": default_actions,
                 "players": players,
             })
         })
         .collect();
 
-    let playbooks: Vec<_> = bundle
-        .playbooks
+    let spacings: Vec<_> = bundle
+        .tactical_catalog()
+        .spacings
+        .iter()
+        .map(|s| {
+            let name = bundle
+                .spacing_names()
+                .get(usize::from(s.topology_id))
+                .map(|n| n.as_str())
+                .unwrap_or("");
+            serde_json::json!({
+                "topology_id": s.topology_id,
+                "spacing_id": name,
+                "drift_gain": s.drift_gain,
+                "lift_gain": s.lift_gain,
+                "fill_behind_gain": s.fill_behind_gain,
+            })
+        })
+        .collect();
+
+    let read_rule_sets: Vec<_> = bundle
+        .tactical_catalog()
+        .read_rule_sets
+        .iter()
+        .map(|rs| {
+            let name = bundle
+                .read_rule_set_names()
+                .get(usize::from(rs.read_rule_set_id))
+                .map(|n| n.as_str())
+                .unwrap_or("");
+            serde_json::json!({
+                "id": rs.read_rule_set_id,
+                "read_rule_set_id": name,
+                "rule_count": rs.rules.len(),
+            })
+        })
+        .collect();
+
+    let actions: Vec<_> = bundle
+        .tactical_catalog()
+        .actions
         .iter()
         .map(|p| {
             serde_json::json!({
-                "play_id": p.play_id.as_str(),
-                "phases": p.phases.len(),
+                "action_id": p.name.as_str(),
                 "min_shot_clock_ds": p.min_shot_clock_ds,
+                "step_count": p.step_count,
             })
         })
         .collect();
@@ -452,7 +588,9 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
     Json(serde_json::json!({
         "rules": rules,
         "teams": teams,
-        "playbooks": playbooks,
+        "spacings": spacings,
+        "read_rule_sets": read_rule_sets,
+        "actions": actions,
         "defenses": defenses,
         "badges": bundle.badges.iter().map(|b| &b.badge_id).collect::<Vec<_>>(),
     }))
@@ -480,6 +618,48 @@ pub struct CreateSimulationRequest {
     pub max_ticks: Option<u32>,
     #[serde(default)]
     pub custom_init_spec_json: Option<MatchInitSpecV2>,
+    #[serde(default)]
+    pub home_decision: Option<TeamDecisionBinding>,
+    #[serde(default)]
+    pub away_decision: Option<TeamDecisionBinding>,
+    #[serde(default)]
+    pub referee_decision: Option<ModelDecisionBinding>,
+    #[serde(default)]
+    pub home_tactics: Option<TeamTacticsOverride>,
+    #[serde(default)]
+    pub away_tactics: Option<TeamTacticsOverride>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TeamTacticsOverride {
+    #[serde(default)]
+    pub spacing_id: Option<String>,
+    #[serde(default)]
+    pub read_rule_set_id: Option<String>,
+    #[serde(default)]
+    pub defense_gameplan_id: Option<String>,
+    #[serde(default)]
+    pub pace: Option<u8>,
+    #[serde(default)]
+    pub full_court_press_clutch: Option<bool>,
+    #[serde(default)]
+    pub action_weights: Option<Vec<(String, f32)>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ModelDecisionBinding {
+    #[serde(default)]
+    pub model_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TeamDecisionBinding {
+    #[serde(default)]
+    pub model_profile_id: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub player_roster_indices: Option<Vec<u8>>,
 }
 
 fn default_mode() -> String {
@@ -527,7 +707,7 @@ async fn create_simulation_handler(
             .config_snapshot()
             .await
             .bundle
-            .build_match_init_spec(
+            .build_production_match_init_spec(
                 &req.rule_id,
                 &req.home_team_id,
                 &req.away_team_id,
@@ -536,6 +716,18 @@ async fn create_simulation_handler(
             )
             .map_err(|e| ApiError::bad_request("InvalidMatchConfig", e.to_string()))?
     };
+    if req.home_tactics.is_some() || req.away_tactics.is_some() {
+        let snapshot = state.config_snapshot().await;
+        if let Some(ov) = req.home_tactics.as_ref() {
+            apply_team_tactics_override(&snapshot.bundle, &mut init_spec, 0, ov)?;
+        }
+        if let Some(ov) = req.away_tactics.as_ref() {
+            apply_team_tactics_override(&snapshot.bundle, &mut init_spec, 1, ov)?;
+        }
+    }
+    // Keep custom_init_spec_json & tactics-override callers aligned with production physics and config hashes.
+    hoops_config::ensure_production_shot_kinematics(&mut init_spec)
+        .map_err(|e| ApiError::bad_request("InvalidMatchConfig", e.to_string()))?;
 
     match req.mode.as_str() {
         "fast_batch" | "full_trace" => {
@@ -658,6 +850,12 @@ async fn create_simulation_handler(
             };
             state.archive_store.insert_entry(entry);
 
+            let decision_router = build_decision_router(
+                &state,
+                req.home_decision.as_ref(),
+                req.away_decision.as_ref(),
+                req.referee_decision.as_ref(),
+            )?;
             let (handle, actor_task) = spawn_live_match_with_clock(
                 LiveMatchSpawnRequest {
                     sim_id: sim_id.clone(),
@@ -668,6 +866,7 @@ async fn create_simulation_handler(
                     quotas: state.quotas.clone(),
                     wal: state.wal.clone(),
                     archive_store: state.archive_store.clone(),
+                    decision_router,
                 },
                 Arc::clone(&state.live_clock),
             )
@@ -1029,11 +1228,11 @@ async fn frames_handler(
         _ => {
             // Live match running or finalizing: assemble from actor snapshot + sealed chunks
             if let Some(handle) = state.live_handles.read().await.get(&sim_id).cloned() {
-                let snap = handle.query_state().await?;
                 let lo = q.from_tick.unwrap_or(0);
                 let hi = q.to_tick.unwrap_or(u32::MAX);
+                let range = handle.query_frame_range(lo, hi).await?;
                 let mut all_f = Vec::new();
-                for (start, count, c_path) in &snap.sealed_chunk_paths {
+                for (start, count, c_path) in &range.sealed_chunk_paths {
                     if *start > hi || start.saturating_add(u32::from(*count).saturating_sub(1)) < lo
                     {
                         continue;
@@ -1044,7 +1243,7 @@ async fn frames_handler(
                         }
                     }
                 }
-                all_f.extend(snap.tail_frames);
+                all_f.extend(range.tail_frames);
                 all_f.sort_by_key(|f| f.tick);
                 all_f.dedup_by_key(|f| f.tick);
 
@@ -1058,16 +1257,10 @@ async fn frames_handler(
                         1,
                     ));
                 }
-                let sliced_e: Vec<_> = snap
-                    .events
-                    .into_iter()
-                    .map(|(e, _)| e)
-                    .filter(|e| e.tick >= lo && e.tick <= hi)
-                    .collect();
                 let bytes = if want_raw {
-                    decode_raw_bundle_for_browser(&snap.header_pub, &sliced_f, None, &sliced_e)
+                    decode_raw_bundle_for_browser(&range.header_pub, &sliced_f, None, &range.events)
                 } else {
-                    encode_soa_zstd_archive(&snap.header_pub, &sliced_f, &sliced_e, 3)
+                    encode_soa_zstd_archive(&range.header_pub, &sliced_f, &range.events, 3)
                         .map_err(|e| ApiError::internal(format!("encode zstd: {e}")))?
                 };
                 return Ok(binary_response(StatusCode::PARTIAL_CONTENT, bytes));
@@ -1676,4 +1869,306 @@ fn binary_response(status: StatusCode, bytes: impl Into<Body>) -> Response {
 
 pub fn _unused_helpers_routes(sc: u16, spec: &MatchInitSpecV2) -> bool {
     decode_shot_clock_opt(sc).is_ok() && !spec.to_canonical_le_bytes().is_empty()
+}
+
+fn build_decision_router(
+    state: &AppState,
+    home: Option<&TeamDecisionBinding>,
+    away: Option<&TeamDecisionBinding>,
+    referee: Option<&ModelDecisionBinding>,
+) -> Result<hoops_core::DecisionRouter, ApiError> {
+    let mut router = hoops_core::DecisionRouter::default();
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let resolve_provider = |profile_id_opt: Option<&str>| -> Result<Option<Arc<dyn hoops_core::DecisionProvider>>, ApiError> {
+        let Some(profile_id) = profile_id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "code")
+        else {
+            return Ok(None);
+        };
+        let cfg = state.model_store.get(profile_id).ok_or_else(|| {
+            ApiError::bad_request(
+                "UnknownModelProfile",
+                format!("decision model profile '{profile_id}' not found"),
+            )
+        })?;
+        Ok(Some(crate::llm::ModelDecisionProvider::new(
+            cfg,
+            state.http_client.clone(),
+            rt_handle.clone(),
+        )))
+    };
+
+    for (side, binding_opt) in [
+        (hoops_core::decision::TeamSide::Home, home),
+        (hoops_core::decision::TeamSide::Away, away),
+    ] {
+        let Some(binding) = binding_opt else { continue };
+        let Some(provider) = resolve_provider(binding.model_profile_id.as_deref())? else {
+            continue;
+        };
+        let roster_indices = binding
+            .player_roster_indices
+            .as_deref()
+            .filter(|v| !v.is_empty());
+
+        if binding.kinds.is_empty() {
+            if let Some(indices) = roster_indices {
+                for &roster_idx in indices {
+                    for kind in [
+                        hoops_core::DecisionKind::OnBallDecision,
+                        hoops_core::DecisionKind::OffBallDecision,
+                        hoops_core::DecisionKind::DefensiveDecision,
+                    ] {
+                        router.set_player_provider(side, roster_idx, kind, Arc::clone(&provider));
+                    }
+                }
+            } else {
+                router.set_side_provider(side, provider);
+            }
+        } else {
+            for k_name in &binding.kinds {
+                let kind = hoops_core::DecisionKind::from_name(k_name).ok_or_else(|| {
+                    ApiError::bad_request(
+                        "InvalidDecisionKind",
+                        format!("unknown decision kind '{k_name}'"),
+                    )
+                })?;
+                if let Some(indices) = roster_indices {
+                    for &roster_idx in indices {
+                        router.set_player_provider(side, roster_idx, kind, Arc::clone(&provider));
+                    }
+                } else {
+                    router.set_scoped_provider(side, kind, Arc::clone(&provider));
+                }
+            }
+        }
+    }
+
+    if let Some(ref_binding) = referee {
+        if let Some(provider) = resolve_provider(ref_binding.model_profile_id.as_deref())? {
+            router.set_referee_provider(provider);
+        }
+    }
+
+    Ok(router)
+}
+
+async fn list_models_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "models": state.model_store.list_public(),
+        "protocols": [
+            { "id": "systemone", "label": "System One (/v1/systemone)", "default_base_url": "https://api.typesafe.ai" },
+            { "id": "openai", "label": "OpenAI (/v1/chat/completions)", "default_base_url": "https://api.openai.com" },
+            { "id": "openai_decisions", "label": "OpenAI Decisions (/v1/decisions)", "default_base_url": "https://api.openai.com" },
+            { "id": "gemini", "label": "Google Gemini (generateContent)", "default_base_url": "https://generativelanguage.googleapis.com" },
+            { "id": "anthropic", "label": "Anthropic (/v1/messages)", "default_base_url": "https://api.anthropic.com" },
+            { "id": "openai_compatible", "label": "OpenAI Compatible Gateway", "default_base_url": "http://localhost:8000" }
+        ],
+        "decision_kinds": hoops_core::DecisionKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>()
+    }))
+}
+
+async fn upsert_model_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<crate::llm::ModelProfileConfig>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let saved = state
+        .model_store
+        .upsert(payload)
+        .map_err(|e| ApiError::bad_request("InvalidModelConfig", e))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "model": saved })),
+    ))
+}
+
+async fn update_model_handler(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    Json(mut payload): Json<crate::llm::ModelProfileConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    payload.id = model_id;
+    let saved = state
+        .model_store
+        .upsert(payload)
+        .map_err(|e| ApiError::bad_request("InvalidModelConfig", e))?;
+    Ok(Json(serde_json::json!({ "model": saved })))
+}
+
+async fn delete_model_handler(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state
+        .model_store
+        .delete(&model_id)
+        .map_err(|e| ApiError::internal(format!("failed to delete model: {e}")))?;
+    if !deleted {
+        return Err(ApiError::not_found(
+            "ModelNotFound",
+            "model profile not found",
+        ));
+    }
+    Ok(Json(serde_json::json!({ "deleted": true, "id": model_id })))
+}
+
+async fn test_model_draft_handler(
+    State(state): State<AppState>,
+    Json(mut payload): Json<crate::llm::ModelProfileConfig>,
+) -> Json<crate::llm::ModelTestResult> {
+    if payload.api_key.trim().is_empty() && !payload.id.trim().is_empty() {
+        if let Some(existing) = state.model_store.get(&payload.id) {
+            payload.api_key = existing.api_key;
+        }
+    }
+    Json(crate::llm::test_model_profile(&state.http_client, &payload).await)
+}
+
+async fn test_model_saved_handler(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+) -> Result<Json<crate::llm::ModelTestResult>, ApiError> {
+    let cfg = state
+        .model_store
+        .get(&model_id)
+        .ok_or_else(|| ApiError::not_found("ModelNotFound", "model profile not found"))?;
+    Ok(Json(
+        crate::llm::test_model_profile(&state.http_client, &cfg).await,
+    ))
+}
+
+async fn decisions_handler(
+    State(state): State<AppState>,
+    Path(sim_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let handles = state.live_handles.read().await;
+    if let Some(handle) = handles.get(&sim_id) {
+        let records = handle.decision_tape.read().unwrap().clone();
+        return Ok(Json(serde_json::json!({
+            "sim_id": sim_id,
+            "count": records.len(),
+            "decisions": records,
+        })));
+    }
+    Ok(Json(serde_json::json!({
+        "sim_id": sim_id,
+        "count": 0,
+        "decisions": [],
+    })))
+}
+
+fn apply_team_tactics_override(
+    bundle: &ConfigBundle,
+    spec: &mut MatchInitSpecV2,
+    side: usize,
+    ov: &TeamTacticsOverride,
+) -> Result<(), ApiError> {
+    let team_snap = if side == 0 {
+        &mut spec.home_team
+    } else {
+        &mut spec.away_team
+    };
+    if let Some(pace) = ov.pace {
+        team_snap.tactics.pace = pace.clamp(10, 100);
+    }
+    if let Some(fcp) = ov.full_court_press_clutch {
+        team_snap.tactics.full_court_press_clutch = fcp;
+    }
+    let Some(catalog) = spec.tactical_catalog.as_mut() else {
+        return Ok(());
+    };
+    let Some(gameplan) = catalog.team_gameplans.get_mut(side) else {
+        return Ok(());
+    };
+    if let Some(def_id) = ov.defense_gameplan_id.as_deref().filter(|s| !s.is_empty()) {
+        let idx = spec
+            .defenses
+            .iter()
+            .position(|d| d.gameplan_id.as_str() == def_id)
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "InvalidTacticsOverride",
+                    format!("unknown defense_gameplan_id: {def_id}"),
+                )
+            })?;
+        gameplan.defense_gameplan_id = idx as u16;
+    }
+    let resolved_spacing = if let Some(sp_id) = ov.spacing_id.as_deref().filter(|s| !s.is_empty()) {
+        let idx = bundle
+            .spacing_names()
+            .iter()
+            .position(|name| name == sp_id)
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "InvalidTacticsOverride",
+                    format!("unknown spacing_id: {sp_id}"),
+                )
+            })?;
+        Some(idx as u16)
+    } else {
+        None
+    };
+    let resolved_read_set = if let Some(rs_id) = ov.read_rule_set_id.as_deref().filter(|s| !s.is_empty()) {
+        let idx = bundle
+            .read_rule_set_names()
+            .iter()
+            .position(|name| name == rs_id)
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "InvalidTacticsOverride",
+                    format!("unknown read_rule_set_id: {rs_id}"),
+                )
+            })?;
+        Some(idx as u16)
+    } else {
+        None
+    };
+    let resolved_actions = if let Some(weights) = ov.action_weights.as_ref() {
+        let mut compiled = Vec::new();
+        for (action_name, weight) in weights {
+            if !weight.is_finite() || *weight <= 0.0 {
+                continue;
+            }
+            let act = catalog
+                .actions
+                .iter()
+                .find(|a| a.name.as_str() == action_name.as_str())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "InvalidTacticsOverride",
+                        format!("unknown action_id: {action_name}"),
+                    )
+                })?;
+            compiled.push((act.action_id, *weight));
+        }
+        if compiled.is_empty() {
+            None
+        } else {
+            Some(compiled)
+        }
+    } else {
+        None
+    };
+    let profile_idx = gameplan
+        .situational_profiles
+        .iter()
+        .position(|p| p.situation == hoops_core::GameSituation::RegularHalfcourt)
+        .or_else(|| (!gameplan.situational_profiles.is_empty()).then_some(0));
+    if let Some(profile) = profile_idx.and_then(|idx| gameplan.situational_profiles.get_mut(idx)) {
+        if let Some(sp) = resolved_spacing {
+            profile.spacing_id = sp;
+        }
+        if let Some(rs) = resolved_read_set {
+            profile.read_rule_set_id = rs;
+        }
+        if let Some(actions) = resolved_actions {
+            profile.action_weights = actions;
+        }
+    }
+    catalog
+        .validate()
+        .map_err(|e| ApiError::bad_request("InvalidTacticsOverride", e.to_string()))?;
+    Ok(())
 }

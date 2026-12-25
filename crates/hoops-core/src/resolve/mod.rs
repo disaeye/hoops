@@ -57,16 +57,31 @@ pub enum ShotForm {
     Floater,
 }
 
-pub fn shot_form_at(shooter: &CompiledPlayerSnapshot, distance: f64) -> ShotForm {
+pub fn shot_form_in_context(
+    shooter: &CompiledPlayerSnapshot,
+    distance: f64,
+    y_m: f64,
+    is_catch_and_shoot: bool,
+    is_post_up: bool,
+) -> ShotForm {
     if distance <= 1.3 && shooter.attributes[AttrIdx::Dunk] >= 75 {
         ShotForm::Dunk
-    } else if distance <= 2.3 {
+    } else if distance <= 2.44 {
         ShotForm::Layup
-    } else if distance <= 4.0 && shooter.attributes[AttrIdx::CloseTouch] >= 70 {
+    } else if distance <= 4.0
+        && y_m.abs() <= 2.85
+        && !is_catch_and_shoot
+        && !is_post_up
+        && shooter.attributes[AttrIdx::CloseTouch] >= 78
+    {
         ShotForm::Floater
     } else {
         ShotForm::Jumper
     }
+}
+
+pub fn shot_form_at(shooter: &CompiledPlayerSnapshot, distance: f64) -> ShotForm {
+    shot_form_in_context(shooter, distance, 0.0, false, false)
 }
 
 pub fn weak_hand_finish(dominant_hand: u8, y_m: f64, attack_dir: f64) -> bool {
@@ -89,6 +104,106 @@ pub struct ShotEvalInputs {
     pub fatigue_penalty: f64,
     pub rhythm_score: f64,
     pub release_foul: bool,
+    pub allow_release_block: bool,
+    pub imbalance_logit_pen: f64,
+}
+
+/// Compute the deterministic takeoff-imbalance logit penalty from a captured or predicted
+/// [`TakeoffKinematicsSnapshot`]. Returns `0.0` for rim finishes (`Dunk`/`Layup`) and applies
+/// separate scaling for `Floater` (E-7) and catch-and-shoot attempts.
+#[inline]
+pub fn compute_imbalance_logit_pen(
+    snapshot: crate::TakeoffKinematicsSnapshot,
+    form: ShotForm,
+    is_catch_and_shoot: bool,
+    cfg: &crate::ShotKinematicsConfigV1,
+) -> f64 {
+    let scale = match form {
+        ShotForm::Dunk | ShotForm::Layup => 0.0,
+        ShotForm::Floater => cfg.floater_imbalance_scale,
+        ShotForm::Jumper if is_catch_and_shoot => cfg.catch_and_shoot_imbalance_scale,
+        ShotForm::Jumper => 1.0,
+    };
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let excess_speed = (snapshot.horiz_speed_m_s - cfg.balanced_speed_threshold_m_s).max(0.0);
+    let excess_yaw = (snapshot.facing_err_rad - cfg.aligned_yaw_threshold_rad).max(0.0);
+    let raw =
+        excess_speed * cfg.speed_imbalance_logit_slope + excess_yaw * cfg.yaw_imbalance_logit_slope;
+    (raw * scale).clamp(0.0, cfg.max_imbalance_logit_pen)
+}
+
+/// Phase I: Defender kinematic state evaluated relative to the shooter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicContestAssessment {
+    /// Multiplier applied to base geometric contest (`0.40..=1.15`).
+    pub contest_scale: f64,
+    /// Hard closeout / airborne fly-by vulnerability (`0.0..=1.0`), used by
+    /// decision-side `Drive` and `PumpFake` to reward attacking closeout momentum.
+    pub closeout_blowby: f64,
+}
+
+/// Evaluates defender kinematics (facing orientation, closing/retreating velocity
+/// along the defender->shooter vector, and airborne/descending state) to distinguish
+/// stationary contests, back-turned defenders, hard closeouts, retreating defenders,
+/// and defenders who already bit on a fake.
+#[inline]
+pub fn assess_defender_contest_kinematics(
+    def_pos_xy: (f64, f64),
+    def_vel_xy: (f64, f64),
+    def_facing_rad: f64,
+    def_z_m: f64,
+    def_vz_m_s: f64,
+    shooter_pos_xy: (f64, f64),
+) -> DynamicContestAssessment {
+    let dsx = shooter_pos_xy.0 - def_pos_xy.0;
+    let dsy = shooter_pos_xy.1 - def_pos_xy.1;
+    let dist = libm::hypot(dsx, dsy);
+    if dist < 1.0e-6 {
+        return DynamicContestAssessment {
+            contest_scale: 1.0,
+            closeout_blowby: 0.0,
+        };
+    }
+    let ux = dsx / dist;
+    let uy = dsy / dist;
+    let angle_to_shooter = libm::atan2(dsy, dsx);
+    let facing_err = crate::physics::wrap_angle_pi(angle_to_shooter - def_facing_rad).abs();
+    let facing_scale = if facing_err > 1.2 {
+        let t = ((facing_err - 1.2) / (core::f64::consts::PI - 1.2)).clamp(0.0, 1.0);
+        1.0 - 0.35 * t
+    } else {
+        1.0
+    };
+
+    let v_toward = def_vel_xy.0 * ux + def_vel_xy.1 * uy;
+    let vel_scale = if v_toward < -1.2 {
+        (1.0 + 0.12 * (v_toward + 1.2)).clamp(0.75, 1.0)
+    } else if v_toward > 3.0 {
+        (1.0 + 0.04 * (v_toward - 3.0)).clamp(1.0, 1.12)
+    } else {
+        1.0
+    };
+
+    let (air_scale, air_blowby) = if def_z_m > 0.25 && def_vz_m_s < -0.2 {
+        (0.58, 0.55)
+    } else if def_z_m > 0.35 && dist > 1.6 {
+        (0.72, 0.45)
+    } else {
+        (1.0, 0.0)
+    };
+
+    let sprint_blowby = if dist <= 2.8 && v_toward > 2.8 {
+        ((v_toward - 2.8) / 3.0).clamp(0.0, 0.75)
+    } else {
+        0.0
+    };
+
+    DynamicContestAssessment {
+        contest_scale: (facing_scale * vel_scale * air_scale).clamp(0.40, 1.15),
+        closeout_blowby: sprint_blowby.max(air_blowby).clamp(0.0, 1.0),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -138,20 +253,49 @@ pub fn compute_shot_probabilities(
         }],
     );
     let a_contested = f64::from(attrs[AttrIdx::ContestedShot]);
-    let r_range = 6.5 + (f64::from(attrs[AttrIdx::ShotRange]) / 99.0) * 3.5;
+    let r_range = 6.8 + (f64::from(attrs[AttrIdx::ShotRange]) / 99.0) * 1.4;
 
     let bias_idx = match inp.zone {
         0 => 0,
         1 | 2 => 1,
         _ => 2,
     };
+    let paint_zone_lift = if inp.zone == 1 {
+        if inp.form == ShotForm::Floater {
+            0.32
+        } else {
+            0.08
+        }
+    } else {
+        0.0
+    };
+    let contest_form_scale = if inp.form == ShotForm::Floater {
+        0.52
+    } else {
+        1.0
+    };
+    let rim_protect_pen = if inp.zone == 0
+        && matches!(inp.form, ShotForm::Layup | ShotForm::Dunk)
+        && inp.c_geom > 0.30
+    {
+        let prot = 0.55 * (def_interior_attr / 99.0) + 0.45 * (def_block_attr / 99.0);
+        let linear = (inp.c_geom - 0.30) * (0.20 + 0.50 * prot);
+        // 强力封堵墙（c_geom > 0.45）非线性压缩篮下强上命中率，避免顶人硬上反超轻度干扰
+        let heavy_wall = (inp.c_geom - 0.45).max(0.0);
+        linear + heavy_wall * heavy_wall * (0.65 + 0.75 * prot)
+    } else {
+        0.0
+    };
     let mut eta_clean = tunables.resolution.shot_zone_bias_3[bias_idx]
+        + paint_zone_lift
         + tunables.resolution.shot_alpha_zone * (a_zone - 75.0) / 25.0
         + tunables.resolution.shot_alpha_style * (a_style - 75.0) / 25.0
         - tunables.resolution.shot_alpha_range * (inp.dist_to_rim_m - r_range).max(0.0)
         - tunables.resolution.shot_alpha_contest
             * inp.c_geom
+            * contest_form_scale
             * (1.0 - tunables.resolution.shot_contest_attr_relief * (a_contested / 99.0))
+        - rim_protect_pen
         - hand_penalty
         - tunables.resolution.shot_alpha_fatigue
             * inp.fatigue_penalty
@@ -162,7 +306,7 @@ pub fn compute_shot_probabilities(
                 tunables.resolution.rhythm_logit_cap,
             );
 
-    eta_clean += inp.assist_quality;
+    eta_clean += inp.assist_quality - inp.imbalance_logit_pen;
     for (hook, active) in [
         (0, inp.is_catch_and_shoot),
         (1, inp.zone == 3),
@@ -176,19 +320,38 @@ pub fn compute_shot_probabilities(
 
     let p_make_clean = sigmoid(eta_clean).clamp(0.03, 0.94);
 
-    // Immediate block/strip turnover probability
-    let p_blk_tov = ((0.008 + 0.075 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.22);
+    let is_rim_or_paint = inp.zone <= 1 || matches!(inp.form, ShotForm::Dunk | ShotForm::Layup);
+    // Immediate block/strip turnover probability (gated by allow_release_block while
+    // rim_protect_pen always uses full def_interior_attr and def_block_attr).
+    // Physically differentiate rim/paint finishes rising into vertical shot-blockers
+    // from perimeter/mid-range jump shots released overhead.
+    let p_blk_tov = if inp.allow_release_block {
+        if is_rim_or_paint {
+            ((0.005 + 0.056 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.18)
+        } else {
+            ((0.001 + 0.014 * inp.c_geom) * (def_block_attr / 99.0)).clamp(0.0, 0.05)
+        }
+    } else {
+        0.0
+    };
 
-    // Foul given not blocked
+    // Foul given not blocked: open/lightly-contested jumpers (c_geom <= 0.30) have zero phantom foul contact;
+    // rim/paint finishes carry genuine body-collision foul rates, whereas perimeter/mid-range
+    // jumpers only draw fouls on heavy physical intrusion into the shooter's space.
     let draw_foul = f64::from(attrs[AttrIdx::DrawFoul]) / 99.0;
     let p_foul_given_noblk = if inp.release_foul {
         1.0
     } else {
+        let contact_scale = if is_rim_or_paint {
+            0.20 + 0.55 * inp.c_geom.min(0.75)
+        } else {
+            ((inp.c_geom - 0.30).max(0.0) * 0.55).min(0.45)
+        };
         (tunables.referee.shooting_foul_contact_base
-            * (0.4 + 0.8 * inp.c_geom)
+            * contact_scale
             * (0.65 + 0.7 * draw_foul)
             * (1.0 - 0.15 * (def_interior_attr / 99.0)))
-            .clamp(0.0, 0.45)
+            .clamp(0.0, 0.42)
     };
 
     let p_make_foul = sigmoid(eta_clean - 0.85).clamp(0.02, 0.72);
@@ -405,4 +568,251 @@ pub fn compute_pass_intercept_prob(
     let p_clean = (base * 0.45).clamp(0.0, 0.18);
     let p_deflect = (base * 0.55).clamp(0.0, 0.22);
     (p_clean, p_deflect)
+}
+
+/// 活球持球切球抢断与下手犯规风险博弈概率（每 0.1s 拍）。
+/// 基于真实几何距离、护球/抢断属性、动作暴露度（收球/突破/背打/夹击）与犯规谨慎度计算。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_live_onball_steal_and_foul_prob(
+    handler: &CompiledPlayerSnapshot,
+    defender: &CompiledPlayerSnapshot,
+    dist_m: f64,
+    reach_m: f64,
+    is_gathered: bool,
+    is_driving_or_post: bool,
+    is_double_teamed: bool,
+    foul_trouble_caution: f64,
+    tunables: &EngineTunables,
+) -> (f64, f64) {
+    if dist_m > reach_m {
+        return (0.0, 0.0);
+    }
+    let prox = (1.0 - dist_m / reach_m.max(0.25)).clamp(0.0, 1.0);
+    let def_steal = f64::from(defender.attributes[AttrIdx::Steal]) / 99.0;
+    let def_perim = f64::from(defender.attributes[AttrIdx::PerimeterDefense]) / 99.0;
+    let handle = f64::from(handler.attributes[AttrIdx::BallHandle]) / 99.0;
+    let strength = f64::from(handler.attributes[AttrIdx::Strength]) / 99.0;
+    let gamble = defender.tendencies.gamble_steal.clamp(0.0, 1.0);
+    let caution_scale = (1.0 - 0.55 * foul_trouble_caution.clamp(0.0, 1.0)).clamp(0.35, 1.0);
+
+    let mut exposure = 1.0;
+    if is_gathered {
+        exposure *= tunables.resolution.gathered_steal_hazard_mult;
+    }
+    if is_driving_or_post {
+        exposure *= 1.35;
+    }
+    if is_double_teamed {
+        exposure *= 1.45;
+    }
+
+    let skill_ratio =
+        (0.55 + 0.85 * def_steal + 0.35 * def_perim - 0.65 * handle - 0.25 * strength)
+            .clamp(0.20, 1.60);
+    let attempt_rate = tunables.resolution.steal_hazard_base
+        * 0.68
+        * prox
+        * (0.65 + 0.70 * gamble)
+        * caution_scale
+        * exposure;
+
+    let p_steal = (attempt_rate * skill_ratio).clamp(0.0, 0.045);
+    let foul_ratio = (0.35 + 0.50 * gamble + 0.40 * handle - 0.35 * def_perim - 0.25 * def_steal)
+        .clamp(0.15, 1.10);
+    let p_foul = (attempt_rate * 0.50 * foul_ratio).clamp(0.0, 0.025);
+    (p_steal, p_foul)
+}
+
+#[cfg(test)]
+mod m22_foul_discipline_tests {
+    use super::*;
+    use crate::config_ir::RuleSet;
+
+    #[test]
+    fn wide_open_jumper_has_zero_phantom_foul_while_contested_draws_foul() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut shooter = spec.home_team.players[0].clone();
+        shooter.attributes[AttrIdx::ThreePoint] = 88;
+        shooter.attributes[AttrIdx::DrawFoul] = 85;
+        let tunables = EngineTunables::default();
+
+        let base = ShotEvalInputs {
+            form: ShotForm::Jumper,
+            weak_hand_finish: false,
+            clutch: false,
+            assist_quality: 0.5,
+            zone: 3,
+            is_three: true,
+            dist_to_rim_m: 7.4,
+            is_catch_and_shoot: true,
+            c_geom: 0.0,
+            backboard_angle_factor: 0.0,
+            fatigue_penalty: 0.0,
+            rhythm_score: 0.0,
+            release_foul: false,
+            allow_release_block: false,
+            imbalance_logit_pen: 0.0,
+        };
+        let open_eval = compute_shot_probabilities(&shooter, &tunables, &[], base, 70.0, 65.0);
+        let open_foul = open_eval.p_and1 + open_eval.p_foul_miss;
+        assert_eq!(
+            open_foul, 0.0,
+            "wide-open 3PT jumper (c_geom=0) must not have phantom shooting fouls"
+        );
+
+        let contested_eval = compute_shot_probabilities(
+            &shooter,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.65,
+                ..base
+            },
+            70.0,
+            65.0,
+        );
+        let contested_foul = contested_eval.p_and1 + contested_eval.p_foul_miss;
+        assert!(
+            contested_foul > 0.02,
+            "heavily contested jumper should retain realistic foul probability (got {contested_foul})"
+        );
+    }
+
+    #[test]
+    fn m46_heavy_rim_wall_contest_reduces_make_prob_monotonically_and_caps_foul_subsidy() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            42,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut finisher = spec.home_team.players[0].clone();
+        finisher.attributes[AttrIdx::Layup] = 88;
+        finisher.attributes[AttrIdx::ContestedShot] = 86;
+        finisher.attributes[AttrIdx::DrawFoul] = 85;
+        let tunables = EngineTunables::default();
+
+        let base = ShotEvalInputs {
+            form: ShotForm::Layup,
+            weak_hand_finish: false,
+            clutch: false,
+            assist_quality: 0.2,
+            zone: 0,
+            is_three: false,
+            dist_to_rim_m: 1.1,
+            is_catch_and_shoot: false,
+            c_geom: 0.25,
+            backboard_angle_factor: 0.0,
+            fatigue_penalty: 0.0,
+            rhythm_score: 0.0,
+            release_foul: false,
+            allow_release_block: false,
+            imbalance_logit_pen: 0.0,
+        };
+        let light = compute_shot_probabilities(&finisher, &tunables, &[], base, 88.0, 88.0);
+        let tight = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.55,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let wall_75 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.75,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let wall_95 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.95,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        assert!(
+            light.p_make_clean > tight.p_make_clean + 0.06
+                && tight.p_make_clean > wall_95.p_make_clean + 0.10,
+            "rim make probability must decrease sharply into heavy rim wall: light={:.3}, tight={:.3}, wall95={:.3}",
+            light.p_make_clean,
+            tight.p_make_clean,
+            wall_95.p_make_clean
+        );
+        // Continuity check across c_geom = 0.30 and 0.45 thresholds
+        let below_30 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.299,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let above_30 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.301,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let below_45 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.449,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        let above_45 = compute_shot_probabilities(
+            &finisher,
+            &tunables,
+            &[],
+            ShotEvalInputs {
+                c_geom: 0.451,
+                ..base
+            },
+            88.0,
+            88.0,
+        );
+        assert!(
+            (below_30.p_make_clean - above_30.p_make_clean).abs() < 0.01
+                && (below_45.p_make_clean - above_45.p_make_clean).abs() < 0.01,
+            "rim_protect_pen must be continuous across 0.30 and 0.45 boundaries"
+        );
+        let foul_75 = wall_75.p_and1 + wall_75.p_foul_miss;
+        let foul_95 = wall_95.p_and1 + wall_95.p_foul_miss;
+        assert!(
+            (foul_95 - foul_75).abs() < 1.0e-6,
+            "extreme rim wall (c_geom > 0.75) must not add extra foul subsidy: foul75={foul_75:.4}, foul95={foul_95:.4}"
+        );
+    }
 }

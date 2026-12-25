@@ -4,7 +4,7 @@
 mod common;
 
 use common::make_init_spec_with_ruleset;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     CrashAssignments, DecisionPoint, MatchPolicies, PolicyRegistry, ReboundTarget, TeamSide,
 };
 use hoops_core::rules::set_clocks_exact_ds;
@@ -160,8 +160,8 @@ fn crash_count_changes_actor_duties_not_the_free_ball_path_or_control_rule() {
     let mut first_tick_positions = Vec::new();
     for count in [0u8, 1] {
         let crash_policy =
-            move |_: hoops_core::decision::DecisionRequest<'_, CrashAssignments>,
-                  _: &mut hoops_core::decision::DecisionRng<'_>| {
+            move |_: hoops_core::execution_hooks::DecisionRequest<'_, CrashAssignments>,
+                  _: &mut hoops_core::execution_hooks::DecisionRng<'_>| {
                 Ok(Some(if count == 0 {
                     [false; 5]
                 } else {
@@ -305,7 +305,7 @@ fn rebound_target_policy_cannot_move_an_actor_out_of_bounds() {
     let mut registry = PolicyRegistry::default();
     registry
         .register::<ReboundTarget, _>("bad", |_req, _| {
-            Ok(Some(hoops_core::decision::MovementChoice {
+            Ok(Some(hoops_core::execution_hooks::MovementChoice {
                 target_m: [1.0e6, -1.0e6],
                 tempo: 2.0,
                 action: None,
@@ -346,6 +346,313 @@ fn crash_assignment_cannot_exceed_configured_count() {
     assert_eq!(proposed.lock().unwrap().as_slice(), &[1]);
     assert_eq!(
         engine.first_policy_rejection().map(|e| e.error),
-        Some(hoops_core::decision::DecisionError::RejectedByEngine)
+        Some(hoops_core::execution_hooks::DecisionError::RejectedByEngine)
     );
+}
+
+#[test]
+fn boundary_save_deflects_reachable_loose_ball_inbounds_with_symmetry_and_no_invisible_wall() {
+    let mut saved_vels = [[0.0_f64; 3]; 2];
+    for (idx, sign) in [1.0_f64, -1.0].into_iter().enumerate() {
+        let (mut engine, mut sink) = scene(1, MatchPolicies::default());
+        let half_w = engine.geom.half_width_m;
+        // Place all players away except one legally in-bounds defender near the sideline.
+        for side in 0..2 {
+            for slot in 0..5 {
+                let r = engine.state.team_states[side].active_lineup_slots[slot];
+                let p = &mut engine.state.players[usize::from(r)];
+                p.x_m = 0.0;
+                p.y_m = 0.0;
+                p.vx_m_s = 0.0;
+                p.vy_m_s = 0.0;
+            }
+        }
+        let saver_r = engine.state.team_states[1].active_lineup_slots[0];
+        {
+            let sp = &mut engine.state.players[usize::from(saver_r)];
+            sp.x_m = 6.0 * sign;
+            sp.y_m = (half_w - 0.70) * sign;
+            sp.vx_m_s = 0.0;
+            sp.vy_m_s = 1.5 * sign;
+        }
+        // Loose ball airborne just past the sideline within physical lunging reach (~0.95 m).
+        engine.state.ball.position_m = [6.0 * sign, (half_w + 0.20) * sign, 1.45];
+        engine.state.ball.velocity_m_s = [0.2 * sign, 1.8 * sign, -0.4];
+        engine.state.ball.last_touched_by_slot = Some(5); // saver's team
+
+        step(&mut engine, &mut sink);
+        assert_eq!(
+            engine.state.game_phase,
+            GamePhase::ReboundScramble,
+            "reachable airborne boundary ball must be saved live back in-bounds"
+        );
+        assert!(
+            engine.state.ball.velocity_m_s[1] * sign < -1.0,
+            "saved ball must deflect back toward court interior (vel={:?})",
+            engine.state.ball.velocity_m_s
+        );
+        saved_vels[idx] = engine.state.ball.velocity_m_s;
+    }
+    // Verify 180-deg Home/Away symmetry of the boundary save.
+    assert!((saved_vels[0][0] + saved_vels[1][0]).abs() < 1.0e-6);
+    assert!((saved_vels[0][1] + saved_vels[1][1]).abs() < 1.0e-6);
+    assert!((saved_vels[0][2] - saved_vels[1][2]).abs() < 1.0e-6);
+
+    // Control case: with NO player within physical reach, the ball MUST go OOB (no invisible wall).
+    let (mut engine, mut sink) = scene(1, MatchPolicies::default());
+    let half_w = engine.geom.half_width_m;
+    for side in 0..2 {
+        for slot in 0..5 {
+            let r = engine.state.team_states[side].active_lineup_slots[slot];
+            let p = &mut engine.state.players[usize::from(r)];
+            p.x_m = 0.0;
+            p.y_m = 0.0;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+        }
+    }
+    engine.state.ball.position_m = [6.0, half_w - 0.15, 0.90];
+    engine.state.ball.velocity_m_s = [0.0, 3.5, -0.5];
+    for _ in 0..8 {
+        let _ = engine.step(&mut sink);
+        if engine.state.game_phase != GamePhase::ReboundScramble {
+            break;
+        }
+    }
+    assert_eq!(
+        engine.state.game_phase,
+        GamePhase::WhistlePendingCommit,
+        "uncontested ball heading out of bounds must trigger OOB with no invisible wall"
+    );
+    assert!(sink.events.iter().any(|ev| matches!(
+        ev.payload,
+        GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+            if rule_code == RuleCode::VIO_OOB as u16
+    )));
+}
+
+#[test]
+fn seed_42_rebound_oob_rate_is_physically_realistic() {
+    let spec = make_init_spec_with_ruleset(
+        42,
+        RuleSet::nba_default(),
+        "boston_five_out",
+        "mile_high_hub",
+        12,
+    );
+    let mut sink = VecSimSink::default();
+    let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init");
+    let mut cmds = Vec::new();
+    for _ in 0..7_200 {
+        let st = step_with_batch_ai(&mut engine, &mut sink, &mut cmds);
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+    }
+    let mut live_reb = 0u32;
+    let mut deadball_reb_oob = 0u32;
+    for ev in &sink.events {
+        if let GameRecordEventPayload::ReboundSecured {
+            is_deadball_team_reb,
+            ..
+        } = ev.payload
+        {
+            if is_deadball_team_reb != 0 {
+                deadball_reb_oob += 1;
+            } else {
+                live_reb += 1;
+            }
+        }
+    }
+    assert!(
+        live_reb >= 15,
+        "expected plentiful live rebounds in 1Q, got {live_reb}"
+    );
+    assert!(
+        deadball_reb_oob <= 3,
+        "dead-ball rebound OOBs should be rare (got {deadball_reb_oob} vs {live_reb} live rebounds)"
+    );
+}
+
+#[test]
+fn airborne_player_with_oob_reentry_pending_triggers_oob_on_rebound_touch() {
+    let (mut engine, mut sink) = scene(1, MatchPolicies::default());
+    let half_w = engine.geom.half_width_m;
+    for side in 0..2 {
+        for slot in 0..5 {
+            let r = engine.state.team_states[side].active_lineup_slots[slot];
+            let p = &mut engine.state.players[usize::from(r)];
+            p.x_m = 0.0;
+            p.y_m = 0.0;
+            p.z_m = 0.0;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.vz_m_s = 0.0;
+            p.oob_reentry_pending = false;
+        }
+    }
+    // Defender jumped from out of bounds (`oob_reentry_pending == true`) and is now airborne
+    // inside the sideline within reach of the loose ball.
+    let def_r = engine.state.team_states[1].active_lineup_slots[0];
+    {
+        let dp = &mut engine.state.players[usize::from(def_r)];
+        dp.x_m = 6.0;
+        dp.y_m = half_w - 0.35;
+        dp.z_m = 0.45;
+        dp.vz_m_s = 1.2;
+        dp.oob_reentry_pending = true;
+    }
+    engine.state.scramble_ticks = 6;
+    engine.state.ball.position_m = [6.0, half_w - 0.25, 1.55];
+    engine.state.ball.velocity_m_s = [0.0, 0.8, -0.5];
+    engine.state.ball.last_touched_by_slot = Some(5);
+
+    let _ = engine.step(&mut sink);
+    assert_eq!(
+        engine.state.game_phase,
+        GamePhase::WhistlePendingCommit,
+        "airborne player with oob_reentry_pending must trigger VIO_OOB on touch"
+    );
+    assert!(sink.events.iter().any(|ev| matches!(
+        ev.payload,
+        GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+            if rule_code == RuleCode::VIO_OOB as u16
+    )));
+}
+
+#[test]
+fn mid_tick_oob_floor_bounce_triggers_oob_before_any_save() {
+    let (mut engine, mut sink) = scene(1, MatchPolicies::default());
+    let half_w = engine.geom.half_width_m;
+    for side in 0..2 {
+        for slot in 0..5 {
+            let r = engine.state.team_states[side].active_lineup_slots[slot];
+            let p = &mut engine.state.players[usize::from(r)];
+            p.x_m = 0.0;
+            p.y_m = 0.0;
+            p.z_m = 0.0;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.oob_reentry_pending = false;
+        }
+    }
+    // Legally in-bounds defender right next to the sideline ready to save.
+    let def_r = engine.state.team_states[1].active_lineup_slots[0];
+    {
+        let dp = &mut engine.state.players[usize::from(def_r)];
+        dp.x_m = 6.0;
+        dp.y_m = half_w - 0.45;
+    }
+    // Ball starts just outside the sideline at z=0.24 falling at -5.0 m/s:
+    // it hits the OOB floor at t ~ 0.023 s and bounces back up to z ~ 0.34 m (> 0.14 m) by tick end.
+    engine.state.scramble_ticks = 6;
+    engine.state.ball.position_m = [6.0, half_w + 0.12, 0.24];
+    engine.state.ball.velocity_m_s = [0.0, 0.5, -5.0];
+    engine.state.ball.last_touched_by_slot = Some(5);
+
+    let _ = engine.step(&mut sink);
+    assert_eq!(
+        engine.state.game_phase,
+        GamePhase::WhistlePendingCommit,
+        "mid-tick OOB floor bounce must immediately trigger VIO_OOB even when end-of-tick z > 0.14"
+    );
+    assert!(
+        engine.state.oob_spot_xy[1] > half_w,
+        "OOB spot must record the exact mid-tick OOB floor contact point (got {:?})",
+        engine.state.oob_spot_xy
+    );
+    assert!(sink.events.iter().any(|ev| matches!(
+        ev.payload,
+        GameRecordEventPayload::ViolationTriggered { rule_code, .. }
+            if rule_code == RuleCode::VIO_OOB as u16
+    )));
+}
+
+#[test]
+fn saved_inward_ball_does_not_retrigger_save_and_opp_past_line_is_left_alone() {
+    // Part A (Issue 5): An already-saved ball flying fast inward near the boundary with
+    // scramble_ticks >= 14 must NOT re-trigger `execute_boundary_save_inbounds`.
+    {
+        let (mut engine, mut sink) = scene(1, MatchPolicies::default());
+        let half_w = engine.geom.half_width_m;
+        for side in 0..2 {
+            for slot in 0..5 {
+                let r = engine.state.team_states[side].active_lineup_slots[slot];
+                let p = &mut engine.state.players[usize::from(r)];
+                p.x_m = 0.0;
+                p.y_m = 0.0;
+                p.z_m = 0.0;
+                p.vx_m_s = 0.0;
+                p.vy_m_s = 0.0;
+                p.oob_reentry_pending = false;
+            }
+        }
+        let def_r = engine.state.team_states[1].active_lineup_slots[0];
+        {
+            let dp = &mut engine.state.players[usize::from(def_r)];
+            dp.x_m = 6.0;
+            dp.y_m = half_w - 0.55;
+            // High outward speed would trigger `must_save_tip` if `near_boundary_threat` were true.
+            dp.vy_m_s = 2.8;
+        }
+        engine.state.scramble_ticks = 16;
+        engine.state.ball.position_m = [6.0, half_w - 0.25, 1.55];
+        engine.state.ball.velocity_m_s = [0.0, -4.2, -0.4];
+        engine.state.ball.last_touched_by_slot = Some(5);
+
+        step(&mut engine, &mut sink);
+        assert_eq!(
+            engine.state.game_phase,
+            GamePhase::LiveBall,
+            "already-saved ball flying fast inward must be cleanly secured rather than re-triggering boundary save"
+        );
+    }
+
+    // Part B (Issue 6): When a loose ball has already crossed the boundary line
+    // (`min_boundary_clearance < 0.0`) and was last touched by the opponent, an in-bounds
+    // defender within reach must NOT touch it via either Path 1 or Path 2.
+    {
+        let (mut engine, mut sink) = scene(1, MatchPolicies::default());
+        let half_w = engine.geom.half_width_m;
+        for side in 0..2 {
+            for slot in 0..5 {
+                let r = engine.state.team_states[side].active_lineup_slots[slot];
+                let p = &mut engine.state.players[usize::from(r)];
+                p.x_m = 0.0;
+                p.y_m = 0.0;
+                p.z_m = 0.0;
+                p.vx_m_s = 0.0;
+                p.vy_m_s = 0.0;
+                p.oob_reentry_pending = false;
+            }
+        }
+        let def_r = engine.state.team_states[1].active_lineup_slots[0];
+        {
+            let dp = &mut engine.state.players[usize::from(def_r)];
+            dp.x_m = 6.0;
+            dp.y_m = half_w - 0.55;
+        }
+        engine.state.scramble_ticks = 6;
+        engine.state.ball.position_m = [6.0, half_w + 0.18, 1.40];
+        engine.state.ball.velocity_m_s = [0.0, 1.2, -0.4];
+        // Opponent (Home, slot 0) touched it last.
+        engine.state.ball.last_touched_by_slot = Some(0);
+
+        step(&mut engine, &mut sink);
+        assert_eq!(
+            engine.state.game_phase,
+            GamePhase::ReboundScramble,
+            "in-bounds defender must not secure or save an already-past-line ball last touched by opponent"
+        );
+        assert_eq!(
+            engine.state.ball.last_touched_by_slot,
+            Some(0),
+            "last_touched_by_slot must remain opponent so defender's team receives OOB possession"
+        );
+        assert!(
+            engine.state.ball.velocity_m_s[1] > 0.5,
+            "ball must continue moving OOB untouched (vel={:?})",
+            engine.state.ball.velocity_m_s
+        );
+    }
 }

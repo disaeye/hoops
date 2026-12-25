@@ -3,9 +3,11 @@ import { spawn } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-const root = path.resolve(import.meta.dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
 const configuredTarget = process.env.CARGO_TARGET_DIR ?? 'target';
 const releaseTarget = path.resolve(root, configuredTarget);
 const binary = process.env.HOOPS_TEST_SERVER ?? path.join(releaseTarget, 'release/hoops-server');

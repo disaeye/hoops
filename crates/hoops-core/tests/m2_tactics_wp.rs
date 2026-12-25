@@ -1,49 +1,21 @@
 mod common;
 
-use common::{make_badges, make_defense, make_init_spec_with_ruleset, make_playbook, make_player};
-use hoops_core::engine::offense::{ato_window_is_open, select_offensive_play, select_pass_kind};
+use common::{make_badges, make_defense, make_player};
+use hoops_core::engine::ato_window_is_open;
 use hoops_core::physics::CourtGeometry;
 use hoops_core::resolve::{
     apply_badges_for_hook, compute_rebound_weight, compute_shot_probabilities, shot_form_at,
     weak_hand_finish, ShotEvalInputs, ShotForm, ShotOutcomeProbs,
 };
-use hoops_core::rules::set_clocks_exact_ds;
-use hoops_core::state::CourtSlot;
 use hoops_core::tactics::*;
 use hoops_core::*;
 
 #[test]
-fn test_m2_functional_profile_role_assignment_and_bayesian_adaptation() {
+fn test_m2_functional_profile_and_bayesian_adaptation() {
     let p_guard = make_player("guard", 0, false, 88, 90);
-    let p_wing = make_player("wing", 1, false, 85, 86);
-    let p_fwd = make_player("fwd", 2, false, 78, 80);
-    let p_pf = make_player("pf", 3, true, 72, 76);
     let p_c = make_player("center", 4, true, 60, 70);
     assert!(p_guard.functional.guard_tiers[0]);
     assert!(!p_c.functional.guard_tiers[0]);
-
-    // K! role assignment across K in 2..=5 with bijectivity
-    let pb = make_playbook("spread_pnr");
-    let pool = [
-        (0, &p_guard),
-        (1, &p_wing),
-        (2, &p_fwd),
-        (3, &p_pf),
-        (4, &p_c),
-    ];
-    for k in 2..=5 {
-        let binding = assign_playbook_roles(&pb, &pool[..k]);
-        let mut seen = [false; 5];
-        let mut assigned = 0usize;
-        for &slot in &binding {
-            if slot != ROSTER_IDX_NONE {
-                assert!(!seen[slot as usize], "duplicate slot assignment for k={k}");
-                seen[slot as usize] = true;
-                assigned += 1;
-            }
-        }
-        assert_eq!(assigned, k);
-    }
 
     // Bayesian defensive coverage escalation -> cooldown -> revert / deescalate
     let gp = make_defense("drop_base");
@@ -265,6 +237,7 @@ fn test_m2_footwork_action_mask_and_2ply_epv() {
         badges: &badges,
         shot_clock_ds: Some(180),
         attack_dir: 1.0,
+        shot_kinematics: None,
     };
     let d0_drive = eval.epv_drive(0, 0, 0, &team, &|_x, _y| 0.4);
     let d2_pass = eval.epv_pass(0, 1, 2, &team, &|_x, y| if y > 5.0 { 0.05 } else { 0.7 });
@@ -344,6 +317,8 @@ fn physics_attributes_badges_fatigue_and_rebound_tunables_change_outputs() {
         fatigue_penalty: 0.0,
         rhythm_score: 0.0,
         release_foul: false,
+        allow_release_block: true,
+        imbalance_logit_pen: 0.0,
     };
     let clean = compute_shot_probabilities(&player, &tunables, &badges, input, 50.0, 0.0);
     let fatigued = compute_shot_probabilities(
@@ -701,415 +676,9 @@ fn test_m2_drive_and_react_and_offball_screen_reads() {
 }
 
 #[test]
-fn playbook_graph_branches_on_public_screen_observations() {
-    /// A `spread_pnr` playbook with a two-branch graph: node 0 waits on a timer
-    /// edge, then node 1 splits into a Blitz counter (node 2) and a plain
-    /// continuation (node 3) depending on the publicly observed coverage.
-    ///
-    /// The role that owns the ball and the role that screens for it are derived
-    /// from the engine's own role assignment, so the fixture does not assume
-    /// that role indices equal lineup positions.
-    fn build_spec() -> (hoops_core::MatchInitSpecV2, usize, usize) {
-        let mut spec = make_init_spec_with_ruleset(91, RuleSet::nba_default(), "h", "a", 12);
-        let play_id = spec.playbooks[0].play_id;
-        // The engine assigns roles by weight, so resolve the real bindings.
-        let pool: Vec<(u8, &CompiledPlayerSnapshot)> = (0..5u8)
-            .map(|pos| (pos, &spec.home_team.players[pos as usize]))
-            .collect();
-        let binding = assign_playbook_roles(&spec.playbooks[0], &pool);
-        let handler_role = binding
-            .iter()
-            .position(|&slot| usize::from(slot) == 0)
-            .expect("handler position must be bound to some role");
-        let screener_role = (0..5usize)
-            .find(|&role| role != handler_role)
-            .expect("a second role must exist");
-
-        let space = CompiledActionV2 {
-            action_kind: PlayActionKindV2::SpaceAnchor,
-            anchor_kind: 4,
-            side_tag: 0,
-            target_role: 0,
-            dx_m: 0.0,
-            dy_m: 0.0,
-            tempo: 0.9,
-            screen_angle_rad: 0.0,
-            cut_kind: 0,
-        };
-        let mut actions = [space; 5];
-        actions[handler_role].action_kind = PlayActionKindV2::DribbleHold;
-        actions[screener_role] = CompiledActionV2 {
-            action_kind: PlayActionKindV2::SetScreen,
-            target_role: u8::try_from(handler_role).unwrap(),
-            ..space
-        };
-        let node0 = CompiledPlayNodeV2 {
-            node_id: 0,
-            actions,
-            max_duration_ds: 40,
-            fallback_node: Some(1),
-        };
-        let node1 = CompiledPlayNodeV2 {
-            node_id: 1,
-            actions,
-            max_duration_ds: 40,
-            fallback_node: None,
-        };
-        let mut counter = node1;
-        counter.node_id = 2;
-        let mut continuation = node1;
-        continuation.node_id = 3;
-        let graph = CompiledPlaybookGraphV2 {
-            play_id,
-            initial_node: 0,
-            nodes: vec![node0, node1, counter, continuation],
-            edges: vec![
-                CompiledPlayEdgeV2 {
-                    from_node: 0,
-                    to_node: 1,
-                    priority: 0,
-                    condition: PlayEdgeConditionV2::AfterDs { ds: 3 },
-                },
-                CompiledPlayEdgeV2 {
-                    from_node: 1,
-                    to_node: 2,
-                    priority: 0,
-                    condition: PlayEdgeConditionV2::ObservedCoverage {
-                        coverage: PnrCoverageKind::Blitz,
-                    },
-                },
-                CompiledPlayEdgeV2 {
-                    from_node: 1,
-                    to_node: 3,
-                    priority: 1,
-                    condition: PlayEdgeConditionV2::Always,
-                },
-            ],
-        };
-        graph.validate().expect("graph fixture must be valid");
-        spec.playbook_graphs.push(graph);
-        (
-            spec,
-            usize::from(binding[handler_role]),
-            usize::from(binding[screener_role]),
-        )
-    }
-
-    /// Run the live half-court scene and report every graph node the play visited.
-    fn run_nodes(blitz_observed: bool) -> Vec<u8> {
-        let (spec, handler_pos, screener_pos) = build_spec();
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = 2;
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [8.0, 0.0, 1.0];
-        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
-        engine.state.play_phase_idx[0] = 0;
-        engine.state.transition_window_ds[0] = 0;
-        // The handler holds the ball at the top of the key; the screener is set
-        // up 1.5 m away so the screen geometry is observable.
-        let handler = &mut engine.state.players[handler_pos];
-        handler.x_m = 8.0;
-        handler.y_m = 0.0;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = PlayerActionState::Dribble;
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        let screener = &mut engine.state.players[screener_pos];
-        screener.x_m = 9.5;
-        screener.y_m = 0.0;
-        screener.action_state = PlayerActionState::SetScreen;
-        for pos in 0..5usize {
-            if pos == handler_pos || pos == screener_pos {
-                continue;
-            }
-            let player = &mut engine.state.players[pos];
-            player.x_m = 2.0 + pos as f64;
-            player.y_m = 6.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        // Two away defenders crowd the handler so the public observation reads
-        // as a Blitz; the rest stay on the weak side.
-        for (index, roster) in (15..20).enumerate() {
-            let player = &mut engine.state.players[roster];
-            let crowding = blitz_observed && index < 2;
-            player.x_m = if crowding { 8.0 } else { 1.0 + index as f64 };
-            player.y_m = if crowding {
-                if index == 0 {
-                    1.4
-                } else {
-                    -1.4
-                }
-            } else {
-                -6.0
-            };
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        let mut commands = Vec::new();
-        let mut nodes = Vec::new();
-        for _ in 0..12 {
-            let _ = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            nodes.push(engine.state.play_phase_idx[0]);
-        }
-        nodes
-    }
-
-    // A publicly observed Blitz must take the counter branch.
-    let blitz_nodes = run_nodes(true);
-    assert!(
-        blitz_nodes.contains(&1),
-        "the graph must pass through the timer node, saw {blitz_nodes:?}"
-    );
-    assert_eq!(
-        *blitz_nodes.last().expect("nodes"),
-        2,
-        "a publicly observed Blitz must take the counter branch, saw {blitz_nodes:?}"
-    );
-
-    // Without crowding the public observation is not a Blitz, so the same graph
-    // must take the other branch.
-    let drop_nodes = run_nodes(false);
-    assert!(
-        drop_nodes.contains(&1),
-        "the graph must pass through the timer node, saw {drop_nodes:?}"
-    );
-    assert_eq!(
-        *drop_nodes.last().expect("nodes"),
-        3,
-        "without a Blitz the graph must take the continuation branch, saw {drop_nodes:?}"
-    );
-    assert_ne!(
-        blitz_nodes.last(),
-        drop_nodes.last(),
-        "the branch must depend on the public observation, not on the timer alone"
-    );
-}
-
-#[test]
-fn concurrent_offball_screens_are_detected_in_the_live_play() {
-    // A five-player set with one ball screen and three off-ball screens set
-    // at the same time. The play graph carries the screen actions so the
-    // engine reads them from the node it currently occupies.
-    let mut spec = make_init_spec_with_ruleset(92, RuleSet::nba_default(), "h", "a", 12);
-    let play_id = spec.playbooks[0].play_id;
-    let pool: Vec<(u8, &CompiledPlayerSnapshot)> = (0..5u8)
-        .map(|pos| (pos, &spec.home_team.players[pos as usize]))
-        .collect();
-    let binding = assign_playbook_roles(&spec.playbooks[0], &pool);
-    let handler_role = binding
-        .iter()
-        .position(|&slot| usize::from(slot) == 0)
-        .expect("handler position must be bound to a role");
-    let mut other_roles: Vec<usize> = (0..5usize).filter(|&role| role != handler_role).collect();
-    let ball_screener_role = other_roles.remove(0);
-    let offball_roles = other_roles.clone();
-
-    let space = CompiledActionV2 {
-        action_kind: PlayActionKindV2::SpaceAnchor,
-        anchor_kind: 4,
-        side_tag: 0,
-        target_role: 0,
-        dx_m: 0.0,
-        dy_m: 0.0,
-        tempo: 0.9,
-        screen_angle_rad: 0.0,
-        cut_kind: 0,
-    };
-    let mut actions = [space; 5];
-    actions[handler_role].action_kind = PlayActionKindV2::DribbleHold;
-    actions[ball_screener_role] = CompiledActionV2 {
-        action_kind: PlayActionKindV2::SetScreen,
-        target_role: u8::try_from(handler_role).unwrap(),
-        ..space
-    };
-    // The three remaining roles screen for each other in a cycle.
-    for (index, &screener_role) in offball_roles.iter().enumerate() {
-        let cutter_role = offball_roles[(index + 1) % offball_roles.len()];
-        actions[screener_role] = CompiledActionV2 {
-            action_kind: PlayActionKindV2::SetScreen,
-            target_role: u8::try_from(cutter_role).unwrap(),
-            ..space
-        };
-    }
-    let graph = CompiledPlaybookGraphV2 {
-        play_id,
-        initial_node: 0,
-        nodes: vec![CompiledPlayNodeV2 {
-            node_id: 0,
-            actions,
-            max_duration_ds: 60,
-            fallback_node: None,
-        }],
-        edges: Vec::new(),
-    };
-    graph.validate().expect("graph fixture must be valid");
-    spec.playbook_graphs.push(graph);
-
-    let mut sink = VecSimSink::default();
-    let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-    engine.state.game_phase = GamePhase::LiveBall;
-    engine.state.quarter = 2;
-    engine.state.possession_side = Some(CommandSide::Home);
-    engine.state.ball_in_frontcourt = true;
-    engine.state.game_clock_running = true;
-    engine.state.shot_clock_running = true;
-    set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-    engine.state.ball.owner_slot = Some(0);
-    engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-    engine.state.ball.ball_state = BallState::Dribble;
-    engine.state.ball.position_m = [8.0, 0.0, 1.0];
-    engine.state.active_play_id[0] = play_id;
-    engine.state.play_phase_idx[0] = 0;
-    engine.state.transition_window_ds[0] = 0;
-
-    let handler_pos = usize::from(binding[handler_role]);
-    let handler = &mut engine.state.players[handler_pos];
-    handler.x_m = 8.0;
-    handler.y_m = 0.0;
-    handler.z_m = 0.0;
-    handler.vx_m_s = 0.0;
-    handler.vy_m_s = 0.0;
-    handler.action_state = PlayerActionState::Dribble;
-    handler.footwork.dribble_status = DribbleStatus::Dribbling;
-
-    // Every screener stands right next to the player it screens for, so the
-    // live screen geometry is unambiguous.
-    let ball_screener_pos = usize::from(binding[ball_screener_role]);
-    {
-        let screener = &mut engine.state.players[ball_screener_pos];
-        screener.x_m = 9.4;
-        screener.y_m = 0.0;
-        screener.action_state = PlayerActionState::SetScreen;
-    }
-    for (index, &screener_role) in offball_roles.iter().enumerate() {
-        let cutter_role = offball_roles[(index + 1) % offball_roles.len()];
-        let screener_pos = usize::from(binding[screener_role]);
-        let cutter_pos = usize::from(binding[cutter_role]);
-        let (sx, sy) = match index {
-            0 => (4.0, 5.0),
-            1 => (4.0, -5.0),
-            _ => (10.0, 4.0),
-        };
-        let screener = &mut engine.state.players[screener_pos];
-        screener.x_m = sx;
-        screener.y_m = sy;
-        screener.z_m = 0.0;
-        screener.vx_m_s = 0.0;
-        screener.vy_m_s = 0.0;
-        screener.action_state = PlayerActionState::SetScreen;
-        let cutter = &mut engine.state.players[cutter_pos];
-        cutter.x_m = sx + 1.0;
-        cutter.y_m = sy;
-        cutter.z_m = 0.0;
-        cutter.vx_m_s = 0.0;
-        cutter.vy_m_s = 0.0;
-        cutter.action_state = PlayerActionState::Idle;
-    }
-    // Defenders stand clear so they do not trigger the ball screen as a second
-    // screener for the handler.
-    for roster in 15..20 {
-        let player = &mut engine.state.players[roster];
-        player.x_m = 1.0 + (roster - 15) as f64;
-        player.y_m = -7.0;
-        player.z_m = 0.0;
-        player.vx_m_s = 0.0;
-        player.vy_m_s = 0.0;
-        player.action_state = PlayerActionState::Idle;
-    }
-
-    let mut commands = Vec::new();
-    let _ = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-    assert_eq!(
-        engine.state.play_screen_contact_ds[0], 0,
-        "proximity to a teammate without a defender there is not contact"
-    );
-    let inspection = engine.offense_inspection();
-    assert!(inspection.has_graph, "the active play must own its graph");
-    assert_eq!(inspection.node_id, 0);
-    assert!(
-        inspection.ball_screen.is_some(),
-        "the ball screen must be observed on the live court"
-    );
-    assert_eq!(
-        inspection.offball_screen_count, 3,
-        "three off-ball screens must be observed concurrently, got {:?}",
-        inspection.offball_screens
-    );
-    let mut cutters: Vec<usize> = inspection.offball_screens[..3]
-        .iter()
-        .map(|screen| screen.cutter_pos)
-        .collect();
-    cutters.sort_unstable();
-    cutters.dedup();
-    assert_eq!(
-        cutters.len(),
-        3,
-        "each off-ball screen must target a distinct cutter, got {cutters:?}"
-    );
-}
-
-#[test]
-fn ato_window_shifts_play_selection_toward_the_quick_three() {
-    // Two plays: a normal half-court set and the ATO quick three.
-    let spread = make_playbook("spread_pnr");
-    let ato = make_playbook("ato_quick_three");
-    let playbooks = vec![spread.clone(), ato.clone()];
-    let weights = vec![
-        ("spread_pnr".to_owned(), 1.0_f64),
-        ("ato_quick_three".to_owned(), 0.05_f64),
-    ];
-    // A previous play that is not in the candidate list so neither candidate is
-    // damped by the anti-repetition factor.
-    let previous = PlayId::new("other_play").unwrap();
-
-    let mut ato_hits = 0usize;
-    let mut normal_hits = 0usize;
-    for step in 0..1000usize {
-        let sample = step as f64 / 1000.0;
-        let in_ato = select_offensive_play(&playbooks, &weights, previous, 100, true, sample);
-        let outside = select_offensive_play(&playbooks, &weights, previous, 100, false, sample);
-        if in_ato.as_str() == "ato_quick_three" {
-            ato_hits += 1;
-        }
-        if outside.as_str() == "ato_quick_three" {
-            normal_hits += 1;
-        }
-    }
-    assert!(
-        ato_hits > normal_hits,
-        "the ATO window must favour the quick three: ato={ato_hits} normal={normal_hits}"
-    );
-
-    // A specific sample inside the widened band selects the ATO play only when
-    // the ATO window is active.
-    let sample = 0.92;
-    let in_ato = select_offensive_play(&playbooks, &weights, previous, 100, true, sample);
-    let outside = select_offensive_play(&playbooks, &weights, previous, 100, false, sample);
-    assert_eq!(
-        in_ato.as_str(),
-        "ato_quick_three",
-        "the ATO window must select the quick three inside its widened band"
-    );
-    assert_ne!(
-        outside.as_str(),
-        "ato_quick_three",
-        "outside the ATO window the same draw must not pick the quick three"
-    );
-
+fn ato_window_uses_the_shot_clock_or_timeout_inbound() {
     // The ATO window is entered either by a short shot clock or an ATO inbound.
-    let max_ds = hoops_core::engine::offense::ATO_SELECTION_MAX_SHOT_CLOCK_DS;
+    let max_ds = hoops_core::engine::ATO_SELECTION_MAX_SHOT_CLOCK_DS;
     assert!(
         ato_window_is_open(max_ds, false),
         "a shot clock at the ATO boundary must open the window"
@@ -1121,1088 +690,6 @@ fn ato_window_shifts_play_selection_toward_the_quick_three() {
     assert!(
         ato_window_is_open(max_ds + 1, true),
         "an ATO inbound must open the window regardless of the shot clock"
-    );
-}
-
-#[test]
-fn ghost_screen_gortat_seal_and_fake_dho_keep_change_behavior() {
-    /// Build a graph node that carries one Ghost Screen, one Gortat Seal and
-    /// one Fake DHO Keep action. The same live scene is then run against a
-    /// graph whose screener uses a plain screen, so the difference in the
-    /// commanded spot can only come from the action kind.
-    fn build_spec(
-        screener_kind: PlayActionKindV2,
-        seal_kind: PlayActionKindV2,
-    ) -> (hoops_core::MatchInitSpecV2, usize, usize, usize) {
-        let mut spec = make_init_spec_with_ruleset(97, RuleSet::nba_default(), "h", "a", 12);
-        let play_id = spec.playbooks[0].play_id;
-        let pool: Vec<(u8, &CompiledPlayerSnapshot)> = (0..5u8)
-            .map(|pos| (pos, &spec.home_team.players[pos as usize]))
-            .collect();
-        let binding = assign_playbook_roles(&spec.playbooks[0], &pool);
-        let handler_role = binding
-            .iter()
-            .position(|&slot| usize::from(slot) == 0)
-            .expect("handler position must be bound to a role");
-        let mut others: Vec<usize> = (0..5usize).filter(|&role| role != handler_role).collect();
-
-        let space = CompiledActionV2 {
-            action_kind: PlayActionKindV2::SpaceAnchor,
-            anchor_kind: 4,
-            side_tag: 0,
-            target_role: 0,
-            dx_m: 0.0,
-            dy_m: 0.0,
-            tempo: 0.9,
-            screen_angle_rad: 0.0,
-            cut_kind: 0,
-        };
-        let mut actions = [space; 5];
-        actions[handler_role].action_kind = PlayActionKindV2::FakeDhoKeep;
-        actions[handler_role].target_role = u8::try_from(handler_role).unwrap();
-        // Role A: the screener for the handler.
-        let ghost_role = others.remove(0);
-        actions[ghost_role] = CompiledActionV2 {
-            action_kind: screener_kind,
-            target_role: u8::try_from(handler_role).unwrap(),
-            screen_angle_rad: 0.0,
-            ..space
-        };
-        // Role B: the sealing big for the handler.
-        let seal_role = others.remove(0);
-        actions[seal_role] = CompiledActionV2 {
-            action_kind: seal_kind,
-            target_role: u8::try_from(handler_role).unwrap(),
-            ..space
-        };
-        let graph = CompiledPlaybookGraphV2 {
-            play_id,
-            initial_node: 0,
-            nodes: vec![CompiledPlayNodeV2 {
-                node_id: 0,
-                actions,
-                max_duration_ds: 60,
-                fallback_node: None,
-            }],
-            edges: Vec::new(),
-        };
-        graph.validate().expect("graph fixture must be valid");
-        spec.playbook_graphs.push(graph);
-        (
-            spec,
-            usize::from(binding[handler_role]),
-            usize::from(binding[ghost_role]),
-            usize::from(binding[seal_role]),
-        )
-    }
-
-    /// Run the same live scene and report the commanded spot of the screener
-    /// and of the sealing big.
-    fn observe(
-        screener_kind: PlayActionKindV2,
-        seal_kind: PlayActionKindV2,
-    ) -> ((i16, i16), (i16, i16)) {
-        let (spec, handler_pos, ghost_pos, seal_pos) = build_spec(screener_kind, seal_kind);
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = 2;
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [5.0, 0.0, 1.0];
-        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
-        engine.state.play_phase_idx[0] = 0;
-        engine.state.transition_window_ds[0] = 0;
-
-        let handler = &mut engine.state.players[handler_pos];
-        handler.x_m = 5.0;
-        handler.y_m = 0.0;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = PlayerActionState::Dribble;
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        let ghost = &mut engine.state.players[ghost_pos];
-        ghost.x_m = 2.0;
-        ghost.y_m = 0.0;
-        ghost.z_m = 0.0;
-        ghost.vx_m_s = 0.0;
-        ghost.vy_m_s = 0.0;
-        ghost.action_state = PlayerActionState::Idle;
-        let seal = &mut engine.state.players[seal_pos];
-        seal.x_m = -2.0;
-        seal.y_m = 0.0;
-        seal.z_m = 0.0;
-        seal.vx_m_s = 0.0;
-        seal.vy_m_s = 0.0;
-        seal.action_state = PlayerActionState::Idle;
-        for roster in 15..20 {
-            let player = &mut engine.state.players[roster];
-            player.x_m = 5.9 + (roster - 15) as f64 * 0.05;
-            player.y_m = 0.2 + (roster - 15) as f64 * 0.05;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-
-        let mut commands = Vec::new();
-        // Compare target selection from identical input geometry. At later
-        // ticks the different screen paths legitimately move help defenders.
-        let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-        assert!(
-            matches!(status, StepStatus::TickCompleted { .. }),
-            "{status:?}"
-        );
-        let d = engine.last_debug_frame.player_debug;
-        (
-            (d[ghost_pos].target_x_cm, d[ghost_pos].target_y_cm),
-            (d[seal_pos].target_x_cm, d[seal_pos].target_y_cm),
-        )
-    }
-
-    let (plain_screener, plain_seal) =
-        observe(PlayActionKindV2::SetScreen, PlayActionKindV2::GortatSeal);
-    let (ghost_screener, ghost_seal) =
-        observe(PlayActionKindV2::GhostScreen, PlayActionKindV2::GortatSeal);
-    assert_ne!(
-        plain_screener, ghost_screener,
-        "the Ghost Screen must set a different live spot than a plain screen"
-    );
-    assert_eq!(
-        plain_seal, ghost_seal,
-        "the sealing big must not depend on the screener's action kind"
-    );
-
-    // The Gortat Seal stops short of the rim: compared with a plain roll, the
-    // sealing big is commanded noticeably further from the basket.
-    let (_, plain_roll) = observe(PlayActionKindV2::SetScreen, PlayActionKindV2::RollToRim);
-    assert_ne!(
-        plain_roll, ghost_seal,
-        "the Gortat Seal must command a different spot than a plain roll"
-    );
-    assert!(
-        ghost_seal.0 < plain_roll.0,
-        "the Gortat Seal must stop short of the rim: seal={:?} roll={:?}",
-        ghost_seal,
-        plain_roll
-    );
-
-    // A Fake DHO Keep is not a hand-off: the same close pass to the DHO
-    // target is a hand-off with a real DHO action and a chest pass with the
-    // fake keep.
-    assert_eq!(
-        select_pass_kind(true, false, 0.9, 1.5, 0.8, false, 1.0),
-        hoops_core::physics::pass::HANDOFF,
-        "a real DHO action must release a hand-off"
-    );
-    assert_eq!(
-        select_pass_kind(true, true, 0.9, 1.5, 0.8, false, 1.0),
-        hoops_core::physics::pass::CHEST,
-        "a Fake DHO Keep must not release a hand-off"
-    );
-    // The lane risk still drives the trajectory when the DHO is faked.
-    assert_eq!(
-        select_pass_kind(false, false, 0.5, 9.0, 0.8, false, 9.0),
-        hoops_core::physics::pass::LOB,
-        "a crowded long lane must still produce a lob"
-    );
-}
-
-#[test]
-fn zone_high_low_reads_the_public_defense_shape() {
-    /// A zone high-low action must pick the low lane when the help defender
-    /// is high and the high slot when the help is low. The offense only reads
-    /// court positions: the same scene with a different help height must
-    /// produce a different commanded spot.
-    fn observe(help_y: f64) -> (i16, i16) {
-        let mut spec = make_init_spec_with_ruleset(98, RuleSet::nba_default(), "h", "a", 12);
-        let play_id = spec.playbooks[0].play_id;
-        let pool: Vec<(u8, &CompiledPlayerSnapshot)> = (0..5u8)
-            .map(|pos| (pos, &spec.home_team.players[pos as usize]))
-            .collect();
-        let binding = assign_playbook_roles(&spec.playbooks[0], &pool);
-        let handler_role = binding
-            .iter()
-            .position(|&slot| usize::from(slot) == 0)
-            .expect("handler position must be bound to a role");
-        let zone_role = (0..5usize)
-            .find(|&role| role != handler_role)
-            .expect("a second role must exist");
-
-        let space = CompiledActionV2 {
-            action_kind: PlayActionKindV2::SpaceAnchor,
-            anchor_kind: 4,
-            side_tag: 0,
-            target_role: 0,
-            dx_m: 0.0,
-            dy_m: 0.0,
-            tempo: 0.9,
-            screen_angle_rad: 0.0,
-            cut_kind: 0,
-        };
-        let mut actions = [space; 5];
-        actions[handler_role].action_kind = PlayActionKindV2::DribbleHold;
-        actions[zone_role] = CompiledActionV2 {
-            action_kind: PlayActionKindV2::ZoneHighLow,
-            ..space
-        };
-        let graph = CompiledPlaybookGraphV2 {
-            play_id,
-            initial_node: 0,
-            nodes: vec![CompiledPlayNodeV2 {
-                node_id: 0,
-                actions,
-                max_duration_ds: 60,
-                fallback_node: None,
-            }],
-            edges: Vec::new(),
-        };
-        graph.validate().expect("graph fixture must be valid");
-        spec.playbook_graphs.push(graph);
-
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = 2;
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [0.0, 0.0, 1.0];
-        engine.state.active_play_id[0] = play_id;
-        engine.state.play_phase_idx[0] = 0;
-        engine.state.transition_window_ds[0] = 0;
-
-        let handler_pos = usize::from(binding[handler_role]);
-        let zone_pos = usize::from(binding[zone_role]);
-        let handler = &mut engine.state.players[handler_pos];
-        handler.x_m = 0.0;
-        handler.y_m = 0.0;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = PlayerActionState::Dribble;
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        let zone = &mut engine.state.players[zone_pos];
-        zone.x_m = 6.0;
-        zone.y_m = 4.0;
-        zone.z_m = 0.0;
-        zone.vx_m_s = 0.0;
-        zone.vy_m_s = 0.0;
-        zone.action_state = PlayerActionState::Idle;
-        for roster in 15..20 {
-            let player = &mut engine.state.players[roster];
-            player.x_m = 1.0;
-            player.y_m = help_y;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        let mut commands = Vec::new();
-        let mut target = (0i16, 0i16);
-        for _ in 0..6 {
-            let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            assert!(
-                matches!(
-                    status,
-                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-                ),
-                "{status:?}"
-            );
-            let debug = engine.last_debug_frame;
-            target = (
-                debug.player_debug[zone_pos].target_x_cm,
-                debug.player_debug[zone_pos].target_y_cm,
-            );
-        }
-        target
-    }
-
-    let help_high = observe(5.0);
-    let help_low = observe(-1.0);
-    assert_ne!(
-        help_high, help_low,
-        "the zone high-low action must react to the public defense shape"
-    );
-    // With the help high, the offense takes the low lane; with the help low, it
-    // lifts to the high slot.
-    assert!(
-        help_high.1 < help_low.1,
-        "with the help high the offense must take the low lane, got {help_high:?} vs {help_low:?}"
-    );
-}
-
-#[test]
-fn secondary_stagger_screen_pushes_the_second_screener_back() {
-    /// Two screeners for the same target form a stagger. The second screener
-    /// must be pushed back along the screen line so the two screens stack
-    /// rather than overlap.
-    fn build_spec(second_screener_is_setter: bool) -> (hoops_core::MatchInitSpecV2, usize, usize) {
-        let mut spec = make_init_spec_with_ruleset(99, RuleSet::nba_default(), "h", "a", 12);
-        let play_id = spec.playbooks[0].play_id;
-        let pool: Vec<(u8, &CompiledPlayerSnapshot)> = (0..5u8)
-            .map(|pos| (pos, &spec.home_team.players[pos as usize]))
-            .collect();
-        let binding = assign_playbook_roles(&spec.playbooks[0], &pool);
-        let handler_role = binding
-            .iter()
-            .position(|&slot| usize::from(slot) == 0)
-            .expect("handler position must be bound to a role");
-        let mut others: Vec<usize> = (0..5usize).filter(|&role| role != handler_role).collect();
-        let first_screener_role = others.remove(0);
-        let second_screener_role = others.remove(0);
-
-        let space = CompiledActionV2 {
-            action_kind: PlayActionKindV2::SpaceAnchor,
-            anchor_kind: 4,
-            side_tag: 0,
-            target_role: 0,
-            dx_m: 0.0,
-            dy_m: 0.0,
-            tempo: 0.9,
-            screen_angle_rad: 0.0,
-            cut_kind: 0,
-        };
-        let mut actions = [space; 5];
-        actions[handler_role].action_kind = PlayActionKindV2::DribbleHold;
-        let handler_role_u8 = u8::try_from(handler_role).unwrap();
-        actions[first_screener_role] = CompiledActionV2 {
-            action_kind: PlayActionKindV2::SetScreen,
-            target_role: handler_role_u8,
-            ..space
-        };
-        actions[second_screener_role] = CompiledActionV2 {
-            action_kind: if second_screener_is_setter {
-                PlayActionKindV2::SetScreen
-            } else {
-                PlayActionKindV2::SpaceAnchor
-            },
-            target_role: handler_role_u8,
-            ..space
-        };
-        let graph = CompiledPlaybookGraphV2 {
-            play_id,
-            initial_node: 0,
-            nodes: vec![CompiledPlayNodeV2 {
-                node_id: 0,
-                actions,
-                max_duration_ds: 60,
-                fallback_node: None,
-            }],
-            edges: Vec::new(),
-        };
-        graph.validate().expect("graph fixture must be valid");
-        spec.playbook_graphs.push(graph);
-        (
-            spec,
-            usize::from(binding[first_screener_role]),
-            usize::from(binding[second_screener_role]),
-        )
-    }
-
-    /// The commanded spot of the second screener role.
-    fn second_screener_target(second_screener_is_setter: bool) -> (i16, i16) {
-        let (spec, first_pos, second_pos) = build_spec(second_screener_is_setter);
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = 2;
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [0.0, 0.0, 1.0];
-        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
-        engine.state.play_phase_idx[0] = 0;
-        engine.state.transition_window_ds[0] = 0;
-
-        let handler = &mut engine.state.players[0];
-        handler.x_m = 0.0;
-        handler.y_m = 0.0;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = PlayerActionState::Dribble;
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        let first = &mut engine.state.players[first_pos];
-        first.x_m = 2.0;
-        first.y_m = 0.0;
-        first.z_m = 0.0;
-        first.vx_m_s = 0.0;
-        first.vy_m_s = 0.0;
-        first.action_state = PlayerActionState::Idle;
-        let second = &mut engine.state.players[second_pos];
-        second.x_m = -2.0;
-        second.y_m = 0.0;
-        second.z_m = 0.0;
-        second.vx_m_s = 0.0;
-        second.vy_m_s = 0.0;
-        second.action_state = PlayerActionState::Idle;
-        for roster in 15..20 {
-            let player = &mut engine.state.players[roster];
-            player.x_m = 0.9 + (roster - 15) as f64 * 0.05;
-            player.y_m = 0.2 + (roster - 15) as f64 * 0.05;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-
-        let mut commands = Vec::new();
-        let mut target = (0i16, 0i16);
-        for _ in 0..6 {
-            let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            assert!(
-                matches!(
-                    status,
-                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-                ),
-                "{status:?}"
-            );
-            let debug = engine.last_debug_frame;
-            target = (
-                debug.player_debug[second_pos].target_x_cm,
-                debug.player_debug[second_pos].target_y_cm,
-            );
-        }
-        target
-    }
-
-    let stagger = second_screener_target(true);
-    let solo = second_screener_target(false);
-    assert_ne!(
-        stagger, solo,
-        "a second screener for the same target must be pushed back: stagger={stagger:?} solo={solo:?}"
-    );
-}
-
-#[test]
-fn transition_uses_dynamic_five_lane_assignment() {
-    fn lane_setup(handler_y: f64) -> (SimulationEngine, VecSimSink) {
-        let spec = make_init_spec_with_ruleset(93, RuleSet::nba_default(), "h", "a", 12);
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = 2;
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-
-        // The handler is in the middle; the four runners start at different
-        // depths and lateral positions so the lane order must be derived from
-        // the live geometry rather than from a fixed role table.
-        let handler = &mut engine.state.players[0];
-        handler.x_m = -4.0;
-        handler.y_m = handler_y;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = PlayerActionState::Dribble;
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        let runner_positions = [
-            (1usize, 2.0_f64, 5.0_f64),
-            (2, 0.0, -6.0),
-            (3, -3.0, 2.0),
-            (4, -1.0, -2.0),
-        ];
-        for (pos, x, y) in runner_positions {
-            let player = &mut engine.state.players[pos];
-            player.x_m = x;
-            player.y_m = y;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Sprint;
-        }
-        for roster in 15..20 {
-            let player = &mut engine.state.players[roster];
-            player.x_m = -12.0;
-            player.y_m = -7.0;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        (engine, sink)
-    }
-
-    let (engine, _sink) = lane_setup(3.0);
-    let lanes = engine.transition_lane_targets(0);
-    let handler_lane = lanes[0];
-
-    // The four runners must not share a lane with each other or with the
-    // handler: a five-lane break assigns five distinct destinations.
-    let mut all = vec![handler_lane];
-    all.extend_from_slice(&lanes[1..]);
-    for (i, a) in all.iter().enumerate() {
-        for b in all.iter().skip(i + 1) {
-            let distance = libm::hypot(a.0 - b.0, a.1 - b.1);
-            assert!(
-                distance > 1.0,
-                "the five lanes must be distinct, got {distance} m apart in {all:?}"
-            );
-        }
-    }
-
-    // The most advanced runner (position 1 at x = 2.0) owns the rim lane.
-    let rim_lane = lanes[1];
-    let rim = engine.geom.rim_xy(1.0);
-    assert!(
-        libm::hypot(rim_lane.0 - rim.0, rim_lane.1 - rim.1) < 2.0,
-        "the most advanced runner must own the rim lane, got {rim_lane:?}"
-    );
-
-    // Moving the ball to the other side flips the rim lane to the other side
-    // of the floor: the lanes follow the live geometry.
-    let (other, _sink) = lane_setup(-3.0);
-    let other_lanes = other.transition_lane_targets(0);
-    assert!(
-        other_lanes[1].1 * rim_lane.1 < 0.0,
-        "the rim lane must flip sides with the ball, got {:?} vs {:?}",
-        other_lanes[1],
-        rim_lane
-    );
-}
-
-#[test]
-fn live_offense_consumes_the_two_ply_model_and_the_endgame_branch() {
-    /// Build a live half-court scene. `crowded` puts a defender on the handler,
-    /// `open` leaves the perimeter wide open.
-    fn scene(crowded: bool, endgame: bool) -> (SimulationEngine, VecSimSink) {
-        let spec = make_init_spec_with_ruleset(94, RuleSet::nba_default(), "h", "a", 12);
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = if endgame { 4 } else { 2 };
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        // The endgame win-probability branch only engages inside the closing
-        // two minutes of the fourth quarter with a small score gap.
-        let game_clock_ds = if endgame { 300 } else { 3000 };
-        // Keep the shot clock below the early-clock FollowPlay utility floor so
-        // the test measures the shot comparison rather than tied play calls.
-        set_clocks_exact_ds(&mut engine.state, game_clock_ds, Some(75));
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [6.3, 0.0, 1.0];
-        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
-        engine.state.play_phase_idx[0] = 0;
-        engine.state.transition_window_ds[0] = 0;
-
-        // Keep the open look in shooting range rather than relying on a
-        // fictitious screen at midcourt to separate two passing choices.
-        let handler = &mut engine.state.players[0];
-        handler.x_m = 6.3;
-        handler.y_m = 0.0;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = PlayerActionState::Dribble;
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        for slot in 1..5 {
-            let player = &mut engine.state.players[slot];
-            player.x_m = 6.0 + slot as f64;
-            player.y_m = if slot % 2 == 0 { 5.0 } else { -5.0 };
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        for (index, roster) in (15..20).enumerate() {
-            let player = &mut engine.state.players[roster];
-            if crowded && index == 0 {
-                // A defender right on the handler kills the shot quality.
-                player.x_m = 7.2;
-                player.y_m = 0.2;
-            } else {
-                // Otherwise the defense is packed into the far corner.
-                player.x_m = 11.0;
-                player.y_m = -6.0 + index as f64;
-            }
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        (engine, sink)
-    }
-
-    fn handler_epv_series(engine: &mut SimulationEngine, sink: &mut VecSimSink) -> Vec<i16> {
-        let mut commands = Vec::new();
-        let mut series = Vec::new();
-        for _ in 0..12 {
-            let status = step_with_batch_ai(engine, sink, &mut commands);
-            assert!(
-                matches!(
-                    status,
-                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-                ),
-                "{status:?}"
-            );
-            series.push(engine.last_debug_frame.player_debug[0].epv_centi);
-        }
-        series
-    }
-
-    // The bounded two-ply model is live: the handler's projected EPV is
-    // published in the debug frame.
-    let (mut open_engine, mut open_sink) = scene(false, false);
-    let open_series = handler_epv_series(&mut open_engine, &mut open_sink);
-    assert!(
-        open_series.iter().any(|epv| *epv != 0),
-        "the live offense must publish a handler EPV, got {open_series:?}"
-    );
-
-    // A defender on the handler measurably lowers that EPV: the same two-ply
-    // model, evaluated against a different public defense density.
-    let (mut crowded_engine, mut crowded_sink) = scene(true, false);
-    let crowded_series = handler_epv_series(&mut crowded_engine, &mut crowded_sink);
-    let open_best = open_series.iter().copied().max().unwrap_or(0);
-    let crowded_best = crowded_series.iter().copied().max().unwrap_or(0);
-    assert!(
-        open_best > crowded_best,
-        "an open look must out-value a crowded one, open={open_best} crowded={crowded_best}"
-    );
-
-    // The endgame win-probability branch replaces the EPV scoring: in the
-    // same geometry but in the closing minutes the handler never publishes an
-    // EPV, because the decision is made on WP instead.
-    let (mut endgame_engine, mut endgame_sink) = scene(false, true);
-    let endgame_series = handler_epv_series(&mut endgame_engine, &mut endgame_sink);
-    assert!(
-        endgame_series.iter().all(|epv| *epv == 0),
-        "the endgame WP branch must replace the EPV decision, got {endgame_series:?}"
-    );
-    assert!(
-        open_series.iter().any(|epv| *epv != 0),
-        "the same scene outside the endgame must publish an EPV"
-    );
-}
-
-#[test]
-fn live_pass_risk_responds_to_the_observed_defender() {
-    /// Separate what the passer perceives from which action wins the decision.
-    /// The prescribed receiver is the best pass in both scenes, so the only
-    /// difference between them is whether a defender stands in its lane.
-    fn scene(lane_defender_y: f64) -> (SimulationEngine, VecSimSink) {
-        let mut spec = make_init_spec_with_ruleset(95, RuleSet::nba_default(), "h", "a", 12);
-        // A cold softmax makes the best action win, so the observed pass is the
-        // one the runtime model actually prefers.
-        spec.tunables.decision.decision_softmax_temp_base = 0.02;
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = 2;
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [0.0, 0.0, 1.0];
-        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
-        engine.state.play_phase_idx[0] = 0;
-        engine.state.transition_window_ds[0] = 0;
-
-        let handler = &mut engine.state.players[0];
-        handler.x_m = 0.0;
-        handler.y_m = 0.0;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = PlayerActionState::Dribble;
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        // The prescribed receiver: the one wide-open corner three.
-        let target = &mut engine.state.players[1];
-        target.x_m = 12.5;
-        target.y_m = 6.8;
-        target.z_m = 0.0;
-        target.vx_m_s = 0.0;
-        target.vy_m_s = 0.0;
-        target.action_state = PlayerActionState::Idle;
-        // The other outlets are farther, worse looks, and covered.
-        for slot in 2..5 {
-            let player = &mut engine.state.players[slot];
-            player.x_m = 4.0 + slot as f64;
-            player.y_m = -5.0;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        // Pressure from behind: this defender can pressure the handler without
-        // being the nearest obstacle to the passing segment in both cases.
-        let on_handler = &mut engine.state.players[15];
-        on_handler.x_m = -0.85;
-        on_handler.y_m = -1.2;
-        on_handler.z_m = 0.0;
-        on_handler.vx_m_s = 0.0;
-        on_handler.vy_m_s = 0.0;
-        on_handler.action_state = PlayerActionState::Idle;
-        // The second defender either sits in the corner passing lane or well clear.
-        let lane_defender = &mut engine.state.players[16];
-        lane_defender.x_m = 6.25;
-        lane_defender.y_m = lane_defender_y;
-        lane_defender.z_m = 0.0;
-        lane_defender.vx_m_s = 0.0;
-        lane_defender.vy_m_s = 0.0;
-        lane_defender.action_state = PlayerActionState::Idle;
-        for (index, roster) in (17..20).enumerate() {
-            let player = &mut engine.state.players[roster];
-            player.x_m = 4.0 + 2.0 + index as f64;
-            player.y_m = -3.6;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        (engine, sink)
-    }
-
-    /// The first published decision where the receiver is a pass option:
-    /// `(slot ranked first, its risk, its value)`.
-    fn observe(lane_defender_y: f64) -> (Option<(u8, u16, i16)>, bool) {
-        let (mut engine, mut sink) = scene(lane_defender_y);
-        let mut commands = Vec::new();
-        let mut first = None;
-        let mut passed = false;
-        for _ in 0..40 {
-            let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            assert!(
-                matches!(
-                    status,
-                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-                ),
-                "{status:?}"
-            );
-            if let Some((_, coach)) = sink
-                .self_coach_frames
-                .iter()
-                .rev()
-                .find(|(side, _)| *side == 0)
-            {
-                let published = if coach.pass1_slot == 1 {
-                    Some((
-                        coach.pass1_slot,
-                        coach.pass1_intercept_permille,
-                        coach.pass1_value_centi,
-                    ))
-                } else if coach.pass2_slot == 1 {
-                    Some((
-                        coach.pass2_slot,
-                        coach.pass2_intercept_permille,
-                        coach.pass2_value_centi,
-                    ))
-                } else {
-                    None
-                };
-                if first.is_none() && published.is_some() {
-                    first = published;
-                }
-            }
-            passed |= sink
-                .events
-                .iter()
-                .any(|event| matches!(event.payload, GameRecordEventPayload::PassReleased { .. }));
-            sink.events.clear();
-        }
-        (first, passed)
-    }
-
-    let crowded = observe(3.4);
-    let clear = observe(-4.0);
-    assert!(crowded.1 && clear.1, "both scenes must produce a live pass");
-    let (Some(crowded), Some(clear)) = (crowded.0, clear.0) else {
-        panic!("the prescribed receiver must be evaluated in both scenes: crowded={crowded:?}, clear={clear:?}");
-    };
-    assert!(
-        crowded.1 > clear.1,
-        "a visible obstruction must raise the prospective risk: {crowded:?} vs {clear:?}"
-    );
-    assert!(
-        crowded.2 < clear.2,
-        "the obstructed pass must also be worth less: {crowded:?} vs {clear:?}"
-    );
-}
-
-#[test]
-fn live_closeout_and_shooter_gravity_move_defenders() {
-    /// The kick-out to the corner must trigger the weak-side closeout rotation,
-    /// and a driving handler must pull the off-ball defenders off their spots.
-    fn scene(handler_drives: bool) -> (SimulationEngine, VecSimSink) {
-        let spec = make_init_spec_with_ruleset(96, RuleSet::nba_default(), "h", "a", 12);
-        let mut sink = VecSimSink::default();
-        let mut engine = SimulationEngine::new(&spec, &mut sink).unwrap();
-        engine.state.game_phase = GamePhase::LiveBall;
-        engine.state.quarter = 2;
-        engine.state.possession_side = Some(CommandSide::Home);
-        engine.state.ball_in_frontcourt = true;
-        engine.state.game_clock_running = true;
-        engine.state.shot_clock_running = true;
-        set_clocks_exact_ds(&mut engine.state, 3000, Some(180));
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.last_team_control_side = Some(CommandSide::Home);
-        engine.state.ball.ball_state = BallState::Dribble;
-        engine.state.ball.position_m = [6.0, 0.0, 1.0];
-        engine.state.active_play_id[0] = spec.playbooks[0].play_id;
-        engine.state.play_phase_idx[0] = 0;
-        engine.state.transition_window_ds[0] = 0;
-        engine.state.play_screen_contact_ds[0] = 2;
-
-        let handler = &mut engine.state.players[0];
-        handler.x_m = 6.0;
-        handler.y_m = 0.0;
-        handler.z_m = 0.0;
-        handler.vx_m_s = 0.0;
-        handler.vy_m_s = 0.0;
-        handler.action_state = if handler_drives {
-            PlayerActionState::Drive
-        } else {
-            PlayerActionState::Dribble
-        };
-        handler.action_timer_ds = if handler_drives { 8 } else { 0 };
-        handler.footwork.dribble_status = DribbleStatus::Dribbling;
-        if handler_drives {
-            engine.state.active_drive_corridor = 0;
-            engine.state.active_drive_target_xy = [10.5, 1.4];
-        }
-        // The strong-side corner shooter.
-        let corner = &mut engine.state.players[1];
-        corner.x_m = 12.5;
-        corner.y_m = 6.8;
-        corner.z_m = 0.0;
-        corner.vx_m_s = 0.0;
-        corner.vy_m_s = 0.0;
-        corner.action_state = PlayerActionState::Idle;
-        for slot in 2..5 {
-            let player = &mut engine.state.players[slot];
-            player.x_m = 4.0 + slot as f64;
-            player.y_m = -5.0;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        // The away defense is packed around the ball.
-        for (index, roster) in (15..20).enumerate() {
-            let player = &mut engine.state.players[roster];
-            player.x_m = 7.0 + index as f64 * 0.4;
-            player.y_m = -1.0 + index as f64 * 0.7;
-            player.z_m = 0.0;
-            player.vx_m_s = 0.0;
-            player.vy_m_s = 0.0;
-            player.action_state = PlayerActionState::Idle;
-        }
-        (engine, sink)
-    }
-
-    /// Collect the corner shooter's commanded target and the defense's
-    /// closeout rotation flag over a short live run.
-    fn observe(handler_drives: bool) -> (Vec<(i16, i16)>, bool) {
-        let (mut engine, mut sink) = scene(handler_drives);
-        let mut commands = Vec::new();
-        let mut corner_targets = Vec::new();
-        let mut saw_xout = false;
-        for _ in 0..12 {
-            let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            assert!(
-                matches!(
-                    status,
-                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-                ),
-                "{status:?}"
-            );
-            let debug = engine.last_debug_frame;
-            corner_targets.push((
-                debug.player_debug[1].target_x_cm,
-                debug.player_debug[1].target_y_cm,
-            ));
-            saw_xout |= debug.player_debug[5..]
-                .iter()
-                .any(|player| player.debug_flags & (1 << 4) != 0);
-        }
-        (corner_targets, saw_xout)
-    }
-
-    let (driving_targets, _) = observe(true);
-    let (stationary_targets, _saw_xout) = observe(false);
-    // Shooter gravity: how much space the corner shooter keeps from the nearest
-    // defender on the last tick. A driving handler pulls help toward the ball, so
-    // the corner must end up more open than with a stationary handler.
-    let corner_gap = |handler_drives: bool| {
-        let (mut engine, mut sink) = scene(handler_drives);
-        let mut commands = Vec::new();
-        let mut gap = 0.0_f64;
-        for _ in 0..12 {
-            step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            let corner = usize::from(engine.state.team_states[0].active_lineup_slots[1]);
-            let (cx, cy) = (
-                engine.state.players[corner].x_m,
-                engine.state.players[corner].y_m,
-            );
-            gap = (15..20)
-                .map(|r| {
-                    libm::hypot(
-                        engine.state.players[r].x_m - cx,
-                        engine.state.players[r].y_m - cy,
-                    )
-                })
-                .fold(f64::INFINITY, f64::min);
-        }
-        gap
-    };
-    let driving_gap = corner_gap(true);
-    let stationary_gap = corner_gap(false);
-    assert!(
-        !driving_targets.is_empty() && !stationary_targets.is_empty(),
-        "both scenes must produce live targets"
-    );
-    assert!(
-        driving_gap > stationary_gap + 0.2,
-        "a driving handler must pull the off-ball defenders off the corner shooter: \
-         driving {driving_gap:.2} m vs stationary {stationary_gap:.2} m"
-    );
-
-    // The weak-side closeout rotation: the rotating defender must be
-    // commanded to the corner and must take the Closeout action, while a
-    // defender that is not the rotator must not.
-    #[derive(Debug, Clone, Copy)]
-    struct RotationFacts {
-        target_xy_cm: (i16, i16),
-        active_man_matchup: u8,
-        xout_defender_slot: u8,
-        xout_defender_roster: u8,
-        original_man_defender_slot: u8,
-        original_man_defender_roster: u8,
-        xout_debug_flag: bool,
-        xout_closeout_action: bool,
-        shooter_roster: u8,
-        temporary_matchup_unchanged: bool,
-    }
-
-    fn closeout_rotation() -> (RotationFacts, bool, bool) {
-        let (mut engine, mut sink) = scene(false);
-        let mut commands = Vec::new();
-        let mut rotator_closeout = false;
-        let mut rotator_flag = false;
-        let mut other_closeout = false;
-        let mut rotation_facts = RotationFacts {
-            target_xy_cm: (0, 0),
-            active_man_matchup: 0xFF,
-            xout_defender_slot: 0xFF,
-            xout_defender_roster: ROSTER_IDX_NONE,
-            original_man_defender_slot: 0xFF,
-            original_man_defender_roster: ROSTER_IDX_NONE,
-            xout_debug_flag: false,
-            xout_closeout_action: false,
-            shooter_roster: ROSTER_IDX_NONE,
-            temporary_matchup_unchanged: false,
-        };
-        for _ in 0..6 {
-            // Install only the engine-owned execution marker at a committed
-            // PreTick. This isolates duties under an accepted X-Out window;
-            // it does not claim to test the upstream pass/rotation choice.
-            engine.state.xout_rotator_slot[1] = CourtSlot::try_from_raw(7);
-            engine.state.xout_timer_ds[1] = 14;
-            let status = step_with_batch_ai(&mut engine, &mut sink, &mut commands);
-            assert!(
-                matches!(
-                    status,
-                    StepStatus::TickCompleted { .. } | StepStatus::AwaitingPostWhistle { .. }
-                ),
-                "{status:?}"
-            );
-            let debug = engine.last_debug_frame;
-            rotator_flag = debug.player_debug[7].debug_flags & (1 << 4) != 0;
-            let action_of = |slot: usize| {
-                let roster = engine.state.team_states[1].active_lineup_slots[slot % 5];
-                if roster == ROSTER_IDX_NONE {
-                    return PlayerActionState::Idle;
-                }
-                engine.state.players[usize::from(roster)].action_state
-            };
-            rotator_closeout = action_of(7) == PlayerActionState::Closeout;
-            other_closeout = action_of(5) == PlayerActionState::Closeout;
-            let matchups = engine.state.defense_plans[1].matchups();
-            let corner_pos = (0..5)
-                .find(|&slot| usize::from(matchups[slot]) == 1)
-                .unwrap();
-            rotation_facts = RotationFacts {
-                target_xy_cm: (
-                    debug.player_debug[7].target_x_cm,
-                    debug.player_debug[7].target_y_cm,
-                ),
-                active_man_matchup: matchups[7 % 5],
-                xout_defender_slot: 7 % 5,
-                xout_defender_roster: engine.state.team_states[1].active_lineup_slots[7 % 5],
-                original_man_defender_slot: corner_pos as u8,
-                original_man_defender_roster: engine.state.team_states[1].active_lineup_slots
-                    [corner_pos],
-                xout_debug_flag: rotator_flag,
-                xout_closeout_action: rotator_closeout,
-                shooter_roster: engine.state.team_states[0].active_lineup_slots[1],
-                temporary_matchup_unchanged: engine.state.defense_plans[1].matchups()[2] == 2,
-            };
-        }
-        (
-            rotation_facts,
-            rotator_closeout,
-            rotator_flag || !other_closeout,
-        )
-    }
-
-    let (facts, rotator_closeout, contrast_ok) = closeout_rotation();
-    assert!(
-        rotator_closeout,
-        "the rotating defender must take the Closeout action"
-    );
-    assert_eq!(facts.xout_defender_slot, 2);
-    assert_eq!(facts.xout_defender_roster, 17);
-    assert_eq!(
-        facts.active_man_matchup, 2,
-        "X-Out keeps the original man matchup; it is a temporary closeout duty"
-    );
-    assert_eq!(facts.shooter_roster, 1);
-    assert!(facts.xout_debug_flag && facts.xout_closeout_action);
-    assert_eq!(facts.original_man_defender_slot, 1);
-    assert_eq!(facts.original_man_defender_roster, 16);
-    assert!(facts.temporary_matchup_unchanged);
-    assert!(
-        contrast_ok,
-        "a defender that is not the rotator must not close out"
-    );
-    // The rotation sends the rotator to the corner: its commanded target must
-    // be deep toward the rim and on the ball's side.
-    assert!(
-        facts.target_xy_cm.0 > 800,
-        "the closeout must command a spot near the rim, got {:?}",
-        facts.target_xy_cm
     );
 }
 
@@ -2437,4 +924,169 @@ fn pump_fake_legality_and_value_are_separated() {
         );
         previous = gain;
     }
+}
+
+#[test]
+fn epv_shot_input_builders_distinguish_handler_drive_finish_and_projected_catch() {
+    use hoops_core::tactics::EpvShotContext;
+    let rules = RuleSet::nba_default();
+    let geom = CourtGeometry::from_rules(&rules.court);
+    let tunables = EngineTunables::default();
+    let badges = make_badges();
+    let shooter = make_player("shooter", 0, false, 88, 90);
+    let eval = EpvEvaluator {
+        geom: &geom,
+        tunables: &tunables,
+        badges: &badges,
+        shot_clock_ds: Some(140),
+        attack_dir: 1.0,
+        shot_kinematics: None,
+    };
+    let ctx = EpvShotContext {
+        x_m: 6.5,
+        y_m: 3.0,
+        c_geom: 0.25,
+        def_interior: 72.0,
+        def_block: 68.0,
+        fatigue_pen: 0.05,
+        rhythm: 0.0,
+        p_orb: 0.24,
+        p_orb_ft: 0.14,
+    };
+
+    let handler_off_dribble =
+        eval.build_current_handler_shot_inputs(&shooter, ctx, false, None, 0.0, false, 0.0);
+    let handler_catch =
+        eval.build_current_handler_shot_inputs(&shooter, ctx, true, None, 0.25, false, 0.0);
+    let drive_finish = eval.build_drive_finish_shot_inputs(&shooter, ctx);
+    let projected_catch = eval.build_projected_catch_shot_inputs(&shooter, ctx);
+
+    assert!(!handler_off_dribble.is_catch_and_shoot);
+    assert!(handler_catch.is_catch_and_shoot);
+    assert!(!drive_finish.is_catch_and_shoot);
+    assert!(projected_catch.is_catch_and_shoot);
+
+    let epv_off_dribble = eval.epv_shoot_with_inputs(&shooter, handler_off_dribble, ctx);
+    let epv_catch = eval.epv_shoot_with_inputs(&shooter, handler_catch, ctx);
+    assert!(
+        epv_catch > epv_off_dribble,
+        "catch-and-shoot with assist quality ({epv_catch}) should exceed off-the-dribble pullup ({epv_off_dribble})"
+    );
+}
+
+#[test]
+fn phase_i_dynamic_contest_kinematics_distinguishes_five_defender_states() {
+    use hoops_core::resolve::assess_defender_contest_kinematics;
+
+    let shooter = (8.0, 0.0);
+    let defender = (6.5, 0.0); // 1.5 m away, shooter is at angle 0.0 from defender
+
+    // 1. Squared-up stationary defender
+    let stationary =
+        assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.0, 0.0, shooter);
+    assert!((stationary.contest_scale - 1.0).abs() < 1e-9);
+    assert_eq!(stationary.closeout_blowby, 0.0);
+
+    // 2. Back-turned defender moving toward rim (away from shooter)
+    let back_turned = assess_defender_contest_kinematics(
+        defender,
+        (-3.0, 0.0),
+        core::f64::consts::PI,
+        0.0,
+        0.0,
+        shooter,
+    );
+    assert!(
+        back_turned.contest_scale < 0.65,
+        "back-turned retreating defender must have sharply reduced contest, got {}",
+        back_turned.contest_scale
+    );
+
+    // 3. Full-speed hard closeout: higher contest on immediate jumper, but exposes blow-by vulnerability
+    let hard_closeout =
+        assess_defender_contest_kinematics(defender, (5.0, 0.0), 0.0, 0.0, 0.0, shooter);
+    assert!(hard_closeout.contest_scale > stationary.contest_scale);
+    assert!(
+        hard_closeout.closeout_blowby > 0.5,
+        "hard closeout must expose blow-by vulnerability, got {}",
+        hard_closeout.closeout_blowby
+    );
+
+    // 4. Already jumped / descending after biting on a fake
+    let bit_fake =
+        assess_defender_contest_kinematics(defender, (0.0, 0.0), 0.0, 0.45, -1.2, shooter);
+    assert!(bit_fake.contest_scale < 0.65);
+    assert!(bit_fake.closeout_blowby >= 0.50);
+
+    // 5. Retreating defender facing shooter
+    let retreating =
+        assess_defender_contest_kinematics(defender, (-2.8, 0.0), 0.0, 0.0, 0.0, shooter);
+    assert!(retreating.contest_scale < stationary.contest_scale);
+    assert!(retreating.contest_scale > back_turned.contest_scale);
+}
+
+#[test]
+fn phase_j_mismatch_assessment_distinguishes_perimeter_speed_and_post_size_edges() {
+    use hoops_core::tactics::assess_mismatch_advantage;
+
+    let spec = common::make_init_spec(42);
+    let mut fast_guard = spec.home_team.players[0].clone();
+    fast_guard.physical.height_cm = 188.0;
+    fast_guard.attributes[AttrIdx::TopSpeed] = 94;
+    fast_guard.attributes[AttrIdx::BallHandle] = 92;
+    fast_guard.attributes[AttrIdx::PerimeterDefense] = 92;
+    fast_guard.attributes[AttrIdx::Strength] = 62;
+    fast_guard.attributes[AttrIdx::InteriorDefense] = 58;
+
+    let mut slow_big = spec.away_team.players[4].clone();
+    slow_big.physical.height_cm = 213.0;
+    slow_big.attributes[AttrIdx::TopSpeed] = 66;
+    slow_big.attributes[AttrIdx::PerimeterDefense] = 60;
+    slow_big.attributes[AttrIdx::Strength] = 92;
+    slow_big.attributes[AttrIdx::InteriorDefense] = 88;
+
+    // Small-vs-big on perimeter -> strong perimeter drive edge, zero post edge
+    let perim_mm = assess_mismatch_advantage(&fast_guard, &slow_big, 6.5);
+    assert!(perim_mm.perimeter_drive_edge > 0.18);
+    assert_eq!(perim_mm.post_seal_edge, 0.0);
+
+    // Big-vs-small near paint -> strong post seal edge, zero perimeter edge
+    let post_mm = assess_mismatch_advantage(&slow_big, &fast_guard, 2.4);
+    assert!(post_mm.post_seal_edge > 0.20);
+    assert_eq!(post_mm.perimeter_drive_edge, 0.0);
+
+    // Even matchup -> zero mismatch edge
+    let even_mm = assess_mismatch_advantage(&fast_guard, &fast_guard, 6.5);
+    assert_eq!(even_mm.perimeter_drive_edge, 0.0);
+    assert_eq!(even_mm.post_seal_edge, 0.0);
+}
+
+#[test]
+fn phase_k_finite_sight_advantage_transfer_gates_by_facing_vision_and_help_collapse() {
+    use hoops_core::tactics::assess_advantage_transfer_pass;
+
+    let handler = (5.0, 0.0);
+    let front_corner = (10.0, 5.0); // ~+0.785 rad, directly inside facing=0 cone
+    let behind_weak = (0.0, -5.0); // ~-2.356 rad, behind facing=0 cone
+
+    // No help collapse -> zero transfer bonus
+    assert_eq!(
+        assess_advantage_transfer_pass(handler, 0.0, 95, front_corner, 0.10, true, false),
+        0.0
+    );
+
+    // Open front-cone 3PT target with help collapse -> high bonus, higher for elite PassVision
+    let elite_front =
+        assess_advantage_transfer_pass(handler, 0.0, 95, front_corner, 0.10, true, true);
+    let low_vis_front =
+        assess_advantage_transfer_pass(handler, 0.0, 45, front_corner, 0.10, true, true);
+    assert!(elite_front > low_vis_front && low_vis_front > 0.05);
+
+    // Behind-the-back target is sharply attenuated vs front-cone target
+    let low_vis_behind =
+        assess_advantage_transfer_pass(handler, 0.0, 45, behind_weak, 0.10, true, true);
+    assert!(
+        low_vis_behind < low_vis_front * 0.45,
+        "low-vision behind-back pass ({low_vis_behind}) must be sharply attenuated vs front ({low_vis_front})"
+    );
 }

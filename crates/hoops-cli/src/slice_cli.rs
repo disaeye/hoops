@@ -1,10 +1,11 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use clap::Args;
 use hoops_config::{ConfigBundle, PolicyProfile};
-use hoops_core::decision::{DecisionPointId, MatchPolicies, PolicyRegistry, TeamSide};
+use hoops_core::execution_hooks::{DecisionPointId, MatchPolicies, PolicyRegistry, TeamSide};
 use hoops_core::journal::PossessionJournal;
 use hoops_core::slice::{
     run_period_transition, run_slice, ReplayBoundary, ReplaySegment, SliceBoundary,
@@ -14,9 +15,12 @@ use hoops_core::*;
 use hoops_output::slice_archive::{
     slice_output_sha256, ArchivedSlice, SliceArchive, SliceFileKind,
 };
+use hoops_output::{encode_soa_zstd_archive_with_coach_sidecars, Hps1Header, StreamVisibility};
 use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const BLIND_PACK_SCHEMA: &str = "hoops_blind_pack_v1";
 
 #[derive(Args)]
 pub(super) struct ExportArgs {
@@ -75,6 +79,61 @@ pub(super) struct DiffArgs {
     left: Vec<SlicePolicyOverride>,
     #[arg(long = "right", required = true, value_parser = parse_override)]
     right: Vec<SlicePolicyOverride>,
+    /// Export a hoops_blind_pack_v1 directory reusing the replayed left/right frame streams.
+    #[arg(long, conflicts_with = "all_slices")]
+    export_blind_pack: Option<PathBuf>,
+    /// Reveal label recorded for the left track when exporting a blind pack.
+    #[arg(long, default_value = "left")]
+    left_label: String,
+    /// Reveal label recorded for the right track when exporting a blind pack.
+    #[arg(long, default_value = "right")]
+    right_label: String,
+}
+
+#[derive(Args)]
+pub(super) struct BlindPackArgs {
+    #[arg(long, default_value = "nba")]
+    rule: String,
+    #[arg(long, default_value = "boston_five_out")]
+    home: String,
+    #[arg(long, default_value = "mile_high_hub")]
+    away: String,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value = "baseline")]
+    baseline_label: String,
+    #[arg(long, default_value = "candidate")]
+    candidate_label: String,
+    /// Optional policy profile TOML for the baseline track.
+    #[arg(long)]
+    baseline_policy: Option<PathBuf>,
+    /// Optional policy profile TOML for the candidate track.
+    #[arg(long)]
+    candidate_policy: Option<PathBuf>,
+    /// Optional .hpsx/.hslice archive to generate a slice-based blind pack.
+    #[arg(long)]
+    slice_input: Option<PathBuf>,
+    /// Zero-based physical slice index when --slice-input is used.
+    #[arg(long, default_value_t = 0)]
+    possession: usize,
+    /// Optional temporary team fallback override for baseline in slice mode (repeatable).
+    #[arg(long = "baseline-override", value_parser = parse_override)]
+    baseline_overrides: Vec<SlicePolicyOverride>,
+    /// Optional temporary team fallback override for candidate in slice mode (repeatable).
+    #[arg(long = "candidate-override", value_parser = parse_override)]
+    candidate_overrides: Vec<SlicePolicyOverride>,
+    /// Optional inclusive start tick of the exported replay window.
+    #[arg(long)]
+    from_tick: Option<u32>,
+    /// Optional inclusive end tick of the exported replay window.
+    #[arg(long)]
+    to_tick: Option<u32>,
+    /// Optional deterministic blinding seed override.
+    #[arg(long)]
+    blind_seed: Option<u64>,
+    /// Output directory for manifest.json, slot_0.hframes.zst and slot_1.hframes.zst.
+    #[arg(long)]
+    out_dir: PathBuf,
 }
 
 #[derive(Args)]
@@ -83,6 +142,15 @@ pub(super) struct VerifyArgs {
     input: PathBuf,
     #[arg(long)]
     policy: Option<PathBuf>,
+}
+
+struct BlindPackTrack<'a> {
+    frames: &'a [PublicFrameV1],
+    events: &'a [GameRecordEventV1],
+    sidecars: &'a [(u8, SelfCoachFrameSidecar)],
+    reveal_label: String,
+    policy_override: Option<String>,
+    output_sha256: String,
 }
 
 fn parse_override(s: &str) -> std::result::Result<SlicePolicyOverride, String> {
@@ -108,6 +176,214 @@ fn parse_override(s: &str) -> std::result::Result<SlicePolicyOverride, String> {
         point,
         policy_id: policy_id.into(),
     })
+}
+
+fn format_override(ov: &SlicePolicyOverride) -> String {
+    let side = match ov.side {
+        TeamSide::Home => "home",
+        TeamSide::Away => "away",
+    };
+    format!("{side}:{:?}:{}", ov.point, ov.policy_id)
+}
+
+fn format_policy_override(
+    profile: Option<&Path>,
+    overrides: &[SlicePolicyOverride],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(path) = profile {
+        parts.push(path.display().to_string());
+    }
+    if !overrides.is_empty() {
+        let joined = overrides
+            .iter()
+            .map(format_override)
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(joined);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
+}
+
+fn current_git_rev() -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn infer_rule_name(spec: &MatchInitSpecV2) -> &'static str {
+    if spec.ruleset.court.length_m < 28.5 {
+        "fiba"
+    } else {
+        "nba"
+    }
+}
+
+type TickHashRow = (u32, [u8; 32], [u8; 32], [u8; 32]);
+
+fn first_hash_difference(left: &[TickHashRow], right: &[TickHashRow]) -> Option<u32> {
+    left.iter()
+        .zip(right)
+        .find(|(l, r)| l != r)
+        .map(|(l, _)| l.0)
+        .or_else(|| {
+            left.get(right.len())
+                .or_else(|| right.get(left.len()))
+                .map(|h| h.0)
+        })
+}
+
+fn encode_blind_track_archive(
+    header: &Hps1Header,
+    track: &BlindPackTrack<'_>,
+    from_tick: Option<u32>,
+    to_tick: Option<u32>,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let frames: Vec<PublicFrameV1> = track
+        .frames
+        .iter()
+        .filter(|f| {
+            from_tick.is_none_or(|start| f.tick >= start) && to_tick.is_none_or(|end| f.tick <= end)
+        })
+        .cloned()
+        .collect();
+    if frames.is_empty() {
+        return Err(format!(
+            "track '{}' has no frames in tick window [{:?}, {:?}]",
+            track.reveal_label, from_tick, to_tick
+        )
+        .into());
+    }
+    let min_tick = frames[0].tick;
+    let max_tick = frames[frames.len() - 1].tick;
+    // Standalone HSAD archives require contiguous event_seq starting at 1.
+    let events: Vec<GameRecordEventV1> = track
+        .events
+        .iter()
+        .filter(|e| e.tick >= min_tick && e.tick <= max_tick)
+        .enumerate()
+        .map(|(idx, e)| {
+            let mut cloned = e.clone();
+            cloned.event_seq = (idx + 1) as u64;
+            cloned
+        })
+        .collect();
+    let sidecars: Vec<(u8, SelfCoachFrameSidecar)> = track
+        .sidecars
+        .iter()
+        .filter(|(_, sc)| sc.tick >= min_tick && sc.tick <= max_tick)
+        .cloned()
+        .collect();
+    let bytes =
+        encode_soa_zstd_archive_with_coach_sidecars(header, &frames, &events, &sidecars, 3)?;
+    Ok((bytes, min_tick, max_tick))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_blind_pack(
+    out_dir: &Path,
+    match_meta: Value,
+    first_hash_difference_tick: Option<u32>,
+    from_tick: Option<u32>,
+    to_tick: Option<u32>,
+    header: &Hps1Header,
+    baseline: BlindPackTrack<'_>,
+    candidate: BlindPackTrack<'_>,
+    blind_seed: Option<u64>,
+) -> Result<Value> {
+    if let (Some(start), Some(end)) = (from_tick, to_tick) {
+        if start > end {
+            return Err(format!("--from-tick ({start}) cannot exceed --to-tick ({end})").into());
+        }
+    }
+
+    let (base_bytes, base_min, base_max) =
+        encode_blind_track_archive(header, &baseline, from_tick, to_tick)?;
+    let (cand_bytes, cand_min, cand_max) =
+        encode_blind_track_archive(header, &candidate, from_tick, to_tick)?;
+
+    let mut hash_input = Vec::new();
+    hash_input.extend_from_slice(&blind_seed.unwrap_or(0x484f_4f50_5342_5031).to_le_bytes());
+    hash_input.extend_from_slice(baseline.output_sha256.as_bytes());
+    hash_input.extend_from_slice(candidate.output_sha256.as_bytes());
+    hash_input.extend_from_slice(baseline.reveal_label.as_bytes());
+    hash_input.extend_from_slice(candidate.reveal_label.as_bytes());
+    let pack_digest = sha256_bytes(&hash_input);
+    let pack_id = hex::encode(&pack_digest[..8]);
+    let swap = (pack_digest[8] & 1) == 1;
+
+    let min_tick = base_min.min(cand_min);
+    let max_tick = base_max.max(cand_max);
+    let (win_start, win_end) = if from_tick.is_some() || to_tick.is_some() {
+        (from_tick.unwrap_or(min_tick), to_tick.unwrap_or(max_tick))
+    } else if let Some(diff) = first_hash_difference_tick {
+        (
+            diff.saturating_sub(30).max(min_tick),
+            diff.saturating_add(150).min(max_tick),
+        )
+    } else {
+        (min_tick, max_tick)
+    };
+
+    let git_rev = current_git_rev();
+    fs::create_dir_all(out_dir)?;
+
+    let ordered = if swap {
+        [(candidate, cand_bytes), (baseline, base_bytes)]
+    } else {
+        [(baseline, base_bytes), (candidate, cand_bytes)]
+    };
+
+    let mut entries = Vec::with_capacity(2);
+    for (slot_idx, (track, bytes)) in ordered.into_iter().enumerate() {
+        let slot_id = format!("slot_{slot_idx}");
+        let file = format!("{slot_id}.hframes.zst");
+        fs::write(out_dir.join(&file), &bytes)?;
+        entries.push(json!({
+            "slot_id": slot_id,
+            "file": file,
+            "reveal_label": track.reveal_label,
+            "git_rev": git_rev,
+            "policy_override": track.policy_override,
+            "output_sha256": track.output_sha256,
+        }));
+    }
+
+    let manifest = json!({
+        "schema": BLIND_PACK_SCHEMA,
+        "pack_id": pack_id,
+        "match": match_meta,
+        "default_window": {
+            "start_tick": win_start,
+            "end_tick": win_end,
+        },
+        "first_hash_difference_tick": first_hash_difference_tick,
+        "entries": entries,
+    });
+    let manifest_path = out_dir.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+
+    Ok(json!({
+        "schema": BLIND_PACK_SCHEMA,
+        "pack_id": pack_id,
+        "out_dir": out_dir,
+        "manifest": manifest_path,
+        "default_window": {
+            "start_tick": win_start,
+            "end_tick": win_end,
+        },
+        "first_hash_difference_tick": first_hash_difference_tick,
+        "slot_files": ["slot_0.hframes.zst", "slot_1.hframes.zst"],
+    }))
 }
 
 fn policies(spec: &MatchInitSpecV2, profile: Option<&Path>) -> Result<MatchPolicies> {
@@ -155,11 +431,143 @@ pub(super) fn report_diff(result: Result<(Value, usize)>) {
     }
 }
 
+pub(super) fn blind_pack(args: BlindPackArgs, configs: &Path) -> Result<Value> {
+    if let Some(slice_input) = args.slice_input {
+        let archive = load(&slice_input)?;
+        let index = args.possession;
+        let start = archive
+            .boundaries
+            .get(index)
+            .ok_or("slice index out of range")?;
+        let base_profile = args.baseline_policy.as_deref();
+        let cand_profile = args.candidate_policy.as_deref().or(base_profile);
+        let baseline = replay_segment(
+            &archive,
+            index,
+            start,
+            base_profile,
+            &args.baseline_overrides,
+        )
+        .map_err(|e| format!("baseline slice {index}: {e}"))?;
+        let candidate = replay_segment(
+            &archive,
+            index,
+            start,
+            cand_profile,
+            &args.candidate_overrides,
+        )
+        .map_err(|e| format!("candidate slice {index}: {e}"))?;
+
+        let first_diff = first_hash_difference(&baseline.outputs.hashes, &candidate.outputs.hashes);
+        let header = Hps1Header::from_init_spec(&archive.init_spec, StreamVisibility::PublicOnly);
+        let match_meta = json!({
+            "rule": infer_rule_name(&archive.init_spec),
+            "home": archive.init_spec.home_team.team_id,
+            "away": archive.init_spec.away_team.team_id,
+            "seed": archive.init_spec.seed,
+            "possession": index,
+        });
+        return write_blind_pack(
+            &args.out_dir,
+            match_meta,
+            first_diff,
+            args.from_tick,
+            args.to_tick,
+            &header,
+            BlindPackTrack {
+                frames: &baseline.outputs.public_frames,
+                events: &baseline.outputs.events,
+                sidecars: &baseline.outputs.self_coach_frames,
+                reveal_label: args.baseline_label,
+                policy_override: format_policy_override(base_profile, &args.baseline_overrides),
+                output_sha256: hex::encode(slice_output_sha256(&baseline)),
+            },
+            BlindPackTrack {
+                frames: &candidate.outputs.public_frames,
+                events: &candidate.outputs.events,
+                sidecars: &candidate.outputs.self_coach_frames,
+                reveal_label: args.candidate_label,
+                policy_override: format_policy_override(cand_profile, &args.candidate_overrides),
+                output_sha256: hex::encode(slice_output_sha256(&candidate)),
+            },
+            args.blind_seed,
+        );
+    }
+
+    let bundle = ConfigBundle::load_from_dir(configs)?;
+    let spec = bundle.build_production_match_init_spec(
+        &args.rule,
+        &args.home,
+        &args.away,
+        args.seed,
+        StateHashMode::PerTickRolling,
+    )?;
+
+    let run_full = |profile: Option<&Path>| -> Result<(VecSimSink, [u8; 32])> {
+        let mut sink = VecSimSink::default();
+        let match_policies = policies(&spec, profile)?;
+        let mut eng = SimulationEngine::new_with_policies(&spec, &mut sink, match_policies)?;
+        let mut cmds = Vec::new();
+        let tick_limit = args
+            .to_tick
+            .map(|t| (t as usize).saturating_add(1))
+            .unwrap_or(50_000);
+        for _ in 0..tick_limit {
+            if args.to_tick.is_some_and(|t| eng.state.sim_tick > t) {
+                break;
+            }
+            let st = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
+            if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+                break;
+            }
+        }
+        Ok((sink, eng.last_hashes.2))
+    };
+
+    let (base_sink, base_hash) = run_full(args.baseline_policy.as_deref())?;
+    let (cand_sink, cand_hash) = run_full(args.candidate_policy.as_deref())?;
+    let first_diff = first_hash_difference(&base_sink.hashes, &cand_sink.hashes);
+    let header = Hps1Header::from_init_spec(&spec, StreamVisibility::PublicOnly);
+    let match_meta = json!({
+        "rule": args.rule,
+        "home": args.home,
+        "away": args.away,
+        "seed": args.seed,
+        "possession": Value::Null,
+    });
+
+    write_blind_pack(
+        &args.out_dir,
+        match_meta,
+        first_diff,
+        args.from_tick,
+        args.to_tick,
+        &header,
+        BlindPackTrack {
+            frames: &base_sink.public_frames,
+            events: &base_sink.events,
+            sidecars: &base_sink.self_coach_frames,
+            reveal_label: args.baseline_label,
+            policy_override: format_policy_override(args.baseline_policy.as_deref(), &[]),
+            output_sha256: hex::encode(base_hash),
+        },
+        BlindPackTrack {
+            frames: &cand_sink.public_frames,
+            events: &cand_sink.events,
+            sidecars: &cand_sink.self_coach_frames,
+            reveal_label: args.candidate_label,
+            policy_override: format_policy_override(args.candidate_policy.as_deref(), &[]),
+            output_sha256: hex::encode(cand_hash),
+        },
+        args.blind_seed,
+    )
+}
+
 pub(super) fn export(args: ExportArgs, configs: &Path) -> Result<Value> {
     let archive = if let Some(input) = args.input {
         load(&input)?.standalone(args.possession.ok_or("missing slice index")?)?
     } else {
-        let spec = ConfigBundle::load_from_dir(configs)?.build_match_init_spec(
+        let spec = ConfigBundle::load_from_dir(configs)?.build_production_match_init_spec(
             &args.rule,
             &args.home,
             &args.away,
@@ -435,14 +843,52 @@ pub(super) fn diff(args: DiffArgs) -> Result<(Value, usize)> {
     if args.all_slices {
         return diff_all(&a, args.policy.as_deref(), &args.left, &args.right);
     }
-    compare_slice(
+    let (mut report_val, left_out, right_out, first_diff) = compare_slice_outputs(
         &a,
         args.possession,
         args.policy.as_deref(),
         &args.left,
         &args.right,
-    )
-    .map(|value| (value, 0))
+    )?;
+    if let Some(pack_dir) = args.export_blind_pack {
+        let header = Hps1Header::from_init_spec(&a.init_spec, StreamVisibility::PublicOnly);
+        let match_meta = json!({
+            "rule": infer_rule_name(&a.init_spec),
+            "home": a.init_spec.home_team.team_id,
+            "away": a.init_spec.away_team.team_id,
+            "seed": a.init_spec.seed,
+            "possession": args.possession,
+        });
+        let pack_summary = write_blind_pack(
+            &pack_dir,
+            match_meta,
+            first_diff,
+            None,
+            None,
+            &header,
+            BlindPackTrack {
+                frames: &left_out.outputs.public_frames,
+                events: &left_out.outputs.events,
+                sidecars: &left_out.outputs.self_coach_frames,
+                reveal_label: args.left_label,
+                policy_override: format_policy_override(args.policy.as_deref(), &args.left),
+                output_sha256: hex::encode(slice_output_sha256(&left_out)),
+            },
+            BlindPackTrack {
+                frames: &right_out.outputs.public_frames,
+                events: &right_out.outputs.events,
+                sidecars: &right_out.outputs.self_coach_frames,
+                reveal_label: args.right_label,
+                policy_override: format_policy_override(args.policy.as_deref(), &args.right),
+                output_sha256: hex::encode(slice_output_sha256(&right_out)),
+            },
+            None,
+        )?;
+        if let Some(obj) = report_val.as_object_mut() {
+            obj.insert("blind_pack".to_owned(), pack_summary);
+        }
+    }
+    Ok((report_val, 0))
 }
 
 /// Every physical slice from one loaded archive. A slice whose counterfactual cannot
@@ -458,8 +904,8 @@ fn diff_all(
     let mut slices = Vec::with_capacity(archive.slices.len());
     let mut unavailable = 0usize;
     for index in 0..archive.slices.len() {
-        match compare_slice(archive, index, profile, left, right) {
-            Ok(value) => slices.push(value),
+        match compare_slice_outputs(archive, index, profile, left, right) {
+            Ok((value, _, _, _)) => slices.push(value),
             Err(error) => {
                 unavailable += 1;
                 slices.push(json!({ "slice": index, "unavailable": error.to_string() }));
@@ -475,13 +921,13 @@ fn diff_all(
 /// One comparison shared by the single-slice and batch entry points, so both report
 /// identical fields for the same slice. The left side runs first; if it cannot be
 /// replayed, the right side is not run.
-fn compare_slice(
+fn compare_slice_outputs(
     archive: &SliceArchive,
     index: usize,
     profile: Option<&Path>,
     left: &[SlicePolicyOverride],
     right: &[SlicePolicyOverride],
-) -> Result<Value> {
+) -> Result<(Value, SliceRunOutput, SliceRunOutput, Option<u32>)> {
     let start = archive
         .boundaries
         .get(index)
@@ -490,27 +936,20 @@ fn compare_slice(
         replay_segment(archive, index, start, profile, overrides)
             .map_err(|e| format!("{label} slice {index}, comparison unavailable: {e}"))
     };
-    let left = run("left", left)?;
-    let right = run("right", right)?;
-    let first_difference = left
-        .outputs
-        .hashes
-        .iter()
-        .zip(&right.outputs.hashes)
-        .find(|(l, r)| l != r)
-        .map(|(l, _)| l.0)
-        .or_else(|| {
-            left.outputs
-                .hashes
-                .get(right.outputs.hashes.len())
-                .or_else(|| right.outputs.hashes.get(left.outputs.hashes.len()))
-                .map(|h| h.0)
-        });
-    Ok(
-        json!({ "slice": index, "seed": archive.init_spec.seed, "start_checkpoint_sha256": hex::encode(start.checkpoint.boundary_hash()),
-        "same_output": slice_output_sha256(&left) == slice_output_sha256(&right),
-        "first_hash_difference_tick": first_difference, "left": summary(&left), "right": summary(&right) }),
-    )
+    let left_out = run("left", left)?;
+    let right_out = run("right", right)?;
+    let first_difference =
+        first_hash_difference(&left_out.outputs.hashes, &right_out.outputs.hashes);
+    let report = json!({
+        "slice": index,
+        "seed": archive.init_spec.seed,
+        "start_checkpoint_sha256": hex::encode(start.checkpoint.boundary_hash()),
+        "same_output": slice_output_sha256(&left_out) == slice_output_sha256(&right_out),
+        "first_hash_difference_tick": first_difference,
+        "left": summary(&left_out),
+        "right": summary(&right_out),
+    });
+    Ok((report, left_out, right_out, first_difference))
 }
 
 pub(super) fn verify(args: VerifyArgs) -> Result<Value> {

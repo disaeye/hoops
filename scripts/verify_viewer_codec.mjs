@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { zstdDecompressSync } from 'node:zlib';
 
@@ -9,7 +10,8 @@ import {
   decodePublicFrameV1,
   decodeSoaZstdArchive, decodeCoachCompositePacket, decodeSidecarBundle } from '../viewer/codec.js';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
 const FIXTURES = path.join(ROOT, 'crates/hoops-output/tests/fixtures');
 
 // 1. Verify golden PublicFrameV1 (124 B) matches Rust JSON output bit-identically
@@ -24,7 +26,25 @@ const arcJson = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'archive_soa_zstd
 const decodedArc = decodeSoaZstdArchive(arcBin, {
   decompressZstd: (payload) => zstdDecompressSync(payload),
 });
-assert.deepEqual(decodedArc.header, arcJson.header, 'HPS1 header mismatch');
+// Rust keeps physical data in wire units in a separate table; the Viewer
+// projects it onto roster entries for rendering. Verify every projected field.
+const { roster_physical: physical = [], ...expectedHeader } = arcJson.header;
+const byRoster = new Map(physical.map(entry => [entry.roster_idx, entry]));
+expectedHeader.roster = expectedHeader.roster.map(entry => {
+  const profile = byRoster.get(entry.roster_idx);
+  if (!profile) return entry;
+  byRoster.delete(entry.roster_idx);
+  return {
+    ...entry,
+    height_cm: profile.height_cm,
+    weight_kg: profile.weight_kg_x10 / 10,
+    torso_depth_m: profile.torso_depth_mm / 1000,
+    shoulder_half_m: profile.shoulder_half_mm / 1000,
+    screen_half_m: profile.screen_half_mm / 1000,
+  };
+});
+assert.equal(byRoster.size, 0, 'physical profiles refer to known roster entries');
+assert.deepEqual(decodedArc.header, expectedHeader, 'HPS1 header mismatch');
 assert.deepEqual(decodedArc.frames, arcJson.frames, 'Archive SoA frames mismatch');
 assert.deepEqual(decodedArc.events, arcJson.events, 'Archive SoA events mismatch');
 
@@ -141,20 +161,25 @@ assert.throws(
 const dv = new DataView(arcBin.buffer, arcBin.byteOffset, arcBin.byteLength);
 const hdrLen = dv.getUint32(8, true);
 const pubHdrBytes = arcBin.subarray(12, 12 + hdrLen);
-// Locate trailing play_dict & def_dict count (both u32 = 0 at end of PublicOnly header)
-const mutatedHdr = new Uint8Array(pubHdrBytes.length + 6 + 3);
-mutatedHdr.set(pubHdrBytes.subarray(0, pubHdrBytes.length - 8));
-const mDv = new DataView(mutatedHdr.buffer);
-const pOff = pubHdrBytes.length - 8;
-mDv.setUint32(pOff, 1, true); // play_dict len = 1
-mDv.setUint16(pOff + 4, 0, true); // key = 0
-mDv.setUint32(pOff + 6, 3, true); // string len = 3
-mutatedHdr.set([0x70, 0x6e, 0x72], pOff + 10); // "pnr"
-mDv.setUint32(pOff + 13, 0, true); // def_dict len = 0
-assert.throws(
-  () => decodeHps1Header(mutatedHdr),
-  (e) => e instanceof DecodeError && e.code === 'PrivateDictInPublicStream',
-);
+// Two empty u32 dictionary counts are followed by the v2 physical table.
+const physicalBytes = expectedHeader.format_version === 2 ? 1 + physical.length * 11 : 0;
+const dictOffset = pubHdrBytes.length - physicalBytes - 8;
+assert.deepEqual([...pubHdrBytes.subarray(dictOffset, dictOffset + 8)], Array(8).fill(0));
+for (const offset of [dictOffset, dictOffset + 4]) {
+  const entryBytes = 2 + 4 + 3; // u16 key + u32 length + "pnr"
+  const mutatedHdr = new Uint8Array(pubHdrBytes.length + entryBytes);
+  mutatedHdr.set(pubHdrBytes.subarray(0, offset));
+  mutatedHdr.set(pubHdrBytes.subarray(offset + 4), offset + 4 + entryBytes);
+  const mDv = new DataView(mutatedHdr.buffer);
+  mDv.setUint32(offset, 1, true);
+  mDv.setUint16(offset + 4, 0, true);
+  mDv.setUint32(offset + 6, 3, true);
+  mutatedHdr.set([0x70, 0x6e, 0x72], offset + 10);
+  assert.throws(
+    () => decodeHps1Header(mutatedHdr),
+    (e) => e instanceof DecodeError && e.code === 'PrivateDictInPublicStream',
+  );
+}
 
 console.log(
   `PASS verify_viewer_codec: frame_v1 (124B) + archive_soa_zstd v1 (${decodedArc.frames.length} frames, ${decodedArc.events.length} events) match golden JSON; archive v2 sidecars ${decodedV2.sidecars.length} match golden JSON; 0x03 composite + SCD1 bundle round-trip; all negative corruption vectors rejected cleanly.`,

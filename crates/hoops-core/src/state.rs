@@ -749,6 +749,9 @@ pub struct PlayerRuntimeState {
     pub vz_m_s: f64,
     pub oob_reentry_pending: bool,
     pub dribbles_since_catch: u8,
+    /// Deciseconds elapsed in the current physical dribble bounce cycle (0..5 at 10Hz).
+    #[serde(default)]
+    pub dribble_cycle_ds: u8,
     pub offball_cut_kind: u8,
     pub offball_cut_timer_ds: u8,
     pub offball_cut_side: i8,
@@ -767,6 +770,9 @@ pub struct PlayerRuntimeState {
     /// 防守人骑髋跟随持球人的累计拍数，用于截断骑髋
     #[serde(default)]
     pub hip_ride_ticks: u8,
+    /// 个体异步决策时钟与当前 L3 意图承诺
+    #[serde(default)]
+    pub decision_clock: crate::decision::PlayerDecisionClock,
 }
 
 impl Default for PlayerRuntimeState {
@@ -809,6 +815,7 @@ impl Default for PlayerRuntimeState {
             vz_m_s: 0.0,
             oob_reentry_pending: false,
             dribbles_since_catch: 0,
+            dribble_cycle_ds: 0,
             offball_cut_kind: 0,
             offball_cut_timer_ds: 0,
             offball_cut_side: 1,
@@ -819,6 +826,7 @@ impl Default for PlayerRuntimeState {
             shot_windup_ticks: 0,
             pump_fake_ticks: 0,
             hip_ride_ticks: 0,
+            decision_clock: crate::decision::PlayerDecisionClock::default(),
         }
     }
 }
@@ -969,14 +977,29 @@ impl ShotPhase {
     }
 }
 
+/// Authoritative kinematic snapshot captured at the unique `GroundPrep -> AirRise`
+/// takeoff boundary and carried by the optional `SHL2` canonical extension.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct TakeoffKinematicsSnapshot {
+    /// Residual horizontal speed at takeoff (m/s, finite, >= 0.0).
+    pub horiz_speed_m_s: f64,
+    /// Absolute facing error relative to rim at takeoff (rad, finite, in [0.0, PI]).
+    pub facing_err_rad: f64,
+    /// Simulation tick when takeoff occurred.
+    pub takeoff_tick: u32,
+}
+
 /// Authoritative pre-release shot lifecycle state attached to `GameState` via
-/// the optional `SHL1` canonical extension (preserving frozen V2 per-player,
+/// the optional `SHL1`/`SHL2` canonical extension (preserving frozen V2 per-player,
 /// `PendingShotRelease`, and `BallRuntimeState` byte layouts).
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct ShotLifecycleState {
     pub phase: ShotPhase,
     pub takeoff_at_tick: Option<u32>,
     pub release_at_tick: Option<u32>,
+    /// Populated at `GroundPrep -> AirRise` takeoff when `shot_kinematics` is enabled.
+    #[serde(default)]
+    pub takeoff_snapshot: Option<TakeoffKinematicsSnapshot>,
 }
 
 impl ShotLifecycleState {
@@ -984,11 +1007,52 @@ impl ShotLifecycleState {
         matches!(self.phase, ShotPhase::None)
             && self.takeoff_at_tick.is_none()
             && self.release_at_tick.is_none()
+            && self.takeoff_snapshot.is_none()
     }
 
     pub const fn is_active(&self) -> bool {
         !matches!(self.phase, ShotPhase::None)
     }
+}
+
+/// Phase F (`OSH1`): Authoritative per-possession off-ball spacing target hysteresis.
+/// Stabilizes off-ball spacing target jitter during `LiveBall` when `shot_kinematics` is enabled.
+/// Cleared deterministically outside `LiveBall` or on possession change by `run_stage8`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct OffballSpacingHysteresis {
+    pub possession_id: u32,
+    /// 5-bit mask (bits 0..5) indicating which active offensive lineup slots have a latched target.
+    pub active_mask: u8,
+    /// Latched `(x_m, y_m)` targets for offensive slots `0..5` (zeroed for inactive bits).
+    pub target_xy_m: [[f64; 2]; 5],
+    /// Consecutive ticks each slot has held its latched target (`0` for inactive bits).
+    pub hold_ticks: [u8; 5],
+}
+
+impl Default for OffballSpacingHysteresis {
+    fn default() -> Self {
+        Self {
+            possession_id: 0,
+            active_mask: 0,
+            target_xy_m: [[0.0; 2]; 5],
+            hold_ticks: [0; 5],
+        }
+    }
+}
+
+impl OffballSpacingHysteresis {
+    pub fn is_empty(&self) -> bool {
+        self.active_mask == 0
+    }
+}
+
+/// Phase G (`SRP1`): Authoritative screen-read wait persistence.
+/// Tracks consecutive ticks the offensive side has held to wait for a developing screen.
+/// Must only be `Some` during `GamePhase::LiveBall` when `possession_side == Some(side)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenReadPersistence {
+    pub side: CommandSide,
+    pub hold_ticks: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1071,6 +1135,10 @@ pub struct GameState {
     pub transition_lanes: Option<TransitionLanes>,
     #[serde(default, skip_serializing_if = "ShotLifecycleState::is_none")]
     pub shot_lifecycle: ShotLifecycleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offball_spacing_hysteresis: Option<Box<OffballSpacingHysteresis>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_read_persistence: Option<ScreenReadPersistence>,
     pub shot_sub_stage: u8,
     pub shot_stage_ticks: u8,
     pub shot_gc_expired_pending: bool,
@@ -1082,6 +1150,10 @@ pub struct GameState {
     pub ft_sub_stage: u8,
     pub ft_stage_ticks: u8,
     pub ft_pending_made: bool,
+    #[serde(default)]
+    pub timeout_sub_stage: u8,
+    #[serde(default)]
+    pub timeout_stage_ticks: u8,
     pub tip_flight_ticks: u8,
     pub ball_fx_flags: u8,
     pub ball_fx_timer_ds: u8,

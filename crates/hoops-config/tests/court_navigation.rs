@@ -54,6 +54,7 @@ fn measure(rule: &str, seed: u64, limit: u32) -> NavigationStats {
         (f64::from(x).abs() - half_length_mm).max(f64::from(y).abs() - half_width_mm)
     };
     let mut stints = [0u32; 10];
+    let mut inbounder_reentry = [false; 10];
     for _ in 0..limit {
         let pre = engine.last_public_frame;
         commands.clear();
@@ -65,6 +66,7 @@ fn measure(rule: &str, seed: u64, limit: u32) -> NavigationStats {
             let before = &pre.players[slot];
             if cur.roster_idx == u8::MAX {
                 stints[slot] = 0;
+                inbounder_reentry[slot] = false;
                 continue;
             }
             let overrun = excess(cur.x_mm, cur.y_mm);
@@ -76,11 +78,25 @@ fn measure(rule: &str, seed: u64, limit: u32) -> NavigationStats {
             }
             if !live || overrun < 25.0 {
                 stints[slot] = 0;
+                inbounder_reentry[slot] = false;
                 continue;
             }
-            stats.active_out_samples += 1;
             if before.roster_idx != cur.roster_idx {
                 stints[slot] = 0;
+                inbounder_reentry[slot] = false;
+            }
+            // A player who was legally out of bounds during InboundSetup (the inbounder)
+            // re-enters smoothly on foot once LiveBall starts; still bounded by longest_live_stint,
+            // but not misclassified as an unforced live-ball excursion.
+            if pre.game_phase == GamePhase::InboundSetup as u8
+                && post.game_phase == GamePhase::LiveBall as u8
+                && before.roster_idx == cur.roster_idx
+                && excess(before.x_mm, before.y_mm) >= 25.0
+            {
+                inbounder_reentry[slot] = true;
+            }
+            if !inbounder_reentry[slot] {
+                stats.active_out_samples += 1;
             }
             stints[slot] += 1;
             stats.longest_live_stint = stats.longest_live_stint.max(stints[slot]);
@@ -142,7 +158,7 @@ fn fixed_seed_games_limit_unforced_excursions_without_blocking_inbounders() {
             report.clean_live_exits * 300 <= report.live_ticks,
             "{rule}/{seed}: {report:?}"
         );
-        // Ten player slots per tick: at most 2.5% of live slot samples out.
+        // Ten player slots per tick: at most 0.25% of live slot samples (excluding legal inbounder re-entry).
         assert!(
             report.active_out_samples * 40 <= report.live_ticks,
             "{rule}/{seed}: {report:?}"

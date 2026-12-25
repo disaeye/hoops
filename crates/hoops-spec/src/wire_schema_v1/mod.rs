@@ -5,11 +5,13 @@
 pub mod commands;
 pub mod config_ir;
 pub mod enums;
+pub mod tactical;
 pub mod tunables;
 
 pub use commands::*;
 pub use config_ir::*;
 pub use enums::*;
+pub use tactical::*;
 pub use tunables::*;
 
 use crate::canonical_le_bytes::{CanonicalReader, DecodeError};

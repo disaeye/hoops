@@ -932,7 +932,7 @@ fn a_retained_players_next_foul_is_also_a_technical() {
     // Rule 12A §V-g: the technical is shot first; the two personal shots then
     // stay live on the last miss, so no throw-in is forced here.
     let mut commands = Vec::new();
-    for _ in 0..60 {
+    for _ in 0..110 {
         step_with_batch_ai(&mut engine, &mut sink, &mut commands);
         if engine.state.ft_series_queue.is_empty()
             && !matches!(engine.state.game_phase, GamePhase::FreeThrows)

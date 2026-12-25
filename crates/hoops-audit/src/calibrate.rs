@@ -5,10 +5,165 @@
 use hoops_core::{sha256_bytes, MatchInitSpecV2};
 use serde::{Deserialize, Serialize};
 
-use crate::realism::{evaluate_realism_batch, RealismMetricsReport};
+use crate::realism::{evaluate_realism_batch, evaluate_realism_specs, RealismMetricsReport};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationDataset {
+    Custom,
+    Dev,
+    Regression,
+    Validation,
+    Holdout,
+}
+
+impl CalibrationDataset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::Dev => "dev",
+            Self::Regression => "regression",
+            Self::Validation => "validation",
+            Self::Holdout => "holdout",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "custom" => Some(Self::Custom),
+            "dev" => Some(Self::Dev),
+            "regression" => Some(Self::Regression),
+            "validation" => Some(Self::Validation),
+            "holdout" => Some(Self::Holdout),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatasetMatchupSpec {
+    pub home_team_id: &'static str,
+    pub away_team_id: &'static str,
+    pub base_seed: u64,
+}
+
+const DEV_MATCHUPS: &[DatasetMatchupSpec] = &[
+    DatasetMatchupSpec {
+        home_team_id: "boston_five_out",
+        away_team_id: "mile_high_hub",
+        base_seed: 1001,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "bay_motion_split",
+        away_team_id: "twin_towers_grit",
+        base_seed: 1002,
+    },
+];
+
+const REGRESSION_MATCHUPS: &[DatasetMatchupSpec] = &[
+    DatasetMatchupSpec {
+        home_team_id: "boston_five_out",
+        away_team_id: "bay_motion_split",
+        base_seed: 2001,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "mile_high_hub",
+        away_team_id: "twin_towers_grit",
+        base_seed: 2002,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "twin_towers_grit",
+        away_team_id: "boston_five_out",
+        base_seed: 2003,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "bay_motion_split",
+        away_team_id: "mile_high_hub",
+        base_seed: 2004,
+    },
+];
+
+const VALIDATION_MATCHUPS: &[DatasetMatchupSpec] = &[
+    DatasetMatchupSpec {
+        home_team_id: "boston_five_out",
+        away_team_id: "mile_high_hub",
+        base_seed: 3001,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "boston_five_out",
+        away_team_id: "bay_motion_split",
+        base_seed: 3002,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "boston_five_out",
+        away_team_id: "twin_towers_grit",
+        base_seed: 3003,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "mile_high_hub",
+        away_team_id: "bay_motion_split",
+        base_seed: 3004,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "mile_high_hub",
+        away_team_id: "twin_towers_grit",
+        base_seed: 3005,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "bay_motion_split",
+        away_team_id: "twin_towers_grit",
+        base_seed: 3006,
+    },
+];
+
+const HOLDOUT_MATCHUPS: &[DatasetMatchupSpec] = &[
+    DatasetMatchupSpec {
+        home_team_id: "mile_high_hub",
+        away_team_id: "boston_five_out",
+        base_seed: 9001,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "bay_motion_split",
+        away_team_id: "boston_five_out",
+        base_seed: 9002,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "twin_towers_grit",
+        away_team_id: "boston_five_out",
+        base_seed: 9003,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "bay_motion_split",
+        away_team_id: "mile_high_hub",
+        base_seed: 9004,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "twin_towers_grit",
+        away_team_id: "mile_high_hub",
+        base_seed: 9005,
+    },
+    DatasetMatchupSpec {
+        home_team_id: "twin_towers_grit",
+        away_team_id: "bay_motion_split",
+        base_seed: 9006,
+    },
+];
+
+/// Returns the preset team matchups and disjoint base seeds for a dataset split.
+/// Returns an empty slice for [`CalibrationDataset::Custom`].
+pub const fn dataset_presets(dataset: CalibrationDataset) -> &'static [DatasetMatchupSpec] {
+    match dataset {
+        CalibrationDataset::Custom => &[],
+        CalibrationDataset::Dev => DEV_MATCHUPS,
+        CalibrationDataset::Regression => REGRESSION_MATCHUPS,
+        CalibrationDataset::Validation => VALIDATION_MATCHUPS,
+        CalibrationDataset::Holdout => HOLDOUT_MATCHUPS,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationReport {
+    pub dataset: String,
     pub exp_id: u64,
     pub league: String,
     pub eval_games: usize,
@@ -33,16 +188,14 @@ fn check_range(failed: &mut Vec<String>, name: &str, val: f64, lo: f64, hi: f64)
     }
 }
 
-pub fn run_calibration_check(
-    spec_template: &MatchInitSpecV2,
+fn build_calibration_report(
+    dataset: CalibrationDataset,
+    league: String,
+    is_fiba: bool,
     exp_id: u64,
     games: usize,
-    max_ticks: usize,
+    report: RealismMetricsReport,
 ) -> CalibrationReport {
-    let report =
-        evaluate_realism_batch(spec_template, games, spec_template.seed ^ exp_id, max_ticks);
-    let is_fiba = spec_template.ruleset.clocks.shot_clock_policy
-        == hoops_core::ShotClockResetPolicy::FibaArt29;
     let mut failed = Vec::new();
     if games == 0 || report.completed_games != games {
         failed.push(format!(
@@ -134,11 +287,52 @@ pub fn run_calibration_check(
     }
 
     CalibrationReport {
+        dataset: dataset.as_str().to_owned(),
         exp_id,
-        league: spec_template.ruleset.rule_id.clone(),
+        league,
         eval_games: games,
         realism: report,
         within_targets: failed.is_empty(),
         failed_checks: failed,
     }
+}
+
+pub fn run_calibration_check(
+    spec_template: &MatchInitSpecV2,
+    exp_id: u64,
+    games: usize,
+    max_ticks: usize,
+) -> CalibrationReport {
+    let report =
+        evaluate_realism_batch(spec_template, games, spec_template.seed ^ exp_id, max_ticks);
+    let is_fiba = spec_template.ruleset.clocks.shot_clock_policy
+        == hoops_core::ShotClockResetPolicy::FibaArt29;
+    build_calibration_report(
+        CalibrationDataset::Custom,
+        spec_template.ruleset.rule_id.clone(),
+        is_fiba,
+        exp_id,
+        games,
+        report,
+    )
+}
+
+/// Evaluate a multi-matchup dataset split (each spec already carries its matchup and seed).
+pub fn run_calibration_suite(
+    dataset: CalibrationDataset,
+    specs: &[MatchInitSpecV2],
+    exp_id: u64,
+    max_ticks: usize,
+) -> CalibrationReport {
+    let report = evaluate_realism_specs(specs, max_ticks);
+    let (league, is_fiba) = specs
+        .first()
+        .map(|s| {
+            (
+                s.ruleset.rule_id.clone(),
+                s.ruleset.clocks.shot_clock_policy == hoops_core::ShotClockResetPolicy::FibaArt29,
+            )
+        })
+        .unwrap_or_else(|| ("unknown".to_owned(), false));
+    build_calibration_report(dataset, league, is_fiba, exp_id, specs.len(), report)
 }

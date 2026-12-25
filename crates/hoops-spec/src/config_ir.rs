@@ -1,12 +1,12 @@
 //! Compiled configuration and match-specification domain types (`PIM`).
 //!
-//! Canonical wire codecs (`CanonicalLeBytes`), pre-V2 `MatchInitSpecV1`, and
-//! `PGB2`/`DEF2` binary suffix codecs live in `wire_schema_v1::config_ir`.
+//! Canonical wire codecs live in `wire_schema_v1::config_ir`.
 use serde::{Deserialize, Serialize};
 
 use crate::canonical_le_bytes::DecodeError;
-use crate::commands::{GameplanId, InlinePlayerList, PlayId, PnrRuleId};
+use crate::commands::{GameplanId, InlinePlayerList, PnrRuleId};
 use crate::enums::*;
+use crate::tactical_ir::{CompiledTacticalCatalog, OffBallScreenStyle};
 use crate::tunables::EngineTunables;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -250,180 +250,6 @@ impl RuleSet {
     }
 }
 
-/// Typed meaning of the frozen `CompiledPlayPhase.exit_trigger_kind` byte.
-/// Keep the numeric mapping stable: this is encoded as a raw u8 in V1.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhaseExitTriggerKind {
-    TimerFallbackOnly = 0,
-    OnScreenContact = 1,
-    OnPassCompleted = 2,
-    OnPlayerReachedAnchor = 3,
-}
-
-impl PhaseExitTriggerKind {
-    pub const fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::TimerFallbackOnly),
-            1 => Some(Self::OnScreenContact),
-            2 => Some(Self::OnPassCompleted),
-            3 => Some(Self::OnPlayerReachedAnchor),
-            _ => None,
-        }
-    }
-}
-
-impl Serialize for PhaseExitTriggerKind {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(*self as u8)
-    }
-}
-
-impl<'de> Deserialize<'de> for PhaseExitTriggerKind {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = u8::deserialize(deserializer)?;
-        Self::from_u8(value).ok_or_else(|| {
-            serde::de::Error::custom(format!("invalid PhaseExitTriggerKind value {value}"))
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct CompiledPlayPhase {
-    pub base_epv: f64,
-    pub max_duration_ds: u16,
-    pub exit_trigger_kind: PhaseExitTriggerKind,
-    pub exit_target_role: u8,
-    pub exit_fallback_ds: u16,
-    pub actions: [(u8, u8, u8, u8, f64, f64, f64); 5],
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CompiledPlaybook {
-    pub play_id: PlayId,
-    pub min_shot_clock_ds: u16,
-    pub allow_mirror: bool,
-    pub role_priority: [u8; 5],
-    pub slot_weights: [Vec<(u16, f64)>; 5],
-    pub initial_positions: [(u8, u8, f64, f64); 5],
-    pub phases: Vec<CompiledPlayPhase>,
-}
-
-/// V2 action vocabulary. V1 `CompiledPlayPhase.actions` remains frozen; V2
-/// adds an independently tunable screen angle and is carried in the init-spec
-/// extension rather than shifting any V1/V2 playbook field.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PlayActionKindV2 {
-    SpaceAnchor = 0,
-    DribbleHold = 1,
-    SetScreen = 2,
-    RollToRim = 3,
-    HoverPaint = 4,
-    Dho = 5,
-    OffballCut = 6,
-    GhostScreen = 7,
-    GortatSeal = 8,
-    FakeDhoKeep = 9,
-    Backdoor = 10,
-    ZoneHighLow = 11,
-}
-
-impl PlayActionKindV2 {
-    pub const fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::SpaceAnchor),
-            1 => Some(Self::DribbleHold),
-            2 => Some(Self::SetScreen),
-            3 => Some(Self::RollToRim),
-            4 => Some(Self::HoverPaint),
-            5 => Some(Self::Dho),
-            6 => Some(Self::OffballCut),
-            7 => Some(Self::GhostScreen),
-            8 => Some(Self::GortatSeal),
-            9 => Some(Self::FakeDhoKeep),
-            10 => Some(Self::Backdoor),
-            11 => Some(Self::ZoneHighLow),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct CompiledActionV2 {
-    pub action_kind: PlayActionKindV2,
-    pub anchor_kind: u8,
-    pub side_tag: u8,
-    pub target_role: u8,
-    pub dx_m: f64,
-    pub dy_m: f64,
-    pub tempo: f64,
-    pub screen_angle_rad: f64,
-    pub cut_kind: u8,
-}
-
-impl CompiledActionV2 {
-    pub fn as_legacy_action(self) -> (u8, u8, u8, u8, f64, f64, f64) {
-        (
-            match self.action_kind {
-                PlayActionKindV2::OffballCut | PlayActionKindV2::Backdoor => {
-                    PlayActionKindV2::HoverPaint as u8
-                }
-                PlayActionKindV2::GhostScreen => PlayActionKindV2::SetScreen as u8,
-                PlayActionKindV2::GortatSeal => PlayActionKindV2::RollToRim as u8,
-                PlayActionKindV2::FakeDhoKeep => PlayActionKindV2::Dho as u8,
-                PlayActionKindV2::ZoneHighLow => PlayActionKindV2::SpaceAnchor as u8,
-                other => other as u8,
-            },
-            self.anchor_kind,
-            self.side_tag,
-            self.target_role,
-            self.dx_m,
-            self.dy_m,
-            self.tempo,
-        )
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct CompiledPlayNodeV2 {
-    pub node_id: u8,
-    pub actions: [CompiledActionV2; 5],
-    pub max_duration_ds: u16,
-    pub fallback_node: Option<u8>,
-}
-
-/// Public-court conditions available to the play graph; no private defense
-/// plan or ground-truth audit state is exposed to offense.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PlayEdgeConditionV2 {
-    Always,
-    AfterDs { ds: u16 },
-    ScreenReady,
-    PassCompletedToRole { role: u8 },
-    ObservedCoverage { coverage: PnrCoverageKind },
-    TargetAdvantage { role: u8, min_separation_m: f64 },
-    DefenderOverplaysScreen { side_tag: u8, min_cosine: f64 },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct CompiledPlayEdgeV2 {
-    pub from_node: u8,
-    pub to_node: u8,
-    pub priority: u8,
-    pub condition: PlayEdgeConditionV2,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CompiledPlaybookGraphV2 {
-    pub play_id: PlayId,
-    pub initial_node: u8,
-    pub nodes: Vec<CompiledPlayNodeV2>,
-    pub edges: Vec<CompiledPlayEdgeV2>,
-}
-
 /// Per-opponent defensive adjustments a coach can configure (§9 P5).
 ///
 /// These are strategy descriptors evaluated at runtime against the *observed*
@@ -482,339 +308,6 @@ pub struct CompiledLineupConstraintsV2 {
     pub closing_five_small_ball_exempt: bool,
 }
 
-/// The V2 defense strategy of one team.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CompiledTeamDefenseStrategyV2 {
-    /// Domino rotation slots: for each defensive slot, the slot it rotates to
-    /// when the rotation fires.
-    pub domino_rotation: [u8; 5],
-    pub opponent_adjustments: Vec<CompiledOpponentAdjustmentV2>,
-    pub lineup_constraints: CompiledLineupConstraintsV2,
-    /// Explicit five-player closing unit by team roster rank.
-    pub closing_lineup_ranks: Option<[u8; 5]>,
-    /// Pairs of roster ranks which should be staggered so at least one member
-    /// of each pair remains on court.
-    pub stagger_groups: Vec<[u8; 2]>,
-    /// Enable the configured sideline two-man trap while full-court pressure is on.
-    pub sideline_trap_enabled: bool,
-    /// Offense/defense platoon pairs `[offense_rank, defense_rank]` by team
-    /// roster rank: in the clutch window the right specialist for the
-    /// upcoming possession side is the one kept on court (§9 攻防换人).
-    pub possession_platoons: Vec<[u8; 2]>,
-}
-
-impl CompiledTeamDefenseStrategyV2 {
-    pub fn validate(&self) -> Result<(), DecodeError> {
-        for slot in self.domino_rotation {
-            if slot > 4 {
-                return Err(DecodeError::InvalidFieldValue {
-                    field: "CompiledTeamDefenseStrategyV2.domino_rotation",
-                });
-            }
-        }
-        // The domino rotation must be a permutation of the defensive slots,
-        // otherwise the matchup map would lose or duplicate an attacker.
-        let mut seen = [false; 5];
-        for slot in self.domino_rotation {
-            if seen[usize::from(slot)] {
-                return Err(DecodeError::InvalidFieldValue {
-                    field: "CompiledTeamDefenseStrategyV2.domino_rotation_permutation",
-                });
-            }
-            seen[usize::from(slot)] = true;
-        }
-        if self.closing_lineup_ranks.is_some_and(|ranks| {
-            ranks.iter().any(|&rank| rank >= 15)
-                || (0..5).any(|i| (i + 1..5).any(|j| ranks[i] == ranks[j]))
-        }) {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledTeamDefenseStrategyV2.closing_lineup_ranks",
-            });
-        }
-        if self.stagger_groups.len() > 5
-            || self
-                .stagger_groups
-                .iter()
-                .any(|group| group[0] >= 15 || group[1] >= 15 || group[0] == group[1])
-        {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledTeamDefenseStrategyV2.stagger_groups",
-            });
-        }
-        self.validate_platoons()?;
-        if self.opponent_adjustments.len() > 8 {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledTeamDefenseStrategyV2.opponent_adjustments",
-            });
-        }
-        for adjustment in &self.opponent_adjustments {
-            if !adjustment.strength.is_finite() || !(0.0..=1.0).contains(&adjustment.strength) {
-                return Err(DecodeError::InvalidFieldValue {
-                    field: "CompiledOpponentAdjustmentV2.strength",
-                });
-            }
-        }
-        let constraints = &self.lineup_constraints;
-        if constraints.min_primary_creators > 5
-            || constraints.min_spacers > 5
-            || constraints.min_point_of_attack > 5
-            || constraints.min_rim_protectors > 5
-        {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledLineupConstraintsV2.minimums",
-            });
-        }
-        Ok(())
-    }
-
-    /// Platoon pairs: bounded, valid roster ranks, never self-paired, and a
-    /// player may sit in at most one pair so two pairs cannot fight over him.
-    fn validate_platoons(&self) -> Result<(), DecodeError> {
-        const FIELD: &str = "CompiledTeamDefenseStrategyV2.possession_platoons";
-        if self.possession_platoons.len() > 5 {
-            return Err(DecodeError::InvalidFieldValue { field: FIELD });
-        }
-        let mut paired = [false; 15];
-        for pair in &self.possession_platoons {
-            if pair[0] == pair[1] {
-                return Err(DecodeError::InvalidFieldValue { field: FIELD });
-            }
-            for &rank in pair.iter() {
-                if usize::from(rank) >= 15 || paired[usize::from(rank)] {
-                    return Err(DecodeError::InvalidFieldValue { field: FIELD });
-                }
-                paired[usize::from(rank)] = true;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The V2 defense-strategy extension carried in the init-spec suffix.
-///
-/// The per-team strategies live here rather than in `TeamTacticsConfig` so
-/// that the frozen V1/V2 init-spec bytes stay unchanged.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CompiledDefenseStrategyV2 {
-    /// Index 0 is Home, index 1 is Away.
-    pub teams: [Option<CompiledTeamDefenseStrategyV2>; 2],
-}
-
-impl CompiledDefenseStrategyV2 {
-    pub fn validate(&self) -> Result<(), DecodeError> {
-        for team in self.teams.iter().flatten() {
-            team.validate()?;
-        }
-        Ok(())
-    }
-}
-
-impl CompiledPlaybookGraphV2 {
-    pub fn validate(&self) -> Result<(), DecodeError> {
-        if self.nodes.is_empty() || self.nodes.len() > 12 {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledPlaybookGraphV2.nodes",
-            });
-        }
-        if self.edges.len() > 32 {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledPlaybookGraphV2.edges",
-            });
-        }
-        let mut node_present = [false; 12];
-        for node in &self.nodes {
-            let id = usize::from(node.node_id);
-            if id >= node_present.len() || node_present[id] || node.max_duration_ds == 0 {
-                return Err(DecodeError::InvalidFieldValue {
-                    field: "CompiledPlayNodeV2.id_or_duration",
-                });
-            }
-            node_present[id] = true;
-            let screen_count = node
-                .actions
-                .iter()
-                .filter(|action| {
-                    matches!(
-                        action.action_kind,
-                        PlayActionKindV2::SetScreen
-                            | PlayActionKindV2::GhostScreen
-                            | PlayActionKindV2::GortatSeal
-                    )
-                })
-                .count();
-            if screen_count > 4 {
-                return Err(DecodeError::InvalidFieldValue {
-                    field: "CompiledPlayNodeV2.concurrent_screens",
-                });
-            }
-            for action in &node.actions {
-                if action.anchor_kind > 7
-                    || action.side_tag > 2
-                    || action.target_role > 4
-                    || !action.dx_m.is_finite()
-                    || !action.dy_m.is_finite()
-                    || !action.tempo.is_finite()
-                    || !(0.0..=1.2).contains(&action.tempo)
-                    || !action.screen_angle_rad.is_finite()
-                    || !(-core::f64::consts::PI..=core::f64::consts::PI)
-                        .contains(&action.screen_angle_rad)
-                    || (action.action_kind == PlayActionKindV2::OffballCut
-                        && !(1..=5).contains(&action.cut_kind))
-                    || (action.action_kind != PlayActionKindV2::OffballCut && action.cut_kind != 0)
-                {
-                    return Err(DecodeError::InvalidFieldValue {
-                        field: "CompiledActionV2.parameters",
-                    });
-                }
-            }
-            if node
-                .fallback_node
-                .is_some_and(|target| usize::from(target) >= 12)
-            {
-                return Err(DecodeError::InvalidFieldValue {
-                    field: "CompiledPlayNodeV2.fallback_node",
-                });
-            }
-        }
-        if usize::from(self.initial_node) >= node_present.len()
-            || !node_present[usize::from(self.initial_node)]
-        {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledPlaybookGraphV2.initial_node",
-            });
-        }
-
-        let mut adjacency = [[false; 12]; 12];
-        let mut priorities = [[false; 256]; 12];
-        for edge in &self.edges {
-            let from = usize::from(edge.from_node);
-            let to = usize::from(edge.to_node);
-            if from >= 12
-                || to >= 12
-                || !node_present[from]
-                || !node_present[to]
-                || from == to
-                || priorities[from][usize::from(edge.priority)]
-            {
-                return Err(DecodeError::InvalidFieldValue {
-                    field: "CompiledPlayEdgeV2.endpoints_or_priority",
-                });
-            }
-            priorities[from][usize::from(edge.priority)] = true;
-            adjacency[from][to] = true;
-            match edge.condition {
-                PlayEdgeConditionV2::AfterDs { ds: 0 } => {
-                    return Err(DecodeError::InvalidFieldValue {
-                        field: "PlayEdgeConditionV2.after_ds",
-                    });
-                }
-                PlayEdgeConditionV2::PassCompletedToRole { role } if role > 4 => {
-                    return Err(DecodeError::InvalidFieldValue {
-                        field: "PlayEdgeConditionV2.role",
-                    });
-                }
-                PlayEdgeConditionV2::TargetAdvantage {
-                    role,
-                    min_separation_m,
-                } if role > 4 || !min_separation_m.is_finite() || min_separation_m < 0.0 => {
-                    return Err(DecodeError::InvalidFieldValue {
-                        field: "PlayEdgeConditionV2.target_advantage",
-                    });
-                }
-                PlayEdgeConditionV2::DefenderOverplaysScreen {
-                    side_tag,
-                    min_cosine,
-                } if side_tag > 2
-                    || !min_cosine.is_finite()
-                    || !(-1.0..=1.0).contains(&min_cosine) =>
-                {
-                    return Err(DecodeError::InvalidFieldValue {
-                        field: "PlayEdgeConditionV2.overplay",
-                    });
-                }
-                _ => {}
-            }
-        }
-        for node in &self.nodes {
-            if let Some(target) = node.fallback_node {
-                let from = usize::from(node.node_id);
-                let target = usize::from(target);
-                if target >= node_present.len() || !node_present[target] || target == from {
-                    return Err(DecodeError::InvalidFieldValue {
-                        field: "CompiledPlayNodeV2.fallback_target",
-                    });
-                }
-                adjacency[from][target] = true;
-            }
-        }
-
-        // The graph is a DAG and every node is reachable from the declared entry.
-        let mut indegree = [0u8; 12];
-        let mut reachable = [false; 12];
-        for row in &adjacency {
-            for (to, &has_edge) in row.iter().enumerate() {
-                if has_edge {
-                    indegree[to] = indegree[to].saturating_add(1);
-                }
-            }
-        }
-        let mut queue = [0u8; 12];
-        let mut head = 0usize;
-        let mut tail = 0usize;
-        for (id, present) in node_present.iter().enumerate() {
-            if *present && indegree[id] == 0 {
-                queue[tail] = id as u8;
-                tail += 1;
-            }
-        }
-        let mut topo_count = 0usize;
-        while head < tail {
-            let from = usize::from(queue[head]);
-            head += 1;
-            topo_count += 1;
-            for to in 0..12 {
-                if adjacency[from][to] {
-                    indegree[to] -= 1;
-                    if indegree[to] == 0 {
-                        queue[tail] = to as u8;
-                        tail += 1;
-                    }
-                }
-            }
-        }
-        if topo_count != self.nodes.len() {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledPlaybookGraphV2.cycle",
-            });
-        }
-        let mut queue = [self.initial_node; 12];
-        let mut head = 0usize;
-        let mut tail = 1usize;
-        reachable[usize::from(self.initial_node)] = true;
-        while head < tail {
-            let from = usize::from(queue[head]);
-            head += 1;
-            for to in 0..12 {
-                if adjacency[from][to] && !reachable[to] {
-                    reachable[to] = true;
-                    queue[tail] = to as u8;
-                    tail += 1;
-                }
-            }
-        }
-        if node_present
-            .iter()
-            .enumerate()
-            .any(|(id, present)| *present && !reachable[id])
-        {
-            return Err(DecodeError::InvalidFieldValue {
-                field: "CompiledPlaybookGraphV2.unreachable_node",
-            });
-        }
-        Ok(())
-    }
-}
-
 #[repr(u8)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PredicateExpr {
@@ -832,6 +325,8 @@ pub enum PredicateExpr {
 pub type RoleDefExpr = PredicateExpr;
 
 impl PredicateExpr {
+    pub const MAX_DEPTH: usize = 4;
+
     pub fn depth(&self) -> usize {
         match self {
             Self::All(v) | Self::Any(v) => 1 + v.iter().map(|c| c.depth()).max().unwrap_or(0),
@@ -866,6 +361,24 @@ pub struct CompiledAdaptationTrigger {
     pub escalate_to_coverage: PnrCoverageKind,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OffBallScreenCoverage {
+    ChaseOver,
+    GoUnder,
+    TopLock,
+    Switch,
+}
+
+/// Rules are ordered by priority. An absent style matches any screen;
+/// an empty predicate list makes the rule an unconditional fallback.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompiledOffBallScreenRule {
+    pub style: Option<OffBallScreenStyle>,
+    pub predicates: Vec<PredicateExpr>,
+    pub coverage: OffBallScreenCoverage,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompiledDefenseGameplan {
     pub gameplan_id: GameplanId,
@@ -880,7 +393,118 @@ pub struct CompiledDefenseGameplan {
     pub scram_switch_enabled: bool,
     pub peel_switch_enabled: bool,
     pub pnr_rules: Vec<CompiledPnrRule>,
+    pub offball_screen_rules: Vec<CompiledOffBallScreenRule>,
     pub adaptation_triggers: Vec<CompiledAdaptationTrigger>,
+    pub domino_rotation: [u8; 5],
+    pub opponent_adjustments: Vec<CompiledOpponentAdjustmentV2>,
+    pub lineup_constraints: Option<CompiledLineupConstraintsV2>,
+    pub closing_lineup_ranks: Option<[u8; 5]>,
+    pub stagger_groups: Vec<[u8; 2]>,
+    pub sideline_trap_enabled: bool,
+    pub possession_platoons: Vec<[u8; 2]>,
+}
+
+impl CompiledDefenseGameplan {
+    pub const MAX_OFFBALL_SCREEN_RULES: usize = 24;
+
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        if self.offball_screen_rules.len() > Self::MAX_OFFBALL_SCREEN_RULES {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "CompiledDefenseGameplan.offball_screen_rules",
+            });
+        }
+        if self.offball_screen_rules.iter().any(|rule| {
+            rule.predicates
+                .iter()
+                .any(|p| p.depth() > PredicateExpr::MAX_DEPTH)
+        }) {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "CompiledDefenseGameplan.offball_screen_rules",
+            });
+        }
+        for slot in self.domino_rotation {
+            if slot > 4 {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "CompiledDefenseGameplan.domino_rotation",
+                });
+            }
+        }
+        // The domino rotation must be a permutation of the defensive slots,
+        // otherwise the matchup map would lose or duplicate an attacker.
+        let mut seen = [false; 5];
+        for slot in self.domino_rotation {
+            if seen[usize::from(slot)] {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "CompiledDefenseGameplan.domino_rotation_permutation",
+                });
+            }
+            seen[usize::from(slot)] = true;
+        }
+        if self.closing_lineup_ranks.is_some_and(|ranks| {
+            ranks.iter().any(|&rank| rank >= 15)
+                || (0..5).any(|i| (i + 1..5).any(|j| ranks[i] == ranks[j]))
+        }) {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "CompiledDefenseGameplan.closing_lineup_ranks",
+            });
+        }
+        if self.stagger_groups.len() > 5
+            || self
+                .stagger_groups
+                .iter()
+                .any(|group| group[0] >= 15 || group[1] >= 15 || group[0] == group[1])
+        {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "CompiledDefenseGameplan.stagger_groups",
+            });
+        }
+        self.validate_platoons()?;
+        if self.opponent_adjustments.len() > 8 {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "CompiledDefenseGameplan.opponent_adjustments",
+            });
+        }
+        for adjustment in &self.opponent_adjustments {
+            if !adjustment.strength.is_finite() || !(0.0..=1.0).contains(&adjustment.strength) {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "CompiledOpponentAdjustmentV2.strength",
+                });
+            }
+        }
+        if self.lineup_constraints.is_some_and(|constraints| {
+            constraints.min_primary_creators > 5
+                || constraints.min_spacers > 5
+                || constraints.min_point_of_attack > 5
+                || constraints.min_rim_protectors > 5
+        }) {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "CompiledLineupConstraintsV2.minimums",
+            });
+        }
+        Ok(())
+    }
+
+    /// Platoon pairs: bounded, valid roster ranks, never self-paired, and a
+    /// player may sit in at most one pair so two pairs cannot fight over him.
+    fn validate_platoons(&self) -> Result<(), DecodeError> {
+        const FIELD: &str = "CompiledDefenseGameplan.possession_platoons";
+        if self.possession_platoons.len() > 5 {
+            return Err(DecodeError::InvalidFieldValue { field: FIELD });
+        }
+        let mut paired = [false; 15];
+        for pair in &self.possession_platoons {
+            if pair[0] == pair[1] {
+                return Err(DecodeError::InvalidFieldValue { field: FIELD });
+            }
+            for &rank in pair.iter() {
+                if usize::from(rank) >= 15 || paired[usize::from(rank)] {
+                    return Err(DecodeError::InvalidFieldValue { field: FIELD });
+                }
+                paired[usize::from(rank)] = true;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 返回 HPS1 防守规则字典中某个比赛计划的首项编号。
@@ -911,13 +535,33 @@ pub struct PhysicalProfile {
 }
 
 impl PhysicalProfile {
+    /// Unified isotropic body radius (aligned with sagittal/coronal torso mean; PG ~0.205m, SF ~0.235m, C ~0.265m).
     pub fn collision_radius_m(&self) -> f64 {
-        (0.24 + (self.weight_kg - 75.0) * 0.0014).clamp(0.22, 0.42)
+        (0.205 + (self.weight_kg - 84.0) * 0.0011 + (self.height_cm - 188.0) * 0.0008)
+            .clamp(0.190, 0.275)
     }
 
+    /// Sagittal (chest-to-back athletic stance) half-thickness along the player's facing axis.
+    pub fn torso_depth_half_m(&self) -> f64 {
+        (0.145 + (self.weight_kg - 84.0) * 0.0009 + (self.height_cm - 188.0) * 0.0004)
+            .clamp(0.135, 0.195)
+    }
+
+    /// Coronal (shoulder-to-shoulder) half-width perpendicular to the player's facing axis.
+    pub fn shoulder_half_width_m(&self) -> f64 {
+        (0.245
+            + (self.height_cm - 188.0) * 0.0012
+            + (self.wingspan_cm - 196.0) * 0.0007
+            + (self.weight_kg - 84.0) * 0.0009)
+            .clamp(0.225, 0.315)
+    }
+
+    /// Wide planted stance half-width (SetScreen / BoxOut) perpendicular to facing.
     pub fn screen_half_width_m(&self) -> f64 {
-        self.collision_radius_m()
-            .max((0.10 + 0.0016 * self.weight_kg).clamp(0.24, 0.42))
+        (self.shoulder_half_width_m()
+            + 0.055
+            + ((self.weight_kg - 84.0) * 0.0007).clamp(0.0, 0.030))
+        .clamp(0.285, 0.385)
     }
 
     pub fn shot_release_base_z_m(&self) -> f64 {
@@ -1115,14 +759,11 @@ pub struct TeamTacticsConfig {
     pub transition_push: u8,
     pub default_spacing: u8,
     pub primary_handlers: InlinePlayerList<5>,
-    pub play_weights: Vec<(String, f64)>,
     pub orb_crash_count: u8,
-    pub defensive_gameplan_id: GameplanId,
     pub sag_off_3pt_threshold: u8,
     pub foul_up_three_policy: FoulUpThreePolicy,
     pub matchup_overrides: Vec<(u8, u8)>,
     pub full_court_press_clutch: bool,
-    pub rotation_script: CompiledRotationScript,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1142,11 +783,189 @@ pub struct ConfigHashes {
     pub rosters_sha256: [u8; 32],
 }
 
-/// Match initialization spec, revision 2 (current).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShotKinematicsConfigError {
+    NonFiniteField(&'static str),
+    OutOfRange {
+        field: &'static str,
+        min: &'static str,
+        max: &'static str,
+    },
+}
+
+impl core::fmt::Display for ShotKinematicsConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NonFiniteField(field) => write!(f, "non-finite shot_kinematics field: {field}"),
+            Self::OutOfRange { field, min, max } => {
+                write!(
+                    f,
+                    "shot_kinematics field {field} out of range [{min}, {max}]"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShotKinematicsConfigError {}
+
+impl From<ShotKinematicsConfigError> for DecodeError {
+    fn from(err: ShotKinematicsConfigError) -> Self {
+        match err {
+            ShotKinematicsConfigError::NonFiniteField(_) => DecodeError::NonFiniteValue,
+            ShotKinematicsConfigError::OutOfRange { field, .. } => {
+                DecodeError::InvalidFieldValue { field }
+            }
+        }
+    }
+}
+
+/// Optional V2-only `SKC1` shot-kinematics configuration.
 ///
-/// Revision 2 embeds revision 2 [`EngineTunables`], which carries the physics
-/// parameter arrays. Reading accepts revision 1 or 2 in
-/// `wire_schema_v1::config_ir`; writing always emits revision 2.
+/// Governs ground-prep braking/turning and takeoff-imbalance logit penalties
+/// without altering frozen `EngineTunables` (117 fields) or `ConfigHashes` (6 slots).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ShotKinematicsConfigV1 {
+    /// Base ground-prep horizontal braking deceleration (m/s^2).
+    pub prep_brake_decel_m_s2: f64,
+    /// Maximum yaw angular rate during ground-prep (rad/s).
+    pub prep_yaw_rate_rad_s: f64,
+    /// Residual horizontal speed threshold below which no speed penalty applies (m/s).
+    pub balanced_speed_threshold_m_s: f64,
+    /// Logit penalty slope per (m/s) of excess residual speed at takeoff.
+    pub speed_imbalance_logit_slope: f64,
+    /// Facing-error threshold below which no alignment penalty applies (rad).
+    pub aligned_yaw_threshold_rad: f64,
+    /// Logit penalty slope per radian of excess facing error at takeoff.
+    pub yaw_imbalance_logit_slope: f64,
+    /// Maximum total imbalance logit penalty magnitude (non-negative).
+    pub max_imbalance_logit_pen: f64,
+    /// Scale factor applied to imbalance penalty on catch-and-shoot attempts.
+    pub catch_and_shoot_imbalance_scale: f64,
+    /// Scale factor applied to imbalance penalty on floater/runner attempts.
+    pub floater_imbalance_scale: f64,
+}
+
+impl Default for ShotKinematicsConfigV1 {
+    fn default() -> Self {
+        Self {
+            prep_brake_decel_m_s2: 10.5,
+            prep_yaw_rate_rad_s: 8.5,
+            balanced_speed_threshold_m_s: 1.75,
+            speed_imbalance_logit_slope: 0.16,
+            aligned_yaw_threshold_rad: 0.34,
+            yaw_imbalance_logit_slope: 0.22,
+            max_imbalance_logit_pen: 0.62,
+            catch_and_shoot_imbalance_scale: 0.33,
+            floater_imbalance_scale: 0.22,
+        }
+    }
+}
+
+impl ShotKinematicsConfigV1 {
+    pub fn validate(&self) -> Result<(), ShotKinematicsConfigError> {
+        fn check(
+            val: f64,
+            field: &'static str,
+            min: f64,
+            max: f64,
+            min_s: &'static str,
+            max_s: &'static str,
+        ) -> Result<(), ShotKinematicsConfigError> {
+            if !val.is_finite() {
+                return Err(ShotKinematicsConfigError::NonFiniteField(field));
+            }
+            if val < min || val > max {
+                return Err(ShotKinematicsConfigError::OutOfRange {
+                    field,
+                    min: min_s,
+                    max: max_s,
+                });
+            }
+            Ok(())
+        }
+        check(
+            self.prep_brake_decel_m_s2,
+            "ShotKinematicsConfigV1.prep_brake_decel_m_s2",
+            0.5,
+            40.0,
+            "0.5",
+            "40.0",
+        )?;
+        check(
+            self.prep_yaw_rate_rad_s,
+            "ShotKinematicsConfigV1.prep_yaw_rate_rad_s",
+            0.5,
+            30.0,
+            "0.5",
+            "30.0",
+        )?;
+        check(
+            self.balanced_speed_threshold_m_s,
+            "ShotKinematicsConfigV1.balanced_speed_threshold_m_s",
+            0.0,
+            10.0,
+            "0.0",
+            "10.0",
+        )?;
+        check(
+            self.speed_imbalance_logit_slope,
+            "ShotKinematicsConfigV1.speed_imbalance_logit_slope",
+            0.0,
+            5.0,
+            "0.0",
+            "5.0",
+        )?;
+        check(
+            self.aligned_yaw_threshold_rad,
+            "ShotKinematicsConfigV1.aligned_yaw_threshold_rad",
+            0.0,
+            core::f64::consts::PI,
+            "0.0",
+            "PI",
+        )?;
+        check(
+            self.yaw_imbalance_logit_slope,
+            "ShotKinematicsConfigV1.yaw_imbalance_logit_slope",
+            0.0,
+            5.0,
+            "0.0",
+            "5.0",
+        )?;
+        check(
+            self.max_imbalance_logit_pen,
+            "ShotKinematicsConfigV1.max_imbalance_logit_pen",
+            0.0,
+            6.0,
+            "0.0",
+            "6.0",
+        )?;
+        check(
+            self.catch_and_shoot_imbalance_scale,
+            "ShotKinematicsConfigV1.catch_and_shoot_imbalance_scale",
+            0.0,
+            2.0,
+            "0.0",
+            "2.0",
+        )?;
+        check(
+            self.floater_imbalance_scale,
+            "ShotKinematicsConfigV1.floater_imbalance_scale",
+            0.0,
+            2.0,
+            "0.0",
+            "2.0",
+        )?;
+        Ok(())
+    }
+}
+
+/// Current match initialization schema. Defense options are embedded directly
+/// in each gameplan; initialization schemas 1 and 2 are no longer accepted.
+pub const MATCH_INIT_SCHEMA_VERSION: u16 = 3;
+
+/// Canonical match initialization payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MatchInitSpecV2 {
     pub schema_version: u16,
@@ -1161,17 +980,32 @@ pub struct MatchInitSpecV2 {
     pub config_hashes: ConfigHashes,
     pub ruleset: RuleSet,
     pub tunables: EngineTunables,
-    pub playbooks: Vec<CompiledPlaybook>,
     pub defenses: Vec<CompiledDefenseGameplan>,
     pub badges: Vec<BadgeDef>,
     pub home_team: CompiledTeamSnapshot,
     pub away_team: CompiledTeamSnapshot,
     pub state_hash_mode: StateHashMode,
-    /// Optional V2-only PGB2 suffix. Empty preserves the historical V2 bytes.
+    /// Compiled per-team gameplans, indexed 0=home and 1=away.
     #[serde(default)]
-    pub playbook_graphs: Vec<CompiledPlaybookGraphV2>,
-    /// Optional V2-only DEF2 suffix carrying the defense strategy extension.
-    /// Absent preserves the historical V2 bytes.
+    pub tactical_catalog: Option<CompiledTacticalCatalog>,
+    /// Optional V2-only SKC1 suffix carrying shot-kinematics configuration.
+    /// Absent preserves the historical V2 bytes and config hashes.
     #[serde(default)]
-    pub defense_strategy: Option<CompiledDefenseStrategyV2>,
+    pub shot_kinematics: Option<ShotKinematicsConfigV1>,
+}
+
+impl MatchInitSpecV2 {
+    /// Resolve the defensive gameplan for a side from the declared team gameplan.
+    /// Legacy low-level fixtures without a catalog fall back to their embedded
+    /// defense list by side, then to the first plan.
+    pub fn team_defense_gameplan_id(&self, side: usize) -> GameplanId {
+        self.tactical_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.team_gameplans.get(side))
+            .and_then(|plan| self.defenses.get(usize::from(plan.defense_gameplan_id)))
+            .or_else(|| self.defenses.get(side))
+            .or_else(|| self.defenses.first())
+            .map(|plan| plan.gameplan_id)
+            .unwrap_or_default()
+    }
 }

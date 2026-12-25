@@ -5,10 +5,12 @@ import { writeSync } from 'node:fs';
 import { access, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const root = path.resolve(import.meta.dirname, '..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
 const target = path.resolve(root, process.env.CARGO_TARGET_DIR || 'target');
 const serverBinary = path.join(target, 'release', process.platform === 'win32' ? 'hoops-server.exe' : 'hoops-server');
 const outDir = path.join(target, 'verify', 'viewer');
@@ -78,7 +80,7 @@ async function run(suite) {
     const response = await fetch(new URL('/api/v1/health', url), { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
     assert(response.ok && (await response.json()).ok === true, 'hoops-server health check failed');
 
-    browserTest = start(process.execPath, ['--max-old-space-size=160', path.join(import.meta.dirname, suite), url], {
+    browserTest = start(process.execPath, ['--max-old-space-size=160', path.join(__dirname, suite), url], {
       cwd: root,
       env: { ...process.env, HOOPS_VIEWER_ARTIFACTS: outDir },
       stdio: 'inherit',

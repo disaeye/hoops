@@ -1,0 +1,14 @@
+action_id = "ghost_screen"
+min_shot_clock_ds = 100
+
+[[steps]]
+advance_on = { kind = "screen_planted", timeout_ds = 20 }
+primitives = [
+  { kind = "off_ball_screen", screener = "hub_big", beneficiary = "movement_shooter", style = "pin_down" },
+]
+
+[[steps]]
+advance_on = { kind = "dho_handoff", timeout_ds = 24 }
+primitives = [
+  { kind = "ghost_slip", actor = "hub_big", beneficiary = "movement_shooter", pop_bias = 0.55 },
+]

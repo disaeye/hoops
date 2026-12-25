@@ -1,7 +1,7 @@
 mod common;
 
 use common::make_init_spec;
-use hoops_core::decision::{
+use hoops_core::execution_hooks::{
     CallTimeout, ChallengeChoice, ChallengeWindow, DecisionPoint, MatchPolicies, PolicyRegistry,
     TeamSide, TimeoutChoice,
 };
