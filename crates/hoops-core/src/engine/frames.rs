@@ -293,10 +293,8 @@ impl SimulationEngine {
 
         let off_idx = offense.unwrap_or(0);
         let active_play_idx = self
-            .playbooks
-            .iter()
-            .position(|p| p.play_id == self.state.active_play_id[off_idx])
-            .map_or(0xFFFF, |i| i as u16);
+            .active_tactical_action(off_idx)
+            .map_or(u16::MAX, |action| action.action_id);
         let active_def_rule_idx = self.transient_def_rule_idx;
 
         let dbg_frame = DebugOverlayFrameV1 {

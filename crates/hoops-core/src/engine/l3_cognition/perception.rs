@@ -75,12 +75,113 @@ pub(super) fn wrap_angle(mut a: f64) -> f64 {
     a
 }
 
-/// 从公开可见的场上物理/动作表现投影单个球员的极简协同身体语言信号 `(signal_cue, signal_target_slot)`。
+fn action_role_matches_slot(
+    engine: &SimulationEngine,
+    team_idx: usize,
+    slot: usize,
+    role_id: u16,
+) -> bool {
+    let situation = engine.active_offensive_situation(team_idx);
+    engine
+        .tactical_context(team_idx, situation)
+        .is_some_and(|context| context.role_bindings[slot % 5] == role_id)
+}
+
+fn catalog_action_cue(engine: &SimulationEngine, actor_slot: usize) -> Option<(u8, u8)> {
+    let team_idx = actor_slot / 5;
+    let off_idx = match engine.state.possession_side {
+        Some(CommandSide::Home) => 0,
+        Some(CommandSide::Away) => 1,
+        _ => return None,
+    };
+    if team_idx != off_idx {
+        return None;
+    }
+    let situation = engine.active_offensive_situation(team_idx);
+    let context = engine.tactical_context(team_idx, situation)?;
+    let catalog = engine.tactical_catalog.as_ref()?;
+    let action = catalog
+        .actions
+        .iter()
+        .find(|a| a.action_id == context.action_id)?;
+    for primitive in action
+        .steps
+        .iter()
+        .flatten()
+        .flat_map(|step| step.primitives.iter().flatten())
+    {
+        match primitive {
+            crate::tactical_ir::CompiledCoopPrimitive::BallScreen {
+                handler_role,
+                screener_role,
+                ..
+            } => {
+                if action_role_matches_slot(engine, team_idx, actor_slot, *handler_role) {
+                    let target = (0..5)
+                        .map(|p| team_idx * 5 + p)
+                        .find(|s| action_role_matches_slot(engine, team_idx, *s, *screener_role))?;
+                    return Some((PublicCue::CallScreen as u8, target as u8));
+                }
+                if action_role_matches_slot(engine, team_idx, actor_slot, *screener_role) {
+                    let target = (0..5)
+                        .map(|p| team_idx * 5 + p)
+                        .find(|s| action_role_matches_slot(engine, team_idx, *s, *handler_role))?;
+                    return Some((PublicCue::OffBallScreen as u8, target as u8));
+                }
+            }
+            crate::tactical_ir::CompiledCoopPrimitive::Dho {
+                handler_role,
+                receiver_role,
+                ..
+            } => {
+                if action_role_matches_slot(engine, team_idx, actor_slot, *handler_role) {
+                    let target = (0..5)
+                        .map(|p| team_idx * 5 + p)
+                        .find(|s| action_role_matches_slot(engine, team_idx, *s, *receiver_role))?;
+                    return Some((PublicCue::CallScreen as u8, target as u8));
+                }
+                if action_role_matches_slot(engine, team_idx, actor_slot, *receiver_role) {
+                    return Some((PublicCue::CallForBall as u8, 0xFF));
+                }
+            }
+            crate::tactical_ir::CompiledCoopPrimitive::OffBallScreen {
+                screener_role,
+                beneficiary_role,
+                ..
+            } => {
+                if action_role_matches_slot(engine, team_idx, actor_slot, *screener_role) {
+                    let target = (0..5).map(|p| team_idx * 5 + p).find(|s| {
+                        action_role_matches_slot(engine, team_idx, *s, *beneficiary_role)
+                    })?;
+                    return Some((PublicCue::OffBallScreen as u8, target as u8));
+                }
+                if action_role_matches_slot(engine, team_idx, actor_slot, *beneficiary_role) {
+                    return Some((PublicCue::CallForBall as u8, 0xFF));
+                }
+            }
+            crate::tactical_ir::CompiledCoopPrimitive::GhostSlip {
+                actor_role,
+                beneficiary_role,
+                ..
+            } => {
+                if action_role_matches_slot(engine, team_idx, actor_slot, *actor_role) {
+                    return Some((PublicCue::SlipOrRoll as u8, 0xFF));
+                }
+                if action_role_matches_slot(engine, team_idx, actor_slot, *beneficiary_role) {
+                    return Some((PublicCue::CallForBall as u8, 0xFF));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 ///
 /// 仅在 `perception.rs`（世界到感官的投影层）调用，且严格只在观察者视野锥 `visible == true` 时刷新进入 `BeliefSlot`。
 pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize) -> (u8, u8) {
-    if actor_slot >= 10 {
-        return (PublicCue::None as u8, 0xFF);
+    if let Some((cue, target)) = catalog_action_cue(engine, actor_slot) {
+        return (cue, target);
     }
     let team_idx = actor_slot / 5;
     let pos = actor_slot % 5;

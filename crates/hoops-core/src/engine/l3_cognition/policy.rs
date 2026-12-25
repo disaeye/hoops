@@ -91,8 +91,8 @@ impl SimulationEngine {
         let def_3s_urgent = !is_offense
             && self.ruleset.clocks.defensive_3sec_enabled
             && self.state.players[usize::from(roster)].paint_timer_ds >= 12;
-        let off_3s_urgent = is_offense
-            && self.state.players[usize::from(roster)].paint_timer_ds >= 15;
+        let off_3s_urgent =
+            is_offense && self.state.players[usize::from(roster)].paint_timer_ds >= 15;
         // 防守端仅在真实紧急事件（防三秒、主防持球、传球在空、持球突破/起投/呼掩护、队友 SwitchCall 语音或正在扑防换防）下即刻重决策，
         // 平稳无球落位防守恢复受 `HelpDefenseIq` 驱动的异步认知节拍 `next_decision_tick`
         let def_urgent = !is_offense && {
@@ -857,7 +857,10 @@ impl SimulationEngine {
             ROSTER_IDX_NONE
         };
 
-        let play_concept = format!("{:?}", self.coach_intents[off_idx].play_concept);
+        let play_concept = self.active_tactical_action(off_idx).map_or_else(
+            || "freelance".to_owned(),
+            |action| action.name.as_str().to_owned(),
+        );
         let planned_pnr_coverage = format!("{:?}", self.audit_defensive_coverage(def_idx));
         // 严格基于当前球员自身 WorldBelief 观测场上是否正在发生挡拆及其防守呈现，绝不偷读对手教练计划
         let handler_in_frontcourt_belief = has_handler && handler_xy[0] * off_attack_dir >= 0.0;
@@ -1061,7 +1064,7 @@ impl SimulationEngine {
                 elapsed_ticks: u16::from(h.intent.elapsed_ticks),
             },
             intent: DiagnosticIntentStage {
-                active_play_id: self.state.active_play_id[team_idx].as_str().to_string(),
+                active_play_id: self.active_action_name(team_idx).as_str().to_string(),
                 play_phase_idx: self.state.play_phase_idx[team_idx],
                 play_status: "Cooldown".to_string(),
                 action_state: format!("{:?}", p.action_state),
@@ -1173,15 +1176,24 @@ impl SimulationEngine {
                 elapsed_ticks: u16::from(h.intent.elapsed_ticks),
             },
             intent: DiagnosticIntentStage {
-                active_play_id: self.state.active_play_id[team_idx].as_str().to_string(),
+                active_play_id: self.active_action_name(team_idx).as_str().to_string(),
                 play_phase_idx: self.state.play_phase_idx[team_idx],
                 play_status: self.intent.play_status[team_idx].as_str().to_string(),
                 action_state: format!("{:?}", p.action_state),
                 action_timer_ds: p.action_timer_ds,
                 hold_active: chosen.kind == IntentKind::Hold
                     || chosen.kind == IntentKind::HoldSpace,
-                follow_play_active: self.coach_intents[team_idx].tactical_branch
-                    != crate::engine::l4_coach::coach_intent::TacticalBranch::None,
+                follow_play_active: self.state.play_phase_idx[team_idx] != 0
+                    || self
+                        .tactical_context(
+                            team_idx,
+                            if self.state.quarter >= 4 && self.state.game_clock_ds <= 1800 {
+                                crate::tactical_ir::GameSituation::Clutch
+                            } else {
+                                crate::tactical_ir::GameSituation::RegularHalfcourt
+                            },
+                        )
+                        .is_some_and(|context| context.action_id != 0),
                 switch_iso_active: chosen.kind == IntentKind::SwitchAssign,
                 transition_reason: chosen_str.clone(),
                 intent_interrupt_reason: None,

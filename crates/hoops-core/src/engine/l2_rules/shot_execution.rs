@@ -215,19 +215,17 @@ impl SimulationEngine {
         self.state.oob_is_endline = false;
         let rid = self.state.next_ruling_id;
         self.state.next_ruling_id += 1;
-        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
-        let is_three = self.geom.is_three_pointer(ox, oy, attack_dir);
         let call = RuleCallSnapshot {
-            rule_code: RuleCode::FOUL_SHOOTING,
+            rule_code: RuleCode::FOUL_BLOCKING,
             offending_side: def_side,
             offender_roster_idx: offender_r,
             victim_roster_idx: Some(shooter_r),
-            points_if_made: if is_three { 3 } else { 2 },
-            ft_count: if is_three { 3 } else { 2 },
-            is_shooting_foul: true,
-            in_shooting_motion_before_whistle: true,
-            foul_occurred_after_shooting_motion_started: true,
-            whistle_after_shooting_motion_started: true,
+            points_if_made: 0,
+            ft_count: 0,
+            is_shooting_foul: false,
+            in_shooting_motion_before_whistle: false,
+            foul_occurred_after_shooting_motion_started: false,
+            whistle_after_shooting_motion_started: false,
             ball_in_frontcourt_at_call: self.state.ball_in_frontcourt,
             interruption_spot: InboundSpot::NearestToInterruption,
             stoppage_sideline_side: CourtSideLine::from_y_m(oy),

@@ -387,7 +387,7 @@ impl V2TailEvidence {
                     INTENT_STATE_TAG,
                     crate::engine::l3_cognition::harness::PLAYER_HARNESS_TAG,
                     crate::engine::l3_cognition::harness::COACH_INTENT_TAG,
-                    crate::engine::l3_cognition::harness::PLAY_LEDGER_TAG,
+                    crate::engine::l3_cognition::harness::ACTION_LEDGER_TAG,
                 ];
                 if KNOWN.iter().any(|tag| &tag[..rem] == bytes) {
                     self.matched_partial_known_tag_prefix = true;
@@ -1901,9 +1901,9 @@ pub struct EngineCheckpointSnapshotV2 {
     /// L4 教练战术意图与 5 人角色分配快照（可选 `COI1` TLV 尾部，向下兼容旧快照）。
     #[serde(skip, default)]
     pub coach_intents: Option<[crate::engine::CoachIntent; 2]>,
-    /// L4 动态战术池效率账本快照（可选 `PEL1` TLV 尾部，向下兼容旧快照）。
+    /// L4 动作效率账本快照（可选 `AEL1` TLV 尾部）。
     #[serde(skip, default)]
-    pub play_ledgers: Option<[crate::engine::PlayEfficiencyLedger; 2]>,
+    pub action_ledgers: Option<[crate::engine::ActionEfficiencyLedger; 2]>,
 }
 
 // Guard 1 (Plan A): EngineCheckpointSnapshotV2 does NOT implement public CanonicalLeBytes.
@@ -1925,8 +1925,8 @@ impl EngineCheckpointSnapshotV2 {
         if let Some(coaches) = &self.coach_intents {
             crate::engine::l3_cognition::harness::write_coi1_tlv(coaches, out);
         }
-        if let Some(ledgers) = &self.play_ledgers {
-            crate::engine::l3_cognition::harness::write_pel1_tlv(ledgers, out);
+        if let Some(ledgers) = &self.action_ledgers {
+            crate::engine::l3_cognition::harness::write_ael1_tlv(ledgers, out);
         }
         Ok(())
     }
@@ -1955,8 +1955,8 @@ impl EngineCheckpointSnapshotV2 {
         if let Some(coaches) = &self.coach_intents {
             crate::engine::l3_cognition::harness::write_coi1_tlv(coaches, &mut out);
         }
-        if let Some(ledgers) = &self.play_ledgers {
-            crate::engine::l3_cognition::harness::write_pel1_tlv(ledgers, &mut out);
+        if let Some(ledgers) = &self.action_ledgers {
+            crate::engine::l3_cognition::harness::write_ael1_tlv(ledgers, &mut out);
         }
         out
     }
@@ -2021,8 +2021,8 @@ impl EngineCheckpointSnapshotV2 {
                 }
                 Err(e) => return Err((e, ev)),
             };
-        let play_ledgers =
-            match crate::engine::l3_cognition::harness::read_pel1_tlv_opt(&mut reader) {
+        let action_ledgers =
+            match crate::engine::l3_cognition::harness::read_ael1_tlv_opt(&mut reader) {
                 Ok(l) => {
                     if l.is_some() {
                         ev.matched_any_v2_tag = true;
@@ -2046,7 +2046,7 @@ impl EngineCheckpointSnapshotV2 {
             intent,
             player_harnesses,
             coach_intents,
-            play_ledgers,
+            action_ledgers,
         })
     }
 
@@ -2087,7 +2087,7 @@ impl EngineCheckpointSnapshotV2 {
                         intent: None,
                         player_harnesses: None,
                         coach_intents: None,
-                        play_ledgers: None,
+                        action_ledgers: None,
                     }),
                     Err(_) => Err(v2_err),
                 }
@@ -2135,7 +2135,7 @@ impl CanonicalLeBytes for ReplayManifest {
         Ok(Self {
             // Accepts both spec revisions so `.hreplay` archives written before V2
             // still replay.
-            init_spec: MatchInitSpecV2::read_canonical_le_compat(reader)?,
+            init_spec: MatchInitSpecV2::read_canonical_le(reader)?,
             applied_commands: Vec::<AnchoredCommand>::read_canonical_le(reader)?,
             verification: Option::<ReplayVerificationV1>::read_canonical_le(reader)?,
         })

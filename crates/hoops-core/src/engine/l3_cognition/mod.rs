@@ -154,8 +154,8 @@ impl SimulationEngine {
             }
         }
 
-        // Stage 1.75 (M66): 基于进攻方公开 WorldBelief 与物理事件推进战术阶段与分支状态机
-        self.step_tactical_execution(off_idx);
+        // Stage 1.75: 基于公开 WorldBelief 与物理事件推进编译动作的 ActionStep。
+        self.step_tactical_action(off_idx);
 
         // Stage 2 & 3: 逐槽位提取真实篮球机会（Affordance）并经统一策略层裁决 ActiveIntent
         for slot in 0..10 {
@@ -195,7 +195,8 @@ impl SimulationEngine {
             } else {
                 ([0.0, 0.0], [0.0, 0.0])
             };
-            let (tx, ty) = nav_bounds.clamp(cur_xy[0] + cur_vel[0] * 0.25, cur_xy[1] + cur_vel[1] * 0.25);
+            let (tx, ty) =
+                nav_bounds.clamp(cur_xy[0] + cur_vel[0] * 0.25, cur_xy[1] + cur_vel[1] * 0.25);
             let h = &mut self.player_harnesses[slot];
             h.reset_for_new_possession(poss_id, tick);
             // 物理连续性：新回合瞬态过渡保持当前位置+惯性外推，消除目标清零到 (0,0) 导致的单帧刹停与跨场跳变
@@ -749,6 +750,109 @@ mod wave3_tests {
         engine
     }
 
+    fn install_read_rule_catalog(engine: &mut SimulationEngine) {
+        use crate::tactical_ir::*;
+        let zero_bias = OffensiveUtilityBias {
+            pullup_3_bias: 0.0,
+            downhill_drive_bias: 0.0,
+            short_roll_pass_bias: 0.0,
+            pop_out_bias: 0.0,
+            post_punish_bias: 0.0,
+            weakside_cut_bias: 0.0,
+            swing_reset_bias: 0.0,
+        };
+        let mut zone_bias = zero_bias;
+        zone_bias.weakside_cut_bias = 0.18;
+        zone_bias.swing_reset_bias = 0.15;
+        let mut press_bias = zero_bias;
+        press_bias.downhill_drive_bias = 0.20;
+        press_bias.short_roll_pass_bias = 0.15;
+        let cmp = |key: u16| crate::config_ir::PredicateExpr::Cmp {
+            subject: 4,
+            metric_key: key,
+            op: 2,
+            val: 0.5,
+        };
+        let rule_set = CompiledOffensiveReadRuleSet {
+            read_rule_set_id: 0,
+            rules: vec![
+                CompiledOffensiveReadRule {
+                    predicates: vec![cmp(74)],
+                    utility_biases: zone_bias,
+                    chain_action: Some(0),
+                },
+                CompiledOffensiveReadRule {
+                    predicates: vec![cmp(75)],
+                    utility_biases: press_bias,
+                    chain_action: Some(0),
+                },
+            ],
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 120,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let plan = |team_id| CompiledTeamGameplan {
+            team_id,
+            role_defs: vec![],
+            situational_profiles: vec![profile.clone()],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let action = CompiledActionTrigger {
+            name: crate::PlayId::new("test_action").expect("test action"),
+            action_id: 0,
+            min_shot_clock_ds: 0,
+            step_count: 1,
+            steps: [
+                Some(CompiledActionStep {
+                    primitive_count: 1,
+                    primitives: [
+                        Some(CompiledCoopPrimitive::OffBallScreen {
+                            screener_role: 0,
+                            beneficiary_role: 1,
+                            style: OffBallScreenStyle::PinDown,
+                        }),
+                        None,
+                    ],
+                    advance_on: CompiledStepAdvanceCond::TimeoutDs { ds: 3 },
+                }),
+                None,
+                None,
+            ],
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![action],
+            read_rule_sets: vec![rule_set],
+            team_gameplans: vec![plan(0), plan(1)],
+            role_names: vec![],
+        });
+        engine.state.active_play_id[0] = crate::PlayId::new("test_action").expect("test action");
+        engine.state.active_play_id[1] = crate::PlayId::new("test_action").expect("test action");
+    }
+
     #[test]
     fn test_wave3_offball_teammates_in_backcourt_advance_when_handler_crosses_midcourt() {
         let mut engine = make_live_engine(101);
@@ -1251,6 +1355,12 @@ mod wave3_tests {
     #[test]
     fn test_wave4a_epv_alignment_open_shot_pass_beat_hold_and_call_screen_with_decay() {
         let mut engine = make_live_engine(140);
+        // This probe compares EPV within a screen-capable lineup. Do not let
+        // an unrelated opening-concept draw replace that condition with PostIso.
+        use super::super::l4_coach::coach_intent::OffensiveRole;
+        let coach = &mut engine.coach_intents[0];
+        coach.slot_roles[0] = OffensiveRole::PrimaryInitiator;
+        coach.slot_roles[4] = OffensiveRole::RollBig;
         let h = engine.state.team_states[0].active_lineup_slots;
         let a = engine.state.team_states[1].active_lineup_slots;
         let attack_dir = crate::rules::attack_direction(engine.state.quarter, 0);
@@ -1554,49 +1664,55 @@ mod wave3_tests {
     }
 
     #[test]
-    fn m63_zone_offense_high_post_nail_flash_from_belief_only() {
-        // Even with ManToMan in coach_intents[1], if defenders physically cluster in 2-3 zone geometry,
-        // offense must read the geometry purely from WorldBelief and flash big to the free-throw nail.
-        let mut engine = make_live_engine(6303);
-        engine.state.ball.ball_state = BallState::Held;
-        engine.state.game_phase = crate::enums::GamePhase::LiveBall;
-        let dir = crate::rules::attack_direction(engine.state.quarter, 0);
-        let rim = engine.geom.rim_xy(dir);
-        let h = engine.state.team_states[0].active_lineup_slots;
-        let a = engine.state.team_states[1].active_lineup_slots;
-
-        // Handler at top of key, off-ball big (pos 4) at weak-side dunker/wing
-        engine.state.players[usize::from(h[0])].x_m = rim.0 - dir * 7.5;
-        engine.state.players[usize::from(h[0])].y_m = 2.0;
-        engine.state.ball.owner_slot = Some(0);
-        engine.state.ball.position_m = [rim.0 - dir * 7.5, 2.0, 1.0];
-        engine.state.players[usize::from(h[4])].x_m = rim.0 - dir * 2.5;
-        engine.state.players[usize::from(h[4])].y_m = -4.2;
-        for (i, &r) in h.iter().enumerate().take(4).skip(1) {
-            engine.state.players[usize::from(r)].x_m = rim.0 - dir * 7.6;
-            engine.state.players[usize::from(r)].y_m = -5.5 + (i as f64) * 3.0;
+    fn action_step_advances_on_public_step_condition_and_resets_timer() {
+        let mut engine = make_live_engine(6405);
+        install_read_rule_catalog(&mut engine);
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+        for _ in 0..2 {
+            engine.step_tactical_action(0);
+            assert_eq!(engine.state.play_phase_idx[0], 0);
         }
-        // Pack 3 defenders low (< 5.2m) and 2 defenders at top (~6.0m) -> classic 2-3 visual signature
-        let zone_pos = [(6.0, 2.0), (6.0, -2.0), (2.4, 3.0), (2.4, -3.0), (1.8, 0.0)];
-        for (i, &(d, y)) in zone_pos.iter().enumerate() {
-            engine.state.players[usize::from(a[i])].x_m = rim.0 - dir * d;
-            engine.state.players[usize::from(a[i])].y_m = y;
-        }
-        engine.player_harnesses[4].belief.last_update_tick = 0;
-        engine.update_all_player_beliefs();
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.play_phase_idx[0], 1);
+        assert_eq!(engine.state.play_phase_elapsed_ds[0], 0);
+    }
 
-        let aff = engine.extract_affordances(4, 0, 1);
-        let nail_depth = (engine.geom.paint_length_m - engine.geom.rim_offset_m + 0.15).max(3.85);
-        let expected_nail_x = rim.0 - dir * nail_depth;
-        let has_nail_flash = aff.as_slice().iter().any(|c| {
-            c.kind == IntentKind::Cut
-                && (c.target_xy[0] - expected_nail_x).abs() < 0.35
-                && c.target_xy[1].abs() < 0.35
-        });
-        assert!(
-            has_nail_flash,
-            "Off-ball big must flash to free-throw nail when observing 2-3 zone clustering in WorldBelief"
+    #[test]
+    fn defense_gameplan_offball_screen_rule_is_consumed_for_active_action() {
+        let mut engine = make_live_engine(6406);
+        install_read_rule_catalog(&mut engine);
+        let gp = engine
+            .defenses
+            .get_mut(&crate::GameplanId::new("drop_base").expect("default defense id"))
+            .expect("default defense plan");
+        gp.offball_screen_rules = vec![crate::config_ir::CompiledOffBallScreenRule {
+            style: Some(crate::tactical_ir::OffBallScreenStyle::PinDown),
+            predicates: vec![],
+            coverage: crate::config_ir::OffBallScreenCoverage::GoUnder,
+        }];
+        assert_eq!(
+            engine.active_offball_screen_coverage(1),
+            Some(crate::config_ir::OffBallScreenCoverage::GoUnder)
         );
+    }
+
+    #[test]
+    fn m63_zone_read_rule_biases_offense_when_zone_shell_is_observed() {
+        use crate::engine::l4_coach::coach_intent::DefensiveShellStructure;
+        let mut engine = make_live_engine(6303);
+        install_read_rule_catalog(&mut engine);
+        engine.coach_intents[1].shell_structure = DefensiveShellStructure::Zone23;
+        let zone = engine.offensive_read_context(0, 4, 120);
+        assert_eq!(zone.matched_rules, 1);
+        assert!(zone.bias.weakside_cut_bias > 0.0);
+        assert!(zone.bias.swing_reset_bias > 0.0);
+        assert_eq!(zone.chained_action_id, Some(0));
+
+        engine.coach_intents[1].shell_structure = DefensiveShellStructure::ManToMan;
+        let man = engine.offensive_read_context(0, 4, 120);
+        assert_eq!(man.matched_rules, 0);
+        assert_eq!(man.bias.weakside_cut_bias, 0.0);
     }
 
     #[test]
@@ -1668,45 +1784,12 @@ mod wave3_tests {
             "Inactive-belief zone BoxOut must spread laterally across positions"
         );
 
-        // (c) Corner overload Relocate when observing 2-3 zone clustering
+        // (c) Zone read rule reacts to public shell state instead of hardcoded geometry.
         let mut e2 = make_live_engine(6305);
-        e2.state.game_phase = crate::enums::GamePhase::LiveBall;
-        e2.state.ball.ball_state = BallState::Held;
-        let dir2 = crate::rules::attack_direction(e2.state.quarter, 0);
-        let rim2 = e2.geom.rim_xy(dir2);
-        let h2 = e2.state.team_states[0].active_lineup_slots;
-        let a2 = e2.state.team_states[1].active_lineup_slots;
-        e2.state.players[usize::from(h2[0])].x_m = rim2.0 - dir2 * 7.2;
-        e2.state.players[usize::from(h2[0])].y_m = 3.2;
-        e2.state.ball.owner_slot = Some(0);
-        e2.state.ball.position_m = [rim2.0 - dir2 * 7.2, 3.2, 1.0];
-        // Shooter slot 1 at weak wing, height < 201cm, 3PT >= 75
-        e2.teams[0].players[usize::from(h2[1]) % 15]
-            .physical
-            .height_cm = 193.0;
-        e2.teams[0].players[usize::from(h2[1]) % 15].attributes[hoops_spec::AttrIdx::ThreePoint] =
-            85;
-        e2.state.players[usize::from(h2[1])].x_m = rim2.0 - dir2 * 7.2;
-        e2.state.players[usize::from(h2[1])].y_m = -2.5;
-        for (i, &r) in h2.iter().enumerate().skip(2) {
-            e2.state.players[usize::from(r)].x_m = rim2.0 - dir2 * 6.5;
-            e2.state.players[usize::from(r)].y_m = -4.0 - (i as f64) * 0.8;
-        }
-        let zone_pos = [(6.0, 2.0), (6.0, -2.0), (2.4, 3.0), (2.4, -3.0), (1.8, 0.0)];
-        for (i, &(d, y)) in zone_pos.iter().enumerate() {
-            e2.state.players[usize::from(a2[i])].x_m = rim2.0 - dir2 * d;
-            e2.state.players[usize::from(a2[i])].y_m = y;
-        }
-        e2.player_harnesses[1].belief.last_update_tick = 0;
-        e2.update_all_player_beliefs();
-        let aff_sh = e2.extract_affordances(1, 0, 1);
-        assert!(
-            aff_sh
-                .as_slice()
-                .iter()
-                .any(|c| c.kind == IntentKind::Relocate && c.target_xy[1] > 5.0),
-            "Shooter must generate strong-side corner overload Relocate against observed 2-3 zone"
-        );
+        install_read_rule_catalog(&mut e2);
+        e2.coach_intents[1].shell_structure = DefensiveShellStructure::Zone23;
+        let zone = e2.offensive_read_context(0, 1, 120);
+        assert!(zone.matched_rules >= 1 && zone.bias.swing_reset_bias > 0.0);
     }
 
     #[test]
@@ -1825,46 +1908,18 @@ mod wave3_tests {
     }
 
     #[test]
-    fn m64_press_break_middle_release_from_belief_only() {
-        // Even with HalfCourt in coach_intents[1], if >=2 defenders press in backcourt,
-        // closest off-ball teammate flashes to middle release spot purely from WorldBelief.
-        let mut e = make_live_engine(6402);
-        e.state.game_phase = crate::enums::GamePhase::LiveBall;
-        e.state.ball.ball_state = BallState::Held;
-        let dir = crate::rules::attack_direction(e.state.quarter, 0);
-        let h = e.state.team_states[0].active_lineup_slots;
-        let a = e.state.team_states[1].active_lineup_slots;
+    fn m64_press_public_metric_triggers_press_read_rule() {
+        let mut engine = make_live_engine(6402);
+        install_read_rule_catalog(&mut engine);
+        engine.state.full_court_press[1] = true;
+        let press = engine.offensive_read_context(0, 3, 120);
+        assert_eq!(press.matched_rules, 1);
+        assert!(press.bias.downhill_drive_bias > 0.0);
+        assert!(press.bias.short_roll_pass_bias > 0.0);
 
-        e.state.players[usize::from(h[0])].x_m = -dir * 9.0;
-        e.state.players[usize::from(h[0])].y_m = 3.0;
-        e.state.ball.owner_slot = Some(0);
-        e.state.ball.position_m = [-dir * 9.0, 3.0, 1.0];
-        // Teammate slot 3 closest to middle release [-dir*2.4, 0.0]
-        e.state.players[usize::from(h[3])].x_m = -dir * 3.0;
-        e.state.players[usize::from(h[3])].y_m = 0.5;
-        for (i, &r) in h.iter().enumerate() {
-            if i != 0 && i != 3 {
-                e.state.players[usize::from(r)].x_m = -dir * 8.5;
-                e.state.players[usize::from(r)].y_m = -4.0;
-            }
-        }
-        // 3 defenders pressing in backcourt (defender 0 actively pressuring handler within 1.5m)
-        for (i, &r) in a.iter().enumerate().take(3) {
-            e.state.players[usize::from(r)].x_m = -dir * (8.2 - i as f64);
-            e.state.players[usize::from(r)].y_m = 2.6 - i as f64;
-        }
-        e.player_harnesses[3].belief.last_update_tick = 0;
-        e.update_all_player_beliefs();
-
-        let aff3 = e.extract_affordances(3, 0, 1);
-        assert!(
-            aff3.as_slice().iter().any(|c| {
-                c.kind == IntentKind::Cut
-                    && (c.target_xy[0] + dir * 2.4).abs() < 0.35
-                    && c.target_xy[1].abs() < 0.35
-            }),
-            "Closest off-ball teammate must cut to middle press-break release when observing backcourt press"
-        );
+        engine.state.full_court_press[1] = false;
+        let halfcourt = engine.offensive_read_context(0, 3, 120);
+        assert_eq!(halfcourt.matched_rules, 0);
     }
 
     #[test]

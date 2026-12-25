@@ -33,6 +33,28 @@ impl SimulationEngine {
         sink: &mut impl SimSink,
         policies: MatchPolicies,
     ) -> Result<Self, EngineInitError> {
+        if init_spec.schema_version != MATCH_INIT_SCHEMA_VERSION {
+            return Err(EngineInitError::InvalidInitSchema(init_spec.schema_version));
+        }
+        if init_spec
+            .defenses
+            .iter()
+            .any(|plan| plan.validate().is_err())
+        {
+            return Err(EngineInitError::InvalidDefenseGameplan);
+        }
+        if init_spec.tactical_catalog.as_ref().is_some_and(|catalog| {
+            catalog.validate().is_err()
+                || catalog.team_gameplans.iter().any(|plan| {
+                    usize::from(plan.defense_gameplan_id) >= init_spec.defenses.len()
+                        || plan
+                            .defense_situational_overrides
+                            .iter()
+                            .any(|o| usize::from(o.defense_gameplan_id) >= init_spec.defenses.len())
+                })
+        }) {
+            return Err(EngineInitError::InvalidTacticalCatalog);
+        }
         let mut first_policy_rejection = None;
         let spec_bytes = init_spec.to_canonical_le_bytes();
         if spec_bytes.len() > MAX_INIT_SPEC_BYTES {
@@ -58,19 +80,6 @@ impl SimulationEngine {
         }
         if let Some(sk) = init_spec.shot_kinematics {
             sk.validate()?;
-        }
-        let mut graph_ids = Vec::with_capacity(init_spec.playbook_graphs.len());
-        for graph in &init_spec.playbook_graphs {
-            if graph.validate().is_err()
-                || !init_spec
-                    .playbooks
-                    .iter()
-                    .any(|play| play.play_id == graph.play_id)
-                || graph_ids.contains(&graph.play_id)
-            {
-                return Err(EngineInitError::InvalidPlaybookGraphs);
-            }
-            graph_ids.push(graph.play_id);
         }
         let geom = CourtGeometry::from_rules(&init_spec.ruleset.court);
         if init_spec.ruleset.court.length_m < 28.0
@@ -99,11 +108,8 @@ impl SimulationEngine {
         let philox_key = Philox4x32_10::key_from_seed(init_spec.seed);
         let q_ds = init_spec.ruleset.clocks.quarter_sec * 10;
         let q_10us = (q_ds as u32) * SUB_DS_UNITS;
-        let default_play = init_spec
-            .playbooks
-            .first()
-            .map(|p| p.play_id)
-            .unwrap_or_else(|| PlayId::from_str_lossy("freelance"));
+        // No explicit coach override: use the declared situational profile.
+        let default_play = PlayId::from_str_lossy("freelance");
         let mut pick_initial_play = |team: &CompiledTeamSnapshot, side| -> PlayId {
             let policy = policies.at::<execution_hooks::InitialPlay>(side);
             let observation = execution_hooks::TeamDecision {
@@ -115,27 +121,18 @@ impl SimulationEngine {
                 lineup: core::array::from_fn(|i| (i < team.players.len()).then_some(i as u8)),
             };
             let candidates: Vec<_> = init_spec
-                .playbooks
+                .tactical_catalog
                 .iter()
-                .map(|play| play.play_id)
+                .flat_map(|catalog| &catalog.actions)
+                .map(|action| action.name)
                 .collect();
             let result = execution_hooks::decide_without_rng(
                 policy,
                 &observation,
                 &candidates,
-                &team.tactics.play_weights,
-                |weights| {
-                    Some(super::l4_coach::coach_intent::select_initial_play(
-                        &init_spec.playbooks,
-                        weights,
-                        default_play,
-                    ))
-                },
-                |play| {
-                    *play == default_play
-                        || candidates.contains(play)
-                        || init_spec.playbooks.iter().any(|pb| pb.play_id == *play)
-                },
+                &(),
+                |_| None,
+                |action| candidates.contains(action),
             );
             match result {
                 Ok(chosen) => chosen.unwrap_or(default_play),
@@ -267,8 +264,8 @@ impl SimulationEngine {
             play_mirrored: [false, false],
             slot_bindings: [RoleBindings::identity(), RoleBindings::identity()],
             defense_plans: [
-                TeamDefensePlan::new(init_spec.home_team.tactics.defensive_gameplan_id),
-                TeamDefensePlan::new(init_spec.away_team.tactics.defensive_gameplan_id),
+                TeamDefensePlan::new(init_spec.team_defense_gameplan_id(0)),
+                TeamDefensePlan::new(init_spec.team_defense_gameplan_id(1)),
             ],
             active_pace: [
                 init_spec.home_team.tactics.pace,
@@ -361,10 +358,8 @@ impl SimulationEngine {
             config_hashes: init_spec.config_hashes.clone(),
             ruleset: init_spec.ruleset.clone(),
             tunables: init_spec.tunables.clone(),
-            playbooks: init_spec.playbooks.clone(),
-            playbook_graphs: init_spec.playbook_graphs.clone(),
+            tactical_catalog: init_spec.tactical_catalog.clone(),
             defenses: DefensePlaybooks::new(init_spec.defenses.clone()),
-            defense_strategy: init_spec.defense_strategy.clone(),
             shot_kinematics: init_spec.shot_kinematics,
             badges: init_spec.badges.clone(),
             teams: [init_spec.home_team.clone(), init_spec.away_team.clone()],
@@ -396,7 +391,7 @@ impl SimulationEngine {
             screen_observations: [None; 5],
             player_harnesses: [PlayerHarness::default(); 10],
             coach_intents: [CoachIntent::default(); 2],
-            play_ledgers: [crate::PlayEfficiencyLedger::default(); 2],
+            action_ledgers: [crate::ActionEfficiencyLedger::default(); 2],
             persistent_hold_semantics: true,
             decision_router: crate::decision::DecisionRouter::default(),
             referee_profile: crate::decision::RefereeProfile::default(),
@@ -700,7 +695,7 @@ impl SimulationEngine {
             intent: Some(self.intent.clone()),
             player_harnesses: Some(self.player_harnesses),
             coach_intents: Some(self.coach_intents),
-            play_ledgers: Some(self.play_ledgers),
+            action_ledgers: Some(self.action_ledgers),
         }
     }
 
@@ -725,8 +720,8 @@ impl SimulationEngine {
         if let Some(harnesses) = snapshot.player_harnesses {
             engine.player_harnesses = harnesses;
         }
-        if let Some(ledgers) = snapshot.play_ledgers {
-            engine.play_ledgers = ledgers;
+        if let Some(ledgers) = snapshot.action_ledgers {
+            engine.action_ledgers = ledgers;
         }
         if let Some(coaches) = snapshot.coach_intents {
             engine.coach_intents = coaches;

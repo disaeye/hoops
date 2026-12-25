@@ -562,7 +562,7 @@ mod m8_architecture_tests {
     use crate::config_ir::RuleSet;
     use crate::enums::{CommandSide, GamePhase, PlayerActionState};
     use crate::model::NullSimSink;
-    use crate::{OffensiveRole, PlayConcept};
+    use crate::OffensiveRole;
     use hoops_spec::AttrIdx;
 
     fn make_live_engine(seed: u64) -> SimulationEngine {
@@ -835,35 +835,15 @@ mod m8_architecture_tests {
     }
 
     #[test]
-    fn split_action_concept_aware_role_binding_frees_elite_shooter_off_ball() {
+    fn role_binding_is_attribute_based_and_assigns_every_active_slot() {
         let mut engine = make_live_engine(803);
         let h = engine.state.team_states[0].active_lineup_slots;
-        // Slot 0: Curry archetype (elite 3PT + high handle + off-ball movement)
         let r0 = usize::from(h[0]) % 15;
         engine.teams[0].players[r0].attributes[AttrIdx::ThreePoint] = 98;
         engine.teams[0].players[r0].attributes[AttrIdx::BallHandle] = 94;
         engine.teams[0].players[r0].attributes[AttrIdx::PassAccuracy] = 88;
         engine.teams[0].players[r0].attributes[AttrIdx::TopSpeed] = 96;
         engine.teams[0].players[r0].physical.height_cm = 188.0;
-
-        // Slot 1: Secondary guard handler (Podziemski/CP3 archetype)
-        let r1 = usize::from(h[1]) % 15;
-        engine.teams[0].players[r1].attributes[AttrIdx::ThreePoint] = 80;
-        engine.teams[0].players[r1].attributes[AttrIdx::BallHandle] = 84;
-        engine.teams[0].players[r1].attributes[AttrIdx::PassAccuracy] = 84;
-        engine.teams[0].players[r1].attributes[AttrIdx::TopSpeed] = 76;
-        engine.teams[0].players[r1].physical.height_cm = 193.0;
-
-        // Slot 2 & 3: Wings
-        for s in [2usize, 3usize] {
-            let r = usize::from(h[s]) % 15;
-            engine.teams[0].players[r].attributes[AttrIdx::ThreePoint] = 82;
-            engine.teams[0].players[r].attributes[AttrIdx::BallHandle] = 70;
-            engine.teams[0].players[r].attributes[AttrIdx::PassAccuracy] = 72;
-            engine.teams[0].players[r].physical.height_cm = 201.0;
-        }
-
-        // Slot 4: HighPostHub big (Draymond archetype)
         let r4 = usize::from(h[4]) % 15;
         engine.teams[0].players[r4].attributes[AttrIdx::ThreePoint] = 72;
         engine.teams[0].players[r4].attributes[AttrIdx::BallHandle] = 70;
@@ -871,29 +851,21 @@ mod m8_architecture_tests {
         engine.teams[0].players[r4].attributes[AttrIdx::PassVision] = 90;
         engine.teams[0].players[r4].physical.height_cm = 203.0;
 
-        let split_roles = engine.assign_lineup_roles(0, PlayConcept::SplitAction);
-        assert_eq!(
-            split_roles[4],
-            OffensiveRole::HighPostHub,
-            "Draymond archetype must be HighPostHub in SplitAction"
-        );
-        assert_eq!(
-            split_roles[0],
-            OffensiveRole::MovementShooter,
-            "Curry archetype must be freed into MovementShooter in SplitAction when Hub + secondary handler exist"
-        );
-        assert_eq!(
-            split_roles[1],
-            OffensiveRole::PrimaryInitiator,
-            "Secondary guard handler must take PrimaryInitiator in SplitAction"
-        );
-
-        let pnr_roles = engine.assign_lineup_roles(0, PlayConcept::HighPnrSpread);
-        assert_eq!(
-            pnr_roles[0],
-            OffensiveRole::PrimaryInitiator,
-            "In HighPnrSpread, Curry archetype must return to PrimaryInitiator"
-        );
+        let roles = engine.assign_lineup_roles(0);
+        assert_eq!(roles[4], OffensiveRole::HighPostHub);
+        assert_eq!(roles[0], OffensiveRole::PrimaryInitiator);
+        for role in roles {
+            assert!(matches!(
+                role,
+                OffensiveRole::PrimaryInitiator
+                    | OffensiveRole::SecondaryCreator
+                    | OffensiveRole::MovementShooter
+                    | OffensiveRole::CornerSpacer
+                    | OffensiveRole::RollBig
+                    | OffensiveRole::PopStretchBig
+                    | OffensiveRole::HighPostHub
+            ));
+        }
     }
 }
 

@@ -151,7 +151,6 @@ impl NavigationVelocity {
         )
     }
 
-
     /// Don't let spacing corrections add outward speed beyond the safe
     /// envelope; if already sliding, they can help brake but cannot worsen it.
     #[allow(dead_code)]
@@ -398,8 +397,8 @@ impl SimulationEngine {
             let w_sum = (w_fwd + w_lat + w_back).max(1.0e-9);
             let cap_scale =
                 (w_fwd + w_lat * profile.lateral_cap + w_back * profile.backward_cap) / w_sum;
-            let acc_scale = (w_fwd + w_lat * profile.lateral_acc + w_back * profile.backward_acc)
-                / w_sum;
+            let acc_scale =
+                (w_fwd + w_lat * profile.lateral_acc + w_back * profile.backward_acc) / w_sum;
             (cap_spd * cap_scale, max_accel_m_s2 * acc_scale)
         } else {
             (cap_spd, max_accel_m_s2)
@@ -1086,7 +1085,13 @@ impl SimulationEngine {
                     let rel_vt_att = (orig_v[h_ia].0 - orig_v[d_ia].0) * tx
                         + (orig_v[h_ia].1 - orig_v[d_ia].1) * ty;
                     let jt_on_def = m_eff * rel_vt_att * mu_t;
-                    add_internal_pair_impulse(&mut j_int, h_ia, d_ia, tx * jt_on_def, ty * jt_on_def);
+                    add_internal_pair_impulse(
+                        &mut j_int,
+                        h_ia,
+                        d_ia,
+                        tx * jt_on_def,
+                        ty * jt_on_def,
+                    );
                     if grounded[d_ia] {
                         mu_floor[d_ia] = mu_floor[d_ia].max(0.65);
                         brace_ratio[d_ia] = brace_ratio[d_ia].max(0.60);
@@ -2209,7 +2214,10 @@ mod footwork_landing_tests {
         eng.state.players[r].vz_m_s = 2.5;
         eng.step_player_vertical_kinematics();
         let p = &eng.state.players[r];
-        assert_eq!(p.vx_m_s, 3.0, "takeoff must not artificially clamp outward vx");
+        assert_eq!(
+            p.vx_m_s, 3.0,
+            "takeoff must not artificially clamp outward vx"
+        );
         assert_eq!(p.vy_m_s, -1.0, "takeoff must preserve tangential vy");
         assert!(p.z_m > 0.0, "player must lift off");
         assert!(eng.is_airborne_during_tick(r));

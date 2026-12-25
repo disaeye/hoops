@@ -14,7 +14,9 @@ use crate::rng::RngBudgetExceeded;
 use crate::rules::advance_clocks_sub_ds;
 #[cfg(test)]
 use crate::rules::set_clocks_exact_ds;
-use crate::{commands::*, config_ir::*, enums::*, events::*, state::*, tunables::*};
+use crate::{
+    commands::*, config_ir::*, enums::*, events::*, state::*, tactical_ir::*, tunables::*,
+};
 use thiserror::Error;
 // --- 四层架构显式物理分目录（L4 -> L3 -> L2 -> L1） ---
 mod l1_physics;
@@ -22,9 +24,7 @@ pub use l1_physics::physics::ShotReboundMotorPlan;
 mod l2_rules;
 pub mod l3_cognition;
 pub mod l4_coach;
-pub use l4_coach::{
-    ato_window_is_open, select_offensive_play, select_pass_kind, ATO_SELECTION_MAX_SHOT_CLOCK_DS,
-};
+pub use l4_coach::{ato_window_is_open, select_pass_kind, ATO_SELECTION_MAX_SHOT_CLOCK_DS};
 mod probes;
 
 // 运行时基础设施（不归属单一决策层）
@@ -52,7 +52,7 @@ pub use l3_cognition::{
     PublicCue, SpeedMode, WorldBelief,
 };
 pub use l4_coach::coach_intent::{
-    CoachIntent, DefensePlaybooks, DefensiveRole, OffensiveRole, PlayConcept, PlayEfficiencyLedger,
+    ActionEfficiencyLedger, CoachIntent, DefensePlaybooks, DefensiveRole, OffensiveRole,
 };
 pub use policy_control::{PendingPolicySwitchSnapshot, PolicyControlSnapshot};
 pub use probes::decision_diagnostic_probe::{
@@ -83,8 +83,12 @@ pub enum EngineInitError {
     InvalidCourtRules(&'static str),
     #[error("physics parameter arrays outside safe ranges")]
     InvalidPhysicsTunables,
-    #[error("invalid compiled playbook graph extension")]
-    InvalidPlaybookGraphs,
+    #[error("unsupported match initialization schema: {0}")]
+    InvalidInitSchema(u16),
+    #[error("invalid defense gameplan")]
+    InvalidDefenseGameplan,
+    #[error("invalid tactical catalog")]
+    InvalidTacticalCatalog,
     #[error("invalid shot kinematics config: {0}")]
     InvalidShotKinematics(#[from] ShotKinematicsConfigError),
     #[error("invalid checkpoint state")]
@@ -187,10 +191,8 @@ pub struct SimulationEngine {
     pub config_hashes: ConfigHashes,
     pub ruleset: RuleSet,
     pub tunables: EngineTunables,
-    pub playbooks: Vec<CompiledPlaybook>,
-    pub playbook_graphs: Vec<CompiledPlaybookGraphV2>,
+    pub tactical_catalog: Option<CompiledTacticalCatalog>,
     pub defenses: DefensePlaybooks,
-    pub defense_strategy: Option<CompiledDefenseStrategyV2>,
     pub shot_kinematics: Option<ShotKinematicsConfigV1>,
     pub badges: Vec<BadgeDef>,
     pub teams: [CompiledTeamSnapshot; 2],
@@ -227,8 +229,8 @@ pub struct SimulationEngine {
     pub player_harnesses: [l3_cognition::PlayerHarness; 10],
     /// Emergence v2: 双方教练发给己方球员的共享战术意图先验（0-alloc）。
     pub coach_intents: [l4_coach::coach_intent::CoachIntent; 2],
-    /// M7: 双方教练的本场战术效率账本（0-alloc, Copy, PEL1 TLV 持久化）。
-    pub play_ledgers: [l4_coach::coach_intent::PlayEfficiencyLedger; 2],
+    /// M7: 双方教练的本场动作效率账本（0-alloc, Copy, AEL1 TLV 持久化）。
+    pub action_ledgers: [l4_coach::coach_intent::ActionEfficiencyLedger; 2],
     /// Public-observation on-ball switch tracker per team (ARCH §5.2 `SwitchIso`).
     /// Own-side coach sidecars (ARCH §10.5); engine-local, never part of `GameState`.
     /// Last decision's possession, global ball slot and roster identity. Cleared
@@ -258,7 +260,546 @@ impl SimulationEngine {
     #[allow(dead_code)]
     const HOLD_OUTLET_COVER_M: f64 = 2.4;
 
-    /// 返回某队第一个活跃槽位下标（0..5）；若全空则回退 0（0-alloc）。
+    fn action_role_ids(action: &CompiledActionTrigger) -> ([u16; 16], usize) {
+        let mut roles = [u16::MAX; 16];
+        let mut len = 0usize;
+        let mut push = |id: u16| {
+            if !roles[..len].contains(&id) && len < roles.len() {
+                roles[len] = id;
+                len += 1;
+            }
+        };
+        for step in action.steps.iter().flatten() {
+            for primitive in step.primitives.iter().flatten() {
+                match primitive {
+                    CompiledCoopPrimitive::BallScreen {
+                        handler_role,
+                        screener_role,
+                        ..
+                    } => {
+                        push(*handler_role);
+                        push(*screener_role);
+                    }
+                    CompiledCoopPrimitive::Dho {
+                        handler_role,
+                        receiver_role,
+                        ..
+                    } => {
+                        push(*handler_role);
+                        push(*receiver_role);
+                    }
+                    CompiledCoopPrimitive::OffBallScreen {
+                        screener_role,
+                        beneficiary_role,
+                        ..
+                    } => {
+                        push(*screener_role);
+                        push(*beneficiary_role);
+                    }
+                    CompiledCoopPrimitive::GhostSlip {
+                        actor_role,
+                        beneficiary_role,
+                        ..
+                    } => {
+                        push(*actor_role);
+                        push(*beneficiary_role);
+                    }
+                    CompiledCoopPrimitive::PostSeal {
+                        actor_role,
+                        target_role,
+                    } => {
+                        push(*actor_role);
+                        push(*target_role);
+                    }
+                    CompiledCoopPrimitive::InboundClear {
+                        inbounder_role,
+                        primary_receiver_role,
+                        safety_receiver_role,
+                    } => {
+                        push(*inbounder_role);
+                        push(*primary_receiver_role);
+                        push(*safety_receiver_role);
+                    }
+                }
+            }
+        }
+        (roles, len)
+    }
+
+    fn player_matches_role(&self, team_idx: usize, slot: usize, role_id: u16) -> bool {
+        let Some(catalog) = self.tactical_catalog.as_ref() else {
+            return false;
+        };
+        let Some(team) = catalog
+            .team_gameplans
+            .iter()
+            .find(|plan| usize::from(plan.team_id) == team_idx)
+        else {
+            return false;
+        };
+        let Some((_, expr)) = team.role_defs.iter().find(|(id, _)| *id == role_id) else {
+            return false;
+        };
+        let roster = self.state.team_states[team_idx].active_lineup_slots[slot % 5];
+        if roster == crate::enums::ROSTER_IDX_NONE {
+            return false;
+        }
+        let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+        crate::tactics::eval_player_role_expr(expr, snap)
+    }
+
+    fn player_role_score(&self, team_idx: usize, slot: usize, role_id: u16) -> f64 {
+        let Some(catalog) = self.tactical_catalog.as_ref() else {
+            return 0.0;
+        };
+        let Some(team) = catalog
+            .team_gameplans
+            .iter()
+            .find(|plan| usize::from(plan.team_id) == team_idx)
+        else {
+            return 0.0;
+        };
+        let Some((_, expr)) = team.role_defs.iter().find(|(id, _)| *id == role_id) else {
+            return 0.0;
+        };
+        let roster = self.state.team_states[team_idx].active_lineup_slots[slot % 5];
+        if roster == crate::enums::ROSTER_IDX_NONE {
+            return 0.0;
+        }
+        let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+        fn first_key(expr: &PredicateExpr) -> Option<u16> {
+            match expr {
+                PredicateExpr::Cmp { metric_key, .. } => Some(*metric_key),
+                PredicateExpr::All(v) | PredicateExpr::Any(v) => v.iter().find_map(first_key),
+                PredicateExpr::Not(inner) => first_key(inner),
+            }
+        }
+        first_key(expr)
+            .map(|key| crate::tactics::eval_slot_metric(snap, key))
+            .unwrap_or(0.0)
+    }
+
+    fn slot_hunted_by_matchup(
+        &self,
+        team_idx: usize,
+        slot: usize,
+        predicates: &[PredicateExpr],
+    ) -> bool {
+        let def_idx = 1 - team_idx;
+        let matchups = self.state.defense_plans[def_idx].matchups();
+        let Some(def_pos) = matchups
+            .iter()
+            .position(|&off| usize::from(off) == slot % 5)
+        else {
+            return false;
+        };
+        let defender = self.state.team_states[def_idx].active_lineup_slots[def_pos];
+        if defender == crate::enums::ROSTER_IDX_NONE {
+            return false;
+        }
+        let snap = &self.teams[def_idx].players[usize::from(defender) % 15];
+        predicates
+            .iter()
+            .any(|expr| crate::tactics::eval_player_role_expr(expr, snap))
+    }
+
+    fn bind_action_roles(
+        &self,
+        team_idx: usize,
+        situation: GameSituation,
+        action: &CompiledActionTrigger,
+    ) -> [u16; 5] {
+        let mut bindings = [u16::MAX; 5];
+        let Some(catalog) = self.tactical_catalog.as_ref() else {
+            return bindings;
+        };
+        let Some(team) = catalog
+            .team_gameplans
+            .iter()
+            .find(|plan| usize::from(plan.team_id) == team_idx)
+        else {
+            return bindings;
+        };
+        let profile = team
+            .situational_profiles
+            .iter()
+            .find(|profile| profile.situation == situation)
+            .or_else(|| {
+                team.situational_profiles
+                    .iter()
+                    .find(|profile| profile.situation == GameSituation::RegularHalfcourt)
+            });
+        let hunt_predicates: &[PredicateExpr] = profile
+            .and_then(|profile| profile.matchup_hunt.as_ref())
+            .filter(|hunt| hunt.prefer_ball_screen_with_hunted_matchup)
+            .map(|hunt| hunt.target_opp_predicates.as_slice())
+            .unwrap_or(&[]);
+        let (needed_roles, needed_len) = Self::action_role_ids(action);
+        let mut assigned = [false; 5];
+        let lineup = self.state.team_states[team_idx].active_lineup_slots;
+        for &role_id in &needed_roles[..needed_len] {
+            let mut chosen: Option<usize> = None;
+            let mut chosen_hunted = false;
+            let mut chosen_score = f64::NEG_INFINITY;
+            for slot in 0..5 {
+                if assigned[slot] || lineup[slot] == crate::enums::ROSTER_IDX_NONE {
+                    continue;
+                }
+                if !self.player_matches_role(team_idx, slot, role_id) {
+                    continue;
+                }
+                let hunted = !hunt_predicates.is_empty()
+                    && self.slot_hunted_by_matchup(team_idx, slot, hunt_predicates);
+                let score = self.player_role_score(team_idx, slot, role_id);
+                let better = chosen.is_none()
+                    || (hunted && !chosen_hunted)
+                    || (hunted == chosen_hunted && score > chosen_score);
+                if better {
+                    chosen = Some(slot);
+                    chosen_hunted = hunted;
+                    chosen_score = score;
+                }
+            }
+            if let Some(slot) = chosen {
+                bindings[slot] = role_id;
+                assigned[slot] = true;
+            }
+        }
+        bindings
+    }
+
+    pub fn tactical_context(
+        &self,
+        team_idx: usize,
+        situation: GameSituation,
+    ) -> Option<ActiveTacticalContext> {
+        let catalog = self.tactical_catalog.as_ref()?;
+        let team_id = if team_idx < 2 {
+            team_idx as u16
+        } else {
+            return None;
+        };
+        let mut context = route_tactical_context(catalog, team_id, situation)?;
+        if let Some(action) = catalog.action_by_name(self.state.active_play_id[team_idx]) {
+            context.action_id = action.action_id;
+        }
+        if let Some(action) = catalog.action(context.action_id) {
+            context.role_bindings = self.bind_action_roles(team_idx, context.situation, action);
+        }
+        Some(context)
+    }
+
+    pub(super) fn active_tactical_action(&self, team_idx: usize) -> Option<&CompiledActionTrigger> {
+        let context = self.tactical_context(team_idx, self.active_offensive_situation(team_idx))?;
+        self.tactical_catalog.as_ref()?.action(context.action_id)
+    }
+
+    pub(in crate::engine) fn active_offensive_situation(&self, team_idx: usize) -> GameSituation {
+        self.current_offensive_situation(
+            team_idx,
+            false,
+            self.state.transition_window_ds[team_idx] > 0,
+        )
+    }
+
+    pub(super) fn active_action_name(&self, team_idx: usize) -> PlayId {
+        self.active_tactical_action(team_idx)
+            .map_or_else(|| PlayId::from_str_lossy("freelance"), |action| action.name)
+    }
+
+    pub(in crate::engine) fn active_offball_screen_coverage(
+        &self,
+        def_idx: usize,
+    ) -> Option<crate::config_ir::OffBallScreenCoverage> {
+        let off_idx = 1 - def_idx;
+        let gameplan = self.active_defense_gameplan(def_idx)?;
+        let catalog = self.tactical_catalog.as_ref()?;
+        let context = self.tactical_context(off_idx, self.active_offensive_situation(off_idx))?;
+        let action = catalog.action(context.action_id)?;
+        let primitive = action
+            .steps
+            .iter()
+            .flatten()
+            .flat_map(|step| step.primitives.iter().flatten())
+            .find_map(|primitive| match primitive {
+                CompiledCoopPrimitive::OffBallScreen {
+                    style,
+                    screener_role,
+                    beneficiary_role,
+                } => Some((*style, *screener_role, *beneficiary_role)),
+                _ => None,
+            });
+        let (style, screener_role, beneficiary_role) = primitive?;
+        let slot_for_role = |role: u16| {
+            context
+                .role_bindings
+                .iter()
+                .position(|&binding| binding == role)
+        };
+        let player_of_slot = |slot: usize| {
+            let roster = self.state.team_states[off_idx].active_lineup_slots[slot % 5];
+            (roster != crate::enums::ROSTER_IDX_NONE)
+                .then(|| &self.teams[off_idx].players[usize::from(roster) % 15])
+        };
+        let target = slot_for_role(beneficiary_role)
+            .and_then(player_of_slot)
+            .or_else(|| {
+                self.state.team_states[off_idx]
+                    .active_lineup_slots
+                    .iter()
+                    .position(|&r| r != crate::enums::ROSTER_IDX_NONE)
+                    .and_then(player_of_slot)
+            })?;
+        let screener = slot_for_role(screener_role).and_then(player_of_slot);
+        let handler = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&slot| slot < 10 && slot / 5 == off_idx)
+            .and_then(player_of_slot)
+            .unwrap_or(target);
+        let matchups = self.state.defense_plans[def_idx].matchups();
+        let screener_def_slot = slot_for_role(screener_role).and_then(|off_slot| {
+            matchups
+                .iter()
+                .position(|&off| usize::from(off) == off_slot % 5)
+        });
+        let screener_def = screener_def_slot
+            .and_then(|def_slot| {
+                let roster = self.state.team_states[def_idx].active_lineup_slots[def_slot];
+                (roster != crate::enums::ROSTER_IDX_NONE)
+                    .then(|| &self.teams[def_idx].players[usize::from(roster) % 15])
+            })
+            .unwrap_or(target);
+        let handler_def = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .and_then(|owner| {
+                context
+                    .role_bindings
+                    .iter()
+                    .position(|&binding| binding == owner as u16)
+            })
+            .and_then(|_| {
+                self.state
+                    .ball
+                    .owner_slot
+                    .map(usize::from)
+                    .and_then(|owner| {
+                        matchups
+                            .iter()
+                            .position(|&off| usize::from(off) == owner % 5)
+                    })
+            })
+            .and_then(|def_slot| {
+                let roster = self.state.team_states[def_idx].active_lineup_slots[def_slot];
+                (roster != crate::enums::ROSTER_IDX_NONE)
+                    .then(|| &self.teams[def_idx].players[usize::from(roster) % 15])
+            });
+        let eval_ctx = crate::tactics::PnrEvalContext {
+            handler,
+            screener: screener.unwrap_or(target),
+            screener_def,
+            matchup_height_diff_cm: handler.physical.height_cm
+                - handler_def
+                    .map(|d| d.physical.height_cm)
+                    .unwrap_or(handler.physical.height_cm),
+            shot_clock_ds: f64::from(self.state.shot_clock_ds.unwrap_or(240)),
+            game_clock_ds: f64::from(self.state.game_clock_ds),
+            score_diff: f64::from(self.state.team_states[off_idx].score_on_court)
+                - f64::from(self.state.team_states[def_idx].score_on_court),
+            defender_fouls: 0.0,
+        };
+        gameplan
+            .offball_screen_rules
+            .iter()
+            .find(|rule| {
+                rule.style.is_none_or(|rule_style| rule_style == style)
+                    && rule.predicates.iter().all(|predicate| {
+                        crate::tactics::eval_predicate(predicate, &eval_ctx, target)
+                    })
+            })
+            .map(|rule| rule.coverage)
+    }
+
+    pub(in crate::engine) fn active_spacing_topology(
+        &self,
+        team_idx: usize,
+    ) -> Option<&CompiledSpacingTopology> {
+        let context = self.tactical_context(team_idx, self.active_offensive_situation(team_idx))?;
+        self.tactical_catalog.as_ref()?.spacing(context.spacing_id)
+    }
+
+    pub(in crate::engine) fn active_action_has_post_seal(&self, team_idx: usize) -> bool {
+        self.active_tactical_action(team_idx).is_some_and(|action| {
+            action
+                .steps
+                .iter()
+                .flatten()
+                .flat_map(|step| step.primitives.iter().flatten())
+                .any(|primitive| matches!(primitive, CompiledCoopPrimitive::PostSeal { .. }))
+        })
+    }
+
+    pub(in crate::engine) fn team_rotation_script(
+        &self,
+        team_idx: usize,
+    ) -> Option<&crate::config_ir::CompiledRotationScript> {
+        self.tactical_catalog
+            .as_ref()?
+            .team_gameplans
+            .get(team_idx)
+            .map(|plan| &plan.rotation_script)
+    }
+
+    pub(in crate::engine) fn offensive_read_context(
+        &self,
+        team_idx: usize,
+        slot: usize,
+        shot_clock_ds: u16,
+    ) -> crate::engine::l3_cognition::affordance::OffensiveReadContext {
+        let Some(catalog) = self.tactical_catalog.as_ref() else {
+            return crate::engine::l3_cognition::affordance::OffensiveReadContext::default();
+        };
+        let Some(context) =
+            self.tactical_context(team_idx, self.active_offensive_situation(team_idx))
+        else {
+            return crate::engine::l3_cognition::affordance::OffensiveReadContext::default();
+        };
+        let rules = catalog.read_rule_set(context.read_rule_set_id);
+        let def_idx = 1 - team_idx;
+        let mut metrics = [None; 23];
+        metrics[1] = Some(f64::from(shot_clock_ds));
+        metrics[2] = Some(f64::from(self.state.game_clock_ds));
+        metrics[3] = Some(
+            f64::from(self.state.team_states[team_idx].score_on_court)
+                - f64::from(self.state.team_states[def_idx].score_on_court),
+        );
+        if slot < 10 {
+            let belief = &self.player_harnesses[slot].belief;
+            let my_xy = belief.actors[slot].pos_xy;
+            let roster = self.state.team_states[team_idx].active_lineup_slots[slot % 5];
+            let my_snap = (roster != crate::enums::ROSTER_IDX_NONE)
+                .then(|| &self.teams[team_idx].players[usize::from(roster) % 15]);
+            let mut nearest_def_d = f64::INFINITY;
+            let mut paint_defs = 0u8;
+            let mut close_to_handler = 0u8;
+            let handler_slot = self.state.ball.owner_slot.map(usize::from);
+            let handler_xy = handler_slot
+                .filter(|&hs| hs < 10 && hs / 5 == team_idx)
+                .map(|hs| self.player_harnesses[hs].belief.actors[hs].pos_xy);
+            for d_pos in 0..5 {
+                let ds = &belief.actors[def_idx * 5 + d_pos];
+                if !ds.active {
+                    continue;
+                }
+                let d = libm::hypot(ds.pos_xy[0] - my_xy[0], ds.pos_xy[1] - my_xy[1]);
+                nearest_def_d = nearest_def_d.min(d);
+                if self.geom.is_in_paint(
+                    ds.pos_xy[0],
+                    ds.pos_xy[1],
+                    crate::rules::attack_direction(self.state.quarter, team_idx),
+                    0.0,
+                ) {
+                    paint_defs = paint_defs.saturating_add(1);
+                }
+                if let Some(hxy) = handler_xy {
+                    if libm::hypot(ds.pos_xy[0] - hxy[0], ds.pos_xy[1] - hxy[1]) < 1.85 {
+                        close_to_handler = close_to_handler.saturating_add(1);
+                    }
+                }
+            }
+            metrics[17] = Some(nearest_def_d);
+            metrics[18] = Some(f64::from(u8::from(close_to_handler >= 2)));
+            metrics[22] = Some(f64::from(paint_defs));
+            if let Some(snap) = my_snap {
+                metrics[4] =
+                    Some(6.5 + f64::from(snap.attributes[AttrIdx::ShotRange]) / 99.0 * 3.5);
+            }
+            let matchups = self.state.defense_plans[def_idx].matchups();
+            if let Some(def_pos) = matchups
+                .iter()
+                .position(|&off| usize::from(off) == slot % 5)
+            {
+                let defender = self.state.team_states[def_idx].active_lineup_slots[def_pos];
+                if defender != crate::enums::ROSTER_IDX_NONE {
+                    let d_snap = &self.teams[def_idx].players[usize::from(defender) % 15];
+                    if let Some(snap) = my_snap {
+                        metrics[0] = Some(snap.physical.height_cm - d_snap.physical.height_cm);
+                        metrics[19] = Some(
+                            f64::from(snap.attributes[AttrIdx::TopSpeed])
+                                - f64::from(d_snap.attributes[AttrIdx::TopSpeed]),
+                        );
+                    }
+                    metrics[5] = Some(f64::from(
+                        self.state.players[usize::from(defender)].personal_fouls,
+                    ));
+                }
+            }
+            let observed = self.intent.observed_coverage[team_idx];
+            metrics[16] = Some(if observed == u8::MAX {
+                0.0
+            } else {
+                f64::from(observed)
+            });
+            metrics[20] = Some(f64::from(u8::from(
+                self.coach_intents[def_idx].shell_structure.is_zone(),
+            )));
+            metrics[21] = Some(f64::from(u8::from(
+                self.state.full_court_press[def_idx]
+                    || self.coach_intents[def_idx].ball_pressure_zone
+                        == crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress,
+            )));
+        }
+        let mut result =
+            crate::engine::l3_cognition::affordance::evaluate_offensive_read_rules(rules, &metrics);
+        if let Some(action_id) = result.chained_action_id {
+            if let Some(action) = catalog
+                .actions
+                .iter()
+                .find(|action| action.action_id == action_id)
+            {
+                for primitive in action
+                    .steps
+                    .iter()
+                    .flatten()
+                    .flat_map(|step| step.primitives.iter().flatten())
+                {
+                    match primitive {
+                        CompiledCoopPrimitive::BallScreen {
+                            roll_bias,
+                            pop_bias,
+                            ..
+                        } => {
+                            result.bias.short_roll_pass_bias += *roll_bias;
+                            result.bias.pop_out_bias += *pop_bias;
+                            result.action_screen_bias += 0.12;
+                            result.action_pop_bias += *pop_bias * 0.25;
+                        }
+                        CompiledCoopPrimitive::GhostSlip { pop_bias, .. } => {
+                            result.bias.pop_out_bias += *pop_bias;
+                            result.action_cut_bias += 0.10;
+                            result.action_pop_bias += *pop_bias * 0.30;
+                        }
+                        CompiledCoopPrimitive::Dho { .. } => {
+                            result.bias.short_roll_pass_bias += 0.08;
+                            result.action_screen_bias += 0.10;
+                            result.action_cut_bias += 0.08;
+                        }
+                        CompiledCoopPrimitive::OffBallScreen { .. } => {
+                            result.action_screen_bias += 0.12;
+                            result.action_cut_bias += 0.10;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        result
+    }
     #[inline]
     pub(crate) fn first_active_pos(&self, side: usize) -> usize {
         let slots = self.state.team_states[side].active_lineup_slots;
@@ -448,10 +989,7 @@ impl SimulationEngine {
             outlets,
             action_state: player.action_state,
             action_timer_ds: player.action_timer_ds.min(u16::from(u8::MAX)) as u8,
-            has_active_play: self
-                .playbooks
-                .iter()
-                .any(|pb| pb.play_id == self.state.active_play_id[off_idx]),
+            has_active_play: self.active_tactical_action(off_idx).is_some(),
             play_phase_idx: self.state.play_phase_idx[off_idx],
         }
     }

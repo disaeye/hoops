@@ -19,7 +19,8 @@ pub mod sidecar;
 pub mod state;
 
 pub use hoops_spec::wire_schema_v1::{
-    VersionedEnvelopeHeader, ENVELOPE_HEADER_BYTES, MAGIC_CHECKPOINT_V3, MAGIC_SPEC_V3,
+    tactical_catalog_extension_bytes, VersionedEnvelopeHeader, ENVELOPE_HEADER_BYTES,
+    MAGIC_CHECKPOINT_V3, MAGIC_SPEC_V3,
 };
 
 pub use events::*;

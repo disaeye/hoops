@@ -9,7 +9,6 @@ use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
 use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind};
-use crate::engine::l4_coach::coach_intent::{PlayConcept, TacticalBranch};
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
@@ -45,6 +44,24 @@ impl SimulationEngine {
         self.push_on_ball_post_up(&ctx, out);
         self.push_on_ball_call_screen(&ctx, out);
         self.push_on_ball_hold(&ctx, out);
+        let read_context = self.offensive_read_context(off_idx, ctx.slot, ctx.sc_ds);
+        for affordance in &mut out.items[..out.len] {
+            affordance.expected_value += match affordance.kind {
+                IntentKind::Shoot => {
+                    let memory = self.player_harnesses[ctx.slot].memory;
+                    read_context.bias.pullup_3_bias
+                        + memory.opp_pnr_under_ema * 0.22
+                        + f32::from(memory.pnr_under_streak.min(4)) * 0.025
+                }
+                IntentKind::Drive => {
+                    read_context.bias.downhill_drive_bias + ctx.closeout_blowby * 0.18
+                }
+                IntentKind::Pass => read_context.bias.short_roll_pass_bias,
+                IntentKind::CallScreen => read_context.action_screen_bias,
+                IntentKind::PostUp => read_context.bias.post_punish_bias,
+                _ => 0.0,
+            };
+        }
     }
 
     fn build_on_ball_ctx(
@@ -303,24 +320,19 @@ impl SimulationEngine {
             * clock_reset_value(ctx.sc_ds)
             * 0.55;
         let total_epv = eval.epv_pts + oreb_ev + airborne_must_shoot;
-
-        let coach = &self.coach_intents[ctx.off_idx];
-        let shoot_branch_align = if coach.tactical_branch == TacticalBranch::PnrPunishDrop
-            && ctx.dist_rim >= 3.2
-            && ctx.dist_rim <= self.geom.three_arc_radius_m + 1.8
-            && ctx.corridor.nearest_def_d >= 1.55
-        {
-            0.18_f32
+        let closeout_shoot_pen = if ctx.closeout_blowby > 0.18 {
+            ctx.closeout_blowby * 0.42
         } else {
-            0.0_f32
+            0.0
         };
+
         out.push(Affordance {
             kind: IntentKind::Shoot,
             target_slot: ctx.corridor.nearest_def_slot,
             target_xy: [ctx.rim_xy.0, ctx.rim_xy.1],
-            expected_value: total_epv,
+            expected_value: total_epv - closeout_shoot_pen,
             spacing_value: 0.0,
-            coach_alignment: shoot_branch_align,
+            coach_alignment: 0.0,
             risk_cost: 0.0,
             commit_ticks: 2,
             abort_mask: abort_flags::POSSESSION_CHANGED | abort_flags::BALL_OWNER_CHANGED,
@@ -423,9 +435,8 @@ impl SimulationEngine {
         let fatigue_penalty = crate::rotation::player_fatigue(p_self, &self.tunables);
         let rhythm_score =
             p_self.rhythm_score + self.state.team_states[ctx.off_idx].team_momentum * 0.25;
-        let coach_drive = &self.coach_intents[ctx.off_idx];
-        let pnr_read_active = coach_drive.tactical_branch.is_pnr_read_phase()
-            && coach_drive.tactical_branch != TacticalBranch::PnrShortRollEscape
+        let pnr_read_active = ctx.nearby_screener_xy.is_some()
+            && ctx.corridor.close_def_count < 2
             && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 14;
 
         // 犯规罚球 Bonus 规则价值（进入 Bonus 后突破造犯规直接获得两次罚球期望得分）
@@ -450,9 +461,10 @@ impl SimulationEngine {
             let s = libm::sin(theta);
             let rx = ux * c - uy * s;
             let ry = ux * s + uy * c;
-            let (mut cand_tx, mut cand_ty) = ctx
-                .nav_bounds
-                .clamp(ctx.my_xy[0] + rx * drive_step, ctx.my_xy[1] + ry * drive_step);
+            let (mut cand_tx, mut cand_ty) = ctx.nav_bounds.clamp(
+                ctx.my_xy[0] + rx * drive_step,
+                ctx.my_xy[1] + ry * drive_step,
+            );
 
             // 柔和避开非掩护无球队友身位（掩护人本身允许贴肩擦过）
             for t_pos in 0..5 {
@@ -461,9 +473,9 @@ impl SimulationEngine {
                     continue;
                 }
                 let txy = belief.actors[t_slot].pos_xy;
-                let is_active_screener = ctx.nearby_screener_xy.is_some_and(|sxy| {
-                    libm::hypot(txy[0] - sxy[0], txy[1] - sxy[1]) < 0.75
-                });
+                let is_active_screener = ctx
+                    .nearby_screener_xy
+                    .is_some_and(|sxy| libm::hypot(txy[0] - sxy[0], txy[1] - sxy[1]) < 0.75);
                 if is_active_screener {
                     continue;
                 }
@@ -611,25 +623,16 @@ impl SimulationEngine {
         };
 
         // M61/M66.1 进攻端挡拆 Read & React（纯 WorldBelief）：仅在真实双人夹击（PnrShortRollEscape 或非挂掩护双人贴防）时惩罚硬突
-        let true_blitz_trap = coach_drive.tactical_branch == TacticalBranch::PnrShortRollEscape
-            || (ctx.nearby_screener_xy.is_none() && ctx.corridor.close_def_count >= 2);
+        let true_blitz_trap = ctx.corridor.close_def_count >= 2;
         let blitz_trap_pen = if true_blitz_trap { 0.22_f32 } else { 0.0_f32 };
-        let drive_branch_align = match coach_drive.tactical_branch {
-            TacticalBranch::PnrAttackDownhill if !true_blitz_trap => 0.36_f32,
-            TacticalBranch::PnrPunishDrop if !true_blitz_trap && ctx.dist_rim >= 5.0 => 0.22_f32,
-            TacticalBranch::PnrPunishSwitch if mobility_mismatch > 0.02 && !true_blitz_trap => {
-                0.26_f32
-            }
-            _ => 0.0_f32,
-        };
         let drive_commit = if screen_active_for_drive { 7 } else { 4 };
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
             target_xy: best_xy,
-            expected_value: drive_net_ev,
+            expected_value: drive_net_ev + ctx.closeout_blowby * 0.28,
             spacing_value: 0.0,
-            coach_alignment: drive_branch_align,
+            coach_alignment: 0.0,
             risk_cost: blitz_trap_pen,
             commit_ticks: drive_commit,
             // 突破途中防守人让出通道（DEFENDER_OPENED_LANE）是利好而非中止理由，不应因此打断正在进行的突破
@@ -1268,6 +1271,7 @@ impl SimulationEngine {
     }
 
     fn push_on_ball_post_up(&self, ctx: &OnBallCtx, out: &mut AffordanceSet) {
+        let coach = &self.coach_intents[ctx.off_idx];
         // 4. PostUp 机会：近筐/低位且具有身高或力量错位（已收球或进攻三秒临近时不可继续背打）
         if ctx.is_gathered
             || ctx.dist_rim > 4.5
@@ -1283,7 +1287,6 @@ impl SimulationEngine {
         }
         let harness = &self.player_harnesses[ctx.slot];
         let mem = &harness.memory;
-        let coach = &self.coach_intents[ctx.off_idx];
         let d_snap = &self.teams[ctx.def_idx].players[usize::from(dr) % 15];
         let h_adv = ((ctx.height_cm - (d_snap.physical.height_cm as f32)) / 18.0).clamp(-0.3, 0.5);
         let s_adv = (ctx.strength_attr - f32::from(d_snap.attributes[AttrIdx::Strength]) / 99.0)
@@ -1303,7 +1306,7 @@ impl SimulationEngine {
                     + h_adv * 0.50
                     + s_adv * 0.40
                     + switch_punish
-                    + if coach.play_concept == PlayConcept::PostIso {
+                    + if self.active_action_has_post_seal(ctx.off_idx) {
                         0.12
                     } else {
                         0.0
@@ -1342,14 +1345,13 @@ impl SimulationEngine {
             == crate::engine::l4_coach::coach_intent::OffensiveRole::SecondaryCreator
             && ctx.handle_attr >= 0.78;
         // M66: PostIso 以低位要位为主；其余半场概念在 InitiatingAction 阶段均可正常发起持球挡拆/手递手掩护
-        let is_non_pnr_concept = coach.play_concept == PlayConcept::PostIso;
+        let is_non_pnr_concept = self.active_action_has_post_seal(ctx.off_idx);
         let concept_stalled_ok = !is_non_pnr_concept
             || (ctx.no_adv_against_wall > 0.62 && owner_hold_s > 4.2)
             || ctx.sc_ds < 110;
         if ctx.is_gathered
             || !above_break
             || !concept_stalled_ok
-            || coach.tactical_branch.is_pnr_read_phase()
             || !(4.8..=10.5).contains(&ctx.dist_rim)
             || ctx.corridor.nearest_def_d >= 2.85
             || ctx.three_attr < 0.44
@@ -1443,21 +1445,7 @@ impl SimulationEngine {
                 },
                 expected_value: call_ev,
                 spacing_value: 0.0,
-                coach_alignment: if coach.tactical_branch == TacticalBranch::InitiatingAction
-                    && !is_non_pnr_concept
-                {
-                    if is_primary_initiator {
-                        0.26_f32
-                    } else if is_capable_secondary {
-                        0.16_f32
-                    } else {
-                        0.0_f32
-                    }
-                } else if is_non_pnr_concept || !is_primary_initiator {
-                    0.0_f32
-                } else {
-                    coach.screen_bias * 0.04
-                },
+                coach_alignment: coach.screen_bias * 0.04,
                 risk_cost: ctx.bc_urgency * 0.90,
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1471,7 +1459,6 @@ impl SimulationEngine {
         // 6. Hold（单货币物理前向推演）：
         //    后场受控推进至前场发起弧，或前场暂持观察（期望 = 剩余时间重置价值 - 停滞衰减）。
         let harness = &self.player_harnesses[ctx.slot];
-        let coach = &self.coach_intents[ctx.off_idx];
 
         let init_r = (self.geom.three_arc_radius_m + 0.65).clamp(7.2, 8.4);
         let backcourt_recovery_walkup = !ctx.is_gathered
@@ -1490,15 +1477,7 @@ impl SimulationEngine {
             compute_paint_tap_out_xy(&self.geom, ctx.nav_bounds, ctx.my_xy, ctx.attack_dir)
         } else if advancing_to_init_zone {
             let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
-            let init_y = match coach.play_concept {
-                PlayConcept::HighPnrSpread | PlayConcept::HornsAction => {
-                    (ctx.my_xy[1] * 0.35).clamp(-1.6, 1.6)
-                }
-                PlayConcept::SplitAction => (ctx.my_xy[1] * 0.55).clamp(-2.8, 2.8),
-                PlayConcept::FiveOutMotion | PlayConcept::FourOutOneIn | PlayConcept::PostIso => {
-                    (ctx.my_xy[1] * 0.65).clamp(-3.2, 3.2)
-                }
-            };
+            let init_y = (ctx.my_xy[1] * 0.55).clamp(-2.8, 2.8);
             let (hx, hy) = ctx.nav_bounds.clamp(init_x, init_y);
             [hx, hy]
         } else {

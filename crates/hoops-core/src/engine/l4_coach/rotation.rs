@@ -288,7 +288,8 @@ impl SimulationEngine {
             ruleset: &self.ruleset,
             tunables: &self.tunables,
             canonical_team_id: self.canonical_team_ids[team_idx],
-            defense_strategy: self.team_defense_strategy(team_idx),
+            defense_gameplan: self.active_defense_gameplan(team_idx),
+            rotation_script: self.team_rotation_script(team_idx),
             opponent: Some((
                 &self.teams[1 - team_idx],
                 self.state.team_states[1 - team_idx].active_lineup_slots,

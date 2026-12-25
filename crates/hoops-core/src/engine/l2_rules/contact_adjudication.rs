@@ -809,14 +809,14 @@ impl SimulationEngine {
         Ok(false)
     }
 
-    /// 解析己方防守策略配置的 `HackTarget` 目标进攻槽位（严格只读己方 `defense_strategy` 与公开球员属性，0-alloc）。
+    /// 解析己方防守策略配置的 `HackTarget` 目标进攻槽位（严格只读己方防守计划 与公开球员属性，0-alloc）。
     pub(in crate::engine) fn hack_target_slot(
         &self,
         def_idx: usize,
         opponent_team_id: &str,
     ) -> Option<usize> {
-        let adjustment = self.defense_strategy.as_ref()?.teams[def_idx]
-            .as_ref()?
+        let adjustment = self
+            .active_defense_gameplan(def_idx)?
             .opponent_adjustments
             .iter()
             .find(|adj| {
@@ -846,7 +846,7 @@ impl SimulationEngine {
     }
 
     /// L3 防守故意犯规 / HackTarget 执行链路（0-alloc 常规路径，仅读己方 `team_states[def_idx]`、`defense_plans[def_idx]`、
-    /// `defense_strategy` 与公开物理坐标，交由 L2 `open_pending_ruling` 统一完成 Clear Path / Transition Take /
+    /// 当前防守计划与公开物理坐标，交由 L2 `open_pending_ruling` 统一完成 Clear Path / Transition Take /
     /// Away-From-Play / Flagrant 升级裁决）。
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn commit_defensive_intentional_foul(

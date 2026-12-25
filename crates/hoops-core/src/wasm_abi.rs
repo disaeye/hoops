@@ -138,7 +138,7 @@ pub unsafe fn host_dealloc(ptr: *mut u8, size: usize) {
 }
 
 pub fn host_engine_from_manifest(spec_bytes: &[u8]) -> u32 {
-    let init_spec = match MatchInitSpecV2::decode_compat(spec_bytes) {
+    let init_spec = match MatchInitSpecV2::from_canonical_le_bytes(spec_bytes) {
         Ok(s) => s,
         Err(_) => return 0,
     };
@@ -173,7 +173,7 @@ pub fn host_engine_destroy(handle: u32) {
 /// `capture_checkpoint_snapshot`, so a long match can be checked in shards that
 /// each continue from the same state a continuous run reached.
 pub fn host_engine_from_checkpoint(spec_bytes: &[u8], checkpoint_bytes: &[u8]) -> u32 {
-    let init_spec = match MatchInitSpecV2::decode_compat(spec_bytes) {
+    let init_spec = match MatchInitSpecV2::from_canonical_le_bytes(spec_bytes) {
         Ok(s) => s,
         Err(_) => return 0,
     };

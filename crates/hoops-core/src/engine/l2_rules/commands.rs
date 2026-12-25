@@ -491,7 +491,12 @@ impl SimulationEngine {
                 Ok(())
             }
             PlayerCoachCommand::SetOffensivePlay { play_id, .. } => {
-                if !self.playbooks.iter().any(|p| p.play_id == play_id) {
+                if self
+                    .tactical_catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.action_by_name(play_id))
+                    .is_none()
+                {
                     return Err(CommandRejectReason::InvalidCodecOrPadding);
                 }
                 Ok(())
@@ -1176,10 +1181,9 @@ impl SimulationEngine {
             } => {
                 if force_immediate {
                     self.state.active_play_id[team_idx] = play_id;
+                    self.state.pending_next_play_id[team_idx] = None;
                     self.state.play_phase_idx[team_idx] = 0;
                     self.state.play_phase_elapsed_ds[team_idx] = 0;
-                    self.coach_intents[team_idx].tactical_branch =
-                        crate::engine::l4_coach::coach_intent::TacticalBranch::None;
                     self.intent.play_status[team_idx] = crate::intent_state::PlayStatus::Forming;
                     self.intent.pre_catch_scan[team_idx] = None;
                 } else {
@@ -1210,19 +1214,19 @@ impl SimulationEngine {
                 match full_court_press {
                     PatchField::Set(true) => {
                         self.state.full_court_press[team_idx] = true;
-                        self.play_ledgers[team_idx].press_override =
+                        self.action_ledgers[team_idx].press_override =
                             crate::engine::l4_coach::coach_intent::PressOverride::ForceOn;
                         self.coach_intents[team_idx] = self.compute_own_coach_intent(team_idx);
                     }
                     PatchField::Set(false) => {
                         self.state.full_court_press[team_idx] = false;
-                        self.play_ledgers[team_idx].press_override =
+                        self.action_ledgers[team_idx].press_override =
                             crate::engine::l4_coach::coach_intent::PressOverride::ForceOff;
                         self.coach_intents[team_idx] = self.compute_own_coach_intent(team_idx);
                     }
                     PatchField::Clear => {
                         self.state.full_court_press[team_idx] = false;
-                        self.play_ledgers[team_idx].press_override =
+                        self.action_ledgers[team_idx].press_override =
                             crate::engine::l4_coach::coach_intent::PressOverride::Auto;
                         self.coach_intents[team_idx] = self.compute_own_coach_intent(team_idx);
                     }

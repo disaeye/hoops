@@ -18,7 +18,6 @@ use crate::engine::l3_cognition::advantage::AdvantageState;
 use crate::engine::l3_cognition::floor_spacing::OFF_BALL_SEPARATE_NEED_M;
 use crate::engine::l3_cognition::harness::{abort_flags, IntentKind, PublicCue};
 use crate::engine::l3_cognition::perception::wrap_angle;
-use crate::engine::l4_coach::coach_intent::TacticalBranch;
 use crate::engine::SimulationEngine;
 use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use crate::physics::PlayableBounds;
@@ -69,8 +68,7 @@ impl SimulationEngine {
 
         // 进攻 3 秒规则意识（严格归属 L3 认知而非 L1 强行劫持）：
         // 在禁区停留接近 3 秒时，主动以高球权保全价值切出禁区避免 L2 判罚进攻三秒失误。
-        if self.state.players[usize::from(roster)].paint_timer_ds >= 15
-        {
+        if self.state.players[usize::from(roster)].paint_timer_ds >= 15 {
             let exit_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
             out.push(Affordance {
                 kind: IntentKind::Relocate,
@@ -196,198 +194,6 @@ impl SimulationEngine {
                             | abort_flags::PASS_IN_FLIGHT
                             | abort_flags::SHOT_RELEASED,
                     });
-                }
-            }
-        }
-
-        // 0a. M64 破全场紧逼接应（严格仅基于 WorldBelief 防守人后场前压数量，绝不偷读对手紧逼配置）：
-        // 若持球人在后场且观测到 >= 2 名防守人在后场前压，距中路最近队友主动闪切中路接应点（Middle Press-Break Release），
-        // 其余无球队友拉开至反侧推进点，为持球人提供破紧逼与解 8 秒违例的出球路线。
-        if has_handler && handler_xy[0] * attack_dir < 0.0 {
-            let mut backcourt_press_defs = 0u8;
-            let mut handler_pressured_in_bc = false;
-            for d_pos in 0..5 {
-                let d_slot = def_idx * 5 + d_pos;
-                if !belief.actors[d_slot].active {
-                    continue;
-                }
-                let dxy = belief.actors[d_slot].pos_xy;
-                if dxy[0] * attack_dir < 0.5 {
-                    backcourt_press_defs += 1;
-                }
-                if libm::hypot(dxy[0] - handler_xy[0], dxy[1] - handler_xy[1]) < 3.2 {
-                    handler_pressured_in_bc = true;
-                }
-            }
-            if backcourt_press_defs >= 2 && handler_pressured_in_bc {
-                let mid_xy = nav_bounds.clamp(-attack_dir * 2.4, 0.0);
-                let my_d_mid = libm::hypot(my_xy[0] - mid_xy.0, my_xy[1] - mid_xy.1);
-                let mut rank_mid = 0u8;
-                for o_pos in 0..5 {
-                    let o_slot = off_idx * 5 + o_pos;
-                    if o_slot == slot || o_slot == handler_slot || !belief.actors[o_slot].active {
-                        continue;
-                    }
-                    let od = libm::hypot(
-                        belief.actors[o_slot].pos_xy[0] - mid_xy.0,
-                        belief.actors[o_slot].pos_xy[1] - mid_xy.1,
-                    );
-                    if od + 1.0e-6 < my_d_mid
-                        || ((od - my_d_mid).abs() <= 1.0e-6 && o_pos < (slot % 5))
-                    {
-                        rank_mid += 1;
-                    }
-                }
-                if rank_mid == 0 {
-                    out.push(Affordance {
-                        kind: IntentKind::Cut,
-                        target_slot: handler_slot as u8,
-                        target_xy: [mid_xy.0, mid_xy.1],
-                        expected_value: base_v + 0.26,
-                        spacing_value: 0.0,
-                        coach_alignment: 0.0,
-                        risk_cost: 0.04,
-                        commit_ticks: 4,
-                        abort_mask: abort_flags::POSSESSION_CHANGED
-                            | abort_flags::BALL_OWNER_CHANGED
-                            | abort_flags::PASS_IN_FLIGHT,
-                    });
-                } else {
-                    let opp_side = if handler_xy[1] > 1.0e-6 {
-                        -1.0
-                    } else if handler_xy[1] < -1.0e-6 {
-                        1.0
-                    } else {
-                        -attack_dir
-                    };
-                    // 按中路距离名次扇形分散：1号反侧边线接应，2号球侧前场边线，3号深位弱侧拉开
-                    let (raw_x, raw_y) = match rank_mid {
-                        1 => (
-                            handler_xy[0] + attack_dir * 5.2,
-                            opp_side * (self.geom.half_width_m - 2.0),
-                        ),
-                        2 => (attack_dir * 2.2, -opp_side * (self.geom.half_width_m - 1.8)),
-                        _ => (attack_dir * 6.5, opp_side * (self.geom.half_width_m - 2.4)),
-                    };
-                    let (ox, oy) = nav_bounds.clamp(
-                        raw_x.clamp(
-                            -self.geom.half_length_m + 1.2,
-                            self.geom.half_length_m - 1.2,
-                        ),
-                        raw_y,
-                    );
-                    out.push(Affordance {
-                        kind: IntentKind::Relocate,
-                        target_slot: 0xFF,
-                        target_xy: [ox, oy],
-                        expected_value: base_v + 0.16,
-                        spacing_value: 0.0,
-                        coach_alignment: 0.0,
-                        risk_cost: 0.03,
-                        commit_ticks: 4,
-                        abort_mask: abort_flags::POSSESSION_CHANGED
-                            | abort_flags::BALL_OWNER_CHANGED
-                            | abort_flags::PASS_IN_FLIGHT,
-                    });
-                }
-            }
-        }
-
-        // 0b. M63 破联防阅读（严格仅基于 WorldBelief 防守人空间聚类，绝不偷读对手防御战术）：
-        // 若观测到 >= 3 名防守人收缩在篮下 5.2m 内且 >= 4 名防守人构成联防壳层（2-3 形态），
-        // 内线/侧翼主动闪切罚球线钉子位（High-Post Nail Flash）撕裂联防中路，射手拉向强侧底角制造 2 打 1 过载。
-        if has_handler && handler_xy[0] * attack_dir > 0.5 && my_xy[0] * attack_dir > -1.0 {
-            let mut low_shell_defs = 0u8;
-            let mut mid_shell_defs = 0u8;
-            for d_pos in 0..5 {
-                let d_slot = def_idx * 5 + d_pos;
-                if !belief.actors[d_slot].active {
-                    continue;
-                }
-                let dxy = belief.actors[d_slot].pos_xy;
-                let dr = libm::hypot(rim_xy.0 - dxy[0], rim_xy.1 - dxy[1]);
-                if dr < 5.2 {
-                    low_shell_defs += 1;
-                } else if dr < 8.4 {
-                    mid_shell_defs += 1;
-                }
-            }
-            let zone_shell_observed = low_shell_defs >= 3 && (low_shell_defs + mid_shell_defs) >= 4;
-            if zone_shell_observed {
-                let nail_depth =
-                    (self.geom.paint_length_m - self.geom.rim_offset_m + 0.15).max(3.85);
-                let (nx, ny) = nav_bounds.clamp(rim_xy.0 - attack_dir * nail_depth, 0.0);
-                let nail_clear = (0..5).all(|o_pos| {
-                    let o_slot = off_idx * 5 + o_pos;
-                    o_slot == slot
-                        || !belief.actors[o_slot].active
-                        || libm::hypot(
-                            belief.actors[o_slot].pos_xy[0] - nx,
-                            belief.actors[o_slot].pos_xy[1] - ny,
-                        ) > 2.2
-                });
-                let nail_def_open = (0..5).all(|d_pos| {
-                    let d_slot = def_idx * 5 + d_pos;
-                    !belief.actors[d_slot].active
-                        || libm::hypot(
-                            belief.actors[d_slot].pos_xy[0] - nx,
-                            belief.actors[d_slot].pos_xy[1] - ny,
-                        ) > 1.55
-                });
-                let pos_idx_off = slot % 5;
-                if (height_cm >= 201.0 || pos_idx_off >= 3) && nail_clear && nail_def_open {
-                    let d_nail = libm::hypot(nx - my_xy[0], ny - my_xy[1]);
-                    let nail_ev = base_v + 0.24 - (d_nail as f32 * 0.015).min(0.12);
-                    out.push(Affordance {
-                        kind: IntentKind::Cut,
-                        target_slot: handler_slot as u8,
-                        target_xy: [nx, ny],
-                        expected_value: nail_ev,
-                        spacing_value: 0.0,
-                        coach_alignment: 0.0,
-                        risk_cost: 0.04,
-                        commit_ticks: 6,
-                        abort_mask: abort_flags::POSSESSION_CHANGED
-                            | abort_flags::BALL_OWNER_CHANGED
-                            | abort_flags::PASS_IN_FLIGHT
-                            | abort_flags::SHOT_RELEASED
-                            | abort_flags::ARRIVED_TARGET,
-                    });
-                } else if three_attr >= 0.70 && libm::fabs(handler_xy[1]) > 1.2 {
-                    let ball_side = if handler_xy[1] >= 0.0 { 1.0 } else { -1.0 };
-                    let corner_y = (self.geom.corner_three_dist_m + 0.20)
-                        .min(self.geom.half_width_m - 0.55)
-                        .min(nav_bounds.max_y)
-                        * ball_side;
-                    let corner_dx =
-                        (self.geom.corner_break_dx() - self.geom.rim_offset_m).clamp(1.25, 2.2);
-                    let (cx, cy) = nav_bounds.clamp(rim_xy.0 - attack_dir * corner_dx, corner_y);
-                    let corner_clear = (0..5).all(|o_pos| {
-                        let o_slot = off_idx * 5 + o_pos;
-                        o_slot == slot
-                            || !belief.actors[o_slot].active
-                            || libm::hypot(
-                                belief.actors[o_slot].pos_xy[0] - cx,
-                                belief.actors[o_slot].pos_xy[1] - cy,
-                            ) > 2.8
-                    });
-                    if corner_clear {
-                        out.push(Affordance {
-                            kind: IntentKind::Relocate,
-                            target_slot: 0xFF,
-                            target_xy: [cx, cy],
-                            expected_value: base_v + 0.16,
-                            spacing_value: 0.0,
-                            coach_alignment: 0.0,
-                            risk_cost: 0.03,
-                            commit_ticks: 6,
-                            abort_mask: abort_flags::POSSESSION_CHANGED
-                                | abort_flags::BALL_OWNER_CHANGED
-                                | abort_flags::PASS_IN_FLIGHT
-                                | abort_flags::SHOT_RELEASED
-                                | abort_flags::ARRIVED_TARGET,
-                        });
-                    }
                 }
             }
         }
@@ -689,6 +495,17 @@ impl SimulationEngine {
             screen_completed,
             out,
         );
+
+        let read = self.offensive_read_context(off_idx, slot, sc_ds);
+        for affordance in &mut out.items[..out.len] {
+            affordance.expected_value += match affordance.kind {
+                IntentKind::Cut => read.bias.weakside_cut_bias + read.action_cut_bias,
+                IntentKind::PopOut => read.bias.pop_out_bias + read.action_pop_bias,
+                IntentKind::SetScreen => read.action_screen_bias * 0.5,
+                IntentKind::Relocate => read.bias.swing_reset_bias,
+                _ => 0.0,
+            };
+        }
     }
 
     fn try_push_off_ball_meet_pass(
@@ -964,9 +781,7 @@ impl SimulationEngine {
                 && is_holding_screen
                 && held_long_enough
                 && (h_dist_rim < 4.2 || h_def_d > 2.75));
-        let tactical_branch = self.coach_intents[off_idx].tactical_branch;
         let pnr_branch_engaged = !is_offball_screen
-            && tactical_branch.is_pnr_read_phase()
             && is_holding_screen
             && (handler_is_driving
                 || self.state.play_screen_contact_ds[off_idx] >= 1
@@ -974,7 +789,6 @@ impl SimulationEngine {
         // M66.1: 掩护人拆出后（was_screening 变为 false）必须在 2.2s 内持续保留 Roll/Pop 选项，
         // 否则 0.3s 后下一次决策帧会立刻丢弃顺下切回 relocate，导致“只挡不拆”。
         let continuing_pnr_roll_or_pop = !was_screening
-            && tactical_branch.is_pnr_read_phase()
             && harness.last_screen_end_tick > 0
             && self
                 .state
@@ -1093,20 +907,13 @@ impl SimulationEngine {
                 } else {
                     0.04
                 };
-                let roll_branch_align = match tactical_branch {
-                    TacticalBranch::PnrAttackDownhill | TacticalBranch::PnrShortRollEscape => {
-                        0.38_f32
-                    }
-                    TacticalBranch::PnrPunishSwitch => 0.24_f32,
-                    _ => 0.0_f32,
-                };
                 out.push(Affordance {
                     kind: IntentKind::Cut,
                     target_slot: 0xFF,
                     target_xy: [rx, ry],
                     expected_value: eval.epv_pts + oreb_ev + four_on_three_ev,
                     spacing_value: 0.0,
-                    coach_alignment: roll_branch_align,
+                    coach_alignment: 0.0,
                     risk_cost: roll_risk + (dt_roll as f32) * 0.05,
                     commit_ticks: 12,
                     // 顺下途中传球出手或球权在队友间转移不应打断拆下（接球本人会自动切入 on_ball）
@@ -1179,20 +986,13 @@ impl SimulationEngine {
                     .clamp(0.0, 1.0);
             let oreb_ev =
                 p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
-            let pop_branch_align = if tactical_branch == TacticalBranch::PnrPunishDrop {
-                0.34_f32
-            } else if tactical_branch.is_pnr_read_phase() && three_attr >= 0.78 {
-                0.18_f32
-            } else {
-                0.0_f32
-            };
             out.push(Affordance {
                 kind: IntentKind::PopOut,
                 target_slot: 0xFF,
                 target_xy: pop_xy,
                 expected_value: eval.epv_pts + oreb_ev,
                 spacing_value: 0.0,
-                coach_alignment: pop_branch_align,
+                coach_alignment: 0.0,
                 risk_cost: (dt_pop as f32) * 0.05,
                 commit_ticks: 10,
                 abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1317,7 +1117,8 @@ impl SimulationEngine {
                     && harness.intent.target_slot == handler_slot as u8
                 {
                     let prev_xy = harness.intent.target_xy;
-                    let prev_to_h = libm::hypot(prev_xy[0] - handler_xy[0], prev_xy[1] - handler_xy[1]);
+                    let prev_to_h =
+                        libm::hypot(prev_xy[0] - handler_xy[0], prev_xy[1] - handler_xy[1]);
                     let in_bounds = prev_xy[0].is_finite()
                         && prev_xy[1].is_finite()
                         && prev_xy[0] >= nav_bounds.min_x
@@ -1375,19 +1176,13 @@ impl SimulationEngine {
                     + call_ev;
                 let travel_risk =
                     (dist_to_handler as f32 * 0.022) + (clock_urgency - 0.45).max(0.0) * 0.35;
-                let set_screen_branch_align = if tactical_branch == TacticalBranch::InitiatingAction
-                {
-                    0.34_f32
-                } else {
-                    0.0_f32
-                };
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
                     target_xy: [screen_x, screen_y],
                     expected_value: base_v + screen_gain,
                     spacing_value: 0.0,
-                    coach_alignment: set_screen_branch_align,
+                    coach_alignment: 0.0,
                     risk_cost: 0.04 + travel_risk,
                     commit_ticks: 22,
                     abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1513,12 +1308,7 @@ impl SimulationEngine {
                     } else {
                         raw_scr_xy
                     };
-                    let coach_obs = &self.coach_intents[off_idx];
-                    let split_align = if matches!(
-                        coach_obs.play_concept,
-                        crate::engine::l4_coach::coach_intent::PlayConcept::SplitAction
-                            | crate::engine::l4_coach::coach_intent::PlayConcept::HornsAction
-                    ) {
+                    let split_align = if self.active_action_has_post_seal(off_idx) {
                         0.12_f32
                     } else {
                         0.0_f32
@@ -1701,7 +1491,8 @@ impl SimulationEngine {
                     let advantage_m = my_d_to_spot - d_eff;
                     let prox_scale = ((7.5 - d_eff) / 4.5).clamp(0.25, 1.0);
                     if advantage_m > 0.20 {
-                        let pen = (((advantage_m - 0.20) / 3.2).clamp(0.0, 1.0) * 0.65 * prox_scale) as f32;
+                        let pen = (((advantage_m - 0.20) / 3.2).clamp(0.0, 1.0) * 0.65 * prox_scale)
+                            as f32;
                         claimed_pen = claimed_pen.max(pen);
                     } else if advantage_m > -0.25 && t_slot < slot {
                         let pen = (0.28 * prox_scale) as f32;
@@ -1911,12 +1702,16 @@ impl SimulationEngine {
                         let mut max_detour = 0.0_f64;
                         for t_pos in 0..5 {
                             let t_slot = off_idx * 5 + t_pos;
-                            if t_slot == slot || t_slot == handler_slot || !belief.actors[t_slot].active {
+                            if t_slot == slot
+                                || t_slot == handler_slot
+                                || !belief.actors[t_slot].active
+                            {
                                 continue;
                             }
                             let ts = &belief.actors[t_slot];
                             let t_spd = libm::hypot(ts.vel_xy[0], ts.vel_xy[1]);
-                            let is_wall = ts.action_cue == PlayerActionState::SetScreen as u8 || t_spd < 0.85;
+                            let is_wall =
+                                ts.action_cue == PlayerActionState::SetScreen as u8 || t_spd < 0.85;
                             if is_wall {
                                 let dt = screen_detour_m(dxy, cand_xy, ts.pos_xy, 0.95);
                                 if dt > max_detour {
@@ -1995,8 +1790,8 @@ impl SimulationEngine {
         let dunk_y = (self.geom.paint_width_m * 0.5 + 0.25).min(nav_bounds.max_y - 0.5);
         let elbow_dx = (self.geom.paint_length_m - self.geom.rim_offset_m + 0.35).max(3.8);
 
-        // 1. 预评估 14 个前场终端价值锚点（仅用于计算 Bellman Value-to-Go，不直接作为瞬移目标输出）
-        let terminal_regions: [[f64; 2]; 14] = [
+        // 1. 预评估编译空间拓扑的终端价值锚点（配置驱动，仅用于 Bellman Value-to-Go，不直接瞬移）。
+        let fallback_regions: [[f64; 2]; 14] = [
             clamp_fc(rim_xy.0 - attack_dir * corner_dx, attack_dir * corner_y),
             clamp_fc(rim_xy.0 - attack_dir * corner_dx, -attack_dir * corner_y),
             sample_arc(arc_r, attack_dir * 1.18),
@@ -2012,21 +1807,34 @@ impl SimulationEngine {
             clamp_fc(rim_xy.0 - attack_dir * elbow_dx, -attack_dir * dunk_y),
             clamp_fc(rim_xy.0 - attack_dir * 1.45, 0.0),
         ];
+        let (terminal_regions, terminal_count) = match self.active_spacing_topology(off_idx) {
+            Some(spacing) => {
+                let slots = crate::engine::l3_cognition::floor_spacing::compute_floor_topology(
+                    &self.geom,
+                    spacing,
+                    attack_dir,
+                    rim_xy,
+                    nav_bounds,
+                    handler_xy,
+                    handler_is_driving,
+                );
+                let mut regions = [[0.0_f64; 2]; 14];
+                for (i, slot) in slots.iter().enumerate() {
+                    regions[i] = slot.xy;
+                }
+                (regions, slots.len())
+            }
+            None => (fallback_regions, 14usize),
+        };
         let mut terminal_vals = [0.0_f32; 14];
-        for i in 0..14 {
+        for i in 0..terminal_count {
             terminal_vals[i] = eval_spot_epv(terminal_regions[i], true).0;
         }
 
         // 2. 在身体坐标系 0.45s 物理可达速度盘 R(x, v, tau) 上求解 Bellman 一步最优控制
         const MPC_TAU_S: f64 = 0.45;
         let reachable = sample_reachable_velocity_disk(
-            my_xy,
-            my_vel,
-            my_max_spd,
-            my_max_acc,
-            MPC_TAU_S,
-            nav_bounds,
-            attack_dir,
+            my_xy, my_vel, my_max_spd, my_max_acc, MPC_TAU_S, nav_bounds, attack_dir,
         );
         let dv_scale = (my_max_acc * MPC_TAU_S).max(1.0);
         let mut best_idx = 0usize;
@@ -2036,7 +1844,7 @@ impl SimulationEngine {
         for (idx, &(x_next, v_next)) in reachable.iter().enumerate() {
             let (v_now, _) = eval_spot_epv(x_next, false);
             let mut v_go = f32::NEG_INFINITY;
-            for g in 0..14 {
+            for g in 0..terminal_count {
                 let dt_go = kinematic_arrival_time_s(
                     x_next,
                     v_next,

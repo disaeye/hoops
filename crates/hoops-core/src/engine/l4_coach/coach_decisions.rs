@@ -56,7 +56,7 @@ impl SimulationEngine {
                 (self.state.ball.position_m[1] * 100.0).round() / 100.0,
                 (self.state.ball.position_m[2] * 100.0).round() / 100.0,
             ],
-            active_play_id: Some(self.state.active_play_id[team_idx].as_str().to_string()),
+            active_play_id: Some(self.active_action_name(team_idx).as_str().to_string()),
             players,
             context,
         }

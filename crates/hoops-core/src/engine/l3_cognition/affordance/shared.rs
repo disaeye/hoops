@@ -91,6 +91,111 @@ pub(in crate::engine::l3_cognition) fn pass_lead_factor(
     }
 }
 
+use crate::config_ir::PredicateExpr;
+use crate::tactical_ir::{CompiledOffensiveReadRuleSet, OffensiveUtilityBias};
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::engine) struct OffensiveReadContext {
+    pub bias: OffensiveUtilityBias,
+    pub matched_rules: u8,
+    pub chained_action_id: Option<u16>,
+    pub action_screen_bias: f32,
+    pub action_cut_bias: f32,
+    pub action_pop_bias: f32,
+}
+
+impl Default for OffensiveReadContext {
+    fn default() -> Self {
+        Self {
+            bias: OffensiveUtilityBias {
+                pullup_3_bias: 0.0,
+                downhill_drive_bias: 0.0,
+                short_roll_pass_bias: 0.0,
+                pop_out_bias: 0.0,
+                post_punish_bias: 0.0,
+                weakside_cut_bias: 0.0,
+                swing_reset_bias: 0.0,
+            },
+            matched_rules: 0,
+            chained_action_id: None,
+            action_screen_bias: 0.0,
+            action_cut_bias: 0.0,
+            action_pop_bias: 0.0,
+        }
+    }
+}
+
+// Missing observations are not a numerical zero (or a false that Not could
+// turn into true). Only a proven true expression may affect a decision.
+fn eval_predicate(predicate: &PredicateExpr, context_metrics: &[Option<f64>]) -> Option<bool> {
+    match predicate {
+        PredicateExpr::All(items) => eval_predicate_group(items, context_metrics, false),
+        PredicateExpr::Any(items) => eval_predicate_group(items, context_metrics, true),
+        PredicateExpr::Not(inner) => eval_predicate(inner, context_metrics).map(|value| !value),
+        PredicateExpr::Cmp {
+            subject: 4,
+            metric_key,
+            op,
+            val,
+        } => {
+            let index = usize::from(metric_key.checked_sub(54)?);
+            let lhs = (*context_metrics.get(index)?)?;
+            match op {
+                0 => Some(lhs < *val),
+                1 => Some(lhs <= *val),
+                2 => Some(lhs > *val),
+                3 => Some(lhs >= *val),
+                _ => None,
+            }
+        }
+        PredicateExpr::Cmp { .. } => None,
+    }
+}
+
+fn eval_predicate_group(
+    items: &[PredicateExpr],
+    context_metrics: &[Option<f64>],
+    decisive: bool,
+) -> Option<bool> {
+    let mut result = Some(!decisive);
+    for item in items {
+        match eval_predicate(item, context_metrics) {
+            Some(value) if value == decisive => return Some(decisive),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result
+}
+
+pub(in crate::engine) fn evaluate_offensive_read_rules(
+    rules: Option<&CompiledOffensiveReadRuleSet>,
+    context_metrics: &[Option<f64>],
+) -> OffensiveReadContext {
+    let Some(rules) = rules else {
+        return OffensiveReadContext::default();
+    };
+    let mut out = OffensiveReadContext::default();
+    for rule in &rules.rules {
+        if rule
+            .predicates
+            .iter()
+            .all(|predicate| eval_predicate(predicate, context_metrics) == Some(true))
+        {
+            out.bias.pullup_3_bias += rule.utility_biases.pullup_3_bias;
+            out.bias.downhill_drive_bias += rule.utility_biases.downhill_drive_bias;
+            out.bias.short_roll_pass_bias += rule.utility_biases.short_roll_pass_bias;
+            out.bias.pop_out_bias += rule.utility_biases.pop_out_bias;
+            out.bias.post_punish_bias += rule.utility_biases.post_punish_bias;
+            out.bias.weakside_cut_bias += rule.utility_biases.weakside_cut_bias;
+            out.bias.swing_reset_bias += rule.utility_biases.swing_reset_bias;
+            out.matched_rules = out.matched_rules.saturating_add(1);
+            out.chained_action_id = out.chained_action_id.or(rule.chain_action);
+        }
+    }
+    out
+}
+
 /// 方向性护框走廊（Directional Rim-Protection Corridor）与最近防守人扫描结果（0-alloc, `Copy`）。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RimCorridorScan {
@@ -168,7 +273,6 @@ pub(super) struct DefenseCtx {
     pub handler_shot_epv: f32,
     pub my_off_shot_epv: f32,
 }
-
 
 /// 仅通过 `WorldBelief` 扫描最近防守人与方向性护框走廊（Directional Rim-Protection Corridor）。
 #[inline]
@@ -747,7 +851,10 @@ pub(in crate::engine::l3_cognition) fn sample_reachable_velocity_disk(
         let s = libm::sin(theta);
         let ax = ref_x * c - ref_y * s;
         let ay = ref_x * s + ref_y * c;
-        out[12 + i] = make_state(my_vel[0] + ax * dv_max * 0.45, my_vel[1] + ay * dv_max * 0.45);
+        out[12 + i] = make_state(
+            my_vel[0] + ax * dv_max * 0.45,
+            my_vel[1] + ay * dv_max * 0.45,
+        );
     }
 
     out
@@ -790,6 +897,35 @@ pub(in crate::engine::l3_cognition) fn screen_detour_m(
 #[cfg(test)]
 mod pass_lane_tests {
     use super::*;
+
+    #[test]
+    fn unread_public_metric_cannot_trigger_a_rule_through_negation() {
+        let context = [None, Some(100.0), None, None, None, None];
+        let unknown = PredicateExpr::Not(Box::new(PredicateExpr::Cmp {
+            subject: 4,
+            metric_key: crate::tactical_ir::OffensiveContextMetric::DefenseIsZone as u16,
+            op: 2,
+            val: 0.0,
+        }));
+        let enough_time = PredicateExpr::Cmp {
+            subject: 4,
+            metric_key: 55,
+            op: 2,
+            val: 90.0,
+        };
+        assert_eq!(eval_predicate(&unknown, &context), None);
+        assert_eq!(
+            eval_predicate(
+                &PredicateExpr::All(vec![enough_time.clone(), unknown.clone()]),
+                &context
+            ),
+            None
+        );
+        assert_eq!(
+            eval_predicate(&PredicateExpr::Any(vec![unknown, enough_time]), &context),
+            Some(true)
+        );
+    }
 
     #[test]
     fn close_on_ball_defender_does_not_falsely_block_angled_kickout_while_mid_lane_defender_does() {
@@ -848,8 +984,10 @@ mod pass_lane_tests {
             min_y: -7.2,
             max_y: 7.2,
         };
-        let a = sample_reachable_velocity_disk([3.2, -1.8], [2.4, 1.1], 7.5, 8.2, 0.65, bounds, 1.0);
-        let b = sample_reachable_velocity_disk([-3.2, 1.8], [-2.4, -1.1], 7.5, 8.2, 0.65, bounds, -1.0);
+        let a =
+            sample_reachable_velocity_disk([3.2, -1.8], [2.4, 1.1], 7.5, 8.2, 0.65, bounds, 1.0);
+        let b =
+            sample_reachable_velocity_disk([-3.2, 1.8], [-2.4, -1.1], 7.5, 8.2, 0.65, bounds, -1.0);
         for i in 0..15 {
             assert!((a[i].0[0] + b[i].0[0]).abs() < 1e-12, "x mismatch at {i}");
             assert!((a[i].0[1] + b[i].0[1]).abs() < 1e-12, "y mismatch at {i}");
@@ -858,7 +996,13 @@ mod pass_lane_tests {
         }
         let d_a = screen_detour_m([2.0, 1.0], [6.0, 1.0], [4.0, 1.2], 0.95);
         let d_b = screen_detour_m([-2.0, -1.0], [-6.0, -1.0], [-4.0, -1.2], 0.95);
-        assert!(d_a > 0.5, "screen blocking direct path must yield positive detour: {d_a}");
-        assert!((d_a - d_b).abs() < 1e-12, "screen_detour_m must be exact 180-deg symmetric");
+        assert!(
+            d_a > 0.5,
+            "screen blocking direct path must yield positive detour: {d_a}"
+        );
+        assert!(
+            (d_a - d_b).abs() < 1e-12,
+            "screen_detour_m must be exact 180-deg symmetric"
+        );
     }
 }

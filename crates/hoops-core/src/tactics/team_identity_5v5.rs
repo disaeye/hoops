@@ -1,7 +1,7 @@
 //! Phase 5: Pure, zero-allocation, deterministic 5v5 team identity & scheme modulation.
 //!
 //! Strictly driven by own-team structured L4 tactics (`pace`, `transition_push`,
-//! `default_spacing`, `orb_crash_count`, `play_weights`, `CompiledDefenseGameplan`)
+//! `default_spacing`,  `orb_crash_count`, `CompiledDefenseGameplan`)
 //! and public on-court player attributes. Zero team-name hardcoding; zero reads of
 //! opponent private `defense_plans`, `matchups`, or `defense_intents`.
 
@@ -188,42 +188,6 @@ pub fn evaluate_offensive_identity(
     let f_space = ((f64::from(tactics.default_spacing) - 75.0) / 15.0).clamp(-1.0, 1.0);
     let r_orb = ((f64::from(tactics.orb_crash_count) - 1.0) / 2.0).clamp(0.0, 1.0);
 
-    // Aggregate generic structural play-family weights (zero team-name checks).
-    let mut total_w = 0.0_f64;
-    let mut w_five_out = 0.0_f64;
-    let mut w_motion = 0.0_f64;
-    let mut w_hub = 0.0_f64;
-    let mut w_post = 0.0_f64;
-    for (play_id, weight) in &tactics.play_weights {
-        if *weight <= 0.0 {
-            continue;
-        }
-        total_w += *weight;
-        let id = play_id.as_str();
-        if id.contains("five_out") || id.contains("spread") || id.contains("quick_three") {
-            w_five_out += *weight;
-        }
-        if id.contains("split")
-            || id.contains("horns")
-            || id.contains("motion")
-            || id.contains("flare")
-        {
-            w_motion += *weight;
-        }
-        if id.contains("hub") || id.contains("high_post") {
-            w_hub += *weight;
-        }
-        if id.contains("post_iso") || (id.contains("post") && !id.contains("high_post")) {
-            w_post += *weight;
-        }
-    }
-    if total_w > 1.0e-6 {
-        w_five_out /= total_w;
-        w_motion /= total_w;
-        w_hub /= total_w;
-        w_post /= total_w;
-    }
-
     // Public on-court lineup structural profile.
     let mut active_cnt = 0.0_f64;
     let mut spacer_cnt = 0.0_f64;
@@ -245,25 +209,29 @@ pub fn evaluate_offensive_identity(
     let r_spacer = (spacer_cnt / denom).clamp(0.0, 1.0);
     let r_post_big = (post_big_cnt / 2.0).clamp(0.0, 1.0);
 
-    let five_out_affinity = (0.45 * w_five_out + 0.30 * f_space.max(0.0) + 0.25 * r_spacer
-        - 0.25 * w_post)
-        .clamp(0.0, 1.0);
-    let motion_affinity = (0.55 * w_motion
-        + 0.20 * f_pace.max(0.0)
-        + 0.15 * f_trans.max(0.0)
-        + 0.10 * f_space.max(0.0))
-    .clamp(0.0, 1.0);
-    let post_hub_affinity = (0.60 * w_hub + 0.40 * hub_big_present).clamp(0.0, 1.0);
-    let grit_paint_affinity =
-        (0.45 * w_post + 0.25 * (-f_space).max(0.0) + 0.15 * r_orb + 0.15 * r_post_big)
-            .clamp(0.0, 1.0);
+    let five_out_affinity = 0.30 * f_space.max(0.0) + 0.25 * r_spacer;
+    let motion_affinity =
+        0.20 * f_pace.max(0.0) + 0.15 * f_trans.max(0.0) + 0.10 * f_space.max(0.0);
+    let post_hub_affinity = 0.40 * hub_big_present;
+    let grit_paint_affinity = 0.25 * (-f_space).max(0.0) + 0.15 * r_orb + 0.15 * r_post_big;
 
-    // Deterministic tie-broken profile classification.
+    // Compare each profile's fraction of available evidence. Removing the
+    // script-name signals reduced the attainable raw scores by different
+    // amounts. Keep raw affinities for the modulation outputs below.
     let candidates = [
-        (TeamIdentityProfile::FiveOut, five_out_affinity),
-        (TeamIdentityProfile::Motion, motion_affinity),
-        (TeamIdentityProfile::PostHub, post_hub_affinity),
-        (TeamIdentityProfile::GritPaint, grit_paint_affinity),
+        (
+            TeamIdentityProfile::FiveOut,
+            five_out_affinity / (0.30 + 0.25),
+        ),
+        (
+            TeamIdentityProfile::Motion,
+            motion_affinity / (0.20 + 0.15 + 0.10),
+        ),
+        (TeamIdentityProfile::PostHub, hub_big_present),
+        (
+            TeamIdentityProfile::GritPaint,
+            grit_paint_affinity / (0.25 + 0.15 + 0.15),
+        ),
     ];
     let mut best_profile = TeamIdentityProfile::Balanced;
     let mut best_aff = 0.36_f64;
@@ -355,14 +323,11 @@ mod tests {
             transition_push: 50,
             default_spacing: 75,
             primary_handlers: crate::InlinePlayerList::from_slice(&[0, 1, 2]).expect("handlers"),
-            play_weights: Vec::new(),
             orb_crash_count: 1,
-            defensive_gameplan_id: crate::GameplanId::default(),
             sag_off_3pt_threshold: 65,
             foul_up_three_policy: crate::FoulUpThreePolicy::Never,
             matchup_overrides: Vec::new(),
             full_court_press_clutch: false,
-            rotation_script: crate::config_ir::CompiledRotationScript { stints: Vec::new() },
         }
     }
 
@@ -371,21 +336,9 @@ mod tests {
         let mut five_out_tactics = sample_tactics();
         five_out_tactics.default_spacing = 85;
         five_out_tactics.orb_crash_count = 1;
-        five_out_tactics.play_weights = vec![
-            ("spread_pnr".to_owned(), 0.40),
-            ("five_out_delay".to_owned(), 0.35),
-            ("horns_flare".to_owned(), 0.25),
-        ];
-
         let mut grit_tactics = sample_tactics();
         grit_tactics.default_spacing = 68;
         grit_tactics.orb_crash_count = 2;
-        grit_tactics.play_weights = vec![
-            ("post_iso".to_owned(), 0.45),
-            ("spread_pnr".to_owned(), 0.30),
-            ("horns_flare".to_owned(), 0.25),
-        ];
-
         let shooter = make_player("s", 0, false, 85, 80);
         let mut big = make_player("b", 1, true, 55, 85);
         big.physical.height_cm = 216.0;

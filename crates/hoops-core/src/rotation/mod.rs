@@ -416,7 +416,8 @@ pub struct SubstitutionPlanContext<'a> {
     pub ruleset: &'a RuleSet,
     pub tunables: &'a EngineTunables,
     pub canonical_team_id: u8,
-    pub defense_strategy: Option<&'a CompiledTeamDefenseStrategyV2>,
+    pub defense_gameplan: Option<&'a CompiledDefenseGameplan>,
+    pub rotation_script: Option<&'a CompiledRotationScript>,
     pub opponent: Option<(&'a CompiledTeamSnapshot, [u8; 5])>,
     pub upcoming_offense: Option<CommandSide>,
 }
@@ -436,10 +437,13 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
         ruleset,
         tunables,
         canonical_team_id,
-        defense_strategy,
+        defense_gameplan,
+        rotation_script,
         opponent,
         upcoming_offense,
     } = ctx;
+    let empty_rotation_script = CompiledRotationScript::default();
+    let rotation_script = rotation_script.unwrap_or(&empty_rotation_script);
     let mut subs = SubstitutionPlan::default();
     let roster_len = team_snap.players.len().min(15);
     let score_diff = (team_state.score_on_court as i32) - (opp_score as i32);
@@ -559,7 +563,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
 
     // For P2..P5, respect P0 stint lock (`stint_lock_remaining_live_ticks > 0`) & FIBA SubbedInCannotLeave
     let stagger_groups =
-        defense_strategy.map_or(&[][..], |strategy| strategy.stagger_groups.as_slice());
+        defense_gameplan.map_or(&[][..], |strategy| strategy.stagger_groups.as_slice());
     let stagger_safe_to_remove = |r: usize, lineup: &[usize], already_out: &[bool; 30]| -> bool {
         let rank = r.saturating_sub(team_offset) as u8;
         stagger_groups.iter().all(|group| {
@@ -640,12 +644,12 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
 
     // P3: Stamina fatigue or garbage time
     let is_clutch_close = quarter >= 4 && game_clock_ds <= 3000 && score_diff.unsigned_abs() <= 8;
-    let derived_closing_ranks: Option<[u8; 5]> = defense_strategy
+    let derived_closing_ranks: Option<[u8; 5]> = defense_gameplan
         .and_then(|strategy| strategy.closing_lineup_ranks)
         .or_else(|| {
             if !is_clutch_close
                 || roster_len < 5
-                || defense_strategy.is_some_and(|s| !s.possession_platoons.is_empty())
+                || defense_gameplan.is_some_and(|s| !s.possession_platoons.is_empty())
             {
                 return None;
             }
@@ -766,7 +770,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
         } else {
             1u8 << 4
         };
-        if let Some(stint) = team_snap.tactics.rotation_script.stints.iter().find(|s| {
+        if let Some(stint) = rotation_script.stints.iter().find(|s| {
             (s.quarter_mask & q_bit) != 0
                 && game_clock_ds <= s.start_game_clock_ds
                 && game_clock_ds >= s.end_game_clock_ds
@@ -806,7 +810,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
                     subs.push(out_r as u8, target_r as u8, 4); // P4 = tier 4
                 }
             }
-        } else if team_snap.tactics.rotation_script.stints.is_empty()
+        } else if rotation_script.stints.is_empty()
             && !is_garbage
             && quarter == 3
             && u32::from(game_clock_ds) >= u32::from(ruleset.clocks.quarter_sec) * 10
@@ -854,7 +858,7 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     // are about to attack. A P0 stint lock, a stagger partner or a FIBA reentry
     // lock still vetoes the swap, and an unknown upcoming side never platoons.
     if quarter >= 4 && game_clock_ds <= 1200 {
-        if let (Some(strategy), Some(upcoming)) = (defense_strategy, upcoming_offense) {
+        if let (Some(strategy), Some(upcoming)) = (defense_gameplan, upcoming_offense) {
             let want_defender = upcoming != team_side;
             for pair in &strategy.possession_platoons {
                 let off_r = team_offset + usize::from(pair[0]);
@@ -908,8 +912,11 @@ pub fn plan_ai_substitutions(ctx: &SubstitutionPlanContext<'_>) -> SubstitutionP
     // fewest constraints for the bench player that fixes the most. When no
     // bench player helps, the constraint is treated as unsatisfiable and the
     // planner degrades gracefully instead of blocking the substitution.
-    if let Some(strategy) = defense_strategy {
-        let constraints = &strategy.lineup_constraints;
+    if let Some((strategy, constraints)) = defense_gameplan.and_then(|plan| {
+        plan.lineup_constraints
+            .as_ref()
+            .map(|constraints| (plan, constraints))
+    }) {
         let check = check_lineup_constraints(
             &on_court_buf[..on_court_len],
             players,
@@ -1123,7 +1130,8 @@ mod m46_rotation_priority_tests {
             ruleset: &eng.ruleset,
             tunables: &eng.tunables,
             canonical_team_id: eng.canonical_team_ids[0],
-            defense_strategy: None,
+            defense_gameplan: None,
+            rotation_script: None,
             opponent: None,
             upcoming_offense: None,
         });
@@ -1148,7 +1156,8 @@ mod m46_rotation_priority_tests {
             ruleset: &eng.ruleset,
             tunables: &eng.tunables,
             canonical_team_id: eng.canonical_team_ids[0],
-            defense_strategy: None,
+            defense_gameplan: None,
+            rotation_script: None,
             opponent: None,
             upcoming_offense: None,
         });
@@ -1176,7 +1185,8 @@ mod m46_rotation_priority_tests {
             ruleset: &eng.ruleset,
             tunables: &eng.tunables,
             canonical_team_id: eng.canonical_team_ids[0],
-            defense_strategy: None,
+            defense_gameplan: None,
+            rotation_script: None,
             opponent: None,
             upcoming_offense: None,
         });
@@ -1202,7 +1212,8 @@ mod m46_rotation_priority_tests {
             ruleset: &eng.ruleset,
             tunables: &eng.tunables,
             canonical_team_id: eng.canonical_team_ids[0],
-            defense_strategy: None,
+            defense_gameplan: None,
+            rotation_script: None,
             opponent: None,
             upcoming_offense: None,
         });

@@ -488,9 +488,7 @@ impl SimulationEngine {
                         skc,
                         0.1,
                     );
-                } else if !airborne
-                    && (is_gathered_handler || faking || is_grounded_shot_prep)
-                {
+                } else if !airborne && (is_gathered_handler || faking || is_grounded_shot_prep) {
                     Self::brake_player(p, self.tunables.physics.shot_windup_params[4]);
                 }
                 let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
@@ -516,17 +514,9 @@ impl SimulationEngine {
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;
                 profile.lateral_acc *= 1.0 - 0.22 * fatigue;
                 // L1 仅使用球场统一物理边界；半场回线属 L2 规则与 L3 认知，绝不建立隐形中线墙
-                let navigation = physics::NavigationVelocity::for_player(
-                    p,
-                    stop_bounds,
-                    max_acc,
-                    &profile,
-                );
-                let dist = if airborne
-                    || is_gathered_handler
-                    || faking
-                    || is_grounded_shot_prep
-                {
+                let navigation =
+                    physics::NavigationVelocity::for_player(p, stop_bounds, max_acc, &profile);
+                let dist = if airborne || is_gathered_handler || faking || is_grounded_shot_prep {
                     libm::hypot(dx, dy)
                 } else {
                     Self::steer_player_velocity(p, dx, dy, cap_spd, max_acc, &profile, navigation)
@@ -707,14 +697,19 @@ impl SimulationEngine {
 }
 
 impl SimulationEngine {
-
     /// Zero-AI single-tick L1 kinematics + swept CCD step consuming existing `player_harnesses[slot].motor`.
     /// Intended for isolated ground-locomotion physics axiom tests without invoking L3/L4 cognition.
     pub fn step_l1_kinematics_only(&mut self) {
         let off_idx = self
             .state
             .possession_side
-            .map(|s| if s == CommandSide::Home { 0usize } else { 1usize })
+            .map(|s| {
+                if s == CommandSide::Home {
+                    0usize
+                } else {
+                    1usize
+                }
+            })
             .unwrap_or(0);
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);

@@ -1,15 +1,16 @@
 //! L3 共享空间文法与战术选位模块（Shared Floor Topology + Decentralized Optimal Assignment + Tactical Micro-Positioning）。
 //!
 //! 严格遵守 Emergence v2.4 边界、0-alloc 确定性与 180° 主客对称原则：
-//! - **底盘层（Shared Mental Model）**：由 `(CourtGeometry, PlayConcept, attack_dir, handler_xy, handler_is_driving)`
+//! - **底盘层（Shared Mental Model）**：由 `(CourtGeometry, CompiledSpacingTopology, attack_dir, handler_xy, handler_is_driving)`
 //!   动态生成 5 个互斥的半场进攻几何槽位；持球人锚定其所在槽位后，其余 4 名无球人仅基于自身 `WorldBelief`
 //!   与己方 `CoachIntent` 在栈上求解 $4! = 24$ 种排列的最小代价匹配（`< 300ns`、0 堆分配、零读心）。
 //! - **战术决策层（Tactical Positioning Refinement）**：在互斥槽位之上，结合传球走廊净空度（避开防守人传球阴影）、
 //!   弱侧协防拉伸（Shooter Gravity）与突破清道（Drift & Lift / Weak-Side Dunker）做有界微调。
 
 use crate::engine::l3_cognition::harness::WorldBelief;
-use crate::engine::l4_coach::coach_intent::{OffensiveRole, PlayConcept};
+use crate::engine::l4_coach::coach_intent::OffensiveRole;
 use crate::physics::{CourtGeometry, PlayableBounds};
+use crate::tactical_ir::CompiledSpacingTopology;
 
 /// 共享进攻空间不变量阈值（`mod.rs` / `policy.rs` / `off_ball.rs` 单一真相源）
 pub const HANDLER_SPACE_COMPROMISED_M: f64 = 3.15;
@@ -79,11 +80,11 @@ const PERMS_4: [[usize; 4]; 24] = [
     [3, 2, 1, 0],
 ];
 
-/// 动态派生 5 个半场互斥进攻槽位（兼容 NBA/FIBA、100% Home/Away 180° 旋转对称）。
+/// 由编译期空间拓扑派生 5 个半场互斥进攻槽位（兼容 NBA/FIBA，100% Home/Away 180° 旋转对称）。
 #[allow(clippy::too_many_arguments)]
 pub fn compute_floor_topology(
     geom: &CourtGeometry,
-    concept: PlayConcept,
+    spacing: &CompiledSpacingTopology,
     attack_dir: f64,
     rim_xy: (f64, f64),
     nav_bounds: PlayableBounds,
@@ -99,14 +100,6 @@ pub fn compute_floor_topology(
         };
         [x_fc, cy]
     };
-    let arc_pt = |radius: f64, theta_rad: f64| -> [f64; 2] {
-        clamp_fc(
-            rim_xy.0 - attack_dir * radius * libm::cos(theta_rad),
-            radius * libm::sin(theta_rad),
-        )
-    };
-
-    // 严格 180° 旋转对称的强侧符号（当 y == 0 时用 attack_dir 保持 180° 旋转一致）
     let strong_sign = if handler_xy[1] > 0.15 {
         1.0
     } else if handler_xy[1] < -0.15 {
@@ -114,73 +107,72 @@ pub fn compute_floor_topology(
     } else {
         attack_dir
     };
-    let weak_sign = -strong_sign;
-
-    let arc_r = geom.three_arc_radius_m + 0.48;
-    let corner_y = (geom.corner_three_dist_m + 0.22)
-        .min(geom.half_width_m - 0.55)
-        .min(nav_bounds.max_y);
-    let corner_dx = (geom.corner_break_dx() * 0.22).clamp(0.55, 0.95);
-    let elbow_dx = (geom.paint_length_m - geom.rim_offset_m + 0.25).max(3.85);
-    let elbow_y = (geom.paint_width_m * 0.5 + 0.20).min(nav_bounds.max_y - 0.8);
-    let dunk_dx = (geom.restricted_area_radius_m + 0.35).max(1.55);
-    let dunk_y = (geom.paint_width_m * 0.5 + 0.18).min(nav_bounds.max_y - 0.8);
-
-    // 突破时的动态 Drift & Lift 偏移：强侧底角沉底、强侧翼上提、弧顶略向弱侧释放传球角
-    let (top_theta, sw_theta, ww_theta, sc_dx) = if handler_is_driving {
-        (
-            weak_sign * 0.22,
-            strong_sign * 0.68,
-            weak_sign * 0.88,
-            (corner_dx - 0.30).max(0.25),
-        )
-    } else {
-        (0.0, strong_sign * 0.78, weak_sign * 0.78, corner_dx)
-    };
-
-    let top = FloorSlot {
-        xy: arc_pt(arc_r + 0.35, top_theta),
+    let mut out = [FloorSlot {
+        xy: [0.0, 0.0],
         kind: SlotKind::Top,
-    };
-    let strong_wing = FloorSlot {
-        xy: arc_pt(arc_r, sw_theta),
-        kind: SlotKind::StrongWing,
-    };
-    let weak_wing = FloorSlot {
-        xy: arc_pt(arc_r, ww_theta),
-        kind: SlotKind::WeakWing,
-    };
-    let strong_corner = FloorSlot {
-        xy: clamp_fc(rim_xy.0 - attack_dir * sc_dx, strong_sign * corner_y),
-        kind: SlotKind::StrongCorner,
-    };
-    let weak_corner = FloorSlot {
-        xy: clamp_fc(rim_xy.0 - attack_dir * corner_dx, weak_sign * corner_y),
-        kind: SlotKind::WeakCorner,
-    };
-    let strong_elbow = FloorSlot {
-        xy: clamp_fc(rim_xy.0 - attack_dir * elbow_dx, strong_sign * elbow_y),
-        kind: SlotKind::StrongElbow,
-    };
-    let weak_elbow = FloorSlot {
-        xy: clamp_fc(rim_xy.0 - attack_dir * elbow_dx, weak_sign * elbow_y),
-        kind: SlotKind::WeakElbow,
-    };
-    let weak_dunker = FloorSlot {
-        xy: clamp_fc(rim_xy.0 - attack_dir * dunk_dx, weak_sign * dunk_y),
-        kind: SlotKind::WeakDunker,
-    };
-
-    match concept {
-        PlayConcept::FiveOutMotion | PlayConcept::HighPnrSpread => {
-            [top, strong_wing, weak_wing, strong_corner, weak_corner]
-        }
-        PlayConcept::HornsAction => [top, strong_elbow, weak_elbow, strong_corner, weak_corner],
-        PlayConcept::FourOutOneIn | PlayConcept::PostIso => {
-            [top, strong_wing, weak_wing, weak_corner, weak_dunker]
-        }
-        PlayConcept::SplitAction => [top, strong_elbow, weak_wing, strong_corner, weak_corner],
+    }; 5];
+    for (i, anchor) in spacing.anchors.iter().enumerate() {
+        let angle = anchor.angle_rad as f64;
+        let dist = anchor.dist_rim_m as f64;
+        let side = match anchor.side_policy {
+            crate::tactical_ir::SidePolicy::Strong => strong_sign,
+            crate::tactical_ir::SidePolicy::Weak | crate::tactical_ir::SidePolicy::Mirror => {
+                -strong_sign
+            }
+            crate::tactical_ir::SidePolicy::Center => {
+                if angle >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+        };
+        let y = match anchor.side_policy {
+            crate::tactical_ir::SidePolicy::Center => dist * libm::sin(angle),
+            _ => side * dist * libm::sin(libm::fabs(angle)),
+        };
+        let x = rim_xy.0 - attack_dir * dist * libm::cos(angle);
+        let xy = clamp_fc(x, y);
+        let abs_angle = libm::fabs(angle);
+        let strong_side = matches!(anchor.side_policy, crate::tactical_ir::SidePolicy::Strong);
+        let kind = if dist <= 2.35 {
+            SlotKind::WeakDunker
+        } else if abs_angle <= 0.35 && anchor.side_policy == crate::tactical_ir::SidePolicy::Center
+        {
+            SlotKind::Top
+        } else if abs_angle >= 1.9 {
+            if strong_side {
+                SlotKind::StrongCorner
+            } else {
+                SlotKind::WeakCorner
+            }
+        } else if dist <= 5.9 && abs_angle <= 1.35 {
+            if strong_side {
+                SlotKind::StrongElbow
+            } else {
+                SlotKind::WeakElbow
+            }
+        } else if strong_side {
+            SlotKind::StrongWing
+        } else {
+            SlotKind::WeakWing
+        };
+        out[i] = FloorSlot { xy, kind };
     }
+    // Preserve spacing flow gains as a bounded continuous drift when the handler drives.
+    if handler_is_driving {
+        let drift = f64::from(spacing.drift_gain).clamp(0.0, 1.5) * 0.20;
+        for slot in &mut out {
+            match slot.kind {
+                SlotKind::StrongCorner => slot.xy[0] += attack_dir * drift,
+                SlotKind::StrongWing => slot.xy[0] -= attack_dir * drift,
+                _ => {}
+            }
+            slot.xy = clamp_fc(slot.xy[0], slot.xy[1]);
+        }
+    }
+    let _ = geom;
+    out
 }
 
 /// 计算单名球员与某空间槽位的角色战术亲和代价（越小越契合）。
@@ -238,7 +230,7 @@ fn role_slot_affinity_cost(role: OffensiveRole, three_attr: f32, kind: SlotKind)
 pub fn assign_floor_slot_for_off_ball(
     belief: &WorldBelief,
     geom: &CourtGeometry,
-    concept: PlayConcept,
+    spacing: &CompiledSpacingTopology,
     slot_roles: &[OffensiveRole; 5],
     team_three_attrs: &[f32; 5],
     slot: usize,
@@ -254,7 +246,7 @@ pub fn assign_floor_slot_for_off_ball(
 ) -> FloorAssignment {
     let mut all_slots = compute_floor_topology(
         geom,
-        concept,
+        spacing,
         attack_dir,
         rim_xy,
         nav_bounds,
@@ -579,14 +571,100 @@ mod tests {
         CourtGeometry::from_rules(&hoops_spec::RuleSet::fiba_default().court)
     }
 
+    fn anchor(
+        dist_rim_m: f32,
+        angle_rad: f32,
+        side_policy: hoops_spec::SidePolicy,
+    ) -> hoops_spec::CompiledSpacingAnchor {
+        hoops_spec::CompiledSpacingAnchor {
+            dist_rim_m,
+            angle_rad,
+            side_policy,
+            float_radius_m: 0.7,
+            role_id: 0,
+        }
+    }
+
+    fn spacing(
+        topology_id: u16,
+        anchors: [hoops_spec::CompiledSpacingAnchor; 5],
+    ) -> CompiledSpacingTopology {
+        CompiledSpacingTopology {
+            topology_id,
+            anchors,
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        }
+    }
+
+    fn topo_five() -> CompiledSpacingTopology {
+        use hoops_spec::SidePolicy::*;
+        spacing(
+            0,
+            [
+                anchor(7.2, 0.0, Center),
+                anchor(7.0, 0.55, Strong),
+                anchor(7.0, -0.55, Weak),
+                anchor(7.0, 2.45, Strong),
+                anchor(7.0, -2.45, Weak),
+            ],
+        )
+    }
+
+    fn topo_four() -> CompiledSpacingTopology {
+        use hoops_spec::SidePolicy::*;
+        spacing(
+            1,
+            [
+                anchor(1.3, 0.0, Center),
+                anchor(7.0, 2.45, Strong),
+                anchor(7.0, -2.45, Weak),
+                anchor(7.2, 0.6, Strong),
+                anchor(7.2, -0.6, Weak),
+            ],
+        )
+    }
+
+    fn topo_horns() -> CompiledSpacingTopology {
+        use hoops_spec::SidePolicy::*;
+        spacing(
+            2,
+            [
+                anchor(4.6, 0.78, Strong),
+                anchor(4.6, -0.78, Weak),
+                anchor(7.0, 2.45, Strong),
+                anchor(7.0, -2.45, Weak),
+                anchor(7.2, 0.0, Center),
+            ],
+        )
+    }
+
+    fn topo_split() -> CompiledSpacingTopology {
+        use hoops_spec::SidePolicy::*;
+        spacing(
+            3,
+            [
+                anchor(7.2, 0.0, Center),
+                anchor(4.6, 0.78, Strong),
+                anchor(7.0, -0.55, Weak),
+                anchor(7.0, 2.45, Strong),
+                anchor(7.0, -2.45, Weak),
+            ],
+        )
+    }
+
     #[test]
     fn floor_topology_slots_are_mutually_well_separated_nba_and_fiba() {
         for geom in [nba_geom(), fiba_geom()] {
             let bounds = geom.inbounds_nav_bounds_xy(0.85, 0.42);
             let rim = geom.rim_xy(1.0);
-            for concept in PlayConcept::ALL {
+            for (topo_idx, spacing) in [topo_five(), topo_four(), topo_horns(), topo_split()]
+                .iter()
+                .enumerate()
+            {
                 let slots =
-                    compute_floor_topology(&geom, concept, 1.0, rim, bounds, [4.5, 1.5], false);
+                    compute_floor_topology(&geom, spacing, 1.0, rim, bounds, [4.5, 1.5], false);
                 for i in 0..5 {
                     for j in (i + 1)..5 {
                         let d = libm::hypot(
@@ -595,7 +673,7 @@ mod tests {
                         );
                         assert!(
                             d >= 3.4,
-                            "Slots {i} and {j} too close ({d:.2}m) for {concept:?}"
+                            "Slots {i} and {j} too close ({d:.2}m) for topology {topo_idx}"
                         );
                     }
                 }
@@ -635,7 +713,7 @@ mod tests {
             let res = assign_floor_slot_for_off_ball(
                 &b_home,
                 &geom,
-                PlayConcept::FourOutOneIn,
+                &topo_four(),
                 &roles,
                 &threes,
                 s,
@@ -671,7 +749,7 @@ mod tests {
             let res = assign_floor_slot_for_off_ball(
                 &b_away,
                 &geom,
-                PlayConcept::FourOutOneIn,
+                &topo_four(),
                 &roles,
                 &threes,
                 5 + s,
@@ -725,7 +803,7 @@ mod tests {
             let res = assign_floor_slot_for_off_ball(
                 &b_loose,
                 &geom,
-                PlayConcept::FiveOutMotion,
+                &topo_five(),
                 &roles,
                 &threes,
                 s,
@@ -758,7 +836,7 @@ mod tests {
             let res = assign_floor_slot_for_off_ball(
                 &b_short,
                 &geom,
-                PlayConcept::FourOutOneIn,
+                &topo_four(),
                 &roles,
                 &threes,
                 s,
@@ -819,17 +897,15 @@ mod tests {
                 b_away.actors[5 + i].action_cue = crate::enums::PlayerActionState::SetScreen as u8;
             }
         }
-        for concept in [
-            PlayConcept::HighPnrSpread,
-            PlayConcept::FourOutOneIn,
-            PlayConcept::FiveOutMotion,
-            PlayConcept::PostIso,
-        ] {
+        for (topo_idx, spacing) in [topo_five(), topo_four(), topo_horns(), topo_split()]
+            .iter()
+            .enumerate()
+        {
             for pos_idx in 1..5 {
                 let a_h = assign_floor_slot_for_off_ball(
                     &b_home,
                     &geom,
-                    concept,
+                    spacing,
                     &roles,
                     &threes,
                     pos_idx,
@@ -846,7 +922,7 @@ mod tests {
                 let a_a = assign_floor_slot_for_off_ball(
                     &b_away,
                     &geom,
-                    concept,
+                    spacing,
                     &roles,
                     &threes,
                     5 + pos_idx,
@@ -865,14 +941,14 @@ mod tests {
                 assert_eq!(sh.kind, sa.kind);
                 assert!(
                     (sh.xy[0] + sa.xy[0]).abs() < 1e-6 && (sh.xy[1] + sa.xy[1]).abs() < 1e-6,
-                    "Shake & Lift assignment must be 180-deg symmetric for {concept:?} pos={pos_idx}: h={:?} a={:?}",
+                    "Shake & Lift assignment must be 180-deg symmetric for topology {topo_idx} pos={pos_idx}: h={:?} a={:?}",
                     sh.xy,
                     sa.xy
                 );
                 if matches!(sh.kind, SlotKind::WeakCorner | SlotKind::WeakWing) {
                     assert!(
                         geom.is_three_pointer(sh.xy[0], sh.xy[1], 1.0),
-                        "Shake & Lift {:?} must stay strictly outside 3PT line for {concept:?}: xy={:?}",
+                        "Shake & Lift {:?} must stay strictly outside 3PT line for topology {topo_idx}: xy={:?}",
                         sh.kind,
                         sh.xy
                     );
