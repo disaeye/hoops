@@ -451,6 +451,47 @@ pub fn actor_body_half_extents(
     }
 }
 
+/// Directional support radius of an oriented torso ellipse `(front_half_m, side_half_m)`
+/// aligned to `(facing_x, facing_y)` along unit normal `(nx, ny)`.
+/// Single source of truth shared by LiveBall CCD, DeadBall kinematics, and invariant checks.
+#[inline]
+pub fn oriented_ellipse_radius_along(
+    facing_x: f64,
+    facing_y: f64,
+    front_half_m: f64,
+    side_half_m: f64,
+    fallback_radius: f64,
+    nx: f64,
+    ny: f64,
+) -> f64 {
+    let f_half = if front_half_m > 0.0 {
+        front_half_m
+    } else {
+        fallback_radius
+    };
+    let s_half = if side_half_m > 0.0 {
+        side_half_m
+    } else {
+        fallback_radius
+    };
+    if (f_half - s_half).abs() <= 1.0e-9 {
+        return f_half;
+    }
+    let flen2 = facing_x * facing_x + facing_y * facing_y;
+    if flen2 <= 1.0e-12 {
+        return fallback_radius;
+    }
+    let (fx, fy) = if (flen2 - 1.0).abs() > 1.0e-6 {
+        let inv_fl = 1.0 / libm::sqrt(flen2);
+        (facing_x * inv_fl, facing_y * inv_fl)
+    } else {
+        (facing_x, facing_y)
+    };
+    let dot_f = fx * nx + fy * ny;
+    let dot_s = -fy * nx + fx * ny;
+    libm::hypot(f_half * dot_f, s_half * dot_s)
+}
+
 impl CcdActor {
     /// Safe fixed-array placeholder; callers must pass only the initialized prefix to CCD.
     #[inline]
@@ -476,32 +517,15 @@ impl CcdActor {
     /// Strictly invariant under 180° rotation `(nx, ny) -> (-nx, -ny)` and `(fx, fy) -> (-fx, -fy)`.
     #[inline]
     pub fn effective_radius_along(&self, nx: f64, ny: f64) -> f64 {
-        let f_half = if self.front_half_m > 0.0 {
-            self.front_half_m
-        } else {
-            self.radius
-        };
-        let s_half = if self.side_half_m > 0.0 {
-            self.side_half_m
-        } else {
-            self.radius
-        };
-        if (f_half - s_half).abs() <= 1.0e-9 {
-            return f_half;
-        }
-        let flen2 = self.facing_x * self.facing_x + self.facing_y * self.facing_y;
-        if flen2 <= 1.0e-12 {
-            return self.radius;
-        }
-        let (fx, fy) = if (flen2 - 1.0).abs() > 1.0e-6 {
-            let inv_fl = 1.0 / libm::sqrt(flen2);
-            (self.facing_x * inv_fl, self.facing_y * inv_fl)
-        } else {
-            (self.facing_x, self.facing_y)
-        };
-        let dot_f = fx * nx + fy * ny;
-        let dot_s = -fy * nx + fx * ny;
-        libm::hypot(f_half * dot_f, s_half * dot_s)
+        oriented_ellipse_radius_along(
+            self.facing_x,
+            self.facing_y,
+            self.front_half_m,
+            self.side_half_m,
+            self.radius,
+            nx,
+            ny,
+        )
     }
 
     /// Maximum bounding half-extent (used by broad-phase and radial fallback).
