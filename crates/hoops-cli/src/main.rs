@@ -656,7 +656,7 @@ fn main() {
                     };
                     println!(
                         "tick={:04} poss={:03} Q{} sc={:?} {} (r={}, side={})
-  [1 Perception ] pos=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m pre_catch_scan={} dt={}ms rel_def={}cm clear={} def_over={} pnr={} ang={:.2} roll={}cm help_pull={} adv_open={}cm extra_win={} team_prof={} clutch_hier={}
+  [1 Perception ] pos=({:.2},{:.2}) ball=({:.2},{:.2}) spd={:.2}m/s yaw={:.2} rim={:.2}m def1={:.2}m(r={}) def2={:.2}m pre_catch_scan={} dt={}ms rel_def={}cm clear={} def_over={} pnr={} ang={:.2} roll={}cm help_pull={} adv_open={}cm extra_win={} team_prof={} clutch_hier={}
   [2 Opportunity] mode={} legal={} top=[{}]
   [3 Decision   ] window={} src={} chosen={:?} feet={} cadence={} next={}
   [4 Intent     ] play={}:p{}({}) state={} timer={} hold={} follow={} iso={} fake={} reason={} interrupt={:?}
@@ -668,6 +668,8 @@ fn main() {
                         rec.player_name,
                         rec.player_roster_idx,
                         rec.team_side,
+                        rec.perception.player_pos_m[0],
+                        rec.perception.player_pos_m[1],
                         rec.perception.ball_pos_m[0],
                         rec.perception.ball_pos_m[1],
                         rec.perception.handler_speed_m_s,
