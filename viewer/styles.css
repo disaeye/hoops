@@ -928,6 +928,8 @@ table.box-table th:first-child, table.box-table td:first-child {
   body.inspector-collapsed .layout {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto;
+    align-items: start;
+    align-content: start;
     gap: 8px;
     padding: 8px max(8px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   }
@@ -944,6 +946,9 @@ table.box-table th:first-child, table.box-table td:first-child {
     order: 4;
     display: flex;
     flex-wrap: nowrap;
+    align-items: center;
+    align-self: start;
+    justify-content: flex-start;
     overflow-x: auto;
     overflow-y: hidden;
     -webkit-overflow-scrolling: touch;
@@ -953,6 +958,8 @@ table.box-table th:first-child, table.box-table td:first-child {
     width: 100%;
     max-width: 100%;
     min-width: 0;
+    height: auto;
+    min-height: 0;
     padding: 2px 0;
   }
   .mobile-nav::-webkit-scrollbar { display: none; }
@@ -969,15 +976,19 @@ table.box-table th:first-child, table.box-table td:first-child {
 
   .mnav-btn {
     flex: 0 0 auto;
+    width: auto;
+    height: auto;
+    align-self: center;
     white-space: nowrap;
     scroll-snap-align: start;
     background: var(--card);
     border: 1px solid var(--border);
     color: var(--muted);
-    min-height: 38px;
-    padding: 6px 12px;
+    min-height: 34px;
+    padding: 6px 14px;
     border-radius: 999px;
-    font-size: 12px;
+    font-size: 12.5px;
+    line-height: 1.2;
   }
   .mnav-btn.active {
     background: #1d4ed8;
