@@ -16,22 +16,23 @@ function runMatches(args, { failNative = '', failWasm = '' } = {}) {
   try {
     mkdirSync(release);
     mkdirSync(out, { recursive: true });
-    for (const kind of ['spec.bin', 'native.htr']) {
+    for (const kind of ['spec.bin', 'native.htr', 'commands.json']) {
       writeFileSync(path.join(out, `nba.${kind}`), 'stale');
     }
     writeFileSync(path.join(release, 'hoops-cli'), `#!/usr/bin/env bash
 set -eu
-[[ $# == 12 && $1 == trace-hashes && $2 == --rule && $4 == --seed && $6 == --ticks && $7 == 200000 && $8 == --require-finished && $9 == --out-spec && \${11} == --out-htr ]]
+[[ $# == 14 && $1 == trace-hashes && $2 == --rule && $4 == --seed && $6 == --ticks && $7 == 200000 && $8 == --require-finished && $9 == --out-spec && \${11} == --out-htr && \${13} == --out-commands ]]
 case "$3:$5" in nba:42|fiba:7) ;; *) exit 61 ;; esac
 if [[ $3 == "$FAIL_NATIVE" ]]; then echo "native error: $3" >&2; exit 42; fi
 printf 'spec:%s' "$3" > "\${10}"
 printf 'htr:%s' "$3" > "\${12}"
+printf 'commands:%s' "$3" > "\${14}"
 `, { mode: 0o755 });
     writeFileSync(path.join(release, 'node'), `#!/usr/bin/env bash
 set -eu
-[[ $# == 6 && $1 == scripts/verify_wasm.mjs && $4 == --require-finished && $5 == --wasm && $6 == "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/hoops_core.wasm" ]]
+[[ $# == 8 && $7 == --commands && $1 == scripts/verify_wasm.mjs && $4 == --require-finished && $5 == --wasm && $6 == "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/hoops_core.wasm" ]]
 rule=\${2##*/}; rule=\${rule%.spec.bin}
-[[ $(<"$2") == "spec:$rule" && $(<"$3") == "htr:$rule" ]]
+[[ $(<"$2") == "spec:$rule" && $(<"$3") == "htr:$rule" && $(<"$8") == "commands:$rule" ]]
 if [[ $rule == "$FAIL_WASM" ]]; then echo "WASM error: $rule" >&2; exit 43; fi
 echo "verified: $rule"
 `, { mode: 0o755 });
@@ -46,7 +47,7 @@ echo "verified: $rule"
         return null;
       }
     };
-    return { ...result, nba: file('nba.log'), fiba: file('fiba.log'), nbaSpec: file('nba.spec.bin'), nbaHtr: file('nba.native.htr') };
+    return { ...result, nba: file('nba.log'), fiba: file('fiba.log'), nbaSpec: file('nba.spec.bin'), nbaHtr: file('nba.native.htr'), nbaJournal: file('nba.commands.json') };
   } finally {
     rmSync(target, { recursive: true, force: true });
   }
@@ -68,6 +69,7 @@ test('native failure clears stale files, skips that verifier and still waits for
   assert.doesNotMatch(r.nba, /Verify full match/);
   assert.equal(r.nbaSpec, null);
   assert.equal(r.nbaHtr, null);
+  assert.equal(r.nbaJournal, null);
   assert.match(r.fiba, /verified: fiba/);
 });
 

@@ -73,7 +73,9 @@ async fn dev_reload_is_validated_and_only_changes_future_matches() {
         "rules",
         "tunables",
         "badges",
-        "playbooks",
+        "actions",
+        "spacings",
+        "offense_reads",
         "defenses",
         "teams",
     ] {
@@ -2193,7 +2195,7 @@ async fn test_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure(
         "branch_tick": 1000,
         "seed_variants": 1,
         "override_commands": [
-            { "apply_at_tick": 1100, "cmd": "set_offensive_play", "play_id": "horns_flare", "force_immediate": true }
+            { "apply_at_tick": 1100, "cmd": "set_offensive_play", "play_id": "zoom_dho", "force_immediate": true }
         ],
     });
     let (st, raw) = http_req(

@@ -106,10 +106,10 @@ impl Hps1Header {
         let (play_dict, def_dict) = match visibility {
             StreamVisibility::PublicOnly => (Vec::new(), Vec::new()),
             StreamVisibility::AuthoritativeFull => (
-                spec.playbooks
+                spec.tactical_catalog
                     .iter()
-                    .enumerate()
-                    .map(|(i, p)| (i as u16, p.play_id.as_str().to_owned()))
+                    .flat_map(|catalog| &catalog.actions)
+                    .map(|action| (action.action_id, action.name.as_str().to_owned()))
                     .collect(),
                 spec.defenses
                     .iter()

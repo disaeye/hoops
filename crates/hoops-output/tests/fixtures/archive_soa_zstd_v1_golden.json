@@ -1106,9 +1106,9 @@
           "roster_idx": 1,
           "visible_action": 1,
           "vx_dm_s": 3,
-          "vy_dm_s": 3,
+          "vy_dm_s": 5,
           "x_mm": -2176,
-          "y_mm": 278
+          "y_mm": 287
         },
         {
           "facing_bin": 9,
@@ -1116,9 +1116,9 @@
           "roster_idx": 2,
           "visible_action": 1,
           "vx_dm_s": 3,
-          "vy_dm_s": 3,
+          "vy_dm_s": 1,
           "x_mm": -2176,
-          "y_mm": -254
+          "y_mm": -261
         },
         {
           "facing_bin": 6,

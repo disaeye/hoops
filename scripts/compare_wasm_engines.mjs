@@ -1,4 +1,4 @@
-// 逐拍比较两份 hoops_core.wasm（重构前/后）在同一 MatchInitSpecV1 下的公开帧、调试帧与事件字节流。
+// 逐拍比较两份 hoops_core.wasm（重构前/后）在同一当前版本对局初始化规格下的公开帧、调试帧与事件字节流。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

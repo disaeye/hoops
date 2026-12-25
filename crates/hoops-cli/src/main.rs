@@ -72,6 +72,9 @@ enum Commands {
         out_htr: PathBuf,
         #[arg(long)]
         out_spec: Option<PathBuf>,
+        /// Export the accepted commands for WASM replay (one canonical command per JSON entry).
+        #[arg(long)]
+        out_commands: Option<PathBuf>,
         /// Also write an `EngineCheckpointSnapshotV2` after construction and whenever
         /// the engine's `sim_tick` reaches a multiple of N, i.e. the state right before
         /// that tick runs (plus an `anchors.json` manifest), for sharded WASM verification.
@@ -334,6 +337,7 @@ fn main() {
             require_finished,
             out_htr,
             out_spec,
+            out_commands,
             out_checkpoints,
             checkpoint_every,
         } => {
@@ -406,6 +410,17 @@ fn main() {
                 fs::write(&sp, &spec_bytes).expect("write spec");
             }
             let cmds_bytes = cmds.to_canonical_le_bytes();
+            if let Some(path) = out_commands {
+                let entries = cmds
+                    .iter()
+                    .map(|cmd| hex::encode(cmd.to_canonical_le_bytes()))
+                    .collect::<Vec<_>>();
+                fs::write(
+                    path,
+                    serde_json::to_vec(&entries).expect("encode command journal"),
+                )
+                .expect("write command journal");
+            }
             let htr = HashTraceV1 {
                 format_version: HTR1_VERSION,
                 start_tick: 0,

@@ -126,7 +126,7 @@ fn load_config_snapshot(
 
 /// Approximate in-memory footprint of the loaded configuration bundle, measured as
 /// the canonical byte length of every compiled component (rulesets, tunables, badges,
-/// playbooks, playbook graphs, defense strategies/gameplans, team snapshots). It
+/// tactical catalog, defense gameplans and team snapshots). It
 /// backs the `config_cache_used_bytes` metric and the config-cache quota reservation.
 fn estimate_config_bundle_bytes(bundle: &ConfigBundle) -> usize {
     let mut total = 0usize;
@@ -137,15 +137,7 @@ fn estimate_config_bundle_bytes(bundle: &ConfigBundle) -> usize {
     for badge in &bundle.badges {
         add(badge.to_canonical_le_bytes());
     }
-    for playbook in &bundle.playbooks {
-        add(playbook.to_canonical_le_bytes());
-    }
-    for graph in &bundle.playbook_graphs {
-        add(graph.to_canonical_le_bytes());
-    }
-    for strategy in bundle.team_defense_strategies.values() {
-        add(strategy.to_canonical_le_bytes());
-    }
+    add(bundle.tactical_catalog().to_canonical_le_bytes());
     for defense in &bundle.defenses {
         add(defense.to_canonical_le_bytes());
     }
@@ -447,19 +439,19 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
             serde_json::json!({
                 "team_id": t.team_id,
                 "pace": t.tactics.pace,
-                "defensive_gameplan_id": t.tactics.defensive_gameplan_id.as_str(),
+                "defensive_gameplan_id": bundle.defense_gameplan_id_for_team(t.team_id.as_str()).unwrap_or(""),
                 "players": players,
             })
         })
         .collect();
 
-    let playbooks: Vec<_> = bundle
-        .playbooks
+    let actions: Vec<_> = bundle
+        .tactical_catalog()
+        .actions
         .iter()
         .map(|p| {
             serde_json::json!({
-                "play_id": p.play_id.as_str(),
-                "phases": p.phases.len(),
+                "action_id": p.name.as_str(),
                 "min_shot_clock_ds": p.min_shot_clock_ds,
             })
         })
@@ -480,7 +472,7 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
     Json(serde_json::json!({
         "rules": rules,
         "teams": teams,
-        "playbooks": playbooks,
+        "actions": actions,
         "defenses": defenses,
         "badges": bundle.badges.iter().map(|b| &b.badge_id).collect::<Vec<_>>(),
     }))

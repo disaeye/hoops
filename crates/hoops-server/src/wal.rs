@@ -31,28 +31,12 @@ pub struct WalCompactionStats {
     pub pruned_checkpoint_files: u64,
 }
 
-/// File name for the revision 2 match init spec.
-pub const INIT_SPEC_FILENAME_V2: &str = "init_spec_v2.bin";
-/// File name for the revision 1 match init spec, kept for archives written before V2.
-pub const INIT_SPEC_FILENAME_V1: &str = "init_spec_v1.bin";
+/// Persisted initialization payload for the current tactical schema.
+const INIT_SPEC_FILENAME: &str = "init_spec_v3.bin";
 
-/// Read the persisted match init spec, accepting either revision's file name.
-///
-/// Revision 2 is preferred; a revision 1 file from an archive written before V2
-/// is still accepted so a takeover can resume an older live session.
-fn read_init_spec_bytes(sim_dir: &std::path::Path) -> Result<Vec<u8>, WalError> {
-    let v2 = sim_dir.join(INIT_SPEC_FILENAME_V2);
-    if v2.exists() {
-        return fs::read(&v2).map_err(|e| WalError::Io(e.to_string()));
-    }
-    let v1 = sim_dir.join(INIT_SPEC_FILENAME_V1);
-    if v1.exists() {
-        return fs::read(&v1).map_err(|e| WalError::Io(e.to_string()));
-    }
-    Err(WalError::Io(format!(
-        "no init spec found in {}",
-        sim_dir.display()
-    )))
+fn read_init_spec_bytes(sim_dir: &Path) -> Result<Vec<u8>, WalError> {
+    let path = sim_dir.join(INIT_SPEC_FILENAME);
+    fs::read(&path).map_err(|error| WalError::Io(format!("{}: {error}", path.display())))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -919,8 +903,8 @@ impl SharedDurableWalStore {
 
         let spec_bytes = init_spec.to_canonical_le_bytes();
         let spec_sha = sha256_bytes(&spec_bytes);
-        let mut spec_file = File::create(sdir.join(INIT_SPEC_FILENAME_V2))
-            .map_err(|e| WalError::Io(e.to_string()))?;
+        let mut spec_file =
+            File::create(sdir.join(INIT_SPEC_FILENAME)).map_err(|e| WalError::Io(e.to_string()))?;
         spec_file
             .write_all(&spec_bytes)
             .and_then(|_| spec_file.sync_all())
@@ -1161,7 +1145,7 @@ impl SharedDurableWalStore {
         if sha256_bytes(&spec_bytes) != slot.init_spec_sha256 {
             return Err(WalError::Corrupted("init_spec sha256 mismatch".to_owned()));
         }
-        let init_spec = MatchInitSpecV2::decode_compat(&spec_bytes)
+        let init_spec = MatchInitSpecV2::from_canonical_le_bytes(&spec_bytes)
             .map_err(|e| WalError::Corrupted(format!("{e:?}")))?;
 
         let cfg_bytes = fs::read(sdir.join("live_session_config_v1.json"))
@@ -1706,20 +1690,16 @@ mod tests {
         dir
     }
 
-    /// A takeover prefers the revision 2 spec file, still accepts the
-    /// revision 1 file name of an archive written before V2, and fails
-    /// loudly when neither exists.
     #[test]
-    fn read_init_spec_bytes_prefers_v2_then_accepts_v1_archive_name() {
-        let dir = temp_sim_dir("v1only");
-        std::fs::write(dir.join(INIT_SPEC_FILENAME_V1), b"legacy").unwrap();
-        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"legacy".to_vec());
-        std::fs::write(dir.join(INIT_SPEC_FILENAME_V2), b"current").unwrap();
-        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"current".to_vec());
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        let dir = temp_sim_dir("none");
+    fn read_init_spec_bytes_requires_current_schema_filename() {
+        let dir = temp_sim_dir("old_init_specs");
         assert!(matches!(read_init_spec_bytes(&dir), Err(WalError::Io(_))));
+        for old_file in ["init_spec_v1.bin", "init_spec_v2.bin"] {
+            std::fs::write(dir.join(old_file), b"legacy").unwrap();
+            assert!(matches!(read_init_spec_bytes(&dir), Err(WalError::Io(_))));
+        }
+        std::fs::write(dir.join(INIT_SPEC_FILENAME), b"current").unwrap();
+        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"current");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -27,7 +27,7 @@
     {
       "roster_idx": 1,
       "x_mm": -2143,
-      "y_mm": 320,
+      "y_mm": 322,
       "vx_dm_s": 3,
       "vy_dm_s": 4,
       "facing_bin": 251,
@@ -37,7 +37,7 @@
     {
       "roster_idx": 2,
       "x_mm": -2143,
-      "y_mm": -220,
+      "y_mm": -221,
       "vx_dm_s": 3,
       "vy_dm_s": 4,
       "facing_bin": 5,

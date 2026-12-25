@@ -18,13 +18,9 @@ const TEAM_NAMES_ZH = {
   boston_five_out: '波士顿五外', bay_motion_split: '湾区传切',
   mile_high_hub: '丹佛高位', twin_towers_grit: '铁血双塔',
 };
-const PLAYBOOK_NAMES_ZH = {
-  spread_pnr: '拉开空间挡掩护', horns_flare: '牛角外弹掩护', split_action: '弱侧无球传切',
-  high_post_hub: '高位策应', five_out_delay: '五外手递手', spain_pnr: '西班牙挡掩护',
-  post_iso: '低位单打', ato_quick_three: '暂停后三分', freelance: '自由流动进攻',
-};
+const ACTION_NAMES_ZH = { zoom_dho: 'Zoom 手递手' };
 const DEFENSE_NAMES_ZH = {
-  drop_base: '沉退保护篮筐', switch_all: '全员换防', blitz_heavy: '强侧夹击', zone_2_3: '2-3 联防',
+  drop_base: '沉退保护篮筐', mile_high_drop: '丹佛沉退', switch_all: '全员换防', blitz_heavy: '强侧夹击', zone_2_3: '2-3 联防',
 };
 const MODE_NAMES_ZH = { live: '实时直播', batch_full_trace: '完整录像', batch_fast: '极速统计' };
 const LIFECYCLE_ZH = { running: '进行中', finished: '已完成', aborted: '已中止' };
@@ -167,7 +163,7 @@ async function loadCatalog() {
   populate($('cfg-home'), teams, TEAM_NAMES_ZH);
   populate($('cfg-away'), teams, TEAM_NAMES_ZH);
   if (teams.length > 1) $('cfg-away').selectedIndex = 1;
-  populate($('coach-play'), cat.playbooks.map((play) => [play.play_id, play.play_id]), PLAYBOOK_NAMES_ZH);
+  populate($('coach-play'), cat.actions.map((action) => [action.action_id, action.action_id]), ACTION_NAMES_ZH);
   populate($('coach-def'), cat.defenses.map((defense) => [defense.gameplan_id, defense.gameplan_id]), DEFENSE_NAMES_ZH);
   updateLaunchFields();
 }

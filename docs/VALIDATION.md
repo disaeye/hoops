@@ -2,6 +2,8 @@
 
 本手册将 [AGENTS.md](../AGENTS.md) 中的 **G0–G4 门禁** 映射到本仓库的可执行命令、数据集切分与 Phase 0–6 纵向切片路线图。所有 Cargo 命令默认附加 `CARGO_INCREMENTAL=0`。
 
+初始化规格 schema 3 已内联合并防守计划；旧规格及携带它的 replay/WAL 须重新生成。
+
 ## 1. G0–G4 门禁命令映射
 
 | 门禁 | 作用 | 核心命令 |
