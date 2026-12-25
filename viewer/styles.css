@@ -1103,7 +1103,7 @@ table.box-table th:first-child, table.box-table td:first-child {
   .card select { min-height: 44px; font-size: 16px; }
   .scrubber-actions select { min-height: 36px; font-size: 13px; padding: 4px 6px; }
 
-  button, .btn-link { min-height: 40px; }
+  button, .btn-link { min-height: 34px; }
   .scrubber-actions button,
   .scrubber-actions .btn-link { min-height: 34px; padding: 4px 9px; font-size: 11.5px; }
   .chip-btn, .btn-compact { min-height: 32px; padding: 4px 9px; font-size: 11px; }
@@ -1114,7 +1114,7 @@ table.box-table th:first-child, table.box-table td:first-child {
   .box-table-scroll { max-height: min(52vh, 380px); }
   .decisions-list { max-height: min(52vh, 380px); }
 
-  .coach-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .coach-btns { display: flex; flex-wrap: wrap; gap: 6px; }
   .ctrl-row:not(.sub-row):has(select) { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .ctrl-row select { width: 100%; }
 }
@@ -2128,18 +2128,21 @@ body.focus-mode .layout {
 
 /* ---- Mobile & Tablet Adaptation (<=1024px, <=640px, landscape) ---- */
 @media (max-width: 1024px) {
-  /* Use the single horizontal mobile-nav pill bar instead of duplicating drawer-tabs */
+  html, body {
+    overflow-x: hidden;
+  }
+
+  /* Single scrollable mobile pill bar; hide duplicated desktop drawer-tabs */
   .drawer-tabs {
     display: none !important;
   }
 
-  /* Keep drawer-pane unboxed inside display:contents .left-col so mobile-card ordering works */
+  /* Unbox drawer-pane inside display:contents .left-col so grid ordering stays clean */
   .drawer-pane,
   .drawer-pane.active {
     display: contents !important;
   }
 
-  /* Match cards inside .drawer-pane (previously only direct children of .left-col) */
   .left-col .card[data-mobile-card],
   .left-col .tactics-config-panel {
     order: 5;
@@ -2170,75 +2173,125 @@ body.focus-mode .layout {
 }
 
 @media (max-width: 640px) {
-  /* Compact 5v5 on-court HUD: two clean horizontally scrollable rows on phones */
+  /* Prevent horizontal overflow and keep all buttons compact & natural-sized */
+  .topbar {
+    width: 100%;
+    max-width: 100vw;
+  }
+  .server-pill {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .server-pill select {
+    min-height: 30px;
+    padding: 3px 6px;
+    font-size: 11.5px;
+    max-width: 118px;
+  }
+
+  /* Keep court topbar engine pill & pause button compact (never stretched full width) */
+  .court-topbar {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .sim-engine-bar {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .sim-engine-actions button {
+    width: auto;
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 10px;
+  }
+
+  /* Compact 5v5 on-court HUD: two clean horizontally scrollable strips */
   .on-court-hud {
     flex-direction: column;
     align-items: stretch;
-    gap: 5px;
-    padding: 6px 8px;
+    gap: 4px;
+    padding: 5px 6px;
   }
   .hud-team-strip {
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
-    padding-bottom: 1px;
+    gap: 4px;
   }
   .hud-team-strip::-webkit-scrollbar { display: none; }
   .hud-player-chip {
-    min-height: 30px;
-    padding: 4px 8px;
-    flex-shrink: 0;
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 28px;
+    padding: 3px 8px;
+    font-size: 11px;
   }
 
-  /* Clean two-row playback controls with zero horizontal overflow */
-  .playback-left {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+  /* Natural-width flex transport controls — NO giant stretched full-width bars */
+  .scrubber-actions {
+    flex-direction: column;
+    align-items: stretch;
     gap: 6px;
-    align-items: center;
   }
-  .playback-left #btn-play-pause {
-    grid-column: 1;
-    width: 100%;
-  }
-  .playback-left .step-pills {
-    grid-column: 2;
-    justify-content: center;
-  }
-  .playback-left #btn-live-tail {
-    grid-column: 1 / -1;
-    width: 100%;
-  }
-  .playback-left .speed-pills {
-    grid-column: 1 / -1;
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 4px;
-    width: 100%;
-  }
-  .playback-left .speed-chip {
-    width: 100%;
-    text-align: center;
-    padding: 6px 4px;
-  }
-
+  .playback-left,
   .playback-right {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 5px;
     width: 100%;
   }
-  .playback-right > .chip-btn,
-  .playback-right .view-popover > summary {
-    width: 100%;
-    text-align: center;
-    justify-content: center;
+  .playback-left #btn-play-pause {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 32px;
+    padding: 4px 12px;
+  }
+  .playback-left .step-pills {
+    flex: 0 0 auto;
     display: inline-flex;
     align-items: center;
-    padding: 6px 6px;
+    gap: 2px;
+  }
+  .playback-left .icon-chip {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 4px 6px;
+  }
+  .playback-left #btn-live-tail {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 32px;
+    padding: 4px 10px;
+  }
+  .playback-left .speed-pills {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    width: auto;
+  }
+  .playback-left .speed-chip {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 28px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .playback-right > .chip-btn,
+  .playback-right .view-popover > summary {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    white-space: nowrap;
   }
 
-  /* Keep View & Export popover strictly within the phone viewport */
+  /* View & Export popover anchored cleanly inside mobile viewport */
   .view-popover {
     position: static;
   }
@@ -2249,36 +2302,87 @@ body.focus-mode .layout {
     bottom: max(12px, env(safe-area-inset-bottom));
     min-width: 0;
     width: auto;
-    max-height: 70dvh;
+    max-height: 68dvh;
     overflow-y: auto;
     z-index: 80;
   }
+  .view-popover-menu .view-chip {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 30px;
+    padding: 4px 10px;
+  }
 
-  /* Substitution row stacks cleanly into 2 lines on narrow phones */
-  .sub-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  /* Forms & coach rows: natural button widths, inputs keep clean height without iOS zoom */
+  .card input:not([type="range"]):not([type="checkbox"]),
+  .card select {
+    min-height: 38px;
+    font-size: 15px;
+  }
+  .ctrl-row {
     gap: 6px;
+  }
+  .ctrl-row > button {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 36px;
+    padding: 4px 12px;
+    white-space: nowrap;
+  }
+  .coach-btns > button {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 34px;
+    padding: 5px 12px;
+    white-space: nowrap;
+  }
+  .sub-row {
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    gap: 5px;
+  }
+  .sub-row select {
+    flex: 1 1 110px;
+    min-width: 0;
+    width: auto;
   }
   .sub-row #btn-sub {
-    grid-column: 1 / -1;
-    width: 100%;
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 34px;
+    padding: 4px 12px;
   }
 
-  /* Tactical action chips have comfortable touch targets */
+  /* Pre-match tactical configurator chips: compact pills, never stretched */
+  .tac-side-btn {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 28px;
+    padding: 4px 10px;
+  }
   .tac-action-chip {
-    min-height: 36px;
-    padding: 6px 10px;
-    font-size: 12px;
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 30px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .btn-xs {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 26px !important;
+    padding: 2px 8px !important;
+    font-size: 11px;
   }
 
-  /* Hide desktop keyboard-only shortcuts hint inside popover on touch devices */
+  /* Hide desktop keyboard-only shortcut legend inside popover on touch devices */
   .popover-shortcuts {
     display: none;
   }
 
-  /* Focus mode still works cleanly on mobile (hides nav & inspector, maximizes court) */
+  /* Focus watch mode hides mobile nav & drawer cleanly */
   body.focus-mode .mobile-nav {
     display: none !important;
   }

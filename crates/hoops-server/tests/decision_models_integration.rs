@@ -101,6 +101,7 @@ async fn systemone_model_crud_test_and_live_decision_binding() {
         jwt_secret: "test-secret-key".to_owned(),
         allow_demo_auth: true,
         dev_reload: false,
+        ..Default::default()
     };
     let state = build_state(cfg).await.unwrap();
     let app = build_router(state);

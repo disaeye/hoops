@@ -60,6 +60,7 @@ fn test_config(name: &str) -> (ServerConfig, TempTestDir) {
         jwt_secret: "test-secret-key".to_owned(),
         allow_demo_auth: false,
         dev_reload: false,
+        ..Default::default()
     };
     (cfg, tmp)
 }

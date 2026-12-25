@@ -49,6 +49,7 @@ async fn diagnose_endpoint_returns_five_stage_json_validates_bounds_and_enforces
         jwt_secret: "diagnose-test-secret".to_owned(),
         allow_demo_auth: true,
         dev_reload: false,
+        ..Default::default()
     };
     let state = build_state(cfg).await.unwrap();
     let app = build_router(state);

@@ -226,7 +226,7 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
     let archive_store = Arc::new(ArchiveStore::new(cfg.data_dir.join("archives"))?);
     let model_store = Arc::new(crate::llm::ModelStore::open(&cfg.data_dir));
 
-    Ok(AppState {
+    let state = AppState {
         dev_reload_path: cfg.dev_reload.then(|| cfg.configs_dir.clone()),
         config: cfg,
         bundle,
@@ -241,7 +241,51 @@ pub async fn build_state(cfg: ServerConfig) -> Result<AppState, Box<dyn std::err
         batch_results_seq: Arc::new(AtomicU64::new(1)),
         model_store,
         http_client: reqwest::Client::new(),
-    })
+    };
+    state.prune_storage().await;
+    Ok(state)
+}
+
+impl AppState {
+    pub async fn prune_storage(&self) {
+        let active_sim_ids: std::collections::HashSet<String> = {
+            let handles = self.live_handles.read().await;
+            handles.keys().cloned().collect()
+        };
+        let archive_store = Arc::clone(&self.archive_store);
+        let max_retained = self.config.max_retained_archives;
+        let max_age_secs = self.config.archive_max_age_hours.saturating_mul(3600);
+        let max_total_bytes = self.config.archive_max_total_mb.saturating_mul(1024 * 1024);
+        let report = tokio::task::spawn_blocking(move || {
+            archive_store.prune_old_archives(
+                max_retained,
+                max_age_secs,
+                max_total_bytes,
+                crate::config::ARCHIVE_ORPHAN_GRACE_SECS,
+                &active_sim_ids,
+            )
+        })
+        .await;
+        match report {
+            Ok(report) if !report.is_empty() => {
+                if !report.removed_sim_ids.is_empty() {
+                    let mut batch = self.batch_results.write().await;
+                    for sim_id in &report.removed_sim_ids {
+                        batch.remove(sim_id);
+                    }
+                }
+                tracing::info!(
+                    removed_archives = report.removed_sim_ids.len(),
+                    removed_orphan_dirs = report.removed_orphan_dirs,
+                    removed_tmp_files = report.removed_tmp_files,
+                    reclaimed_mb = format!("{:.2}", report.reclaimed_bytes as f64 / (1024.0 * 1024.0)),
+                    "pruned old simulation archives"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "archive prune task failed"),
+        }
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
