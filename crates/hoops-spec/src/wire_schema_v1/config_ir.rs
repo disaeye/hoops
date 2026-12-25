@@ -1,13 +1,12 @@
 //! Canonical wire codecs for compiled configuration types (`PSM`), plus pre-V2
-//! `MatchInitSpecV1` and `PGB2`/`DEF2` binary suffix extensions.
+//! Match initialization payload and tactical configuration codecs.
 //! Domain configuration structs and methods live in `crate::config_ir`.
-use serde::{Deserialize, Serialize};
 
 use crate::canonical_le_bytes::{
     validate_id_string, CanonicalLeBytes, CanonicalReader, DecodeError,
 };
 use crate::wire_schema_v1::commands::InlinePlayerList;
-use crate::wire_schema_v1::commands::{GameplanId, PlayId, PnrRuleId};
+use crate::wire_schema_v1::commands::{GameplanId, PnrRuleId};
 use crate::wire_schema_v1::enums::*;
 use crate::wire_schema_v1::tunables::EngineTunables;
 
@@ -206,307 +205,6 @@ impl CanonicalLeBytes for RuleSet {
     }
 }
 
-impl CanonicalLeBytes for PhaseExitTriggerKind {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        (*self as u8).write_canonical_le(out);
-    }
-
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        let value = reader.read_u8()?;
-        Self::from_u8(value).ok_or(DecodeError::InvalidEnumValue {
-            field: "PhaseExitTriggerKind",
-            value: value as u32,
-        })
-    }
-}
-
-#[cfg(test)]
-mod phase_exit_trigger_tests {
-    use super::PhaseExitTriggerKind;
-    use crate::canonical_le_bytes::{CanonicalLeBytes, DecodeError};
-
-    #[test]
-    fn phase_exit_trigger_codes_are_frozen_and_reject_unknown_values() {
-        let expected = [
-            PhaseExitTriggerKind::TimerFallbackOnly,
-            PhaseExitTriggerKind::OnScreenContact,
-            PhaseExitTriggerKind::OnPassCompleted,
-            PhaseExitTriggerKind::OnPlayerReachedAnchor,
-        ];
-        for (code, trigger) in expected.into_iter().enumerate() {
-            let code = code as u8;
-            assert_eq!(PhaseExitTriggerKind::from_u8(code), Some(trigger));
-            assert_eq!(trigger.to_canonical_le_bytes(), [code]);
-            assert_eq!(
-                PhaseExitTriggerKind::from_canonical_le_bytes(&[code]),
-                Ok(trigger)
-            );
-        }
-        assert_eq!(PhaseExitTriggerKind::from_u8(4), None);
-        assert_eq!(
-            PhaseExitTriggerKind::from_canonical_le_bytes(&[4]),
-            Err(DecodeError::InvalidEnumValue {
-                field: "PhaseExitTriggerKind",
-                value: 4,
-            })
-        );
-    }
-
-    #[test]
-    fn phase_exit_trigger_serde_preserves_the_numeric_config_encoding() {
-        let trigger = PhaseExitTriggerKind::OnPassCompleted;
-        let encoded = serde_json::to_string(&trigger).unwrap();
-        assert_eq!(encoded, "2");
-        assert_eq!(
-            serde_json::from_str::<PhaseExitTriggerKind>(&encoded).unwrap(),
-            trigger
-        );
-        assert!(serde_json::from_str::<PhaseExitTriggerKind>("4").is_err());
-    }
-
-    #[test]
-    fn compiled_phase_keeps_the_v1_exit_trigger_byte_position() {
-        let phase = super::CompiledPlayPhase {
-            base_epv: 1.25,
-            max_duration_ds: 42,
-            exit_trigger_kind: PhaseExitTriggerKind::OnPassCompleted,
-            exit_target_role: 3,
-            exit_fallback_ds: 30,
-            actions: [(0, 1, 2, 3, 0.25, -0.5, 45.0); 5],
-        };
-        let bytes = phase.to_canonical_le_bytes();
-        assert_eq!(bytes.len(), 154);
-        assert_eq!(bytes[10], 2);
-        assert_eq!(
-            super::CompiledPlayPhase::from_canonical_le_bytes(&bytes).unwrap(),
-            phase
-        );
-
-        let mut invalid = bytes;
-        invalid[10] = 4;
-        assert_eq!(
-            super::CompiledPlayPhase::from_canonical_le_bytes(&invalid),
-            Err(DecodeError::InvalidEnumValue {
-                field: "PhaseExitTriggerKind",
-                value: 4,
-            })
-        );
-    }
-}
-
-impl CanonicalLeBytes for CompiledPlayPhase {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.base_epv.write_canonical_le(out);
-        self.max_duration_ds.write_canonical_le(out);
-        (self.exit_trigger_kind as u8).write_canonical_le(out);
-        self.exit_target_role.write_canonical_le(out);
-        self.exit_fallback_ds.write_canonical_le(out);
-        self.actions.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        let base_epv = f64::read_canonical_le(reader)?;
-        let max_duration_ds = u16::read_canonical_le(reader)?;
-        let raw_exit_trigger_kind = reader.read_u8()?;
-        let exit_trigger_kind = PhaseExitTriggerKind::from_u8(raw_exit_trigger_kind).ok_or(
-            DecodeError::InvalidEnumValue {
-                field: "PhaseExitTriggerKind",
-                value: raw_exit_trigger_kind as u32,
-            },
-        )?;
-        Ok(Self {
-            base_epv,
-            max_duration_ds,
-            exit_trigger_kind,
-            exit_target_role: u8::read_canonical_le(reader)?,
-            exit_fallback_ds: u16::read_canonical_le(reader)?,
-            actions: <[(u8, u8, u8, u8, f64, f64, f64); 5]>::read_canonical_le(reader)?,
-        })
-    }
-}
-
-impl CanonicalLeBytes for CompiledPlaybook {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.play_id.write_canonical_le(out);
-        self.min_shot_clock_ds.write_canonical_le(out);
-        self.allow_mirror.write_canonical_le(out);
-        self.role_priority.write_canonical_le(out);
-        self.slot_weights.write_canonical_le(out);
-        self.initial_positions.write_canonical_le(out);
-        self.phases.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            play_id: PlayId::read_canonical_le(reader)?,
-            min_shot_clock_ds: u16::read_canonical_le(reader)?,
-            allow_mirror: bool::read_canonical_le(reader)?,
-            role_priority: <[u8; 5]>::read_canonical_le(reader)?,
-            slot_weights: <[Vec<(u16, f64)>; 5]>::read_canonical_le(reader)?,
-            initial_positions: <[(u8, u8, f64, f64); 5]>::read_canonical_le(reader)?,
-            phases: Vec::<CompiledPlayPhase>::read_canonical_le(reader)?,
-        })
-    }
-}
-
-impl CanonicalLeBytes for PlayActionKindV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        (*self as u8).write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        let value = reader.read_u8()?;
-        Self::from_u8(value).ok_or(DecodeError::InvalidEnumValue {
-            field: "PlayActionKindV2",
-            value: value as u32,
-        })
-    }
-}
-
-impl CanonicalLeBytes for CompiledActionV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.action_kind.write_canonical_le(out);
-        self.anchor_kind.write_canonical_le(out);
-        self.side_tag.write_canonical_le(out);
-        self.target_role.write_canonical_le(out);
-        self.dx_m.write_canonical_le(out);
-        self.dy_m.write_canonical_le(out);
-        self.tempo.write_canonical_le(out);
-        self.screen_angle_rad.write_canonical_le(out);
-        self.cut_kind.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            action_kind: PlayActionKindV2::read_canonical_le(reader)?,
-            anchor_kind: u8::read_canonical_le(reader)?,
-            side_tag: u8::read_canonical_le(reader)?,
-            target_role: u8::read_canonical_le(reader)?,
-            dx_m: f64::read_canonical_le(reader)?,
-            dy_m: f64::read_canonical_le(reader)?,
-            tempo: f64::read_canonical_le(reader)?,
-            screen_angle_rad: f64::read_canonical_le(reader)?,
-            cut_kind: u8::read_canonical_le(reader)?,
-        })
-    }
-}
-
-impl CanonicalLeBytes for CompiledPlayNodeV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.node_id.write_canonical_le(out);
-        self.actions.write_canonical_le(out);
-        self.max_duration_ds.write_canonical_le(out);
-        self.fallback_node.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            node_id: u8::read_canonical_le(reader)?,
-            actions: <[CompiledActionV2; 5]>::read_canonical_le(reader)?,
-            max_duration_ds: u16::read_canonical_le(reader)?,
-            fallback_node: Option::<u8>::read_canonical_le(reader)?,
-        })
-    }
-}
-
-impl CanonicalLeBytes for PlayEdgeConditionV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Always => 0u8.write_canonical_le(out),
-            Self::AfterDs { ds } => {
-                1u8.write_canonical_le(out);
-                ds.write_canonical_le(out);
-            }
-            Self::ScreenReady => 2u8.write_canonical_le(out),
-            Self::PassCompletedToRole { role } => {
-                3u8.write_canonical_le(out);
-                role.write_canonical_le(out);
-            }
-            Self::ObservedCoverage { coverage } => {
-                4u8.write_canonical_le(out);
-                coverage.write_canonical_le(out);
-            }
-            Self::TargetAdvantage {
-                role,
-                min_separation_m,
-            } => {
-                5u8.write_canonical_le(out);
-                role.write_canonical_le(out);
-                min_separation_m.write_canonical_le(out);
-            }
-            Self::DefenderOverplaysScreen {
-                side_tag,
-                min_cosine,
-            } => {
-                6u8.write_canonical_le(out);
-                side_tag.write_canonical_le(out);
-                min_cosine.write_canonical_le(out);
-            }
-        }
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        match reader.read_u8()? {
-            0 => Ok(Self::Always),
-            1 => Ok(Self::AfterDs {
-                ds: u16::read_canonical_le(reader)?,
-            }),
-            2 => Ok(Self::ScreenReady),
-            3 => Ok(Self::PassCompletedToRole {
-                role: u8::read_canonical_le(reader)?,
-            }),
-            4 => Ok(Self::ObservedCoverage {
-                coverage: PnrCoverageKind::read_canonical_le(reader)?,
-            }),
-            5 => Ok(Self::TargetAdvantage {
-                role: u8::read_canonical_le(reader)?,
-                min_separation_m: f64::read_canonical_le(reader)?,
-            }),
-            6 => Ok(Self::DefenderOverplaysScreen {
-                side_tag: u8::read_canonical_le(reader)?,
-                min_cosine: f64::read_canonical_le(reader)?,
-            }),
-            value => Err(DecodeError::InvalidEnumValue {
-                field: "PlayEdgeConditionV2",
-                value: value as u32,
-            }),
-        }
-    }
-}
-
-impl CanonicalLeBytes for CompiledPlayEdgeV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.from_node.write_canonical_le(out);
-        self.to_node.write_canonical_le(out);
-        self.priority.write_canonical_le(out);
-        self.condition.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            from_node: u8::read_canonical_le(reader)?,
-            to_node: u8::read_canonical_le(reader)?,
-            priority: u8::read_canonical_le(reader)?,
-            condition: PlayEdgeConditionV2::read_canonical_le(reader)?,
-        })
-    }
-}
-
-impl CanonicalLeBytes for CompiledPlaybookGraphV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.play_id.write_canonical_le(out);
-        self.initial_node.write_canonical_le(out);
-        self.nodes.write_canonical_le(out);
-        self.edges.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            play_id: PlayId::read_canonical_le(reader)?,
-            initial_node: u8::read_canonical_le(reader)?,
-            nodes: Vec::<CompiledPlayNodeV2>::read_canonical_le(reader)?,
-            edges: Vec::<CompiledPlayEdgeV2>::read_canonical_le(reader)?,
-        })
-    }
-}
-
-const PLAYBOOK_GRAPH_EXTENSION_MAGIC: u32 = 0x3242_4750; // "PGB2"
-const PLAYBOOK_GRAPH_EXTENSION_VERSION: u16 = 1;
-const DEFENSE_STRATEGY_EXTENSION_MAGIC: u32 = 0x3246_4544; // "DEF2"
-const DEFENSE_STRATEGY_EXTENSION_VERSION: u16 = 2;
-
 impl CanonicalLeBytes for CompiledOpponentAdjustmentV2 {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
         (self.adjustment as u8).write_canonical_le(out);
@@ -549,57 +247,6 @@ impl CanonicalLeBytes for CompiledLineupConstraintsV2 {
     }
 }
 
-impl CanonicalLeBytes for CompiledTeamDefenseStrategyV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.domino_rotation.write_canonical_le(out);
-        self.opponent_adjustments.write_canonical_le(out);
-        self.lineup_constraints.write_canonical_le(out);
-        self.closing_lineup_ranks.write_canonical_le(out);
-        self.stagger_groups.write_canonical_le(out);
-        self.sideline_trap_enabled.write_canonical_le(out);
-        self.possession_platoons.write_canonical_le(out);
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            domino_rotation: <[u8; 5]>::read_canonical_le(reader)?,
-            opponent_adjustments: Vec::<CompiledOpponentAdjustmentV2>::read_canonical_le(reader)?,
-            lineup_constraints: CompiledLineupConstraintsV2::read_canonical_le(reader)?,
-            closing_lineup_ranks: Option::<[u8; 5]>::read_canonical_le(reader)?,
-            stagger_groups: Vec::<[u8; 2]>::read_canonical_le(reader)?,
-            sideline_trap_enabled: bool::read_canonical_le(reader)?,
-            possession_platoons: Vec::<[u8; 2]>::read_canonical_le(reader)?,
-        })
-    }
-}
-
-impl CanonicalLeBytes for CompiledDefenseStrategyV2 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        for team in &self.teams {
-            team.write_canonical_le(out);
-        }
-    }
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            teams: [
-                Option::<CompiledTeamDefenseStrategyV2>::read_canonical_le(reader)?,
-                Option::<CompiledTeamDefenseStrategyV2>::read_canonical_le(reader)?,
-            ],
-        })
-    }
-}
-
-pub fn playbook_graphs_extension_bytes(graphs: &[CompiledPlaybookGraphV2]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    write_playbook_graphs_extension(&mut bytes, graphs);
-    bytes
-}
-
-pub fn defense_strategy_extension_bytes(strategy: Option<&CompiledDefenseStrategyV2>) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    write_defense_strategy_extension(&mut bytes, strategy);
-    bytes
-}
-
 impl CanonicalLeBytes for PredicateExpr {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
         match self {
@@ -631,24 +278,71 @@ impl CanonicalLeBytes for PredicateExpr {
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        match reader.read_u8()? {
-            0 => Ok(Self::All(Vec::<PredicateExpr>::read_canonical_le(reader)?)),
-            1 => Ok(Self::Any(Vec::<PredicateExpr>::read_canonical_le(reader)?)),
-            2 => Ok(Self::Not(Box::new(PredicateExpr::read_canonical_le(
-                reader,
-            )?))),
-            3 => Ok(Self::Cmp {
-                subject: u8::read_canonical_le(reader)?,
-                metric_key: u16::read_canonical_le(reader)?,
-                op: u8::read_canonical_le(reader)?,
-                val: f64::read_canonical_le(reader)?,
-            }),
-            v => Err(DecodeError::InvalidEnumValue {
-                field: "PredicateExpr",
-                value: v as u32,
-            }),
-        }
+        read_predicate(reader, 1)
     }
+}
+
+fn read_predicate(
+    reader: &mut CanonicalReader<'_>,
+    depth: usize,
+) -> Result<PredicateExpr, DecodeError> {
+    use PredicateExpr::*;
+    if depth > PredicateExpr::MAX_DEPTH {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "PredicateExpr.depth",
+        });
+    }
+    match reader.read_u8()? {
+        tag @ (0 | 1) => {
+            let len = u32::read_canonical_le(reader)? as usize;
+            if len > reader.remaining() {
+                return Err(DecodeError::UnexpectedEof {
+                    offset: reader.position(),
+                });
+            }
+            let mut items = Vec::with_capacity(len.min(4096));
+            for _ in 0..len {
+                items.push(read_predicate(reader, depth + 1)?);
+            }
+            Ok(if tag == 0 { All(items) } else { Any(items) })
+        }
+        2 => Ok(Not(Box::new(read_predicate(reader, depth + 1)?))),
+        3 => {
+            let subject = u8::read_canonical_le(reader)?;
+            let metric_key = u16::read_canonical_le(reader)?;
+            let op = u8::read_canonical_le(reader)?;
+            let val = f64::read_canonical_le(reader)?;
+            if subject > 4 || op > 3 {
+                return Err(DecodeError::InvalidFieldValue {
+                    field: "PredicateExpr.comparison",
+                });
+            }
+            Ok(Cmp {
+                subject,
+                metric_key,
+                op,
+                val,
+            })
+        }
+        v => Err(DecodeError::InvalidEnumValue {
+            field: "PredicateExpr",
+            value: v as u32,
+        }),
+    }
+}
+
+fn read_offball_screen_rules(
+    reader: &mut CanonicalReader<'_>,
+) -> Result<Vec<CompiledOffBallScreenRule>, DecodeError> {
+    let len = u32::read_canonical_le(reader)? as usize;
+    if len > CompiledDefenseGameplan::MAX_OFFBALL_SCREEN_RULES {
+        return Err(DecodeError::InvalidFieldValue {
+            field: "CompiledDefenseGameplan.offball_screen_rules",
+        });
+    }
+    (0..len)
+        .map(|_| CompiledOffBallScreenRule::read_canonical_le(reader))
+        .collect()
 }
 
 impl CanonicalLeBytes for CompiledPnrRule {
@@ -717,10 +411,18 @@ impl CanonicalLeBytes for CompiledDefenseGameplan {
         self.scram_switch_enabled.write_canonical_le(out);
         self.peel_switch_enabled.write_canonical_le(out);
         self.pnr_rules.write_canonical_le(out);
+        self.offball_screen_rules.write_canonical_le(out);
         self.adaptation_triggers.write_canonical_le(out);
+        self.domino_rotation.write_canonical_le(out);
+        self.opponent_adjustments.write_canonical_le(out);
+        self.lineup_constraints.write_canonical_le(out);
+        self.closing_lineup_ranks.write_canonical_le(out);
+        self.stagger_groups.write_canonical_le(out);
+        self.sideline_trap_enabled.write_canonical_le(out);
+        self.possession_platoons.write_canonical_le(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
+        let plan = Self {
             gameplan_id: GameplanId::read_canonical_le(reader)?,
             base_scheme: u8::read_canonical_le(reader)?,
             switch_max_height_diff_cm: f64::read_canonical_le(reader)?,
@@ -733,8 +435,18 @@ impl CanonicalLeBytes for CompiledDefenseGameplan {
             scram_switch_enabled: bool::read_canonical_le(reader)?,
             peel_switch_enabled: bool::read_canonical_le(reader)?,
             pnr_rules: Vec::<CompiledPnrRule>::read_canonical_le(reader)?,
+            offball_screen_rules: read_offball_screen_rules(reader)?,
             adaptation_triggers: Vec::<CompiledAdaptationTrigger>::read_canonical_le(reader)?,
-        })
+            domino_rotation: <[u8; 5]>::read_canonical_le(reader)?,
+            opponent_adjustments: Vec::<CompiledOpponentAdjustmentV2>::read_canonical_le(reader)?,
+            lineup_constraints: Option::<CompiledLineupConstraintsV2>::read_canonical_le(reader)?,
+            closing_lineup_ranks: Option::<[u8; 5]>::read_canonical_le(reader)?,
+            stagger_groups: Vec::<[u8; 2]>::read_canonical_le(reader)?,
+            sideline_trap_enabled: bool::read_canonical_le(reader)?,
+            possession_platoons: Vec::<[u8; 2]>::read_canonical_le(reader)?,
+        };
+        plan.validate()?;
+        Ok(plan)
     }
 }
 
@@ -893,14 +605,11 @@ impl CanonicalLeBytes for TeamTacticsConfig {
         self.transition_push.write_canonical_le(out);
         self.default_spacing.write_canonical_le(out);
         self.primary_handlers.write_canonical_le(out);
-        self.play_weights.write_canonical_le(out);
         self.orb_crash_count.write_canonical_le(out);
-        self.defensive_gameplan_id.write_canonical_le(out);
         self.sag_off_3pt_threshold.write_canonical_le(out);
         self.foul_up_three_policy.write_canonical_le(out);
         self.matchup_overrides.write_canonical_le(out);
         self.full_court_press_clutch.write_canonical_le(out);
-        self.rotation_script.write_canonical_le(out);
     }
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
@@ -908,14 +617,11 @@ impl CanonicalLeBytes for TeamTacticsConfig {
             transition_push: u8::read_canonical_le(reader)?,
             default_spacing: u8::read_canonical_le(reader)?,
             primary_handlers: InlinePlayerList::<5>::read_canonical_le(reader)?,
-            play_weights: Vec::<(String, f64)>::read_canonical_le(reader)?,
             orb_crash_count: u8::read_canonical_le(reader)?,
-            defensive_gameplan_id: GameplanId::read_canonical_le(reader)?,
             sag_off_3pt_threshold: u8::read_canonical_le(reader)?,
             foul_up_three_policy: FoulUpThreePolicy::read_canonical_le(reader)?,
             matchup_overrides: Vec::<(u8, u8)>::read_canonical_le(reader)?,
             full_court_press_clutch: bool::read_canonical_le(reader)?,
-            rotation_script: CompiledRotationScript::read_canonical_le(reader)?,
         })
     }
 }
@@ -958,197 +664,7 @@ impl CanonicalLeBytes for ConfigHashes {
     }
 }
 
-/// Match initialization spec, revision 1 (pre-V2).
-///
-/// Frozen layout: the embedded [`EngineTunables`] payload is revision 1, which
-/// carries none of the physics parameter arrays. This type is kept so archives
-/// written before V2 stay loadable and re-encode byte-identically. New specs are
-/// [`MatchInitSpecV2`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MatchInitSpecV1 {
-    pub schema_version: u16,
-    pub engine_semver: String,
-    pub engine_git_sha: String,
-    pub rustc_version_sha256: [u8; 32],
-    pub engine_wasm_sha256: [u8; 32],
-    pub cargo_lock_sha256: [u8; 32],
-    pub seed: u64,
-    pub canonical_team_id_override: Option<[u8; 2]>,
-    pub intentional_foul_policy: IntentionalFoulPolicy,
-    pub config_hashes: ConfigHashes,
-    pub ruleset: RuleSet,
-    pub tunables: EngineTunables,
-    pub playbooks: Vec<CompiledPlaybook>,
-    pub defenses: Vec<CompiledDefenseGameplan>,
-    pub badges: Vec<BadgeDef>,
-    pub home_team: CompiledTeamSnapshot,
-    pub away_team: CompiledTeamSnapshot,
-    pub state_hash_mode: StateHashMode,
-}
-
-impl CanonicalLeBytes for MatchInitSpecV1 {
-    fn write_canonical_le(&self, out: &mut Vec<u8>) {
-        self.schema_version.write_canonical_le(out);
-        self.engine_semver.write_canonical_le(out);
-        self.engine_git_sha.write_canonical_le(out);
-        self.rustc_version_sha256.write_canonical_le(out);
-        self.engine_wasm_sha256.write_canonical_le(out);
-        self.cargo_lock_sha256.write_canonical_le(out);
-        self.seed.write_canonical_le(out);
-        self.canonical_team_id_override.write_canonical_le(out);
-        self.intentional_foul_policy.write_canonical_le(out);
-        self.config_hashes.write_canonical_le(out);
-        self.ruleset.write_canonical_le(out);
-        self.tunables.write_canonical_le(out);
-        self.playbooks.write_canonical_le(out);
-        self.defenses.write_canonical_le(out);
-        self.badges.write_canonical_le(out);
-        self.home_team.write_canonical_le(out);
-        self.away_team.write_canonical_le(out);
-        self.state_hash_mode.write_canonical_le(out);
-    }
-
-    fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        let schema_version = u16::read_canonical_le(reader)?;
-        if schema_version != 1 {
-            return Err(DecodeError::UnsupportedVersion {
-                version: schema_version,
-            });
-        }
-        Ok(Self {
-            schema_version,
-            engine_semver: String::read_canonical_le(reader)?,
-            engine_git_sha: String::read_canonical_le(reader)?,
-            rustc_version_sha256: <[u8; 32]>::read_canonical_le(reader)?,
-            engine_wasm_sha256: <[u8; 32]>::read_canonical_le(reader)?,
-            cargo_lock_sha256: <[u8; 32]>::read_canonical_le(reader)?,
-            seed: u64::read_canonical_le(reader)?,
-            canonical_team_id_override: Option::<[u8; 2]>::read_canonical_le(reader)?,
-            intentional_foul_policy: IntentionalFoulPolicy::read_canonical_le(reader)?,
-            config_hashes: ConfigHashes::read_canonical_le(reader)?,
-            ruleset: RuleSet::read_canonical_le(reader)?,
-            tunables: EngineTunables::read_canonical_le(reader)?,
-            playbooks: Vec::<CompiledPlaybook>::read_canonical_le(reader)?,
-            defenses: Vec::<CompiledDefenseGameplan>::read_canonical_le(reader)?,
-            badges: Vec::<BadgeDef>::read_canonical_le(reader)?,
-            home_team: CompiledTeamSnapshot::read_canonical_le(reader)?,
-            away_team: CompiledTeamSnapshot::read_canonical_le(reader)?,
-            state_hash_mode: StateHashMode::read_canonical_le(reader)?,
-        })
-    }
-}
-
-fn write_playbook_graphs_extension(out: &mut Vec<u8>, graphs: &[CompiledPlaybookGraphV2]) {
-    if graphs.is_empty() {
-        return;
-    }
-    PLAYBOOK_GRAPH_EXTENSION_MAGIC.write_canonical_le(out);
-    PLAYBOOK_GRAPH_EXTENSION_VERSION.write_canonical_le(out);
-    (graphs.len() as u16).write_canonical_le(out);
-    graphs.to_vec().write_canonical_le(out);
-}
-
-fn read_playbook_graphs_extension(
-    reader: &mut CanonicalReader<'_>,
-) -> Result<Vec<CompiledPlaybookGraphV2>, DecodeError> {
-    if reader.remaining() < 4 {
-        return Ok(Vec::new());
-    }
-    let start = reader.position();
-    let magic = u32::read_canonical_le(reader)?;
-    if magic != PLAYBOOK_GRAPH_EXTENSION_MAGIC {
-        reader.seek(start);
-        return Ok(Vec::new());
-    }
-    let version = u16::read_canonical_le(reader)?;
-    if version != PLAYBOOK_GRAPH_EXTENSION_VERSION {
-        return Err(DecodeError::UnsupportedVersion { version });
-    }
-    let count = u16::read_canonical_le(reader)? as usize;
-    if count > 32 {
-        return Err(DecodeError::ManifestTooLarge {
-            bytes: count,
-            limit: 32,
-        });
-    }
-    let graphs = Vec::<CompiledPlaybookGraphV2>::read_canonical_le(reader)?;
-    if graphs.len() != count {
-        return Err(DecodeError::InvalidFieldValue {
-            field: "CompiledPlaybookGraphV2.count",
-        });
-    }
-    for graph in &graphs {
-        graph.validate()?;
-    }
-    Ok(graphs)
-}
-
-fn write_defense_strategy_extension(
-    out: &mut Vec<u8>,
-    strategy: Option<&CompiledDefenseStrategyV2>,
-) {
-    let Some(strategy) = strategy else {
-        return;
-    };
-    DEFENSE_STRATEGY_EXTENSION_MAGIC.write_canonical_le(out);
-    DEFENSE_STRATEGY_EXTENSION_VERSION.write_canonical_le(out);
-    strategy.write_canonical_le(out);
-}
-
-fn read_defense_strategy_v1(
-    reader: &mut CanonicalReader<'_>,
-) -> Result<CompiledDefenseStrategyV2, DecodeError> {
-    // DEF2 v1 carried the three original team fields. Read them explicitly so
-    // an existing v1 suffix remains decodable after the v2 additive extension.
-    let mut teams = [None, None];
-    for team in &mut teams {
-        *team = match reader.read_u8()? {
-            0 => None,
-            1 => Some(CompiledTeamDefenseStrategyV2 {
-                domino_rotation: <[u8; 5]>::read_canonical_le(reader)?,
-                opponent_adjustments: Vec::<CompiledOpponentAdjustmentV2>::read_canonical_le(
-                    reader,
-                )?,
-                lineup_constraints: CompiledLineupConstraintsV2::read_canonical_le(reader)?,
-                closing_lineup_ranks: None,
-                stagger_groups: Vec::new(),
-                sideline_trap_enabled: false,
-                possession_platoons: Vec::new(),
-            }),
-            value => {
-                return Err(DecodeError::InvalidEnumValue {
-                    field: "Option",
-                    value: u32::from(value),
-                });
-            }
-        };
-    }
-    Ok(CompiledDefenseStrategyV2 { teams })
-}
-
-fn read_defense_strategy_extension(
-    reader: &mut CanonicalReader<'_>,
-) -> Result<Option<CompiledDefenseStrategyV2>, DecodeError> {
-    if reader.remaining() < 4 {
-        return Ok(None);
-    }
-    let start = reader.position();
-    let magic = u32::read_canonical_le(reader)?;
-    if magic != DEFENSE_STRATEGY_EXTENSION_MAGIC {
-        reader.seek(start);
-        return Ok(None);
-    }
-    let version = u16::read_canonical_le(reader)?;
-    let strategy = match version {
-        1 => read_defense_strategy_v1(reader)?,
-        DEFENSE_STRATEGY_EXTENSION_VERSION => CompiledDefenseStrategyV2::read_canonical_le(reader)?,
-        _ => return Err(DecodeError::UnsupportedVersion { version }),
-    };
-    strategy.validate()?;
-    Ok(Some(strategy))
-}
-
-pub const SHOT_KINEMATICS_EXTENSION_MAGIC: u32 = u32::from_le_bytes(*b"SKC1");
+const SHOT_KINEMATICS_EXTENSION_MAGIC: u32 = u32::from_le_bytes(*b"SKC1");
 pub const SHOT_KINEMATICS_EXTENSION_VERSION: u16 = 1;
 
 impl CanonicalLeBytes for ShotKinematicsConfigV1 {
@@ -1235,25 +751,27 @@ impl CanonicalLeBytes for MatchInitSpecV2 {
         self.config_hashes.write_canonical_le(out);
         self.ruleset.write_canonical_le(out);
         self.tunables.write_canonical_le(out);
-        self.playbooks.write_canonical_le(out);
         self.defenses.write_canonical_le(out);
         self.badges.write_canonical_le(out);
         self.home_team.write_canonical_le(out);
         self.away_team.write_canonical_le(out);
         self.state_hash_mode.write_canonical_le(out);
-        write_playbook_graphs_extension(out, &self.playbook_graphs);
-        write_defense_strategy_extension(out, self.defense_strategy.as_ref());
+        out.extend_from_slice(
+            &crate::wire_schema_v1::tactical::tactical_catalog_extension_bytes(
+                self.tactical_catalog.as_ref(),
+            ),
+        );
         write_shot_kinematics_extension(out, self.shot_kinematics.as_ref());
     }
 
     fn read_canonical_le(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         let schema_version = u16::read_canonical_le(reader)?;
-        if schema_version != 2 {
+        if schema_version != MATCH_INIT_SCHEMA_VERSION {
             return Err(DecodeError::UnsupportedVersion {
                 version: schema_version,
             });
         }
-        Ok(Self {
+        let spec = Self {
             schema_version,
             engine_semver: String::read_canonical_le(reader)?,
             engine_git_sha: String::read_canonical_le(reader)?,
@@ -1266,255 +784,66 @@ impl CanonicalLeBytes for MatchInitSpecV2 {
             config_hashes: ConfigHashes::read_canonical_le(reader)?,
             ruleset: RuleSet::read_canonical_le(reader)?,
             tunables: EngineTunables::read_canonical_le(reader)?,
-            playbooks: Vec::<CompiledPlaybook>::read_canonical_le(reader)?,
             defenses: Vec::<CompiledDefenseGameplan>::read_canonical_le(reader)?,
             badges: Vec::<BadgeDef>::read_canonical_le(reader)?,
             home_team: CompiledTeamSnapshot::read_canonical_le(reader)?,
             away_team: CompiledTeamSnapshot::read_canonical_le(reader)?,
             state_hash_mode: StateHashMode::read_canonical_le(reader)?,
-            playbook_graphs: read_playbook_graphs_extension(reader)?,
-            defense_strategy: read_defense_strategy_extension(reader)?,
-            shot_kinematics: read_shot_kinematics_extension(reader)?,
-        })
-    }
-}
-
-impl MatchInitSpecV2 {
-    /// Decode an init spec of either revision using explicit leading schema
-    /// version / envelope dispatch (never speculative trial decoding).
-    pub fn decode_compat(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = CanonicalReader::new(bytes);
-        let spec = Self::read_canonical_le_compat(&mut reader)?;
-        reader.ensure_eof()?;
-        Ok(spec)
-    }
-
-    /// Read an init spec of either revision from a stream using explicit
-    /// leading version / envelope dispatch.
-    pub fn read_canonical_le_compat(reader: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
-        if let Some(hdr_bytes) = reader.peek_bytes(super::ENVELOPE_HEADER_BYTES) {
-            if let Some(hdr) = super::VersionedEnvelopeHeader::peek(hdr_bytes) {
-                if hdr.magic == super::MAGIC_SPEC_V3 {
-                    return Err(DecodeError::UnsupportedVersion {
-                        version: hdr.version,
-                    });
-                }
-            }
-        }
-        let Some(ver_bytes) = reader.peek_bytes(2) else {
-            return Err(DecodeError::UnexpectedEof {
-                offset: reader.position(),
-            });
-        };
-        match u16::from_le_bytes([ver_bytes[0], ver_bytes[1]]) {
-            1 => Ok(Self::from_legacy(MatchInitSpecV1::read_canonical_le(
+            tactical_catalog: crate::wire_schema_v1::tactical::read_tactical_catalog_extension(
                 reader,
-            )?)),
-            2 => Self::read_canonical_le(reader),
-            version => Err(DecodeError::UnsupportedVersion { version }),
+            )?,
+            shot_kinematics: read_shot_kinematics_extension(reader)?,
+        };
+        if spec.tactical_catalog.as_ref().is_some_and(|catalog| {
+            catalog.team_gameplans.iter().any(|plan| {
+                usize::from(plan.defense_gameplan_id) >= spec.defenses.len()
+                    || plan
+                        .defense_situational_overrides
+                        .iter()
+                        .any(|o| usize::from(o.defense_gameplan_id) >= spec.defenses.len())
+            })
+        }) {
+            return Err(DecodeError::InvalidFieldValue {
+                field: "CompiledTeamGameplan.defense_gameplan_id",
+            });
         }
-    }
-
-    /// Build a revision 2 spec from a legacy revision 1 spec.
-    ///
-    /// The legacy tunables payload carries no physics parameter arrays, so they
-    /// are filled with their documented defaults and the tunables revision is
-    /// advanced.
-    pub fn from_legacy(mut legacy: MatchInitSpecV1) -> Self {
-        legacy.tunables.upgrade_wire_version();
-        Self {
-            schema_version: 2,
-            engine_semver: legacy.engine_semver,
-            engine_git_sha: legacy.engine_git_sha,
-            rustc_version_sha256: legacy.rustc_version_sha256,
-            engine_wasm_sha256: legacy.engine_wasm_sha256,
-            cargo_lock_sha256: legacy.cargo_lock_sha256,
-            seed: legacy.seed,
-            canonical_team_id_override: legacy.canonical_team_id_override,
-            intentional_foul_policy: legacy.intentional_foul_policy,
-            config_hashes: legacy.config_hashes,
-            ruleset: legacy.ruleset,
-            tunables: legacy.tunables,
-            playbooks: legacy.playbooks,
-            defenses: legacy.defenses,
-            badges: legacy.badges,
-            home_team: legacy.home_team,
-            away_team: legacy.away_team,
-            state_hash_mode: legacy.state_hash_mode,
-            playbook_graphs: Vec::new(),
-            defense_strategy: None,
-            shot_kinematics: None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod defense_strategy_extension_tests {
-    use super::*;
-
-    fn away_strategy() -> CompiledTeamDefenseStrategyV2 {
-        CompiledTeamDefenseStrategyV2 {
-            domino_rotation: [1, 2, 3, 4, 0],
-            opponent_adjustments: vec![CompiledOpponentAdjustmentV2 {
-                adjustment: OpponentAdjustmentV2::HackTarget,
-                opponent_team_id: GameplanId::new("boston_five_out").unwrap(),
-                target: Some(0),
-                strength: 0.9,
-            }],
-            lineup_constraints: CompiledLineupConstraintsV2 {
-                min_primary_creators: 1,
-                min_spacers: 0,
-                min_point_of_attack: 0,
-                min_rim_protectors: 0,
-                closing_five_small_ball_exempt: false,
-            },
-            closing_lineup_ranks: Some([0, 5, 6, 7, 8]),
-            stagger_groups: vec![[0, 1], [5, 6]],
-            sideline_trap_enabled: true,
-            possession_platoons: vec![[1, 6]],
-        }
-    }
-
-    #[test]
-    fn def2_v2_suffix_round_trips_and_carries_version_2() {
-        let strategy = CompiledDefenseStrategyV2 {
-            teams: [None, Some(away_strategy())],
-        };
-        let bytes = defense_strategy_extension_bytes(Some(&strategy));
-        assert_eq!(&bytes[..4], &DEFENSE_STRATEGY_EXTENSION_MAGIC.to_le_bytes());
-        assert_eq!(
-            &bytes[4..6],
-            &DEFENSE_STRATEGY_EXTENSION_VERSION.to_le_bytes()
-        );
-        assert_eq!(DEFENSE_STRATEGY_EXTENSION_VERSION, 2);
-        let mut reader = CanonicalReader::new(&bytes);
-        let decoded = read_defense_strategy_extension(&mut reader)
-            .unwrap()
-            .unwrap();
-        reader.ensure_eof().unwrap();
-        assert_eq!(decoded, strategy);
-        assert!(defense_strategy_extension_bytes(None).is_empty());
-    }
-
-    #[test]
-    fn def2_v1_suffix_still_decodes_with_the_v2_fields_defaulted() {
-        // DEF2 v1 carried only the rotation, adjustments and constraints per team.
-        let legacy = CompiledTeamDefenseStrategyV2 {
-            closing_lineup_ranks: None,
-            stagger_groups: Vec::new(),
-            sideline_trap_enabled: false,
-            possession_platoons: Vec::new(),
-            ..away_strategy()
-        };
-        let mut bytes = Vec::new();
-        DEFENSE_STRATEGY_EXTENSION_MAGIC.write_canonical_le(&mut bytes);
-        1u16.write_canonical_le(&mut bytes);
-        1u8.write_canonical_le(&mut bytes);
-        legacy.domino_rotation.write_canonical_le(&mut bytes);
-        legacy.opponent_adjustments.write_canonical_le(&mut bytes);
-        legacy.lineup_constraints.write_canonical_le(&mut bytes);
-        0u8.write_canonical_le(&mut bytes);
-        let mut reader = CanonicalReader::new(&bytes);
-        let decoded = read_defense_strategy_extension(&mut reader)
-            .unwrap()
-            .unwrap();
-        reader.ensure_eof().unwrap();
-        assert_eq!(decoded.teams, [Some(legacy), None]);
-    }
-
-    #[test]
-    fn def2_rejects_unknown_versions_and_malformed_groups() {
-        let mut bytes = Vec::new();
-        DEFENSE_STRATEGY_EXTENSION_MAGIC.write_canonical_le(&mut bytes);
-        99u16.write_canonical_le(&mut bytes);
-        assert_eq!(
-            read_defense_strategy_extension(&mut CanonicalReader::new(&bytes)),
-            Err(DecodeError::UnsupportedVersion { version: 99 })
-        );
-        let duplicate_closing = CompiledTeamDefenseStrategyV2 {
-            closing_lineup_ranks: Some([0, 1, 1, 2, 3]),
-            ..away_strategy()
-        };
-        assert_eq!(
-            duplicate_closing.validate(),
-            Err(DecodeError::InvalidFieldValue {
-                field: "CompiledTeamDefenseStrategyV2.closing_lineup_ranks",
-            })
-        );
-        let self_pair = CompiledTeamDefenseStrategyV2 {
-            stagger_groups: vec![[2, 2]],
-            ..away_strategy()
-        };
-        assert_eq!(
-            self_pair.validate(),
-            Err(DecodeError::InvalidFieldValue {
-                field: "CompiledTeamDefenseStrategyV2.stagger_groups",
-            })
-        );
-        let bad_platoons = CompiledTeamDefenseStrategyV2 {
-            possession_platoons: vec![[1, 6], [6, 7]],
-            ..away_strategy()
-        };
-        assert_eq!(
-            bad_platoons.validate(),
-            Err(DecodeError::InvalidFieldValue {
-                field: "CompiledTeamDefenseStrategyV2.possession_platoons",
-            })
-        );
-        let self_paired = CompiledTeamDefenseStrategyV2 {
-            possession_platoons: vec![[3, 3]],
-            ..away_strategy()
-        };
-        assert_eq!(
-            self_paired.validate(),
-            Err(DecodeError::InvalidFieldValue {
-                field: "CompiledTeamDefenseStrategyV2.possession_platoons",
-            })
-        );
-        assert!(away_strategy().validate().is_ok());
-    }
-
-    #[test]
-    fn explicit_spec_version_dispatch_and_envelope_header_behave_explicitly() {
-        let hdr = crate::wire_schema_v1::VersionedEnvelopeHeader::new(
-            crate::wire_schema_v1::MAGIC_SPEC_V3,
-            3,
-        );
-        let mut buf = Vec::new();
-        hdr.write_le(&mut buf);
-        assert_eq!(buf.len(), crate::wire_schema_v1::ENVELOPE_HEADER_BYTES);
-        assert_eq!(
-            crate::wire_schema_v1::VersionedEnvelopeHeader::peek(&buf),
-            Some(hdr)
-        );
-        let mut reader = CanonicalReader::new(&buf);
-        assert_eq!(
-            crate::wire_schema_v1::VersionedEnvelopeHeader::read_le(&mut reader),
-            Ok(hdr)
-        );
-        reader.ensure_eof().unwrap();
-
-        // V3 envelope magic fails with its explicit header version rather than falling back.
-        assert_eq!(
-            MatchInitSpecV2::decode_compat(&buf),
-            Err(DecodeError::UnsupportedVersion { version: 3 })
-        );
-
-        // Truncated V2 payload reports the V2 UnexpectedEof directly rather than V1's UnsupportedVersion.
-        let mut truncated_v2 = Vec::new();
-        2u16.write_canonical_le(&mut truncated_v2);
-        8u32.write_canonical_le(&mut truncated_v2);
-        truncated_v2.extend_from_slice(b"abc");
-        assert!(matches!(
-            MatchInitSpecV2::decode_compat(&truncated_v2),
-            Err(DecodeError::UnexpectedEof { .. })
-        ));
+        Ok(spec)
     }
 }
 
 #[cfg(test)]
 mod shot_kinematics_extension_tests {
     use super::*;
+
+    #[test]
+    fn predicate_wire_depth_matches_the_compiler_limit() {
+        // The list and unary cases both count towards the same nesting budget.
+        let leaf = PredicateExpr::Cmp {
+            subject: 4,
+            metric_key: 55,
+            op: 2,
+            val: 80.0,
+        };
+        let valid = PredicateExpr::All(vec![PredicateExpr::Any(vec![PredicateExpr::Not(
+            Box::new(leaf),
+        )])]);
+        assert_eq!(valid.depth(), PredicateExpr::MAX_DEPTH);
+        assert_eq!(
+            PredicateExpr::from_canonical_le_bytes(&valid.to_canonical_le_bytes()),
+            Ok(valid.clone())
+        );
+        for invalid in [
+            PredicateExpr::Not(Box::new(valid.clone())),
+            PredicateExpr::All(vec![valid]),
+        ] {
+            assert_eq!(
+                PredicateExpr::from_canonical_le_bytes(&invalid.to_canonical_le_bytes()),
+                Err(DecodeError::InvalidFieldValue {
+                    field: "PredicateExpr.depth"
+                })
+            );
+        }
+    }
 
     #[test]
     fn absent_shot_kinematics_emits_zero_bytes() {

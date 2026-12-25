@@ -67,3 +67,7 @@ deescalate_min_possessions = 5
 threat_absent_three_point_lt = 65
 cooldown_possessions = 2
 escalate_to_coverage = "HighShowAndRecover"
+
+# Fallback coverage for off-ball screens (schema is exercised in T1; execution is wired in T4).
+[[offball_screen_rules]]
+coverage = "chase_over"

@@ -1,0 +1,14 @@
+action_id = "horns_flare"
+min_shot_clock_ds = 100
+
+[[steps]]
+advance_on = { kind = "pass_completed", role = "hub_big", timeout_ds = 18 }
+primitives = [
+  { kind = "post_seal", actor = "hub_big", target = "primary_creator" },
+]
+
+[[steps]]
+advance_on = { kind = "screen_contact", timeout_ds = 20 }
+primitives = [
+  { kind = "off_ball_screen", screener = "secondary_handler", beneficiary = "shooter", style = "flare" },
+]

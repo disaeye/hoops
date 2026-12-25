@@ -5,10 +5,11 @@ pub mod hasher;
 pub mod loader;
 pub mod policies;
 pub mod registry;
+pub mod tactical;
 
 pub use compiler::{
-    compile_defense, compile_playbook, compile_team, metric_key_from_name, resolve_metric_key,
-    validate_ruleset, validate_tunables_with_registry,
+    compile_defense, compile_team, metric_key_from_name, resolve_metric_key, validate_ruleset,
+    validate_tunables_with_registry,
 };
 pub use error::ConfigError;
 pub use functional::{derive_functional_profile, natural_tier};

@@ -1,0 +1,14 @@
+action_id = "spain_pnr"
+min_shot_clock_ds = 95
+
+[[steps]]
+advance_on = { kind = "screen_planted", timeout_ds = 20 }
+primitives = [
+  { kind = "ball_screen", handler = "primary_creator", screener = "hub_big", side = "rejectable", roll_bias = 0.65, pop_bias = 0.35, angle_bias_rad = 0.15 },
+]
+
+[[steps]]
+advance_on = { kind = "advantage_created", timeout_ds = 18 }
+primitives = [
+  { kind = "off_ball_screen", screener = "movement_shooter", beneficiary = "hub_big", style = "back_screen" },
+]

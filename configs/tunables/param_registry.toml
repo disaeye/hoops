@@ -223,13 +223,14 @@ rationale = "暂停对球队/球员动量值的衰减比例（遗留启发式代
 [[param]]
 key = "help_reaction_delay_min_max_ds"
 class = "A"
-status = "active"
-owner = "crates/hoops-core/src/engine/l1_physics/kinematics.rs::build_ccd_actors"
+status = "deprecated_dead"
+owner = "crates/hoops-spec/src/tunables.rs::PhysicsTunables"
 unit = "ds"
 bounds = [[0.0, 5.0], [1.0, 8.0]]
+frozen_value = [2, 5]
 tunable_in_g3 = false
-prohibited_usage = "禁止在 G3 统计校准中修改以人为放水或加强协防，应由人类视觉反应延迟边界约束"
-rationale = "协防球员识别协防目标变化的最小/最大反应延迟（0.1s 拍）"
+prohibited_usage = "禁止恢复 L1 协防冻结或用于 G3 调参；协防反应由 L3 感知及决策节拍决定"
+rationale = "be04a66 移除 L1 重复反应延迟；字段保留在现有 tunables 格式中，不参与运行"
 
 [[param]]
 key = "injury_base_prob"
@@ -576,14 +577,14 @@ rationale = "突破身体碰撞触发撞人/阻挡犯规的尺度系数"
 
 [[param]]
 key = "pass_speed_min_max"
-class = "D"
-status = "deprecated_dead"
-owner = "crates/hoops-spec/src/tunables.rs::PhysicsTunables"
+class = "B"
+status = "active"
+owner = "crates/hoops-core/src/physics/pass.rs::dynamic_pass_speed_mps"
 unit = "m/s"
 bounds = [[5.0, 20.0], [10.0, 30.0]]
 tunable_in_g3 = false
-prohibited_usage = "禁止在生产代码中重新引用或在调参中修改；传球飞行速度现由 pass_flight 物理求解器决定"
-rationale = "生产 0 引用死参数，仅保留 Wire v2 字段兼容"
+prohibited_usage = "禁止用于拟合 G3 传球结果；任何数值变更必须有传球追踪数据依据"
+rationale = "动态传球求解的基础速度区间；发球、持球机会评估与传球执行均输入该区间，具体速度仍由几何及球员能力决定"
 
 [[param]]
 key = "pass_intercept_cone_rad"

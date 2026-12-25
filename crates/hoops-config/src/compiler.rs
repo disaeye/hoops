@@ -5,8 +5,7 @@ use hoops_core::*;
 use crate::error::ConfigError;
 use crate::functional::{derive_functional_profile, natural_tier};
 use crate::loader::{
-    RawDefenseFile, RawFunctionalProfileOverride, RawMetricKey, RawPlaybookFile, RawPredicateExpr,
-    RawTeamFile,
+    RawDefenseFile, RawFunctionalProfileOverride, RawMetricKey, RawPredicateExpr, RawTeamFile,
 };
 
 /// Resolve an authoritative `SlotMetricKey` / `PredicateExpr.metric_key` string name to its `u16` ID.
@@ -55,20 +54,29 @@ pub fn metric_key_from_name(name: &str) -> Option<u16> {
         "crash_orb" => Some(68),
         "gamble_steal" => Some(69),
 
+        "observed_pnr_coverage" => Some(OffensiveContextMetric::ObservedPnrCoverage as u16),
+        "defender_gap_to_shooter_m" => Some(OffensiveContextMetric::DefenderGapToShooterM as u16),
+        "handler_double_teamed" => Some(OffensiveContextMetric::HandlerDoubleTeamed as u16),
+        "matchup_speed_diff" => Some(OffensiveContextMetric::MatchupSpeedDiff as u16),
+        "defense_is_zone" => Some(OffensiveContextMetric::DefenseIsZone as u16),
+        "defense_is_pressing" => Some(OffensiveContextMetric::DefenseIsPressing as u16),
+        "paint_defender_count" => Some(OffensiveContextMetric::PaintDefenderCount as u16),
+
         _ => None,
     }
 }
 
-/// Resolve a `RawMetricKey` (integer ID or named string) into a validated `u16` metric key (`0..=69`).
+/// Resolve a `RawMetricKey` (integer ID or named string) into a validated `u16` metric key.
 pub fn resolve_metric_key(raw: &RawMetricKey) -> Result<u16, ConfigError> {
     match raw {
         RawMetricKey::Id(id) => {
-            if *id <= 69 {
+            if *id <= OffensiveContextMetric::LAST_KEY {
                 Ok(*id)
             } else {
                 Err(ConfigError::Validation(format!(
-                    "metric_key ID {} out of valid range 0..=69",
-                    id
+                    "metric_key ID {} out of valid range 0..={}",
+                    id,
+                    OffensiveContextMetric::LAST_KEY
                 )))
             }
         }
@@ -160,434 +168,35 @@ pub fn validate_badges(badges: &[BadgeDef]) -> Result<BTreeMap<String, u16>, Con
     Ok(map)
 }
 
-pub fn compile_playbook(raw: RawPlaybookFile) -> Result<CompiledPlaybook, ConfigError> {
-    let play_id = PlayId::new(&raw.play_id)
-        .map_err(|e| ConfigError::Validation(format!("invalid play_id: {e}")))?;
-    if raw.role_priority.len() != 5 {
-        return Err(ConfigError::Validation(format!(
-            "playbook {} role_priority len must be 5",
-            raw.play_id
-        )));
-    }
-    let mut seen_prio = [false; 5];
-    let mut role_priority = [0u8; 5];
-    for (i, &v) in raw.role_priority.iter().enumerate() {
-        if (v as usize) >= 5 || seen_prio[v as usize] {
-            return Err(ConfigError::Validation(format!(
-                "playbook {} role_priority must be a permutation of 0..5",
-                raw.play_id
-            )));
-        }
-        seen_prio[v as usize] = true;
-        role_priority[i] = v;
-    }
-
-    let mut slot_weights: [Vec<(u16, f64)>; 5] = Default::default();
-    for sw in raw.slot_weights {
-        if (sw.role_slot as usize) >= 5 {
-            return Err(ConfigError::Validation(format!(
-                "playbook {} invalid role_slot {}",
-                raw.play_id, sw.role_slot
-            )));
-        }
-        let mut terms: Vec<(u16, f64)> = Vec::with_capacity(sw.terms.len());
-        for (raw_k, w) in sw.terms {
-            let k = resolve_metric_key(&raw_k)?;
-            if !is_player_slot_metric_key(k) {
-                return Err(ConfigError::Validation(format!(
-                    "playbook {} slot_weights metric_key {} is not a player slot metric",
-                    raw.play_id, k
-                )));
-            }
-            if !w.is_finite() {
-                return Err(ConfigError::Validation("non-finite slot weight".to_owned()));
-            }
-            terms.push((k, w));
-        }
-        // Canonical deterministic SlotMetricKey ascending sort + merge duplicate keys
-        terms.sort_by_key(|&(k, _)| k);
-        let mut merged: Vec<(u16, f64)> = Vec::with_capacity(terms.len());
-        for (k, w) in terms {
-            if let Some(last) = merged.last_mut() {
-                if last.0 == k {
-                    last.1 += w;
-                    continue;
-                }
-            }
-            merged.push((k, w));
-        }
-        slot_weights[sw.role_slot as usize] = merged;
-    }
-
-    if raw.initial_positions.len() != 5 {
-        return Err(ConfigError::Validation(format!(
-            "playbook {} must define exactly 5 initial_positions",
-            raw.play_id
-        )));
-    }
-    let mut initial_positions = [(0u8, 0u8, 0.0f64, 0.0f64); 5];
-    for (i, pos) in raw.initial_positions.into_iter().enumerate() {
-        if !pos.dx_m.is_finite() || !pos.dy_m.is_finite() {
-            return Err(ConfigError::Validation(
-                "non-finite initial position".to_owned(),
-            ));
-        }
-        initial_positions[i] = (pos.anchor_kind, pos.side_tag, pos.dx_m, pos.dy_m);
-    }
-
-    if raw.phases.is_empty() || raw.phases.len() > 12 {
-        return Err(ConfigError::Validation(format!(
-            "playbook {} must contain 1..=12 phases, got {}",
-            raw.play_id,
-            raw.phases.len()
-        )));
-    }
-    let mut phases = Vec::with_capacity(raw.phases.len());
-    for ph in raw.phases {
-        if ph.actions.len() != 5 {
-            return Err(ConfigError::Validation(format!(
-                "playbook {} phase must contain exactly 5 actions",
-                raw.play_id
-            )));
-        }
-        let exit_trigger_kind =
-            PhaseExitTriggerKind::from_u8(ph.exit_trigger_kind).ok_or_else(|| {
-                ConfigError::Validation(format!(
-                    "playbook {} has invalid exit_trigger_kind {} (expected 0..=3)",
-                    raw.play_id, ph.exit_trigger_kind
-                ))
-            })?;
-        let mut actions = [(0u8, 0u8, 0u8, 0u8, 0.0f64, 0.0f64, 0.0f64); 5];
-        for (i, row) in ph.actions.into_iter().enumerate() {
-            if !row.4.is_finite() || !row.5.is_finite() || !row.6.is_finite() {
-                return Err(ConfigError::Validation(
-                    "non-finite phase action float".to_owned(),
-                ));
-            }
-            actions[i] = row;
-        }
-        phases.push(CompiledPlayPhase {
-            base_epv: ph.base_epv,
-            max_duration_ds: ph.max_duration_ds,
-            exit_trigger_kind,
-            exit_target_role: ph.exit_target_role,
-            exit_fallback_ds: ph.exit_fallback_ds,
-            actions,
-        });
-    }
-
-    Ok(CompiledPlaybook {
-        play_id,
-        min_shot_clock_ds: raw.min_shot_clock_ds,
-        allow_mirror: raw.allow_mirror,
-        role_priority,
-        slot_weights,
-        initial_positions,
-        phases,
-    })
-}
-
-pub fn compile_playbook_graph(
-    play_id: PlayId,
-    raw: crate::loader::RawPlayGraphV2,
-) -> Result<CompiledPlaybookGraphV2, ConfigError> {
-    let mut nodes = Vec::with_capacity(raw.nodes.len());
-    for node in raw.nodes {
-        if node.actions.len() != 5 {
-            return Err(ConfigError::Validation(format!(
-                "playbook {play_id} graph node {} must contain exactly 5 actions",
-                node.node_id
-            )));
-        }
-        let mut actions = [CompiledActionV2 {
-            action_kind: PlayActionKindV2::SpaceAnchor,
-            anchor_kind: 0,
-            side_tag: 0,
-            target_role: 0,
-            dx_m: 0.0,
-            dy_m: 0.0,
-            tempo: 0.8,
-            screen_angle_rad: 0.0,
-            cut_kind: 0,
-        }; 5];
-        for (index, action) in node.actions.into_iter().enumerate() {
-            actions[index] = CompiledActionV2 {
-                action_kind: action.action_kind,
-                anchor_kind: action.anchor_kind,
-                side_tag: action.side_tag,
-                target_role: action.target_role,
-                dx_m: action.dx_m,
-                dy_m: action.dy_m,
-                tempo: action.tempo,
-                screen_angle_rad: action.screen_angle_rad,
-                cut_kind: action.cut_kind,
-            };
-        }
-        nodes.push(CompiledPlayNodeV2 {
-            node_id: node.node_id,
-            actions,
-            max_duration_ds: node.max_duration_ds,
-            fallback_node: node.fallback_node,
-        });
-    }
-    nodes.sort_by_key(|node| node.node_id);
-    let mut edges = raw.edges;
-    edges.sort_by_key(|edge| (edge.from_node, edge.priority));
-    let graph = CompiledPlaybookGraphV2 {
-        play_id,
-        initial_node: raw.initial_node,
-        nodes,
-        edges,
-    };
-    graph.validate().map_err(|error| {
-        ConfigError::Validation(format!("invalid playbook graph {}: {error}", graph.play_id))
-    })?;
-    Ok(graph)
-}
-
-#[cfg(test)]
-mod playbook_graph_validation_tests {
-    use super::compile_playbook_graph;
-    use crate::loader::{RawPlayActionV2, RawPlayGraphV2, RawPlayNodeV2};
-    use hoops_core::{
-        CompiledPlayEdgeV2, CompiledPlaybookGraphV2, PlayActionKindV2, PlayEdgeConditionV2, PlayId,
-    };
-
-    fn action(kind: PlayActionKindV2, target_role: u8) -> RawPlayActionV2 {
-        RawPlayActionV2 {
-            action_kind: kind,
-            anchor_kind: 4,
-            side_tag: 0,
-            target_role,
-            dx_m: 0.0,
-            dy_m: 0.0,
-            tempo: 0.9,
-            screen_angle_rad: 0.0,
-            cut_kind: 0,
-        }
-    }
-
-    fn node(node_id: u8, fallback_node: Option<u8>) -> RawPlayNodeV2 {
-        RawPlayNodeV2 {
-            node_id,
-            max_duration_ds: 20,
-            fallback_node,
-            actions: vec![
-                action(PlayActionKindV2::DribbleHold, 0),
-                action(PlayActionKindV2::SetScreen, 0),
-                action(PlayActionKindV2::SpaceAnchor, 0),
-                action(PlayActionKindV2::SpaceAnchor, 0),
-                action(PlayActionKindV2::SpaceAnchor, 0),
-            ],
-        }
-    }
-
-    fn edge(from_node: u8, to_node: u8, priority: u8) -> CompiledPlayEdgeV2 {
-        CompiledPlayEdgeV2 {
-            from_node,
-            to_node,
-            priority,
-            condition: PlayEdgeConditionV2::AfterDs { ds: 5 },
-        }
-    }
-
-    fn valid_graph() -> RawPlayGraphV2 {
-        RawPlayGraphV2 {
-            initial_node: 0,
-            nodes: vec![node(0, Some(1)), node(1, None)],
-            edges: vec![edge(0, 1, 0)],
-        }
-    }
-
-    fn compile(raw: RawPlayGraphV2) -> Result<CompiledPlaybookGraphV2, crate::error::ConfigError> {
-        compile_playbook_graph(PlayId::new("graph_play").unwrap(), raw)
-    }
-
-    #[test]
-    fn compile_playbook_graph_accepts_a_valid_conditional_dag() {
-        let graph = compile(valid_graph()).expect("valid graph");
-        assert_eq!(graph.initial_node, 0);
-        assert_eq!(graph.nodes.len(), 2);
-        assert_eq!(graph.edges.len(), 1);
-        assert_eq!(graph.nodes[0].fallback_node, Some(1));
-    }
-
-    #[test]
-    fn compile_playbook_graph_rejects_cycles() {
-        let mut raw = valid_graph();
-        raw.edges.push(edge(1, 0, 0));
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("cycle"),
-            "a cyclic graph must be rejected, got {error}"
-        );
-    }
-
-    #[test]
-    fn compile_playbook_graph_rejects_unreachable_nodes() {
-        let mut raw = valid_graph();
-        raw.nodes.push(node(2, None));
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("unreachable_node"),
-            "an unreachable node must be rejected, got {error}"
-        );
-    }
-
-    #[test]
-    fn compile_playbook_graph_rejects_unknown_edge_targets_and_priorities() {
-        let mut raw = valid_graph();
-        raw.edges.push(edge(0, 7, 1));
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("endpoints_or_priority"),
-            "an unknown edge target must be rejected, got {error}"
-        );
-
-        let mut raw = valid_graph();
-        raw.edges.push(edge(0, 1, 0));
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("endpoints_or_priority"),
-            "a duplicate edge priority must be rejected, got {error}"
-        );
-    }
-
-    #[test]
-    fn compile_playbook_graph_rejects_invalid_initial_node_and_self_fallback() {
-        let mut raw = valid_graph();
-        raw.initial_node = 5;
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("initial_node"),
-            "an unknown initial node must be rejected, got {error}"
-        );
-
-        let mut raw = valid_graph();
-        raw.nodes[0].fallback_node = Some(0);
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("fallback_target"),
-            "a self-referencing fallback must be rejected, got {error}"
-        );
-    }
-
-    #[test]
-    fn compile_playbook_graph_rejects_more_than_four_concurrent_screens() {
-        let mut raw = valid_graph();
-        for action in &mut raw.nodes[0].actions {
-            action.action_kind = PlayActionKindV2::SetScreen;
-        }
-        raw.nodes[0]
-            .actions
-            .push(action(PlayActionKindV2::SetScreen, 0));
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("exactly 5 actions"),
-            "a node must carry exactly five actions, got {error}"
-        );
-    }
-
-    #[test]
-    fn compile_playbook_graph_rejects_non_finite_action_parameters() {
-        let mut raw = valid_graph();
-        raw.nodes[0].actions[0].tempo = f64::NAN;
-        let error = compile(raw).unwrap_err().to_string();
-        assert!(
-            error.contains("parameters"),
-            "a non-finite action parameter must be rejected, got {error}"
-        );
-    }
-}
-
-/// Compile a team's defense strategy extension (§9 P5 / opponent adjustments).
-pub fn compile_team_defense_strategy(
-    raw: crate::loader::RawDefenseStrategy,
-) -> Result<CompiledTeamDefenseStrategyV2, ConfigError> {
-    let mut adjustments = Vec::with_capacity(raw.opponent_adjustments.len());
-    for adjustment in raw.opponent_adjustments {
-        let opponent_team_id = GameplanId::new(&adjustment.opponent_team_id).map_err(|error| {
-            ConfigError::Validation(format!(
-                "invalid opponent_team_id {}: {error}",
-                adjustment.opponent_team_id
-            ))
-        })?;
-        adjustments.push(CompiledOpponentAdjustmentV2 {
-            adjustment: adjustment.adjustment,
-            opponent_team_id,
-            target: adjustment.target,
-            strength: adjustment.strength,
-        });
-    }
-    let strategy = CompiledTeamDefenseStrategyV2 {
-        domino_rotation: raw.domino_rotation,
-        opponent_adjustments: adjustments,
-        lineup_constraints: CompiledLineupConstraintsV2 {
-            min_primary_creators: raw.lineup_constraints.min_primary_creators,
-            min_spacers: raw.lineup_constraints.min_spacers,
-            min_point_of_attack: raw.lineup_constraints.min_point_of_attack,
-            min_rim_protectors: raw.lineup_constraints.min_rim_protectors,
-            closing_five_small_ball_exempt: raw.lineup_constraints.closing_five_small_ball_exempt,
-        },
-        closing_lineup_ranks: raw.closing_lineup_ranks,
-        stagger_groups: raw.stagger_groups,
-        sideline_trap_enabled: raw.sideline_trap_enabled,
-        possession_platoons: raw.possession_platoons,
-    };
-    strategy
-        .validate()
-        .map_err(|error| ConfigError::Validation(format!("invalid defense strategy: {error}")))?;
-    Ok(strategy)
-}
-
-#[cfg(test)]
-mod playbook_phase_validation_tests {
-    use super::compile_playbook;
-    use crate::loader::RawPlaybookFile;
-    use hoops_core::PhaseExitTriggerKind;
-
-    const PLAYBOOK: &str = include_str!("../../../configs/playbooks/five_out_delay.toml");
-
-    #[test]
-    fn compile_playbook_preserves_the_four_frozen_exit_trigger_codes() {
-        let expected = [
-            PhaseExitTriggerKind::TimerFallbackOnly,
-            PhaseExitTriggerKind::OnScreenContact,
-            PhaseExitTriggerKind::OnPassCompleted,
-            PhaseExitTriggerKind::OnPlayerReachedAnchor,
-        ];
-        for (code, trigger) in expected.into_iter().enumerate() {
-            let mut raw: RawPlaybookFile = toml::from_str(PLAYBOOK).unwrap();
-            raw.phases[0].exit_trigger_kind = code as u8;
-            let compiled = compile_playbook(raw).unwrap();
-            assert_eq!(compiled.phases[0].exit_trigger_kind, trigger);
-        }
-    }
-
-    #[test]
-    fn compile_playbook_rejects_unknown_exit_trigger_codes() {
-        let mut raw: RawPlaybookFile = toml::from_str(PLAYBOOK).unwrap();
-        raw.phases[0].exit_trigger_kind = 4;
-        let error = compile_playbook(raw).unwrap_err();
-        assert!(error.to_string().contains("invalid exit_trigger_kind 4"));
-    }
-}
-
 fn compile_predicate(raw: RawPredicateExpr) -> Result<PredicateExpr, ConfigError> {
+    compile_predicate_in_context(raw, false)
+}
+
+pub(crate) fn compile_offensive_read_predicate(
+    raw: RawPredicateExpr,
+) -> Result<PredicateExpr, ConfigError> {
+    compile_predicate_in_context(raw, true)
+}
+
+fn compile_predicate_in_context(
+    raw: RawPredicateExpr,
+    offensive_read: bool,
+) -> Result<PredicateExpr, ConfigError> {
+    let compile_child = |raw| compile_predicate_in_context(raw, offensive_read);
     let expr = match raw {
         RawPredicateExpr::All { items } => PredicateExpr::All(
             items
                 .into_iter()
-                .map(compile_predicate)
+                .map(compile_child)
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         RawPredicateExpr::Any { items } => PredicateExpr::Any(
             items
                 .into_iter()
-                .map(compile_predicate)
+                .map(compile_child)
                 .collect::<Result<Vec<_>, _>>()?,
         ),
-        RawPredicateExpr::Not { inner } => PredicateExpr::Not(Box::new(compile_predicate(*inner)?)),
+        RawPredicateExpr::Not { inner } => PredicateExpr::Not(Box::new(compile_child(*inner)?)),
         RawPredicateExpr::Cmp {
             subject,
             metric_key,
@@ -607,10 +216,14 @@ fn compile_predicate(raw: RawPredicateExpr) -> Result<PredicateExpr, ConfigError
                 )));
             }
             let key = resolve_metric_key(&metric_key)?;
-            if subject == 4 && !is_context_metric_key(key) {
+            let offensive_context = (OffensiveContextMetric::FIRST_KEY
+                ..=OffensiveContextMetric::LAST_KEY)
+                .contains(&key);
+            if subject == 4
+                && !(is_context_metric_key(key) || (offensive_read && offensive_context))
+            {
                 return Err(ConfigError::Validation(format!(
-                    "context predicate (subject=4) requires context metric_key 54..=59, got {}",
-                    key
+                    "context predicate (subject=4) cannot use metric_key {key} here"
                 )));
             }
             if subject < 4 && !is_player_slot_metric_key(key) {
@@ -632,13 +245,20 @@ fn compile_predicate(raw: RawPredicateExpr) -> Result<PredicateExpr, ConfigError
             }
         }
     };
-    if expr.depth() > 4 {
+    if expr.depth() > PredicateExpr::MAX_DEPTH {
         return Err(ConfigError::Validation(format!(
-            "predicate nesting depth {} exceeds maximum 4",
-            expr.depth()
+            "predicate nesting depth {} exceeds maximum {}",
+            expr.depth(),
+            PredicateExpr::MAX_DEPTH,
         )));
     }
     Ok(expr)
+}
+
+pub(crate) fn compile_predicate_public(
+    raw: RawPredicateExpr,
+) -> Result<PredicateExpr, ConfigError> {
+    compile_predicate(raw)
 }
 
 pub fn compile_defense(raw: RawDefenseFile) -> Result<CompiledDefenseGameplan, ConfigError> {
@@ -709,6 +329,21 @@ pub fn compile_defense(raw: RawDefenseFile) -> Result<CompiledDefenseGameplan, C
         });
     }
 
+    let offball_screen_rules = raw
+        .offball_screen_rules
+        .into_iter()
+        .map(|rule| {
+            Ok(CompiledOffBallScreenRule {
+                style: rule.style,
+                predicates: rule
+                    .predicates
+                    .into_iter()
+                    .map(compile_predicate)
+                    .collect::<Result<_, _>>()?,
+                coverage: rule.coverage,
+            })
+        })
+        .collect::<Result<_, ConfigError>>()?;
     let mut adaptation_triggers = Vec::with_capacity(raw.adaptation_triggers.len());
     for at in raw.adaptation_triggers {
         adaptation_triggers.push(CompiledAdaptationTrigger {
@@ -727,7 +362,22 @@ pub fn compile_defense(raw: RawDefenseFile) -> Result<CompiledDefenseGameplan, C
         });
     }
 
-    Ok(CompiledDefenseGameplan {
+    let mut adjustments = Vec::with_capacity(raw.opponent_adjustments.len());
+    for adjustment in raw.opponent_adjustments {
+        let opponent_team_id = GameplanId::new(&adjustment.opponent_team_id).map_err(|error| {
+            ConfigError::Validation(format!(
+                "invalid opponent_team_id {}: {error}",
+                adjustment.opponent_team_id
+            ))
+        })?;
+        adjustments.push(CompiledOpponentAdjustmentV2 {
+            adjustment: adjustment.adjustment,
+            opponent_team_id,
+            target: adjustment.target,
+            strength: adjustment.strength,
+        });
+    }
+    let strategy = CompiledDefenseGameplan {
         gameplan_id,
         base_scheme: raw.base_scheme,
         switch_max_height_diff_cm: raw.switch_max_height_diff_cm,
@@ -740,8 +390,28 @@ pub fn compile_defense(raw: RawDefenseFile) -> Result<CompiledDefenseGameplan, C
         scram_switch_enabled: raw.scram_switch_enabled,
         peel_switch_enabled: raw.peel_switch_enabled,
         pnr_rules,
+        offball_screen_rules,
         adaptation_triggers,
-    })
+        domino_rotation: raw.domino_rotation,
+        opponent_adjustments: adjustments,
+        lineup_constraints: raw
+            .lineup_constraints
+            .map(|constraints| CompiledLineupConstraintsV2 {
+                min_primary_creators: constraints.min_primary_creators,
+                min_spacers: constraints.min_spacers,
+                min_point_of_attack: constraints.min_point_of_attack,
+                min_rim_protectors: constraints.min_rim_protectors,
+                closing_five_small_ball_exempt: constraints.closing_five_small_ball_exempt,
+            }),
+        closing_lineup_ranks: raw.closing_lineup_ranks,
+        stagger_groups: raw.stagger_groups,
+        sideline_trap_enabled: raw.sideline_trap_enabled,
+        possession_platoons: raw.possession_platoons,
+    };
+    strategy.validate().map_err(|error| {
+        ConfigError::Validation(format!("invalid defense {}: {error}", gameplan_id))
+    })?;
+    Ok(strategy)
 }
 
 fn apply_functional_override(
@@ -797,8 +467,6 @@ pub fn compile_team(
     raw: RawTeamFile,
     ruleset: &RuleSet,
     badge_map: &BTreeMap<String, u16>,
-    playbooks: &[CompiledPlaybook],
-    defenses: &[CompiledDefenseGameplan],
 ) -> Result<CompiledTeamSnapshot, ConfigError> {
     validate_id_string(&raw.team_id)
         .map_err(|e| ConfigError::Validation(format!("invalid team_id: {e}")))?;
@@ -812,68 +480,8 @@ pub fn compile_team(
         )));
     }
 
-    if !defenses
-        .iter()
-        .any(|d| d.gameplan_id.as_str() == raw.tactics.defensive_gameplan_id)
-    {
-        return Err(ConfigError::UnknownRef {
-            kind: "defensive_gameplan",
-            id: raw.tactics.defensive_gameplan_id,
-        });
-    }
-    for (pid, w) in &raw.tactics.play_weights {
-        if !w.is_finite() || *w < 0.0 {
-            return Err(ConfigError::Validation("invalid play weight".to_owned()));
-        }
-        if !playbooks.iter().any(|p| p.play_id.as_str() == pid) {
-            return Err(ConfigError::UnknownRef {
-                kind: "playbook",
-                id: pid.clone(),
-            });
-        }
-    }
-
     let primary_handlers = InlinePlayerList::from_slice(&raw.tactics.primary_handlers)
         .map_err(|e| ConfigError::Validation(format!("invalid primary_handlers: {e}")))?;
-    let def_id = GameplanId::new(&raw.tactics.defensive_gameplan_id)
-        .map_err(|e| ConfigError::Validation(format!("invalid defensive_gameplan_id: {e}")))?;
-
-    if raw.tactics.rotation_script.stints.len() > 32 {
-        return Err(ConfigError::Validation(format!(
-            "team {} rotation_script stints {} exceeds maximum 32",
-            raw.team_id,
-            raw.tactics.rotation_script.stints.len()
-        )));
-    }
-    let mut stints = Vec::with_capacity(raw.tactics.rotation_script.stints.len());
-    for st in raw.tactics.rotation_script.stints {
-        if st.target_lineup_ranks.len() != 5 {
-            return Err(ConfigError::Validation(
-                "rotation stint target_lineup_ranks len must be 5".to_owned(),
-            ));
-        }
-        if st.start_game_clock_ds < st.end_game_clock_ds {
-            return Err(ConfigError::Validation(format!(
-                "rotation stint start_game_clock_ds ({}) < end_game_clock_ds ({})",
-                st.start_game_clock_ds, st.end_game_clock_ds
-            )));
-        }
-        let mut ranks = [0u8; 5];
-        for (i, &r) in st.target_lineup_ranks.iter().enumerate() {
-            if (r as usize) >= raw.players.len() {
-                return Err(ConfigError::Validation(format!(
-                    "rotation stint rank {r} out of roster bounds"
-                )));
-            }
-            ranks[i] = r;
-        }
-        stints.push(CompiledRotationStint {
-            quarter_mask: st.quarter_mask,
-            start_game_clock_ds: st.start_game_clock_ds,
-            end_game_clock_ds: st.end_game_clock_ds,
-            target_lineup_ranks: ranks,
-        });
-    }
 
     let mut players = Vec::with_capacity(raw.players.len());
     let mut seen_pids = BTreeSet::new();
@@ -944,14 +552,11 @@ pub fn compile_team(
             transition_push: raw.tactics.transition_push,
             default_spacing: raw.tactics.default_spacing,
             primary_handlers,
-            play_weights: raw.tactics.play_weights,
             orb_crash_count: raw.tactics.orb_crash_count,
-            defensive_gameplan_id: def_id,
             sag_off_3pt_threshold: raw.tactics.sag_off_3pt_threshold,
             foul_up_three_policy: raw.tactics.foul_up_three_policy,
             matchup_overrides: raw.tactics.matchup_overrides,
             full_court_press_clutch: raw.tactics.full_court_press_clutch,
-            rotation_script: CompiledRotationScript { stints },
         },
         players,
     })

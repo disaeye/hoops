@@ -1,0 +1,12 @@
+topology_id = "horns"
+anchors = [
+  { dist_rim_m = 4.6, angle_rad = 0.78, side_policy = "strong", float_radius_m = 0.6 },
+  { dist_rim_m = 4.6, angle_rad = -0.78, side_policy = "weak", float_radius_m = 0.6 },
+  { dist_rim_m = 7.0, angle_rad = 2.45, side_policy = "strong", float_radius_m = 0.7 },
+  { dist_rim_m = 7.0, angle_rad = -2.45, side_policy = "weak", float_radius_m = 0.7 },
+  { dist_rim_m = 7.2, angle_rad = 0.0, side_policy = "center", float_radius_m = 0.75 },
+]
+slot_role_prefs = ["hub_big", "hub_big", "shooter", "shooter", "primary_creator"]
+drift_gain = 0.65
+lift_gain = 0.45
+fill_behind_gain = 0.55

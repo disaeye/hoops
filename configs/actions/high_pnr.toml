@@ -1,0 +1,14 @@
+action_id = "high_pnr"
+min_shot_clock_ds = 100
+
+[[steps]]
+advance_on = { kind = "screen_contact", timeout_ds = 20 }
+primitives = [
+  { kind = "ball_screen", handler = "primary_creator", screener = "hub_big", side = "toward_middle", roll_bias = 0.65, pop_bias = 0.35, angle_bias_rad = 0.0 },
+]
+
+[[steps]]
+advance_on = { kind = "pass_completed", role = "hub_big", timeout_ds = 18 }
+primitives = [
+  { kind = "off_ball_screen", screener = "rim_runner", beneficiary = "movement_shooter", style = "flare" },
+]
