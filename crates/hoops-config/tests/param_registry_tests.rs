@@ -4,7 +4,7 @@ use hoops_config::{
     extract_tunables_entries, validate_tunables_with_registry, ConfigBundle, ParamClass,
     ParamRegistryFile, ParamStatus, MAX_ACTIVE_CLASS_D_CAP,
 };
-use hoops_core::EngineTunables;
+use hoops_core::{EngineTunables, PhysicsTunables};
 
 fn workspace_configs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs")
@@ -60,6 +60,12 @@ fn real_configs_tunables_and_registry_pass_full_validation() {
     assert_eq!(
         bundle.tunables.tunables_schema_version,
         EngineTunables::WIRE_V2
+    );
+    // Freeze gate: default_v1.toml physics values must strictly equal frozen world_physics SSOT.
+    assert_eq!(
+        bundle.tunables.physics,
+        PhysicsTunables::frozen(),
+        "default_v1.toml physics fields drifted from frozen world_physics SSOT"
     );
 }
 
