@@ -437,7 +437,7 @@ pub fn actor_body_half_extents(
         return (depth, shoulder * 0.94);
     }
     match action {
-        crate::enums::PlayerActionState::SetScreen if speed_m_s <= 0.90 => {
+        crate::enums::PlayerActionState::SetScreen if speed_m_s <= crate::world_physics::SCREEN_PLANTED_MAX_SPEED_M_S => {
             (depth, physical.screen_half_width_m())
         }
         crate::enums::PlayerActionState::BoxOut => (depth + 0.015, physical.screen_half_width_m()),

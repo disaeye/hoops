@@ -57,10 +57,16 @@ impl LocomotionProfile {
     }
 
     pub(in crate::engine) fn for_player(mut self, snap: &CompiledPlayerSnapshot) -> Self {
-        let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
-        let speed = f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0;
-        self.lateral_cap *= (0.7 + 0.3 * agility) / (0.7 + 0.3 * speed);
-        self.lateral_acc *= 0.7 + 0.3 * agility;
+        let agi = snap.attributes[AttrIdx::LateralAgility];
+        let base = crate::world_physics::LOCOMOTION_PARAMS;
+        self.lateral_cap =
+            crate::world_physics::lateral_cap_ratio(agi) * (self.lateral_cap / base[0]);
+        self.backward_cap =
+            crate::world_physics::backward_cap_ratio(agi) * (self.backward_cap / base[1]);
+        self.lateral_acc =
+            crate::world_physics::lateral_acc_ratio(agi) * (self.lateral_acc / base[2]);
+        self.backward_acc =
+            crate::world_physics::backward_acc_ratio(agi) * (self.backward_acc / base[3]);
         self
     }
 }
@@ -478,8 +484,11 @@ impl SimulationEngine {
         t: &PhysicsTunables,
         snap: &CompiledPlayerSnapshot,
     ) -> f64 {
-        let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
-        t.locomotion_params[4] + 3.5 * agility
+        let base_rate = crate::world_physics::LOCOMOTION_PARAMS[4];
+        crate::world_physics::turn_rate_rad_s(
+            snap.attributes[AttrIdx::LateralAgility],
+            snap.physical.weight_kg,
+        ) * (t.locomotion_params[4] / base_rate)
     }
 
     #[inline]
@@ -645,7 +654,7 @@ impl SimulationEngine {
     ) -> [(f64, f64); crate::physics::MAX_CCD_ACTORS] {
         const DT_S: f64 = 0.1;
         const GRAVITY: f64 = crate::model::GRAVITY_M_S2;
-        const MAX_MU_FLOOR: f64 = 1.35;
+        const MAX_MU_FLOOR: f64 = crate::world_physics::MAX_MU_FLOOR;
 
         let home_slots = self.state.team_states[0].active_lineup_slots;
         let away_slots = self.state.team_states[1].active_lineup_slots;
@@ -1941,14 +1950,23 @@ impl SimulationEngine {
         let jump_h_apex = jump_vz * t_apex - gravity_drop_apex;
         let dx_apex = ball_pos[0] - p.x_m + (ball_velocity[0] - p.vx_m_s) * t_apex;
         let dy_apex = ball_pos[1] - p.y_m + (ball_velocity[1] - p.vy_m_s) * t_apex;
+        let rebound_reach_m =
+            crate::world_physics::rebound_reach_m(snap.physical.reach_radius_m());
         let in_aerial_contest_window = ball_pos[2] >= 1.80
             && ball_pos[2] <= 3.70
             && ball_velocity[2] <= 0.35
             && ball_z_apex >= 1.75
             && ball_z_apex <= standing_reach_m + jump_h_apex + 0.35
-            && dx_apex * dx_apex + dy_apex * dy_apex <= 1.65 * 1.65;
+            && dx_apex * dx_apex + dy_apex * dy_apex <= rebound_reach_m * rebound_reach_m;
         if in_aerial_contest_window
-            || rebound_jump_can_reach(p, ball_pos, ball_velocity, standing_reach_m, jump_vz)
+            || rebound_jump_can_reach(
+                p,
+                ball_pos,
+                ball_velocity,
+                standing_reach_m,
+                rebound_reach_m,
+                jump_vz,
+            )
         {
             Some(jump_vz)
         } else {
@@ -1981,12 +1999,14 @@ impl SimulationEngine {
                 let plan = plans[slot];
                 let rank = (r as usize) - team_idx * 15;
                 let snap = &self.teams[team_idx].players[rank];
-                let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
-                    + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
-                        * (self.tunables.physics.max_offball_speed_min_max_m_s[1]
-                            - self.tunables.physics.max_offball_speed_min_max_m_s[0]);
-                let max_acc =
-                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                let max_spd = crate::world_physics::offball_speed_mps_with_bounds(
+                    snap.attributes[AttrIdx::TopSpeed],
+                    self.tunables.physics.max_offball_speed_min_max_m_s,
+                );
+                let max_acc = crate::world_physics::ground_accel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                );
                 let [tx, ty] = plan.target_xy;
                 let reb_spd_scale = plan.tempo.clamp(0.0, 1.0);
                 self.transient_target_xy[slot] = (tx, ty);
@@ -2098,10 +2118,13 @@ pub(in crate::engine) fn compute_rebound_jump_takeoff_vz(
     wedged_behind_boxout: bool,
     in_opposing_contact: bool,
 ) -> f64 {
-    let base_vz = 2.40 + (f64::from(vertical_attr) / 99.0) * 1.15;
-    let approach_bonus = (approach_speed_toward_ball_m_s.clamp(0.0, 4.5) / 4.5) * 0.20;
+    let no_step_h = crate::world_physics::no_step_vert_m(vertical_attr);
+    let max_h = crate::world_physics::max_vert_m(vertical_attr);
+    let approach_frac = approach_speed_toward_ball_m_s.clamp(0.0, 4.5) / 4.5;
+    let target_h = no_step_h + approach_frac * (max_h - no_step_h);
+    let base_vz = crate::world_physics::takeoff_vz_for_height_m(target_h);
     let fatigue_scale = (1.0 - 0.16 * fatigue.clamp(0.0, 1.0)).clamp(0.80, 1.0);
-    let raw_vz = (base_vz + approach_bonus) * fatigue_scale;
+    let raw_vz = base_vz * fatigue_scale;
     let suppression = match (wedged_behind_boxout, in_opposing_contact) {
         (true, true) => 0.58,
         (true, false) => 0.66,
@@ -2164,10 +2187,10 @@ fn rebound_jump_can_reach(
     ball: [f64; 3],
     ball_velocity: [f64; 3],
     standing_reach_m: f64,
+    rebound_reach_m: f64,
     jump_vz: f64,
 ) -> bool {
     const MIN_JUMP_BALL_HEIGHT_M: f64 = 1.75;
-    const REBOUND_REACH_M: f64 = 1.8;
     if ball[2] <= MIN_JUMP_BALL_HEIGHT_M {
         return false;
     }
@@ -2183,7 +2206,7 @@ fn rebound_jump_can_reach(
         }
         let dx = ball[0] - player.x_m + (ball_velocity[0] - player.vx_m_s) * dt;
         let dy = ball[1] - player.y_m + (ball_velocity[1] - player.vy_m_s) * dt;
-        dx * dx + dy * dy < REBOUND_REACH_M * REBOUND_REACH_M
+        dx * dx + dy * dy < rebound_reach_m * rebound_reach_m
     })
 }
 
@@ -2668,7 +2691,7 @@ mod wave_b_tests {
         let vz_wedged = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, true, false);
         let vz_both = compute_rebound_jump_takeoff_vz(85, 0.0, 2.5, true, true);
         assert!(
-            (2.4..=3.8).contains(&vz_open),
+            (2.9..=4.9).contains(&vz_open),
             "realistic takeoff vz: {vz_open}"
         );
         assert!(vz_open > vz_contact && vz_contact > vz_wedged && vz_wedged > vz_both);

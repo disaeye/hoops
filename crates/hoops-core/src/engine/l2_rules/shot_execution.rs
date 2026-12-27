@@ -760,7 +760,10 @@ pub(in crate::engine) fn can_release_block(zone: u8, min_def_d: f64, c_geom: f64
 /// L2/L3 SSOT defender contest vertical takeoff speed (m/s) from `Vertical` attribute (0..99).
 #[inline]
 pub(in crate::engine) fn defender_contest_takeoff(vert_attr: f64) -> f64 {
-    2.1 + (vert_attr / 99.0) * 1.3
+    let attr = vert_attr.round().clamp(0.0, 99.0) as u8;
+    crate::world_physics::takeoff_vz_for_height_m(
+        crate::world_physics::no_step_vert_m(attr) * 0.65,
+    )
 }
 
 /// L2 SSOT 防守起跳封盖状态提交：仅在防守人双脚着地且无上升初速度时触发起跳并返回 `true`。
@@ -782,7 +785,10 @@ pub(in crate::engine) fn try_trigger_defender_contest_jump(
 /// L2/L3 SSOT 球在空中飞行阶段的全力补防封盖起跳初速度（m/s，对应 `ShotCue::InFlight`，比出手瞬间干扰高 0.4 m/s）。
 #[inline]
 pub(in crate::engine) fn defender_flight_block_takeoff(vert_attr: f64) -> f64 {
-    2.5 + (vert_attr / 99.0) * 1.3
+    let attr = vert_attr.round().clamp(0.0, 99.0) as u8;
+    crate::world_physics::takeoff_vz_for_height_m(
+        crate::world_physics::no_step_vert_m(attr) * 0.85,
+    )
 }
 
 pub(in crate::engine) fn shot_action_for(form: ShotForm) -> PlayerActionState {

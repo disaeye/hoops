@@ -648,8 +648,10 @@ impl SimulationEngine {
             let ([tx, ty], nav_clamped) = {
                 let p = &self.state.players[usize::from(roster)];
                 let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
-                let max_decel =
-                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                let max_decel = crate::world_physics::ground_decel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                );
                 feasibility::project_nav_target(
                     &self.geom,
                     [p.x_m, p.y_m],
@@ -769,8 +771,10 @@ impl SimulationEngine {
                             let sc_urgent = self.state.shot_clock_ds.is_some_and(|s| s <= 70);
                             let paint_urgent = p_ref.paint_timer_ds >= 15;
                             let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
-                            let a_max = 4.8
-                                + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.0;
+                            let a_max = crate::world_physics::ground_accel_mps2(
+                                snap.attributes[AttrIdx::Acceleration],
+                                snap.physical.weight_kg,
+                            );
                             let v_jog =
                                 crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
                                     &self.tunables,
@@ -1138,6 +1142,19 @@ impl SimulationEngine {
                             )
                         }
                     }
+                };
+
+            // 若无球球员在活球期间因惯性冲出界外，垂直最短路径加速回场，避免沿边线/底线斜向平行滞留界外
+            let (tx, ty, speed_mode, action_override, holding_screen, facing_target) =
+                if self.state.game_phase == GamePhase::LiveBall
+                    && self.state.ball.owner_slot != Some(slot as u8)
+                    && !is_unplanted_catch_handler
+                    && self.geom.is_out_of_bounds(my_xy[0], my_xy[1])
+                {
+                    let (rx, ry) = nav_bounds.clamp(my_xy[0], my_xy[1]);
+                    (rx, ry, SpeedMode::Sprint, None, false, [rx, ry])
+                } else {
+                    (tx, ty, speed_mode, action_override, holding_screen, facing_target)
                 };
 
             let facing_rad = {
@@ -2166,12 +2183,14 @@ impl SimulationEngine {
                     }
                 };
 
-                let max_spd = self.tunables.physics.max_offball_speed_min_max_m_s[0]
-                    + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
-                        * (self.tunables.physics.max_offball_speed_min_max_m_s[1]
-                            - self.tunables.physics.max_offball_speed_min_max_m_s[0]);
-                let max_acc =
-                    6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+                let max_spd = crate::world_physics::offball_speed_mps_with_bounds(
+                    snap.attributes[AttrIdx::TopSpeed],
+                    self.tunables.physics.max_offball_speed_min_max_m_s,
+                );
+                let max_acc = crate::world_physics::ground_accel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                );
                 let (raw_tx, raw_ty) = if !during_shot_flight {
                     let p_cur = &self.state.players[r as usize];
                     let d_ball = libm::hypot(

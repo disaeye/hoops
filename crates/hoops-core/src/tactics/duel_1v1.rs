@@ -9,7 +9,7 @@ use crate::physics::CourtGeometry;
 use crate::state::PlayerRuntimeState;
 use crate::tunables::EngineTunables;
 
-const GRAVITY_M_S2: f64 = 9.81;
+const GRAVITY_M_S2: f64 = crate::world_physics::GRAVITY_M_S2;
 
 /// Public kinematic snapshot of a player for 1v1 duel evaluation.
 #[derive(Debug, Clone, Copy)]
@@ -45,33 +45,36 @@ impl DuelPlayerKinematics {
         is_on_ball_defender: bool,
     ) -> Self {
         let lp = tunables.physics.locomotion_params;
-        let top_spd = f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0;
-        let accel = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
-        let agility = f64::from(snap.attributes[AttrIdx::LateralAgility]) / 99.0;
-        let min_s = tunables.physics.max_offball_speed_min_max_m_s[0];
-        let max_s = tunables.physics.max_offball_speed_min_max_m_s[1];
-        let base_spd = min_s + top_spd * (max_s - min_s);
+        let base_lp = crate::world_physics::LOCOMOTION_PARAMS;
+        let agi_attr = snap.attributes[AttrIdx::LateralAgility];
+        let base_spd = crate::world_physics::offball_speed_mps_with_bounds(
+            snap.attributes[AttrIdx::TopSpeed],
+            tunables.physics.max_offball_speed_min_max_m_s,
+        );
         let max_speed_m_s = if is_on_ball_defender {
-            base_spd * 0.92
+            base_spd
         } else {
-            base_spd * 0.99
+            base_spd * crate::world_physics::drive_speed_ratio(snap.attributes[AttrIdx::BallHandle])
         };
-        let max_accel_m_s2 = if is_on_ball_defender {
-            8.5 + accel * 3.0
-        } else {
-            6.4 + accel * 3.0
-        };
-        let lat_cap = (lp[0] + 0.08 * agility).clamp(0.55, 0.96);
-        let back_cap = (lp[1] + 0.06 * agility).clamp(0.45, 0.85);
-        let lat_acc = (lp[2] + 0.08 * agility).clamp(0.50, 0.95);
-        let back_acc = (lp[3] + 0.06 * agility).clamp(0.40, 0.85);
+        let max_accel_m_s2 = crate::world_physics::ground_accel_mps2(
+            snap.attributes[AttrIdx::Acceleration],
+            snap.physical.weight_kg,
+        );
+        let lat_cap =
+            (crate::world_physics::lateral_cap_ratio(agi_attr) * (lp[0] / base_lp[0])).clamp(0.45, 0.95);
+        let back_cap =
+            (crate::world_physics::backward_cap_ratio(agi_attr) * (lp[1] / base_lp[1])).clamp(0.40, 0.85);
+        let lat_acc =
+            (crate::world_physics::lateral_acc_ratio(agi_attr) * (lp[2] / base_lp[2])).clamp(0.45, 0.95);
+        let back_acc =
+            (crate::world_physics::backward_acc_ratio(agi_attr) * (lp[3] / base_lp[3])).clamp(0.40, 0.85);
         let rec_pen = lp[5].clamp(0.25, 0.95);
         let rec_scale = if p.contact_recovery_ticks > 0 {
             rec_pen
         } else {
             1.0
         };
-        let turn_rate_rad_s = (lp[4] + 3.5 * agility) * rec_scale;
+        let turn_rate_rad_s = crate::world_physics::turn_rate_rad_s(agi_attr, snap.physical.weight_kg) * (lp[4] / base_lp[4]) * rec_scale;
         Self {
             x_m: p.x_m,
             y_m: p.y_m,

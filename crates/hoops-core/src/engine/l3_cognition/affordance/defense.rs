@@ -1627,7 +1627,10 @@ impl SimulationEngine {
             snap,
         )
         .max(4.5);
-        let my_max_acc = 6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+        let my_max_acc = crate::world_physics::ground_decel_mps2(
+            snap.attributes[AttrIdx::Acceleration],
+            snap.physical.weight_kg,
+        );
 
         // 1. 突破/篮下威胁强度 P_rim（完全连续，零硬阈值阶跃）
         let h_to_rim_x = ctx.rim_xy.0 - ctx.handler_xy[0];

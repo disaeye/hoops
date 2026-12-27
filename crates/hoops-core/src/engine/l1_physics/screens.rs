@@ -4,7 +4,7 @@ use crate::engine::{OffBallScreen, SimulationEngine};
 use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
 
 /// Maximum horizontal speed (m/s) for a legally planted stationary screen (L1/L2/L3 SSOT).
-pub(in crate::engine) const SCREEN_PLANTED_MAX_SPEED_M_S: f64 = 0.75;
+pub(in crate::engine) const SCREEN_PLANTED_MAX_SPEED_M_S: f64 = crate::world_physics::SCREEN_PLANTED_MAX_SPEED_M_S;
 
 /// Returns true iff horizontal velocity `(vx_m_s, vy_m_s)` satisfies the legal planted-screen
 /// stationary speed bound (`<= SCREEN_PLANTED_MAX_SPEED_M_S`).

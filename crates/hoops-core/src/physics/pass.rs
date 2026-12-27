@@ -54,7 +54,11 @@ pub fn dynamic_pass_speed_mps(
         HANDOFF => (chest_v * 0.58).clamp(5.5, 9.5),
         LOB => (chest_v * 0.64).clamp(6.5, (max_v * 0.68).max(6.5)),
         BOUNCE => (chest_v * 0.80).clamp(8.0, (max_v * 0.85).max(8.0)),
-        OUTLET => (chest_v * 0.96).clamp(min_v, (max_v * 0.82).max(min_v + 1.0)),
+        OUTLET => {
+            let [outlet_min, outlet_max] = crate::world_physics::PASS_OUTLET_SPEED_MIN_MAX;
+            let outlet_v = (outlet_min + (outlet_max - outlet_min) * base_u) * long_drag;
+            outlet_v.clamp(outlet_min, outlet_max)
+        }
         _ => chest_v,
     }
 }

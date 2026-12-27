@@ -8,7 +8,7 @@ use crate::physics::CourtGeometry;
 
 /// Nominal planar deceleration (m/s^2) of a loose rolling/bouncing basketball
 /// used for short-horizon inbounds playability projection.
-const LOOSE_BALL_PLANAR_DECEL_MPS2: f64 = 1.8;
+const LOOSE_BALL_PLANAR_DECEL_MPS2: f64 = crate::world_physics::BALL_ROLL_DECEL_M_S2;
 
 /// Safe baseline clearance (m) for legal pass reception without stepping OOB.
 pub(in crate::engine) const PASS_CATCH_MARGIN_X_M: f64 = 0.55;
@@ -17,10 +17,10 @@ pub(in crate::engine) const PASS_CATCH_MARGIN_X_M: f64 = 0.55;
 pub(in crate::engine) const PASS_CATCH_MARGIN_Y_M: f64 = 0.42;
 
 /// Standard baseline navigation clearance (m) for inbounds player pathing (L1/L3 SSOT).
-pub(in crate::engine) const NAV_MARGIN_X_M: f64 = 0.85;
+pub(in crate::engine) const NAV_MARGIN_X_M: f64 = crate::world_physics::NAV_MARGIN_X_M;
 
 /// Standard sideline navigation clearance (m) for inbounds player pathing (L1/L3 SSOT).
-pub(in crate::engine) const NAV_MARGIN_Y_M: f64 = 0.42;
+pub(in crate::engine) const NAV_MARGIN_Y_M: f64 = crate::world_physics::NAV_MARGIN_Y_M;
 
 /// Computes physical braking distance `d_stop = v^2 / (2 * a_dec)` along the player's
 /// current velocity vector, checks if pursuing `raw_target_xy` would carry the player

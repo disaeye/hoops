@@ -5,7 +5,7 @@ pub use crate::wire_schema_v1::{
 };
 
 pub const BALL_RADIUS_M: f64 = 0.1213;
-pub const GRAVITY_M_S2: f64 = 9.80665;
+pub const GRAVITY_M_S2: f64 = hoops_spec::world_physics::GRAVITY_M_S2;
 pub const RIM_RADIUS_M: f64 = 0.2286;
 pub const SUB_DS_UNITS: u32 = 10_000;
 

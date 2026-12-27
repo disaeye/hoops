@@ -89,7 +89,9 @@ impl SimulationEngine {
                     let p = &mut self.state.players[usize::from(r)];
                     let vertical =
                         self.teams[side].players[usize::from(r) % 15].attributes[AttrIdx::Vertical];
-                    p.vz_m_s = 2.70 + f64::from(vertical) * (1.30 / 99.0);
+                    p.vz_m_s = crate::world_physics::takeoff_vz_for_height_m(
+                        crate::world_physics::no_step_vert_m(vertical),
+                    );
                     p.action_state = PlayerActionState::ReboundJump;
                     p.action_timer_ds = 6;
                 }

@@ -952,7 +952,7 @@ mod m56_ssot_tests {
                 && (fiba.frontcourt_sideline_inbound_x(-1.0) + fiba_expected).abs() < 1e-6,
             "Frontcourt sideline inbound x must be 180-degree symmetric"
         );
-        assert!(is_screen_legally_planted_speed(0.5, 0.5));
+        assert!(is_screen_legally_planted_speed(0.25, 0.25));
         assert!(!is_screen_legally_planted_speed(
             SCREEN_PLANTED_MAX_SPEED_M_S + 0.05,
             0.0

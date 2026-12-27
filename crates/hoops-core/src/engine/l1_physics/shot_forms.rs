@@ -22,10 +22,14 @@ fn release_height(shooter: &CompiledPlayerSnapshot, lift: f64, form: ShotForm) -
 }
 
 pub(in crate::engine) fn shot_takeoff(shooter: &CompiledPlayerSnapshot, form: ShotForm) -> f64 {
-    let vertical = f64::from(shooter.attributes[crate::AttrIdx::Vertical]) / 99.0;
+    let vert_attr = shooter.attributes[crate::AttrIdx::Vertical];
     match form {
-        ShotForm::Dunk => 3.0 + 1.5 * vertical,
-        _ => 2.2 + 1.35 * vertical,
+        ShotForm::Dunk => crate::world_physics::takeoff_vz_for_height_m(
+            crate::world_physics::max_vert_m(vert_attr),
+        ),
+        _ => crate::world_physics::takeoff_vz_for_height_m(
+            crate::world_physics::no_step_vert_m(vert_attr) * 0.65,
+        ),
     }
 }
 

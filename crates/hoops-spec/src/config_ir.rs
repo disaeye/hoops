@@ -572,8 +572,15 @@ impl PhysicalProfile {
         (self.wingspan_cm * 0.5 / 100.0).clamp(0.85, 1.35)
     }
 
+    /// Maximum vertical reach (m) coupled to the player's `Vertical` attribute.
+    pub fn max_reach_z_m_for_vertical(&self, vertical_attr: u8) -> f64 {
+        (self.standing_reach_cm / 100.0 + crate::world_physics::max_vert_m(vertical_attr))
+            .clamp(2.6, 3.95)
+    }
+
+    /// Fallback P50 vertical reach when only `PhysicalProfile` is available.
     pub fn max_reach_z_m(&self) -> f64 {
-        (self.standing_reach_cm / 100.0 + 0.72).clamp(2.6, 3.85)
+        self.max_reach_z_m_for_vertical(65)
     }
 }
 
@@ -738,6 +745,14 @@ pub struct CompiledPlayerSnapshot {
     pub tendencies: PlayerTendencies,
     pub functional: PlayerFunctionalProfile,
     pub badge_indices: Vec<u16>,
+}
+
+impl CompiledPlayerSnapshot {
+    /// Maximum vertical reach (m) coupling standing reach with the player's `Vertical` rating.
+    pub fn max_reach_z_m(&self) -> f64 {
+        self.physical
+            .max_reach_z_m_for_vertical(self.attributes[AttrIdx::Vertical])
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

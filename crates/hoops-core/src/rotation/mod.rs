@@ -9,10 +9,10 @@ pub fn update_stamina_live_tick(
     high_contact_load: bool,
     tunables: &EngineTunables,
 ) {
-    let max_spd = tunables.physics.max_offball_speed_min_max_m_s[0]
-        + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0)
-            * (tunables.physics.max_offball_speed_min_max_m_s[1]
-                - tunables.physics.max_offball_speed_min_max_m_s[0]);
+    let max_spd = crate::world_physics::offball_speed_mps_with_bounds(
+        snap.attributes[AttrIdx::TopSpeed],
+        tunables.physics.max_offball_speed_min_max_m_s,
+    );
     let stamina_rating = f64::from(snap.attributes[AttrIdx::StaminaRating]);
     let stamina_factor = tunables.stamina.stamina_factor_base
         - tunables.stamina.stamina_factor_slope * (stamina_rating / 99.0);

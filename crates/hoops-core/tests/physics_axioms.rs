@@ -1422,11 +1422,11 @@ fn axiom_l1_ground_locomotion_is_role_blind_and_handler_dribble_bounded() {
     eng.state.players[r0].action_state = PlayerActionState::Sprint; // non-Drive in backcourt
     eng.state.ball.position_m = [-12.0, 0.0, 0.9];
 
-    let max_offball = eng.tunables.physics.max_offball_speed_min_max_m_s[0]
-        + (82.0 / 99.0)
-            * (eng.tunables.physics.max_offball_speed_min_max_m_s[1]
-                - eng.tunables.physics.max_offball_speed_min_max_m_s[0]);
-    let expected_dribble_cap = max_offball * (0.74 + 0.06 * (82.0 / 99.0));
+    let max_offball = hoops_core::world_physics::offball_speed_mps_with_bounds(
+        82,
+        eng.tunables.physics.max_offball_speed_min_max_m_s,
+    );
+    let expected_dribble_cap = max_offball * hoops_core::world_physics::drive_speed_ratio(82);
 
     for _ in 0..16 {
         eng.player_harnesses[0].motor.active = true;
@@ -1484,12 +1484,12 @@ fn axiom_defslide_no_double_anisotropy_discount() {
     };
 
     let eng_ref = make_l1_test_engine(1103);
-    let max_spd = eng_ref.tunables.physics.max_offball_speed_min_max_m_s[0]
-        + (82.0 / 99.0)
-            * (eng_ref.tunables.physics.max_offball_speed_min_max_m_s[1]
-                - eng_ref.tunables.physics.max_offball_speed_min_max_m_s[0]);
-    let lat_cap = eng_ref.tunables.physics.locomotion_params[0];
-    let back_cap = eng_ref.tunables.physics.locomotion_params[1];
+    let max_spd = hoops_core::world_physics::offball_speed_mps_with_bounds(
+        82,
+        eng_ref.tunables.physics.max_offball_speed_min_max_m_s,
+    );
+    let lat_cap = hoops_core::world_physics::lateral_cap_ratio(82);
+    let back_cap = hoops_core::world_physics::backward_cap_ratio(82);
 
     let v_lat = run_slide([0.0, -5.8], [0.0, 6.0]); // pure lateral (+y while facing -x)
     let v_back = run_slide([-5.0, 0.0], [10.0, 0.0]); // pure backpedal (+x while facing -x)

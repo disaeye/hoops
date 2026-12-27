@@ -257,38 +257,45 @@ pub struct CoachPrefs {
 
 /// Default locomotion anisotropy (revision 1 payloads carry no arrays).
 pub fn default_locomotion_params() -> [f64; 6] {
-    [0.84, 0.70, 0.80, 0.62, 4.5, 0.65]
+    crate::world_physics::LOCOMOTION_PARAMS
 }
 
 /// Default contact mechanics (revision 1 payloads carry no arrays).
 pub fn default_contact_params() -> [f64; 6] {
-    [6.0, 0.14, 1.15, 0.55, 8.0, 0.30]
+    crate::world_physics::CONTACT_PARAMS
 }
 
 /// Default shot wind-up timing (revision 1 payloads carry no arrays).
 pub fn default_shot_windup_params() -> [f64; 5] {
-    [2.0, 3.0, 3.0, 1.30, 9.0]
+    crate::world_physics::SHOT_WINDUP_PARAMS
 }
 
 /// Default ball ground response (revision 1 payloads carry no arrays).
 pub fn default_ball_ground_params() -> [f64; 3] {
-    [0.62, 0.80, 4.0]
+    crate::world_physics::BALL_GROUND_PARAMS
 }
 
-impl Default for PhysicsTunables {
-    fn default() -> Self {
+impl PhysicsTunables {
+    /// Frozen real-world physics SSOT values (never tuned during G3 calibration).
+    pub fn frozen() -> Self {
         Self {
-            max_offball_speed_min_max_m_s: [6.8, 8.4],
-            help_reaction_delay_min_max_ds: [1, 3],
-            pass_speed_min_max: [11.0, 18.5],
-            pass_intercept_cone_rad: 0.26,
-            shot_release_duration_ds: 3,
-            pivot_action_duration_ds: 3,
+            max_offball_speed_min_max_m_s: crate::world_physics::MAX_OFFBALL_SPEED_MIN_MAX_M_S,
+            help_reaction_delay_min_max_ds: crate::world_physics::HELP_REACTION_DELAY_MIN_MAX_DS,
+            pass_speed_min_max: crate::world_physics::PASS_SPEED_MIN_MAX,
+            pass_intercept_cone_rad: crate::world_physics::PASS_INTERCEPT_CONE_RAD,
+            shot_release_duration_ds: crate::world_physics::SHOT_RELEASE_DURATION_DS,
+            pivot_action_duration_ds: crate::world_physics::PIVOT_ACTION_DURATION_DS,
             locomotion_params: default_locomotion_params(),
             contact_params: default_contact_params(),
             shot_windup_params: default_shot_windup_params(),
             ball_ground_params: default_ball_ground_params(),
         }
+    }
+}
+
+impl Default for PhysicsTunables {
+    fn default() -> Self {
+        Self::frozen()
     }
 }
 

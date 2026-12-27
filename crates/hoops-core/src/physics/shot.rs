@@ -5,8 +5,8 @@ use crate::resolve::ShotForm;
 
 const BOARD_DEPTH_M: f64 = 0.38;
 const BOARD_HALF_WIDTH_M: f64 = 0.915;
-const BOARD_BOTTOM_OFFSET_M: f64 = -0.15;
-const BOARD_TOP_OFFSET_M: f64 = 1.07;
+const BOARD_BOTTOM_OFFSET_M: f64 = crate::world_physics::BOARD_BOTTOM_OFFSET_M;
+const BOARD_TOP_OFFSET_M: f64 = crate::world_physics::BOARD_TOP_OFFSET_M;
 const BOARD_RESTITUTION: f64 = 0.56;
 const BOARD_TANGENTIAL_FRICTION: f64 = 0.28;
 const BOARD_TANGENTIAL_KEEP: f64 = 1.0 - BOARD_TANGENTIAL_FRICTION;

@@ -1751,7 +1751,10 @@ impl SimulationEngine {
             snap,
         )
         .max(4.5);
-        let my_max_acc = 6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+        let my_max_acc = crate::world_physics::ground_accel_mps2(
+            snap.attributes[AttrIdx::Acceleration],
+            snap.physical.weight_kg,
+        );
 
         let (_, cur_min_mate) = eval_spot_epv(my_xy, false);
         let my_in_backcourt = my_xy[0] * attack_dir <= 0.5;

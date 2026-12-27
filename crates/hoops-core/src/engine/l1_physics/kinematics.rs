@@ -17,21 +17,25 @@ use crate::physics::{CcdActor, MAX_CCD_ACTORS};
 use crate::rotation::{canonical_actor_id, player_fatigue};
 use crate::state::PlayerRuntimeState;
 
-/// Deciseconds per physical dribble bounce at 10Hz by movement rhythm:
-/// explosive drive / pressured speed (0.6s), normal jog/advance (0.7s), slow probe (0.9s).
-pub(in crate::engine) const DRIBBLE_CADENCE_EXPLOSIVE_DS: u8 = 6;
-pub(in crate::engine) const DRIBBLE_CADENCE_NORMAL_DS: u8 = 7;
-pub(in crate::engine) const DRIBBLE_CADENCE_PROBE_DS: u8 = 9;
+/// Deciseconds per physical dribble bounce at 10Hz by movement rhythm (world_physics SSOT):
+/// explosive drive / pressured speed (0.4s), normal jog/advance (0.6s), slow probe (0.8s).
+pub(in crate::engine) const DRIBBLE_CADENCE_EXPLOSIVE_DS: u8 =
+    crate::world_physics::DRIBBLE_CADENCE_EXPLOSIVE_DS;
+pub(in crate::engine) const DRIBBLE_CADENCE_NORMAL_DS: u8 =
+    crate::world_physics::DRIBBLE_CADENCE_NORMAL_DS;
+pub(in crate::engine) const DRIBBLE_CADENCE_PROBE_DS: u8 =
+    crate::world_physics::DRIBBLE_CADENCE_PROBE_DS;
 
-/// L1 authoritative maximum off-ball ground speed (m/s) derived from `EngineTunables` + `TopSpeed`.
+/// L1 authoritative maximum off-ball ground speed (m/s) derived from frozen percentile anchors + `TopSpeed`.
 #[inline]
 pub(in crate::engine) fn player_max_offball_speed_mps(
     tunables: &crate::EngineTunables,
     snap: &crate::CompiledPlayerSnapshot,
 ) -> f64 {
-    let min_v = tunables.physics.max_offball_speed_min_max_m_s[0];
-    let max_v = tunables.physics.max_offball_speed_min_max_m_s[1];
-    min_v + (f64::from(snap.attributes[AttrIdx::TopSpeed]) / 99.0) * (max_v - min_v)
+    crate::world_physics::offball_speed_mps_with_bounds(
+        snap.attributes[AttrIdx::TopSpeed],
+        tunables.physics.max_offball_speed_min_max_m_s,
+    )
 }
 
 /// L1 authoritative maximum on-ball driving speed (m/s) constrained by dribble cadence & `BallHandle`.
@@ -41,8 +45,7 @@ pub(in crate::engine) fn player_max_drive_speed_mps(
     snap: &crate::CompiledPlayerSnapshot,
 ) -> f64 {
     let max_spd = player_max_offball_speed_mps(tunables, snap);
-    let ball_handle = f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0;
-    max_spd * (0.74 + 0.06 * ball_handle)
+    max_spd * crate::world_physics::drive_speed_ratio(snap.attributes[AttrIdx::BallHandle])
 }
 
 /// L1 authoritative defensive closeout speed (m/s) combining off-ball top speed with lateral agility.
@@ -283,7 +286,10 @@ impl SimulationEngine {
                 let max_decel = {
                     let rank = usize::from(r).saturating_sub(team_idx * 15);
                     let snap = &self.teams[team_idx].players[rank];
-                    4.8 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.0
+                    crate::world_physics::ground_decel_mps2(
+                        snap.attributes[AttrIdx::Acceleration],
+                        snap.physical.weight_kg,
+                    )
                 };
                 // 唯一控制通道：严格消费 L3 MotorCommand（迎球、三秒、半场边界均由 L3 认知决定，L1 绝不越权劫持）
                 let (tx, ty) = if motor.active {
@@ -494,7 +500,6 @@ impl SimulationEngine {
                 let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
                 let fatigue = player_fatigue(p, &self.tunables);
 
-                let acceleration = f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0;
                 // 第一性原理 L1 地面速度上限：
                 // - 运球时（全场一致，不分前场/后场或动作标签）受拍球步频与控球几何约束；
                 // - 空手移动享有完整 max_spd * eff_speed_scale；
@@ -508,8 +513,11 @@ impl SimulationEngine {
                 } else {
                     max_spd * eff_speed_scale
                 };
-                // 角色无关的统一地面推进加速度：仅由加速度属性与疲劳决定，彻底消除攻防角色特判
-                let max_acc = (4.8 + acceleration * 2.0) * (1.0 - 0.18 * fatigue);
+                // 角色无关的统一地面推进加速度：由分位锚点加速度、体重惯性与疲劳决定
+                let max_acc = crate::world_physics::ground_accel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                ) * (1.0 - 0.18 * fatigue);
                 let mut profile = locomotion.for_player(snap);
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;
                 profile.lateral_acc *= 1.0 - 0.22 * fatigue;
@@ -851,9 +859,9 @@ mod dribble_cadence_tests {
         let drive_bounces = run_24_ticks(PlayerActionState::Drive, 5.0, false);
         let jog_bounces = run_24_ticks(PlayerActionState::Dribble, 3.0, false);
         let probe_bounces = run_24_ticks(PlayerActionState::Dribble, 0.8, false);
-        assert_eq!(drive_bounces, 5); // 1 + 24/6
-        assert_eq!(jog_bounces, 4); // 1 + 24/7
-        assert_eq!(probe_bounces, 3); // 1 + 24/9
+        assert_eq!(drive_bounces, 1 + 24 / DRIBBLE_CADENCE_EXPLOSIVE_DS); // 1 + 24/4 = 7
+        assert_eq!(jog_bounces, 1 + 24 / DRIBBLE_CADENCE_NORMAL_DS); // 1 + 24/6 = 5
+        assert_eq!(probe_bounces, 1 + 24 / DRIBBLE_CADENCE_PROBE_DS); // 1 + 24/8 = 4
         assert!(drive_bounces > jog_bounces && jog_bounces > probe_bounces);
     }
 }

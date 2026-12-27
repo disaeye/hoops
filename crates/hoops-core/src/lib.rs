@@ -37,6 +37,7 @@ pub mod tactics;
 pub mod tunables;
 pub mod wasm_abi;
 pub mod wire_schema_v1;
+pub use hoops_spec::world_physics;
 
 pub use canonical_le_bytes::*;
 pub use decision::*;

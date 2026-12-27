@@ -422,7 +422,10 @@ impl SimulationEngine {
 
         let drive_speed_mps =
             crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(&self.tunables, snap);
-        let my_max_acc = 6.5 + (f64::from(snap.attributes[AttrIdx::Acceleration]) / 99.0) * 2.8;
+        let my_max_acc = crate::world_physics::ground_accel_mps2(
+            snap.attributes[AttrIdx::Acceleration],
+            snap.physical.weight_kg,
+        );
         let my_vel = belief.actors[ctx.slot].vel_xy;
         let drive_step = if ctx.dist_rim > 11.0 {
             (ctx.dist_rim * 0.45).clamp(3.0, 6.0)
@@ -969,8 +972,16 @@ impl SimulationEngine {
                 let uy = (ctx.rim_xy.1 - lead_xy[1]) / t_dist_rim;
                 let drive_dist = (t_dist_rim - 1.25).max(0.0);
                 let t_top_speed =
-                    4.6 + (f64::from(t_snap.attributes[AttrIdx::TopSpeed]) / 99.0) * 3.0;
-                let drive_dt = (drive_dist / (t_top_speed * 0.78)).clamp(0.25, 1.35);
+                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                        &self.tunables,
+                        t_snap,
+                    );
+                let t_drive_speed =
+                    crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(
+                        &self.tunables,
+                        t_snap,
+                    );
+                let drive_dt = (drive_dist / t_drive_speed).clamp(0.25, 1.35);
                 let drive_ds = (drive_dt * 10.0).round() as u16;
                 if sc_after_ds >= drive_ds + 4 {
                     let dt_r = dt_flight_q.min(0.22);
