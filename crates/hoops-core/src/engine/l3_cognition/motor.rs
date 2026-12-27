@@ -48,12 +48,12 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
     max_decel_mps2: f64,
     raw_target_xy: [f64; 2],
 ) -> ([f64; 2], bool) {
-    // 战术最小间距直接复用 floor_spacing 单一真值 + 人体反应时间（200ms = 2 ticks）
+    // 战术最小间距直接复用 floor_spacing 单一真值 + 人体开放场视觉反应时间（250ms）
     const OFF_MIN_CLEARANCE_M: f64 = super::floor_spacing::OFF_BALL_SEPARATE_NEED_M;
     const OFF_STRONG_CLEARANCE_M: f64 = super::floor_spacing::MATE_SPACE_COMPROMISED_M;
     const HANDLER_CLEARANCE_M: f64 = super::floor_spacing::OFF_BALL_SEPARATE_NEED_M + 0.35;
     const HANDLER_STRONG_M: f64 = super::floor_spacing::HANDLER_SPACE_COMPROMISED_M;
-    const HUMAN_REACTION_S: f64 = 0.20;
+    const HUMAN_REACTION_S: f64 = 0.25;
     const DRIVE_CORRIDOR_LEN_M: f64 = 4.8;
     const DRIVE_CORRIDOR_HALF_W_M: f64 = 2.25;
     const MAX_OFFSET_M: f64 = 3.80;
@@ -118,7 +118,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         }
         // 持球人擦掩护肩部绕过或呼唤指定队友上提掩护时，绝不排斥正在设掩护或赶来设掩护的队友；
         // 掩护人自身仅豁免其掩护受益对象（target_slot），对其他无球队友仍保持正常空间避让
-        if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8)
+        if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8 && (is_ball_handler || intent_kind == IntentKind::Cut))
             || (is_ball_handler
                 && intent_kind == IntentKind::CallScreen
                 && t_slot == usize::from(intent_target_slot))
@@ -212,7 +212,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             let close_boost = if is_defense {
                 close_norm * 1.20
             } else {
-                close_norm * 2.40 + close_norm * close_norm * 2.60
+                close_norm * 2.80 + close_norm * close_norm * 3.05
             };
             let closing_boost = (closing_v / 3.5).clamp(0.0, 1.2) * norm * 1.15;
             let strength = if is_defense {
@@ -352,7 +352,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             if !tb.visible && tb.staleness_ticks > 8 && d_orca_check > 5.5 {
                 continue;
             }
-            if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8)
+            if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8 && (is_ball_handler || intent_kind == IntentKind::Cut))
                 || (is_ball_handler
                     && intent_kind == IntentKind::CallScreen
                     && t_slot == usize::from(intent_target_slot))
@@ -828,7 +828,7 @@ impl SimulationEngine {
                 h.intent.target_slot,
                 team_attack_dir,
                 is_ball_handler,
-                avoidance_exempt,
+                avoidance_exempt || self.state.players[usize::from(roster)].oob_reentry_pending || self.geom.is_out_of_bounds(my_xy[0], my_xy[1]),
                 holding_screen_pre,
                 is_rebound_scramble,
                 max_decel,

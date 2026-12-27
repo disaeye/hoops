@@ -46,15 +46,17 @@ impl SimulationEngine {
         self.push_on_ball_hold(&ctx, out);
         let read_context = self.offensive_read_context(off_idx, ctx.slot, ctx.sc_ds);
         let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
-        // 阵地耐心（真实篮球原理）：面对已落位防线且进攻时间充裕时，球队按 (1 - coach_pace) 倾向通过传导与掩护创造更优机会，
-        // 仅在空位篮下终结或空位接球即投时直接出手，不强投早攻干拔；残余 <= 9s 自然解除耐心约束。
+        // 阵地耐心（真实篮球原理）：面对已落位防线且进攻时间充裕时，即便中快节奏球队也会先发起阵地传导与掩护
+        // （快节奏体现在转换未落位 def_set_index 低时早攻），仅在空位篮下终结或真正大空位接球即投（>=2.25m）时直接出手；
+        // 残余 <= 9.5s 自然解除耐心约束。
         let coach_pace = self.coach_intents[off_idx].pace_bias.clamp(0.0, 1.0);
-        let early_clock_w = ((f32::from(ctx.sc_ds) - 90.0) / 130.0).clamp(0.0, 1.0);
-        let pace_patience = (1.0 - coach_pace) * early_clock_w * ctx.adv.def_set_index;
+        let early_clock_w = ((f32::from(ctx.sc_ds) - 95.0) / 125.0).clamp(0.0, 1.0);
+        let halfcourt_patience = (1.12 - 0.85 * coach_pace).clamp(0.22, 1.0);
+        let pace_patience = if ctx.my_in_backcourt { 0.0 } else { halfcourt_patience * early_clock_w * ctx.adv.def_set_index };
         let p_handler = &self.state.players[usize::from(roster)];
-        let open_rim_finish = ctx.dist_rim <= 2.4 && ctx.corridor.nearest_def_d >= 1.5;
+        let open_rim_finish = ctx.dist_rim <= 2.4 && ctx.corridor.nearest_def_d >= 1.55;
         let open_catch_shoot = p_handler.dribbles_since_catch == 0
-            && ctx.corridor.nearest_def_d >= 1.85;
+            && ctx.corridor.nearest_def_d >= 2.25;
         // 球员个人出手/突破倾向在 EPV（分/回合）货币上的自然调制幅度（±0.12 PPP，约占联盟均值 10%）
         const TENDENCY_EPV_MODULATION_PPP: f32 = 0.12;
         let tend_cap = TENDENCY_EPV_MODULATION_PPP;
@@ -74,7 +76,8 @@ impl SimulationEngine {
                         - if open_rim_finish || open_catch_shoot {
                             0.0
                         } else {
-                            pace_patience * 0.36
+                            // 对手连续绕掩护下沉（Under）时，惩罚性干拔三分本身就是正确阅读，不受早攻耐心压制
+                            pace_patience * 0.44 * (1.0 - memory.opp_pnr_under_ema.clamp(0.0, 1.0))
                         }
                 }
                 IntentKind::Drive => {
@@ -84,16 +87,16 @@ impl SimulationEngine {
                         - if open_rim_finish {
                             0.0
                         } else {
-                            pace_patience * 0.22
+                            pace_patience * 0.28
                         }
                 }
                 IntentKind::Pass => {
                     read_context.bias.short_roll_pass_bias
                         - shoot_vs_pass_bias
-                        + pace_patience * 0.24
+                        + pace_patience * 0.22
                 }
-                IntentKind::CallScreen => read_context.action_screen_bias + pace_patience * 0.30,
-                IntentKind::PostUp => read_context.bias.post_punish_bias,
+                IntentKind::CallScreen => read_context.action_screen_bias + pace_patience * 0.16,
+                IntentKind::PostUp => read_context.bias.post_punish_bias + pace_patience * 0.10,
                 IntentKind::Hold => {
                     let paint_bonus = if in_paint_urgent && !ctx.is_gathered {
                         // 进攻三秒临近时主动带球退出油漆区，避免被 L2 判罚进攻三秒失误
@@ -106,7 +109,7 @@ impl SimulationEngine {
                     } else {
                         0.0
                     };
-                    paint_bonus + pace_patience * 0.32
+                    paint_bonus + pace_patience * 0.26
                 }
                 _ => 0.0,
             };

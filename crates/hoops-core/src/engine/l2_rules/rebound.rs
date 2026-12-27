@@ -476,6 +476,7 @@ impl SimulationEngine {
                     continue;
                 }
 
+                let rim_xy_reb = self.geom.rim_xy(prior_off_dir);
                 let boxout_disadv = is_off
                     && self.state.team_states[1 - team_idx]
                         .active_lineup_slots
@@ -484,11 +485,19 @@ impl SimulationEngine {
                         .filter(|&r| r != ROSTER_IDX_NONE)
                         .any(|r| {
                             let defender = &self.state.players[usize::from(r)];
-                            crate::physics::shot::wedged_between_ball_and_rebounder(
-                                (p.x_m, p.y_m),
-                                (defender.x_m, defender.y_m),
-                                (bx, by),
-                            )
+                            let wedged_ball =
+                                crate::physics::shot::wedged_between_ball_and_rebounder(
+                                    (p.x_m, p.y_m),
+                                    (defender.x_m, defender.y_m),
+                                    (bx, by),
+                                );
+                            let wedged_rim = from_rim_or_ft
+                                && crate::physics::shot::wedged_between_ball_and_rebounder(
+                                    (p.x_m, p.y_m),
+                                    (defender.x_m, defender.y_m),
+                                    rim_xy_reb,
+                                );
+                            wedged_ball || wedged_rim
                         });
 
                 let reb_attr = if is_off {
@@ -527,19 +536,12 @@ impl SimulationEngine {
                 } else {
                     w
                 };
-                // Biomechanics: the shooter still in active follow-through right after a rim
-                // bounce (first ~0.3-0.5s scramble window) cannot instantly out-jump ready rebounders.
+                // Biomechanics: the shooter recovering from release/landing right after a rim
+                // miss cannot instantaneously out-jump coiled defenders (action_state often already
+                // cleared during ShotFlight, so gate on the scramble window itself).
                 let is_last_shooter = is_off && self.state.ball.last_touched_by_slot == Some(slot);
-                let w = if from_rim_or_ft
-                    && is_last_shooter
-                    && self.state.scramble_ticks <= 5
-                    && matches!(
-                        p.action_state,
-                        PlayerActionState::ShootJumper
-                            | PlayerActionState::Layup
-                            | PlayerActionState::Dunk
-                    ) {
-                    w * 0.45
+                let w = if from_rim_or_ft && is_last_shooter && self.state.scramble_ticks <= 8 {
+                    w * 0.42
                 } else {
                     w
                 };
