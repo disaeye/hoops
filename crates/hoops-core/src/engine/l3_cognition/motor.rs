@@ -45,97 +45,195 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
     avoidance_exempt: bool,
     holding_screen: bool,
     is_rebound_scramble: bool,
+    max_decel_mps2: f64,
     raw_target_xy: [f64; 2],
 ) -> ([f64; 2], bool) {
-    const PERSONAL_SPACE_RADIUS_M: f64 = 2.25;
-    const STRONG_REPULSION_M: f64 = 1.65;
-    const DRIVE_CORRIDOR_LEN_M: f64 = 4.2;
-    const DRIVE_CORRIDOR_HALF_W_M: f64 = 1.85;
-    const MAX_OFFSET_M: f64 = 1.60;
-    const LOCAL_HORIZON_M: f64 = 2.80;
+    // 战术最小间距直接复用 floor_spacing 单一真值 + 人体反应时间（200ms = 2 ticks）
+    const OFF_MIN_CLEARANCE_M: f64 = super::floor_spacing::OFF_BALL_SEPARATE_NEED_M;
+    const OFF_STRONG_CLEARANCE_M: f64 = super::floor_spacing::MATE_SPACE_COMPROMISED_M;
+    const HANDLER_CLEARANCE_M: f64 = super::floor_spacing::OFF_BALL_SEPARATE_NEED_M + 0.35;
+    const HANDLER_STRONG_M: f64 = super::floor_spacing::HANDLER_SPACE_COMPROMISED_M;
+    const HUMAN_REACTION_S: f64 = 0.20;
+    const DRIVE_CORRIDOR_LEN_M: f64 = 4.8;
+    const DRIVE_CORRIDOR_HALF_W_M: f64 = 2.25;
+    const MAX_OFFSET_M: f64 = 3.80;
+    const LOCAL_HORIZON_M: f64 = 2.40;
 
+    let a_decel = max_decel_mps2.max(2.5);
+    let rebound_box_compact = is_rebound_scramble
+        || matches!(intent_kind, IntentKind::CrashBoard | IntentKind::BoxOut);
     if slot >= 10
         || !belief.actors[slot].active
         || avoidance_exempt
         || holding_screen
         || intent_kind == IntentKind::Shoot
-        || (is_rebound_scramble
-            && matches!(intent_kind, IntentKind::CrashBoard | IntentKind::BoxOut))
     {
         return (raw_target_xy, false);
     }
 
-    let my_b = &belief.actors[slot];
-    let my_xy = my_b.pos_xy;
-    let my_vel = my_b.vel_xy;
+    let my_xy = belief.actors[slot].pos_xy;
+    let my_vel = belief.actors[slot].vel_xy;
     let my_spd = libm::hypot(my_vel[0], my_vel[1]);
     let my_pos = slot % 5;
 
     let mut off_x = 0.0_f64;
     let mut off_y = 0.0_f64;
+    let mut min_off_cpa_margin = f64::INFINITY;
+    let is_closest_rebounder = if rebound_box_compact {
+        let my_ball_d = libm::hypot(
+            my_xy[0] - belief.ball.pos_xy[0],
+            my_xy[1] - belief.ball.pos_xy[1],
+        );
+        (0..5).all(|t_pos| {
+            let t_slot = team_idx * 5 + t_pos;
+            if t_slot == slot || !belief.actors[t_slot].active {
+                true
+            } else {
+                let td = libm::hypot(
+                    belief.actors[t_slot].pos_xy[0] - belief.ball.pos_xy[0],
+                    belief.actors[t_slot].pos_xy[1] - belief.ball.pos_xy[1],
+                );
+                my_ball_d <= td + 1.0e-6
+            }
+        })
+    } else {
+        false
+    };
 
-    // Force 1: 同队个人空间柔排斥（全场一致，含平行跑动横向分流）
+    // Force 1: 基于真实牛顿制动距离（d_brake = v_close*t_react + v_close^2/(2*a_decel)）的同队物理避让
     for t_pos in 0..5 {
         let t_slot = team_idx * 5 + t_pos;
         if t_slot == slot {
             continue;
         }
         let tb = &belief.actors[t_slot];
-        if !tb.active || (!tb.visible && tb.staleness_ticks > 8) {
-            continue;
-        }
-        // 持球人擦掩护肩部绕过或呼唤指定队友上提掩护时，绝不排斥正在设掩护或赶来设掩护的队友
-        if is_ball_handler
-            && (tb.action_cue == PlayerActionState::SetScreen as u8
-                || (intent_kind == IntentKind::CallScreen
-                    && t_slot == usize::from(intent_target_slot)))
-        {
+        if !tb.active {
             continue;
         }
         let dx = my_xy[0] - tb.pos_xy[0];
         let dy = my_xy[1] - tb.pos_xy[1];
         let d = libm::hypot(dx, dy);
-        // 非掩护无球进攻球员远离持球人个人空间（2.95m 气泡），避免切入或换位时擦撞持球人
+        if !tb.visible && tb.staleness_ticks > 8 && d > 5.5 {
+            continue;
+        }
+        // 持球人擦掩护肩部绕过或呼唤指定队友上提掩护时，绝不排斥正在设掩护或赶来设掩护的队友；
+        // 掩护人自身仅豁免其掩护受益对象（target_slot），对其他无球队友仍保持正常空间避让
+        if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8)
+            || (is_ball_handler
+                && intent_kind == IntentKind::CallScreen
+                && t_slot == usize::from(intent_target_slot))
+            || (intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot))
+        {
+            continue;
+        }
         let is_non_screen_offball_to_handler = team_idx == off_idx
             && !is_ball_handler
             && tb.has_ball
             && intent_kind != IntentKind::SetScreen;
         let is_defense = team_idx != off_idx;
-        let space_radius = if is_non_screen_offball_to_handler {
-            2.95
+        if rebound_box_compact && is_closest_rebounder {
+            continue;
+        }
+        let (rx, ry) = if d > 1.0e-4 {
+            (dx / d, dy / d)
+        } else {
+            (
+                0.0,
+                team_attack_dir * if my_pos > t_pos { 1.0 } else { -1.0 },
+            )
+        };
+        let rel_vx = tb.vel_xy[0] - my_vel[0];
+        let rel_vy = tb.vel_xy[1] - my_vel[1];
+        let mut closing_v = (rel_vx * rx + rel_vy * ry).max(0.0);
+        if !is_defense {
+            let tgt_dx = raw_target_xy[0] - my_xy[0];
+            let tgt_dy = raw_target_xy[1] - my_xy[1];
+            let tgt_d = libm::hypot(tgt_dx, tgt_dy);
+            if tgt_d > 0.35 {
+                // 意图朝向队友时的前瞻收敛速度：不等加速冲近后再急刹，提前识别路径冲突
+                let intent_toward = -((tgt_dx / tgt_d) * rx + (tgt_dy / tgt_d) * ry);
+                if intent_toward > 0.15 {
+                    let anticipated_spd = my_spd.max(2.8);
+                    closing_v = closing_v.max(intent_toward * anticipated_spd);
+                }
+            }
+        }
+        // 由球员真实地面减速度 a_decel 推导物理制动距离与停止时间（零硬编码前瞻常数）
+        let braking_dist = if is_defense {
+            0.0
+        } else {
+            closing_v * HUMAN_REACTION_S + (closing_v * closing_v) / (2.0 * a_decel)
+        };
+        let base_space = if rebound_box_compact {
+            2.35
+        } else if is_non_screen_offball_to_handler {
+            HANDLER_CLEARANCE_M
         } else if is_defense {
             1.35
         } else {
-            PERSONAL_SPACE_RADIUS_M
+            OFF_MIN_CLEARANCE_M
         };
-        let strong_radius = if is_non_screen_offball_to_handler {
-            2.15
+        let base_strong = if rebound_box_compact {
+            1.95
+        } else if is_non_screen_offball_to_handler {
+            HANDLER_STRONG_M
         } else if is_defense {
             0.95
         } else {
-            STRONG_REPULSION_M
+            OFF_STRONG_CLEARANCE_M
         };
-        if d < space_radius {
-            let norm = ((space_radius - d) / space_radius).clamp(0.0, 1.0);
-            let close_boost = ((strong_radius - d).max(0.0) / strong_radius) * 1.20;
-            let (rx, ry) = if d > 1.0e-4 {
-                (dx / d, dy / d)
+        let space_radius = (base_space + braking_dist).min(5.5);
+        let strong_radius = (base_strong + braking_dist).min(space_radius);
+
+        let d_cpa = if !is_defense {
+            let dvx = -rel_vx;
+            let dvy = -rel_vy;
+            let dv2 = dvx * dvx + dvy * dvy;
+            let t_stop = (closing_v / a_decel + HUMAN_REACTION_S).clamp(HUMAN_REACTION_S, 0.95);
+            let t_cpa = if dv2 > 1.0e-4 {
+                (-(dx * dvx + dy * dvy) / dv2).clamp(0.0, t_stop)
             } else {
-                (
-                    0.0,
-                    team_attack_dir * if my_pos > t_pos { 1.0 } else { -1.0 },
-                )
+                0.0
             };
-            // 若两名队友正在相对靠近，提前施加预见性排斥以防进入 1.35m 拥挤区
-            let rel_vx = tb.vel_xy[0] - my_vel[0];
-            let rel_vy = tb.vel_xy[1] - my_vel[1];
-            let closing_v = (rel_vx * rx + rel_vy * ry).max(0.0);
-            let closing_boost = (closing_v / 4.0).clamp(0.0, 1.0) * norm * 0.65;
-            let strength = norm * norm * 1.85 + close_boost + closing_boost;
+            libm::hypot(dx + dvx * t_cpa, dy + dvy * t_cpa)
+        } else {
+            d
+        };
+        let d_eff = d.min(d_cpa);
+        if !is_defense || rebound_box_compact {
+            let margin = d_eff - strong_radius;
+            if margin < min_off_cpa_margin {
+                min_off_cpa_margin = margin;
+            }
+        }
+        if d_eff < space_radius {
+            let norm = ((space_radius - d_eff) / space_radius).clamp(0.0, 1.0);
+            let close_norm = (strong_radius - d_eff).max(0.0) / strong_radius;
+            let close_boost = if is_defense {
+                close_norm * 1.20
+            } else {
+                close_norm * 2.40 + close_norm * close_norm * 2.60
+            };
+            let closing_boost = (closing_v / 3.5).clamp(0.0, 1.2) * norm * 1.15;
+            let strength = if is_defense {
+                norm * norm * 1.85 + close_boost + closing_boost
+            } else {
+                norm * 1.55 + norm * norm * 1.85 + close_boost + closing_boost
+            };
             off_x += rx * strength;
             off_y += ry * strength;
 
-            // 平行推进时的确定性横向分流（Home/Away 对称，自然扇形拉开快攻通道）
+            // 收敛交会时的右手定则切向避让（strictly 180° 旋转对称）
+            if !is_defense && closing_v > 0.25 {
+                let tx_u = -ry;
+                let ty_u = rx;
+                let dodge_mag = (closing_v / 3.0).clamp(0.15, 1.4)
+                    * (norm * 1.50 + close_norm * 1.85);
+                off_x += tx_u * dodge_mag;
+                off_y += ty_u * dodge_mag;
+            }
+
+            // 平行推进时的确定性横向分流（Home/Away 对称）
             let t_spd = libm::hypot(tb.vel_xy[0], tb.vel_xy[1]);
             if my_spd > 1.0 && t_spd > 1.0 {
                 let align =
@@ -155,7 +253,11 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
                     } else {
                         -1.0
                     };
-                    let lat_mag = norm * 0.95;
+                    let lat_mag = if is_defense {
+                        norm * 0.95
+                    } else {
+                        norm * 1.55 + close_norm * 1.15
+                    };
                     off_x += lat_sign * px_u * lat_mag;
                     off_y += lat_sign * py_u * lat_mag;
                 }
@@ -169,7 +271,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         if h_slot < 10 && h_slot / 5 == off_idx && h_slot != slot && belief.actors[h_slot].active {
             let hb = &belief.actors[h_slot];
             let h_spd = libm::hypot(hb.vel_xy[0], hb.vel_xy[1]);
-            if h_spd > 2.2 || hb.signal_cue == PublicCue::AttackRim as u8 {
+            if h_spd > 0.8 || hb.signal_cue == PublicCue::AttackRim as u8 {
                 let (vh_x, vh_y) = if h_spd > 0.5 {
                     (hb.vel_xy[0] / h_spd, hb.vel_xy[1] / h_spd)
                 } else {
@@ -196,9 +298,10 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
                     } else {
                         -1.0
                     };
-                    let clear_mag = (0.50 + c_norm * 1.10) * along_w;
+                    let clear_mag = (0.65 + c_norm * 1.35) * along_w;
                     off_x += clear_sign * (-vh_y) * clear_mag;
                     off_y += clear_sign * vh_x * clear_mag;
+                    min_off_cpa_margin = min_off_cpa_margin.min(libm::fabs(perp) - DRIVE_CORRIDOR_HALF_W_M);
                 }
             }
         }
@@ -217,14 +320,84 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
     let raw_dx = raw_target_xy[0] - my_xy[0];
     let raw_dy = raw_target_xy[1] - my_xy[1];
     let d_raw = libm::hypot(raw_dx, raw_dy);
-    let eff_horizon = if off_mag > 0.65 { 2.0 } else { LOCAL_HORIZON_M };
-    if d_raw > eff_horizon {
-        let base_x = my_xy[0] + (raw_dx / d_raw) * eff_horizon;
-        let base_y = my_xy[1] + (raw_dy / d_raw) * eff_horizon;
-        ([base_x + off_x, base_y + off_y], true)
+    let eff_horizon = if min_off_cpa_margin < 0.0 {
+        0.0
+    } else if off_mag > 2.20 {
+        0.65
+    } else if off_mag > 1.20 {
+        1.05
+    } else if off_mag > 0.65 {
+        1.65
     } else {
-        ([raw_target_xy[0] + off_x, raw_target_xy[1] + off_y], true)
+        LOCAL_HORIZON_M
+    };
+    let (mut step_x, mut step_y) = if d_raw > eff_horizon {
+        ((raw_dx / d_raw) * eff_horizon, (raw_dy / d_raw) * eff_horizon)
+    } else {
+        (raw_dx, raw_dy)
+    };
+    // 进攻半空间投影（ORCA 原理）：当非掩护队友已进入强排斥区时，滤除朝该队友方向收敛的分量，
+    // 仅保留切向绕行与背向分离分量（严格 180° 旋转对称）
+    if team_idx == off_idx {
+        for t_pos in 0..5 {
+            let t_slot = team_idx * 5 + t_pos;
+            if t_slot == slot {
+                continue;
+            }
+            let tb = &belief.actors[t_slot];
+            if !tb.active {
+                continue;
+            }
+            let d_orca_check = libm::hypot(my_xy[0] - tb.pos_xy[0], my_xy[1] - tb.pos_xy[1]);
+            if !tb.visible && tb.staleness_ticks > 8 && d_orca_check > 5.5 {
+                continue;
+            }
+            if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8)
+                || (is_ball_handler
+                    && intent_kind == IntentKind::CallScreen
+                    && t_slot == usize::from(intent_target_slot))
+                || (intent_kind == IntentKind::SetScreen
+                    && t_slot == usize::from(intent_target_slot))
+            {
+                continue;
+            }
+            let dx = my_xy[0] - tb.pos_xy[0];
+            let dy = my_xy[1] - tb.pos_xy[1];
+            let d = libm::hypot(dx, dy);
+            let dvx = my_vel[0] - tb.vel_xy[0];
+            let dvy = my_vel[1] - tb.vel_xy[1];
+            let closing_v = if d > 1.0e-4 {
+                (-(dx * dvx + dy * dvy) / d).max(0.0)
+            } else {
+                0.0
+            };
+            let braking_dist = closing_v * HUMAN_REACTION_S + (closing_v * closing_v) / (2.0 * a_decel);
+            let t_stop = (closing_v / a_decel + HUMAN_REACTION_S).clamp(HUMAN_REACTION_S, 0.95);
+            let dv2 = dvx * dvx + dvy * dvy;
+            let t_cpa = if dv2 > 1.0e-4 {
+                (-(dx * dvx + dy * dvy) / dv2).clamp(0.0, t_stop)
+            } else {
+                0.0
+            };
+            let d_eff = d.min(libm::hypot(dx + dvx * t_cpa, dy + dvy * t_cpa));
+            let base_block = if !is_ball_handler && tb.has_ball && intent_kind != IntentKind::SetScreen {
+                HANDLER_STRONG_M
+            } else {
+                OFF_STRONG_CLEARANCE_M
+            };
+            let block_r = (base_block + braking_dist).min(5.5);
+            if d_eff < block_r && d > 1.0e-4 {
+                let rx = dx / d;
+                let ry = dy / d;
+                let inward = -(step_x * rx + step_y * ry);
+                if inward > 0.0 {
+                    step_x += rx * inward;
+                    step_y += ry * inward;
+                }
+            }
+        }
     }
+    ([my_xy[0] + step_x + off_x, my_xy[1] + step_y + off_y], true)
 }
 
 /// 无球防守「见球见人（Ball-You-Man）」开步朝向与失视主动回头确认（Active Perception）：
@@ -618,20 +791,35 @@ impl SimulationEngine {
                 && !h.belief.ball.is_shot
                 && h.intent.kind == IntentKind::Relocate
                 && h.intent.target_slot == slot as u8;
-            let avoidance_exempt = h.intent.kind == IntentKind::SetScreen || is_meet_pass;
+            let paint_exit_urgent = self.state.players[usize::from(roster)].paint_timer_ds >= 15
+                && ((team_idx == off_idx
+                    && self.geom.is_in_paint(my_xy[0], my_xy[1], attack_dir, 0.0))
+                    || (team_idx != off_idx
+                        && h.intent.kind == IntentKind::StuntRecover
+                        && h.intent.target_slot == 0xFF));
+            let out_or_edge_reentry = libm::fabs(my_xy[0]) > self.geom.half_length_m - 0.15
+                || libm::fabs(my_xy[1]) > self.geom.half_width_m - 0.15;
+            let avoidance_exempt = is_meet_pass || paint_exit_urgent || out_or_edge_reentry;
             let raw_dist_to_tgt = libm::hypot(
                 h.intent.target_xy[0] - my_xy[0],
                 h.intent.target_xy[1] - my_xy[1],
             );
             let holding_screen_pre = h.intent.kind == IntentKind::SetScreen
-                && (raw_dist_to_tgt <= 0.88 || (h.motor.holding_screen && raw_dist_to_tgt <= 1.25));
+                && (raw_dist_to_tgt <= 1.08 || (h.motor.holding_screen && raw_dist_to_tgt <= 1.25));
             let is_rebound_scramble = self.state.game_phase == GamePhase::ReboundScramble;
             let team_attack_dir = if team_idx == off_idx {
                 attack_dir
             } else {
                 -attack_dir
             };
-            let (pot_target_xy, pot_perturbed) = apply_local_potential_field(
+            let max_decel = {
+                let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
+                crate::world_physics::ground_decel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                )
+            };
+            let (mut pot_target_xy, pot_perturbed) = apply_local_potential_field(
                 &h.belief,
                 slot,
                 team_idx,
@@ -643,15 +831,69 @@ impl SimulationEngine {
                 avoidance_exempt,
                 holding_screen_pre,
                 is_rebound_scramble,
+                max_decel,
                 h.intent.target_xy,
             );
+            // 球场边线/底线刚性壁约束：当避让向量指向临近界外时，将向外分量投影为沿边线切向滑行，避免把球员推出界外
+            if pot_perturbed {
+                let lim_x = self.geom.half_length_m - feasibility::NAV_MARGIN_X_M;
+                let lim_y = self.geom.half_width_m - feasibility::NAV_MARGIN_Y_M;
+                let mut pdx = pot_target_xy[0] - my_xy[0];
+                let mut pdy = pot_target_xy[1] - my_xy[1];
+                let sym_inward = |coord: f64| -> f64 {
+                    if coord > 1.0e-6 {
+                        -1.0
+                    } else if coord < -1.0e-6 {
+                        1.0
+                    } else {
+                        -team_attack_dir
+                    }
+                };
+                if pot_target_xy[0] > lim_x && pdx > 0.0 {
+                    let excess = pot_target_xy[0] - lim_x;
+                    pot_target_xy[0] = lim_x;
+                    let ty_sgn = if pdy.abs() > 1.0e-3 {
+                        pdy.signum()
+                    } else {
+                        sym_inward(my_xy[1])
+                    };
+                    pdy += ty_sgn * excess;
+                    pot_target_xy[1] = (my_xy[1] + pdy).clamp(-lim_y, lim_y);
+                    pdx = pot_target_xy[0] - my_xy[0];
+                } else if pot_target_xy[0] < -lim_x && pdx < 0.0 {
+                    let excess = -lim_x - pot_target_xy[0];
+                    pot_target_xy[0] = -lim_x;
+                    let ty_sgn = if pdy.abs() > 1.0e-3 {
+                        pdy.signum()
+                    } else {
+                        sym_inward(my_xy[1])
+                    };
+                    pdy += ty_sgn * excess;
+                    pot_target_xy[1] = (my_xy[1] + pdy).clamp(-lim_y, lim_y);
+                    pdx = pot_target_xy[0] - my_xy[0];
+                }
+                if pot_target_xy[1] > lim_y && pdy > 0.0 {
+                    let excess = pot_target_xy[1] - lim_y;
+                    pot_target_xy[1] = lim_y;
+                    let tx_sgn = if pdx.abs() > 1.0e-3 {
+                        pdx.signum()
+                    } else {
+                        sym_inward(my_xy[0])
+                    };
+                    pot_target_xy[0] = (my_xy[0] + pdx + tx_sgn * excess).clamp(-lim_x, lim_x);
+                } else if pot_target_xy[1] < -lim_y && pdy < 0.0 {
+                    let excess = -lim_y - pot_target_xy[1];
+                    pot_target_xy[1] = -lim_y;
+                    let tx_sgn = if pdx.abs() > 1.0e-3 {
+                        pdx.signum()
+                    } else {
+                        sym_inward(my_xy[0])
+                    };
+                    pot_target_xy[0] = (my_xy[0] + pdx + tx_sgn * excess).clamp(-lim_x, lim_x);
+                }
+            }
             let ([tx, ty], nav_clamped) = {
                 let p = &self.state.players[usize::from(roster)];
-                let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
-                let max_decel = crate::world_physics::ground_decel_mps2(
-                    snap.attributes[AttrIdx::Acceleration],
-                    snap.physical.weight_kg,
-                );
                 feasibility::project_nav_target(
                     &self.geom,
                     [p.x_m, p.y_m],
@@ -663,6 +905,15 @@ impl SimulationEngine {
                 )
             };
             let dist_to_tgt = libm::hypot(tx - my_xy[0], ty - my_xy[1]);
+            let my_spd_now = {
+                let p = &self.state.players[usize::from(roster)];
+                libm::hypot(p.vx_m_s, p.vy_m_s)
+            };
+            let self_stop_margin = my_spd_now * 0.20 + (my_spd_now * my_spd_now) / (2.0 * max_decel.max(2.5)) + 0.55;
+            let pot_sprint_safe = pot_perturbed
+                && !(nav_clamped
+                    && (libm::fabs(my_xy[0]) > self.geom.half_length_m - self_stop_margin
+                        || libm::fabs(my_xy[1]) > self.geom.half_width_m - self_stop_margin));
 
             let is_unplanted_catch_handler =
                 team_idx == off_idx && self.state.ball.owner_slot == Some(slot as u8) && {
@@ -681,6 +932,12 @@ impl SimulationEngine {
                         false
                     }
                 };
+            let handler_paint_exit_urgent = team_idx == off_idx
+                && self.state.ball.owner_slot == Some(slot as u8)
+                && self.state.players[usize::from(roster)].paint_timer_ds >= 15
+                && self.geom.is_in_paint(my_xy[0], my_xy[1], attack_dir, 0.0);
+            let is_unplanted_catch_handler =
+                is_unplanted_catch_handler && !handler_paint_exit_urgent;
             let (tx, ty) = if is_unplanted_catch_handler {
                 let hp = &self.state.players[usize::from(roster)];
                 nav_bounds.clamp(my_xy[0] + hp.vx_m_s * 0.25, my_xy[1] + hp.vy_m_s * 0.25)
@@ -690,6 +947,8 @@ impl SimulationEngine {
             let (speed_mode, action_override, holding_screen, facing_target) =
                 if is_unplanted_catch_handler {
                     (SpeedMode::Jog, None, false, [rim_xy.0, rim_xy.1])
+                } else if self.geom.is_out_of_bounds(my_xy[0], my_xy[1]) {
+                    (SpeedMode::Sprint, None, false, [tx, ty])
                 } else {
                     match h.intent.kind {
                         // --- 持球 ---
@@ -782,6 +1041,7 @@ impl SimulationEngine {
                                 ) * SpeedMode::Jog.tempo_scale();
                             // 超出慢跑 0.8s 覆盖距离且体能允许，或处于进攻时间/三秒紧迫状态时全速跑位
                             let use_sprint = paint_urgent
+                                || (pot_sprint_safe && dist_to_tgt > 0.35)
                                 || (sc_urgent && dist_to_tgt > 0.50)
                                 || (p_burst > 30.0
                                     && dist_to_tgt > v_jog * 0.8 + (v_jog * v_jog) / (2.0 * a_max));
@@ -892,7 +1152,11 @@ impl SimulationEngine {
                             )
                         }
                         IntentKind::HoldSpace => {
-                            if pot_perturbed && dist_to_tgt > 0.25 {
+                            if self.geom.is_out_of_bounds(my_xy[0], my_xy[1]) {
+                                (SpeedMode::Sprint, None, false, [tx, ty])
+                            } else if pot_sprint_safe && dist_to_tgt > 0.35 {
+                                (SpeedMode::Sprint, None, false, [tx, ty])
+                            } else if pot_perturbed && dist_to_tgt > 0.20 {
                                 (SpeedMode::Jog, None, false, ball_xy)
                             } else {
                                 // 稳脚待投：零伪摆动！
@@ -1031,7 +1295,10 @@ impl SimulationEngine {
                                 ball_xy,
                                 was_slide,
                             );
-                            let need_sprint = dist_to_tgt > slide_reach;
+                            let paint_tap_out_urgent = h.intent.kind == IntentKind::StuntRecover
+                                && h.intent.target_slot == 0xFF
+                                && self.state.players[usize::from(roster)].paint_timer_ds >= 15;
+                            let need_sprint = dist_to_tgt > slide_reach || paint_tap_out_urgent;
                             let square_face = if h.intent.kind == IntentKind::StuntRecover
                                 && h.intent.target_slot < 10
                             {
@@ -2065,7 +2332,7 @@ impl SimulationEngine {
         }
         ranked_defenders.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let mut def_pursue_intercept = [false; 5];
-        let max_def_pursuers = if during_shot_flight { 2 } else { 3 };
+        let max_def_pursuers = 2usize;
         for &(p_pos, _) in ranked_defenders.iter().take(max_def_pursuers) {
             if p_pos == usize::MAX {
                 break;
@@ -2086,6 +2353,38 @@ impl SimulationEngine {
                 let snap = &self.teams[team_idx].players[rank];
                 let mut box_target = ROSTER_IDX_NONE;
                 let mut def_holding_boxout = false;
+                let retreat_lane_xy = |base_depth_m: f64| -> (f64, f64) {
+                    let my_lat = self.state.players[r as usize].y_m * attack_dir;
+                    let mut n_ret = 0usize;
+                    let mut rank_lat = 0usize;
+                    for op in 0..5 {
+                        if crash[op] {
+                            continue;
+                        }
+                        let or = self.state.team_states[off_idx].active_lineup_slots[op];
+                        if or == ROSTER_IDX_NONE {
+                            continue;
+                        }
+                        n_ret += 1;
+                        if op == p_pos {
+                            continue;
+                        }
+                        let op_lat = self.state.players[or as usize].y_m * attack_dir;
+                        if op_lat < my_lat - 1.0e-6
+                            || ((op_lat - my_lat).abs() <= 1.0e-6 && op < p_pos)
+                        {
+                            rank_lat += 1;
+                        }
+                    }
+                    let target_y = if n_ret <= 1 {
+                        self.state.players[r as usize].y_m.clamp(-5.4, 5.4)
+                    } else {
+                        let frac = (rank_lat as f64) / ((n_ret - 1) as f64);
+                        (-5.4 + 10.8 * frac) * attack_dir
+                    };
+                    let target_x = rim_xy.0 - attack_dir * (base_depth_m + ((rank_lat % 2) as f64) * 1.4);
+                    (target_x, target_y)
+                };
                 let (raw_tx, raw_ty) = if during_shot_flight && !carom_active {
                     if is_off {
                         if is_crashing {
@@ -2093,11 +2392,20 @@ impl SimulationEngine {
                             if m.crash_board {
                                 (m.target_xy[0], m.target_xy[1])
                             } else {
-                                let side_off = if p_pos % 2 == 1 { -1.55 } else { 1.55 };
+                                let p_y = self.state.players[r as usize].y_m;
+                                let side_off = if p_y > 1.0e-6 {
+                                    1.55
+                                } else if p_y < -1.0e-6 {
+                                    -1.55
+                                } else if p_pos % 2 == 1 {
+                                    -1.55 * attack_dir
+                                } else {
+                                    1.55 * attack_dir
+                                };
                                 (rim_xy.0 - attack_dir * 1.65, side_off)
                             }
                         } else {
-                            (rim_xy.0 - attack_dir * 7.2, ((p_pos as f64) - 1.0) * 2.8)
+                            retreat_lane_xy(6.8)
                         }
                     } else if self.ruleset.clocks.defensive_3sec_enabled
                         && self.state.players[r as usize].paint_timer_ds >= 18
@@ -2122,26 +2430,100 @@ impl SimulationEngine {
                         let vx = rim_xy.0 - mx;
                         let vy = rim_xy.1 - my;
                         let vn = libm::hypot(vx, vy).max(0.4);
-                        let (m_wt, r_wt) = if vn > 5.0 { (0.34, 0.66) } else { (0.25, 0.75) };
-                        let box_x =
-                            (mx + (vx / vn) * 0.80) * m_wt + (rim_xy.0 - attack_dir * 0.92) * r_wt;
-                        let box_y = (my + (vy / vn) * 0.85) * m_wt;
-                        (box_x, box_y)
+                        let opp_crashing = crash[opp_pos] || vn <= 4.2;
+                        let visible_short_airball = ball_pos[2] < 2.8
+                            && ball_velocity[2] < 0.0
+                            && libm::hypot(ball_pos[0] - rim_xy.0, ball_pos[1] - rim_xy.1) > 4.0;
+                        if visible_short_airball && def_pursue_intercept[p_pos] {
+                            // 明显短投/三不沾下落阶段：主次防守人直接扑向抛体预测落点争控球权
+                            nav_b.clamp(
+                                ball_pos[0] + ball_velocity[0] * 0.45,
+                                ball_pos[1] + ball_velocity[1] * 0.45,
+                            )
+                        } else if ranked_defenders[0].0 == p_pos {
+                            // 主防守篮板手直接收缩保护篮下核心落点区
+                            let (m_wt, r_wt) = if vn > 5.0 { (0.35, 0.65) } else { (0.30, 0.70) };
+                            let box_x = (mx + (vx / vn) * 0.80) * m_wt
+                                + (rim_xy.0 - attack_dir * 1.15) * r_wt;
+                            let box_y = ((my + (vy / vn) * 0.85) * 0.72).clamp(-5.2, 5.2);
+                            (box_x, box_y)
+                        } else if def_pursue_intercept[p_pos] || opp_crashing {
+                            // 其余卡位防守人贴紧各自冲板对位人的篮筐侧 0.85m 提前卡死身位，同时不向中轴盲目塌缩
+                            let step_in = 0.85_f64.min((vn - 1.05).max(0.40));
+                            let box_x = (mx + (vx / vn) * step_in) * 0.72
+                                + (rim_xy.0 - attack_dir * 1.45) * 0.28;
+                            let box_y = (my + (vy / vn) * step_in).clamp(-5.4, 5.4);
+                            (box_x, box_y)
+                        } else {
+                            // 对位已退防外线：外线防守人仅向篮筐方向适度内收保护长篮板，同时保持宽侧接应通道（不向禁区扎堆）
+                            let pinch = 1.45_f64.min((vn - 2.5).max(0.5));
+                            let box_x = mx + (vx / vn) * pinch;
+                            let box_y = (my + (vy / vn) * (pinch * 0.55)).clamp(-6.4, 6.4);
+                            (box_x, box_y)
+                        }
                     }
                 } else if is_off && crash[p_pos] {
-                    rebound_intercept_xy
+                    let p_cur = &self.state.players[r as usize];
+                    let my_d = libm::hypot(
+                        rebound_intercept_xy.0 - p_cur.x_m,
+                        rebound_intercept_xy.1 - p_cur.y_m,
+                    );
+                    let is_closest_off = (0..5).all(|op| {
+                        if op == p_pos || !crash[op] {
+                            true
+                        } else {
+                            let or = self.state.team_states[team_idx].active_lineup_slots[op];
+                            if or == ROSTER_IDX_NONE {
+                                true
+                            } else {
+                                let op_p = &self.state.players[or as usize];
+                                my_d <= libm::hypot(
+                                    rebound_intercept_xy.0 - op_p.x_m,
+                                    rebound_intercept_xy.1 - op_p.y_m,
+                                ) + 1.0e-6
+                            }
+                        }
+                    });
+                    if is_closest_off {
+                        rebound_intercept_xy
+                    } else {
+                        // 次级冲板手占据弱侧二次补篮/外弹保护位，不与主抢手堆叠到同一落点
+                        let side_sgn = if p_cur.y_m > rebound_intercept_xy.1 + 1.0e-6 {
+                            1.0
+                        } else if p_cur.y_m < rebound_intercept_xy.1 - 1.0e-6 {
+                            -1.0
+                        } else {
+                            attack_dir
+                        };
+                        (
+                            rim_xy.0 - attack_dir * 2.35,
+                            (rebound_intercept_xy.1 + side_sgn * 2.45).clamp(-5.2, 5.2),
+                        )
+                    }
                 } else if !is_off {
                     if def_pursue_intercept[p_pos] {
-                        rebound_intercept_xy
+                        if ranked_defenders[0].0 == p_pos {
+                            rebound_intercept_xy
+                        } else {
+                            // 第二防守篮板手守弱侧保护区，与主抢手拉开约 2.35m，共同卡死前场板而不堆叠到同一点
+                            let p_cur = &self.state.players[r as usize];
+                            let sgn = if p_cur.y_m > rebound_intercept_xy.1 + 1.0e-6 {
+                                1.0
+                            } else if p_cur.y_m < rebound_intercept_xy.1 - 1.0e-6 {
+                                -1.0
+                            } else {
+                                attack_dir
+                            };
+                            (
+                                (rebound_intercept_xy.0 - attack_dir * 0.65).clamp(nav_b.min_x, nav_b.max_x),
+                                (rebound_intercept_xy.1 + sgn * 2.35).clamp(nav_b.min_y, nav_b.max_y),
+                            )
+                        }
                     } else {
                         let opp_pos =
                             (self.state.defense_plans[def_idx].matchups()[p_pos] as usize).min(4);
                         let opp_r = self.state.team_states[off_idx].active_lineup_slots[opp_pos];
                         let p_cur = &self.state.players[r as usize];
-                        let d_self_to_int = libm::hypot(
-                            rebound_intercept_xy.0 - p_cur.x_m,
-                            rebound_intercept_xy.1 - p_cur.y_m,
-                        );
                         if opp_r != ROSTER_IDX_NONE {
                             let opp = &self.state.players[opp_r as usize];
                             let d_self_to_opp =
@@ -2157,30 +2539,16 @@ impl SimulationEngine {
                                 let vy = rebound_intercept_xy.1 - opp.y_m;
                                 let vn = libm::hypot(vx, vy).max(0.4);
                                 (opp.x_m + (vx / vn) * 0.85, opp.y_m + (vy / vn) * 0.85)
-                            } else if d_self_to_int <= 3.8 {
-                                rebound_intercept_xy
                             } else {
-                                def_holding_boxout = true;
-                                (
-                                    (rebound_intercept_xy.0 + rim_xy.0) * 0.5,
-                                    (rebound_intercept_xy.1 + p_cur.y_m) * 0.5,
-                                )
+                                // 对位未冲板且非主抢手：稳守自身接应/退防通道，不再向篮下同一点堆叠
+                                (p_cur.x_m, p_cur.y_m)
                             }
                         } else {
                             rebound_intercept_xy
                         }
                     }
                 } else {
-                    let p_cur = &self.state.players[r as usize];
-                    let dist_to_intercept = libm::hypot(
-                        rebound_intercept_xy.0 - p_cur.x_m,
-                        rebound_intercept_xy.1 - p_cur.y_m,
-                    );
-                    if !during_shot_flight && dist_to_intercept <= 4.2 {
-                        rebound_intercept_xy
-                    } else {
-                        (rim_xy.0 - attack_dir * 6.5, ((p_pos as f64) - 1.5) * 2.6)
-                    }
+                    retreat_lane_xy(6.4)
                 };
 
                 let max_spd = crate::world_physics::offball_speed_mps_with_bounds(
@@ -2219,6 +2587,79 @@ impl SimulationEngine {
                 } else {
                     (raw_tx, raw_ty)
                 };
+                let is_primary_rebounder = if !is_off {
+                    ranked_defenders[0].0 == p_pos
+                } else {
+                    let p_cur = &self.state.players[r as usize];
+                    let my_d = libm::hypot(
+                        rebound_intercept_xy.0 - p_cur.x_m,
+                        rebound_intercept_xy.1 - p_cur.y_m,
+                    );
+                    (0..5).all(|op| {
+                        if op == p_pos {
+                            true
+                        } else {
+                            let or = self.state.team_states[team_idx].active_lineup_slots[op];
+                            if or == ROSTER_IDX_NONE {
+                                true
+                            } else {
+                                let op_p = &self.state.players[or as usize];
+                                my_d <= libm::hypot(
+                                    rebound_intercept_xy.0 - op_p.x_m,
+                                    rebound_intercept_xy.1 - op_p.y_m,
+                                ) + 1.0e-6
+                            }
+                        }
+                    })
+                };
+                let (mut raw_tx, mut raw_ty) = (raw_tx, raw_ty);
+                // 投篮飞行与争抢自由篮板球时，仅主抢篮板手冲向落点，其余队友保持各自卡位/接应扇区，不堆叠到同一点
+                if !is_primary_rebounder {
+                    let p_cur = &self.state.players[r as usize];
+                    let mut sep_x = 0.0_f64;
+                    let mut sep_y = 0.0_f64;
+                    for op in 0..5 {
+                        if op == p_pos {
+                            continue;
+                        }
+                        let or = self.state.team_states[team_idx].active_lineup_slots[op];
+                        if or == ROSTER_IDX_NONE {
+                            continue;
+                        }
+                        let op_p = &self.state.players[or as usize];
+                        let dx = p_cur.x_m - op_p.x_m;
+                        let dy = p_cur.y_m - op_p.y_m;
+                        let d = libm::hypot(dx, dy);
+                        let sep_r = 2.40;
+                        if d < sep_r {
+                            let (ux, uy) = if d > 1.0e-4 {
+                                (dx / d, dy / d)
+                            } else {
+                                (0.0, attack_dir * if p_pos > op { 1.0 } else { -1.0 })
+                            };
+                            let push = (sep_r - d) * 1.85;
+                            // 防守卡位时优先横向拉开扇区，避免把卡位防守人向远离篮筐方向推出油漆区导致丢前场板
+                            if !is_off && (ux * attack_dir) < 0.0 {
+                                sep_x += ux * push * 0.45;
+                                let lat_sgn = if uy.abs() > 0.15 {
+                                    uy.signum()
+                                } else if p_pos > op {
+                                    attack_dir
+                                } else {
+                                    -attack_dir
+                                };
+                                sep_y += lat_sgn * push * 1.05;
+                            } else {
+                                sep_x += ux * push;
+                                sep_y += uy * push;
+                            }
+                        }
+                    }
+                    if libm::hypot(sep_x, sep_y) > 1.0e-4 {
+                        raw_tx += sep_x;
+                        raw_ty += sep_y;
+                    }
+                }
                 let ([tx, ty], _) = {
                     let p_cur = &self.state.players[r as usize];
                     feasibility::project_nav_target(
@@ -2325,7 +2766,21 @@ impl SimulationEngine {
                 } else {
                     p.facing_rad
                 };
-                let rebound_jump_vz = if can_jump_for_rebound {
+                let mate_jumping_near = (0..5).any(|op| {
+                    if op == p_pos {
+                        return false;
+                    }
+                    let o_slot = team_idx * 5 + op;
+                    let or = self.state.team_states[team_idx].active_lineup_slots[op];
+                    if or == ROSTER_IDX_NONE {
+                        return false;
+                    }
+                    let op_p = &self.state.players[or as usize];
+                    let jumping = plans[o_slot].rebound_jump_vz.is_some()
+                        || (op_p.z_m > 0.02 && op_p.action_state == PlayerActionState::ReboundJump);
+                    jumping && libm::hypot(op_p.x_m - p.x_m, op_p.y_m - p.y_m) < 2.2
+                });
+                let rebound_jump_vz = if can_jump_for_rebound && !mate_jumping_near {
                     if let Some(jump_vz) =
                         self.compute_rebound_jump_takeoff_if_reachable(team_idx, slot, r)
                     {
@@ -2418,6 +2873,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [6.0, 0.6],
         );
         let (t2, p2) = apply_local_potential_field(
@@ -2432,6 +2888,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [6.0, -0.6],
         );
         assert!(
@@ -2466,6 +2923,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [7.5, 0.4],
         );
         assert!(
@@ -2500,6 +2958,7 @@ mod potential_field_tests {
             true,
             false,
             false,
+            7.5,
             raw,
         );
         assert!(
@@ -2532,6 +2991,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             raw,
         );
         assert!(
@@ -2570,6 +3030,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [6.5, 2.0],
         );
         let (adj_a, pa) = apply_local_potential_field(
@@ -2584,6 +3045,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [-6.5, -2.0],
         );
         assert!(
@@ -2622,6 +3084,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [3.0, 1.5],
         );
         let (ov_a, opa) = apply_local_potential_field(
@@ -2636,6 +3099,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [-3.0, -1.5],
         );
         assert!(oph && opa, "both overlapping teammates must separate");
@@ -2667,6 +3131,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             raw,
         );
         assert!(
@@ -2699,6 +3164,7 @@ mod potential_field_tests {
             false,
             false,
             false,
+            7.5,
             [11.5, bounds.max_y - 0.1],
         );
         assert!(perturbed);

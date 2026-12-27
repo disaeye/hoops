@@ -45,6 +45,23 @@ impl SimulationEngine {
         self.push_on_ball_call_screen(&ctx, out);
         self.push_on_ball_hold(&ctx, out);
         let read_context = self.offensive_read_context(off_idx, ctx.slot, ctx.sc_ds);
+        let snap = &self.teams[off_idx].players[usize::from(roster) % 15];
+        // 阵地耐心（真实篮球原理）：面对已落位防线且进攻时间充裕时，球队按 (1 - coach_pace) 倾向通过传导与掩护创造更优机会，
+        // 仅在空位篮下终结或空位接球即投时直接出手，不强投早攻干拔；残余 <= 9s 自然解除耐心约束。
+        let coach_pace = self.coach_intents[off_idx].pace_bias.clamp(0.0, 1.0);
+        let early_clock_w = ((f32::from(ctx.sc_ds) - 90.0) / 130.0).clamp(0.0, 1.0);
+        let pace_patience = (1.0 - coach_pace) * early_clock_w * ctx.adv.def_set_index;
+        let p_handler = &self.state.players[usize::from(roster)];
+        let open_rim_finish = ctx.dist_rim <= 2.4 && ctx.corridor.nearest_def_d >= 1.5;
+        let open_catch_shoot = p_handler.dribbles_since_catch == 0
+            && ctx.corridor.nearest_def_d >= 1.85;
+        // 球员个人出手/突破倾向在 EPV（分/回合）货币上的自然调制幅度（±0.12 PPP，约占联盟均值 10%）
+        const TENDENCY_EPV_MODULATION_PPP: f32 = 0.12;
+        let tend_cap = TENDENCY_EPV_MODULATION_PPP;
+        let shoot_vs_pass_bias = (0.5 - snap.tendencies.pass_vs_shoot as f32) * 2.0 * tend_cap;
+        let pullup_vs_drive_bias = (0.5 - snap.tendencies.drive_vs_pullup as f32) * 2.0 * tend_cap;
+        let in_paint_urgent = self.state.players[usize::from(roster)].paint_timer_ds >= 15
+            && self.geom.is_in_paint(ctx.my_xy[0], ctx.my_xy[1], attack_dir, 0.0);
         for affordance in &mut out.items[..out.len] {
             affordance.expected_value += match affordance.kind {
                 IntentKind::Shoot => {
@@ -52,15 +69,58 @@ impl SimulationEngine {
                     read_context.bias.pullup_3_bias
                         + memory.opp_pnr_under_ema * 0.22
                         + f32::from(memory.pnr_under_streak.min(4)) * 0.025
+                        + shoot_vs_pass_bias
+                        + pullup_vs_drive_bias
+                        - if open_rim_finish || open_catch_shoot {
+                            0.0
+                        } else {
+                            pace_patience * 0.36
+                        }
                 }
                 IntentKind::Drive => {
-                    read_context.bias.downhill_drive_bias + ctx.closeout_blowby * 0.18
+                    read_context.bias.downhill_drive_bias
+                        + ctx.closeout_blowby * 0.18
+                        - pullup_vs_drive_bias
+                        - if open_rim_finish {
+                            0.0
+                        } else {
+                            pace_patience * 0.22
+                        }
                 }
-                IntentKind::Pass => read_context.bias.short_roll_pass_bias,
-                IntentKind::CallScreen => read_context.action_screen_bias,
+                IntentKind::Pass => {
+                    read_context.bias.short_roll_pass_bias
+                        - shoot_vs_pass_bias
+                        + pace_patience * 0.24
+                }
+                IntentKind::CallScreen => read_context.action_screen_bias + pace_patience * 0.30,
                 IntentKind::PostUp => read_context.bias.post_punish_bias,
+                IntentKind::Hold => {
+                    let paint_bonus = if in_paint_urgent && !ctx.is_gathered {
+                        // 进攻三秒临近时主动带球退出油漆区，避免被 L2 判罚进攻三秒失误
+                        let urgency = ((f32::from(
+                            self.state.players[usize::from(roster)].paint_timer_ds,
+                        ) - 14.0)
+                            / 6.0)
+                            .clamp(0.0, 1.0);
+                        0.35 + 0.55 * urgency
+                    } else {
+                        0.0
+                    };
+                    paint_bonus + pace_patience * 0.32
+                }
                 _ => 0.0,
             };
+            if in_paint_urgent
+                && affordance.kind == IntentKind::Drive
+                && self.geom.is_in_paint(
+                    affordance.target_xy[0],
+                    affordance.target_xy[1],
+                    attack_dir,
+                    0.0,
+                )
+            {
+                affordance.risk_cost += 0.75;
+            }
         }
     }
 
@@ -469,22 +529,36 @@ impl SimulationEngine {
                 ctx.my_xy[1] + ry * drive_step,
             );
 
-            // 柔和避开非掩护无球队友身位（掩护人本身允许贴肩擦过）
+            // 突破射线队友通道检查（真实篮球原则：掩护人允许贴肩绕过，但绝不朝非掩护队友怀里硬冲带入协防）
+            let mut mate_lane_pen = 0.0_f32;
             for t_pos in 0..5 {
                 let t_slot = ctx.off_idx * 5 + t_pos;
                 if t_slot == ctx.slot || !belief.actors[t_slot].active {
                     continue;
                 }
                 let txy = belief.actors[t_slot].pos_xy;
-                let is_active_screener = ctx
-                    .nearby_screener_xy
-                    .is_some_and(|sxy| libm::hypot(txy[0] - sxy[0], txy[1] - sxy[1]) < 0.75);
+                let is_active_screener = belief.actors[t_slot].action_cue
+                    == PlayerActionState::SetScreen as u8
+                    || ctx
+                        .nearby_screener_xy
+                        .is_some_and(|sxy| libm::hypot(txy[0] - sxy[0], txy[1] - sxy[1]) < 0.75);
                 if is_active_screener {
                     continue;
                 }
+                let vx = txy[0] - ctx.my_xy[0];
+                let vy = txy[1] - ctx.my_xy[1];
+                let proj = vx * rx + vy * ry;
+                if proj > 0.25 && proj < drive_step + 0.8 {
+                    let perp = libm::fabs(vx * ry - vy * rx);
+                    if perp < 2.25 {
+                        mate_lane_pen =
+                            mate_lane_pen.max(((2.25 - perp) as f32 * 0.30).min(0.60));
+                    }
+                }
                 let d_t = libm::hypot(cand_tx - txy[0], cand_ty - txy[1]);
-                if d_t < 1.85 && d_t > 0.05 {
-                    let push = (1.85 - d_t) * 0.50;
+                if d_t < 2.25 && d_t > 0.05 {
+                    mate_lane_pen = mate_lane_pen.max(((2.25 - d_t) as f32 * 0.28).min(0.55));
+                    let push = (2.25 - d_t) * 0.65;
                     (cand_tx, cand_ty) = ctx.nav_bounds.clamp(
                         cand_tx + ((cand_tx - txy[0]) / d_t) * push,
                         cand_ty + ((cand_ty - txy[1]) / d_t) * push,
@@ -614,7 +688,7 @@ impl SimulationEngine {
             let v_finish = (finish_eval.epv_pts + oreb_ev + separation_ev + bonus_ft_ev).max(0.0);
             // 动力学时间代价：同等到达价值下优先沿现有速度惯性切入，抑制逐 tick 左右折返变向
             let kin_time_pen = ((dt_kin as f32) - 0.35).max(0.0) * 0.14;
-            let ray_net_ev = ((1.0 - p_tov) * v_finish - kin_time_pen).max(0.0);
+            let ray_net_ev = ((1.0 - p_tov) * v_finish - kin_time_pen - mate_lane_pen).max(0.0);
 
             if best_ray.is_none_or(|b| ray_net_ev > b.1) {
                 best_ray = Some(([cand_tx, cand_ty], ray_net_ev, ray_screen_active));
@@ -1490,6 +1564,16 @@ impl SimulationEngine {
             let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
             let init_y = (ctx.my_xy[1] * 0.55).clamp(-2.8, 2.8);
             let (hx, hy) = ctx.nav_bounds.clamp(init_x, init_y);
+            [hx, hy]
+        } else if !ctx.is_gathered
+            && self.state.players[usize::from(ctx.roster)].action_state != PlayerActionState::Catch
+        {
+            // 仍有运球权的前场控球试探：轻微向弧顶发起弧与弱侧空间横向微调，而非原地僵直锁死
+            let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
+            let probe_x = ctx.my_xy[0] + (init_x - ctx.my_xy[0]).clamp(-0.75, 0.75);
+            let lat_dir = if ctx.my_xy[1] > 1.0e-6 { -1.0 } else if ctx.my_xy[1] < -1.0e-6 { 1.0 } else { -ctx.attack_dir };
+            let probe_y = ctx.my_xy[1] + lat_dir * 0.55;
+            let (hx, hy) = ctx.nav_bounds.clamp(probe_x, probe_y);
             [hx, hy]
         } else {
             let (hx, hy) = ctx.nav_bounds.clamp(ctx.my_xy[0], ctx.my_xy[1]);

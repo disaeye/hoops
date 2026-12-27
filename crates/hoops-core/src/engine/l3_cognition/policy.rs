@@ -57,14 +57,10 @@ impl SimulationEngine {
             || (is_offense && !is_handler && !prev_kind.is_off_ball())
             || (!is_offense && !prev_kind.is_defense());
 
-        let offball_crowded = if is_offense
-            && !is_handler
-            && !matches!(
-                prev_kind,
-                IntentKind::SetScreen | IntentKind::Cut | IntentKind::PopOut
-            ) {
+        let offball_crowded = if is_offense && !is_handler && prev_kind != IntentKind::SetScreen {
             let b = &self.player_harnesses[slot].belief;
             let my_xy = b.actors[slot].pos_xy;
+            let active_cut_or_pop = matches!(prev_kind, IntentKind::Cut | IntentKind::PopOut);
             let mut min_m = 99.0_f64;
             for t_pos in 0..5 {
                 let ts = off_idx * 5 + t_pos;
@@ -73,7 +69,9 @@ impl SimulationEngine {
                         b.actors[ts].pos_xy[0] - my_xy[0],
                         b.actors[ts].pos_xy[1] - my_xy[1],
                     );
-                    let thresh = if self.state.ball.owner_slot == Some(ts as u8) {
+                    let thresh = if active_cut_or_pop {
+                        1.85
+                    } else if self.state.ball.owner_slot == Some(ts as u8) {
                         super::floor_spacing::HANDLER_SPACE_COMPROMISED_M
                     } else {
                         super::floor_spacing::MATE_SPACE_COMPROMISED_M
@@ -192,16 +190,31 @@ impl SimulationEngine {
         let txy_now = self.player_harnesses[slot].intent.target_xy;
         let dist_tgt_now = libm::hypot(txy_now[0] - my_xy_now[0], txy_now[1] - my_xy_now[1]);
 
-        if !is_handler
+        // 已接受的持球 Hold 意图在承诺期内持续生效（遇到世界事件中断、三秒/24秒/8秒紧急态或腾空持球时立即唤醒）
+        let handler_hold_committed = is_handler
             && !domain_changed
-            && !offball_crowded
             && !off_3s_urgent
-            && !def_urgent
-            && !called_for_screen_urgent
-            && sim_tick < self.player_harnesses[slot].next_decision_tick
-            && (dist_tgt_now > 0.45
-                || self.player_harnesses[slot].intent.elapsed_ticks
-                    < self.player_harnesses[slot].intent.commit_ticks)
+            && prev_kind == IntentKind::Hold
+            && self.player_harnesses[slot].intent.elapsed_ticks
+                < self.player_harnesses[slot].intent.commit_ticks
+            && self.state.shot_clock_ds.is_none_or(|sc| sc > 30)
+            && self.state.backcourt_8s_timer_ds <= 55
+            && self.state.players[usize::from(roster)]
+                .footwork
+                .dribble_status
+                != crate::enums::DribbleStatus::AirborneWithBall;
+
+        if handler_hold_committed
+            || (!is_handler
+                && !domain_changed
+                && !offball_crowded
+                && !off_3s_urgent
+                && !def_urgent
+                && !called_for_screen_urgent
+                && sim_tick < self.player_harnesses[slot].next_decision_tick
+                && (dist_tgt_now > 0.45
+                    || self.player_harnesses[slot].intent.elapsed_ticks
+                        < self.player_harnesses[slot].intent.commit_ticks))
         {
             if self.should_diagnose_slot(slot, roster) {
                 self.record_l3_diagnostic_cooldown(
@@ -1034,8 +1047,20 @@ impl SimulationEngine {
         let p = &self.state.players[usize::from(roster)];
         let snap = &self.teams[team_idx].players[usize::from(roster) % 15];
         let active_str = h.intent.kind.as_str().to_string();
-        let cooldown_remaining = h.next_decision_tick.saturating_sub(self.state.sim_tick);
-        let role = if is_offense { "off_ball" } else { "defense" }.to_string();
+        let cooldown_remaining = h
+            .next_decision_tick
+            .saturating_sub(self.state.sim_tick)
+            .max(u32::from(
+                h.intent.commit_ticks.saturating_sub(h.intent.elapsed_ticks),
+            ));
+        let role = if is_offense && self.state.ball.owner_slot == Some(slot as u8) {
+            "on_ball"
+        } else if is_offense {
+            "off_ball"
+        } else {
+            "defense"
+        }
+        .to_string();
 
         let rec = DecisionDiagnosticRecord {
             tick: self.state.sim_tick,

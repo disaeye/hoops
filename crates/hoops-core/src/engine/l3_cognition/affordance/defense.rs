@@ -250,7 +250,7 @@ impl SimulationEngine {
             });
         if self.ruleset.clocks.defensive_3sec_enabled
             && !closely_guarding_any
-            && own_paint_ds_early >= 22
+            && own_paint_ds_early >= 17
         {
             let tap_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
             out.push(Affordance {

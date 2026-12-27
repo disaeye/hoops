@@ -26,6 +26,62 @@ use hoops_spec::AttrIdx;
 /// 投篮未进后二次进攻期望得分折损系数（反映非即时控制、补篮/转换风险）。
 const OREB_EPV_DISCOUNT: f32 = 0.55;
 
+
+/// 几何路径净空：计算己方无球/持球队友（当前位置与 0.5s 运动学外推位置）到移动线段 start->end 中段的最小距离。
+fn teammate_path_clearance_m(
+    belief: &crate::WorldBelief,
+    off_idx: usize,
+    slot: usize,
+    start_xy: [f64; 2],
+    end_xy: [f64; 2],
+) -> f64 {
+    teammate_path_clearance_excluding_m(belief, off_idx, slot, None, start_xy, end_xy)
+}
+
+fn teammate_path_clearance_excluding_m(
+    belief: &crate::WorldBelief,
+    off_idx: usize,
+    slot: usize,
+    exempt_slot: Option<usize>,
+    start_xy: [f64; 2],
+    end_xy: [f64; 2],
+) -> f64 {
+    let sx = end_xy[0] - start_xy[0];
+    let sy = end_xy[1] - start_xy[1];
+    let seg_len = libm::hypot(sx, sy);
+    if seg_len <= 1.0 {
+        return 99.0;
+    }
+    let ux = sx / seg_len;
+    let uy = sy / seg_len;
+    let mut min_perp = 99.0_f64;
+    for t_pos in 0..5 {
+        let t_slot = off_idx * 5 + t_pos;
+        if t_slot == slot || exempt_slot == Some(t_slot) || !belief.actors[t_slot].active {
+            continue;
+        }
+        let ts = &belief.actors[t_slot];
+        for pt in [
+            ts.pos_xy,
+            [
+                ts.pos_xy[0] + ts.vel_xy[0] * 0.50,
+                ts.pos_xy[1] + ts.vel_xy[1] * 0.50,
+            ],
+        ] {
+            let vx = pt[0] - start_xy[0];
+            let vy = pt[1] - start_xy[1];
+            let proj = vx * ux + vy * uy;
+            if proj > 0.35 && proj < seg_len - 0.25 {
+                let perp = libm::fabs(vx * uy - vy * ux);
+                if perp < min_perp {
+                    min_perp = perp;
+                }
+            }
+        }
+    }
+    min_perp
+}
+
 impl SimulationEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn extract_off_ball_affordances(
@@ -300,12 +356,33 @@ impl SimulationEngine {
                     .clamp(0.0, 1.0);
             let oreb_ev =
                 p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
+            let pop_mate_min = (0..5)
+                .filter_map(|p| {
+                    let s = off_idx * 5 + p;
+                    if s == slot || !belief.actors[s].active {
+                        None
+                    } else {
+                        Some(libm::hypot(
+                            belief.actors[s].pos_xy[0] - pop_x,
+                            belief.actors[s].pos_xy[1] - pop_y,
+                        ))
+                    }
+                })
+                .fold(99.0_f64, f64::min);
+            let pop_path_clr = teammate_path_clearance_m(belief, off_idx, slot, my_xy, [pop_x, pop_y]);
+            let pop_eff_min = pop_mate_min.min(pop_path_clr);
+            let pop_crowd_pen = if pop_eff_min < 2.6 {
+                ((2.6 - pop_eff_min) as f32 * 0.38).min(0.85)
+            } else {
+                0.0
+            };
             let commit_adv = (((def_v_rim - 1.35) / 2.5) as f32).clamp(0.0, 1.0) * 0.12;
+            let pop_ev = base_v + 0.55 * (eval.epv_pts + oreb_ev - base_v) + commit_adv - pop_crowd_pen;
             out.push(Affordance {
                 kind: IntentKind::PopOut,
                 target_slot: my_def_slot,
                 target_xy: [pop_x, pop_y],
-                expected_value: eval.epv_pts + oreb_ev + commit_adv,
+                expected_value: pop_ev,
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: (dt_pop as f32) * 0.06,
@@ -427,11 +504,32 @@ impl SimulationEngine {
             } else {
                 (paint_crowd as f32) * 0.14
             };
+            let cut_mate_min = (0..5)
+                .filter_map(|p| {
+                    let s = off_idx * 5 + p;
+                    if s == slot || !belief.actors[s].active {
+                        None
+                    } else {
+                        Some(libm::hypot(
+                            belief.actors[s].pos_xy[0] - cut_target[0],
+                            belief.actors[s].pos_xy[1] - cut_target[1],
+                        ))
+                    }
+                })
+                .fold(99.0_f64, f64::min);
+            let cut_path_clr = teammate_path_clearance_m(belief, off_idx, slot, my_xy, cut_target);
+            let cut_eff_min = cut_mate_min.min(cut_path_clr);
+            let cut_crowd_pen = if cut_eff_min < 2.4 {
+                ((2.4 - cut_eff_min) as f32 * 0.42).min(0.90)
+            } else {
+                0.0
+            };
+            let cut_ev = base_v + 0.62 * (eval.epv_pts + oreb_ev - base_v) - cut_crowd_pen;
             out.push(Affordance {
                 kind: IntentKind::Cut,
                 target_slot: my_def_slot,
                 target_xy: cut_target,
-                expected_value: eval.epv_pts + oreb_ev,
+                expected_value: cut_ev,
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: 0.08 + crowd_risk + (dt_cut as f32) * 0.08,
@@ -1125,7 +1223,7 @@ impl SimulationEngine {
                         && prev_xy[0] <= nav_bounds.max_x
                         && prev_xy[1] >= nav_bounds.min_y
                         && prev_xy[1] <= nav_bounds.max_y;
-                    if in_bounds && (1.15..=2.60).contains(&prev_to_h) {
+                    if in_bounds && (1.82..=2.65).contains(&prev_to_h) {
                         Some((prev_xy[0], prev_xy[1]))
                     } else {
                         None
@@ -1152,8 +1250,8 @@ impl SimulationEngine {
                     let (mut sx, mut sy) =
                         nav_bounds.clamp(scr_geom.anchor_xy.0, scr_geom.anchor_xy.1);
                     let s_to_h = libm::hypot(sx - handler_xy[0], sy - handler_xy[1]);
-                    if s_to_h < 1.32 && s_to_h > 0.05 {
-                        let scale = 1.32 / s_to_h;
+                    if s_to_h < 1.85 && s_to_h > 0.05 {
+                        let scale = 1.85 / s_to_h;
                         (sx, sy) = nav_bounds.clamp(
                             handler_xy[0] + (sx - handler_xy[0]) * scale,
                             handler_xy[1] + (sy - handler_xy[1]) * scale,
@@ -1174,8 +1272,22 @@ impl SimulationEngine {
                     + no_adv_against_wall * 0.22)
                     .min(0.40)
                     + call_ev;
-                let travel_risk =
-                    (dist_to_handler as f32 * 0.022) + (clock_urgency - 0.45).max(0.0) * 0.35;
+                let scr_path_clr = teammate_path_clearance_excluding_m(
+                    belief,
+                    off_idx,
+                    slot,
+                    Some(handler_slot),
+                    my_xy,
+                    [screen_x, screen_y],
+                );
+                let scr_traffic_risk = if scr_path_clr < 1.75 {
+                    ((1.75 - scr_path_clr) / 1.05).clamp(0.0, 1.0) as f32 * 0.18
+                } else {
+                    0.0_f32
+                };
+                let travel_risk = (dist_to_handler as f32 * 0.022)
+                    + (clock_urgency - 0.45).max(0.0) * 0.35
+                    + scr_traffic_risk;
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
@@ -1272,15 +1384,15 @@ impl SimulationEngine {
                             let dx_st = raw_ax - t_xy[0];
                             let dy_st = raw_ay - t_xy[1];
                             let d_st = libm::hypot(dx_st, dy_st);
-                            if d_st < 1.05 {
+                            if d_st < 1.85 {
                                 let (pux, puy) = if d_st > 0.05 {
                                     (dx_st / d_st, dy_st / d_st)
                                 } else {
                                     let fb_len = libm::hypot(-attack_dir, curl_y_sgn);
                                     (-attack_dir / fb_len, curl_y_sgn / fb_len)
                                 };
-                                raw_ax = t_xy[0] + pux * 1.05;
-                                raw_ay = t_xy[1] + puy * 1.05;
+                                raw_ax = t_xy[0] + pux * 1.85;
+                                raw_ay = t_xy[1] + puy * 1.85;
                             }
                             let (ax, ay) = nav_bounds.clamp(raw_ax, raw_ay);
                             best_offball_target = Some((s as u8, [ax, ay], gain));
@@ -1300,7 +1412,7 @@ impl SimulationEngine {
                             && prev_xy[0] <= nav_bounds.max_x
                             && prev_xy[1] >= nav_bounds.min_y
                             && prev_xy[1] <= nav_bounds.max_y;
-                        if in_bounds && (0.95..=2.60).contains(&prev_to_sh) {
+                        if in_bounds && (1.82..=2.65).contains(&prev_to_sh) {
                             prev_xy
                         } else {
                             raw_scr_xy
@@ -1313,6 +1425,19 @@ impl SimulationEngine {
                     } else {
                         0.0_f32
                     };
+                    let obs_path_clr = teammate_path_clearance_excluding_m(
+                        belief,
+                        off_idx,
+                        slot,
+                        Some(usize::from(sh_slot)),
+                        my_xy,
+                        scr_xy,
+                    );
+                    let obs_traffic_risk = if obs_path_clr < 1.75 {
+                        ((1.75 - obs_path_clr) / 1.05).clamp(0.0, 1.0) as f32 * 0.18
+                    } else {
+                        0.0_f32
+                    };
                     out.push(Affordance {
                         kind: IntentKind::SetScreen,
                         target_slot: sh_slot,
@@ -1320,7 +1445,9 @@ impl SimulationEngine {
                         expected_value: base_v + (obs_gain * 1.10).clamp(0.0, 0.38),
                         spacing_value: 0.0,
                         coach_alignment: split_align,
-                        risk_cost: 0.05 + (clock_urgency - 0.50).max(0.0) * 0.32,
+                        risk_cost: 0.05
+                            + (clock_urgency - 0.50).max(0.0) * 0.32
+                            + obs_traffic_risk,
                         commit_ticks: 14,
                         abort_mask: abort_flags::POSSESSION_CHANGED
                             | abort_flags::BALL_OWNER_CHANGED
@@ -1392,11 +1519,12 @@ impl SimulationEngine {
                         .clamp(0.0, 1.0);
                 let oreb_ev =
                     p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
+                let pop_ev = base_v + 0.55 * (eval.epv_pts + oreb_ev - base_v);
                 out.push(Affordance {
                     kind: IntentKind::PopOut,
                     target_slot: 0xFF,
                     target_xy: pop_xy,
-                    expected_value: eval.epv_pts + oreb_ev,
+                    expected_value: pop_ev,
                     spacing_value: 0.0,
                     coach_alignment: 0.0,
                     risk_cost: (dt_pop as f32) * 0.05,
@@ -1489,24 +1617,26 @@ impl SimulationEngine {
                 if check_path_and_claim {
                     // 连续光滑的队友占位折扣（消除 4.8m 处的 0.75 阶跃悬崖导致的跨场目标跳变）
                     let advantage_m = my_d_to_spot - d_eff;
-                    let prox_scale = ((7.5 - d_eff) / 4.5).clamp(0.25, 1.0);
-                    if advantage_m > 0.20 {
-                        let pen = (((advantage_m - 0.20) / 3.2).clamp(0.0, 1.0) * 0.65 * prox_scale)
+                    let prox_scale = ((11.5 - d_eff) / 6.5).clamp(0.55, 1.0);
+                    if advantage_m > 0.15 {
+                        let pen = (((advantage_m - 0.15) / 2.2).clamp(0.0, 1.0) * 1.45 * prox_scale)
                             as f32;
                         claimed_pen = claimed_pen.max(pen);
-                    } else if advantage_m > -0.25 && t_slot < slot {
-                        let pen = (0.28 * prox_scale) as f32;
+                    } else if advantage_m > -0.35 && t_slot < slot {
+                        let pen = (0.75 * prox_scale) as f32;
                         claimed_pen = claimed_pen.max(pen);
                     }
-                    if my_d_to_spot > 1.2 {
-                        let vx = ts.pos_xy[0] - my_xy[0];
-                        let vy = ts.pos_xy[1] - my_xy[1];
-                        let proj = vx * move_ux + vy * move_uy;
-                        if proj > 0.3 && proj < my_d_to_spot - 0.3 {
-                            let perp = libm::fabs(vx * move_uy - vy * move_ux);
-                            if perp < 2.25 {
-                                path_cross_pen =
-                                    path_cross_pen.max(((2.25 - perp) as f32 * 0.55).min(0.95));
+                    if my_d_to_spot > 1.0 {
+                        for pt in [ts.pos_xy, [fut_x, fut_y]] {
+                            let vx = pt[0] - my_xy[0];
+                            let vy = pt[1] - my_xy[1];
+                            let proj = vx * move_ux + vy * move_uy;
+                            if proj > 0.35 && proj < my_d_to_spot - 0.25 {
+                                let perp = libm::fabs(vx * move_uy - vy * move_ux);
+                                if perp < 2.25 {
+                                    path_cross_pen =
+                                        path_cross_pen.max(((2.25 - perp) as f32 * 0.65).min(1.15));
+                                }
                             }
                         }
                     }
@@ -1515,7 +1645,8 @@ impl SimulationEngine {
 
             let crowd_pen = if min_m < 3.8 {
                 let x = ((3.8 - min_m) / 1.8) as f32;
-                (x * x * 1.15).min(2.10)
+                let close = ((2.65 - min_m).max(0.0) / 1.0) as f32;
+                (x * x * 1.25 + close * close * 1.80).min(3.50)
             } else {
                 0.0
             };
@@ -1845,7 +1976,7 @@ impl SimulationEngine {
         let mut stop_j = 0.0_f32;
 
         for (idx, &(x_next, v_next)) in reachable.iter().enumerate() {
-            let (v_now, _) = eval_spot_epv(x_next, false);
+            let (v_now, next_min_mate) = eval_spot_epv(x_next, false);
             let mut v_go = f32::NEG_INFINITY;
             for g in 0..terminal_count {
                 let dt_go = kinematic_arrival_time_s(
@@ -1863,7 +1994,9 @@ impl SimulationEngine {
             let dv = libm::hypot(v_next[0] - my_vel[0], v_next[1] - my_vel[1]);
             let dv_norm = (dv / dv_scale) as f32;
             let effort_pen = dv_norm * dv_norm * 0.022;
-            let j = 0.35 * v_now + 0.65 * v_go - effort_pen;
+            let crowd_urgency = ((2.85 - cur_min_mate.min(next_min_mate)) / 1.15).clamp(0.0, 1.0) as f32;
+            let w_now = 0.35 + 0.40 * crowd_urgency;
+            let j = w_now * v_now + (1.0 - w_now) * v_go - effort_pen;
             if idx == 0 {
                 stop_j = j;
             }
@@ -1897,12 +2030,19 @@ impl SimulationEngine {
             && !cur_in_drive_lane;
         let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
 
+        let spacing_rescue = if cur_min_mate < 2.55 {
+            let gap = (best_j - stop_j).max(0.0);
+            let sev = ((2.55 - cur_min_mate) / 1.15).clamp(0.0, 1.0) as f32;
+            (gap * 0.55 + sev * 0.35).min(0.65)
+        } else {
+            0.0
+        };
         if !stay_at_opt {
             out.push(Affordance {
                 kind: IntentKind::Relocate,
                 target_slot: 0xFF,
                 target_xy: best_spot,
-                expected_value: (hold_base + best_j.clamp(-0.60, 0.72)).max(0.05),
+                expected_value: (hold_base + best_j.clamp(-0.18, 0.72) + spacing_rescue).max(0.05),
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: 0.02 + screen_defer,

@@ -560,6 +560,12 @@ impl SimulationEngine {
                     prev.visible = false;
                     prev.active = true;
                     decay_out_of_fov_actor(prev, ball_visible, owner_slot_u8, target);
+                    // 同队近距空间/听觉感知（5.5m）：不泄露视野外视觉信号，仅更新位置与速度供同队避让
+                    if target / 5 == team_idx && dist <= 5.5 {
+                        prev.pos_xy = pub_pos[target];
+                        prev.vel_xy = pub_vel[target];
+                        prev.has_ball = owner_slot_u8 == target as u8;
+                    }
                     // 球场全向语音通道：同队队友在听觉半径内喊挡拆/换防时，即使背对视野外也可听到语音指令
                     if target / 5 == team_idx
                         && dist <= COURT_AUDIO_HEAR_RADIUS_M

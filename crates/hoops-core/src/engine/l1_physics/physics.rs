@@ -1737,8 +1737,51 @@ impl SimulationEngine {
                     } else if p_pos == receiver_pos {
                         nav_b.clamp(recv_xy.0, recv_xy.1)
                     } else {
-                        let si = spot_for[p_pos].min(4) as f64;
-                        nav_b.clamp(-attack_dir * 2.5 + attack_dir * si * 1.4, (si - 2.5) * 2.4)
+                        // 发球落位时 3 名非接球手按当前横向位置 (y * attack_dir) 保序分配 3 条独立通道，
+                        // 既零交叉跑位又严格满足 180° 主客场对称
+                        let my_lat = self.state.players[r as usize].y_m * attack_dir;
+                        let mut lane_idx = 0usize;
+                        for k in 0..n_elig {
+                            let op = elig[k];
+                            if op == p_pos {
+                                continue;
+                            }
+                            let or = self.state.team_states[off_idx].active_lineup_slots[op];
+                            if or == ROSTER_IDX_NONE {
+                                continue;
+                            }
+                            let op_lat = self.state.players[or as usize].y_m * attack_dir;
+                            if op_lat < my_lat - 1.0e-6
+                                || ((op_lat - my_lat).abs() <= 1.0e-6 && op < p_pos)
+                            {
+                                lane_idx += 1;
+                            }
+                        }
+                        let lane_y_base = match lane_idx {
+                            0 => -5.4 * attack_dir,
+                            1 => 0.0,
+                            _ => 5.4 * attack_dir,
+                        };
+                        let base_x = (inb_xy.0 + attack_dir * (5.2 + ((lane_idx % 2) as f64) * 2.4))
+                            .clamp(nav_b.min_x + 1.0, nav_b.max_x - 1.0);
+                        let mut fx = base_x;
+                        let mut fy = lane_y_base;
+                        if libm::hypot(fx - recv_xy.0, fy - recv_xy.1) < 3.8 {
+                            fx = (fx + attack_dir * 3.8).clamp(nav_b.min_x + 1.0, nav_b.max_x - 1.0);
+                            if libm::hypot(fx - recv_xy.0, fy - recv_xy.1) < 3.8 {
+                                fy = if recv_xy.1 > 1.0e-6 {
+                                    -5.8
+                                } else if recv_xy.1 < -1.0e-6 {
+                                    5.8
+                                } else {
+                                    -5.8 * attack_dir
+                                };
+                            }
+                        }
+                        if libm::hypot(fx - inb_xy.0, fy - inb_xy.1) < 3.4 {
+                            fx = (inb_xy.0 + attack_dir * 4.2).clamp(nav_b.min_x + 1.0, nav_b.max_x - 1.0);
+                        }
+                        nav_b.clamp(fx, fy)
                     }
                 } else {
                     let fcp_active = self.coach_intents[def_idx].ball_pressure_zone
