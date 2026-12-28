@@ -68,8 +68,7 @@ pub(super) fn situation_reset_value(
     match situation {
         CourtSituation::Transition => base * 1.03,
         CourtSituation::NeutralSet | CourtSituation::LateClock => v,
-        // 既得优势态下无需再叠加阵地等待期权：放弃现成优势重来退回中性回合基线折损
-        CourtSituation::AdvantageLive => base * 0.95,
+        CourtSituation::AdvantageLive => v * 0.95,
     }
 }
 

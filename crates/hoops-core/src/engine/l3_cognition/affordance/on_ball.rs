@@ -472,7 +472,7 @@ impl SimulationEngine {
         };
 
         const DRIVE_RAY_ANGLES: [f64; 5] = [-0.62, -0.31, 0.0, 0.31, 0.62];
-        let mut best_ray: Option<([f64; 2], f32, bool)> = None;
+        let mut best_ray: Option<([f64; 2], f32, bool, u8)> = None;
 
         for &theta in &DRIVE_RAY_ANGLES {
             let c = libm::cos(theta);
@@ -555,6 +555,7 @@ impl SimulationEngine {
 
             // 沿该射线走廊扫描真实刚体阻挡者
             let mut ray_blockers = 0u8;
+            let mut ray_hung_defs = 0u8;
             let mut min_blk_proj = actual_step;
             for d_pos in 0..5 {
                 let d_slot = ctx.def_idx * 5 + d_pos;
@@ -572,6 +573,9 @@ impl SimulationEngine {
                         && ctx.nearby_screener_xy.is_some_and(|sxy| {
                             libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]) < 1.65
                         });
+                    if hung_on_screen {
+                        ray_hung_defs = ray_hung_defs.saturating_add(1);
+                    }
                     // 运动学绕过身位判定：斜向突破到达防守人纵深平面时间 t_off 与防守人反应+滑步截断时间 t_def_cut 对比
                     let beat_hip_kinematically = if perp > 0.65 && drive_speed_mps > 1.0 {
                         let dr = self.state.team_states[ctx.def_idx].active_lineup_slots[d_pos];
@@ -653,10 +657,11 @@ impl SimulationEngine {
                 .clamp(0.0, 1.0);
             let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * 0.55;
 
+            let eff_close_defs = ctx.corridor.close_def_count.saturating_sub(ray_hung_defs);
             let p_tov = (0.045
                 + (1.0 - ctx.handle_attr) * 0.075
                 + f32::from(ray_blockers) * 0.065
-                + f32::from(ctx.corridor.close_def_count.saturating_sub(1)) * 0.12)
+                + f32::from(eff_close_defs.saturating_sub(1)) * 0.12)
                 .clamp(0.04, 0.48);
 
             // Bellman 最优性：突破到达 proj_end 后并非被迫在 5m 处急停强投，而是拥有 max(直接终结, 活球延续优势) 期权。
@@ -672,7 +677,12 @@ impl SimulationEngine {
                 if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
             );
             let v_continue = if sc_after_ds >= 25 && rim_progress > 0.20 {
-                sit_reset_end * (0.68 + 0.32 * openness_end * rim_progress)
+                if ray_screen_active && ray_hung_defs >= 1 {
+                    // Bellman 一致性：掩护成功挂住防守人形成局部以多打少，兑现 CallScreen 预期的创造优势延续价值
+                    sit_reset_end * (0.85 + 0.25 * openness_end * rim_progress)
+                } else {
+                    sit_reset_end * (0.68 + 0.32 * openness_end * rim_progress)
+                }
             } else {
                 0.0
             };
@@ -684,16 +694,16 @@ impl SimulationEngine {
             let ray_net_ev = ((1.0 - p_tov) * v_state - kin_time_pen - mate_lane_pen).max(0.0);
 
             if best_ray.is_none_or(|b| ray_net_ev > b.1) {
-                best_ray = Some(([cand_tx, cand_ty], ray_net_ev, ray_screen_active));
+                best_ray = Some(([cand_tx, cand_ty], ray_net_ev, ray_screen_active, ray_hung_defs));
             }
         }
 
-        let Some((best_xy, drive_net_ev, screen_active_for_drive)) = best_ray else {
+        let Some((best_xy, drive_net_ev, screen_active_for_drive, hung_defs_for_drive)) = best_ray else {
             return;
         };
 
-        // M61/M66.1 进攻端挡拆 Read & React（纯 WorldBelief）：仅在真实双人夹击（PnrShortRollEscape 或非挂掩护双人贴防）时惩罚硬突
-        let true_blitz_trap = ctx.corridor.close_def_count >= 2;
+        // M61/M66.1 进攻端挡拆 Read & React（纯 WorldBelief）：仅在真实双人夹击（未挂掩护的活人双人贴防）时惩罚硬突
+        let true_blitz_trap = ctx.corridor.close_def_count.saturating_sub(hung_defs_for_drive) >= 2;
         let blitz_trap_pen = if true_blitz_trap { 0.22_f32 } else { 0.0_f32 };
         let drive_commit = if screen_active_for_drive { 7 } else { 4 };
         out.push(Affordance {
