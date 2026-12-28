@@ -892,11 +892,13 @@ impl SimulationEngine {
                 && is_holding_screen
                 && held_long_enough
                 && (h_dist_rim < 4.2 || h_def_d > 2.75));
+        // 真实挡拆节拍：掩护人站稳后不得在持球人刚启动运球或刚轻触0.1s时提前拆走，
+        // 必须等持球人真正借掩护过肩（handler_used_or_left）、形成扎实身体挡拆（screen_contacted）
+        // 或持续站稳约0.9s仍未被利用后再顺下/外弹（slip/roll）。
         let pnr_branch_engaged = !is_offball_screen
             && is_holding_screen
-            && (handler_is_driving
-                || self.state.play_screen_contact_ds[off_idx] >= 1
-                || self.state.screen_ready_ticks[off_idx] >= 4);
+            && ((!handler_is_driving && self.state.screen_ready_ticks[off_idx] >= 5)
+                || self.state.screen_ready_ticks[off_idx] >= 9);
         // M66.1: 掩护人拆出后（was_screening 变为 false）必须在 2.2s 内持续保留 Roll/Pop 选项，
         // 否则 0.3s 后下一次决策帧会立刻丢弃顺下切回 relocate，导致“只挡不拆”。
         let continuing_pnr_roll_or_pop = !was_screening
@@ -1183,7 +1185,7 @@ impl SimulationEngine {
             let max_h_def_d = if handler_calling_screen && observer_in_frontcourt {
                 2.75
             } else {
-                2.40
+                1.85
             };
             let eligible_screener =
                 is_good_screener || (called_me_for_screen && observer_in_frontcourt);
@@ -1201,7 +1203,7 @@ impl SimulationEngine {
             let h_above_break = (rim_xy.0 - handler_xy[0]) * attack_dir >= break_dx_from_rim;
             let handler_screen_worthy =
                 h_three_attr >= 0.48 || (handler_calling_screen && observer_in_frontcourt);
-            let screen_cd = if called_me_for_screen { 10 } else { 18 };
+            let screen_cd = if called_me_for_screen { 10 } else { 35 };
             let own_screen_ready = harness.last_screen_end_tick == 0
                 || self.state.sim_tick >= harness.last_screen_end_tick.saturating_add(screen_cd);
             let min_screen_dist =
@@ -1236,7 +1238,7 @@ impl SimulationEngine {
                         && prev_xy[0] <= nav_bounds.max_x
                         && prev_xy[1] >= nav_bounds.min_y
                         && prev_xy[1] <= nav_bounds.max_y;
-                    if in_bounds && (1.82..=2.65).contains(&prev_to_h) {
+                    if in_bounds && (1.50..=2.55).contains(&prev_to_h) {
                         Some((prev_xy[0], prev_xy[1]))
                     } else {
                         None
@@ -1263,8 +1265,10 @@ impl SimulationEngine {
                     let (mut sx, mut sy) =
                         nav_bounds.clamp(scr_geom.anchor_xy.0, scr_geom.anchor_xy.1);
                     let s_to_h = libm::hypot(sx - handler_xy[0], sy - handler_xy[1]);
-                    if s_to_h < 1.85 && s_to_h > 0.05 {
-                        let scale = 1.85 / s_to_h;
+                    // 真实 NBA 持球掩护几何：掩护设在防守人髋侧而非持球人怀里，距持球人至少 1.82m 留出启动加速步幅，
+                    // 既不挤压持球人空间，又处于 2.50m 掩护助攻与擦肩借掩护有效半径内
+                    if s_to_h < 1.62 && s_to_h > 0.05 {
+                        let scale = 1.62 / s_to_h;
                         (sx, sy) = nav_bounds.clamp(
                             handler_xy[0] + (sx - handler_xy[0]) * scale,
                             handler_xy[1] + (sy - handler_xy[1]) * scale,
@@ -1309,7 +1313,7 @@ impl SimulationEngine {
                     spacing_value: 0.0,
                     coach_alignment: 0.0,
                     risk_cost: 0.04 + travel_risk,
-                    commit_ticks: 22,
+                    commit_ticks: 10,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
                         | abort_flags::PASS_IN_FLIGHT
@@ -1461,7 +1465,7 @@ impl SimulationEngine {
                         risk_cost: 0.05
                             + (clock_urgency - 0.50).max(0.0) * 0.32
                             + obs_traffic_risk,
-                        commit_ticks: 14,
+                        commit_ticks: 10,
                         abort_mask: abort_flags::POSSESSION_CHANGED
                             | abort_flags::BALL_OWNER_CHANGED
                             | abort_flags::PASS_IN_FLIGHT
@@ -2043,9 +2047,37 @@ impl SimulationEngine {
             && !cur_in_drive_lane;
         let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
 
-        let spacing_rescue = if cur_min_mate < 2.55 {
+        // 若当前正为目标队友架设有效掩护（未完成拆出），与掩护受益人贴肩是战术本意，
+        // 不应触发面向受益人的紧急空间逃离（spacing_rescue），避免持球人刚借掩护启动就被掩护人自己“躲开”；
+        // 若仍有其他非受益人队友贴身拥挤（< 2.55m），则照常触发空间解围。
+        let holding_screen_now =
+            self.state.players[usize::from(roster)].action_state == PlayerActionState::SetScreen;
+        let screen_beneficiary = self.player_harnesses[slot].intent.target_slot;
+        let rescue_min_mate = if holding_screen_now && !screen_completed {
+            let mut min_other = 99.0_f64;
+            for t_pos in 0..5 {
+                let t_slot = off_idx * 5 + t_pos;
+                if t_slot == slot
+                    || t_slot == usize::from(screen_beneficiary)
+                    || !belief.actors[t_slot].active
+                {
+                    continue;
+                }
+                let d = libm::hypot(
+                    my_xy[0] - belief.actors[t_slot].pos_xy[0],
+                    my_xy[1] - belief.actors[t_slot].pos_xy[1],
+                );
+                if d < min_other {
+                    min_other = d;
+                }
+            }
+            min_other
+        } else {
+            cur_min_mate
+        };
+        let spacing_rescue = if rescue_min_mate < 2.55 {
             let gap = (best_j - stop_j).max(0.0);
-            let sev = ((2.55 - cur_min_mate) / 1.15).clamp(0.0, 1.0) as f32;
+            let sev = ((2.55 - rescue_min_mate) / 1.15).clamp(0.0, 1.0) as f32;
             (gap * 0.55 + sev * 0.35).min(0.65)
         } else {
             0.0

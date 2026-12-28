@@ -476,13 +476,38 @@ impl SimulationEngine {
         };
 
         const DRIVE_RAY_ANGLES: [f64; 5] = [-0.62, -0.31, 0.0, 0.31, 0.62];
-        let mut best_ray: Option<([f64; 2], f32, bool, u8)> = None;
-
+        let mut ray_dirs: [(f64, f64); 7] = [(0.0, 0.0); 7];
+        let mut ray_count = 0usize;
         for &theta in &DRIVE_RAY_ANGLES {
             let c = libm::cos(theta);
             let s = libm::sin(theta);
-            let rx = ux * c - uy * s;
-            let ry = ux * s + uy * c;
+            ray_dirs[ray_count] = (ux * c - uy * s, ux * s + uy * c);
+            ray_count += 1;
+        }
+        // 当身侧已有站稳的掩护墙时，补充绕掩护外肩切出的真实几何切线方向，参与同一套 EPV 物理竞价
+        if let Some(sxy) = ctx.nearby_screener_xy {
+            let sx = sxy[0] - ctx.my_xy[0];
+            let sy = sxy[1] - ctx.my_xy[1];
+            let sd = libm::hypot(sx, sy);
+            if sd > 0.6 {
+                let sux = sx / sd;
+                let suy = sy / sd;
+                let px = -suy;
+                let py = sux;
+                for side_sgn in [-1.0_f64, 1.0_f64] {
+                    let tx = sx + px * side_sgn * 1.05 + ux * 1.35;
+                    let ty = sy + py * side_sgn * 1.05 + uy * 1.35;
+                    let tl = libm::hypot(tx, ty);
+                    if tl > 0.5 && ray_count < 7 {
+                        ray_dirs[ray_count] = (tx / tl, ty / tl);
+                        ray_count += 1;
+                    }
+                }
+            }
+        }
+        let mut best_ray: Option<([f64; 2], f32, bool, u8, u8)> = None;
+
+        for &(rx, ry) in &ray_dirs[..ray_count] {
             let (mut cand_tx, mut cand_ty) = ctx.nav_bounds.clamp(
                 ctx.my_xy[0] + rx * drive_step,
                 ctx.my_xy[1] + ry * drive_step,
@@ -557,8 +582,10 @@ impl SimulationEngine {
                 s_proj > 0.15 && s_proj < actual_step + 0.6 && s_perp < 1.85
             });
 
-            // 沿该射线走廊扫描真实刚体阻挡者
+            // 沿该射线走廊扫描真实刚体阻挡者与真正被掩护墙阻隔追防路线的防守人（复用 screen_detour_m 几何）；
+            // 区分近端贴防阻挡（proj < 2.6m：真正阻断第一步与制造夹击抢断风险）与远端沉退护筐（proj >= 2.6m：截断落点但允许下坡攻击沉退空间）
             let mut ray_blockers = 0u8;
+            let mut near_blockers = 0u8;
             let mut ray_hung_defs = 0u8;
             let mut min_blk_proj = actual_step;
             for d_pos in 0..5 {
@@ -567,19 +594,25 @@ impl SimulationEngine {
                 if !ds.active {
                     continue;
                 }
+                let hung_on_screen = ray_uses_screen
+                    && ctx.nearby_screener_xy.is_some_and(|sxy| {
+                        crate::engine::l3_cognition::affordance::shared::screen_detour_m(
+                            ds.pos_xy,
+                            [cand_tx, cand_ty],
+                            sxy,
+                            0.95,
+                        ) > 0.15
+                            || libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]) < 1.65
+                    });
+                if hung_on_screen {
+                    ray_hung_defs = ray_hung_defs.saturating_add(1);
+                }
                 let vx = ds.pos_xy[0] - ctx.my_xy[0];
                 let vy = ds.pos_xy[1] - ctx.my_xy[1];
                 let proj = vx * eff_ux + vy * eff_uy;
                 if proj > 0.25 && proj < actual_step + 0.8 {
                     let perp = libm::fabs(vx * eff_uy - vy * eff_ux);
                     let spd = libm::hypot(ds.vel_xy[0], ds.vel_xy[1]);
-                    let hung_on_screen = ray_uses_screen
-                        && ctx.nearby_screener_xy.is_some_and(|sxy| {
-                            libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]) < 1.65
-                        });
-                    if hung_on_screen {
-                        ray_hung_defs = ray_hung_defs.saturating_add(1);
-                    }
                     // 运动学绕过身位判定：斜向突破到达防守人纵深平面时间 t_off 与防守人反应+滑步截断时间 t_def_cut 对比
                     let beat_hip_kinematically = if perp > 0.65 && drive_speed_mps > 1.0 {
                         let dr = self.state.team_states[ctx.def_idx].active_lineup_slots[d_pos];
@@ -608,6 +641,9 @@ impl SimulationEngine {
                         && !(proj < 2.4 && spd > 2.2 && ctx.closeout_blowby > 0.25)
                     {
                         ray_blockers += 1;
+                        if proj < 2.6 {
+                            near_blockers += 1;
+                        }
                         if proj < min_blk_proj {
                             min_blk_proj = proj;
                         }
@@ -661,10 +697,14 @@ impl SimulationEngine {
                 .clamp(0.0, 1.0);
             let oreb_ev = p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * 0.55;
 
-            let eff_close_defs = ctx.corridor.close_def_count.saturating_sub(ray_hung_defs);
+            let eff_close_defs = if near_blockers == 0 {
+                0
+            } else {
+                ctx.corridor.close_def_count.saturating_sub(ray_hung_defs)
+            };
             let p_tov = (0.045
                 + (1.0 - ctx.handle_attr) * 0.075
-                + f32::from(ray_blockers) * 0.065
+                + f32::from(near_blockers) * 0.065
                 + f32::from(eff_close_defs.saturating_sub(1)) * 0.12)
                 .clamp(0.04, 0.48);
 
@@ -680,13 +720,23 @@ impl SimulationEngine {
                 self.coach_intents[ctx.off_idx].pace_bias,
                 if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
             );
-            let v_continue = if sc_after_ds >= 25 && rim_progress > 0.20 {
-                if ray_screen_active && ray_hung_defs >= 1 {
-                    // Bellman 一致性：掩护成功挂住防守人形成局部以多打少，兑现 CallScreen 预期的创造优势延续价值
-                    sit_reset_end * (0.85 + 0.25 * openness_end * rim_progress)
-                } else {
-                    sit_reset_end * (0.68 + 0.32 * openness_end * rim_progress)
-                }
+            // 进攻三秒规则约束：已在三秒区停留 >= 1.5s 时，不可继续在禁区内“运球延续”（v_continue=0），只能立刻终结、传球或运出禁区
+            let stays_in_paint_3s = p_self.paint_timer_ds >= 15
+                && self.geom.is_in_paint(proj_end_x, proj_end_y, ctx.attack_dir, 0.0);
+            let v_continue = if stays_in_paint_3s {
+                0.0
+            } else if sc_after_ds >= 25
+                && ray_uses_screen
+                && ray_hung_defs >= 1
+                && near_blockers == 0
+            {
+                // Bellman 一致性：沿掩护墙成功挂住追防人并创造分离空间，兑现 CallScreen 预期的 4v3 局部优势（即使内线沉退护筐，近端已打穿即可下坡攻击沉退空间）
+                sit_reset_end * (1.10 + 0.24 * openness_end * (0.45 + 0.55 * rim_progress))
+            } else if sc_after_ds >= 25 && rim_progress > 0.20 && near_blockers == 0 {
+                // 突破近端无正面对位阻挡（如刚过掩护墙面对沉退防守或一步过人）：延续下坡冲筐/攻击中距离空间期权高于原地停球
+                sit_reset_end * (0.94 + 0.22 * openness_end * rim_progress)
+            } else if sc_after_ds >= 25 && rim_progress > 0.20 {
+                sit_reset_end * (0.68 + 0.32 * openness_end * rim_progress)
             } else {
                 0.0
             };
@@ -698,16 +748,18 @@ impl SimulationEngine {
             let ray_net_ev = ((1.0 - p_tov) * v_state - kin_time_pen - mate_lane_pen).max(0.0);
 
             if best_ray.is_none_or(|b| ray_net_ev > b.1) {
-                best_ray = Some(([cand_tx, cand_ty], ray_net_ev, ray_screen_active, ray_hung_defs));
+                best_ray = Some(([cand_tx, cand_ty], ray_net_ev, ray_screen_active, ray_hung_defs, near_blockers));
             }
         }
 
-        let Some((best_xy, drive_net_ev, screen_active_for_drive, hung_defs_for_drive)) = best_ray else {
+        let Some((best_xy, drive_net_ev, screen_active_for_drive, hung_defs_for_drive, blockers_for_drive)) = best_ray else {
             return;
         };
 
-        // M61/M66.1 进攻端挡拆 Read & React（纯 WorldBelief）：仅在真实双人夹击（未挂掩护的活人双人贴防）时惩罚硬突
-        let true_blitz_trap = ctx.corridor.close_def_count.saturating_sub(hung_defs_for_drive) >= 2;
+        // M61/M66.1 进攻端挡拆 Read & React（纯 WorldBelief）：仅在突破走廊前方存在真实阻挡且形成双人夹击时惩罚硬突；
+        // 若突破射线前方无正面对位阻挡（blockers_for_drive == 0，如已绕过掩护或一步过人），身后的追防人并不构成夹击陷阱
+        let true_blitz_trap = blockers_for_drive >= 1
+            && ctx.corridor.close_def_count.saturating_sub(hung_defs_for_drive) >= 2;
         let blitz_trap_pen = if true_blitz_trap { 0.22_f32 } else { 0.0_f32 };
         let drive_commit = if screen_active_for_drive { 7 } else { 4 };
         out.push(Affordance {
@@ -1454,6 +1506,7 @@ impl SimulationEngine {
             || ctx.three_attr < 0.44
             || ctx.sc_ds < 38
             || ctx.nearby_screener_xy.is_some()
+            || (harness.intent.kind == IntentKind::Drive && harness.intent.elapsed_ticks < 6)
         {
             return;
         }
@@ -1503,7 +1556,7 @@ impl SimulationEngine {
             };
             let screen_wait_s = intent_wait_s.max((owner_hold_s - 4.5).max(0.0));
             // 物理等待成本：掩护人迟迟未落位时，期望收益随消耗时间自然衰减
-            let screen_wait_cost = ((screen_wait_s - 1.5).max(0.0) * 0.28).min(1.00);
+            let screen_wait_cost = ((screen_wait_s - 1.0).max(0.0) * 0.32).min(1.00);
             let sc_after_ds = ctx.sc_ds.saturating_sub(20);
             let base_v = situation_reset_value(
                 sc_after_ds,
@@ -1588,6 +1641,7 @@ impl SimulationEngine {
             let (hx, hy) = ctx.nav_bounds.clamp(init_x, init_y);
             [hx, hy]
         } else if !ctx.is_gathered
+            && !ctx.approaching_screener
             && self.state.players[usize::from(ctx.roster)].action_state != PlayerActionState::Catch
         {
             // 仍有运球权的前场控球试探：轻微向弧顶发起弧与弱侧空间横向微调，而非原地僵直锁死
@@ -1636,7 +1690,14 @@ impl SimulationEngine {
             // 受控推进过半场：高于盲目远距离Logo强投，低于真正的快攻上篮/大空位三分
             (base_v + 0.08).max(0.0)
         } else {
-            (base_v * (0.93 - 0.14 * ctx.closeout_blowby) - hold_stagnation_cost).max(0.0)
+            let live_screen_forfeit = if ctx.nearby_screener_xy.is_some() {
+                0.11_f32
+            } else {
+                0.0_f32
+            };
+            (base_v * (0.93 - 0.14 * ctx.closeout_blowby - live_screen_forfeit)
+                - hold_stagnation_cost)
+                .max(0.0)
         };
 
         out.push(Affordance {
@@ -1665,7 +1726,7 @@ impl SimulationEngine {
                 } else {
                     0.0
                 },
-            commit_ticks: 4,
+            commit_ticks: if ctx.nearby_screener_xy.is_some() { 2 } else { 4 },
             abort_mask: abort_flags::ALL_LIVE_EVENTS,
         });
     }

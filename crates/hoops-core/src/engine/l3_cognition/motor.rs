@@ -118,11 +118,12 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         }
         // 持球人擦掩护肩部绕过或呼唤指定队友上提掩护时，绝不排斥正在设掩护或赶来设掩护的队友；
         // 掩护人自身仅豁免其掩护受益对象（target_slot），对其他无球队友仍保持正常空间避让
+        let is_screen_beneficiary =
+            intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
         if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8 && (is_ball_handler || intent_kind == IntentKind::Cut))
             || (is_ball_handler
                 && intent_kind == IntentKind::CallScreen
                 && t_slot == usize::from(intent_target_slot))
-            || (intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot))
         {
             continue;
         }
@@ -159,12 +160,16 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             }
         }
         // 由球员真实地面减速度 a_decel 推导物理制动距离与停止时间（零硬编码前瞻常数）
-        let braking_dist = if is_defense {
+        let braking_dist = if is_defense || is_screen_beneficiary {
             0.0
         } else {
             closing_v * HUMAN_REACTION_S + (closing_v * closing_v) / (2.0 * a_decel)
         };
-        let base_space = if rebound_box_compact {
+        let base_space = if is_screen_beneficiary {
+            1.28
+        } else if intent_kind == IntentKind::SetScreen {
+            2.05
+        } else if rebound_box_compact {
             2.35
         } else if is_non_screen_offball_to_handler {
             HANDLER_CLEARANCE_M
@@ -173,7 +178,11 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         } else {
             OFF_MIN_CLEARANCE_M
         };
-        let base_strong = if rebound_box_compact {
+        let base_strong = if is_screen_beneficiary {
+            1.10
+        } else if intent_kind == IntentKind::SetScreen {
+            1.85
+        } else if rebound_box_compact {
             1.95
         } else if is_non_screen_offball_to_handler {
             HANDLER_STRONG_M
@@ -266,7 +275,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
     }
 
     // Force 2: 无球进攻队友主动让出持球人突破走廊
-    if team_idx == off_idx && !is_ball_handler {
+    if team_idx == off_idx && !is_ball_handler && intent_kind != IntentKind::SetScreen {
         let h_slot = usize::from(belief.ball.owner_slot);
         if h_slot < 10 && h_slot / 5 == off_idx && h_slot != slot && belief.actors[h_slot].active {
             let hb = &belief.actors[h_slot];
@@ -352,11 +361,11 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             if !tb.visible && tb.staleness_ticks > 8 && d_orca_check > 5.5 {
                 continue;
             }
+            let is_screen_beneficiary =
+                intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
             if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8 && (is_ball_handler || intent_kind == IntentKind::Cut))
                 || (is_ball_handler
                     && intent_kind == IntentKind::CallScreen
-                    && t_slot == usize::from(intent_target_slot))
-                || (intent_kind == IntentKind::SetScreen
                     && t_slot == usize::from(intent_target_slot))
             {
                 continue;
@@ -380,12 +389,17 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
                 0.0
             };
             let d_eff = d.min(libm::hypot(dx + dvx * t_cpa, dy + dvy * t_cpa));
-            let base_block = if !is_ball_handler && tb.has_ball && intent_kind != IntentKind::SetScreen {
+            let base_block = if is_screen_beneficiary {
+                1.08
+            } else if intent_kind == IntentKind::SetScreen {
+                1.85
+            } else if !is_ball_handler && tb.has_ball {
                 HANDLER_STRONG_M
             } else {
                 OFF_STRONG_CLEARANCE_M
             };
-            let block_r = (base_block + braking_dist).min(5.5);
+            let eff_brake = if is_screen_beneficiary { 0.0 } else { braking_dist };
+            let block_r = (base_block + eff_brake).min(5.5);
             if d_eff < block_r && d > 1.0e-4 {
                 let rx = dx / d;
                 let ry = dy / d;
@@ -1473,7 +1487,9 @@ impl SimulationEngine {
                 action_override,
                 holding_screen,
                 crash_board: h.intent.kind == IntentKind::CrashBoard,
-                avoidance_exempt: h.intent.kind == IntentKind::SetScreen || oob_live_reentry,
+                avoidance_exempt: (h.intent.kind == IntentKind::SetScreen
+                    && speed_mode == SpeedMode::HoldGround)
+                    || oob_live_reentry,
             };
             if self.diagnostic_probe.is_some() {
                 let veto = if is_unplanted_catch_handler {
