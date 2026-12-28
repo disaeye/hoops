@@ -958,10 +958,12 @@ impl SimulationEngine {
                             (SpeedMode::HoldGround, None, false, [rim_xy.0, rim_xy.1])
                         }
                         IntentKind::Drive => {
-                            let in_backcourt = my_xy[0] * attack_dir <= 0.65;
+                            let x_prog = my_xy[0] * attack_dir;
+                            let in_backcourt = x_prog <= 0.65;
+                            let in_bringup_approach = x_prog <= 3.6;
                             let mut def_ahead = 0u8;
                             let mut nearest_bc_def = f64::INFINITY;
-                            if in_backcourt {
+                            if in_bringup_approach {
                                 let opp_team = 1 - team_idx;
                                 for d_pos in 0..5 {
                                     let ds = &h.belief.actors[opp_team * 5 + d_pos];
@@ -980,10 +982,20 @@ impl SimulationEngine {
                                     }
                                 }
                             }
-                            let routine_bringup = in_backcourt
-                                && def_ahead >= 2
-                                && nearest_bc_def > 2.2
-                                && self.state.backcourt_8s_timer_ds < 50;
+                            let in_transition = self.state.transition_window_ds[team_idx] > 0;
+                            let set_halfcourt_wall = !in_backcourt
+                                && in_bringup_approach
+                                && def_ahead >= 4
+                                && nearest_bc_def > 2.4
+                                && self.state.shot_clock_ds.unwrap_or(240) >= 150;
+                            let routine_bringup = self.state.backcourt_8s_timer_ds < 50
+                                && ((!in_transition
+                                    && ((in_backcourt && def_ahead >= 2 && nearest_bc_def > 2.2)
+                                        || (in_bringup_approach
+                                            && def_ahead >= 3
+                                            && nearest_bc_def > 2.4
+                                            && self.state.shot_clock_ds.unwrap_or(240) >= 150)))
+                                    || set_halfcourt_wall);
                             if routine_bringup {
                                 (SpeedMode::Jog, None, false, [tx, ty])
                             } else {
@@ -2518,7 +2530,7 @@ impl SimulationEngine {
                         if ranked_defenders[0].0 == p_pos {
                             rebound_intercept_xy
                         } else {
-                            // 第二防守篮板手守弱侧保护区，与主抢手拉开约 2.35m，共同卡死前场板而不堆叠到同一点
+                            // 第二防守篮板手守弱侧主动冲抢位，与主抢手保持约 1.2m 间距避免堆叠，同时进入有效争抢半径协防保护后场板
                             let p_cur = &self.state.players[r as usize];
                             let sgn = if p_cur.y_m > rebound_intercept_xy.1 + 1.0e-6 {
                                 1.0
@@ -2528,8 +2540,8 @@ impl SimulationEngine {
                                 attack_dir
                             };
                             (
-                                (rebound_intercept_xy.0 - attack_dir * 0.65).clamp(nav_b.min_x, nav_b.max_x),
-                                (rebound_intercept_xy.1 + sgn * 2.35).clamp(nav_b.min_y, nav_b.max_y),
+                                (rebound_intercept_xy.0 - attack_dir * 0.45).clamp(nav_b.min_x, nav_b.max_x),
+                                (rebound_intercept_xy.1 + sgn * 1.55).clamp(nav_b.min_y, nav_b.max_y),
                             )
                         }
                     } else {
