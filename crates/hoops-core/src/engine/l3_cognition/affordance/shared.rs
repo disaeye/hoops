@@ -45,17 +45,30 @@ pub(super) fn clock_reset_value(sc_ds: u16) -> f32 {
     }
 }
 
-/// 局势感知的回合重置保留价值（单位：分，0-alloc）：
-/// - `Transition`：转换未落位时延续推进期权价值略高（`1.03x`），仍低于空位上篮/空位三分；
-/// - `NeutralSet` / `LateClock`：标准最优停时保留曲线（`1.00x`）；
-/// - `AdvantageLive`：优势已撬动时放弃优势重来价值温和折损（`0.95x`），鼓励果断终结或惩罚空位。
+/// 局势与节奏感知的最优停时保留价值（Optimal-Stopping Reservation Value，单位：分，0-alloc）：
+/// - `clock_reset_value(sc_ds)` 给出联盟中性剩余时间保留价值（早段 1.15 -> 中段 1.00 -> 末段归零）；
+/// - 面对已落位防线（`def_set_index` 高）且进攻时间充裕（`sc_ds > 95`）时，继续组织/寻觅更优机会具有时间期权价值，
+///   该期权价值随教练节奏意图 `coach_pace`（0=慢阵地、1=快节奏）平滑衰减，在转换快攻或残余 <= 9.5s 时自然归零；
+/// - `Transition` 延续推进期权略高（`1.03x`），`AdvantageLive` 放弃既得优势重来温和折损（`0.95x`）。
 #[inline]
-pub(super) fn situation_reset_value(sc_ds: u16, situation: CourtSituation) -> f32 {
+pub(super) fn situation_reset_value(
+    sc_ds: u16,
+    situation: CourtSituation,
+    coach_pace: f32,
+    def_set_index: f32,
+) -> f32 {
     let base = clock_reset_value(sc_ds);
+    // Bellman 最优停时时间期权（Skinner 最优出手阈值）：
+    // 进攻时间充裕且面对已落位防线时，剩余多个创造周期使继续回合的保留阈值高于单回合均值 BASE_POSS_EPV，
+    // 随剩余时间与教练节奏意图平滑衰减，在转换快攻（def_set_index 低）或残余 <= 9.5s 时自然归零。
+    let early_clock_w = ((f32::from(sc_ds) - 95.0) / 125.0).clamp(0.0, 1.0);
+    let patience_scale = (1.10 - 0.55 * coach_pace.clamp(0.0, 1.0)).clamp(0.40, 1.10);
+    let option_premium = 0.20 * patience_scale * early_clock_w * def_set_index.clamp(0.0, 1.0);
+    let v = base + option_premium;
     match situation {
         CourtSituation::Transition => base * 1.03,
-        CourtSituation::NeutralSet | CourtSituation::LateClock => base,
-        CourtSituation::AdvantageLive => base * 0.95,
+        CourtSituation::NeutralSet | CourtSituation::LateClock => v,
+        CourtSituation::AdvantageLive => v * 0.95,
     }
 }
 
@@ -228,7 +241,6 @@ pub(super) struct OnBallCtx {
     pub no_adv_against_wall: f32,
     pub corridor: RimCorridorScan,
     pub three_attr: f32,
-    pub speed_attr: f32,
     pub handle_attr: f32,
     pub strength_attr: f32,
     pub draw_foul_attr: f32,
@@ -473,6 +485,7 @@ pub(super) struct BeliefShotEval {
     pub c_geom: f32,
     pub imbalance_pen: f32,
     pub epv_pts: f32,
+    pub min_def_d: f32,
     pub form: ShotForm,
 }
 
@@ -542,17 +555,55 @@ pub(super) fn eval_belief_shot_epv(
         let dx0 = ox - ds.pos_xy[0];
         let dy0 = oy - ds.pos_xy[1];
         let d0 = libm::hypot(dx0, dy0);
-        // 真实防守闭合推演：扣除人类反应延迟(0.22s)后，防守人按自身速度/横移主动向出手点闭合，
-        // 避免静止防守人在突破/干拔前推窗口(>0.35s)内被误判为“冻结木桩”。
+        // 真实防守闭合推演（含反应延迟与逆向动量制动）：
+        // 若防守人当前正高速远离目标点（如扑防外扩时被反方向突破），必须先耗费物理制动时间才能折返追防，
+        // 不允许 0 秒瞬时反转速度矢量。
         let def_spd =
             crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(tunables, d_snap);
-        let dt_react_close = (horizon - 0.22).max(0.0);
-        let mom_x = ds.pos_xy[0] + ds.vel_xy[0] * horizon.min(0.22) * 0.65;
-        let mom_y = ds.pos_xy[1] + ds.vel_xy[1] * horizon.min(0.22) * 0.65;
+        let def_acc = crate::world_physics::ground_accel_mps2(
+            d_snap.attributes[AttrIdx::Acceleration],
+            d_snap.physical.weight_kg,
+        )
+        .max(4.5);
+        let dt_react = horizon.min(0.22);
+        let v_away = if d0 > 1.0e-4 {
+            (-(ds.vel_xy[0] * dx0 + ds.vel_xy[1] * dy0) / d0).max(0.0)
+        } else {
+            0.0
+        };
+        let dt_after_react = (horizon - 0.22).max(0.0);
+        let t_brake = (v_away / def_acc).min(dt_after_react);
+        // 反应期匀速惯性 + 逆向制动减速期滑行（平均速度 0.5 * v_away）
+        let drift_time = dt_react * 0.65 + t_brake * 0.50;
+        let mom_x = ds.pos_xy[0] + ds.vel_xy[0] * drift_time;
+        let mom_y = ds.pos_xy[1] + ds.vel_xy[1] * drift_time;
         let mdx = ox - mom_x;
         let mdy = oy - mom_y;
         let md = libm::hypot(mdx, mdy);
-        let close_step = (def_spd * dt_react_close).min((md - 0.42).max(0.0));
+        let dt_chase = (dt_after_react - t_brake).max(0.0);
+        // 刚体掩护绕行约束（与 off_ball.rs 共用 screen_detour_m）：
+        // 若进攻方存在静止掩护墙阻断防守人从 [mom_x, mom_y] 直线扑向出手点 [ox, oy]，
+        // 防守人必须多跑绕行增量 screen_detour，不能穿模直穿掩护人干扰投篮或突破终结。
+        let off_idx = 1 - def_idx;
+        let mut screen_detour = 0.0_f64;
+        if dt_chase > 0.0 && md > 0.60 {
+            for t_pos in 0..5 {
+                let ts = &belief.actors[off_idx * 5 + t_pos];
+                if !ts.active || ts.action_cue != PlayerActionState::SetScreen as u8 {
+                    continue;
+                }
+                if libm::hypot(ts.pos_xy[0] - ox, ts.pos_xy[1] - oy) < 0.45 {
+                    continue;
+                }
+                let detour = screen_detour_m([mom_x, mom_y], [ox, oy], ts.pos_xy, 0.95);
+                if detour > screen_detour {
+                    screen_detour = detour;
+                }
+            }
+        }
+        let close_step = (def_spd * dt_chase - screen_detour)
+            .max(0.0)
+            .min((md - 0.42).max(0.0));
         let (pred_x, pred_y) = if md > 1.0e-4 && close_step > 0.0 {
             (
                 mom_x + (mdx / md) * close_step,
@@ -569,18 +620,14 @@ pub(super) fn eval_belief_shot_epv(
             // 闭合外推越过出手点：回收到原逼近侧 0.42m 贴防位置，绝不翻转干扰方向
             let scale = 0.42_f64.min(d0) / d0;
             (dx0 * scale, dy0 * scale, d0 * scale)
-        } else if same_side && d_pred < d0 {
-            if d_pred < 0.42 && d_pred > 1.0e-6 {
-                let scale = 0.42 / d_pred;
-                (pdx * scale, pdy * scale, 0.42)
-            } else if d_pred <= 1.0e-6 && d0 > 1.0e-6 {
-                let scale = 0.42_f64.min(d0) / d0;
-                (dx0 * scale, dy0 * scale, d0 * scale)
-            } else {
-                (pdx, pdy, d_pred)
-            }
+        } else if d_pred < 0.42 && d_pred > 1.0e-6 {
+            let scale = 0.42 / d_pred;
+            (pdx * scale, pdy * scale, 0.42)
+        } else if d_pred <= 1.0e-6 && d0 > 1.0e-6 {
+            let scale = 0.42_f64.min(d0) / d0;
+            (dx0 * scale, dy0 * scale, d0 * scale)
         } else {
-            (dx0, dy0, d0)
+            (pdx, pdy, d_pred)
         };
         if d_eff < min_def_d {
             min_def_d = d_eff;
@@ -710,6 +757,7 @@ pub(super) fn eval_belief_shot_epv(
         c_geom: c_geom as f32,
         imbalance_pen: imbalance_logit_pen as f32,
         epv_pts: epv_pts as f32,
+        min_def_d: min_def_d as f32,
         form,
     }
 }

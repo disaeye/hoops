@@ -938,6 +938,8 @@ impl SimulationEngine {
                 && self.geom.is_in_paint(my_xy[0], my_xy[1], attack_dir, 0.0);
             let is_unplanted_catch_handler =
                 is_unplanted_catch_handler && !handler_paint_exit_urgent;
+            let needs_oob_reentry = self.state.players[usize::from(roster)].oob_reentry_pending
+                || self.geom.is_out_of_bounds(my_xy[0], my_xy[1]);
             let (tx, ty) = if is_unplanted_catch_handler {
                 let hp = &self.state.players[usize::from(roster)];
                 nav_bounds.clamp(my_xy[0] + hp.vx_m_s * 0.25, my_xy[1] + hp.vy_m_s * 0.25)
@@ -947,8 +949,8 @@ impl SimulationEngine {
             let (speed_mode, action_override, holding_screen, facing_target) =
                 if is_unplanted_catch_handler {
                     (SpeedMode::Jog, None, false, [rim_xy.0, rim_xy.1])
-                } else if self.geom.is_out_of_bounds(my_xy[0], my_xy[1]) {
-                    (SpeedMode::Sprint, None, false, [tx, ty])
+                } else if needs_oob_reentry {
+                    (SpeedMode::Sprint, Some(PlayerActionState::Sprint), false, [tx, ty])
                 } else {
                     match h.intent.kind {
                         // --- 持球 ---
@@ -1411,15 +1413,26 @@ impl SimulationEngine {
                     }
                 };
 
-            // 若无球球员在活球期间因惯性冲出界外，垂直最短路径加速回场，避免沿边线/底线斜向平行滞留界外
+            // 若无球球员在活球期间因惯性冲出界外，垂直最短路径全速回场（豁免避让以防被场边球员挡在界外）
+            let oob_live_reentry = self.state.game_phase == GamePhase::LiveBall
+                && self.state.ball.owner_slot != Some(slot as u8)
+                && !is_unplanted_catch_handler
+                && needs_oob_reentry;
             let (tx, ty, speed_mode, action_override, holding_screen, facing_target) =
-                if self.state.game_phase == GamePhase::LiveBall
-                    && self.state.ball.owner_slot != Some(slot as u8)
-                    && !is_unplanted_catch_handler
-                    && self.geom.is_out_of_bounds(my_xy[0], my_xy[1])
-                {
-                    let (rx, ry) = nav_bounds.clamp(my_xy[0], my_xy[1]);
-                    (rx, ry, SpeedMode::Sprint, None, false, [rx, ry])
+                if oob_live_reentry {
+                    let (rx, ry) = crate::engine::physics::NavigationVelocity::reentry_target(
+                        &self.geom,
+                        &self.state.players[usize::from(roster)],
+                    )
+                    .unwrap_or_else(|| nav_bounds.clamp(my_xy[0], my_xy[1]));
+                    (
+                        rx,
+                        ry,
+                        SpeedMode::Sprint,
+                        Some(PlayerActionState::Sprint),
+                        false,
+                        [rx, ry],
+                    )
                 } else {
                     (tx, ty, speed_mode, action_override, holding_screen, facing_target)
                 };
@@ -1448,7 +1461,7 @@ impl SimulationEngine {
                 action_override,
                 holding_screen,
                 crash_board: h.intent.kind == IntentKind::CrashBoard,
-                avoidance_exempt: h.intent.kind == IntentKind::SetScreen,
+                avoidance_exempt: h.intent.kind == IntentKind::SetScreen || oob_live_reentry,
             };
             if self.diagnostic_probe.is_some() {
                 let veto = if is_unplanted_catch_handler {
