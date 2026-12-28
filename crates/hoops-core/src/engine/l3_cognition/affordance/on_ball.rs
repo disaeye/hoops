@@ -1632,7 +1632,7 @@ impl SimulationEngine {
             // 受控推进过半场：高于盲目远距离Logo强投，低于真正的快攻上篮/大空位三分
             (base_v + 0.08).max(0.0)
         } else {
-            (base_v * (0.91 - 0.14 * ctx.closeout_blowby) - hold_stagnation_cost).max(0.0)
+            (base_v * (0.93 - 0.14 * ctx.closeout_blowby) - hold_stagnation_cost).max(0.0)
         };
 
         out.push(Affordance {
