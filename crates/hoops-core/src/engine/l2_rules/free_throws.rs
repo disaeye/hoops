@@ -411,7 +411,8 @@ impl SimulationEngine {
                 .players
                 .get(rank)
                 .map_or(75, |p| p.attributes[AttrIdx::FreeThrow]);
-            let p_make = (0.50 + 0.42 * (ft_attr as f64 / 99.0)).clamp(0.45, 0.96);
+            let fatigue_penalty = crate::rotation::player_fatigue(shooter, &self.tunables);
+            let p_make = crate::resolve::compute_free_throw_make_prob(ft_attr, fatigue_penalty);
             let cid = canonical_actor_id(self.canonical_team_ids[team_idx], rank);
             let u = sample_u53_checked(
                 self.philox_key,

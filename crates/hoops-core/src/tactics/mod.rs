@@ -1446,8 +1446,10 @@ impl<'a> EpvEvaluator<'a> {
             ctx.def_block,
         );
         let v_pts = if is_three { 3.0 } else { 2.0 };
-        let p_ft = (0.50 + 0.42 * (shooter.attributes[AttrIdx::FreeThrow] as f64 / 99.0))
-            .clamp(0.45, 0.95);
+        let p_ft = crate::resolve::compute_free_throw_make_prob(
+            shooter.attributes[AttrIdx::FreeThrow],
+            ctx.fatigue_pen,
+        );
         let e_ft_1 = self.epv_ft(p_ft, ctx.p_orb_ft, 1);
         let e_ft_v = self.epv_ft(p_ft, ctx.p_orb_ft, if is_three { 3 } else { 2 });
 

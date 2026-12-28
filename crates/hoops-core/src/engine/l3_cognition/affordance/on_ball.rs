@@ -195,8 +195,12 @@ impl SimulationEngine {
             0.0
         };
         let draw_foul_attr = f32::from(snap.attributes[AttrIdx::DrawFoul]) / 99.0;
-        let ft_pct =
-            (0.55 + f32::from(snap.attributes[AttrIdx::FreeThrow]) / 99.0 * 0.38).clamp(0.55, 0.93);
+        let ft_fatigue =
+            crate::rotation::player_fatigue(&self.state.players[usize::from(roster)], &self.tunables);
+        let ft_pct = crate::resolve::compute_free_throw_make_prob(
+            snap.attributes[AttrIdx::FreeThrow],
+            ft_fatigue,
+        ) as f32;
 
         let is_gathered = self.state.players[usize::from(roster)]
             .footwork

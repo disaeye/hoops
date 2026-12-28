@@ -737,8 +737,10 @@ pub(super) fn eval_belief_shot_epv(
         primary_def_blk,
     );
     let pts = if is_three { 3.0 } else { 2.0 };
-    let ft_pct = (0.55 + f64::from(shooter_snap.attributes[AttrIdx::FreeThrow]) / 99.0 * 0.38)
-        .clamp(0.55, 0.93);
+    let ft_pct = crate::resolve::compute_free_throw_make_prob(
+        shooter_snap.attributes[AttrIdx::FreeThrow],
+        fatigue_penalty,
+    );
     // L2 飞行阶段封盖折扣（严格调用 L2 shot_flight SSOT，覆盖 <= 5.5m 两分手轨扫掠窗口）
     let p_flight_blk = crate::engine::l2_rules::shot_flight::estimate_flight_block_prob(
         dist_rim, is_three, c_geom,

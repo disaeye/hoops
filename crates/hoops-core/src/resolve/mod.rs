@@ -218,6 +218,17 @@ pub struct ShotOutcomeProbs {
     pub p_airball_given_miss: f64,
 }
 
+/// Single source of truth for free-throw make probability across L2 resolution,
+/// L3 EPV belief evaluation, and tactical shot valuation.
+/// Calibrated to realistic NBA free-throw distribution (~78-80% league average,
+/// ~65% for 55-rated bigs, ~88-90% for 93-rated elite shooters, with mild fatigue decay).
+#[inline]
+pub fn compute_free_throw_make_prob(ft_attr: u8, fatigue_penalty: f64) -> f64 {
+    let base = 0.34 + 0.58 * (f64::from(ft_attr) / 99.0);
+    let fatigue_drop = 0.05 * fatigue_penalty.clamp(0.0, 1.0);
+    (base - fatigue_drop).clamp(0.40, 0.95)
+}
+
 pub fn compute_shot_probabilities(
     shooter: &CompiledPlayerSnapshot,
     tunables: &EngineTunables,
