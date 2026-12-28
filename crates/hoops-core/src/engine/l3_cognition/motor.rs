@@ -2540,8 +2540,8 @@ impl SimulationEngine {
                                 attack_dir
                             };
                             (
-                                (rebound_intercept_xy.0 - attack_dir * 0.45).clamp(nav_b.min_x, nav_b.max_x),
-                                (rebound_intercept_xy.1 + sgn * 1.55).clamp(nav_b.min_y, nav_b.max_y),
+                                (rebound_intercept_xy.0 - attack_dir * 0.40).clamp(nav_b.min_x, nav_b.max_x),
+                                (rebound_intercept_xy.1 + sgn * 1.20).clamp(nav_b.min_y, nav_b.max_y),
                             )
                         }
                     } else {
