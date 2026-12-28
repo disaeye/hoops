@@ -527,7 +527,7 @@ impl SimulationEngine {
                 let dist = if airborne || is_gathered_handler || faking || is_grounded_shot_prep {
                     libm::hypot(dx, dy)
                 } else {
-                    Self::steer_player_velocity(p, dx, dy, cap_spd, max_acc, &profile, navigation)
+                    Self::steer_player_velocity_inner(p, dx, dy, cap_spd, max_acc, &profile, navigation, reentry.is_some())
                 };
                 #[cfg(any(test, feature = "baseline-probe"))]
                 if is_off {

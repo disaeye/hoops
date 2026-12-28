@@ -390,6 +390,19 @@ impl SimulationEngine {
         profile: &LocomotionProfile,
         navigation: NavigationVelocity,
     ) -> f64 {
+        Self::steer_player_velocity_inner(p, dx, dy, cap_spd, max_accel_m_s2, profile, navigation, false)
+    }
+
+    pub(in crate::engine) fn steer_player_velocity_inner(
+        p: &mut PlayerRuntimeState,
+        dx: f64,
+        dy: f64,
+        cap_spd: f64,
+        max_accel_m_s2: f64,
+        profile: &LocomotionProfile,
+        navigation: NavigationVelocity,
+        pass_through: bool,
+    ) -> f64 {
         let dist = libm::hypot(dx, dy);
         if p.z_m > 0.0 || p.vz_m_s > 0.0 {
             return dist;
@@ -418,7 +431,11 @@ impl SimulationEngine {
         //    连同牛顿 v^2/(2a) 自然产生真实冲刺过冲。
         let a_brake = max_accel_m_s2.max(1.0e-6);
         let dist_eff = (dist - 0.10).max(0.0);
-        let desired_spd = if dist_eff <= 0.0 {
+        let desired_spd = if pass_through && dist > 1.0e-6 {
+            // Re-entry from out of bounds passes through the nearby court-line waypoint
+            // at full sprint speed instead of braking outside the boundary to stop 0.55m inside.
+            cap_spd
+        } else if dist_eff <= 0.0 {
             0.0
         } else {
             let one_tick = a_brake * 0.1;
