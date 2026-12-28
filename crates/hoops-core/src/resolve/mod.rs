@@ -343,9 +343,14 @@ pub fn compute_shot_probabilities(
         1.0
     } else {
         let contact_scale = if is_rim_or_paint {
-            0.20 + 0.55 * inp.c_geom.min(0.75)
+            // 篮下/油漆区空中对抗造犯规率高（NBA 篮下约 18-24%）
+            0.42 + 0.85 * inp.c_geom.min(0.75)
+        } else if !inp.is_three {
+            // 中距离急停跳投在中重度身体侵入时造犯规（NBA 约 4-6%）
+            ((inp.c_geom - 0.32).max(0.0) * 0.45).min(0.28)
         } else {
-            ((inp.c_geom - 0.30).max(0.0) * 0.55).min(0.45)
+            // 三分外线跳投仅在重度封盖侵占落地空间（c_geom > 0.35）时吹罚，避免中度干扰三分虚高造犯规补贴
+            ((inp.c_geom - 0.35).max(0.0) * 0.58).min(0.24)
         };
         (tunables.referee.shooting_foul_contact_base
             * contact_scale

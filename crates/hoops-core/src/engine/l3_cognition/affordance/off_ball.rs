@@ -733,7 +733,20 @@ impl SimulationEngine {
                 0.45,
                 0.25,
             );
-        let p_oreb_win = (0.14 + glass_skill * 0.36 + reach_factor * 0.24) * crowd_decay;
+        // 可观测物理卡位劣势：若已有防守人卡在自己与篮筐之间，冲抢前场板的实际成功概率显著下降，促使外线优先退防
+        let def_idx = 1 - off_idx;
+        let boxed_out_by_def = (0..5).any(|d_pos| {
+            let ds = &belief.actors[def_idx * 5 + d_pos];
+            ds.active
+                && crate::physics::shot::wedged_between_ball_and_rebounder(
+                    (my_xy[0], my_xy[1]),
+                    (ds.pos_xy[0], ds.pos_xy[1]),
+                    rim_xy,
+                )
+        });
+        let boxout_epv_scale = if boxed_out_by_def { 0.52 } else { 1.0 };
+        let p_oreb_win =
+            (0.14 + glass_skill * 0.36 + reach_factor * 0.24) * crowd_decay * boxout_epv_scale;
         let crash_ev = if loose_going_oob_off_opp {
             0.0
         } else {
