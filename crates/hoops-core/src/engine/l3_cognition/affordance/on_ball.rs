@@ -1497,8 +1497,9 @@ impl SimulationEngine {
                 self.coach_intents[ctx.off_idx].pace_bias,
                 if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
             );
-            // 挡拆分离收益：防线已落位（无直接优势、非扑防错位、非对手连续绕掩护下沉放投）且掩护者就近时，创造优势的期望增益
+            // 挡拆分离收益：仅在防线已落位且无现成优势（非扑防错位、无明显协防空位缺口、非对手连续绕掩护下沉放投）时，呼唤掩护创造优势
             let screen_value_scale = (1.0 - ctx.closeout_blowby).clamp(0.0, 1.0)
+                * (1.0 - 0.70 * ctx.adv.help_rotation_gap).clamp(0.0, 1.0)
                 * (1.0 - harness.memory.opp_pnr_under_ema).clamp(0.0, 1.0);
             let raw_gain = ((s_score.clamp(0.0, 0.8) * 0.08
                 + ctx.no_adv_against_wall * 0.10
@@ -1621,7 +1622,7 @@ impl SimulationEngine {
             // 受控推进过半场：高于盲目远距离Logo强投，低于真正的快攻上篮/大空位三分
             (base_v + 0.08).max(0.0)
         } else {
-            (base_v * 0.91 - hold_stagnation_cost).max(0.0)
+            (base_v * (0.91 - 0.14 * ctx.closeout_blowby) - hold_stagnation_cost).max(0.0)
         };
 
         out.push(Affordance {

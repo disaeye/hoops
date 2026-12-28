@@ -61,14 +61,15 @@ pub(super) fn situation_reset_value(
     // Bellman 最优停时时间期权（Skinner 最优出手阈值）：
     // 进攻时间充裕且面对已落位防线时，剩余多个创造周期使继续回合的保留阈值高于单回合均值 BASE_POSS_EPV，
     // 随剩余时间与教练节奏意图平滑衰减，在转换快攻（def_set_index 低）或残余 <= 9.5s 时自然归零。
-    let early_clock_w = ((f32::from(sc_ds) - 95.0) / 125.0).clamp(0.0, 1.0);
+    let early_clock_w = libm::sqrtf(((f32::from(sc_ds) - 70.0) / 150.0).clamp(0.0, 1.0));
     let patience_scale = (1.10 - 0.55 * coach_pace.clamp(0.0, 1.0)).clamp(0.40, 1.10);
-    let option_premium = 0.20 * patience_scale * early_clock_w * def_set_index.clamp(0.0, 1.0);
+    let option_premium = 0.28 * patience_scale * early_clock_w * def_set_index.clamp(0.0, 1.0);
     let v = base + option_premium;
     match situation {
         CourtSituation::Transition => base * 1.03,
         CourtSituation::NeutralSet | CourtSituation::LateClock => v,
-        CourtSituation::AdvantageLive => v * 0.95,
+        // 既得优势态下无需再叠加阵地等待期权：放弃现成优势重来退回中性回合基线折损
+        CourtSituation::AdvantageLive => base * 0.95,
     }
 }
 
