@@ -2507,10 +2507,6 @@ body.playbook-active .match-only-bar {
   background: #0b0e14;
 }
 
-body.inspector-collapsed #playbook-canvas {
-  width: min(100%, calc((100vh - 226px) * var(--court-aspect, 1.85)));
-  max-height: calc(100vh - 226px);
-}
 
 .playbook-toolbar {
   display: flex;
@@ -2709,4 +2705,129 @@ body.inspector-collapsed.data-collapsed #court-canvas,
 body.inspector-collapsed.data-collapsed #court-canvas-3d {
   width: min(100%, calc((100vh - 224px) * var(--court-aspect, 1.85)));
   max-height: calc(100vh - 224px);
+}
+
+/* ---- Pro Portrait Half-Court Playbook Workspace & Mobile Clarity ---- */
+body.inspector-collapsed .left-col {
+  display: none !important;
+}
+
+.playbook-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.32fr) minmax(300px, 0.88fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.playbook-stage {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0b0e14;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+#playbook-canvas.pb-portrait {
+  width: min(100%, calc((100vh - 210px) * 0.98));
+  max-height: calc(100vh - 210px);
+  aspect-ratio: 0.96;
+  border-radius: 10px;
+}
+
+#playbook-canvas.pb-landscape {
+  width: 100%;
+  max-height: calc(100vh - 220px);
+  aspect-ratio: var(--court-aspect, 1.85);
+  border-radius: 10px;
+}
+
+.playbook-workspace:has(#playbook-canvas.pb-landscape) {
+  grid-template-columns: 1fr;
+}
+
+.playbook-workspace .pb-steps-grid {
+  grid-template-columns: 1fr;
+}
+
+.pb-legend-swatch.spacing {
+  border-top: 2px dashed rgba(148, 163, 184, 0.85);
+  height: 0;
+}
+
+@media (max-width: 960px) {
+  .playbook-workspace {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  #playbook-canvas.pb-portrait {
+    width: 100%;
+    max-height: 62vh;
+    aspect-ratio: 0.92;
+  }
+}
+
+@media (max-width: 640px) {
+  .playbook-toolbar {
+    padding: 8px;
+    gap: 8px;
+  }
+
+  .pb-controls-left {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 8px;
+  }
+
+  .pb-controls-left .pb-field:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .pb-field {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .pb-field select {
+    min-width: 0;
+    width: 100%;
+    padding: 6px 8px;
+    font-size: 12.5px;
+  }
+
+  .pb-step-pills {
+    grid-column: 1 / -1;
+    justify-content: space-between;
+  }
+
+  .pb-step-btn {
+    flex: 1;
+    text-align: center;
+    padding: 5px 6px;
+  }
+
+  .pb-controls-right {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1.2fr;
+    gap: 8px;
+  }
+
+  .pb-controls-right button {
+    width: 100%;
+    justify-content: center;
+    padding: 7px 10px;
+  }
+
+  #playbook-canvas.pb-portrait {
+    width: 100%;
+    max-height: none;
+    aspect-ratio: 0.90;
+  }
 }

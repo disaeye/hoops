@@ -92,9 +92,6 @@ function clampCourt(pt, court, allowOutOfBounds = false) {
   return [clamp(pt[0], minX, maxX), clamp(pt[1], -maxY, maxY)];
 }
 
-/**
- * Evaluate a cubic Bezier curve at parameter t in [0, 1].
- */
 export function evalCubic(curve, t) {
   const u = 1 - t;
   const tt = t * t;
@@ -108,15 +105,6 @@ export function evalCubic(curve, t) {
   ];
 }
 
-function evalCubicTangent(curve, t) {
-  const u = 1 - t;
-  const { p0, c1, c2, p3 } = curve;
-  return norm([
-    3 * u * u * (c1[0] - p0[0]) + 6 * u * t * (c2[0] - c1[0]) + 3 * t * t * (p3[0] - c2[0]),
-    3 * u * u * (c1[1] - p0[1]) + 6 * u * t * (c2[1] - c1[1]) + 3 * t * t * (p3[1] - c2[1]),
-  ]);
-}
-
 function makeArcCurve(p0, p3, bendMeters) {
   const d = sub(p3, p0);
   const n = perp(norm(d));
@@ -125,16 +113,14 @@ function makeArcCurve(p0, p3, bendMeters) {
   return { p0, c1, c2, p3 };
 }
 
-function makeThroughCurve(p0, via, p3, tightness = 0.85) {
-  // Cubic Bezier passing near `via` smoothly
+function makeThroughCurve(p0, via, p3, tightness = 0.88) {
   const c1 = lerpPt(p0, via, tightness);
   const c2 = lerpPt(p3, via, tightness);
   return { p0, c1, c2, p3 };
 }
 
 /**
- * Compute initial 5-player anchor positions using the exact same polar formula
- * as Rust `crates/hoops-core/src/engine/l3_cognition/floor_spacing.rs`.
+ * Exact polar-to-court anchor formula matching Rust `floor_spacing.rs`.
  */
 export function computeSpacingAnchors(spacing, court) {
   const rimX = court.length / 2 - court.rim;
@@ -175,10 +161,6 @@ function collectActionRoles(action) {
   return roles;
 }
 
-/**
- * Recommend the best matching spacing from the catalog based purely on role overlap
- * and action geometry (no hardcoded play-to-spacing table).
- */
 export function recommendSpacingForAction(action, spacings) {
   if (!Array.isArray(spacings) || !spacings.length) return null;
   if (!action) return spacings[0];
@@ -211,7 +193,6 @@ function bindRolesToSlots(anchors, action) {
   const usedSlots = new Set();
   const needed = [...collectActionRoles(action)];
 
-  // Pass 1: exact role match
   for (const role of needed) {
     const idx = anchors.findIndex((a, i) => !usedSlots.has(i) && a.role === role);
     if (idx !== -1) {
@@ -219,7 +200,6 @@ function bindRolesToSlots(anchors, action) {
       usedSlots.add(idx);
     }
   }
-  // Pass 2: archetype fallback
   for (const role of needed) {
     if (roleToSlot.has(role)) continue;
     const fallbacks = ROLE_FALLBACKS[role] ?? [];
@@ -282,22 +262,68 @@ export function describePrimitive(prim) {
 }
 
 /**
- * Compile an Action + Spacing config into a multi-step geometric tactical diagram
- * with curved Bezier paths, screen bars, handoff rings, post seals, and pass arcs.
+ * Compute authentic schematic defensive shell positions (Man-to-Man or 2-3 Zone)
+ * directly from the current 5 offensive positions and ball location.
+ */
+function computeDefenders(offPositions, ballSlot, court, defenseMode) {
+  if (defenseMode === 'off' || !offPositions.length) return [];
+  const rim = [court.length / 2 - court.rim, 0];
+  if (defenseMode === 'zone') {
+    // Classic 2-3 zone shell protecting elbows, paint, and wings
+    return [
+      { id: 'X1', pos: [rim[0] - 5.4, 2.2] },
+      { id: 'X2', pos: [rim[0] - 5.4, -2.2] },
+      { id: 'X3', pos: [rim[0] - 2.6, 4.1] },
+      { id: 'X4', pos: [rim[0] - 2.6, -4.1] },
+      { id: 'X5', pos: [rim[0] - 1.9, 0.0] },
+    ];
+  }
+  // Man-to-man shell defense: on-ball tight, one-pass-away gap, weak-side sunk to help line
+  const ballPos = offPositions[ballSlot] ?? [rim[0] - 7.0, 0];
+  const ballSide = ballPos[1] >= 0 ? 1 : -1;
+  return offPositions.map((op, i) => {
+    const toRim = norm(sub(rim, op));
+    const distRim = len(sub(rim, op));
+    if (i === ballSlot) {
+      return { id: `X${i + 1}`, pos: clampCourt(add(op, scaleV(toRim, 1.15)), court) };
+    }
+    const sameSide = (op[1] * ballSide) >= -0.5;
+    if (distRim < 4.5) {
+      // Interior / post matchup: front/three-quarter between man and rim
+      return { id: `X${i + 1}`, pos: clampCourt(add(op, scaleV(toRim, 0.95)), court) };
+    }
+    if (sameSide) {
+      // Strong-side one-pass away: sag 1.6m toward rim + slight gap toward ball
+      const toBall = norm(sub(ballPos, op));
+      const p = add(op, add(scaleV(toRim, 1.55), scaleV(toBall, 0.45)));
+      return { id: `X${i + 1}`, pos: clampCourt(p, court) };
+    }
+    // Weak-side help defense: sink toward the midline/nail
+    const helpPt = lerpPt(op, [rim[0] - 2.4, 0], 0.34);
+    return { id: `X${i + 1}`, pos: clampCourt(helpPt, court) };
+  });
+}
+
+/**
+ * Compile an Action + Spacing config into a rich multi-step tactical diagram:
+ * - Primary curved Bezier routes, screen T-bars, DHO rings, post seals, pass arcs
+ * - Config-driven weak-side spacing reactions (drift_gain / lift_gain / fill_behind_gain)
+ * - Target finish/catch pockets & step-by-step animation tracks
  */
 export function buildPlaybookDiagram(action, spacing, court) {
   const anchors = computeSpacingAnchors(spacing, court);
   const roleToSlot = bindRolesToSlots(anchors, action);
   const rim = [court.length / 2 - court.rim, 0];
+  const driftGain = Number(spacing?.drift_gain ?? 0.65);
+  const liftGain = Number(spacing?.lift_gain ?? 0.45);
+  const fillGain = Number(spacing?.fill_behind_gain ?? 0.55);
 
-  // Track mutable player positions across steps so Step 2 flows from Step 1
   const currentPos = anchors.map((a) => [...a.pos]);
   const slotRoles = anchors.map((a) => a.role);
   for (const [role, slot] of roleToSlot.entries()) {
     slotRoles[slot] = role;
   }
 
-  // Determine initial ball holder from Step 1
   let ballSlot = roleToSlot.get('primary_creator') ?? 0;
   const firstPrim = action?.steps?.[0]?.primitives?.[0];
   if (firstPrim) {
@@ -309,7 +335,6 @@ export function buildPlaybookDiagram(action, spacing, court) {
       ballSlot = roleToSlot.get(firstPrim.target);
     } else if (firstPrim.kind === 'inbound_clear' && roleToSlot.has(firstPrim.inbounder)) {
       ballSlot = roleToSlot.get(firstPrim.inbounder);
-      // Place inbounder out-of-bounds
       const isPressBreak = (action.action_id || '').includes('press');
       currentPos[ballSlot] = isPressBreak
         ? [-(court.length / 2) - 0.35, -1.6]
@@ -325,59 +350,58 @@ export function buildPlaybookDiagram(action, spacing, court) {
   for (let sIdx = 0; sIdx < (action?.steps?.length ?? 0); sIdx++) {
     const step = action.steps[sIdx];
     const color = STEP_COLORS[sIdx % STEP_COLORS.length];
-    const paths = [];      // { kind: 'move'|'dribble'|'pass'|'alt', curve, slot?, color, label?, width? }
-    const symbols = [];    // { kind: 'screen'|'ghost_screen'|'dho'|'seal', pos, dir, color, label? }
+    const paths = [];
+    const symbols = [];
+    const pockets = []; // { pos, color, radiusM }
     const stepStartPos = currentPos.map((p) => [...p]);
     const stepBallStart = ballSlot;
-    const animations = []; // { slot, curve, startT, endT }
-    const ballSegments = []; // { kind: 'carry'|'pass', slot?, curve?, startT, endT }
+    const animations = [];
+    const ballSegments = [];
+    const activeSlots = new Set();
+    let driveTarget = null;
 
     for (const prim of step.primitives ?? []) {
       if (prim.kind === 'ball_screen') {
         const hSlot = roleToSlot.get(prim.handler);
         const sSlot = roleToSlot.get(prim.screener);
         if (hSlot === undefined || sSlot === undefined) continue;
+        activeSlots.add(hSlot);
+        activeSlots.add(sSlot);
         const hPos = currentPos[hSlot];
         const sPos = currentPos[sSlot];
         ballSlot = hSlot;
 
         const toRim = norm(sub(rim, hPos));
-        const rightPerp = perp(toRim); // +y side relative to rim vector
-        // Determine screen side sign
+        const rightPerp = perp(toRim);
         const ySign = hPos[1] >= 0 ? 1 : -1;
-        let sideSign = -ySign; // toward_middle: screen on sideline side so handler attacks middle
+        let sideSign = -ySign;
         if (prim.side === 'toward_baseline') sideSign = ySign;
-        else if (prim.side === 'rejectable') sideSign = -ySign * 0.7;
+        else if (prim.side === 'rejectable') sideSign = -ySign * 0.72;
 
         const angleBias = Number(prim.angle_bias_rad ?? 0);
-        const screenOffset = add(
-          scaleV(toRim, 1.05),
-          scaleV(rightPerp, sideSign * 1.15)
-        );
+        const screenOffset = add(scaleV(toRim, 1.05), scaleV(rightPerp, sideSign * 1.15));
         const screenPos = clampCourt(add(hPos, screenOffset), court);
         const screenNormal = norm([
           toRim[0] * Math.cos(angleBias) - toRim[1] * Math.sin(angleBias),
           toRim[0] * Math.sin(angleBias) + toRim[1] * Math.cos(angleBias),
         ]);
 
-        // 1. Screener curved approach to screen point
         const scrApproach = makeArcCurve(sPos, screenPos, sideSign * 0.75);
-        paths.push({ kind: 'move', curve: scrApproach, slot: sSlot, color, label: '上提掩护' });
+        paths.push({ kind: 'move', curve: scrApproach, slot: sSlot, color, shortTag: '掩护' });
         symbols.push({ kind: 'screen', pos: screenPos, dir: screenNormal, color });
 
-        // 2. Handler curved dribble rubbing off screen shoulder
         const rubCorner = clampCourt(
           add(screenPos, add(scaleV(toRim, 1.35), scaleV(rightPerp, -sideSign * 1.15))),
           court
         );
         const handlerEnd = clampCourt(
-          add(rubCorner, add(scaleV(toRim, 2.35), scaleV(rightPerp, -sideSign * 0.65))),
+          add(rubCorner, add(scaleV(toRim, 2.45), scaleV(rightPerp, -sideSign * 0.65))),
           court
         );
         const handlerCurve = makeThroughCurve(hPos, rubCorner, handlerEnd, 0.92);
-        paths.push({ kind: 'dribble', curve: handlerCurve, slot: hSlot, color, label: '绕掩护突破' });
+        paths.push({ kind: 'dribble', curve: handlerCurve, slot: hSlot, color, shortTag: '突破' });
+        driveTarget = handlerEnd;
 
-        // Reject option if rejectable
         if (prim.side === 'rejectable') {
           const rejVia = clampCourt(add(hPos, add(scaleV(toRim, 1.4), scaleV(rightPerp, sideSign * 1.6))), court);
           const rejEnd = clampCourt(add(rejVia, scaleV(toRim, 2.2)), court);
@@ -385,11 +409,10 @@ export function buildPlaybookDiagram(action, spacing, court) {
             kind: 'alt',
             curve: makeThroughCurve(hPos, rejVia, rejEnd, 0.85),
             color,
-            label: '反跑突破',
+            shortTag: '反跑',
           });
         }
 
-        // 3. Screener roll & pop branches
         const rollBias = Number(prim.roll_bias ?? 0.6);
         const popBias = Number(prim.pop_bias ?? 0.4);
         const rollTarget = clampCourt(add(rim, [-1.85, -sideSign * 0.55]), court);
@@ -408,7 +431,7 @@ export function buildPlaybookDiagram(action, spacing, court) {
           curve: rollCurve,
           slot: rollPrimary ? sSlot : undefined,
           color,
-          label: `顺下 ${Math.round(rollBias * 100)}%`,
+          shortTag: `顺下 ${Math.round(rollBias * 100)}%`,
         });
         if (popBias >= 0.2) {
           paths.push({
@@ -416,13 +439,14 @@ export function buildPlaybookDiagram(action, spacing, court) {
             curve: popCurve,
             slot: rollPrimary ? undefined : sSlot,
             color,
-            label: `外弹 ${Math.round(popBias * 100)}%`,
+            shortTag: `外弹 ${Math.round(popBias * 100)}%`,
           });
         }
+        pockets.push({ pos: rollPrimary ? rollTarget : popTarget, color, radiusM: 1.05 });
 
-        animations.push({ slot: sSlot, curve: scrApproach, startT: 0.0, endT: 0.42 });
-        animations.push({ slot: hSlot, curve: handlerCurve, startT: 0.35, endT: 0.95 });
-        animations.push({ slot: sSlot, curve: rollPrimary ? rollCurve : popCurve, startT: 0.50, endT: 1.0 });
+        animations.push({ slot: sSlot, curve: scrApproach, startT: 0.0, endT: 0.40 });
+        animations.push({ slot: hSlot, curve: handlerCurve, startT: 0.34, endT: 0.95 });
+        animations.push({ slot: sSlot, curve: rollPrimary ? rollCurve : popCurve, startT: 0.48, endT: 1.0 });
         ballSegments.push({ kind: 'carry', slot: hSlot, startT: 0.0, endT: 1.0 });
 
         currentPos[hSlot] = handlerEnd;
@@ -431,13 +455,14 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const hSlot = roleToSlot.get(prim.handler);
         const rSlot = roleToSlot.get(prim.receiver);
         if (hSlot === undefined || rSlot === undefined) continue;
+        activeSlots.add(hSlot);
+        activeSlots.add(rSlot);
         const hPos = currentPos[hSlot];
         const rPos = currentPos[rSlot];
 
-        // If ball isn't at handler yet, show entry pass first
         if (ballSlot !== hSlot) {
           const passCurve = makeArcCurve(currentPos[ballSlot], hPos, 0.35);
-          paths.push({ kind: 'pass', curve: passCurve, color, label: '传球起手' });
+          paths.push({ kind: 'pass', curve: passCurve, color });
           ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.0, endT: 0.25 });
         }
 
@@ -445,21 +470,18 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const toRim = norm(sub(rim, exchangePos));
         const outSign = exchangePos[1] >= 0 ? 1 : -1;
 
-        // Handler dribbles toward exchange spot
         const hCurve = makeArcCurve(hPos, exchangePos, -outSign * 0.45);
-        paths.push({ kind: 'dribble', curve: hCurve, slot: hSlot, color, label: '运球逼近' });
+        paths.push({ kind: 'dribble', curve: hCurve, slot: hSlot, color });
         symbols.push({ kind: 'dho', pos: exchangePos, dir: toRim, color });
 
-        // Receiver curls tightly around handler's outside hip and turns the corner downhill
         const loopApex = clampCourt(add(exchangePos, [0.45, outSign * 1.05]), court);
-        const rEnd = clampCourt(
-          add(exchangePos, add(scaleV(toRim, 2.8), [0, -outSign * 1.15])),
-          court
-        );
+        const rEnd = clampCourt(add(exchangePos, add(scaleV(toRim, 2.85), [0, -outSign * 1.15])), court);
         const rInCurve = makeArcCurve(rPos, exchangePos, outSign * 0.85);
         const rOutCurve = makeThroughCurve(exchangePos, loopApex, rEnd, 0.9);
         paths.push({ kind: 'move', curve: rInCurve, slot: rSlot, color });
-        paths.push({ kind: 'dribble', curve: rOutCurve, slot: rSlot, color, label: '绕手递手接球' });
+        paths.push({ kind: 'dribble', curve: rOutCurve, slot: rSlot, color, shortTag: 'DHO 绕切' });
+        pockets.push({ pos: rEnd, color, radiusM: 1.05 });
+        driveTarget = rEnd;
 
         if (prim.fake_keep) {
           const fakeEnd = clampCourt(add(exchangePos, add(scaleV(toRim, 2.9), [0, -outSign * 1.6])), court);
@@ -467,7 +489,7 @@ export function buildPlaybookDiagram(action, spacing, court) {
             kind: 'alt',
             curve: makeArcCurve(exchangePos, fakeEnd, -outSign * 0.7),
             color,
-            label: '假交真突',
+            shortTag: '假交真突',
           });
         }
 
@@ -484,6 +506,8 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const sSlot = roleToSlot.get(prim.screener);
         const bSlot = roleToSlot.get(prim.beneficiary);
         if (sSlot === undefined || bSlot === undefined) continue;
+        activeSlots.add(sSlot);
+        activeSlots.add(bSlot);
         const sPos = currentPos[sSlot];
         const bPos = currentPos[bSlot];
         const style = prim.style || 'pin_down';
@@ -492,49 +516,46 @@ export function buildPlaybookDiagram(action, spacing, court) {
         let screenPos;
         let bVia;
         let bEnd;
-        let cutLabel;
+        let cutTag;
 
         if (style === 'flare') {
-          // Screen on beneficiary's inside/top shoulder; beneficiary flares outward along 3PT arc
           const toBall = norm(sub(currentPos[ballSlot] ?? rim, bPos));
           screenPos = clampCourt(add(bPos, add(scaleV(toBall, 1.35), [-0.45, -ySign * 0.35])), court);
           bVia = clampCourt(add(screenPos, [-1.15, ySign * 0.95]), court);
           bEnd = clampCourt([rim[0] - 6.6, ySign * clamp(Math.abs(bPos[1]) + 0.9, 3.8, court.width / 2 - 1.15)], court);
-          cutLabel = '外弹接球';
+          cutTag = '外弹三分';
         } else if (style === 'back_screen') {
-          // Screen behind defender; beneficiary dives backdoor to rim
           screenPos = clampCourt(add(bPos, [-0.55, -ySign * 0.85]), court);
           bVia = clampCourt(add(screenPos, [1.05, -ySign * 0.65]), court);
           bEnd = clampCourt(add(rim, [-1.55, -ySign * 0.45]), court);
-          cutLabel = '反跑切篮';
+          cutTag = '背切篮下';
         } else if (style === 'cross_screen') {
-          // Cross-paint screen to opposite block
           screenPos = clampCourt([rim[0] - 2.9, ySign * 0.65], court);
           bVia = clampCourt([rim[0] - 2.3, 0], court);
           bEnd = clampCourt([rim[0] - 2.1, -ySign * 2.55], court);
-          cutLabel = '横向借掩护切入';
+          cutTag = '横切要位';
         } else {
-          // pin_down: screen low, beneficiary curls up around screen to wing/top catch spot
           screenPos = clampCourt(add(lerpPt(sPos, bPos, 0.58), [0.35, -ySign * 0.35]), court);
           bVia = clampCourt(add(screenPos, [-0.95, ySign * 0.95]), court);
           bEnd = clampCourt([rim[0] - 6.8, ySign * 2.6], court);
-          cutLabel = '卷切兜出';
+          cutTag = '卷切兜出';
         }
 
         const scrApproach = makeArcCurve(sPos, screenPos, ySign * 0.55);
         const scrDir = norm(sub(bEnd, screenPos));
-        paths.push({ kind: 'move', curve: scrApproach, slot: sSlot, color, label: STYLE_LABELS_ZH[style]?.split(' ')[0] || '无球掩护' });
+        paths.push({ kind: 'move', curve: scrApproach, slot: sSlot, color });
         symbols.push({ kind: 'screen', pos: screenPos, dir: scrDir, color });
 
         const benCurve = makeThroughCurve(bPos, bVia, bEnd, 0.92);
-        paths.push({ kind: 'move', curve: benCurve, slot: bSlot, color, label: cutLabel });
+        paths.push({ kind: 'move', curve: benCurve, slot: bSlot, color, shortTag: cutTag });
+        pockets.push({ pos: bEnd, color, radiusM: 1.05 });
 
         animations.push({ slot: sSlot, curve: scrApproach, startT: 0.0, endT: 0.42 });
         animations.push({ slot: bSlot, curve: benCurve, startT: 0.25, endT: 0.90 });
 
         if (ballSlot !== bSlot && ballSlot !== sSlot) {
           const passCurve = makeArcCurve(currentPos[ballSlot], bEnd, ySign * 0.45);
-          paths.push({ kind: 'pass', curve: passCurve, color, label: '机会传球' });
+          paths.push({ kind: 'pass', curve: passCurve, color });
           ballSegments.push({ kind: 'carry', slot: ballSlot, startT: 0.0, endT: 0.72 });
           ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.72, endT: 1.0 });
         } else {
@@ -547,6 +568,8 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const aSlot = roleToSlot.get(prim.actor);
         const bSlot = roleToSlot.get(prim.beneficiary);
         if (aSlot === undefined || bSlot === undefined) continue;
+        activeSlots.add(aSlot);
+        activeSlots.add(bSlot);
         const aPos = currentPos[aSlot];
         const bPos = currentPos[bSlot];
         const toRim = norm(sub(rim, bPos));
@@ -564,13 +587,15 @@ export function buildPlaybookDiagram(action, spacing, court) {
           curve: ghostCurve,
           slot: aSlot,
           color,
-          label: popBias >= 0.5 ? `幽灵外弹 ${Math.round(popBias * 100)}%` : '幽灵顺下',
+          shortTag: popBias >= 0.5 ? `外弹 ${Math.round(popBias * 100)}%` : '提前顺下',
         });
         symbols.push({ kind: 'ghost_screen', pos: ghostPos, dir: toRim, color });
+        pockets.push({ pos: popTarget, color, radiusM: 1.05 });
 
         const bEnd = clampCourt(add(bPos, add(scaleV(toRim, 2.7), [0, ySign * 1.0])), court);
         const bCurve = makeArcCurve(bPos, bEnd, ySign * 0.65);
-        paths.push({ kind: 'dribble', curve: bCurve, slot: bSlot, color, label: '趁机突破' });
+        paths.push({ kind: 'dribble', curve: bCurve, slot: bSlot, color, shortTag: '突破' });
+        driveTarget = bEnd;
 
         animations.push({ slot: aSlot, curve: ghostCurve, startT: 0.0, endT: 0.95 });
         animations.push({ slot: bSlot, curve: bCurve, startT: 0.25, endT: 1.0 });
@@ -583,22 +608,24 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const aSlot = roleToSlot.get(prim.actor);
         const tSlot = roleToSlot.get(prim.target);
         if (aSlot === undefined || tSlot === undefined) continue;
+        activeSlots.add(aSlot);
+        activeSlots.add(tSlot);
         const aPos = currentPos[aSlot];
         const tPos = currentPos[tSlot];
         const ySign = aPos[1] >= 0 ? 1 : -1;
 
-        // High-post elbow vs low-post block depending on starting distance
         const distRim = len(sub(rim, aPos));
         const sealTarget = distRim > 5.5
           ? clampCourt([rim[0] - 4.7, ySign * 2.1], court)
           : clampCourt([rim[0] - 2.7, ySign * 2.4], court);
 
         const sealCurve = makeArcCurve(aPos, sealTarget, -ySign * 0.55);
-        paths.push({ kind: 'move', curve: sealCurve, slot: aSlot, color, label: '卡位要球' });
+        paths.push({ kind: 'move', curve: sealCurve, slot: aSlot, color, shortTag: '卡位' });
         symbols.push({ kind: 'seal', pos: sealTarget, dir: norm(sub(rim, sealTarget)), color });
+        pockets.push({ pos: sealTarget, color, radiusM: 0.95 });
 
         const passCurve = makeArcCurve(tPos, sealTarget, ySign * 0.35);
-        paths.push({ kind: 'pass', curve: passCurve, color, label: '喂球策应' });
+        paths.push({ kind: 'pass', curve: passCurve, color });
 
         animations.push({ slot: aSlot, curve: sealCurve, startT: 0.0, endT: 0.55 });
         ballSegments.push({ kind: 'carry', slot: tSlot, startT: 0.0, endT: 0.55 });
@@ -611,6 +638,8 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const pSlot = roleToSlot.get(prim.primary_receiver);
         const sSlot = roleToSlot.get(prim.safety_receiver);
         if (iSlot === undefined || pSlot === undefined) continue;
+        activeSlots.add(iSlot);
+        activeSlots.add(pSlot);
         const iPos = currentPos[iSlot];
         const pPos = currentPos[pSlot];
         const isPressBreak = (action.action_id || '').includes('press');
@@ -621,28 +650,57 @@ export function buildPlaybookDiagram(action, spacing, court) {
           : clampCourt([rim[0] - 5.4, pPos[1] >= 0 ? 3.2 : -3.2], court);
 
         const vCut = makeThroughCurve(pPos, pFeint, pCatch, 0.9);
-        paths.push({ kind: 'move', curve: vCut, slot: pSlot, color, label: 'V字反跑接应' });
+        paths.push({ kind: 'move', curve: vCut, slot: pSlot, color, shortTag: 'V字接球' });
+        pockets.push({ pos: pCatch, color, radiusM: 1.0 });
 
         const inPass = makeArcCurve(iPos, pCatch, 0.45);
-        paths.push({ kind: 'pass', curve: inPass, color, label: '发球连线' });
+        paths.push({ kind: 'pass', curve: inPass, color });
 
         animations.push({ slot: pSlot, curve: vCut, startT: 0.0, endT: 0.65 });
         ballSegments.push({ kind: 'carry', slot: iSlot, startT: 0.0, endT: 0.55 });
         ballSegments.push({ kind: 'pass', curve: inPass, startT: 0.55, endT: 0.95 });
 
         if (sSlot !== undefined) {
+          activeSlots.add(sSlot);
           const sPos = currentPos[sSlot];
           const sCatch = isPressBreak
             ? clampCourt([iPos[0] + 6.8, -2.8], court, true)
             : clampCourt([rim[0] - 6.8, -1.8], court);
           const sCurve = makeArcCurve(sPos, sCatch, -0.65);
-          paths.push({ kind: 'alt', curve: sCurve, color, label: '保险接应' });
+          paths.push({ kind: 'alt', curve: sCurve, color, shortTag: '保险点' });
           animations.push({ slot: sSlot, curve: sCurve, startT: 0.08, endT: 0.72 });
           currentPos[sSlot] = sCatch;
         }
 
         currentPos[pSlot] = pCatch;
         ballSlot = pSlot;
+      }
+    }
+
+    // Config-driven 5-man spacing reactions (drift_gain / lift_gain / fill_behind_gain)
+    // Non-primary off-ball teammates relocate organically to preserve passing lanes
+    if (driveTarget && sIdx === 0) {
+      const driveSign = driveTarget[1] >= 0 ? 1 : -1;
+      for (let slot = 0; slot < currentPos.length; slot++) {
+        if (activeSlots.has(slot)) continue;
+        const pos = currentPos[slot];
+        const distRim = len(sub(rim, pos));
+        if (distRim < 3.0) continue; // dunker spot holds
+        const sameSide = (pos[1] * driveSign) >= 0;
+        let reloc = null;
+        if (sameSide && driftGain > 0.2) {
+          // Strong-side corner drift deeper toward baseline corner to open drive lane
+          reloc = clampCourt([pos[0] + driftGain * 1.85, pos[1] + driveSign * driftGain * 0.55], court);
+        } else if (!sameSide && (liftGain > 0.2 || fillGain > 0.2)) {
+          // Weak-side wing lifts toward 45° slot / top fill-behind window
+          reloc = clampCourt([pos[0] - liftGain * 1.95, pos[1] * 0.82], court);
+        }
+        if (reloc && len(sub(reloc, pos)) >= 0.95) {
+          const rCurve = makeArcCurve(pos, reloc, sameSide ? driveSign * 0.35 : -driveSign * 0.4);
+          paths.push({ kind: 'spacing', curve: rCurve, slot, color: 'rgba(148, 163, 184, 0.72)' });
+          animations.push({ slot, curve: rCurve, startT: 0.42, endT: 0.96 });
+          currentPos[slot] = reloc;
+        }
       }
     }
 
@@ -653,6 +711,7 @@ export function buildPlaybookDiagram(action, spacing, court) {
       primitives: step.primitives ?? [],
       paths,
       symbols,
+      pockets,
       startPos: stepStartPos,
       endPos: currentPos.map((p) => [...p]),
       ballStart: stepBallStart,
@@ -676,7 +735,7 @@ export function buildPlaybookDiagram(action, spacing, court) {
 
 // ---- Canvas Drawing Helpers ----
 
-function sampleCurvePoints(curve, segments = 32) {
+function sampleCurvePoints(curve, segments = 36) {
   const pts = [];
   for (let i = 0; i <= segments; i++) {
     pts.push(evalCubic(curve, i / segments));
@@ -693,7 +752,7 @@ function drawArrowHead(ctx, tipPx, dirPx, size, color) {
   ctx.beginPath();
   ctx.moveTo(0, 0);
   ctx.lineTo(-size, -size * 0.56);
-  ctx.lineTo(-size * 0.78, 0);
+  ctx.lineTo(-size * 0.75, 0);
   ctx.lineTo(-size, size * 0.56);
   ctx.closePath();
   ctx.fill();
@@ -703,7 +762,7 @@ function drawArrowHead(ctx, tipPx, dirPx, size, color) {
 function drawWavyPath(ctx, ptsPx, dpr) {
   if (ptsPx.length < 2) return;
   const amp = 2.6 * dpr;
-  const freq = 0.28 / dpr;
+  const freq = 0.26 / dpr;
   let dist = 0;
   ctx.beginPath();
   ctx.moveTo(ptsPx[0][0], ptsPx[0][1]);
@@ -718,11 +777,9 @@ function drawWavyPath(ctx, ptsPx, dpr) {
     for (let s = 1; s <= steps; s++) {
       const f = s / steps;
       const d = dist + segLen * f;
-      const taper = i >= ptsPx.length - 3 ? Math.max(0, (ptsPx.length - 1 - i) / 3) : 1;
+      const taper = i >= ptsPx.length - 4 ? Math.max(0, (ptsPx.length - 1 - i) / 4) : 1;
       const wave = Math.sin(d * freq) * amp * taper;
-      const x = ptsPx[i - 1][0] + dx * f + nx * wave;
-      const y = ptsPx[i - 1][1] + dy * f + ny * wave;
-      ctx.lineTo(x, y);
+      ctx.lineTo(ptsPx[i - 1][0] + dx * f + nx * wave, ptsPx[i - 1][1] + dy * f + ny * wave);
     }
     dist += segLen;
   }
@@ -731,10 +788,10 @@ function drawWavyPath(ctx, ptsPx, dpr) {
 
 function drawPillLabel(ctx, px, py, text, color, dpr, placedRects = null) {
   ctx.save();
-  ctx.font = `700 ${Math.round(10.5 * dpr)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+  ctx.font = `700 ${Math.round(10 * dpr)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
   const m = ctx.measureText(text);
   const padX = 5 * dpr;
-  const h = 16 * dpr;
+  const h = 15 * dpr;
   const w = m.width + padX * 2;
   let drawY = py;
   if (placedRects) {
@@ -742,7 +799,7 @@ function drawPillLabel(ctx, px, py, text, color, dpr, placedRects = null) {
       Math.abs(px - r.cx) < (w + r.w) / 2 + 4 * dpr &&
       Math.abs(cy - r.cy) < (h + r.h) / 2 + 3 * dpr
     );
-    const offsets = [0, -19, 19, -38, 38, -57, 57];
+    const offsets = [0, -18, 18, -36, 36, -54, 54];
     for (const off of offsets) {
       if (!overlaps(py + off * dpr)) {
         drawY = py + off * dpr;
@@ -751,7 +808,7 @@ function drawPillLabel(ctx, px, py, text, color, dpr, placedRects = null) {
     }
     placedRects.push({ cx: px, cy: drawY, w, h });
   }
-  ctx.fillStyle = 'rgba(11, 14, 20, 0.88)';
+  ctx.fillStyle = 'rgba(11, 14, 20, 0.90)';
   ctx.strokeStyle = color;
   ctx.lineWidth = 1.1 * dpr;
   ctx.beginPath();
@@ -765,6 +822,26 @@ function drawPillLabel(ctx, px, py, text, color, dpr, placedRects = null) {
   ctx.restore();
 }
 
+function drawDefenderMarker(ctx, px, py, id, radius, dpr) {
+  ctx.save();
+  // Dark crimson tactical shield ring
+  ctx.fillStyle = 'rgba(127, 29, 29, 0.88)';
+  ctx.strokeStyle = '#fca5a5';
+  ctx.lineWidth = 1.8 * dpr;
+  ctx.beginPath();
+  ctx.arc(px, py, radius * 0.82, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Crisp X label
+  ctx.fillStyle = '#fef2f2';
+  ctx.font = `800 ${Math.round(radius * 0.72)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(id, px, py + 0.5 * dpr);
+  ctx.restore();
+}
+
 export class PlaybookBoardRenderer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -772,10 +849,11 @@ export class PlaybookBoardRenderer {
     this.ruleId = 'nba';
     this.court = courtGeometry('nba');
     this.diagram = null;
-    this.stepFilter = 'all'; // 'all' | 0 | 1 | ...
+    this.stepFilter = 'all';
     this.halfCourt = true;
+    this.defenseMode = 'man'; // 'man' | 'zone' | 'off'
     this.animating = false;
-    this.animTime = 0; // seconds
+    this.animTime = 0;
     this.animRaf = null;
     this.lastRafMs = 0;
   }
@@ -785,12 +863,18 @@ export class PlaybookBoardRenderer {
     this.court = courtGeometry(this.ruleId);
   }
 
+  setDefenseMode(mode) {
+    this.defenseMode = mode || 'man';
+    this.render();
+  }
+
   setDiagram(action, spacing, { autoView = true } = {}) {
     this.diagram = action && spacing ? buildPlaybookDiagram(action, spacing, this.court) : null;
     if (autoView && this.diagram) {
       this.halfCourt = !this.diagram.preferFullCourt;
     }
     this.animTime = 0;
+    this.syncAspectClass();
     this.render();
   }
 
@@ -802,7 +886,14 @@ export class PlaybookBoardRenderer {
 
   setHalfCourt(halfCourt) {
     this.halfCourt = Boolean(halfCourt);
+    this.syncAspectClass();
     this.render();
+  }
+
+  syncAspectClass() {
+    if (!this.canvas) return;
+    this.canvas.classList.toggle('pb-portrait', this.halfCourt);
+    this.canvas.classList.toggle('pb-landscape', !this.halfCourt);
   }
 
   setAnimating(enabled, onTick = null) {
@@ -847,6 +938,7 @@ export class PlaybookBoardRenderer {
 
   render() {
     if (!this.canvas) return;
+    this.syncAspectClass();
     const cssW = this.canvas.clientWidth;
     const cssH = this.canvas.clientHeight;
     if (!cssW || !cssH) return;
@@ -860,39 +952,52 @@ export class PlaybookBoardRenderer {
 
     const ctx = this.ctx;
     const { length, width, apronX, apronY } = this.court;
+    const compact = cssW < 460;
 
-    // Camera framing: half-court zoomed vs full-court
+    // Portrait Half-Court (hoop at TOP, midcourt at BOTTOM) vs Full-Court Landscape
     let scale;
-    let ox;
-    let oy;
-    const viewMinX = -2.2;
-    const viewMaxX = length / 2 + apronX;
-    if (this.halfCourt) {
-      const viewW = viewMaxX - viewMinX;
-      const viewH = width + apronY * 2;
-      scale = Math.min(w / viewW, h / viewH);
-      ox = w / 2 - ((viewMinX + viewMaxX) / 2) * scale;
-      oy = h / 2;
-    } else {
-      scale = Math.min(w / (length + apronX * 2), h / (width + apronY * 2));
-      ox = w / 2;
-      oy = h / 2;
-    }
-    const toPx = (xm, ym) => [ox + xm * scale, oy - ym * scale];
+    let toPx;
+    let dirToCanvas;
 
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0b0e14';
     ctx.fillRect(0, 0, w, h);
+
     if (this.halfCourt) {
-      const [clipX0, clipY0] = toPx(viewMinX, width / 2 + apronY);
-      const [clipX1, clipY1] = toPx(viewMaxX, -(width / 2 + apronY));
+      // Rotate world 90° CCW so attacking right hoop (+x) is at TOP (-canvasY),
+      // and strong side (+y) is on the LEFT (-canvasX) — standard NBA coaching board!
+      const viewMinX = -0.45;
+      const viewMaxX = length / 2 + 0.75;
+      const viewHWorld = viewMaxX - viewMinX; // vertical span on screen
+      const viewWWorld = width + 0.48; // clean symmetric border, hides bench/table apron marks
+      const topReserve = 26 * dpr; // clean room for top-left step badges
+      const bottomReserve = 12 * dpr;
+      const availH = Math.max(80 * dpr, h - topReserve - bottomReserve);
+      scale = Math.min((w - 12 * dpr) / viewWWorld, availH / viewHWorld);
+      const cx = w / 2;
+      const cy = topReserve + availH / 2;
+      const midX = (viewMinX + viewMaxX) / 2;
+
+      toPx = (xm, ym) => [cx - ym * scale, cy - (xm - midX) * scale];
+      dirToCanvas = (dx, dy) => norm([-dy, -dx]);
+
+      // Clip & draw rotated court cleanly inside symmetric bounds
+      const clipW = viewWWorld * scale;
+      const clipH = viewHWorld * scale;
       ctx.save();
       ctx.beginPath();
-      ctx.roundRect(clipX0, clipY0, clipX1 - clipX0, clipY1 - clipY0, 8 * dpr);
+      ctx.roundRect(cx - clipW / 2, cy - clipH / 2, clipW, clipH, 10 * dpr);
       ctx.clip();
-      drawCourt(ctx, this.court, ox, oy, scale);
+      ctx.translate(cx, cy + midX * scale);
+      ctx.rotate(-Math.PI / 2);
+      drawCourt(ctx, this.court, 0, 0, scale);
       ctx.restore();
     } else {
+      scale = Math.min(w / (length + apronX * 2), h / (width + apronY * 2));
+      const ox = w / 2;
+      const oy = h / 2;
+      toPx = (xm, ym) => [ox + xm * scale, oy - ym * scale];
+      dirToCanvas = (dx, dy) => norm([dx, -dy]);
       drawCourt(ctx, this.court, ox, oy, scale);
     }
 
@@ -903,42 +1008,60 @@ export class PlaybookBoardRenderer {
       ? this.diagram.steps
       : this.diagram.steps.filter((s) => s.stepIndex === Number(this.stepFilter));
 
-    // 1. Draw subtle spacing float zones for initial anchors
-    for (const a of this.diagram.anchors) {
-      const [ax, ay] = toPx(a.pos[0], a.pos[1]);
-      ctx.save();
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.14)';
-      ctx.setLineDash([3 * dpr, 4 * dpr]);
-      ctx.lineWidth = 1 * dpr;
-      ctx.beginPath();
-      ctx.arc(ax, ay, a.floatRadius * scale, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
+    // 1. Subtle target catch/finish pocket glows
+    for (const step of visibleSteps) {
+      const isDimmed = anim && anim.stepIndex !== step.stepIndex;
+      for (const pk of step.pockets ?? []) {
+        const [px, py] = toPx(pk.pos[0], pk.pos[1]);
+        const rPx = pk.radiusM * scale;
+        ctx.save();
+        ctx.globalAlpha = isDimmed ? 0.08 : 0.22;
+        const grad = ctx.createRadialGradient(px, py, rPx * 0.1, px, py, rPx);
+        grad.addColorStop(0, pk.color);
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(px, py, rPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     }
 
-    // 2. Draw tactical paths & symbols per visible step
+    // 2. Draw paths & symbols per visible step
     const pendingLabels = [];
     for (const step of visibleSteps) {
       const isDimmed = anim && anim.stepIndex !== step.stepIndex;
-      const baseAlpha = isDimmed ? 0.28 : 0.96;
+      const baseAlpha = isDimmed ? 0.24 : 0.96;
 
       for (const path of step.paths) {
-        const pts = sampleCurvePoints(path.curve, 32).map(([x, y]) => toPx(x, y));
+        const pts = sampleCurvePoints(path.curve, 36).map(([x, y]) => toPx(x, y));
         const endPt = pts[pts.length - 1];
         const prevPt = pts[pts.length - 2];
         const dirPx = norm([endPt[0] - prevPt[0], endPt[1] - prevPt[1]]);
 
         ctx.save();
-        ctx.globalAlpha = path.kind === 'alt' ? baseAlpha * 0.65 : baseAlpha;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
 
-        if (path.kind === 'dribble') {
+        if (path.kind === 'spacing') {
+          // Subtle weak-side 5-man relocation curve
+          ctx.globalAlpha = baseAlpha * 0.58;
           ctx.strokeStyle = path.color;
-          ctx.lineWidth = 2.6 * dpr;
+          ctx.lineWidth = 1.8 * dpr;
+          ctx.setLineDash([4 * dpr, 4 * dpr]);
+          ctx.beginPath();
+          pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+          ctx.stroke();
+          ctx.setLineDash([]);
+          drawArrowHead(ctx, endPt, dirPx, 7.5 * dpr, path.color);
+        } else if (path.kind === 'dribble') {
+          ctx.globalAlpha = baseAlpha;
+          ctx.strokeStyle = path.color;
+          ctx.lineWidth = 2.8 * dpr;
           drawWavyPath(ctx, pts, dpr);
-          drawArrowHead(ctx, endPt, dirPx, 9.5 * dpr, path.color);
+          drawArrowHead(ctx, endPt, dirPx, 10 * dpr, path.color);
         } else if (path.kind === 'pass') {
+          ctx.globalAlpha = baseAlpha * 0.92;
           ctx.strokeStyle = '#f8fafc';
           ctx.lineWidth = 2.2 * dpr;
           ctx.setLineDash([7 * dpr, 5 * dpr]);
@@ -948,68 +1071,67 @@ export class PlaybookBoardRenderer {
           ctx.setLineDash([]);
           drawArrowHead(ctx, endPt, dirPx, 9 * dpr, '#f8fafc');
         } else if (path.kind === 'alt') {
+          ctx.globalAlpha = baseAlpha * 0.68;
           ctx.strokeStyle = path.color;
-          ctx.lineWidth = 2.0 * dpr;
+          ctx.lineWidth = 2.1 * dpr;
           ctx.setLineDash([5 * dpr, 5 * dpr]);
           ctx.beginPath();
           pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
           ctx.stroke();
           ctx.setLineDash([]);
-          drawArrowHead(ctx, endPt, dirPx, 8 * dpr, path.color);
+          drawArrowHead(ctx, endPt, dirPx, 8.5 * dpr, path.color);
         } else {
-          // solid curved cut / screen approach / roll
+          ctx.globalAlpha = baseAlpha;
           ctx.strokeStyle = path.color;
-          ctx.lineWidth = 2.8 * dpr;
+          ctx.lineWidth = 3.0 * dpr;
           ctx.beginPath();
           pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
           ctx.stroke();
-          drawArrowHead(ctx, endPt, dirPx, 9.5 * dpr, path.color);
+          drawArrowHead(ctx, endPt, dirPx, 10 * dpr, path.color);
         }
 
-        // Queue midpoint label pill to draw on top with collision avoidance
-        if (path.label && !isDimmed) {
-          const midPt = pts[Math.floor(pts.length * 0.54)];
+        // Only queue concise short tags on non-compact widths (keeps mobile ultra-clean!)
+        if (path.shortTag && !isDimmed && !compact) {
+          const midPt = pts[Math.floor(pts.length * 0.56)];
           pendingLabels.push({
             px: midPt[0],
             py: midPt[1] - 10 * dpr,
-            text: path.label,
-            color: path.kind === 'pass' ? '#cbd5e1' : path.color,
+            text: path.shortTag,
+            color: path.color,
           });
         }
         ctx.restore();
       }
 
-      // Symbols: screen T-bar, ghost screen, DHO ring, post seal arc
+      // Symbols: screen T-bar, ghost screen, DHO concentric ring, post seal arc
       for (const sym of step.symbols) {
         const [sx, sy] = toPx(sym.pos[0], sym.pos[1]);
-        // World dir -> canvas dir (flip y)
-        const dCanvas = norm([sym.dir[0], -sym.dir[1]]);
+        const dCanvas = dirToCanvas(sym.dir[0], sym.dir[1]);
         const pCanvas = perp(dCanvas);
 
         ctx.save();
         ctx.globalAlpha = baseAlpha;
         if (sym.kind === 'screen' || sym.kind === 'ghost_screen') {
-          const barHalf = 11.5 * dpr;
+          const barHalf = 12 * dpr;
           ctx.strokeStyle = sym.color;
-          ctx.lineWidth = 4.2 * dpr;
+          ctx.lineWidth = 4.4 * dpr;
           ctx.lineCap = 'round';
           if (sym.kind === 'ghost_screen') ctx.setLineDash([4 * dpr, 4 * dpr]);
           ctx.beginPath();
           ctx.moveTo(sx - pCanvas[0] * barHalf, sy - pCanvas[1] * barHalf);
           ctx.lineTo(sx + pCanvas[0] * barHalf, sy + pCanvas[1] * barHalf);
           ctx.stroke();
-          // Stem of T-bar
-          ctx.lineWidth = 2.4 * dpr;
+          ctx.lineWidth = 2.5 * dpr;
           ctx.beginPath();
           ctx.moveTo(sx, sy);
-          ctx.lineTo(sx - dCanvas[0] * 9 * dpr, sy - dCanvas[1] * 9 * dpr);
+          ctx.lineTo(sx - dCanvas[0] * 10 * dpr, sy - dCanvas[1] * 10 * dpr);
           ctx.stroke();
           ctx.setLineDash([]);
         } else if (sym.kind === 'dho') {
           ctx.strokeStyle = sym.color;
-          ctx.lineWidth = 2.2 * dpr;
+          ctx.lineWidth = 2.4 * dpr;
           ctx.beginPath();
-          ctx.arc(sx, sy, 10 * dpr, 0, Math.PI * 2);
+          ctx.arc(sx, sy, 10.5 * dpr, 0, Math.PI * 2);
           ctx.stroke();
           ctx.beginPath();
           ctx.arc(sx, sy, 5.5 * dpr, 0, Math.PI * 2);
@@ -1017,28 +1139,29 @@ export class PlaybookBoardRenderer {
         } else if (sym.kind === 'seal') {
           const ang = Math.atan2(dCanvas[1], dCanvas[0]);
           ctx.strokeStyle = sym.color;
-          ctx.lineWidth = 3.2 * dpr;
+          ctx.lineWidth = 3.4 * dpr;
           ctx.lineCap = 'round';
           ctx.beginPath();
-          ctx.arc(sx, sy, 12 * dpr, ang - 0.95, ang + 0.95);
+          ctx.arc(sx, sy, 13 * dpr, ang - 0.95, ang + 0.95);
           ctx.stroke();
         }
         ctx.restore();
       }
     }
 
-    // 3. Determine player & ball positions (static start vs live animation)
+    // 3. Player & ball positions (static start vs animated)
     let playerPositions;
+    let ghostStartPos = null;
     let ballPos;
     let ballHolderSlot = this.diagram.initialBallSlot;
 
     if (anim && this.diagram.steps[anim.stepIndex]) {
       const step = this.diagram.steps[anim.stepIndex];
+      ghostStartPos = step.startPos;
       playerPositions = step.startPos.map((p) => [...p]);
       for (const seg of step.animations) {
         if (anim.progress >= seg.startT) {
           const localT = clamp((anim.progress - seg.startT) / Math.max(0.01, seg.endT - seg.startT), 0, 1);
-          // Smoothstep easing
           const ease = localT * localT * (3 - 2 * localT);
           playerPositions[seg.slot] = evalCubic(seg.curve, ease);
         }
@@ -1068,71 +1191,99 @@ export class PlaybookBoardRenderer {
       ballPos = playerPositions[ballHolderSlot];
     }
 
-    // 4. Draw 5 offensive player markers
-    const radius = Math.max(12 * dpr, Math.min(18 * dpr, 0.56 * scale));
+    const radius = Math.max(13 * dpr, Math.min(18.5 * dpr, 0.56 * scale));
+
+    // 4. Draw schematic defenders (X1..X5)
+    const defenders = computeDefenders(playerPositions, ballHolderSlot >= 0 ? ballHolderSlot : 0, this.court, this.defenseMode);
+    for (const def of defenders) {
+      const [dx, dy] = toPx(def.pos[0], def.pos[1]);
+      drawDefenderMarker(ctx, dx, dy, def.id, radius, dpr);
+    }
+
+    // 4b. Draw subtle ghost start rings during animation
+    if (ghostStartPos) {
+      for (let i = 0; i < ghostStartPos.length; i++) {
+        if (len(sub(playerPositions[i], ghostStartPos[i])) < 0.6) continue;
+        const [gx, gy] = toPx(ghostStartPos[i][0], ghostStartPos[i][1]);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
+        ctx.setLineDash([3 * dpr, 3 * dpr]);
+        ctx.lineWidth = 1.4 * dpr;
+        ctx.beginPath();
+        ctx.arc(gx, gy, radius * 0.72, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 5a. Draw role pills first so tight screens never cover player numbers
     for (let i = 0; i < playerPositions.length; i++) {
       const [px, py] = toPx(playerPositions[i][0], playerPositions[i][1]);
       const role = this.diagram.slotRoles[i];
+      const roleShort = ROLE_SHORT_ZH[role] || role;
+      ctx.save();
+      ctx.font = `700 ${Math.round((compact ? 9.5 : 10) * dpr)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      const tw = ctx.measureText(roleShort).width + 7 * dpr;
+      const th = 14 * dpr;
+      const ty = py + radius + 9 * dpr;
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.90)';
+      ctx.beginPath();
+      ctx.roundRect(px - tw / 2, ty - th / 2, tw, th, 4 * dpr);
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(roleShort, px, ty + 0.5 * dpr);
+      ctx.restore();
+    }
+
+    // 5b. Draw 5 offensive player discs (ball-handler drawn last so always crisp on top)
+    const drawOrder = playerPositions.map((_, idx) => idx).sort((a, b) => (a === ballHolderSlot ? 1 : b === ballHolderSlot ? -1 : a - b));
+    for (const i of drawOrder) {
+      const [px, py] = toPx(playerPositions[i][0], playerPositions[i][1]);
       const hasBall = i === ballHolderSlot;
 
       ctx.save();
-      // Drop shadow
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
       ctx.beginPath();
       ctx.arc(px, py + 2 * dpr, radius, 0, Math.PI * 2);
       ctx.fill();
 
-      // Ball holder outer ring
       if (hasBall) {
         ctx.strokeStyle = '#fb923c';
-        ctx.lineWidth = 2.6 * dpr;
+        ctx.lineWidth = 2.8 * dpr;
         ctx.beginPath();
         ctx.arc(px, py, radius + 4 * dpr, 0, Math.PI * 2);
         ctx.stroke();
       }
 
-      // Main jersey disc
-      ctx.fillStyle = hasBall ? '#1d4ed8' : '#1e293b';
-      ctx.strokeStyle = hasBall ? '#93c5fd' : '#e2e8f0';
-      ctx.lineWidth = 2.2 * dpr;
+      ctx.fillStyle = hasBall ? '#2563eb' : '#0f172a';
+      ctx.strokeStyle = hasBall ? '#bfdbfe' : '#f1f5f9';
+      ctx.lineWidth = 2.3 * dpr;
       ctx.beginPath();
       ctx.arc(px, py, radius, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
-      // Slot number 1..5
       ctx.fillStyle = '#ffffff';
-      ctx.font = `800 ${Math.round(radius * 0.92)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+      ctx.font = `800 ${Math.round(radius * 0.94)}px -apple-system, BlinkMacSystemFont, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(i + 1), px, py + 0.5 * dpr);
-
-      // Role tag below disc
-      const roleShort = ROLE_SHORT_ZH[role] || role;
-      ctx.font = `700 ${Math.round(10 * dpr)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-      const tw = ctx.measureText(roleShort).width + 8 * dpr;
-      const th = 14 * dpr;
-      const ty = py + radius + 9 * dpr;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
-      ctx.beginPath();
-      ctx.roundRect(px - tw / 2, ty - th / 2, tw, th, 4 * dpr);
-      ctx.fill();
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fillText(roleShort, px, ty + 0.5 * dpr);
       ctx.restore();
     }
 
-    // 5. Draw basketball
+    // 6. Draw basketball
     if (ballPos) {
       const [bx, by] = toPx(ballPos[0], ballPos[1]);
       const off = ballHolderSlot >= 0 ? radius * 0.88 : 0;
       const drawX = bx + off;
       const drawY = by - off * 0.55;
-      const br = 6.2 * dpr;
+      const br = 6.5 * dpr;
       ctx.save();
       ctx.fillStyle = '#f97316';
       ctx.strokeStyle = '#431407';
-      ctx.lineWidth = 1.4 * dpr;
+      ctx.lineWidth = 1.5 * dpr;
       ctx.beginPath();
       ctx.arc(drawX, drawY, br, 0, Math.PI * 2);
       ctx.fill();
@@ -1140,29 +1291,34 @@ export class PlaybookBoardRenderer {
       ctx.restore();
     }
 
-    // 5b. Draw de-overlapped path labels on top
-    const placedRects = playerPositions.map((p) => {
-      const [px, py] = toPx(p[0], p[1]);
-      return { cx: px, cy: py + 6 * dpr, w: radius * 2.4, h: radius * 2.8 };
-    });
-    for (const lbl of pendingLabels) {
-      drawPillLabel(ctx, lbl.px, lbl.py, lbl.text, lbl.color, dpr, placedRects);
+    // 7. De-overlapped path tags (desktop only)
+    if (pendingLabels.length) {
+      const placedRects = playerPositions.map((p) => {
+        const [px, py] = toPx(p[0], p[1]);
+        return { cx: px, cy: py + 6 * dpr, w: radius * 2.4, h: radius * 2.8 };
+      });
+      for (const def of defenders) {
+        const [dx, dy] = toPx(def.pos[0], def.pos[1]);
+        placedRects.push({ cx: dx, cy: dy, w: radius * 1.9, h: radius * 1.9 });
+      }
+      for (const lbl of pendingLabels) {
+        drawPillLabel(ctx, lbl.px, lbl.py, lbl.text, lbl.color, dpr, placedRects);
+      }
     }
 
-    // 6. Step legend badge aligned inside top-left of court apron
+    // 8. Top-left step badges + bottom animation progress bar
     ctx.save();
-    const [apronL, apronT] = this.halfCourt
-      ? toPx(viewMinX, width / 2 + apronY)
-      : toPx(-(length / 2 + apronX), width / 2 + apronY);
-    let lx = Math.max(12 * dpr, apronL + 12 * dpr);
-    const ly = Math.max(16 * dpr, apronT + 16 * dpr);
-    ctx.font = `700 ${Math.round(10.5 * dpr)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+    let lx = 12 * dpr;
+    const ly = 16 * dpr;
+    ctx.font = `700 ${Math.round(10 * dpr)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
     for (const s of this.diagram.steps) {
       const tag = `第${s.stepIndex + 1}步`;
-      const active = this.stepFilter === 'all' || Number(this.stepFilter) === s.stepIndex;
+      const active = anim
+        ? anim.stepIndex === s.stepIndex
+        : (this.stepFilter === 'all' || Number(this.stepFilter) === s.stepIndex);
       const tw = ctx.measureText(tag).width + 18 * dpr;
-      ctx.globalAlpha = active ? 0.95 : 0.35;
-      ctx.fillStyle = 'rgba(11, 14, 20, 0.85)';
+      ctx.globalAlpha = active ? 0.96 : 0.35;
+      ctx.fillStyle = 'rgba(11, 14, 20, 0.88)';
       ctx.strokeStyle = s.color;
       ctx.lineWidth = 1.3 * dpr;
       ctx.beginPath();
@@ -1177,7 +1333,25 @@ export class PlaybookBoardRenderer {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(tag, lx + 14 * dpr, ly + 0.5 * dpr);
-      lx += tw + 8 * dpr;
+      lx += tw + 7 * dpr;
+    }
+
+    if (anim && this.diagram.steps.length) {
+      const barH = 3.5 * dpr;
+      const barY = h - barH - 4 * dpr;
+      const barW = w - 24 * dpr;
+      const totalProg = this.stepFilter === 'all'
+        ? (anim.stepIndex + anim.progress) / this.diagram.steps.length
+        : anim.progress;
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.beginPath();
+      ctx.roundRect(12 * dpr, barY, barW, barH, 2 * dpr);
+      ctx.fill();
+      ctx.fillStyle = STEP_COLORS[anim.stepIndex % STEP_COLORS.length];
+      ctx.beginPath();
+      ctx.roundRect(12 * dpr, barY, Math.max(4 * dpr, barW * totalProg), barH, 2 * dpr);
+      ctx.fill();
     }
     ctx.restore();
   }

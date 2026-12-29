@@ -6,7 +6,7 @@ import {
   recommendSpacingForAction,
   describePrimitive,
   describeAdvanceCond,
-} from './playbook-board.js?v=20261229c';
+} from './playbook-board.js?v=20261229d';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
@@ -2637,7 +2637,8 @@ function renderPlaybookSummary(action, spacing) {
   const legendItems = [
     ['solid', '实线曲线：无球跑位 / 掩护上提 / 顺下'],
     ['dribble', '波浪曲线：持球运球 / 绕掩护突破'],
-    ['dashed', '虚线：传球路线 / 备选分支'],
+    ['dashed', '白色虚线：传球路线 · 彩色虚线：备选分支'],
+    ['spacing', '灰蓝虚线：弱侧 5 人空间联动（拉开/补位）'],
   ];
   for (const [cls, text] of legendItems) {
     const item = element('span', [
@@ -2731,8 +2732,7 @@ function setStageMode(mode) {
     btn.setAttribute('aria-selected', act ? 'true' : 'false');
   }
   if ($('playbook-toolbar')) $('playbook-toolbar').hidden = !isPlaybook;
-  if ($('playbook-summary')) $('playbook-summary').hidden = !isPlaybook;
-  if (playbookCanvas) playbookCanvas.classList.toggle('hidden', !isPlaybook);
+  if ($('playbook-workspace')) $('playbook-workspace').hidden = !isPlaybook;
   if (isPlaybook) {
     canvas?.classList.add('hidden');
     canvas3d?.classList.add('hidden');
@@ -2763,12 +2763,22 @@ document.querySelectorAll('.stage-mode-btn').forEach((btn) => {
 
 $('pb-action-select')?.addEventListener('change', () => {
   const action = state.catalog?.actions.find((a) => a.action_id === $('pb-action-select').value);
+  const defSel = $('pb-defense-select');
+  if (defSel && action && defSel.value !== 'off') {
+    const nextDef = (action.action_id || '').includes('zone') ? 'zone' : 'man';
+    defSel.value = nextDef;
+    playbookBoard?.setDefenseMode(nextDef);
+  }
   rebuildPlaybookStepPills(action);
   syncPlaybookBoard({ autoSpacing: true });
 });
 
 $('pb-spacing-select')?.addEventListener('change', () => {
   syncPlaybookBoard({ autoSpacing: false });
+});
+
+$('pb-defense-select')?.addEventListener('change', () => {
+  playbookBoard?.setDefenseMode($('pb-defense-select').value);
 });
 
 $('pb-halfcourt-btn')?.addEventListener('click', () => {
