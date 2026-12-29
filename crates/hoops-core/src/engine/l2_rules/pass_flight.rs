@@ -851,7 +851,7 @@ impl SimulationEngine {
                 rp.action_state = PlayerActionState::Catch;
                 // A clean set catch can carry its stance into the regular
                 // first read. Its long Catch pose is the canonical marker.
-                rp.action_timer_ds = if planted_receive { 8 } else { 5 };
+                rp.action_timer_ds = if planted_receive { 8 } else { 2 };
                 rp.feet_set_ticks = 0;
                 rp.footwork = footwork_for_catch(
                     rp.z_m > 0.02 || rp.vz_m_s > 0.0,

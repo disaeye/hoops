@@ -1163,20 +1163,35 @@ impl SimulationEngine {
             self.try_chain_next_action(off_idx, context.action_id);
             return;
         }
-        let Some((advance_on, default_next, branch_count, branches)) =
+        let Some((advance_on, default_next, branch_count, branches, is_inbound_action)) =
             self.tactical_catalog.as_ref().and_then(|catalog| {
                 let action = catalog.action(context.action_id)?;
                 let step = action.steps.get(step_idx)?.as_ref()?;
+                let step0_inbound = action.steps[0].as_ref().is_some_and(|s0| {
+                    s0.primitives
+                        .iter()
+                        .flatten()
+                        .any(|pr| matches!(pr, CompiledCoopPrimitive::InboundClear { .. }))
+                });
                 Some((
                     step.advance_on,
                     step.default_next,
                     step.branch_count,
                     step.branches,
+                    step0_inbound,
                 ))
             })
         else {
             return;
         };
+        // 半场阵地战术必须等球推进至前场后再开始计时与推进步骤，避免在后场运球过半场时就把 Step 0/1 超时耗尽
+        if !is_inbound_action
+            && !self.state.ball_in_frontcourt
+            && self.state.game_phase == GamePhase::LiveBall
+            && self.state.possession_tick > 0
+        {
+            return;
+        }
         self.state.play_phase_elapsed_ds[off_idx] =
             self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
         let elapsed = self.state.play_phase_elapsed_ds[off_idx];

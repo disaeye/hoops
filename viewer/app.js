@@ -1,5 +1,5 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
-import { CourtRenderer, PHASE_NAMES, formatDiagnoseStages } from './renderer.js';
+import { CourtRenderer, PHASE_NAMES, formatDiagnoseStages } from './renderer.js?v=20261229g';
 import {
   PlaybookBoardRenderer,
   SPACING_LABELS_ZH,
@@ -8,7 +8,7 @@ import {
   recommendSpacingForAction,
   describePrimitive,
   describeAdvanceCond,
-} from './playbook-board.js?v=20261229f';
+} from './playbook-board.js?v=20261229g';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';

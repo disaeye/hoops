@@ -2176,7 +2176,7 @@ impl SimulationEngine {
         {
             let p = &mut self.state.players[usize::from(passer_r)];
             p.action_state = PlayerActionState::Pass;
-            p.action_timer_ds = 3;
+            p.action_timer_ds = 2;
             p.facing_rad = libm::atan2(lead_xy[1] - py, lead_xy[0] - px);
             p.footwork.release_tick = Some(self.state.sim_tick);
         }

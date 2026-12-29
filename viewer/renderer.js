@@ -28,12 +28,21 @@ export const PHASE_NAMES = [
 ];
 
 const PLAYBOOK_LABELS = {
+  high_pnr: '高位挡拆 (High PnR)',
+  spain_pnr: '西班牙挡拆 (Spain PnR)',
+  pistol_action: '手枪连续掩护 (Pistol)',
+  horns_flare: '牛角外弹掩护 (Horns Flare)',
+  zoom_dho: '芝加哥手递手 (Zoom DHO)',
+  dho_re_screen: '手递手二次挡拆 (DHO Re-Screen)',
+  ghost_screen: '幽灵掩护外弹 (Ghost Screen)',
+  split_action: '弱侧无球传切 (Split Action)',
+  post_split: '低位策应传切 (Post Split)',
+  zone_overload: '强侧过载破联防 (Zone Overload)',
+  press_break: '破全场紧逼 (Press Break)',
+  blob_inbound_clear: '底线发球战术 (BLOB)',
   spread_pnr: '拉开空间挡拆',
-  horns_flare: '牛角外弹掩护',
-  split_action: '弱侧无球传切',
   high_post_hub: '高位策应',
   five_out_delay: '五外手递手',
-  spain_pnr: '西班牙挡拆',
   post_iso: '低位单打',
   ato_quick_three: '暂停后三分',
   freelance: '自由流动进攻',
@@ -751,10 +760,29 @@ export class CourtRenderer {
     }
 
     const defense = activeDefenseLabel(baseFrame, debugFrame, header, this.showDebug);
-    if (defense) {
-      const playKey = header.play_dict?.find(([i]) => i === debugFrame.active_play_idx)?.[1];
-      const playZh = Object.hasOwn(PLAYBOOK_LABELS, playKey) ? PLAYBOOK_LABELS[playKey] : '未指定';
-      const badgeTxt = compact ? `防守规则：${defense.label}` : `战术：${playZh}  |  防守规则：${defense.label}`;
+    const playKey = debugFrame ? header.play_dict?.find(([i]) => i === debugFrame.active_play_idx)?.[1] : null;
+    const playZh = playKey && Object.hasOwn(PLAYBOOK_LABELS, playKey) ? PLAYBOOK_LABELS[playKey] : (playKey || null);
+    const ownOffenseSidecar = sidecar
+      && baseFrame.game_phase === 1
+      && baseFrame.possession_side === sidecar.side
+      && sidecar.play_phase_idx !== undefined;
+    const stepTag = ownOffenseSidecar ? `战术第 ${sidecar.play_phase_idx + 1} 步` : null;
+    const decTag = ownOffenseSidecar && sidecar.decision_action < DECISION_LABELS.length
+      ? DECISION_LABELS[sidecar.decision_action]
+      : null;
+    const covTag = ownOffenseSidecar && sidecar.observed_coverage < COVERAGE_LABELS.length
+      ? `对方${COVERAGE_LABELS[sidecar.observed_coverage]}`
+      : null;
+    const scrTag = ownOffenseSidecar && sidecar.screen_ready_ticks >= 2 ? '⚡掩护就位' : null;
+    if (defense || playZh || ownOffenseSidecar) {
+      const parts = [];
+      if (playZh) parts.push(`战术：${playZh}`);
+      if (stepTag) parts.push(stepTag);
+      if (scrTag) parts.push(scrTag);
+      else if (!playZh && decTag) parts.push(decTag);
+      if (!playZh && covTag && !compact) parts.push(covTag);
+      if (defense && (!compact || parts.length === 0)) parts.push(`防守：${defense.label}`);
+      const badgeTxt = parts.join(' · ');
       const badgeFont = Math.round((compact ? 10 : 11.5) * dpr);
       ctx.font = `600 ${badgeFont}px -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif`;
       const bw = ctx.measureText(badgeTxt).width + 16 * dpr;

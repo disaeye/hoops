@@ -872,6 +872,10 @@ impl SimulationEngine {
         let used_screen_recently = self.state.play_screen_contact_ds[ctx.off_idx] > 0
             || self.state.screen_ready_ticks[ctx.off_idx] > 0
             || self.screen_used_this_tick;
+        let tactical_ctx =
+            self.tactical_context(ctx.off_idx, self.active_offensive_situation(ctx.off_idx));
+        let active_step = self.active_action_step(ctx.off_idx);
+        let my_bound_role = tactical_ctx.map(|tc| tc.role_bindings[ctx.slot % 5]);
 
         // 第一遍：在栈上评估所有合法接球人的物理完成率与单步延续价值（V_shoot / V_drive / V_create）
         let mut cands: [Option<PassCandidateEval>; 5] = [None; 5];
@@ -1443,6 +1447,70 @@ impl SimulationEngine {
 
             let best_after_catch = cj.v_shoot.max(cj.v_drive).max(v_swing).max(cj.v_create);
             let pass_net_ev = (cj.p_complete * best_after_catch - cj.staleness_pen).max(0.0);
+            let mut tactical_pass_align = 0.0_f32;
+            if let (Some(tc), Some(step), Some(my_role)) = (tactical_ctx, active_step, my_bound_role) {
+                let t_role = tc.role_bindings[usize::from(cj.slot) % 5];
+                let d_to_recv = libm::hypot(cj.lead_xy[0] - ctx.my_xy[0], cj.lead_xy[1] - ctx.my_xy[1]);
+                for prim in step.primitives.iter().flatten() {
+                    match *prim {
+                        crate::tactical_ir::CompiledCoopPrimitive::PostSeal { actor_role, .. } => {
+                            if t_role == actor_role && !cj.t_in_backcourt {
+                                tactical_pass_align = tactical_pass_align.max(0.26);
+                            }
+                        }
+                        crate::tactical_ir::CompiledCoopPrimitive::Dho {
+                            handler_role,
+                            receiver_role,
+                            fake_keep,
+                        } => {
+                            if my_role == handler_role
+                                && t_role == receiver_role
+                                && d_to_recv <= 3.8
+                                && !fake_keep
+                            {
+                                tactical_pass_align = tactical_pass_align.max(0.32);
+                            } else if my_role != handler_role
+                                && t_role == handler_role
+                                && !cj.t_in_backcourt
+                            {
+                                tactical_pass_align = tactical_pass_align.max(0.18);
+                            }
+                        }
+                        crate::tactical_ir::CompiledCoopPrimitive::OffBallScreen {
+                            beneficiary_role,
+                            ..
+                        } => {
+                            if t_role == beneficiary_role && !cj.t_in_backcourt {
+                                tactical_pass_align = tactical_pass_align.max(0.22);
+                            }
+                        }
+                        crate::tactical_ir::CompiledCoopPrimitive::BallScreen {
+                            handler_role,
+                            screener_role,
+                            ..
+                        } => {
+                            if my_role != handler_role
+                                && t_role == handler_role
+                                && !cj.t_in_backcourt
+                            {
+                                tactical_pass_align = tactical_pass_align.max(0.22);
+                            } else if my_role == handler_role
+                                && t_role == screener_role
+                                && used_screen_recently
+                            {
+                                tactical_pass_align = tactical_pass_align.max(0.20);
+                            }
+                        }
+                        crate::tactical_ir::CompiledCoopPrimitive::GhostSlip { actor_role, .. } => {
+                            if t_role == actor_role && !cj.t_in_backcourt {
+                                tactical_pass_align = tactical_pass_align.max(0.22);
+                            }
+                        }
+                        crate::tactical_ir::CompiledCoopPrimitive::InboundClear { .. } => {}
+                    }
+                }
+                tactical_pass_align *= cj.p_complete;
+            }
 
             let cand = Affordance {
                 kind: IntentKind::Pass,
@@ -1450,7 +1518,7 @@ impl SimulationEngine {
                 target_xy: cj.lead_xy,
                 expected_value: pass_net_ev,
                 spacing_value: 0.0,
-                coach_alignment: 0.0,
+                coach_alignment: tactical_pass_align,
                 risk_cost: 0.0,
                 commit_ticks: 2,
                 abort_mask: abort_flags::ALL_LIVE_EVENTS,
@@ -1653,7 +1721,23 @@ impl SimulationEngine {
                 },
                 expected_value: call_ev,
                 spacing_value: 0.0,
-                coach_alignment: coach.screen_bias * 0.04,
+                coach_alignment: {
+                    let mut ca = coach.screen_bias * 0.04;
+                    if let (Some(tc), Some((h_role, scr_role, _, _, _, _))) = (
+                        self.tactical_context(
+                            ctx.off_idx,
+                            self.active_offensive_situation(ctx.off_idx),
+                        ),
+                        self.active_step_ball_screen(ctx.off_idx),
+                    ) {
+                        if tc.role_bindings[ctx.slot % 5] == h_role
+                            && tc.role_bindings[usize::from(s_slot) % 5] == scr_role
+                        {
+                            ca += 0.22;
+                        }
+                    }
+                    ca
+                },
                 risk_cost: ctx.bc_urgency * 0.90,
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
