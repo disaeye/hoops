@@ -359,7 +359,16 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state);
 
     let static_svc = ServeDir::new(viewer_dir).append_index_html_on_directories(true);
-    let router = api.fallback_service(static_svc);
+    let static_router = Router::new()
+        .fallback_service(static_svc)
+        .layer(axum::middleware::map_response(|mut resp: Response| async move {
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+            resp
+        }));
+    let router = api.fallback_service(static_router);
     if enable_permissive_cors {
         router.layer(CorsLayer::permissive())
     } else {

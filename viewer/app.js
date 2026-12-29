@@ -6,7 +6,7 @@ import {
   recommendSpacingForAction,
   describePrimitive,
   describeAdvanceCond,
-} from './playbook-board.js';
+} from './playbook-board.js?v=20261229c';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
@@ -2610,6 +2610,10 @@ function renderPlaybookSummary(action, spacing) {
   if (!host) return;
   if (!action) {
     host.replaceChildren();
+    return;
+  }
+  if (!Array.isArray(action.steps) || !Array.isArray(spacing?.anchors)) {
+    host.replaceChildren(element('div', '当前运行的 hoops-server 尚未包含战术步骤与空间锚点接口，请重新编译并重启 hoops-server 后刷新页面。', 'empty-hint'));
     return;
   }
   const stepColors = ['#fbbf24', '#38bdf8', '#34d399'];
