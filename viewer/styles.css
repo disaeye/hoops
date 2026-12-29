@@ -2459,3 +2459,254 @@ body.focus-mode .layout {
     display: none !important;
   }
 }
+
+/* ---- Court-First Simplification & Config-Driven Tactical Board ---- */
+.stage-mode-pills {
+  display: inline-flex;
+  align-items: center;
+  background: #0b0e14;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.stage-mode-btn {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.stage-mode-btn:hover {
+  color: #f8fafc;
+}
+
+.stage-mode-btn.active {
+  background: rgba(249, 115, 22, 0.22);
+  color: #fdba74;
+  box-shadow: inset 0 0 0 1px rgba(249, 115, 22, 0.55);
+}
+
+body.playbook-active .match-only-bar {
+  display: none !important;
+}
+
+#playbook-canvas {
+  width: 100%;
+  height: auto;
+  max-height: calc(100vh - 236px);
+  aspect-ratio: var(--court-aspect, 1.85);
+  border-radius: 8px;
+  display: block;
+  background: #0b0e14;
+}
+
+body.inspector-collapsed #playbook-canvas {
+  width: min(100%, calc((100vh - 226px) * var(--court-aspect, 1.85)));
+  max-height: calc(100vh - 226px);
+}
+
+.playbook-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(16, 21, 30, 0.96);
+  border: 1px solid var(--border-strong);
+}
+
+.pb-controls-left,
+.pb-controls-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.pb-field {
+  white-space: nowrap;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.pb-field select {
+  padding: 4px 8px;
+  font-size: 12px;
+  min-width: 148px;
+  background: #0b0e14;
+  border-color: var(--border-strong);
+}
+
+.pb-step-pills {
+  display: inline-flex;
+  align-items: center;
+  background: #0b0e14;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.pb-step-btn {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pb-step-btn:hover {
+  color: #f8fafc;
+}
+
+.pb-step-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+}
+
+.playbook-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(16, 21, 30, 0.92);
+  border: 1px solid var(--border);
+}
+
+.pb-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.pb-step-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: rgba(11, 14, 20, 0.72);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--step-color, #fbbf24);
+}
+
+.pb-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.pb-step-title {
+  font-weight: 800;
+  color: var(--step-color, #fbbf24);
+}
+
+.pb-step-cond {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pb-step-desc {
+  margin: 0;
+  font-size: 12px;
+  color: #e2e8f0;
+  line-height: 1.45;
+}
+
+.pb-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pb-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pb-legend-swatch {
+  display: inline-block;
+  width: 16px;
+  height: 2px;
+  border-radius: 2px;
+}
+
+.pb-legend-swatch.solid { background: #fbbf24; }
+.pb-legend-swatch.dashed { border-top: 2px dashed #f8fafc; height: 0; }
+.pb-legend-swatch.dribble { border-top: 2px dotted #38bdf8; height: 0; }
+
+/* Collapsible Bottom Data Card */
+.data-collapse-bar {
+  display: flex;
+  align-items: center;
+}
+
+.data-toggle-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: transparent;
+  color: #cbd5e1;
+  border: 0;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.data-toggle-btn:hover {
+  color: #ffffff;
+}
+
+.data-toggle-caret {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+body.data-collapsed .data-tabs {
+  padding: 8px 12px;
+}
+
+body.data-collapsed .data-tabs-body {
+  display: none;
+}
+
+.data-tabs-body {
+  margin-top: 8px;
+}
+
+/* Bigger court viewport when bottom data panel is collapsed */
+body.inspector-collapsed.data-collapsed #court-canvas,
+body.inspector-collapsed.data-collapsed #court-canvas-3d {
+  width: min(100%, calc((100vh - 166px) * var(--court-aspect, 1.85)));
+  max-height: calc(100vh - 166px);
+}

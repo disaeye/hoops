@@ -522,6 +522,14 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
         })
         .collect();
 
+    let role_names = &bundle.tactical_catalog().role_names;
+    let role_label = |role_id: u16| -> &str {
+        role_names
+            .get(usize::from(role_id))
+            .map(|s| s.as_str())
+            .unwrap_or("unknown")
+    };
+
     let spacings: Vec<_> = bundle
         .tactical_catalog()
         .spacings
@@ -532,12 +540,26 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
                 .get(usize::from(s.topology_id))
                 .map(|n| n.as_str())
                 .unwrap_or("");
+            let anchors: Vec<_> = s
+                .anchors
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "dist_rim_m": a.dist_rim_m,
+                        "angle_rad": a.angle_rad,
+                        "side_policy": a.side_policy,
+                        "float_radius_m": a.float_radius_m,
+                        "role": role_label(a.role_id),
+                    })
+                })
+                .collect();
             serde_json::json!({
                 "topology_id": s.topology_id,
                 "spacing_id": name,
                 "drift_gain": s.drift_gain,
                 "lift_gain": s.lift_gain,
                 "fill_behind_gain": s.fill_behind_gain,
+                "anchors": anchors,
             })
         })
         .collect();
@@ -565,10 +587,121 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
         .actions
         .iter()
         .map(|p| {
+            let steps: Vec<_> = p
+                .steps
+                .iter()
+                .take(usize::from(p.step_count))
+                .flatten()
+                .enumerate()
+                .map(|(step_idx, step)| {
+                    let advance_on = match step.advance_on {
+                        hoops_core::tactical_ir::CompiledStepAdvanceCond::ScreenPlanted { timeout_ds } => {
+                            serde_json::json!({ "kind": "screen_planted", "timeout_ds": timeout_ds })
+                        }
+                        hoops_core::tactical_ir::CompiledStepAdvanceCond::ScreenContact { timeout_ds } => {
+                            serde_json::json!({ "kind": "screen_contact", "timeout_ds": timeout_ds })
+                        }
+                        hoops_core::tactical_ir::CompiledStepAdvanceCond::PassCompleted { role_id, timeout_ds } => {
+                            serde_json::json!({
+                                "kind": "pass_completed",
+                                "role": role_label(role_id),
+                                "timeout_ds": timeout_ds,
+                            })
+                        }
+                        hoops_core::tactical_ir::CompiledStepAdvanceCond::DhoHandoff { timeout_ds } => {
+                            serde_json::json!({ "kind": "dho_handoff", "timeout_ds": timeout_ds })
+                        }
+                        hoops_core::tactical_ir::CompiledStepAdvanceCond::TimeoutDs { ds } => {
+                            serde_json::json!({ "kind": "timeout_ds", "ds": ds })
+                        }
+                        hoops_core::tactical_ir::CompiledStepAdvanceCond::AdvantageCreated { timeout_ds } => {
+                            serde_json::json!({ "kind": "advantage_created", "timeout_ds": timeout_ds })
+                        }
+                    };
+                    let primitives: Vec<_> = step
+                        .primitives
+                        .iter()
+                        .take(usize::from(step.primitive_count))
+                        .flatten()
+                        .map(|prim| match *prim {
+                            hoops_core::tactical_ir::CompiledCoopPrimitive::BallScreen {
+                                handler_role,
+                                screener_role,
+                                side,
+                                roll_bias,
+                                pop_bias,
+                                angle_bias_rad,
+                            } => serde_json::json!({
+                                "kind": "ball_screen",
+                                "handler": role_label(handler_role),
+                                "screener": role_label(screener_role),
+                                "side": side,
+                                "roll_bias": roll_bias,
+                                "pop_bias": pop_bias,
+                                "angle_bias_rad": angle_bias_rad,
+                            }),
+                            hoops_core::tactical_ir::CompiledCoopPrimitive::Dho {
+                                handler_role,
+                                receiver_role,
+                                fake_keep,
+                            } => serde_json::json!({
+                                "kind": "dho",
+                                "handler": role_label(handler_role),
+                                "receiver": role_label(receiver_role),
+                                "fake_keep": fake_keep,
+                            }),
+                            hoops_core::tactical_ir::CompiledCoopPrimitive::OffBallScreen {
+                                screener_role,
+                                beneficiary_role,
+                                style,
+                            } => serde_json::json!({
+                                "kind": "off_ball_screen",
+                                "screener": role_label(screener_role),
+                                "beneficiary": role_label(beneficiary_role),
+                                "style": style,
+                            }),
+                            hoops_core::tactical_ir::CompiledCoopPrimitive::GhostSlip {
+                                actor_role,
+                                beneficiary_role,
+                                pop_bias,
+                            } => serde_json::json!({
+                                "kind": "ghost_slip",
+                                "actor": role_label(actor_role),
+                                "beneficiary": role_label(beneficiary_role),
+                                "pop_bias": pop_bias,
+                            }),
+                            hoops_core::tactical_ir::CompiledCoopPrimitive::PostSeal {
+                                actor_role,
+                                target_role,
+                            } => serde_json::json!({
+                                "kind": "post_seal",
+                                "actor": role_label(actor_role),
+                                "target": role_label(target_role),
+                            }),
+                            hoops_core::tactical_ir::CompiledCoopPrimitive::InboundClear {
+                                inbounder_role,
+                                primary_receiver_role,
+                                safety_receiver_role,
+                            } => serde_json::json!({
+                                "kind": "inbound_clear",
+                                "inbounder": role_label(inbounder_role),
+                                "primary_receiver": role_label(primary_receiver_role),
+                                "safety_receiver": role_label(safety_receiver_role),
+                            }),
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "step_index": step_idx,
+                        "advance_on": advance_on,
+                        "primitives": primitives,
+                    })
+                })
+                .collect();
             serde_json::json!({
                 "action_id": p.name.as_str(),
                 "min_shot_clock_ds": p.min_shot_clock_ds,
                 "step_count": p.step_count,
+                "steps": steps,
             })
         })
         .collect();

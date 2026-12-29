@@ -1,5 +1,12 @@
 import { decodeHps1Header, decodeHps1PlusRawBundle, decodePublicFrameV1, decodeCoachCompositePacket, decodeSidecarBundle, DECISION_LABELS, COVERAGE_LABELS } from './codec.js';
 import { CourtRenderer, PHASE_NAMES, formatDiagnoseStages } from './renderer.js';
+import {
+  PlaybookBoardRenderer,
+  SPACING_LABELS_ZH,
+  recommendSpacingForAction,
+  describePrimitive,
+  describeAdvanceCond,
+} from './playbook-board.js';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
@@ -41,6 +48,11 @@ const $ = (id) => document.getElementById(id);
 const canvas = $('court-canvas');
 const canvas3d = $('court-canvas-3d');
 const renderer = new CourtRenderer(canvas);
+const playbookCanvas = $('playbook-canvas');
+const playbookBoard = playbookCanvas ? new PlaybookBoardRenderer(playbookCanvas) : null;
+let activeStageMode = 'match';
+let pbSelectedStep = 'all';
+
 let viewer3d = null;
 let activeViewMode = 'tactical2d';
 
@@ -175,6 +187,7 @@ async function loadCatalog() {
   populate($('coach-play'), cat.actions.map((action) => [action.action_id, action.action_id]), ACTION_NAMES_ZH);
   populate($('coach-def'), cat.defenses.map((defense) => [defense.gameplan_id, defense.gameplan_id]), DEFENSE_NAMES_ZH);
   tacticsConfig.init(cat, $('cfg-home').value, $('cfg-away').value);
+  initPlaybookBoard(cat);
   updateLaunchFields();
 }
 
@@ -962,9 +975,9 @@ async function selectSimulation(sim, launched = false) {
   updateControls();
   setNotice('');
   if (window.innerWidth > 1024 && !inspectorUserToggled) {
-    if (sim.kind === 'live' && isParticipant()) {
+    if (sim.kind === 'batch_fast') {
       setInspectorCollapsed(false);
-    } else if (sim.kind !== 'batch_fast') {
+    } else {
       setInspectorCollapsed(true);
     }
   }
@@ -2562,3 +2575,215 @@ $('btn-player-diag-refresh')?.addEventListener('click', () => {
 });
 
 $('btn-player-diag-close')?.addEventListener('click', closePlayerDiagnosis);
+
+// ---- Court-First Simplification & Config-Driven Tactical Board ----
+
+
+function renderPlaybookSummary(action, spacing) {
+  const host = $('playbook-summary');
+  if (!host) return;
+  if (!action) {
+    host.replaceChildren();
+    return;
+  }
+  const stepColors = ['#fbbf24', '#38bdf8', '#34d399'];
+  const grid = element('div', [], 'pb-steps-grid');
+  for (let i = 0; i < (action.steps?.length ?? 0); i++) {
+    const step = action.steps[i];
+    const card = element('div', [], 'pb-step-card');
+    card.style.setProperty('--step-color', stepColors[i % stepColors.length]);
+    const head = element('div', [
+      element('span', `第 ${i + 1} 步`, 'pb-step-title'),
+      element('span', `推进条件：${describeAdvanceCond(step.advance_on)}`, 'pb-step-cond'),
+    ], 'pb-step-head');
+    card.append(head);
+    for (const prim of step.primitives ?? []) {
+      card.append(element('p', describePrimitive(prim), 'pb-step-desc'));
+    }
+    grid.append(card);
+  }
+
+  const legend = element('div', [], 'pb-legend');
+  const legendItems = [
+    ['solid', '实线曲线：无球跑位 / 掩护上提 / 顺下'],
+    ['dribble', '波浪曲线：持球运球 / 绕掩护突破'],
+    ['dashed', '虚线：传球路线 / 备选分支'],
+  ];
+  for (const [cls, text] of legendItems) {
+    const item = element('span', [
+      element('span', '', `pb-legend-swatch ${cls}`),
+      document.createTextNode(text),
+    ], 'pb-legend-item');
+    legend.append(item);
+  }
+  const metaText = `起手剩余进攻时间 ≥ ${((action.min_shot_clock_ds ?? 0) / 10).toFixed(1)}s · 阵型：${SPACING_LABELS_ZH[spacing?.spacing_id] || spacing?.spacing_id || '—'}`;
+  legend.append(element('span', metaText, 'pb-legend-item'));
+
+  host.replaceChildren(grid, legend);
+}
+
+function rebuildPlaybookStepPills(action) {
+  const host = $('pb-step-pills');
+  if (!host) return;
+  const opts = [['all', '全部步骤']];
+  for (let i = 0; i < (action?.steps?.length ?? 0); i++) {
+    opts.push([String(i), `第 ${i + 1} 步`]);
+  }
+  pbSelectedStep = 'all';
+  host.replaceChildren(...opts.map(([val, label]) => {
+    const btn = element('button', label, `pb-step-btn${val === pbSelectedStep ? ' active' : ''}`);
+    btn.type = 'button';
+    btn.dataset.step = val;
+    btn.setAttribute('aria-pressed', val === pbSelectedStep ? 'true' : 'false');
+    btn.addEventListener('click', () => {
+      pbSelectedStep = val;
+      for (const b of host.querySelectorAll('.pb-step-btn')) {
+        const act = b.dataset.step === pbSelectedStep;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-pressed', act ? 'true' : 'false');
+      }
+      playbookBoard?.setStepFilter(pbSelectedStep === 'all' ? 'all' : Number(pbSelectedStep));
+    });
+    return btn;
+  }));
+}
+
+function syncPlaybookBoard({ autoSpacing = false } = {}) {
+  if (!playbookBoard || !state.catalog) return;
+  const actionId = $('pb-action-select')?.value;
+  const action = state.catalog.actions.find((a) => a.action_id === actionId) || state.catalog.actions[0];
+  if (!action) return;
+
+  let spacing;
+  if (autoSpacing) {
+    spacing = recommendSpacingForAction(action, state.catalog.spacings);
+    if (spacing && $('pb-spacing-select')) {
+      $('pb-spacing-select').value = spacing.spacing_id;
+    }
+  } else {
+    const spacingId = $('pb-spacing-select')?.value;
+    spacing = state.catalog.spacings.find((s) => s.spacing_id === spacingId) || state.catalog.spacings[0];
+  }
+  const activeRule = state.sim?.rule_id || $('cfg-rule')?.value || 'nba';
+  playbookBoard.setRule(activeRule);
+  playbookBoard.setStepFilter(pbSelectedStep === 'all' ? 'all' : Number(pbSelectedStep));
+  playbookBoard.setDiagram(action, spacing, { autoView: autoSpacing });
+  const halfBtn = $('pb-halfcourt-btn');
+  if (halfBtn) {
+    halfBtn.classList.toggle('active', playbookBoard.halfCourt);
+    halfBtn.setAttribute('aria-pressed', String(playbookBoard.halfCourt));
+    halfBtn.textContent = playbookBoard.halfCourt ? '半场放大' : '全场视图';
+  }
+  renderPlaybookSummary(action, spacing);
+}
+
+function initPlaybookBoard(catalog) {
+  const actSel = $('pb-action-select');
+  const spSel = $('pb-spacing-select');
+  if (!actSel || !spSel || !catalog) return;
+  populate(actSel, catalog.actions.map((a) => [a.action_id, a.action_id]), ACTION_NAMES_ZH);
+  populate(spSel, catalog.spacings.map((s) => [s.spacing_id, s.spacing_id]), SPACING_LABELS_ZH);
+  if (catalog.actions.some((a) => a.action_id === 'high_pnr')) {
+    actSel.value = 'high_pnr';
+  }
+  const firstAction = catalog.actions.find((a) => a.action_id === actSel.value) || catalog.actions[0];
+  rebuildPlaybookStepPills(firstAction);
+  syncPlaybookBoard({ autoSpacing: true });
+}
+
+function setStageMode(mode) {
+  activeStageMode = mode === 'playbook' ? 'playbook' : 'match';
+  const isPlaybook = activeStageMode === 'playbook';
+  document.body.classList.toggle('playbook-active', isPlaybook);
+  for (const btn of document.querySelectorAll('.stage-mode-btn')) {
+    const act = btn.dataset.stageMode === activeStageMode;
+    btn.classList.toggle('active', act);
+    btn.setAttribute('aria-selected', act ? 'true' : 'false');
+  }
+  if ($('playbook-toolbar')) $('playbook-toolbar').hidden = !isPlaybook;
+  if ($('playbook-summary')) $('playbook-summary').hidden = !isPlaybook;
+  if (playbookCanvas) playbookCanvas.classList.toggle('hidden', !isPlaybook);
+  if (isPlaybook) {
+    canvas?.classList.add('hidden');
+    canvas3d?.classList.add('hidden');
+    requestAnimationFrame(() => syncPlaybookBoard({ autoSpacing: false }));
+  } else {
+    if (playbookBoard?.animating) {
+      playbookBoard.setAnimating(false);
+      const animBtn = $('pb-animate-btn');
+      if (animBtn) {
+        animBtn.setAttribute('aria-pressed', 'false');
+        animBtn.textContent = '▶ 动态演示';
+      }
+    }
+    if (activeViewMode !== 'tactical2d' && viewer3d) {
+      canvas3d?.classList.remove('hidden');
+      canvas?.classList.add('hidden');
+    } else {
+      canvas?.classList.remove('hidden');
+      canvas3d?.classList.add('hidden');
+    }
+    requestAnimationFrame(drawCurrent);
+  }
+}
+
+document.querySelectorAll('.stage-mode-btn').forEach((btn) => {
+  btn.addEventListener('click', () => setStageMode(btn.dataset.stageMode));
+});
+
+$('pb-action-select')?.addEventListener('change', () => {
+  const action = state.catalog?.actions.find((a) => a.action_id === $('pb-action-select').value);
+  rebuildPlaybookStepPills(action);
+  syncPlaybookBoard({ autoSpacing: true });
+});
+
+$('pb-spacing-select')?.addEventListener('change', () => {
+  syncPlaybookBoard({ autoSpacing: false });
+});
+
+$('pb-halfcourt-btn')?.addEventListener('click', () => {
+  if (!playbookBoard) return;
+  const next = !playbookBoard.halfCourt;
+  playbookBoard.setHalfCourt(next);
+  const btn = $('pb-halfcourt-btn');
+  if (btn) {
+    btn.classList.toggle('active', next);
+    btn.setAttribute('aria-pressed', String(next));
+    btn.textContent = next ? '半场放大' : '全场视图';
+  }
+});
+
+$('pb-animate-btn')?.addEventListener('click', () => {
+  if (!playbookBoard) return;
+  const next = !playbookBoard.animating;
+  playbookBoard.setAnimating(next);
+  const btn = $('pb-animate-btn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(next));
+    btn.textContent = next ? '⏸ 停止演示' : '▶ 动态演示';
+  }
+});
+
+$('btn-quick-launch')?.addEventListener('click', () => {
+  const form = $('launch-form');
+  if (form) {
+    if (activeStageMode !== 'match') setStageMode('match');
+    form.requestSubmit();
+  }
+});
+
+$('btn-data-toggle')?.addEventListener('click', () => {
+  const collapsed = document.body.classList.toggle('data-collapsed');
+  const btn = $('btn-data-toggle');
+  const caret = $('data-toggle-caret');
+  if (btn) btn.setAttribute('aria-expanded', String(!collapsed));
+  if (caret) caret.textContent = collapsed ? '展开 ▾' : '收起 ▴';
+  requestAnimationFrame(() => {
+    if (activeStageMode === 'playbook') playbookBoard?.render();
+    else drawCurrent();
+  });
+});
+
+window.addEventListener('resize', () => {
+  if (activeStageMode === 'playbook') playbookBoard?.render();
+});

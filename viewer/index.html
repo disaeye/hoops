@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0e14" />
   <title>HOOPS 篮球战术模拟与复盘控制台</title>
-  <link rel="stylesheet" href="/styles.css?v=20261225b" />
+  <link rel="stylesheet" href="/styles.css?v=20261229a" />
 </head>
-<body>
+<body class="inspector-collapsed data-collapsed">
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand">
@@ -54,7 +54,7 @@
         <option value="spectator">观战视角</option>
       </select>
       <span id="conn-status" class="status-dot">初始化中</span>
-      <button id="btn-inspector-toggle" class="chip-btn active" type="button" aria-pressed="true" title="展开或收起右侧面板">控制台</button>
+      <button id="btn-inspector-toggle" class="chip-btn" type="button" aria-pressed="false" title="展开或收起右侧面板">控制台</button>
     </div>
   </header>
 
@@ -72,29 +72,55 @@
       <div class="card court-card" id="court-panel">
         <div class="court-topbar">
           <div class="court-heading">
+            <div class="stage-mode-pills" role="tablist" aria-label="球场视图模式">
+              <button class="stage-mode-btn active" type="button" data-stage-mode="match" role="tab" aria-selected="true">比赛画面</button>
+              <button class="stage-mode-btn" type="button" data-stage-mode="playbook" role="tab" aria-selected="false">战术板</button>
+            </div>
             <h2 id="court-title">比赛球场</h2>
             <span id="court-status">等待开始模拟</span>
           </div>
-          <div class="sim-engine-bar" id="sim-engine-bar" aria-label="引擎模拟状态与控制">
+          <div class="sim-engine-bar match-only-bar" id="sim-engine-bar" aria-label="引擎模拟状态与控制">
             <div class="sim-engine-meta">
               <span id="sim-state-pill" class="engine-pill idle">等待中</span>
               <span id="sim-frontier" class="engine-metric">已推演 0 帧</span>
               <span id="sim-rate" class="engine-metric">— 帧/秒</span>
             </div>
             <div class="sim-engine-actions">
+              <button id="btn-quick-launch" class="btn-primary btn-compact" type="button" title="按当前配置一键开始实时模拟">快速开赛</button>
               <button id="btn-sim-pause" class="btn-secondary btn-compact" type="button" disabled>暂停模拟</button>
             </div>
+          </div>
+        </div>
+
+        <div id="playbook-toolbar" class="playbook-toolbar" hidden aria-label="战术板控制栏">
+          <div class="pb-controls-left">
+            <label class="pb-field">
+              <span>战术</span>
+              <select id="pb-action-select" aria-label="选择展示战术"></select>
+            </label>
+            <label class="pb-field">
+              <span>空间阵型</span>
+              <select id="pb-spacing-select" aria-label="选择进攻空间阵型"></select>
+            </label>
+            <div id="pb-step-pills" class="pb-step-pills" role="group" aria-label="战术步骤筛选"></div>
+          </div>
+          <div class="pb-controls-right">
+            <button id="pb-halfcourt-btn" class="chip-btn active" type="button" aria-pressed="true" title="切换半场放大或全场视角">半场放大</button>
+            <button id="pb-animate-btn" class="btn-accent btn-compact" type="button" aria-pressed="false" title="沿曲线路径动态演示战术跑位">▶ 动态演示</button>
           </div>
         </div>
 
         <div class="court-stage">
           <canvas id="court-canvas" aria-label="篮球场与球员位置"></canvas>
           <canvas id="court-canvas-3d" class="hidden" aria-label="3D 比赛转播画面"></canvas>
+          <canvas id="playbook-canvas" class="hidden" aria-label="篮球战术板路线与动作图"></canvas>
         </div>
 
-        <div id="on-court-hud" class="on-court-hud" aria-label="在场十人实时状态" hidden></div>
+        <div id="playbook-summary" class="playbook-summary" hidden aria-label="战术步骤与动作说明"></div>
 
-        <div class="scrubber-bar">
+        <div id="on-court-hud" class="on-court-hud match-only-bar" aria-label="在场十人实时状态" hidden></div>
+
+        <div class="scrubber-bar match-only-bar">
           <div class="slider-wrap">
             <div class="timeline-track">
               <div id="timeline-markers" class="timeline-markers" aria-hidden="true"></div>
@@ -181,6 +207,13 @@
       </div>
 
       <div class="card data-tabs">
+        <div class="data-collapse-bar">
+          <button id="btn-data-toggle" class="data-toggle-btn" type="button" aria-expanded="false">
+            <span class="data-toggle-title">赛况 · 技术统计 · 决策日志</span>
+            <span id="data-toggle-caret" class="data-toggle-caret">展开 ▾</span>
+          </button>
+        </div>
+        <div class="data-tabs-body">
         <div class="tab-bar">
           <button class="tab active" data-tab="tab-pbp" aria-pressed="true" aria-controls="tab-pbp">文字战报</button>
           <button class="tab" data-tab="tab-box" aria-pressed="false" aria-controls="tab-box">技术统计</button>
@@ -240,6 +273,7 @@
             <summary>原始健康检查 JSON</summary>
             <pre id="diag-json" class="diag-pre"></pre>
           </details>
+        </div>
         </div>
       </div>
     </section>
