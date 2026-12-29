@@ -566,15 +566,131 @@ export class CourtRenderer {
     this.lastPlayerGeom = currentPlayerGeom;
 
     // Tactical overlays (on-demand analytical layers)
+    const offSide = baseFrame.possession_side;
+    const ownerItem = baseFrame.ball_owner_slot >= 0 ? interpPlayers[baseFrame.ball_owner_slot] : null;
+    if (showTactical && (this.layers.trail || this.layers.screen) && baseFrame.game_phase === 1 && (offSide === 0 || offSide === 1)) {
+      const startSlot = offSide * 5;
+      for (let s = startSlot; s < startSlot + 5; s++) {
+        if (s === baseFrame.ball_owner_slot) continue;
+        const item = interpPlayers[s];
+        if (!item) continue;
+        // Faint dotted route to compiled target (when debug frame available)
+        const dbg = debugFrame?.player_debug?.[s];
+        if (dbg) {
+          const txm = dbg.target_x_cm / 100;
+          const tym = dbg.target_y_cm / 100;
+          const tdist = Math.hypot(txm - item.xm, tym - item.ym);
+          if (tdist >= 1.1 && tdist <= 16) {
+            const [p0x, p0y] = toPx(item.xm, item.ym);
+            const [p1x, p1y] = toPx(txm, tym);
+            ctx.save();
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.32)';
+            ctx.lineWidth = 1.3 * dpr;
+            ctx.setLineDash([4 * dpr, 4 * dpr]);
+            ctx.beginPath();
+            ctx.moveTo(p0x, p0y);
+            ctx.lineTo(p1x, p1y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+            ctx.beginPath();
+            ctx.arc(p1x, p1y, 2.4 * dpr, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+        // Live off-ball cut/relocate direction arrow from velocity (works in live + replay)
+        const vx = item.p.vx_dm_s / 10;
+        const vy = item.p.vy_dm_s / 10;
+        const spd = Math.hypot(vx, vy);
+        if (spd >= 1.8) {
+          const leadM = Math.min(2.8, spd * 0.65);
+          const fx = item.xm + (vx / spd) * leadM;
+          const fy = item.ym + (vy / spd) * leadM;
+          const [ax0, ay0] = toPx(item.xm, item.ym);
+          const [ax1, ay1] = toPx(fx, fy);
+          const ang = Math.atan2(ay1 - ay0, ax1 - ax0);
+          const head = 5.5 * dpr;
+          ctx.save();
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.56)';
+          ctx.fillStyle = 'rgba(251, 191, 36, 0.62)';
+          ctx.lineWidth = 1.6 * dpr;
+          ctx.setLineDash([5 * dpr, 4 * dpr]);
+          ctx.beginPath();
+          ctx.moveTo(ax0, ay0);
+          ctx.lineTo(ax1, ay1);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(ax1, ay1);
+          ctx.lineTo(ax1 - head * Math.cos(ang - 0.5), ay1 - head * Math.sin(ang - 0.5));
+          ctx.lineTo(ax1 - head * Math.cos(ang + 0.5), ay1 - head * Math.sin(ang + 0.5));
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
     if (this.layers.screen) {
-      for (const item of interpPlayers) {
+      const pRadBase = Math.max(0.41 * scale, (compact ? 6.5 : 8.5) * dpr);
+      for (let s = 0; s < interpPlayers.length; s++) {
+        const item = interpPlayers[s];
         if (!item || !(item.p.visible_action === 6 || (item.p.public_flags & 0x02) !== 0)) continue;
         const [px, py] = toPx(item.xm, item.ym);
-        ctx.strokeStyle = 'rgba(250, 204, 21, 0.48)';
+        ctx.save();
+        // Outer soft halo + inner amber ring on active screener
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.25)';
+        ctx.lineWidth = 4.5 * dpr;
+        ctx.beginPath();
+        ctx.arc(px, py, pRadBase + 6.5 * dpr, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.82)';
         ctx.lineWidth = 1.8 * dpr;
         ctx.beginPath();
-        ctx.arc(px, py, Math.max(0.41 * scale, (compact ? 6.5 : 8.5) * dpr) + 4.5 * dpr, 0, Math.PI * 2);
+        ctx.arc(px, py, pRadBase + 4.5 * dpr, 0, Math.PI * 2);
         ctx.stroke();
+
+        // Find screen beneficiary (handler if within 4.5m, else nearest offensive teammate)
+        const sTeam = Math.floor(s / 5);
+        let ben = (ownerItem && Math.floor(baseFrame.ball_owner_slot / 5) === sTeam
+          && Math.hypot(ownerItem.xm - item.xm, ownerItem.ym - item.ym) <= 4.5)
+          ? ownerItem
+          : null;
+        if (!ben) {
+          let bestD = 5.0;
+          for (let t = sTeam * 5; t < sTeam * 5 + 5; t++) {
+            if (t === s || !interpPlayers[t]) continue;
+            const d = Math.hypot(interpPlayers[t].xm - item.xm, interpPlayers[t].ym - item.ym);
+            if (d < bestD) { bestD = d; ben = interpPlayers[t]; }
+          }
+        }
+        if (ben) {
+          const [bx, by] = toPx(ben.xm, ben.ym);
+          const ang = Math.atan2(by - py, bx - px);
+          // Dashed connector from screener to beneficiary
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.55)';
+          ctx.lineWidth = 1.4 * dpr;
+          ctx.setLineDash([4 * dpr, 3 * dpr]);
+          ctx.beginPath();
+          ctx.moveTo(px, py);
+          ctx.lineTo(bx, by);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          // Perpendicular T-bar screen symbol
+          const barR = 7.5 * dpr;
+          const barX = px + Math.cos(ang) * (pRadBase + 5 * dpr);
+          const barY = py + Math.sin(ang) * (pRadBase + 5 * dpr);
+          const nx = -Math.sin(ang) * barR;
+          const ny = Math.cos(ang) * barR;
+          ctx.strokeStyle = '#fde047';
+          ctx.lineWidth = 2.6 * dpr;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(barX - nx, barY - ny);
+          ctx.lineTo(barX + nx, barY + ny);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
     }
     if (coach?.decisionValid && (showTactical || this.layers.gravity || this.layers.pass)) {
