@@ -1993,7 +1993,36 @@ impl SimulationEngine {
         let mut stop_j = 0.0_f32;
 
         for (idx, &(x_next, v_next)) in reachable.iter().enumerate() {
-            let (v_now, next_min_mate) = eval_spot_epv(x_next, false);
+            let (v_now_raw, next_min_mate_end) = eval_spot_epv(x_next, false);
+            // 连续时域最近逼近点（CPA）物理防穿插：检验 [0, MPC_TAU_S] 整段轨迹是否逼近或斜穿队友，
+            // 使弧线绕行从速度盘连续优化中自然涌现，而非只看 0.45s 终点导致直线穿人
+            let vx_seg = (x_next[0] - my_xy[0]) / MPC_TAU_S;
+            let vy_seg = (x_next[1] - my_xy[1]) / MPC_TAU_S;
+            let mut cpa_pen = 0.0_f32;
+            for t_pos in 0..5 {
+                let t_slot = off_idx * 5 + t_pos;
+                if t_slot == slot || !belief.actors[t_slot].active {
+                    continue;
+                }
+                let ts = &belief.actors[t_slot];
+                let rx0 = my_xy[0] - ts.pos_xy[0];
+                let ry0 = my_xy[1] - ts.pos_xy[1];
+                let rvx = vx_seg - ts.vel_xy[0];
+                let rvy = vy_seg - ts.vel_xy[1];
+                let rv2 = rvx * rvx + rvy * rvy;
+                if rv2 > 1.0e-4 {
+                    let t_cpa = (-(rx0 * rvx + ry0 * rvy) / rv2).clamp(0.0, MPC_TAU_S);
+                    if t_cpa > 0.02 {
+                        let d_cpa = libm::hypot(rx0 + rvx * t_cpa, ry0 + rvy * t_cpa);
+                        if d_cpa < 2.15 {
+                            let pen = (((2.15 - d_cpa) / 1.0) as f32).powi(2) * 0.65;
+                            cpa_pen = cpa_pen.max(pen.min(1.10));
+                        }
+                    }
+                }
+            }
+            let v_now = v_now_raw - cpa_pen;
+            let next_min_mate = next_min_mate_end;
             let mut v_go = f32::NEG_INFINITY;
             for g in 0..terminal_count {
                 let dt_go = kinematic_arrival_time_s(
