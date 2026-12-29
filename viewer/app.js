@@ -192,6 +192,7 @@ async function loadCatalog() {
 }
 
 async function refreshHealth() {
+  if (!$('diag-summary') && !$('diag-json')) return;
   const health = await apiJson('/api/v1/health');
   const mib = (bytes) => (bytes / 1048576).toFixed(1);
   const rows = [
@@ -346,6 +347,7 @@ function bufferedAheadTicks() {
 }
 
 function updateEngineBar(live, busy, frozen) {
+  if (!$('sim-state-pill')) return;
   const pill = $('sim-state-pill');
   const frontier = $('sim-frontier');
   const rateEl = $('sim-rate');
@@ -434,21 +436,37 @@ function updateEngineBar(live, busy, frozen) {
 
 function updatePlaybackControls(live, busy, reviewing, frozen) {
   const anyFrames = state.frames.length > 0;
+  const scrubberBar = $('match-scrubber-bar');
+  if (scrubberBar) scrubberBar.hidden = !anyFrames;
+  const viewPills = $('view-mode-pills');
+  if (viewPills) viewPills.hidden = !anyFrames;
+  const quickBtn = $('btn-quick-launch');
+  if (quickBtn) {
+    quickBtn.disabled = busy || !state.catalog || !state.auth;
+    quickBtn.textContent = state.sim ? '重新开赛' : '快速开赛';
+  }
   const play = $('btn-play-pause');
-  play.disabled = busy || !anyFrames;
-  play.title = '仅控制当前页面的比赛画面播放与暂停（不影响后端模拟）';
-  play.textContent = state.paused ? '播放画面' : '暂停画面';
+  if (play) {
+    play.disabled = busy || !anyFrames;
+    play.textContent = state.paused ? '播放' : '暂停';
+  }
+  for (const id of ['btn-poss-prev', 'btn-step-prev', 'btn-step-next', 'btn-poss-next', 'btn-tactical-overlays']) {
+    const el = $(id);
+    if (el) el.disabled = busy || !anyFrames;
+  }
   const slider = $('tick-slider');
-  slider.disabled = state.selecting || state.changingRole || !anyFrames || slider.max === slider.min;
-  $('replay-speed').disabled = busy || !anyFrames;
+  if (slider) slider.disabled = state.selecting || state.changingRole || !anyFrames || slider.max === slider.min;
+  if ($('replay-speed')) $('replay-speed').disabled = busy || !anyFrames;
   syncSpeedPills();
-  $('buffer-mode').disabled = busy || state.archived;
+  if ($('buffer-mode')) $('buffer-mode').disabled = busy || state.archived;
   const liveTail = $('btn-live-tail');
-  const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(85, state.bufferTargetTicks + 55);
-  liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow && !behindLive));
-  liveTail.textContent = state.ready ? '回到实时' : '重新连接';
-  liveTail.disabled = busy || (!state.ready && (Boolean(state.ws) || state.transportMode === 'http'));
-  $('chk-debug').disabled = busy || !state.archived || !state.sim.published_debug_uri || state.auth.role === 'spectator';
+  if (liveTail) {
+    const behindLive = live && state.ready && state.liveFollow && bufferedAheadTicks() > Math.max(85, state.bufferTargetTicks + 55);
+    liveTail.classList.toggle('hidden', !live || (state.ready && state.liveFollow && !behindLive));
+    liveTail.textContent = state.ready ? '回到实时' : '重新连接';
+    liveTail.disabled = busy || (!state.ready && (Boolean(state.ws) || state.transportMode === 'http'));
+  }
+  if ($('chk-debug')) $('chk-debug').disabled = busy || !state.archived || !state.sim?.published_debug_uri || state.auth?.role === 'spectator';
   updateLayerControls(anyFrames);
   updateEngineBar(live, busy, frozen);
 }
@@ -506,13 +524,15 @@ function updateCoachControls(live, busy, reviewing, frozen) {
     $(id).disabled = frozen || waitingForRuling;
   }
   const side = state.auth?.role === 'home' ? 0 : 1;
-  $('btn-challenge').disabled = frozen || challenge?.window_state !== 0 || !(challenge.eligible_sides_mask & (1 << side));
-  $('btn-withdraw').disabled = frozen || challenge?.window_state !== 1 || challenge.grant_requester_side !== side;
+  if ($('btn-challenge')) $('btn-challenge').disabled = frozen || challenge?.window_state !== 0 || !(challenge.eligible_sides_mask & (1 << side));
+  if ($('btn-withdraw')) $('btn-withdraw').disabled = frozen || challenge?.window_state !== 1 || challenge.grant_requester_side !== side;
   const banner = $('challenge-banner');
-  banner.classList.toggle('hidden', !live || !challenge || reviewing);
-  if (challenge) {
-    const action = challenge.window_state === 1 ? '等待裁判确认挑战' : '挑战窗口已开启';
-    banner.textContent = `${action} · 裁决 #${challenge.ruling_id}${frozen ? ' · 模拟已暂停' : ''}`;
+  if (banner) {
+    banner.classList.toggle('hidden', !live || !challenge || reviewing);
+    if (challenge) {
+      const action = challenge.window_state === 1 ? '等待裁判确认挑战' : '挑战窗口已开启';
+      banner.textContent = `${action} · 裁决 #${challenge.ruling_id}${frozen ? ' · 模拟已暂停' : ''}`;
+    }
   }
   const status = $('coach-status');
   if (!live) status.textContent = '选择进行中的直播后可执教。';
@@ -549,6 +569,7 @@ function updateDownloadLinks(busy) {
     ['dl-frames', state.sim?.published_artifact_uri, 'frames'],
   ]) {
     const link = $(id);
+    if (!link) continue;
     const available = !busy && uri && state.sim.lifecycle === 'finished';
     link.classList.toggle('hidden', !available);
     if (available) link.href = `${simPath()}/${endpoint}?token=${encodeURIComponent(state.auth.token)}`;
@@ -562,7 +583,7 @@ function updateControls() {
   const reviewing = live && !state.liveFollow;
   const frozen = live && state.livePaused;
   $('launch-fields').disabled = !state.catalog || !state.auth || state.auth.role === 'spectator' || busy || state.launching || state.controllingPlayback || state.submitting;
-  $('role-select').disabled = !state.auth || busy || state.launching || state.controllingPlayback || state.submitting;
+  if ($('role-select')) $('role-select').disabled = !state.auth || busy || state.launching || state.controllingPlayback || state.submitting;
   $('btn-refresh-sims').disabled = !state.auth || state.refreshing || state.changingRole;
   updatePlaybackControls(live, busy, reviewing, frozen);
   updateCoachControls(live, busy, reviewing, frozen);
@@ -644,7 +665,7 @@ function drawCurrent() {
     renderer.renderInterpolated(first, second, alpha, state.header, debug, sample, state.frames.slice(Math.max(0, idx - 15), idx + 1), effects, state.frames[idx + 2] ?? null);
   }
   updateCoachSidecar(sample);
-  renderOnCourtHud($('on-court-hud'), first, state.header, state.playerDiag.slot, (slot) => {
+  if ($('on-court-hud')) renderOnCourtHud($('on-court-hud'), first, state.header, state.playerDiag.slot, (slot) => {
     void fetchPlayerDiagnosis(slot);
   });
   if (state.lastDrawnIdx !== idx) {
@@ -702,7 +723,7 @@ function stepRaf(now) {
     } else {
       state.playhead = Math.min(last, state.playhead + elapsed * state.replaySpeed * 10);
       if (state.archived && state.playhead >= last - ARCHIVE_PREFETCH_TICKS && state.frames[last].tick < state.archiveEnd) {
-        prepareArchiveWindow(state.frames[last].tick + 1, $('chk-debug').checked);
+        prepareArchiveWindow(state.frames[last].tick + 1, Boolean($('chk-debug')?.checked));
       }
       if (state.playhead >= last) {
         const tick = state.frames.at(-1).tick;
@@ -718,7 +739,7 @@ function stepRaf(now) {
     if (!state.buffering && (prev !== Math.floor(state.playhead) || state.playhead < last || nextWindowTick !== null)) {
       drawCurrent();
     }
-    if (nextWindowTick !== null) void seekArchive(nextWindowTick, false, $('chk-debug').checked, true);
+    if (nextWindowTick !== null) void seekArchive(nextWindowTick, false, Boolean($('chk-debug')?.checked), true);
   }
   if (live && state.ready && now - state.lastTelemetryMs >= 250) {
     state.lastTelemetryMs = now;
@@ -736,7 +757,7 @@ function emptyHint(id, text) {
   const el = document.createElement('div');
   el.className = 'empty-hint';
   el.textContent = text;
-  $(id).replaceChildren(el);
+  $(id)?.replaceChildren(el);
 }
 
 function renderPbpList(items) {
@@ -956,13 +977,13 @@ async function selectSimulation(sim, launched = false) {
     header: null, frames: [], previewFrame: null, debugFrames: null, liveFollow: true, paused: true,
     livePaused: Boolean(sim.playback_paused), freezeTick: null, playhead: 0, retry: 0,
     buffering: false, simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
-    bufferTargetTicks: Number($('buffer-mode').value),
+    bufferTargetTicks: Number($('buffer-mode')?.value ?? 25),
     livePace: sim.pace_multiplier, latestEvents: [], afterEventSeq: 0, activeChallenge: null,
     pbpAsc: [], pbpNodes: [], pbpActiveIdx: -1, pbpUserScrolledUntilMs: 0, archiveEventsLoaded: false,
     transportMode: 'idle', ready: false, framesReady: false, sessionSynced: false, coachTelemetryAvailable: false,
     atArchiveEnd: false, archiveCache: null, resumeAfterSeek: false, scoreEvents: new Map(),
   });
-  $('chk-debug').checked = false;
+  if ($('chk-debug')) $('chk-debug').checked = false;
   renderer.showDebug = false;
   renderer.setRule(sim.rule_id);
   if (viewer3d) viewer3d.setRule(sim.rule_id);
@@ -1475,7 +1496,7 @@ function prepareArchiveWindow(tick, debug) {
   state.archivePrefetch = { key: window.key, controller, ready };
 }
 
-async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').checked, sequential = false) {
+async function seekArchive(tick, pause = state.paused, debug = Boolean($('chk-debug')?.checked), sequential = false) {
   const selection = state.selection;
   const target = Math.max(0, Math.min(tick, state.archiveEnd));
   const window = archiveWindow(target, debug);
@@ -1507,7 +1528,7 @@ async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').ch
     state.sidecarByTick = sidecars;
     state.coachPanelKey = null;
     renderer.showDebug = debug;
-    $('chk-debug').checked = debug;
+    if ($('chk-debug')) $('chk-debug').checked = debug;
     state.liveFollow = false;
     state.paused = pause;
     state.atArchiveEnd = target === state.archiveEnd;
@@ -1522,7 +1543,7 @@ async function seekArchive(tick, pause = state.paused, debug = $('chk-debug').ch
   } catch (error) {
     if (!task.signal.aborted && state.selection === selection) {
       state.paused = true;
-      $('chk-debug').checked = renderer.showDebug;
+      if ($('chk-debug')) $('chk-debug').checked = renderer.showDebug;
       setNotice(`读取录像失败：${error.message}`, true);
     }
     return false;
@@ -1608,9 +1629,9 @@ $('launch-form').onsubmit = async (event) => {
   const selectedKinds = Array.from(document.querySelectorAll('.cfg-dec-kind:checked')).map((el) => el.value);
   const teamKinds = selectedKinds.filter((k) => k !== 'referee_call');
   const refereeEnabled = selectedKinds.includes('referee_call');
-  const homeModelId = $('cfg-home-decision').value;
-  const awayModelId = $('cfg-away-decision').value;
-  const refereeModelId = $('cfg-referee-decision').value;
+  const homeModelId = ($('cfg-home-decision')?.value ?? '');
+  const awayModelId = ($('cfg-away-decision')?.value ?? '');
+  const refereeModelId = ($('cfg-referee-decision')?.value ?? '');
   const body = {
     mode, rule_id: $('cfg-rule').value, home_team_id: $('cfg-home').value,
     away_team_id: $('cfg-away').value, seed: $('cfg-seed').valueAsNumber,
@@ -1636,7 +1657,7 @@ $('launch-form').onsubmit = async (event) => {
 
 for (const id of ['cfg-mode', 'cfg-rule', 'cfg-home', 'cfg-away']) $(id).onchange = updateLaunchFields;
 $('btn-refresh-sims').onclick = refreshSimList;
-$('btn-sim-pause').onclick = toggleSimPlayback;
+if ($('btn-sim-pause')) $('btn-sim-pause').onclick = toggleSimPlayback;
 $('btn-play-pause').onclick = togglePlayback;
 $('btn-live-tail').onclick = () => {
   if (!liveRunning()) return;
@@ -1688,7 +1709,7 @@ $('btn-inspector-toggle')?.addEventListener('click', () => {
   inspectorUserToggled = true;
   setInspectorCollapsed(!document.body.classList.contains('inspector-collapsed'));
 });
-$('buffer-mode').onchange = (event) => {
+if ($('buffer-mode')) $('buffer-mode').onchange = (event) => {
   state.bufferTargetTicks = Number(event.target.value);
   if (state.bufferTargetTicks === 0) state.buffering = false;
   updateControls();
@@ -1713,7 +1734,7 @@ $('tick-slider').oninput = (event) => {
     schedulePlayerDiagnosisRefresh(tick);
   }
 };
-$('chk-debug').onchange = (event) => {
+if ($('chk-debug')) $('chk-debug').onchange = (event) => {
   void seekArchive(state.frames[Math.floor(state.playhead)].tick, state.paused, event.target.checked);
 };
 for (const id of TACTICAL_LAYER_IDS) {
@@ -1726,11 +1747,11 @@ for (const id of TACTICAL_LAYER_IDS) {
     drawCurrent();
   };
 }
-$('narr-filter').onchange = (event) => {
+if ($('narr-filter')) $('narr-filter').onchange = (event) => {
   state.narrativeFilter = event.target.value;
   renderNarrative();
 };
-$('btn-bookmark').onclick = () => {
+if ($('btn-bookmark')) $('btn-bookmark').onclick = () => {
   const frame = state.frames[Math.floor(state.playhead)];
   if (!frame) return;
   addBookmark(frame.tick);
@@ -1795,6 +1816,7 @@ async function loadNarrative() {
 }
 
 function renderNarrative() {
+  if (!$('narrative-list')) return;
   const list = $('narrative-list');
   if (!list) return;
   const filter = state.narrativeFilter;
@@ -1816,7 +1838,7 @@ function renderNarrative() {
       items.push(element('button', [
         element('span', `拍 ${sc.tick}${filter === 'screen' ? ' · 掩护就位' : ` · EPV ${(sc.handler_epv_centi / 100).toFixed(2)}`}${sc.observed_coverage < COVERAGE_LABELS.length ? ` · ${COVERAGE_LABELS[sc.observed_coverage]}` : ''}`, 'pbp-meta'),
       ], 'pbp-item narrative-jump'));
-      items.at(-1).onclick = () => void seekArchive(sc.tick, true, $('chk-debug').checked);
+      items.at(-1).onclick = () => void seekArchive(sc.tick, true, Boolean($('chk-debug')?.checked));
     }
   } else {
     for (const seg of state.narrative) {
@@ -1828,7 +1850,7 @@ function renderNarrative() {
         element('span', `#${seg.index} · ${fmtClock(seg)} · 拍 ${seg.start_tick}–${seg.end_tick} · ${seg.kind === 'DeadBall' ? '死球' : '回合'}`, 'pbp-meta'),
         seg.summary,
       ], 'pbp-item narrative-jump'));
-      items.at(-1).onclick = () => void seekArchive(seg.start_tick, true, $('chk-debug').checked);
+      items.at(-1).onclick = () => void seekArchive(seg.start_tick, true, Boolean($('chk-debug')?.checked));
     }
   }
   if (!items.length) {
@@ -1861,6 +1883,7 @@ function addBookmark(tick) {
 }
 
 function renderBookmarks() {
+  if (!$('bookmark-list')) return;
   const list = $('bookmark-list');
   if (!list) return;
   if (!state.bookmarks.length) {
@@ -1869,7 +1892,7 @@ function renderBookmarks() {
   }
   const items = state.bookmarks.map((b) => {
     const jump = element('button', [element('span', b.label, 'pbp-meta')], 'pbp-item bookmark-jump');
-    jump.onclick = () => void seekArchive(b.tick, true, $('chk-debug').checked);
+    jump.onclick = () => void seekArchive(b.tick, true, Boolean($('chk-debug')?.checked));
     const remove = element('button', ['删除'], 'btn-secondary bookmark-remove');
     remove.onclick = () => {
       state.bookmarks = state.bookmarks.filter((x) => x.tick !== b.tick);
@@ -1881,7 +1904,7 @@ function renderBookmarks() {
   list.replaceChildren(...items);
 }
 
-$('role-select').onchange = async (event) => {
+if ($('role-select')) $('role-select').onchange = async (event) => {
   const role = event.target.value;
   state.changingRole = true;
   updateControls();
@@ -1918,11 +1941,11 @@ $('role-select').onchange = async (event) => {
 };
 
 $('btn-timeout').onclick = () => sendCoachCommand({ cmd: 'call_timeout', queue_if_live_disallowed: true, advance: 0 }, '球队暂停请求已接受，将按规则执行。');
-$('btn-challenge').onclick = () => {
+if ($('btn-challenge')) $('btn-challenge').onclick = () => {
   const { ruling_id, window_epoch } = state.activeChallenge;
   return sendCoachCommand({ cmd: 'challenge_call', phase: 1, ruling_id, expected_window_epoch: window_epoch }, '挑战请求已接受。');
 };
-$('btn-withdraw').onclick = () => {
+if ($('btn-withdraw')) $('btn-withdraw').onclick = () => {
   const { ruling_id, window_epoch, request_seq } = state.activeChallenge;
   return sendCoachCommand({ cmd: 'withdraw_challenge', phase: 1, ruling_id, expected_window_epoch: window_epoch, expected_request_seq: request_seq }, '挑战已撤回。');
 };
@@ -1936,7 +1959,7 @@ $('btn-sub')?.addEventListener('click', () => {
   if (!Number.isInteger(outPlayer) || !Number.isInteger(inPlayer)) return;
   return sendCoachCommand({ cmd: 'substitute', out_player: outPlayer, in_player: inPlayer }, '换人指令已接受，将在下一次死球生效。');
 });
-$('btn-forfeit').onclick = () => {
+if ($('btn-forfeit')) $('btn-forfeit').onclick = () => {
   const side = state.auth.role === 'home' ? '主队' : '客队';
   if (window.confirm(`确认代表${side}认输并结束比赛？`)) return sendCoachCommand({}, '弃权指令已接受，正在归档。', 'forfeit');
 };
@@ -1988,7 +2011,7 @@ function jumpToDecisionTick(tick) {
     const clamped = Math.max(0, Math.min(state.archiveEnd, tick));
     $('tick-slider').value = String(clamped);
     $('slider-label').textContent = `${clamped} / ${state.archiveEnd} 帧`;
-    void seekArchive(clamped, true, $('chk-debug').checked);
+    void seekArchive(clamped, true, Boolean($('chk-debug')?.checked));
   } else if (state.frames.length) {
     drawAt(frameIndex(tick));
   }
@@ -1996,6 +2019,7 @@ function jumpToDecisionTick(tick) {
 }
 
 function updateProtocolPlaceholders() {
+  if (!$('mdl-protocol')) return;
   const proto = $('mdl-protocol').value;
   const hint = PROTOCOL_HINTS[proto] ?? PROTOCOL_HINTS.systemone;
   $('mdl-base-url').placeholder = hint.baseUrl;
@@ -2135,6 +2159,7 @@ function renderModelsList() {
 }
 
 async function refreshModels() {
+  if (!$('models-list')) return;
   const data = await apiJson('/api/v1/models');
   state.models = data.models ?? [];
   renderModelsList();
@@ -2208,23 +2233,23 @@ async function refreshDecisions() {
   renderDecisionsList();
 }
 
-$('mdl-protocol').onchange = updateProtocolPlaceholders;
-$('btn-reset-model').onclick = () => {
+if ($('mdl-protocol')) $('mdl-protocol').onchange = updateProtocolPlaceholders;
+if ($('btn-reset-model')) $('btn-reset-model').onclick = () => {
   resetModelForm();
   $('model-test-result').classList.add('hidden');
 };
-$('btn-refresh-models').onclick = () => void refreshModels().catch((e) => setNotice(`刷新模型列表失败：${e.message}`, true));
-$('btn-refresh-decisions').onclick = () => void refreshDecisions().catch((e) => setNotice(`刷新决策日志失败：${e.message}`, true));
-$('decisions-role-filter').onchange = (event) => {
+if ($('btn-refresh-models')) $('btn-refresh-models').onclick = () => void refreshModels().catch((e) => setNotice(`刷新模型列表失败：${e.message}`, true));
+if ($('btn-refresh-decisions')) $('btn-refresh-decisions').onclick = () => void refreshDecisions().catch((e) => setNotice(`刷新决策日志失败：${e.message}`, true));
+if ($('decisions-role-filter')) $('decisions-role-filter').onchange = (event) => {
   state.decisionRoleFilter = event.target.value;
   renderDecisionsList();
 };
-$('cfg-referee-decision').onchange = (event) => {
+if ($('cfg-referee-decision')) $('cfg-referee-decision').onchange = (event) => {
   const refChk = document.querySelector('.cfg-dec-kind[value="referee_call"]');
   if (refChk && event.target.value) refChk.checked = true;
 };
 
-$('model-form').onsubmit = async (event) => {
+if ($('model-form')) $('model-form').onsubmit = async (event) => {
   event.preventDefault();
   const payload = readModelFormPayload();
   const isEdit = Boolean($('mdl-id').value.trim());
@@ -2242,7 +2267,7 @@ $('model-form').onsubmit = async (event) => {
   }
 };
 
-$('btn-test-model').onclick = async () => {
+if ($('btn-test-model')) $('btn-test-model').onclick = async () => {
   const payload = readModelFormPayload();
   if (!payload.base_url || !payload.model_id) {
     setNotice('请先填写 Base URL 和 Model ID 后再测试模型。', true);
@@ -2562,6 +2587,7 @@ async function fetchPlayerDiagnosis(slot, info = null, tickOverride = null) {
 }
 
 canvas?.addEventListener('click', (event) => {
+  if (!$('player-diag-panel')) return;
   const hit = renderer.hitTestPlayer(event.clientX, event.clientY);
   if (hit) {
     void fetchPlayerDiagnosis(hit.slot, hit);

@@ -2707,6 +2707,6 @@ body.data-collapsed .data-tabs-body {
 /* Bigger court viewport when bottom data panel is collapsed */
 body.inspector-collapsed.data-collapsed #court-canvas,
 body.inspector-collapsed.data-collapsed #court-canvas-3d {
-  width: min(100%, calc((100vh - 166px) * var(--court-aspect, 1.85)));
-  max-height: calc(100vh - 166px);
+  width: min(100%, calc((100vh - 224px) * var(--court-aspect, 1.85)));
+  max-height: calc(100vh - 224px);
 }
