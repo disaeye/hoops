@@ -416,10 +416,36 @@ impl SimulationEngine {
                 0.0
             };
             let bc_step = (ctx.dist_rim * 0.45).clamp(3.0, 6.0);
-            let (drive_tx, drive_ty) = ctx.nav_bounds.clamp(
-                ctx.my_xy[0] + ux * bc_step - uy * side_sign * 0.50,
-                ctx.my_xy[1] + uy * bc_step + ux * side_sign * 0.50,
-            );
+            let mut raw_tx = ctx.my_xy[0] + ux * bc_step - uy * side_sign * 0.50;
+            let mut raw_ty = ctx.my_xy[1] + uy * bc_step + ux * side_sign * 0.50;
+            // 后场推进同样遵守持球人避让非掩护队友走廊（避免与发球人/退防队友同道贴身拥挤）
+            for t_pos in 0..5 {
+                let t_slot = ctx.off_idx * 5 + t_pos;
+                if t_slot == ctx.slot || !belief.actors[t_slot].active {
+                    continue;
+                }
+                let txy = belief.actors[t_slot].pos_xy;
+                let vx = txy[0] - ctx.my_xy[0];
+                let vy = txy[1] - ctx.my_xy[1];
+                let proj = vx * ux + vy * uy;
+                if proj > -0.45 && proj < bc_step + 0.8 {
+                    let cross_t = vx * uy - vy * ux;
+                    let perp_t = libm::fabs(cross_t);
+                    if perp_t < 2.25 {
+                        let away = if cross_t >= 0.0 { 1.0 } else { -1.0 };
+                        let push = (2.25 - perp_t) * 0.85;
+                        raw_tx -= uy * away * push;
+                        raw_ty += ux * away * push;
+                    }
+                }
+                let d_end = libm::hypot(raw_tx - txy[0], raw_ty - txy[1]);
+                if d_end < 2.25 && d_end > 0.05 {
+                    let push = (2.25 - d_end) * 0.65;
+                    raw_tx += ((raw_tx - txy[0]) / d_end) * push;
+                    raw_ty += ((raw_ty - txy[1]) / d_end) * push;
+                }
+            }
+            let (drive_tx, drive_ty) = ctx.nav_bounds.clamp(raw_tx, raw_ty);
             let transition_open = (1.0 - ctx.adv.def_set_index) * 0.22;
             let advance_v = clock_reset_value(ctx.sc_ds.saturating_sub(15)) + transition_open;
             out.push(Affordance {
@@ -616,7 +642,7 @@ impl SimulationEngine {
                     // 运动学绕过身位判定：斜向突破到达防守人纵深平面时间 t_off 与防守人反应+滑步截断时间 t_def_cut 对比
                     let beat_hip_kinematically = if perp > 0.65 && drive_speed_mps > 1.0 {
                         let dr = self.state.team_states[ctx.def_idx].active_lineup_slots[d_pos];
-                        let def_lat_mps = if dr != ROSTER_IDX_NONE {
+                        let (def_lat_mps, def_max_acc) = if dr != ROSTER_IDX_NONE {
                             let d_snap = &self.teams[ctx.def_idx].players[usize::from(dr) % 15];
                             let base_close =
                                 crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(
@@ -625,12 +651,35 @@ impl SimulationEngine {
                                 );
                             let lat_ratio = 0.55
                                 + 0.30 * (f64::from(d_snap.attributes[AttrIdx::LateralAgility]) / 99.0);
-                            (base_close * lat_ratio).max(2.0)
+                            let d_acc = crate::world_physics::ground_accel_mps2(
+                                d_snap.attributes[AttrIdx::LateralAgility],
+                                d_snap.physical.weight_kg,
+                            );
+                            ((base_close * lat_ratio).max(2.0), d_acc)
                         } else {
-                            4.2
+                            (4.2, 4.5)
                         };
-                        let t_off = proj / drive_speed_mps;
-                        let t_def_cut = 0.16 + (perp - 0.65) / def_lat_mps;
+                        let intercept_xy = [ctx.my_xy[0] + eff_ux * proj, ctx.my_xy[1] + eff_uy * proj];
+                        let cut_ratio = (perp - 0.65) / perp;
+                        let def_cut_xy = [
+                            ds.pos_xy[0] + (intercept_xy[0] - ds.pos_xy[0]) * cut_ratio,
+                            ds.pos_xy[1] + (intercept_xy[1] - ds.pos_xy[1]) * cut_ratio,
+                        ];
+                        let t_off = kinematic_arrival_time_s(
+                            ctx.my_xy,
+                            my_vel,
+                            intercept_xy,
+                            drive_speed_mps,
+                            my_max_acc,
+                        );
+                        let t_def_cut = 0.16
+                            + kinematic_arrival_time_s(
+                                ds.pos_xy,
+                                ds.vel_xy,
+                                def_cut_xy,
+                                def_lat_mps,
+                                def_max_acc,
+                            );
                         t_off < t_def_cut
                     } else {
                         false
@@ -1636,8 +1685,22 @@ impl SimulationEngine {
             // 持球人进攻三秒临近且仍有运球权：主动运出三秒区避免 L2 判罚进攻三秒失误
             compute_paint_tap_out_xy(&self.geom, ctx.nav_bounds, ctx.my_xy, ctx.attack_dir)
         } else if advancing_to_init_zone {
-            let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
-            let init_y = (ctx.my_xy[1] * 0.55).clamp(-2.8, 2.8);
+            let mut init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
+            let mut init_y = (ctx.my_xy[1] * 0.55).clamp(-2.8, 2.8);
+            let belief = &harness.belief;
+            for t_pos in 0..5 {
+                let t_slot = ctx.off_idx * 5 + t_pos;
+                if t_slot == ctx.slot || !belief.actors[t_slot].active {
+                    continue;
+                }
+                let txy = belief.actors[t_slot].pos_xy;
+                let d_t = libm::hypot(init_x - txy[0], init_y - txy[1]);
+                if d_t < 2.4 && d_t > 0.05 {
+                    let push = (2.4 - d_t) * 0.75;
+                    init_x += ((init_x - txy[0]) / d_t) * push;
+                    init_y += ((init_y - txy[1]) / d_t) * push;
+                }
+            }
             let (hx, hy) = ctx.nav_bounds.clamp(init_x, init_y);
             [hx, hy]
         } else if !ctx.is_gathered
@@ -1646,9 +1709,27 @@ impl SimulationEngine {
         {
             // 仍有运球权的前场控球试探：轻微向弧顶发起弧与弱侧空间横向微调，而非原地僵直锁死
             let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
-            let probe_x = ctx.my_xy[0] + (init_x - ctx.my_xy[0]).clamp(-0.75, 0.75);
+            let mut probe_x = ctx.my_xy[0] + (init_x - ctx.my_xy[0]).clamp(-0.75, 0.75);
             let lat_dir = if ctx.my_xy[1] > 1.0e-6 { -1.0 } else if ctx.my_xy[1] < -1.0e-6 { 1.0 } else { -ctx.attack_dir };
-            let probe_y = ctx.my_xy[1] + lat_dir * 0.55;
+            let mut probe_y = ctx.my_xy[1] + lat_dir * 0.55;
+            // 篮球空间基本原则：活球试探运球绝不主动向非掩护队友怀里压缩间距（避免自带防守人破坏空间）
+            let belief = &harness.belief;
+            for t_pos in 0..5 {
+                let t_slot = ctx.off_idx * 5 + t_pos;
+                if t_slot == ctx.slot || !belief.actors[t_slot].active {
+                    continue;
+                }
+                let ts = &belief.actors[t_slot];
+                if ts.action_cue == PlayerActionState::SetScreen as u8 {
+                    continue;
+                }
+                let d_t = libm::hypot(probe_x - ts.pos_xy[0], probe_y - ts.pos_xy[1]);
+                if d_t < 2.4 && d_t > 0.05 {
+                    let push = (2.4 - d_t) * 0.75;
+                    probe_x += ((probe_x - ts.pos_xy[0]) / d_t) * push;
+                    probe_y += ((probe_y - ts.pos_xy[1]) / d_t) * push;
+                }
+            }
             let (hx, hy) = ctx.nav_bounds.clamp(probe_x, probe_y);
             [hx, hy]
         } else {

@@ -1238,7 +1238,7 @@ impl SimulationEngine {
                         && prev_xy[0] <= nav_bounds.max_x
                         && prev_xy[1] >= nav_bounds.min_y
                         && prev_xy[1] <= nav_bounds.max_y;
-                    if in_bounds && (1.50..=2.55).contains(&prev_to_h) {
+                    if in_bounds && (1.05..=2.85).contains(&prev_to_h) {
                         Some((prev_xy[0], prev_xy[1]))
                     } else {
                         None
