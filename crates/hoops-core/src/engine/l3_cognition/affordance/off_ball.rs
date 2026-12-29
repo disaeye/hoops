@@ -1232,13 +1232,16 @@ impl SimulationEngine {
                     let prev_xy = harness.intent.target_xy;
                     let prev_to_h =
                         libm::hypot(prev_xy[0] - handler_xy[0], prev_xy[1] - handler_xy[1]);
+                    let prev_to_def =
+                        libm::hypot(prev_xy[0] - h_def_xy[0], prev_xy[1] - h_def_xy[1]);
                     let in_bounds = prev_xy[0].is_finite()
                         && prev_xy[1].is_finite()
                         && prev_xy[0] >= nav_bounds.min_x
                         && prev_xy[0] <= nav_bounds.max_x
                         && prev_xy[1] >= nav_bounds.min_y
                         && prev_xy[1] <= nav_bounds.max_y;
-                    if in_bounds && (1.05..=2.85).contains(&prev_to_h) {
+                    // 掩护锚点必须同时贴近持球人（1.05..=2.45m）且贴近其对位防守人（<= 1.50m），防守人移动后立即重新对准髋侧，杜绝空气挡拆
+                    if in_bounds && (1.05..=2.45).contains(&prev_to_h) && prev_to_def <= 1.50 {
                         Some((prev_xy[0], prev_xy[1]))
                     } else {
                         None
@@ -1276,13 +1279,14 @@ impl SimulationEngine {
                         rim_xy,
                         rub_sign,
                     );
+                    // 掩护角度偏置围绕追防人中心旋转（而非持球人中心），确保掩护墙始终紧贴防守人髋侧而非偏到持球人身后变成空气掩护
                     let (raw_sx, raw_sy) = if let Some((_, _, _, _, _, angle_bias)) = step_bs {
-                        let a = f64::from(angle_bias.clamp(-0.45, 0.45));
+                        let a = f64::from(angle_bias.clamp(-0.35, 0.35));
                         if a.abs() > 0.01 {
-                            let dx = scr_geom.anchor_xy.0 - handler_xy[0];
-                            let dy = scr_geom.anchor_xy.1 - handler_xy[1];
+                            let dx = scr_geom.anchor_xy.0 - h_def_xy[0];
+                            let dy = scr_geom.anchor_xy.1 - h_def_xy[1];
                             let (sa, ca) = libm::sincos(a);
-                            (handler_xy[0] + dx * ca - dy * sa, handler_xy[1] + dx * sa + dy * ca)
+                            (h_def_xy[0] + dx * ca - dy * sa, h_def_xy[1] + dx * sa + dy * ca)
                         } else {
                             scr_geom.anchor_xy
                         }
@@ -1291,10 +1295,9 @@ impl SimulationEngine {
                     };
                     let (mut sx, mut sy) = nav_bounds.clamp(raw_sx, raw_sy);
                     let s_to_h = libm::hypot(sx - handler_xy[0], sy - handler_xy[1]);
-                    // 真实 NBA 持球掩护几何：掩护设在防守人髋侧而非持球人怀里，距持球人至少 1.82m 留出启动加速步幅，
-                    // 既不挤压持球人空间，又处于 2.50m 掩护助攻与擦肩借掩护有效半径内
-                    if s_to_h < 1.62 && s_to_h > 0.05 {
-                        let scale = 1.62 / s_to_h;
+                    // 保持与持球人安全启动间距（>= 1.32m），同时不把掩护点推离防守人髋侧
+                    if s_to_h < 1.32 && s_to_h > 0.05 {
+                        let scale = 1.32 / s_to_h;
                         (sx, sy) = nav_bounds.clamp(
                             handler_xy[0] + (sx - handler_xy[0]) * scale,
                             handler_xy[1] + (sy - handler_xy[1]) * scale,

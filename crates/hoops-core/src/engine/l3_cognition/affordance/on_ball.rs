@@ -236,11 +236,13 @@ impl SimulationEngine {
                 approaching_screener = true;
                 break;
             }
-            if !my_in_backcourt && (1.3..=5.4).contains(&td) {
+            if !my_in_backcourt && (0.9..=5.4).contains(&td) {
                 let approach_v = ((my_xy[0] - ts.pos_xy[0]) * ts.vel_xy[0]
                     + (my_xy[1] - ts.pos_xy[1]) * ts.vel_xy[1])
                     / td;
-                if approach_v > 0.85 {
+                // 既识别高速上提（approach_v > 0.65），也识别已抵达近身制动准备落位的掩护大个（td <= 3.0 && approach_v > -0.35），
+                // 防止中锋减速急停瞬间 approaching_screener 突然翻 false 导致持球人倒退躲开掩护
+                if approach_v > 0.65 || (td <= 3.0 && approach_v > -0.35) {
                     let tr = self.state.team_states[off_idx].active_lineup_slots[t_pos];
                     if tr != ROSTER_IDX_NONE {
                         let t_snap = &self.teams[off_idx].players[usize::from(tr) % 15];
@@ -1879,9 +1881,14 @@ impl SimulationEngine {
             && !ctx.approaching_screener
             && self.state.players[usize::from(ctx.roster)].action_state != PlayerActionState::Catch
         {
-            // 仍有运球权的前场控球试探：轻微向弧顶发起弧与弱侧空间横向微调，而非原地僵直锁死
+            // 仍有运球权的前场控球试探：仅在距篮筐过远（> init_r）时向前推进，绝不在前场阵地里主动向后场倒退
             let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
-            let mut probe_x = ctx.my_xy[0] + (init_x - ctx.my_xy[0]).clamp(-0.75, 0.75);
+            let fwd_delta = (init_x - ctx.my_xy[0]) * ctx.attack_dir;
+            let mut probe_x = if fwd_delta > 0.0 {
+                ctx.my_xy[0] + ctx.attack_dir * fwd_delta.min(0.75)
+            } else {
+                ctx.my_xy[0]
+            };
             let lat_dir = if ctx.my_xy[1] > 1.0e-6 { -1.0 } else if ctx.my_xy[1] < -1.0e-6 { 1.0 } else { -ctx.attack_dir };
             let mut probe_y = ctx.my_xy[1] + lat_dir * 0.55;
             // 篮球空间基本原则：活球试探运球绝不主动向非掩护队友怀里压缩间距（避免自带防守人破坏空间）
