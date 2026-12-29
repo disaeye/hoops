@@ -298,3 +298,137 @@ fn audit_l3_decision_emergence_with_tactical_catalog() {
         }
     }
 }
+
+
+#[test]
+#[ignore]
+fn trace_two_possessions_play_by_play() {
+    let cfg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let bundle = ConfigBundle::load_from_dir(&cfg_dir).expect("load config bundle");
+    let spec = bundle
+        .build_match_init_spec("nba", "bay_motion_split", "boston_five_out", 42, StateHashMode::PerTickRolling)
+        .expect("build spec");
+    let mut sink = VecSimSink::default();
+    let mut eng = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+    let mut cmds = Vec::new();
+    let mut printed_poss = 0u32;
+    let mut cur_poss_id = 0u32;
+    let mut last_owner: Option<u8> = None;
+    for _ in 0..900 {
+        let st = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+        if eng.state.game_phase == GamePhase::InboundSetup && eng.state.sim_tick % 3 == 0 {
+            let mut moving = 0u8;
+            for side in 0..2 {
+                for &r in &eng.state.team_states[side].active_lineup_slots {
+                    if r != ROSTER_IDX_NONE {
+                        let pl = &eng.state.players[usize::from(r)];
+                        if pl.vx_m_s.hypot(pl.vy_m_s) > 0.3 {
+                            moving += 1;
+                        }
+                    }
+                }
+            }
+            if printed_poss <= 3 {
+                println!(
+                    "t={:3} INBOUND stage={} stage_t={} moving_players={}/10",
+                    eng.state.sim_tick, eng.state.inbound_sub_stage, eng.state.inbound_stage_ticks, moving
+                );
+            }
+            continue;
+        }
+        if eng.state.game_phase != GamePhase::LiveBall || !eng.state.ball_in_frontcourt {
+            continue;
+        }
+        let Some(side) = eng.state.possession_side else { continue };
+        let Some(off_idx) = side.team_index() else { continue };
+        if eng.state.possession_id != cur_poss_id {
+            cur_poss_id = eng.state.possession_id;
+            printed_poss += 1;
+            if printed_poss > 4 {
+                break;
+            }
+            let act_id = eng.coach_intents[off_idx].tactical.action_id;
+            println!("\n--- POSS #{} (team={}, action_id={}, start_t={}) ---", printed_poss, off_idx, act_id, eng.state.sim_tick);
+        }
+        let owner = eng.state.ball.owner_slot;
+        let owner_changed = owner != last_owner;
+        last_owner = owner;
+        if eng.state.sim_tick % 4 == 0 || owner_changed {
+            let step = eng.state.play_phase_idx[off_idx];
+            let sc = eng.state.shot_clock_ds.unwrap_or(0);
+            let mut desc = String::new();
+            for pos in 0..5 {
+                let s = off_idx * 5 + pos;
+                let r = eng.state.team_states[off_idx].active_lineup_slots[pos];
+                let pl = &eng.state.players[usize::from(r)];
+                let h = &eng.player_harnesses[s];
+                let mark = if owner == Some(s as u8) { "*" } else { " " };
+                desc.push_str(&format!(
+                    " {}s{}:{:?}({:.1},{:.1}|{:?})",
+                    mark, pos, h.intent.kind, pl.x_m, pl.y_m, pl.action_state
+                ));
+            }
+            println!(
+                "t={:3} sc={:3} step={} ball={:?}{}",
+                eng.state.sim_tick, sc, step, eng.state.ball.ball_state, desc
+            );
+        }
+    }
+}
+
+
+#[test]
+#[ignore]
+fn inspect_why_pass_wins() {
+    let cfg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let bundle = ConfigBundle::load_from_dir(&cfg_dir).expect("load config bundle");
+    let spec = bundle
+        .build_match_init_spec("nba", "bay_motion_split", "boston_five_out", 42, StateHashMode::PerTickRolling)
+        .expect("build spec");
+    let mut sink = VecSimSink::default();
+    let mut eng = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+    eng.enable_decision_diagnostic(DecisionDiagnosticConfig {
+        from_tick: 1,
+        to_tick: 1200,
+        player_roster_idx: None,
+        max_candidates: 6,
+    });
+    let mut cmds = Vec::new();
+    for _ in 0..1200 {
+        let st = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+    }
+    let mut shown = 0usize;
+    for rec in eng.diagnostic_records() {
+        if rec.decision.chosen_action.as_deref() == Some("pass") {
+            shown += 1;
+            if shown > 18 {
+                break;
+            }
+            let cands: Vec<String> = rec
+                .opportunity
+                .top_candidates
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}(sc={:.2},ev={:.2},ca={:.2},rk={:.2})",
+                        c.action, c.score, c.expected_value, c.coach_alignment, c.risk_cost
+                    )
+                })
+                .collect();
+            println!(
+                "t={:4} p={} def_d={:.2} play={} | {}",
+                rec.tick,
+                rec.player_roster_idx,
+                rec.perception.nearest_def_dist_m,
+                rec.intent.active_play_id,
+                cands.join(" | ")
+            );
+        }
+    }
+}

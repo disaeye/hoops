@@ -817,42 +817,72 @@ impl SimulationEngine {
                 .iter()
                 .find(|action| action.action_id == action_id)
             {
-                for primitive in action
+                // 仅读取当前激活步（或起手步）的合作原语，且将 [0, 1] 比例权重缩放到 PPP 调制尺度，
+                // 避免 5-8 步分支战术把多步 roll_bias/pop_bias 无界叠加成 +0.8~+1.5 PPP 的虚假传球/外弹偏置。
+                let step_idx = if context.action_id == action_id {
+                    usize::from(self.state.play_phase_idx[team_idx])
+                } else {
+                    0
+                };
+                let active_step = action
                     .steps
-                    .iter()
-                    .flatten()
-                    .flat_map(|step| step.primitives.iter().flatten())
-                {
-                    match primitive {
-                        CompiledCoopPrimitive::BallScreen {
-                            roll_bias,
-                            pop_bias,
-                            ..
-                        } => {
-                            result.bias.short_roll_pass_bias += *roll_bias;
-                            result.bias.pop_out_bias += *pop_bias;
-                            result.action_screen_bias += 0.12;
-                            result.action_pop_bias += *pop_bias * 0.25;
+                    .get(step_idx)
+                    .and_then(|s| s.as_ref())
+                    .or_else(|| action.steps.iter().flatten().next());
+                let mut chain_roll = 0.0_f32;
+                let mut chain_pop = 0.0_f32;
+                let mut chain_screen = 0.0_f32;
+                let mut chain_cut = 0.0_f32;
+                let mut chain_action_pop = 0.0_f32;
+                if let Some(step) = active_step {
+                    for primitive in step.primitives.iter().flatten() {
+                        match primitive {
+                            CompiledCoopPrimitive::BallScreen {
+                                roll_bias,
+                                pop_bias,
+                                ..
+                            } => {
+                                chain_roll = chain_roll.max(roll_bias * 0.12);
+                                chain_pop = chain_pop.max(pop_bias * 0.08);
+                                chain_screen = chain_screen.max(0.12);
+                                chain_action_pop = chain_action_pop.max(pop_bias * 0.10);
+                            }
+                            CompiledCoopPrimitive::GhostSlip { pop_bias, .. } => {
+                                chain_pop = chain_pop.max(pop_bias * 0.08);
+                                chain_cut = chain_cut.max(0.10);
+                                chain_action_pop = chain_action_pop.max(pop_bias * 0.10);
+                            }
+                            CompiledCoopPrimitive::Dho { .. } => {
+                                chain_roll = chain_roll.max(0.06);
+                                chain_screen = chain_screen.max(0.08);
+                                chain_cut = chain_cut.max(0.08);
+                            }
+                            CompiledCoopPrimitive::OffBallScreen { .. } => {
+                                chain_screen = chain_screen.max(0.12);
+                                chain_cut = chain_cut.max(0.10);
+                            }
+                            _ => {}
                         }
-                        CompiledCoopPrimitive::GhostSlip { pop_bias, .. } => {
-                            result.bias.pop_out_bias += *pop_bias;
-                            result.action_cut_bias += 0.10;
-                            result.action_pop_bias += *pop_bias * 0.30;
-                        }
-                        CompiledCoopPrimitive::Dho { .. } => {
-                            result.bias.short_roll_pass_bias += 0.08;
-                            result.action_screen_bias += 0.10;
-                            result.action_cut_bias += 0.08;
-                        }
-                        CompiledCoopPrimitive::OffBallScreen { .. } => {
-                            result.action_screen_bias += 0.12;
-                            result.action_cut_bias += 0.10;
-                        }
-                        _ => {}
                     }
                 }
+                result.bias.short_roll_pass_bias += chain_roll;
+                result.bias.pop_out_bias += chain_pop;
+                result.action_screen_bias += chain_screen;
+                result.action_cut_bias += chain_cut;
+                result.action_pop_bias += chain_action_pop;
             }
         }
+        // 统一物理尺度钳位：战术阅读偏置只应作为 EPV 物理场的微调（<= 0.25 PPP），绝不能压过真实投篮/突破期望得分
+        result.bias.pullup_3_bias = result.bias.pullup_3_bias.clamp(-0.25, 0.25);
+        result.bias.downhill_drive_bias = result.bias.downhill_drive_bias.clamp(-0.25, 0.25);
+        result.bias.short_roll_pass_bias = result.bias.short_roll_pass_bias.clamp(-0.25, 0.25);
+        result.bias.pop_out_bias = result.bias.pop_out_bias.clamp(-0.25, 0.25);
+        result.bias.post_punish_bias = result.bias.post_punish_bias.clamp(-0.25, 0.25);
+        result.bias.weakside_cut_bias = result.bias.weakside_cut_bias.clamp(-0.25, 0.25);
+        result.bias.swing_reset_bias = result.bias.swing_reset_bias.clamp(-0.25, 0.25);
+        result.action_screen_bias = result.action_screen_bias.clamp(0.0, 0.20);
+        result.action_cut_bias = result.action_cut_bias.clamp(0.0, 0.20);
+        result.action_pop_bias = result.action_pop_bias.clamp(0.0, 0.20);
         result
     }
     #[inline]

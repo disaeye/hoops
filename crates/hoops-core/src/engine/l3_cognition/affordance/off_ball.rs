@@ -1303,8 +1303,14 @@ impl SimulationEngine {
                     (sx, sy)
                 };
                 let pressure_factor = ((max_h_def_d - h_def_d) / 1.35).clamp(0.0, 1.0) as f32;
+                let committed_close_approach = observer_in_frontcourt
+                    && harness.intent.kind == IntentKind::SetScreen
+                    && harness.intent.target_slot == handler_slot as u8
+                    && dist_to_handler <= 3.6;
                 let call_ev = if observer_in_frontcourt && called_me_for_screen {
                     0.28_f32
+                } else if committed_close_approach {
+                    0.24_f32
                 } else if observer_in_frontcourt && handler_calling_screen {
                     0.18_f32
                 } else {

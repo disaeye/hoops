@@ -68,7 +68,22 @@ impl SimulationEngine {
                         + ctx.closeout_blowby * 0.18
                         - pullup_vs_drive_bias
                 }
-                IntentKind::Pass => read_context.bias.short_roll_pass_bias - shoot_vs_pass_bias,
+                IntentKind::Pass => {
+                    let tgt_dist_rim = libm::hypot(
+                        ctx.rim_xy.0 - affordance.target_xy[0],
+                        ctx.rim_xy.1 - affordance.target_xy[1],
+                    );
+                    let short_roll_or_release = ctx.my_in_backcourt
+                        || ctx.corridor.close_def_count >= 2
+                        || ctx.nearby_screener_xy.is_some()
+                        || tgt_dist_rim <= 5.5;
+                    let pass_read_bias = if short_roll_or_release {
+                        read_context.bias.short_roll_pass_bias
+                    } else {
+                        0.0
+                    };
+                    pass_read_bias - shoot_vs_pass_bias
+                }
                 IntentKind::CallScreen => read_context.action_screen_bias,
                 IntentKind::PostUp => read_context.bias.post_punish_bias,
                 IntentKind::Hold => {
@@ -1347,7 +1362,14 @@ impl SimulationEngine {
                         continue;
                     };
                     let k_threat = ck.v_shoot.max(ck.v_drive);
-                    if ck.t_in_backcourt || ck.target_bracing_screen || k_threat < 0.80 {
+                    let raw_ik_dist =
+                        libm::hypot(ck.lead_xy[0] - ctx.my_xy[0], ck.lead_xy[1] - ctx.my_xy[1]);
+                    // 仅当目标 k 存在真实高价值空位投篮/切入机会且直传受阻或超长时，才评估二传中转，杜绝外线无意义接力倒球
+                    if ck.t_in_backcourt
+                        || ck.target_bracing_screen
+                        || k_threat < 1.12
+                        || (ck.p_complete >= 0.86 && raw_ik_dist <= 9.5)
+                    {
                         continue;
                     }
                     let raw_jk_dist =
@@ -1450,7 +1472,7 @@ impl SimulationEngine {
                     let sep_retention = (def_jk_at_catch / ck.target_def_at_catch.max(0.50))
                         .clamp(0.45, 1.0) as f32;
                     // 0.88 二传时间/执行折扣：能直传必直传，仅当直传被封堵时自然走中转
-                    let relay_ev = 0.88_f32 * p_complete_jk * k_threat * sep_retention;
+                    let relay_ev = 0.80_f32 * p_complete_jk * k_threat * sep_retention;
                     if relay_ev > v_swing {
                         v_swing = relay_ev;
                     }
@@ -1737,8 +1759,9 @@ impl SimulationEngine {
                 0.0
             };
             let screen_wait_s = intent_wait_s.max((owner_hold_s - 4.5).max(0.0));
-            // 物理等待成本：掩护人迟迟未落位时，期望收益随消耗时间自然衰减
-            let screen_wait_cost = ((screen_wait_s - 1.0).max(0.0) * 0.32).min(1.00);
+            // 物理等待成本：若掩护人正上提接近，给予 2.4s 完整落位窗口，避免掩护人跑到 1.5m 时持球人提前放弃导致死锁
+            let wait_grace_s = if ctx.approaching_screener { 2.4_f32 } else { 1.2_f32 };
+            let screen_wait_cost = ((screen_wait_s - wait_grace_s).max(0.0) * 0.28).min(1.00);
             let sc_after_ds = ctx.sc_ds.saturating_sub(12);
             let base_v = situation_reset_value(
                 sc_after_ds,
@@ -1899,8 +1922,13 @@ impl SimulationEngine {
         } else {
             0.0
         };
-        // 连续停球衰减同时锚定本回合同一持球人的真实控球时长（预留 4.8s 推进与落位窗口），防止 1 拍抖动清零停滞计时
-        let hold_elapsed_s = intent_hold_s.max((owner_hold_s - 4.8).max(0.0));
+        // 连续停球衰减同时锚定本回合同一持球人的真实控球时长（后场推进预留 4.8s，前场非等掩护收紧至 2.6s），防止弧顶干运球 5 秒
+        let hold_grace_s = if ctx.my_in_backcourt || ctx.approaching_screener {
+            4.8_f32
+        } else {
+            2.6_f32
+        };
+        let hold_elapsed_s = intent_hold_s.max((owner_hold_s - hold_grace_s).max(0.0));
         let hold_stagnation_cost = if advancing_to_init_zone {
             0.0
         } else {

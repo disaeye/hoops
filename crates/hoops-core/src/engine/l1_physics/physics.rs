@@ -1775,12 +1775,24 @@ impl SimulationEngine {
                             }
                         }
                         let lane_y_base = match lane_idx {
-                            0 => -5.4 * attack_dir,
+                            0 => -5.6 * attack_dir,
                             1 => 0.0,
-                            _ => 5.4 * attack_dir,
+                            _ => 5.6 * attack_dir,
                         };
-                        let base_x = (inb_xy.0 + attack_dir * (5.2 + ((lane_idx % 2) as f64) * 2.4))
-                            .clamp(nav_b.min_x + 1.0, nav_b.max_x - 1.0);
+                        let fcp_def_active = self.coach_intents[def_idx].ball_pressure_zone
+                            == crate::engine::l4_coach::coach_intent::BallPressureZone::FullCourtPress;
+                        let is_backcourt_baseline_inb = inb_xy.0 * attack_dir < -2.0;
+                        let base_x = if is_backcourt_baseline_inb && !fcp_def_active {
+                            // 投篮命中/后场底线发球时，非发球/非接球进攻队员立即沿三通道快下推进至前场落位，不再停在后场等发球
+                            let fc_depth = match lane_idx {
+                                1 => 8.4,
+                                _ => 6.4,
+                            };
+                            (attack_dir * fc_depth).clamp(nav_b.min_x + 1.0, nav_b.max_x - 1.0)
+                        } else {
+                            (inb_xy.0 + attack_dir * (5.2 + ((lane_idx % 2) as f64) * 2.4))
+                                .clamp(nav_b.min_x + 1.0, nav_b.max_x - 1.0)
+                        };
                         let mut fx = base_x;
                         let mut fy = lane_y_base;
                         if libm::hypot(fx - recv_xy.0, fy - recv_xy.1) < 3.8 {
@@ -1835,6 +1847,29 @@ impl SimulationEngine {
                         } else {
                             nav_b.clamp(-attack_dir * 3.0, (p_pos as f64 - 2.0) * 2.2 * attack_dir)
                         }
+                    } else if backcourt_inbound {
+                        // 非全场紧逼的后场发球：防守方立刻退防回本方前场防守落位（护筐与弱侧通道），绝不呆站后场看球
+                        let retreat_x = if opp_pos == inbounder_pos {
+                            attack_dir * 9.2
+                        } else if opp_pos == receiver_pos {
+                            attack_dir * 4.8
+                        } else if opp_r != ROSTER_IDX_NONE {
+                            let mx = self.state.players[opp_r as usize].x_m;
+                            let target_x = mx * 0.35 + (attack_dir * 8.2) * 0.65;
+                            if attack_dir > 0.0 {
+                                target_x.max(5.0)
+                            } else {
+                                target_x.min(-5.0)
+                            }
+                        } else {
+                            attack_dir * 7.2
+                        };
+                        let retreat_y = if opp_r != ROSTER_IDX_NONE {
+                            (self.state.players[opp_r as usize].y_m * 0.80).clamp(-5.2, 5.2)
+                        } else {
+                            ((p_pos as f64 - 2.0) * 2.2 * attack_dir).clamp(-5.2, 5.2)
+                        };
+                        nav_b.clamp(retreat_x, retreat_y)
                     } else if opp_r != ROSTER_IDX_NONE {
                         let mx = self.state.players[opp_r as usize].x_m;
                         let my = self.state.players[opp_r as usize].y_m;
