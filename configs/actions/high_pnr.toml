@@ -8,7 +8,7 @@ primitives = [
 ]
 
 [[steps]]
-advance_on = { kind = "pass_completed", role = "hub_big", timeout_ds = 18 }
+advance_on = { kind = "screen_contact", timeout_ds = 18 }
 primitives = [
   { kind = "off_ball_screen", screener = "rim_runner", beneficiary = "movement_shooter", style = "flare" },
 ]

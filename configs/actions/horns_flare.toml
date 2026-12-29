@@ -10,5 +10,5 @@ primitives = [
 [[steps]]
 advance_on = { kind = "screen_contact", timeout_ds = 20 }
 primitives = [
-  { kind = "off_ball_screen", screener = "secondary_handler", beneficiary = "shooter", style = "flare" },
+  { kind = "off_ball_screen", screener = "hub_big", beneficiary = "primary_creator", style = "flare" },
 ]

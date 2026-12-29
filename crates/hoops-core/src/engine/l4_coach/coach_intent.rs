@@ -1115,10 +1115,37 @@ impl SimulationEngine {
                 timeout_ds,
             } => (recent_pass && owner_role == role_id) || elapsed >= timeout_ds,
             CompiledStepAdvanceCond::DhoHandoff { timeout_ds } => {
-                (recent_pass
-                    && self.state.ball.last_passer_roster_idx.is_some()
-                    && owner_role != u16::MAX)
-                    || elapsed >= timeout_ds
+                let handoff_pass = if recent_pass && owner_role != u16::MAX {
+                    let close_handoff = self
+                        .state
+                        .ball
+                        .last_passer_roster_idx
+                        .zip(self.state.ball.owner_slot)
+                        .is_some_and(|(passer_r, owner_s)| {
+                            let owner_pos = usize::from(owner_s) % 5;
+                            let owner_r = self.state.team_states[off_idx].active_lineup_slots
+                                [owner_pos];
+                            if owner_r == ROSTER_IDX_NONE {
+                                return false;
+                            }
+                            let pp = &self.state.players[usize::from(passer_r) % 30];
+                            let op = &self.state.players[usize::from(owner_r) % 30];
+                            libm::hypot(pp.x_m - op.x_m, pp.y_m - op.y_m) <= 4.2
+                        });
+                    let matches_dho_receiver = self.active_action_step(off_idx).is_some_and(|st| {
+                        st.primitives.iter().flatten().any(|pr| {
+                            matches!(
+                                *pr,
+                                CompiledCoopPrimitive::Dho { receiver_role, .. }
+                                    if receiver_role == owner_role
+                            )
+                        })
+                    });
+                    close_handoff || matches_dho_receiver
+                } else {
+                    false
+                };
+                handoff_pass || elapsed >= timeout_ds
             }
             CompiledStepAdvanceCond::TimeoutDs { ds } => elapsed >= ds,
             CompiledStepAdvanceCond::AdvantageCreated { timeout_ds } => {
@@ -1275,17 +1302,20 @@ impl SimulationEngine {
             .tactical_catalog
             .as_ref()
             .and_then(|catalog| catalog.action(tactical.action_id))
-            .map(|action| {
-                action
-                    .steps
+            .and_then(|action| {
+                let idx = usize::from(self.state.play_phase_idx[team_idx])
+                    .min(usize::from(action.step_count).saturating_sub(1));
+                action.steps.get(idx)?.as_ref()
+            })
+            .map(|step| {
+                step.primitives
                     .iter()
                     .flatten()
-                    .flat_map(|step| step.primitives.iter().flatten())
                     .map(|primitive| match primitive {
-                        CompiledCoopPrimitive::BallScreen { .. } => 0.32_f32,
-                        CompiledCoopPrimitive::Dho { .. } => 0.24_f32,
-                        CompiledCoopPrimitive::OffBallScreen { .. } => 0.22_f32,
-                        CompiledCoopPrimitive::GhostSlip { .. } => 0.16_f32,
+                        CompiledCoopPrimitive::BallScreen { .. } => 0.36_f32,
+                        CompiledCoopPrimitive::Dho { .. } => 0.28_f32,
+                        CompiledCoopPrimitive::OffBallScreen { .. } => 0.26_f32,
+                        CompiledCoopPrimitive::GhostSlip { .. } => 0.18_f32,
                         CompiledCoopPrimitive::PostSeal { .. } => 0.10_f32,
                         CompiledCoopPrimitive::InboundClear { .. } => 0.0_f32,
                     })

@@ -8,7 +8,7 @@ primitives = [
 ]
 
 [[steps]]
-advance_on = { kind = "dho_handoff", timeout_ds = 24 }
+advance_on = { kind = "screen_contact", timeout_ds = 24 }
 primitives = [
   { kind = "ball_screen", handler = "primary_creator", screener = "hub_big", side = "toward_middle", roll_bias = 0.6, pop_bias = 0.4, angle_bias_rad = -0.1 },
 ]

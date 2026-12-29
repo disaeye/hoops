@@ -1679,6 +1679,22 @@ mod wave3_tests {
     }
 
     #[test]
+    fn action_step_primitives_are_strictly_gated_by_play_phase_idx() {
+        let mut engine = make_live_engine(6407);
+        install_read_rule_catalog(&mut engine);
+        engine.state.play_phase_idx[0] = 0;
+        assert!(engine.active_action_step(0).is_some());
+        assert_eq!(
+            engine.active_step_offball_screen(0).map(|(_, _, s)| s),
+            Some(crate::tactical_ir::OffBallScreenStyle::PinDown)
+        );
+        // Once phase advances past step_count (1 step in test fixture), no stale step remains active.
+        engine.state.play_phase_idx[0] = 1;
+        assert!(engine.active_action_step(0).is_none());
+        assert!(engine.active_step_offball_screen(0).is_none());
+    }
+
+    #[test]
     fn defense_gameplan_offball_screen_rule_is_consumed_for_active_action() {
         let mut engine = make_live_engine(6406);
         install_read_rule_catalog(&mut engine);

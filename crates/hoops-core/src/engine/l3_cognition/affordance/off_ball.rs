@@ -1249,11 +1249,25 @@ impl SimulationEngine {
                 let (screen_x, screen_y) = if let Some(anchor) = locked_anchor {
                     anchor
                 } else {
-                    let rub_sign = crate::tactics::choose_screen_rub_sign(
+                    let step_bs = self.active_step_ball_screen(off_idx);
+                    let default_rub = crate::tactics::choose_screen_rub_sign(
                         (handler_xy[0], handler_xy[1]),
                         (my_xy[0], my_xy[1]),
                         self.geom.half_width_m,
                     );
+                    let rub_sign = match step_bs.map(|(_, _, side, _, _, _)| side) {
+                        Some(crate::tactical_ir::ScreenDirection::TowardMiddle)
+                            if handler_xy[1].abs() > 0.4 =>
+                        {
+                            -handler_xy[1].signum()
+                        }
+                        Some(crate::tactical_ir::ScreenDirection::TowardBaseline)
+                            if handler_xy[1].abs() > 0.4 =>
+                        {
+                            handler_xy[1].signum()
+                        }
+                        _ => default_rub,
+                    };
                     let scr_geom = crate::tactics::compute_ball_screen_geometry(
                         (handler_xy[0], handler_xy[1]),
                         (my_xy[0], my_xy[1]),
@@ -1262,8 +1276,20 @@ impl SimulationEngine {
                         rim_xy,
                         rub_sign,
                     );
-                    let (mut sx, mut sy) =
-                        nav_bounds.clamp(scr_geom.anchor_xy.0, scr_geom.anchor_xy.1);
+                    let (raw_sx, raw_sy) = if let Some((_, _, _, _, _, angle_bias)) = step_bs {
+                        let a = f64::from(angle_bias.clamp(-0.45, 0.45));
+                        if a.abs() > 0.01 {
+                            let dx = scr_geom.anchor_xy.0 - handler_xy[0];
+                            let dy = scr_geom.anchor_xy.1 - handler_xy[1];
+                            let (sa, ca) = libm::sincos(a);
+                            (handler_xy[0] + dx * ca - dy * sa, handler_xy[1] + dx * sa + dy * ca)
+                        } else {
+                            scr_geom.anchor_xy
+                        }
+                    } else {
+                        scr_geom.anchor_xy
+                    };
+                    let (mut sx, mut sy) = nav_bounds.clamp(raw_sx, raw_sy);
                     let s_to_h = libm::hypot(sx - handler_xy[0], sy - handler_xy[1]);
                     // 真实 NBA 持球掩护几何：掩护设在防守人髋侧而非持球人怀里，距持球人至少 1.82m 留出启动加速步幅，
                     // 既不挤压持球人空间，又处于 2.50m 掩护助攻与擦肩借掩护有效半径内
@@ -1396,8 +1422,29 @@ impl SimulationEngine {
                             } else {
                                 -attack_dir
                             };
-                            let mut raw_ax = td_xy[0] + ux_dt * 0.32 - attack_dir * 0.45;
-                            let mut raw_ay = td_xy[1] + uy_dt * 0.32 + curl_y_sgn * 0.42;
+                            let active_obs = self.active_step_offball_screen(off_idx);
+                            let (mut raw_ax, mut raw_ay) = match active_obs.map(|(_, _, st)| st) {
+                                Some(crate::tactical_ir::OffBallScreenStyle::PinDown) => (
+                                    td_xy[0] + ux_dt * 0.28 - attack_dir * 0.65,
+                                    td_xy[1] + uy_dt * 0.28 + curl_y_sgn * 0.25,
+                                ),
+                                Some(crate::tactical_ir::OffBallScreenStyle::Flare) => (
+                                    td_xy[0] + ux_dt * 0.25 - attack_dir * 0.25,
+                                    td_xy[1] + uy_dt * 0.25 + curl_y_sgn * 0.68,
+                                ),
+                                Some(crate::tactical_ir::OffBallScreenStyle::BackScreen) => (
+                                    td_xy[0] + ux_dt * 0.25 + attack_dir * 0.58,
+                                    td_xy[1] + uy_dt * 0.25 + curl_y_sgn * 0.22,
+                                ),
+                                Some(crate::tactical_ir::OffBallScreenStyle::CrossScreen) => (
+                                    td_xy[0] + ux_dt * 0.22,
+                                    td_xy[1] + uy_dt * 0.22 + curl_y_sgn * 0.72,
+                                ),
+                                None => (
+                                    td_xy[0] + ux_dt * 0.32 - attack_dir * 0.45,
+                                    td_xy[1] + uy_dt * 0.32 + curl_y_sgn * 0.42,
+                                ),
+                            };
                             let dx_st = raw_ax - t_xy[0];
                             let dy_st = raw_ay - t_xy[1];
                             let d_st = libm::hypot(dx_st, dy_st);

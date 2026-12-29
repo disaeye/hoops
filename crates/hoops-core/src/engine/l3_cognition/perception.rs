@@ -104,12 +104,12 @@ fn catalog_action_cue(engine: &SimulationEngine, actor_slot: usize) -> Option<(u
         .actions
         .iter()
         .find(|a| a.action_id == context.action_id)?;
-    for primitive in action
-        .steps
-        .iter()
-        .flatten()
-        .flat_map(|step| step.primitives.iter().flatten())
-    {
+    let step_idx = usize::from(engine.state.play_phase_idx[team_idx]);
+    if step_idx >= usize::from(action.step_count) {
+        return None;
+    }
+    let step = action.steps.get(step_idx)?.as_ref()?;
+    for primitive in step.primitives.iter().flatten() {
         match primitive {
             crate::tactical_ir::CompiledCoopPrimitive::BallScreen {
                 handler_role,
@@ -171,7 +171,19 @@ fn catalog_action_cue(engine: &SimulationEngine, actor_slot: usize) -> Option<(u
                     return Some((PublicCue::CallForBall as u8, 0xFF));
                 }
             }
-            _ => {}
+            crate::tactical_ir::CompiledCoopPrimitive::PostSeal { actor_role, .. } => {
+                if action_role_matches_slot(engine, team_idx, actor_slot, *actor_role) {
+                    return Some((PublicCue::CallForBall as u8, 0xFF));
+                }
+            }
+            crate::tactical_ir::CompiledCoopPrimitive::InboundClear {
+                primary_receiver_role,
+                ..
+            } => {
+                if action_role_matches_slot(engine, team_idx, actor_slot, *primary_receiver_role) {
+                    return Some((PublicCue::CallForBall as u8, 0xFF));
+                }
+            }
         }
     }
     None

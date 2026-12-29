@@ -6,7 +6,7 @@ import {
   recommendSpacingForAction,
   describePrimitive,
   describeAdvanceCond,
-} from './playbook-board.js?v=20261229d';
+} from './playbook-board.js?v=20261229e';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';

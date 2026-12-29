@@ -8,7 +8,7 @@ primitives = [
 ]
 
 [[steps]]
-advance_on = { kind = "dho_handoff", timeout_ds = 24 }
+advance_on = { kind = "advantage_created", timeout_ds = 24 }
 primitives = [
   { kind = "ghost_slip", actor = "hub_big", beneficiary = "movement_shooter", pop_bias = 0.55 },
 ]

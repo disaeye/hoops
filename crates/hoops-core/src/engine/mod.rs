@@ -633,6 +633,61 @@ impl SimulationEngine {
         self.tactical_catalog.as_ref()?.spacing(context.spacing_id)
     }
 
+    /// 返回当前进攻步骤对应的编译 `CompiledActionStep`（严格按 `play_phase_idx` 门控）。
+    pub(in crate::engine) fn active_action_step(
+        &self,
+        team_idx: usize,
+    ) -> Option<&crate::tactical_ir::CompiledActionStep> {
+        let action = self.active_tactical_action(team_idx)?;
+        let step_idx = usize::from(self.state.play_phase_idx[team_idx]);
+        if step_idx >= usize::from(action.step_count) {
+            return None;
+        }
+        action.steps.get(step_idx)?.as_ref()
+    }
+
+    /// 返回当前进攻步骤中的持球挡拆原语几何约束（若有）。
+    pub(in crate::engine) fn active_step_ball_screen(
+        &self,
+        team_idx: usize,
+    ) -> Option<(u16, u16, crate::tactical_ir::ScreenDirection, f32, f32, f32)> {
+        let step = self.active_action_step(team_idx)?;
+        step.primitives.iter().flatten().find_map(|p| match *p {
+            CompiledCoopPrimitive::BallScreen {
+                handler_role,
+                screener_role,
+                side,
+                roll_bias,
+                pop_bias,
+                angle_bias_rad,
+            } => Some((
+                handler_role,
+                screener_role,
+                side,
+                roll_bias,
+                pop_bias,
+                angle_bias_rad,
+            )),
+            _ => None,
+        })
+    }
+
+    /// 返回当前进攻步骤中的无球掩护原语几何约束（若有）。
+    pub(in crate::engine) fn active_step_offball_screen(
+        &self,
+        team_idx: usize,
+    ) -> Option<(u16, u16, crate::tactical_ir::OffBallScreenStyle)> {
+        let step = self.active_action_step(team_idx)?;
+        step.primitives.iter().flatten().find_map(|p| match *p {
+            CompiledCoopPrimitive::OffBallScreen {
+                screener_role,
+                beneficiary_role,
+                style,
+            } => Some((screener_role, beneficiary_role, style)),
+            _ => None,
+        })
+    }
+
     pub(in crate::engine) fn active_action_has_post_seal(&self, team_idx: usize) -> bool {
         self.active_tactical_action(team_idx).is_some_and(|action| {
             action

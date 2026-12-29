@@ -92,6 +92,23 @@ function clampCourt(pt, court, allowOutOfBounds = false) {
   return [clamp(pt[0], minX, maxX), clamp(pt[1], -maxY, maxY)];
 }
 
+function clampOutsideRim(pt, rim, minDist = 1.18) {
+  const v = sub(pt, rim);
+  const d = len(v);
+  if (d >= minDist) return pt;
+  const dir = d > 1e-4 ? scaleV(v, 1 / d) : [-1, 0];
+  return add(rim, scaleV(dir, minDist));
+}
+
+const ROLE_POS_RANK = {
+  primary_creator: 1.0,
+  secondary_handler: 2.0,
+  movement_shooter: 2.6,
+  shooter: 3.2,
+  hub_big: 4.5,
+  rim_runner: 5.0,
+};
+
 export function evalCubic(curve, t) {
   const u = 1 - t;
   const tt = t * t;
@@ -164,21 +181,29 @@ function collectActionRoles(action) {
 export function recommendSpacingForAction(action, spacings) {
   if (!Array.isArray(spacings) || !spacings.length) return null;
   if (!action) return spacings[0];
+  const aid = action.action_id || '';
   const needed = collectActionRoles(action);
-  const hasInbound = (action.steps ?? []).some((s) => (s.primitives ?? []).some((p) => p.kind === 'inbound_clear'));
+  const isPress = aid.includes('press');
+  const isZone = aid.includes('zone');
+  const isHorns = aid.includes('horns');
+  const isBlob = aid.includes('blob');
   const hasPost = (action.steps ?? []).some((s) => (s.primitives ?? []).some((p) => p.kind === 'post_seal'));
   let best = spacings[0];
   let bestScore = -Infinity;
   for (const sp of spacings) {
+    const sid = sp.spacing_id || '';
     const spRoles = new Set((sp.anchors ?? []).map((a) => a.role));
     let score = 0;
     for (const r of needed) {
       if (spRoles.has(r)) score += 3;
     }
-    const maxDist = Math.max(...(sp.anchors ?? []).map((a) => Number(a.dist_rim_m ?? 0)), 0);
+    if (isZone && sid.includes('zone')) score += 14;
+    if (!isZone && sid.includes('zone')) score -= 6;
+    if (isPress && sid.includes('press')) score += 14;
+    if (!isPress && sid.includes('press')) score -= 10;
+    if (isHorns && sid === 'horns') score += 10;
+    if (isBlob && (sid === 'four_out_dunker' || sid === 'five_out')) score += 4;
     const hasElbow = (sp.anchors ?? []).some((a) => a.dist_rim_m >= 4.2 && a.dist_rim_m <= 5.6);
-    if (hasInbound && maxDist >= 9.0) score += 4;
-    if (!hasInbound && maxDist >= 9.5) score -= 2;
     if (hasPost && hasElbow) score += 2.5;
     if (score > bestScore) {
       bestScore = score;
@@ -265,21 +290,22 @@ export function describePrimitive(prim) {
  * Compute authentic schematic defensive shell positions (Man-to-Man or 2-3 Zone)
  * directly from the current 5 offensive positions and ball location.
  */
-function computeDefenders(offPositions, ballSlot, court, defenseMode) {
+function computeDefenders(offPositions, ballSlot, court, defenseMode, explicitBallPos = null) {
   if (defenseMode === 'off' || !offPositions.length) return [];
   const rim = [court.length / 2 - court.rim, 0];
+  const ballPos = explicitBallPos ?? offPositions[ballSlot] ?? [rim[0] - 7.0, 0];
   if (defenseMode === 'zone') {
-    // Classic 2-3 zone shell protecting elbows, paint, and wings
+    // Classic 2-3 zone shell shifting subtly toward live ball side
+    const shiftY = clamp(ballPos[1] * 0.14, -0.85, 0.85);
     return [
-      { id: 'X1', pos: [rim[0] - 5.4, 2.2] },
-      { id: 'X2', pos: [rim[0] - 5.4, -2.2] },
-      { id: 'X3', pos: [rim[0] - 2.6, 4.1] },
-      { id: 'X4', pos: [rim[0] - 2.6, -4.1] },
-      { id: 'X5', pos: [rim[0] - 1.9, 0.0] },
+      { id: 'X1', pos: [rim[0] - 5.4, 2.2 + shiftY * 0.6] },
+      { id: 'X2', pos: [rim[0] - 5.4, -2.2 + shiftY * 0.6] },
+      { id: 'X3', pos: [rim[0] - 2.6, 4.1 + shiftY * 0.4] },
+      { id: 'X4', pos: [rim[0] - 2.6, -4.1 + shiftY * 0.4] },
+      { id: 'X5', pos: [rim[0] - 1.9, shiftY * 0.5] },
     ];
   }
   // Man-to-man shell defense: on-ball tight, one-pass-away gap, weak-side sunk to help line
-  const ballPos = offPositions[ballSlot] ?? [rim[0] - 7.0, 0];
   const ballSide = ballPos[1] >= 0 ? 1 : -1;
   return offPositions.map((op, i) => {
     const toRim = norm(sub(rim, op));
@@ -311,9 +337,15 @@ function computeDefenders(offPositions, ballSlot, court, defenseMode) {
  * - Target finish/catch pockets & step-by-step animation tracks
  */
 export function buildPlaybookDiagram(action, spacing, court) {
-  const anchors = computeSpacingAnchors(spacing, court);
-  const roleToSlot = bindRolesToSlots(anchors, action);
   const rim = [court.length / 2 - court.rim, 0];
+  // Sort anchors into canonical basketball jersey order (1=PG, 2=SG, 3=SF, 4=PF, 5=C)
+  const anchors = computeSpacingAnchors(spacing, court).sort((a, b) => {
+    const ra = ROLE_POS_RANK[a.role] ?? 3.5;
+    const rb = ROLE_POS_RANK[b.role] ?? 3.5;
+    if (ra !== rb) return ra - rb;
+    return len(sub(rim, b.pos)) - len(sub(rim, a.pos));
+  });
+  const roleToSlot = bindRolesToSlots(anchors, action);
   const driftGain = Number(spacing?.drift_gain ?? 0.65);
   const liftGain = Number(spacing?.lift_gain ?? 0.45);
   const fillGain = Number(spacing?.fill_behind_gain ?? 0.55);
@@ -369,6 +401,13 @@ export function buildPlaybookDiagram(action, spacing, court) {
         activeSlots.add(sSlot);
         const hPos = currentPos[hSlot];
         const sPos = currentPos[sSlot];
+        let carryStart = 0.0;
+        if (ballSlot !== hSlot) {
+          const entryPass = makeArcCurve(currentPos[ballSlot], hPos, 0.35);
+          paths.push({ kind: 'pass', curve: entryPass, color });
+          ballSegments.push({ kind: 'pass', curve: entryPass, startT: 0.0, endT: 0.22, toSlot: hSlot });
+          carryStart = 0.22;
+        }
         ballSlot = hSlot;
 
         const toRim = norm(sub(rim, hPos));
@@ -379,8 +418,8 @@ export function buildPlaybookDiagram(action, spacing, court) {
         else if (prim.side === 'rejectable') sideSign = -ySign * 0.72;
 
         const angleBias = Number(prim.angle_bias_rad ?? 0);
-        const screenOffset = add(scaleV(toRim, 1.05), scaleV(rightPerp, sideSign * 1.15));
-        const screenPos = clampCourt(add(hPos, screenOffset), court);
+        const screenOffset = add(scaleV(toRim, 1.15), scaleV(rightPerp, sideSign * 1.25));
+        const screenPos = clampOutsideRim(clampCourt(add(hPos, screenOffset), court), rim, 2.2);
         const screenNormal = norm([
           toRim[0] * Math.cos(angleBias) - toRim[1] * Math.sin(angleBias),
           toRim[0] * Math.sin(angleBias) + toRim[1] * Math.cos(angleBias),
@@ -390,13 +429,15 @@ export function buildPlaybookDiagram(action, spacing, court) {
         paths.push({ kind: 'move', curve: scrApproach, slot: sSlot, color, shortTag: '掩护' });
         symbols.push({ kind: 'screen', pos: screenPos, dir: screenNormal, color });
 
-        const rubCorner = clampCourt(
-          add(screenPos, add(scaleV(toRim, 1.35), scaleV(rightPerp, -sideSign * 1.15))),
-          court
+        const rubCorner = clampOutsideRim(
+          clampCourt(add(screenPos, add(scaleV(toRim, 1.25), scaleV(rightPerp, -sideSign * 1.45))), court),
+          rim,
+          1.6
         );
-        const handlerEnd = clampCourt(
-          add(rubCorner, add(scaleV(toRim, 2.45), scaleV(rightPerp, -sideSign * 0.65))),
-          court
+        const handlerEnd = clampOutsideRim(
+          clampCourt(add(rubCorner, add(scaleV(toRim, 2.25), scaleV(rightPerp, -sideSign * 0.95))), court),
+          rim,
+          1.35
         );
         const handlerCurve = makeThroughCurve(hPos, rubCorner, handlerEnd, 0.92);
         paths.push({ kind: 'dribble', curve: handlerCurve, slot: hSlot, color, shortTag: '突破' });
@@ -447,7 +488,7 @@ export function buildPlaybookDiagram(action, spacing, court) {
         animations.push({ slot: sSlot, curve: scrApproach, startT: 0.0, endT: 0.40 });
         animations.push({ slot: hSlot, curve: handlerCurve, startT: 0.34, endT: 0.95 });
         animations.push({ slot: sSlot, curve: rollPrimary ? rollCurve : popCurve, startT: 0.48, endT: 1.0 });
-        ballSegments.push({ kind: 'carry', slot: hSlot, startT: 0.0, endT: 1.0 });
+        ballSegments.push({ kind: 'carry', slot: hSlot, startT: carryStart, endT: 1.0 });
 
         currentPos[hSlot] = handlerEnd;
         currentPos[sSlot] = rollPrimary ? rollTarget : popTarget;
@@ -460,24 +501,28 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const hPos = currentPos[hSlot];
         const rPos = currentPos[rSlot];
 
-        if (ballSlot !== hSlot) {
+        const hadEntryPass = ballSlot !== hSlot;
+        if (hadEntryPass) {
           const passCurve = makeArcCurve(currentPos[ballSlot], hPos, 0.35);
           paths.push({ kind: 'pass', curve: passCurve, color });
-          ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.0, endT: 0.25 });
+          ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.0, endT: 0.22, toSlot: hSlot });
         }
 
-        const exchangePos = clampCourt(lerpPt(hPos, rPos, 0.45), court);
+        const exchangePos = clampOutsideRim(clampCourt(lerpPt(hPos, rPos, 0.45), court), rim, 2.4);
         const toRim = norm(sub(rim, exchangePos));
         const outSign = exchangePos[1] >= 0 ? 1 : -1;
+        const handoffSep = norm(sub(rPos, hPos));
+        const hExchange = clampCourt(add(exchangePos, scaleV(handoffSep, -0.48)), court);
+        const rExchange = clampCourt(add(exchangePos, scaleV(handoffSep, 0.48)), court);
 
-        const hCurve = makeArcCurve(hPos, exchangePos, -outSign * 0.45);
+        const hCurve = makeArcCurve(hPos, hExchange, -outSign * 0.45);
         paths.push({ kind: 'dribble', curve: hCurve, slot: hSlot, color });
         symbols.push({ kind: 'dho', pos: exchangePos, dir: toRim, color });
 
-        const loopApex = clampCourt(add(exchangePos, [0.45, outSign * 1.05]), court);
-        const rEnd = clampCourt(add(exchangePos, add(scaleV(toRim, 2.85), [0, -outSign * 1.15])), court);
-        const rInCurve = makeArcCurve(rPos, exchangePos, outSign * 0.85);
-        const rOutCurve = makeThroughCurve(exchangePos, loopApex, rEnd, 0.9);
+        const loopApex = clampOutsideRim(clampCourt(add(rExchange, [0.45, outSign * 1.15]), court), rim, 1.8);
+        const rEnd = clampOutsideRim(clampCourt(add(exchangePos, add(scaleV(toRim, 2.75), [0, -outSign * 1.15])), court), rim, 1.35);
+        const rInCurve = makeArcCurve(rPos, rExchange, outSign * 0.85);
+        const rOutCurve = makeThroughCurve(rExchange, loopApex, rEnd, 0.9);
         paths.push({ kind: 'move', curve: rInCurve, slot: rSlot, color });
         paths.push({ kind: 'dribble', curve: rOutCurve, slot: rSlot, color, shortTag: 'DHO 绕切' });
         pockets.push({ pos: rEnd, color, radiusM: 1.05 });
@@ -496,16 +541,21 @@ export function buildPlaybookDiagram(action, spacing, court) {
         animations.push({ slot: hSlot, curve: hCurve, startT: 0.12, endT: 0.52 });
         animations.push({ slot: rSlot, curve: rInCurve, startT: 0.08, endT: 0.52 });
         animations.push({ slot: rSlot, curve: rOutCurve, startT: 0.52, endT: 1.0 });
-        ballSegments.push({ kind: 'carry', slot: hSlot, startT: ballSlot !== hSlot ? 0.25 : 0.0, endT: 0.52 });
+        ballSegments.push({ kind: 'carry', slot: hSlot, startT: hadEntryPass ? 0.22 : 0.0, endT: 0.52 });
         ballSegments.push({ kind: 'carry', slot: rSlot, startT: 0.52, endT: 1.0 });
 
-        currentPos[hSlot] = exchangePos;
+        currentPos[hSlot] = hExchange;
         currentPos[rSlot] = rEnd;
         ballSlot = rSlot;
       } else if (prim.kind === 'off_ball_screen') {
-        const sSlot = roleToSlot.get(prim.screener);
+        let sSlot = roleToSlot.get(prim.screener);
         const bSlot = roleToSlot.get(prim.beneficiary);
         if (sSlot === undefined || bSlot === undefined) continue;
+        // If nominal screener currently holds the ball (e.g., Horns double hub_big), use the weak-side matching big!
+        if (sSlot === ballSlot) {
+          const altBig = slotRoles.findIndex((r, idx) => idx !== ballSlot && idx !== bSlot && r === prim.screener);
+          if (altBig !== -1) sSlot = altBig;
+        }
         activeSlots.add(sSlot);
         activeSlots.add(bSlot);
         const sPos = currentPos[sSlot];
@@ -530,9 +580,9 @@ export function buildPlaybookDiagram(action, spacing, court) {
           bEnd = clampCourt(add(rim, [-1.55, -ySign * 0.45]), court);
           cutTag = '背切篮下';
         } else if (style === 'cross_screen') {
-          screenPos = clampCourt([rim[0] - 2.9, ySign * 0.65], court);
-          bVia = clampCourt([rim[0] - 2.3, 0], court);
-          bEnd = clampCourt([rim[0] - 2.1, -ySign * 2.55], court);
+          screenPos = clampCourt([rim[0] - 3.3, ySign * 0.75], court);
+          bVia = clampCourt([rim[0] - 2.1, -ySign * 0.15], court);
+          bEnd = clampCourt([rim[0] - 2.1, -ySign * 2.65], court);
           cutTag = '横切要位';
         } else {
           screenPos = clampCourt(add(lerpPt(sPos, bPos, 0.58), [0.35, -ySign * 0.35]), court);
@@ -556,8 +606,10 @@ export function buildPlaybookDiagram(action, spacing, court) {
         if (ballSlot !== bSlot && ballSlot !== sSlot) {
           const passCurve = makeArcCurve(currentPos[ballSlot], bEnd, ySign * 0.45);
           paths.push({ kind: 'pass', curve: passCurve, color });
-          ballSegments.push({ kind: 'carry', slot: ballSlot, startT: 0.0, endT: 0.72 });
-          ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.72, endT: 1.0 });
+          ballSegments.push({ kind: 'carry', slot: ballSlot, startT: 0.0, endT: 0.68 });
+          ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.68, endT: 0.94, toSlot: bSlot });
+          ballSegments.push({ kind: 'carry', slot: bSlot, startT: 0.94, endT: 1.0 });
+          ballSlot = bSlot;
         } else {
           ballSegments.push({ kind: 'carry', slot: ballSlot, startT: 0.0, endT: 1.0 });
         }
@@ -597,9 +649,16 @@ export function buildPlaybookDiagram(action, spacing, court) {
         paths.push({ kind: 'dribble', curve: bCurve, slot: bSlot, color, shortTag: '突破' });
         driveTarget = bEnd;
 
+        let gCarryStart = 0.0;
+        if (ballSlot !== bSlot) {
+          const gPass = makeArcCurve(currentPos[ballSlot], bPos, 0.35);
+          paths.push({ kind: 'pass', curve: gPass, color });
+          ballSegments.push({ kind: 'pass', curve: gPass, startT: 0.0, endT: 0.22, toSlot: bSlot });
+          gCarryStart = 0.22;
+        }
         animations.push({ slot: aSlot, curve: ghostCurve, startT: 0.0, endT: 0.95 });
         animations.push({ slot: bSlot, curve: bCurve, startT: 0.25, endT: 1.0 });
-        ballSegments.push({ kind: 'carry', slot: bSlot, startT: 0.0, endT: 1.0 });
+        ballSegments.push({ kind: 'carry', slot: bSlot, startT: gCarryStart, endT: 1.0 });
 
         currentPos[aSlot] = popTarget;
         currentPos[bSlot] = bEnd;
@@ -629,7 +688,8 @@ export function buildPlaybookDiagram(action, spacing, court) {
 
         animations.push({ slot: aSlot, curve: sealCurve, startT: 0.0, endT: 0.55 });
         ballSegments.push({ kind: 'carry', slot: tSlot, startT: 0.0, endT: 0.55 });
-        ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.55, endT: 0.92 });
+        ballSegments.push({ kind: 'pass', curve: passCurve, startT: 0.55, endT: 0.90, toSlot: aSlot });
+        ballSegments.push({ kind: 'carry', slot: aSlot, startT: 0.90, endT: 1.0 });
 
         currentPos[aSlot] = sealTarget;
         ballSlot = aSlot;
@@ -656,9 +716,18 @@ export function buildPlaybookDiagram(action, spacing, court) {
         const inPass = makeArcCurve(iPos, pCatch, 0.45);
         paths.push({ kind: 'pass', curve: inPass, color });
 
+        const iReturn = isPressBreak
+          ? clampCourt([-(court.length / 2) + 2.2, -2.4], court)
+          : clampCourt([court.length / 2 - 1.15, 4.8], court);
+        const iStepInCurve = makeArcCurve(iPos, iReturn, 0.3);
+        paths.push({ kind: 'spacing', curve: iStepInCurve, slot: iSlot, color: 'rgba(148, 163, 184, 0.72)' });
+
         animations.push({ slot: pSlot, curve: vCut, startT: 0.0, endT: 0.65 });
+        animations.push({ slot: iSlot, curve: iStepInCurve, startT: 0.60, endT: 0.96 });
         ballSegments.push({ kind: 'carry', slot: iSlot, startT: 0.0, endT: 0.55 });
-        ballSegments.push({ kind: 'pass', curve: inPass, startT: 0.55, endT: 0.95 });
+        ballSegments.push({ kind: 'pass', curve: inPass, startT: 0.55, endT: 0.90, toSlot: pSlot });
+        ballSegments.push({ kind: 'carry', slot: pSlot, startT: 0.90, endT: 1.0 });
+        currentPos[iSlot] = iReturn;
 
         if (sSlot !== undefined) {
           activeSlots.add(sSlot);
@@ -730,6 +799,7 @@ export function buildPlaybookDiagram(action, spacing, court) {
     initialBallSlot,
     steps: compiledSteps,
     preferFullCourt: (action?.action_id || '').includes('press'),
+    hasInbounder: (action?.steps ?? []).some((s) => (s.primitives ?? []).some((p) => p.kind === 'inbound_clear')),
   };
 }
 
@@ -967,7 +1037,7 @@ export class PlaybookBoardRenderer {
       // Rotate world 90° CCW so attacking right hoop (+x) is at TOP (-canvasY),
       // and strong side (+y) is on the LEFT (-canvasX) — standard NBA coaching board!
       const viewMinX = -0.45;
-      const viewMaxX = length / 2 + 0.75;
+      const viewMaxX = length / 2 + (this.diagram?.hasInbounder ? 1.45 : 0.75);
       const viewHWorld = viewMaxX - viewMinX; // vertical span on screen
       const viewWWorld = width + 0.48; // clean symmetric border, hides bench/table apron marks
       const topReserve = 26 * dpr; // clean room for top-left step badges
@@ -1168,18 +1238,22 @@ export class PlaybookBoardRenderer {
       }
       ballHolderSlot = step.ballStart;
       ballPos = playerPositions[ballHolderSlot];
+      let defenderFocusSlot = step.ballStart;
       for (const bSeg of step.ballSegments) {
         if (anim.progress >= bSeg.startT && anim.progress <= bSeg.endT) {
           if (bSeg.kind === 'carry') {
             ballHolderSlot = bSeg.slot;
+            defenderFocusSlot = bSeg.slot;
             ballPos = playerPositions[bSeg.slot];
           } else if (bSeg.kind === 'pass') {
             const localT = clamp((anim.progress - bSeg.startT) / Math.max(0.01, bSeg.endT - bSeg.startT), 0, 1);
             ballPos = evalCubic(bSeg.curve, localT);
+            defenderFocusSlot = bSeg.toSlot ?? defenderFocusSlot;
             ballHolderSlot = -1;
           }
         }
       }
+      this._defenderFocusSlot = defenderFocusSlot;
     } else if (this.stepFilter !== 'all' && this.diagram.steps[Number(this.stepFilter)]) {
       const step = this.diagram.steps[Number(this.stepFilter)];
       playerPositions = step.startPos;
@@ -1194,7 +1268,8 @@ export class PlaybookBoardRenderer {
     const radius = Math.max(13 * dpr, Math.min(18.5 * dpr, 0.56 * scale));
 
     // 4. Draw schematic defenders (X1..X5)
-    const defenders = computeDefenders(playerPositions, ballHolderSlot >= 0 ? ballHolderSlot : 0, this.court, this.defenseMode);
+    const defFocus = ballHolderSlot >= 0 ? ballHolderSlot : (this._defenderFocusSlot ?? 0);
+    const defenders = computeDefenders(playerPositions, defFocus, this.court, this.defenseMode, ballPos);
     for (const def of defenders) {
       const [dx, dy] = toPx(def.pos[0], def.pos[1]);
       drawDefenderMarker(ctx, dx, dy, def.id, radius, dpr);
