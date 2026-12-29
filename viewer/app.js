@@ -3,10 +3,12 @@ import { CourtRenderer, PHASE_NAMES, formatDiagnoseStages } from './renderer.js'
 import {
   PlaybookBoardRenderer,
   SPACING_LABELS_ZH,
+  BRANCH_LABELS_ZH,
+  enumerateActionBranches,
   recommendSpacingForAction,
   describePrimitive,
   describeAdvanceCond,
-} from './playbook-board.js?v=20261229e';
+} from './playbook-board.js?v=20261229f';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
@@ -52,6 +54,7 @@ const playbookCanvas = $('playbook-canvas');
 const playbookBoard = playbookCanvas ? new PlaybookBoardRenderer(playbookCanvas) : null;
 let activeStageMode = 'match';
 let pbSelectedStep = 'all';
+let pbSelectedBranchIdx = 0;
 
 let viewer3d = null;
 let activeViewMode = 'tactical2d';
@@ -2605,7 +2608,14 @@ $('btn-player-diag-close')?.addEventListener('click', closePlayerDiagnosis);
 // ---- Court-First Simplification & Config-Driven Tactical Board ----
 
 
-function renderPlaybookSummary(action, spacing) {
+function getActiveBranchForAction(action) {
+  const branches = enumerateActionBranches(action);
+  if (!branches.length) return null;
+  const idx = Math.max(0, Math.min(pbSelectedBranchIdx, branches.length - 1));
+  return branches[idx];
+}
+
+function renderPlaybookSummary(action, spacing, activeBranch = null) {
   const host = $('playbook-summary');
   if (!host) return;
   if (!action) {
@@ -2616,19 +2626,31 @@ function renderPlaybookSummary(action, spacing) {
     host.replaceChildren(element('div', '当前运行的 hoops-server 尚未包含战术步骤与空间锚点接口，请重新编译并重启 hoops-server 后刷新页面。', 'empty-hint'));
     return;
   }
+  const branch = activeBranch || getActiveBranchForAction(action);
+  const pathIndices = branch?.stepIndices ?? action.steps.map((_, i) => i);
   const stepColors = ['#fbbf24', '#38bdf8', '#34d399'];
   const grid = element('div', [], 'pb-steps-grid');
-  for (let i = 0; i < (action.steps?.length ?? 0); i++) {
-    const step = action.steps[i];
+  for (let i = 0; i < pathIndices.length; i++) {
+    const rawIdx = pathIndices[i];
+    const step = action.steps[rawIdx];
+    if (!step) continue;
     const card = element('div', [], 'pb-step-card');
     card.style.setProperty('--step-color', stepColors[i % stepColors.length]);
+    const isCounterStep = branch?.when && i === (branch.branchFromStep ?? 0) + 1;
+    const titleLabel = isCounterStep
+      ? `第 ${i + 1} 步 · ⚡ ${branch.label}`
+      : `第 ${i + 1} 步`;
     const head = element('div', [
-      element('span', `第 ${i + 1} 步`, 'pb-step-title'),
+      element('span', titleLabel, 'pb-step-title'),
       element('span', `推进条件：${describeAdvanceCond(step.advance_on)}`, 'pb-step-cond'),
     ], 'pb-step-head');
     card.append(head);
     for (const prim of step.primitives ?? []) {
       card.append(element('p', describePrimitive(prim), 'pb-step-desc'));
+    }
+    if ((step.branches ?? []).length > 0) {
+      const brLabels = step.branches.map((b) => BRANCH_LABELS_ZH[b.when] || b.when).join(' / ');
+      card.append(element('p', `阅读分支：${brLabels}`, 'pb-step-branches-note'));
     }
     grid.append(card);
   }
@@ -2653,11 +2675,43 @@ function renderPlaybookSummary(action, spacing) {
   host.replaceChildren(grid, legend);
 }
 
-function rebuildPlaybookStepPills(action) {
+function rebuildPlaybookBranchPills(action) {
+  const host = $('pb-branch-pills');
+  if (!host) return;
+  const branches = enumerateActionBranches(action);
+  pbSelectedBranchIdx = 0;
+  if (branches.length <= 1) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  host.hidden = false;
+  host.replaceChildren(...branches.map((br, idx) => {
+    const btn = element('button', idx === 0 ? br.label : `⚡ ${br.label}`, `pb-branch-btn${idx === pbSelectedBranchIdx ? ' active' : ''}`);
+    btn.type = 'button';
+    btn.dataset.branchIdx = String(idx);
+    btn.setAttribute('aria-pressed', idx === pbSelectedBranchIdx ? 'true' : 'false');
+    btn.addEventListener('click', () => {
+      pbSelectedBranchIdx = idx;
+      for (const b of host.querySelectorAll('.pb-branch-btn')) {
+        const act = Number(b.dataset.branchIdx) === pbSelectedBranchIdx;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-pressed', act ? 'true' : 'false');
+      }
+      rebuildPlaybookStepPills(action, br);
+      syncPlaybookBoard({ autoSpacing: false });
+    });
+    return btn;
+  }));
+}
+
+function rebuildPlaybookStepPills(action, activeBranch = null) {
   const host = $('pb-step-pills');
   if (!host) return;
+  const branch = activeBranch || getActiveBranchForAction(action);
+  const stepCount = branch?.stepIndices?.length ?? (action?.steps?.length ?? 0);
   const opts = [['all', '全部步骤']];
-  for (let i = 0; i < (action?.steps?.length ?? 0); i++) {
+  for (let i = 0; i < stepCount; i++) {
     opts.push([String(i), `第 ${i + 1} 步`]);
   }
   pbSelectedStep = 'all';
@@ -2696,16 +2750,20 @@ function syncPlaybookBoard({ autoSpacing = false } = {}) {
     spacing = state.catalog.spacings.find((s) => s.spacing_id === spacingId) || state.catalog.spacings[0];
   }
   const activeRule = state.sim?.rule_id || $('cfg-rule')?.value || 'nba';
+  const activeBranch = getActiveBranchForAction(action);
   playbookBoard.setRule(activeRule);
   playbookBoard.setStepFilter(pbSelectedStep === 'all' ? 'all' : Number(pbSelectedStep));
-  playbookBoard.setDiagram(action, spacing, { autoView: autoSpacing });
+  playbookBoard.setDiagram(action, spacing, {
+    autoView: autoSpacing,
+    branchIndices: activeBranch?.stepIndices ?? null,
+  });
   const halfBtn = $('pb-halfcourt-btn');
   if (halfBtn) {
     halfBtn.classList.toggle('active', playbookBoard.halfCourt);
     halfBtn.setAttribute('aria-pressed', String(playbookBoard.halfCourt));
     halfBtn.textContent = playbookBoard.halfCourt ? '半场放大' : '全场视图';
   }
-  renderPlaybookSummary(action, spacing);
+  renderPlaybookSummary(action, spacing, activeBranch);
 }
 
 function initPlaybookBoard(catalog) {
@@ -2718,6 +2776,7 @@ function initPlaybookBoard(catalog) {
     actSel.value = 'high_pnr';
   }
   const firstAction = catalog.actions.find((a) => a.action_id === actSel.value) || catalog.actions[0];
+  rebuildPlaybookBranchPills(firstAction);
   rebuildPlaybookStepPills(firstAction);
   syncPlaybookBoard({ autoSpacing: true });
 }
@@ -2769,6 +2828,7 @@ $('pb-action-select')?.addEventListener('change', () => {
     defSel.value = nextDef;
     playbookBoard?.setDefenseMode(nextDef);
   }
+  rebuildPlaybookBranchPills(action);
   rebuildPlaybookStepPills(action);
   syncPlaybookBoard({ autoSpacing: true });
 });

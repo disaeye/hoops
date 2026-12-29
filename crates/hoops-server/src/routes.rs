@@ -699,9 +699,28 @@ async fn catalog_handler(State(state): State<AppState>) -> Json<serde_json::Valu
                             }),
                         })
                         .collect();
+                    let default_next = (step.default_next
+                        != hoops_core::tactical_ir::ACTION_STEP_TERMINAL)
+                        .then_some(step.default_next);
+                    let branches: Vec<_> = step
+                        .branches
+                        .iter()
+                        .take(usize::from(step.branch_count))
+                        .flatten()
+                        .map(|b| {
+                            serde_json::json!({
+                                "when": b.when,
+                                "next_step": (b.next_step != hoops_core::tactical_ir::ACTION_STEP_TERMINAL)
+                                    .then_some(b.next_step),
+                            })
+                        })
+                        .collect();
                     serde_json::json!({
                         "step_index": step_idx,
                         "advance_on": advance_on,
+                        "default_next": default_next,
+                        "terminal": default_next.is_none(),
+                        "branches": branches,
                         "primitives": primitives,
                     })
                 })

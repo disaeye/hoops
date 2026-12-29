@@ -282,17 +282,57 @@ impl CanonicalLeBytes for CompiledStepAdvanceCond {
     }
 }
 
+impl CanonicalLeBytes for BranchCondition {
+    fn write_canonical_le(&self, o: &mut Vec<u8>) {
+        let tag: u8 = match self {
+            Self::DefenseSwitch => 0,
+            Self::DefenseDrop => 1,
+            Self::DefenseBlitz => 2,
+            Self::DefenseZone => 3,
+            Self::DeniedOrStall => 4,
+        };
+        tag.write_canonical_le(o);
+    }
+    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        match u8::read_canonical_le(r)? {
+            0 => Ok(Self::DefenseSwitch),
+            1 => Ok(Self::DefenseDrop),
+            2 => Ok(Self::DefenseBlitz),
+            3 => Ok(Self::DefenseZone),
+            4 => Ok(Self::DeniedOrStall),
+            v => Err(enum_error("BranchCondition", v)),
+        }
+    }
+}
+impl CanonicalLeBytes for CompiledActionBranch {
+    fn write_canonical_le(&self, o: &mut Vec<u8>) {
+        self.when.write_canonical_le(o);
+        self.next_step.write_canonical_le(o);
+    }
+    fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            when: BranchCondition::read_canonical_le(r)?,
+            next_step: u8::read_canonical_le(r)?,
+        })
+    }
+}
 impl CanonicalLeBytes for CompiledActionStep {
     fn write_canonical_le(&self, o: &mut Vec<u8>) {
         self.primitive_count.write_canonical_le(o);
         self.primitives.write_canonical_le(o);
         self.advance_on.write_canonical_le(o);
+        self.default_next.write_canonical_le(o);
+        self.branch_count.write_canonical_le(o);
+        self.branches.write_canonical_le(o);
     }
     fn read_canonical_le(r: &mut CanonicalReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             primitive_count: u8::read_canonical_le(r)?,
-            primitives: <[Option<CompiledCoopPrimitive>; 2]>::read_canonical_le(r)?,
+            primitives: <[Option<CompiledCoopPrimitive>; MAX_STEP_PRIMITIVES]>::read_canonical_le(r)?,
             advance_on: CompiledStepAdvanceCond::read_canonical_le(r)?,
+            default_next: u8::read_canonical_le(r)?,
+            branch_count: u8::read_canonical_le(r)?,
+            branches: <[Option<CompiledActionBranch>; MAX_STEP_BRANCHES]>::read_canonical_le(r)?,
         })
     }
 }
@@ -310,7 +350,7 @@ impl CanonicalLeBytes for CompiledActionTrigger {
             action_id: u16::read_canonical_le(r)?,
             min_shot_clock_ds: u16::read_canonical_le(r)?,
             step_count: u8::read_canonical_le(r)?,
-            steps: <[Option<CompiledActionStep>; 3]>::read_canonical_le(r)?,
+            steps: <[Option<CompiledActionStep>; MAX_ACTION_STEPS]>::read_canonical_le(r)?,
         })
     }
 }

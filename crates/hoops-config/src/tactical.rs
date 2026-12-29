@@ -244,10 +244,30 @@ fn compile_action(
         for (j, primitive) in step.primitives.into_iter().enumerate() {
             primitives[j] = Some(compile_primitive(primitive, roles)?);
         }
+        let default_next = if step.terminal {
+            ACTION_STEP_TERMINAL
+        } else if let Some(next) = step.next_step {
+            next
+        } else if (i as u8).saturating_add(1) < step_count {
+            (i as u8).saturating_add(1)
+        } else {
+            ACTION_STEP_TERMINAL
+        };
+        let branch_count = u8::try_from(step.branches.len()).unwrap_or(0);
+        let mut branches = [const { None }; MAX_STEP_BRANCHES];
+        for (b_idx, branch) in step.branches.into_iter().enumerate() {
+            branches[b_idx] = Some(CompiledActionBranch {
+                when: branch.when,
+                next_step: branch.next_step,
+            });
+        }
         steps[i] = Some(CompiledActionStep {
             primitive_count,
             primitives,
             advance_on: compile_advance(step.advance_on, roles)?,
+            default_next,
+            branch_count,
+            branches,
         });
     }
     Ok(CompiledActionTrigger {

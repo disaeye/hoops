@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::commands::PlayId;
 use crate::config_ir::{CompiledRotationScript, PredicateExpr, RoleDefExpr};
 
-pub const MAX_ACTION_STEPS: usize = 3;
+pub const MAX_ACTION_STEPS: usize = 6;
 pub const MAX_STEP_PRIMITIVES: usize = 2;
+pub const MAX_STEP_BRANCHES: usize = 3;
+pub const ACTION_STEP_TERMINAL: u8 = u8::MAX;
 pub const MAX_SPACING_ANCHORS: usize = 5;
 pub const MAX_ACTIONS: usize = 32;
 
@@ -123,10 +125,38 @@ pub enum StepAdvanceCond {
     AdvantageCreated { timeout_ds: u16 },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchCondition {
+    DefenseSwitch,
+    DefenseDrop,
+    DefenseBlitz,
+    DefenseZone,
+    DeniedOrStall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionBranchSpec {
+    pub when: BranchCondition,
+    pub next_step: u8,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompiledActionBranch {
+    pub when: BranchCondition,
+    pub next_step: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActionStepSpec {
     pub advance_on: StepAdvanceCond,
     pub primitives: Vec<CoopPrimitiveSpec>,
+    #[serde(default)]
+    pub next_step: Option<u8>,
+    #[serde(default)]
+    pub terminal: bool,
+    #[serde(default)]
+    pub branches: Vec<ActionBranchSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -259,6 +289,9 @@ pub struct CompiledActionStep {
     pub primitive_count: u8,
     pub primitives: [Option<CompiledCoopPrimitive>; MAX_STEP_PRIMITIVES],
     pub advance_on: CompiledStepAdvanceCond,
+    pub default_next: u8,
+    pub branch_count: u8,
+    pub branches: [Option<CompiledActionBranch>; MAX_STEP_BRANCHES],
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -417,8 +450,36 @@ impl CompiledTacticalCatalog {
                     }
                     continue;
                 };
-                if !expected || !(1..=MAX_STEP_PRIMITIVES as u8).contains(&step.primitive_count) {
+                if !expected
+                    || !(1..=MAX_STEP_PRIMITIVES as u8).contains(&step.primitive_count)
+                    || usize::from(step.branch_count) > MAX_STEP_BRANCHES
+                {
                     return err("CompiledTacticalCatalog.action_step");
+                }
+                let idx_u8 = step_idx as u8;
+                let valid_target = |target: u8| {
+                    target == ACTION_STEP_TERMINAL || (target > idx_u8 && target < action.step_count)
+                };
+                if !valid_target(step.default_next) {
+                    return err("CompiledTacticalCatalog.action_step_next");
+                }
+                for (b_idx, branch) in step.branches.iter().enumerate() {
+                    let b_expected = (b_idx as u8) < step.branch_count;
+                    let Some(branch) = branch else {
+                        if b_expected {
+                            return err("CompiledTacticalCatalog.action_branch");
+                        }
+                        continue;
+                    };
+                    if !b_expected
+                        || !valid_target(branch.next_step)
+                        || step.branches[..b_idx]
+                            .iter()
+                            .flatten()
+                            .any(|prev| prev.when == branch.when)
+                    {
+                        return err("CompiledTacticalCatalog.action_branch");
+                    }
                 }
                 for (prim_idx, primitive) in step.primitives.iter().enumerate() {
                     let expected = (prim_idx as u8) < step.primitive_count;
@@ -712,11 +773,34 @@ pub fn validate_spacing(spec: &SpacingTopologySpec) -> Result<(), &'static str> 
 
 pub fn validate_action(spec: &ActionTriggerSpec) -> Result<(), &'static str> {
     if spec.action_id.is_empty() || spec.steps.is_empty() || spec.steps.len() > MAX_ACTION_STEPS {
-        return Err("action must have an id and 1..=3 steps");
+        return Err("action must have an id and 1..=6 steps");
     }
-    for step in &spec.steps {
+    let step_count = spec.steps.len() as u8;
+    for (step_idx, step) in spec.steps.iter().enumerate() {
+        let idx_u8 = step_idx as u8;
         if step.primitives.is_empty() || step.primitives.len() > MAX_STEP_PRIMITIVES {
             return Err("each action step must have 1..=2 primitives");
+        }
+        if step.terminal && step.next_step.is_some() {
+            return Err("terminal step cannot also specify next_step");
+        }
+        if let Some(next) = step.next_step {
+            if next != ACTION_STEP_TERMINAL && (next <= idx_u8 || next >= step_count) {
+                return Err("action step next_step must be strictly forward within step_count");
+            }
+        }
+        if step.branches.len() > MAX_STEP_BRANCHES {
+            return Err("each action step can have at most 3 branches");
+        }
+        for (b_idx, branch) in step.branches.iter().enumerate() {
+            if branch.next_step != ACTION_STEP_TERMINAL
+                && (branch.next_step <= idx_u8 || branch.next_step >= step_count)
+            {
+                return Err("action branch next_step must be strictly forward within step_count");
+            }
+            if step.branches[..b_idx].iter().any(|prev| prev.when == branch.when) {
+                return Err("duplicate branch condition in action step");
+            }
         }
     }
     Ok(())
@@ -768,6 +852,9 @@ mod tests {
                     };
                     3
                 ],
+                next_step: None,
+                terminal: false,
+                branches: Vec::new(),
             }],
         };
         assert_eq!(

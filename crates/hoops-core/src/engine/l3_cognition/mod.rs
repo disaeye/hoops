@@ -824,7 +824,13 @@ mod wave3_tests {
                         None,
                     ],
                     advance_on: CompiledStepAdvanceCond::TimeoutDs { ds: 3 },
+                    default_next: ACTION_STEP_TERMINAL,
+                    branch_count: 0,
+                    branches: [None; MAX_STEP_BRANCHES],
                 }),
+                None,
+                None,
+                None,
                 None,
                 None,
             ],
@@ -2046,6 +2052,257 @@ mod wave3_tests {
             }),
             "Normal unpressured backcourt transition must not false-trigger press-break middle Cut"
         );
+    }
+
+    #[test]
+    fn action_graph_branch_jumps_on_observed_switch_and_terminates_cleanly() {
+        use crate::tactical_ir::*;
+        let mut engine = make_live_engine(101);
+        let make_step = |prim: CompiledCoopPrimitive, default_next: u8, branch: Option<CompiledActionBranch>| {
+            let mut branches = [None; MAX_STEP_BRANCHES];
+            let branch_count = if let Some(b) = branch {
+                branches[0] = Some(b);
+                1
+            } else {
+                0
+            };
+            CompiledActionStep {
+                primitive_count: 1,
+                primitives: [Some(prim), None],
+                advance_on: CompiledStepAdvanceCond::TimeoutDs { ds: 1 },
+                default_next,
+                branch_count,
+                branches,
+            }
+        };
+        let action = CompiledActionTrigger {
+            name: crate::PlayId::new("branch_test").expect("id"),
+            action_id: 0,
+            min_shot_clock_ds: 0,
+            step_count: 3,
+            steps: [
+                Some(make_step(
+                    CompiledCoopPrimitive::BallScreen {
+                        handler_role: 0,
+                        screener_role: 1,
+                        side: ScreenDirection::TowardMiddle,
+                        roll_bias: 0.5,
+                        pop_bias: 0.2,
+                        angle_bias_rad: 0.0,
+                    },
+                    1,
+                    Some(CompiledActionBranch {
+                        when: BranchCondition::DefenseSwitch,
+                        next_step: 2,
+                    }),
+                )),
+                Some(make_step(
+                    CompiledCoopPrimitive::OffBallScreen {
+                        screener_role: 2,
+                        beneficiary_role: 1,
+                        style: OffBallScreenStyle::BackScreen,
+                    },
+                    ACTION_STEP_TERMINAL,
+                    None,
+                )),
+                Some(make_step(
+                    CompiledCoopPrimitive::PostSeal {
+                        actor_role: 1,
+                        target_role: 0,
+                    },
+                    ACTION_STEP_TERMINAL,
+                    None,
+                )),
+                None,
+                None,
+                None,
+            ],
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 160,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let team0 = CompiledTeamGameplan {
+            team_id: 0,
+            role_defs: vec![],
+            situational_profiles: vec![profile],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![action],
+            read_rule_sets: vec![CompiledOffensiveReadRuleSet {
+                read_rule_set_id: 0,
+                rules: vec![],
+            }],
+            team_gameplans: vec![team0],
+            role_names: vec!["handler".into(), "roller".into(), "shooter".into()],
+        });
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.active_play_id[0] = crate::PlayId::new("branch_test").expect("id");
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+        engine.intent.observed_coverage[0] = 2; // Observed Switch
+
+        // Tick 1: Step 0 advances -> matches DefenseSwitch -> jumps directly to Step 2 (PostSeal), skipping Step 1!
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.play_phase_idx[0], 2);
+        let step2 = engine.active_action_step(0).expect("step 2 active");
+        assert!(matches!(
+            step2.primitives[0],
+            Some(CompiledCoopPrimitive::PostSeal { .. })
+        ));
+
+        // Tick 2: Step 2 is terminal -> completes cleanly (play_phase_idx == step_count == 3)
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.play_phase_idx[0], 3);
+        assert!(engine.active_action_step(0).is_none());
+    }
+
+    #[test]
+    fn action_graph_terminal_triggers_real_chain_action_flow() {
+        use crate::config_ir::PredicateExpr;
+        use crate::tactical_ir::*;
+        let mut engine = make_live_engine(102);
+        let make_single_action = |name: &str, id: u16, prim: CompiledCoopPrimitive| CompiledActionTrigger {
+            name: crate::PlayId::new(name).expect("id"),
+            action_id: id,
+            min_shot_clock_ds: 60,
+            step_count: 1,
+            steps: [
+                Some(CompiledActionStep {
+                    primitive_count: 1,
+                    primitives: [Some(prim), None],
+                    advance_on: CompiledStepAdvanceCond::TimeoutDs { ds: 1 },
+                    default_next: ACTION_STEP_TERMINAL,
+                    branch_count: 0,
+                    branches: [None; MAX_STEP_BRANCHES],
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        };
+        let a0 = make_single_action(
+            "first_action",
+            0,
+            CompiledCoopPrimitive::Dho {
+                handler_role: 0,
+                receiver_role: 1,
+                fake_keep: false,
+            },
+        );
+        let a1 = make_single_action(
+            "chained_follow_up",
+            1,
+            CompiledCoopPrimitive::GhostSlip {
+                actor_role: 1,
+                beneficiary_role: 0,
+                pop_bias: 0.7,
+            },
+        );
+        let chain_rule = CompiledOffensiveReadRule {
+            predicates: vec![PredicateExpr::Cmp {
+                subject: 4,
+                metric_key: 55, // shot_clock_ds >= 80
+                op: 2,
+                val: 80.0,
+            }],
+            utility_biases: OffensiveUtilityBias {
+                pullup_3_bias: 0.0,
+                downhill_drive_bias: 0.0,
+                short_roll_pass_bias: 0.0,
+                pop_out_bias: 0.0,
+                post_punish_bias: 0.0,
+                weakside_cut_bias: 0.0,
+                swing_reset_bias: 0.0,
+            },
+            chain_action: Some(1),
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0), (1, 0.5)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 160,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let team0 = CompiledTeamGameplan {
+            team_id: 0,
+            role_defs: vec![],
+            situational_profiles: vec![profile],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![a0, a1],
+            read_rule_sets: vec![CompiledOffensiveReadRuleSet {
+                read_rule_set_id: 0,
+                rules: vec![chain_rule],
+            }],
+            team_gameplans: vec![team0],
+            role_names: vec!["handler".into(), "wing".into()],
+        });
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.shot_clock_ds = Some(140);
+        engine.state.active_play_id[0] = crate::PlayId::new("first_action").expect("id");
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+
+        // Tick 1: first_action completes terminal step -> real chain_action switches active_play_id to chained_follow_up at step 0!
+        engine.step_tactical_action(0);
+        assert_eq!(
+            engine.state.active_play_id[0].as_str(),
+            "chained_follow_up",
+            "Completed action with >= 8s shot clock must flow into chained_action_id"
+        );
+        assert_eq!(engine.state.play_phase_idx[0], 0);
+        assert!(matches!(
+            engine.active_action_step(0).and_then(|s| s.primitives[0]),
+            Some(CompiledCoopPrimitive::GhostSlip { .. })
+        ));
     }
 }
 

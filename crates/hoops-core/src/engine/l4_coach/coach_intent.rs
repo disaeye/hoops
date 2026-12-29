@@ -1067,25 +1067,116 @@ impl SimulationEngine {
         }
     }
 
-    /// 基于公开 WorldBelief 与物理事件推进当前编译动作的 `ActionStep.advance_on`（0-alloc）。
+    /// 评估当前动作节点的一条公开防守阅读分支（严格只读公开观测信息，0-alloc）。
+    fn branch_condition_matches(
+        &self,
+        off_idx: usize,
+        cond: crate::tactical_ir::BranchCondition,
+        denied_or_stalled: bool,
+    ) -> bool {
+        let def_idx = 1 - off_idx;
+        match cond {
+            crate::tactical_ir::BranchCondition::DefenseSwitch => {
+                self.intent.observed_coverage[off_idx] == 2
+            }
+            crate::tactical_ir::BranchCondition::DefenseDrop => {
+                self.intent.observed_coverage[off_idx] == 1
+            }
+            crate::tactical_ir::BranchCondition::DefenseBlitz => {
+                if self.intent.observed_coverage[off_idx] == 3 {
+                    return true;
+                }
+                let Some(owner_slot) = self
+                    .state
+                    .ball
+                    .owner_slot
+                    .map(usize::from)
+                    .filter(|&s| s < 10 && s / 5 == off_idx)
+                else {
+                    return false;
+                };
+                let belief = &self.player_harnesses[owner_slot].belief;
+                let hxy = belief.actors[owner_slot].pos_xy;
+                let mut close_defs = 0u8;
+                for d_pos in 0..5 {
+                    let ds = &belief.actors[def_idx * 5 + d_pos];
+                    if ds.active && libm::hypot(ds.pos_xy[0] - hxy[0], ds.pos_xy[1] - hxy[1]) < 1.85
+                    {
+                        close_defs = close_defs.saturating_add(1);
+                    }
+                }
+                close_defs >= 2
+            }
+            crate::tactical_ir::BranchCondition::DefenseZone => {
+                self.coach_intents[def_idx].shell_structure.is_zone()
+            }
+            crate::tactical_ir::BranchCondition::DeniedOrStall => denied_or_stalled,
+        }
+    }
+
+    /// 当当前动作图执行到终态且进攻时间充裕（>= 8.0s）时，根据公开阅读规则触发真实 `chain_action` 状态流转。
+    fn try_chain_next_action(&mut self, off_idx: usize, current_action_id: u16) {
+        let Some(sc_ds) = self.state.shot_clock_ds.filter(|&sc| sc >= 80) else {
+            return;
+        };
+        let Some(owner_slot) = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&s| s < 10 && s / 5 == off_idx)
+        else {
+            return;
+        };
+        let read = self.offensive_read_context(off_idx, owner_slot, sc_ds);
+        let Some(next_id) = read.chained_action_id.filter(|&id| id != current_action_id) else {
+            return;
+        };
+        let next_name = self.tactical_catalog.as_ref().and_then(|catalog| {
+            let next_action = catalog.action(next_id)?;
+            (sc_ds >= next_action.min_shot_clock_ds).then_some(next_action.name)
+        });
+        if let Some(name) = next_name {
+            self.state.active_play_id[off_idx] = name;
+            self.state.play_phase_idx[off_idx] = 0;
+            self.state.play_phase_elapsed_ds[off_idx] = 0;
+        }
+    }
+
+    /// 基于公开 WorldBelief 与物理事件推进当前编译动作图（DAG 分支 + 真实 chain_action 流转，0-alloc）。
     pub(in crate::engine) fn step_tactical_action(&mut self, off_idx: usize) {
         let Some(context) =
             self.tactical_context(off_idx, self.active_offensive_situation(off_idx))
         else {
             return;
         };
-        let Some((step_count, advance_on)) = self.tactical_catalog.as_ref().and_then(|catalog| {
-            let action = catalog.action(context.action_id)?;
-            let step_idx = usize::from(self.state.play_phase_idx[off_idx]);
-            if step_idx >= usize::from(action.step_count) {
-                return None;
-            }
-            let step = action.steps.get(step_idx)?.as_ref()?;
-            Some((action.step_count, step.advance_on))
-        }) else {
+        let Some(step_count) = self
+            .tactical_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.action(context.action_id))
+            .map(|action| action.step_count)
+        else {
             return;
         };
         let step_idx = usize::from(self.state.play_phase_idx[off_idx]);
+        if step_idx >= usize::from(step_count) {
+            self.try_chain_next_action(off_idx, context.action_id);
+            return;
+        }
+        let Some((advance_on, default_next, branch_count, branches)) =
+            self.tactical_catalog.as_ref().and_then(|catalog| {
+                let action = catalog.action(context.action_id)?;
+                let step = action.steps.get(step_idx)?.as_ref()?;
+                Some((
+                    step.advance_on,
+                    step.default_next,
+                    step.branch_count,
+                    step.branches,
+                ))
+            })
+        else {
+            return;
+        };
         self.state.play_phase_elapsed_ds[off_idx] =
             self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
         let elapsed = self.state.play_phase_elapsed_ds[off_idx];
@@ -1103,17 +1194,19 @@ impl SimulationEngine {
             .filter(|&owner| owner < 10 && owner / 5 == off_idx)
             .map(|owner| context.role_bindings[owner % 5])
             .unwrap_or(u16::MAX);
-        let advance = match advance_on {
-            CompiledStepAdvanceCond::ScreenPlanted { timeout_ds } => {
-                self.state.screen_ready_ticks[off_idx] > 0 || elapsed >= timeout_ds
-            }
-            CompiledStepAdvanceCond::ScreenContact { timeout_ds } => {
-                self.state.play_screen_contact_ds[off_idx] > 0 || elapsed >= timeout_ds
-            }
+        let (primary_event, timed_out) = match advance_on {
+            CompiledStepAdvanceCond::ScreenPlanted { timeout_ds } => (
+                self.state.screen_ready_ticks[off_idx] > 0,
+                elapsed >= timeout_ds,
+            ),
+            CompiledStepAdvanceCond::ScreenContact { timeout_ds } => (
+                self.state.play_screen_contact_ds[off_idx] > 0,
+                elapsed >= timeout_ds,
+            ),
             CompiledStepAdvanceCond::PassCompleted {
                 role_id,
                 timeout_ds,
-            } => (recent_pass && owner_role == role_id) || elapsed >= timeout_ds,
+            } => (recent_pass && owner_role == role_id, elapsed >= timeout_ds),
             CompiledStepAdvanceCond::DhoHandoff { timeout_ds } => {
                 let handoff_pass = if recent_pass && owner_role != u16::MAX {
                     let close_handoff = self
@@ -1145,20 +1238,38 @@ impl SimulationEngine {
                 } else {
                     false
                 };
-                handoff_pass || elapsed >= timeout_ds
+                (handoff_pass, elapsed >= timeout_ds)
             }
-            CompiledStepAdvanceCond::TimeoutDs { ds } => elapsed >= ds,
-            CompiledStepAdvanceCond::AdvantageCreated { timeout_ds } => {
-                (self.state.ball_in_frontcourt
+            CompiledStepAdvanceCond::TimeoutDs { ds } => (false, elapsed >= ds),
+            CompiledStepAdvanceCond::AdvantageCreated { timeout_ds } => (
+                self.state.ball_in_frontcourt
                     && (self.state.screen_ready_ticks[off_idx] > 0
                         || self.state.play_screen_contact_ds[off_idx] > 0
-                        || recent_pass))
-                    || elapsed >= timeout_ds
-            }
+                        || recent_pass),
+                elapsed >= timeout_ds,
+            ),
         };
-        if advance {
-            self.state.play_phase_idx[off_idx] = (step_idx as u8).saturating_add(1).min(step_count);
-            self.state.play_phase_elapsed_ds[off_idx] = 0;
+        if primary_event || timed_out {
+            let denied_or_stalled = !primary_event && timed_out;
+            let mut next_phase = default_next;
+            for branch in branches
+                .iter()
+                .take(usize::from(branch_count))
+                .flatten()
+            {
+                if self.branch_condition_matches(off_idx, branch.when, denied_or_stalled) {
+                    next_phase = branch.next_step;
+                    break;
+                }
+            }
+            if next_phase == crate::tactical_ir::ACTION_STEP_TERMINAL || next_phase >= step_count {
+                self.state.play_phase_idx[off_idx] = step_count;
+                self.state.play_phase_elapsed_ds[off_idx] = 0;
+                self.try_chain_next_action(off_idx, context.action_id);
+            } else {
+                self.state.play_phase_idx[off_idx] = next_phase;
+                self.state.play_phase_elapsed_ds[off_idx] = 0;
+            }
         }
     }
 

@@ -2548,6 +2548,50 @@ body.playbook-active .match-only-bar {
   border-color: var(--border-strong);
 }
 
+.pb-branch-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  background: #0b0e14;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.pb-branch-pills[hidden] {
+  display: none;
+}
+
+.pb-branch-btn {
+  background: transparent;
+  color: #cbd5e1;
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pb-branch-btn:hover {
+  color: #fef3c7;
+}
+
+.pb-branch-btn.active {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.45);
+}
+
+.pb-step-branches-note {
+  margin: 5px 0 0;
+  font-size: 11.5px;
+  color: #fbbf24;
+  font-weight: 600;
+}
+
 .pb-step-pills {
   display: inline-flex;
   align-items: center;
@@ -2799,6 +2843,18 @@ body.inspector-collapsed .left-col {
     width: 100%;
     padding: 6px 8px;
     font-size: 12.5px;
+  }
+
+  .pb-branch-pills {
+    grid-column: 1 / -1;
+    border-radius: 10px;
+    justify-content: flex-start;
+  }
+
+  .pb-branch-btn {
+    flex: 1 1 auto;
+    text-align: center;
+    padding: 5px 8px;
   }
 
   .pb-step-pills {

@@ -3,12 +3,24 @@ min_shot_clock_ds = 100
 
 [[steps]]
 advance_on = { kind = "pass_completed", role = "hub_big", timeout_ds = 18 }
+next_step = 1
+branches = [
+  { when = "denied_or_stall", next_step = 2 },
+]
 primitives = [
   { kind = "post_seal", actor = "hub_big", target = "primary_creator" },
 ]
 
 [[steps]]
 advance_on = { kind = "screen_contact", timeout_ds = 20 }
+terminal = true
 primitives = [
   { kind = "off_ball_screen", screener = "hub_big", beneficiary = "primary_creator", style = "flare" },
+]
+
+[[steps]]
+advance_on = { kind = "screen_contact", timeout_ds = 20 }
+terminal = true
+primitives = [
+  { kind = "ball_screen", handler = "primary_creator", screener = "rim_runner", side = "toward_middle", roll_bias = 0.7, pop_bias = 0.3, angle_bias_rad = 0.05 },
 ]

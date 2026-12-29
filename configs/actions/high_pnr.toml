@@ -3,12 +3,33 @@ min_shot_clock_ds = 100
 
 [[steps]]
 advance_on = { kind = "screen_contact", timeout_ds = 20 }
+next_step = 1
+branches = [
+  { when = "defense_blitz", next_step = 2 },
+  { when = "defense_switch", next_step = 3 },
+]
 primitives = [
   { kind = "ball_screen", handler = "primary_creator", screener = "hub_big", side = "toward_middle", roll_bias = 0.65, pop_bias = 0.35, angle_bias_rad = 0.0 },
+  { kind = "off_ball_screen", screener = "rim_runner", beneficiary = "movement_shooter", style = "flare" },
 ]
 
 [[steps]]
 advance_on = { kind = "screen_contact", timeout_ds = 18 }
+terminal = true
 primitives = [
-  { kind = "off_ball_screen", screener = "rim_runner", beneficiary = "movement_shooter", style = "flare" },
+  { kind = "off_ball_screen", screener = "hub_big", beneficiary = "movement_shooter", style = "pin_down" },
+]
+
+[[steps]]
+advance_on = { kind = "advantage_created", timeout_ds = 16 }
+terminal = true
+primitives = [
+  { kind = "ghost_slip", actor = "hub_big", beneficiary = "primary_creator", pop_bias = 0.75 },
+]
+
+[[steps]]
+advance_on = { kind = "pass_completed", role = "hub_big", timeout_ds = 18 }
+terminal = true
+primitives = [
+  { kind = "post_seal", actor = "hub_big", target = "primary_creator" },
 ]

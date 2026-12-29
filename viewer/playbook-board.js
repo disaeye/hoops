@@ -247,6 +247,70 @@ function bindRolesToSlots(anchors, action) {
   return roleToSlot;
 }
 
+export const BRANCH_LABELS_ZH = {
+  defense_switch: '换防反制',
+  defense_drop: '沉退反制',
+  defense_blitz: '夹击反制',
+  defense_zone: '破联防',
+  denied_or_stall: '受阻转移',
+};
+
+/**
+ * Enumerate all root-to-terminal execution paths of an Action Graph (DAG).
+ * Path 0 is always the default main line; subsequent paths correspond to
+ * defensive-read counter branches configured in `step.branches`.
+ */
+export function enumerateActionBranches(action) {
+  const steps = action?.steps ?? [];
+  if (!steps.length) return [];
+
+  const followDefault = (startIdx) => {
+    const out = [];
+    const seen = new Set();
+    let cur = startIdx;
+    while (cur !== null && cur !== undefined && cur >= 0 && cur < steps.length && !seen.has(cur)) {
+      seen.add(cur);
+      out.push(cur);
+      const st = steps[cur];
+      if (st.terminal) break;
+      if (st.default_next !== undefined) {
+        cur = st.default_next;
+      } else {
+        cur = cur + 1 < steps.length ? cur + 1 : null;
+      }
+    }
+    return out;
+  };
+
+  const mainIndices = followDefault(0);
+  const paths = [{
+    id: 'main',
+    label: '主线',
+    when: null,
+    branchFromStep: null,
+    stepIndices: mainIndices,
+  }];
+
+  // Collect every counter branch originating along the main line
+  for (let i = 0; i < mainIndices.length; i++) {
+    const rawIdx = mainIndices[i];
+    const st = steps[rawIdx];
+    const prefix = mainIndices.slice(0, i + 1);
+    for (const br of st.branches ?? []) {
+      if (br.next_step === null || br.next_step === undefined || br.next_step >= steps.length) continue;
+      const tail = followDefault(br.next_step);
+      paths.push({
+        id: `b_${rawIdx}_${br.when}`,
+        label: BRANCH_LABELS_ZH[br.when] || br.when,
+        when: br.when,
+        branchFromStep: i,
+        stepIndices: [...prefix, ...tail],
+      });
+    }
+  }
+  return paths;
+}
+
 export function describeAdvanceCond(cond) {
   if (!cond) return '';
   const sec = ((cond.timeout_ds ?? cond.ds ?? 0) / 10).toFixed(1);
@@ -336,7 +400,7 @@ function computeDefenders(offPositions, ballSlot, court, defenseMode, explicitBa
  * - Config-driven weak-side spacing reactions (drift_gain / lift_gain / fill_behind_gain)
  * - Target finish/catch pockets & step-by-step animation tracks
  */
-export function buildPlaybookDiagram(action, spacing, court) {
+export function buildPlaybookDiagram(action, spacing, court, selectedPathIndices = null) {
   const rim = [court.length / 2 - court.rim, 0];
   // Sort anchors into canonical basketball jersey order (1=PG, 2=SG, 3=SF, 4=PF, 5=C)
   const anchors = computeSpacingAnchors(spacing, court).sort((a, b) => {
@@ -379,8 +443,14 @@ export function buildPlaybookDiagram(action, spacing, court) {
   const startPositions = currentPos.map((p) => [...p]);
   const initialBallSlot = ballSlot;
 
-  for (let sIdx = 0; sIdx < (action?.steps?.length ?? 0); sIdx++) {
-    const step = action.steps[sIdx];
+  const activePathIndices = Array.isArray(selectedPathIndices) && selectedPathIndices.length
+    ? selectedPathIndices.filter((idx) => idx >= 0 && idx < (action?.steps?.length ?? 0))
+    : (enumerateActionBranches(action)[0]?.stepIndices ?? (action?.steps ?? []).map((_, i) => i));
+
+  for (let pIdx = 0; pIdx < activePathIndices.length; pIdx++) {
+    const rawStepIdx = activePathIndices[pIdx];
+    const sIdx = pIdx;
+    const step = action.steps[rawStepIdx];
     const color = STEP_COLORS[sIdx % STEP_COLORS.length];
     const paths = [];
     const symbols = [];
@@ -938,8 +1008,8 @@ export class PlaybookBoardRenderer {
     this.render();
   }
 
-  setDiagram(action, spacing, { autoView = true } = {}) {
-    this.diagram = action && spacing ? buildPlaybookDiagram(action, spacing, this.court) : null;
+  setDiagram(action, spacing, { autoView = true, branchIndices = null } = {}) {
+    this.diagram = action && spacing ? buildPlaybookDiagram(action, spacing, this.court, branchIndices) : null;
     if (autoView && this.diagram) {
       this.halfCourt = !this.diagram.preferFullCourt;
     }
