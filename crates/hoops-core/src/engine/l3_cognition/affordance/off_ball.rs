@@ -1234,14 +1234,26 @@ impl SimulationEngine {
                         libm::hypot(prev_xy[0] - handler_xy[0], prev_xy[1] - handler_xy[1]);
                     let prev_to_def =
                         libm::hypot(prev_xy[0] - h_def_xy[0], prev_xy[1] - h_def_xy[1]);
+                    let scr_half_w = snap.physical.screen_half_width_m();
+                    let still_obstructs = screen_detour_m(
+                        h_def_xy,
+                        handler_xy,
+                        prev_xy,
+                        scr_half_w * 2.0 + 0.20,
+                    ) > 0.0
+                        || prev_to_def <= scr_half_w * 3.1;
                     let in_bounds = prev_xy[0].is_finite()
                         && prev_xy[1].is_finite()
                         && prev_xy[0] >= nav_bounds.min_x
                         && prev_xy[0] <= nav_bounds.max_x
                         && prev_xy[1] >= nav_bounds.min_y
                         && prev_xy[1] <= nav_bounds.max_y;
-                    // 掩护锚点必须同时贴近持球人（1.05..=2.45m）且贴近其对位防守人（<= 1.50m），防守人移动后立即重新对准髋侧，杜绝空气挡拆
-                    if in_bounds && (1.05..=2.45).contains(&prev_to_h) && prev_to_def <= 1.50 {
+                    // 仅当旧锚点仍物理阻挡追防人且处于不重叠持球人躯干的合法掩护半径内时才保持锁定
+                    if in_bounds
+                        && prev_to_h >= scr_half_w * 2.2
+                        && prev_to_h <= 2.45
+                        && still_obstructs
+                    {
                         Some((prev_xy[0], prev_xy[1]))
                     } else {
                         None

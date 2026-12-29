@@ -11,6 +11,7 @@ mod defense;
 mod off_ball;
 mod on_ball;
 mod shared;
+pub(in crate::engine::l3_cognition) use shared::screen_detour_m;
 pub(super) use shared::scan_pass_lane;
 pub(in crate::engine) use shared::{evaluate_offensive_read_rules, OffensiveReadContext};
 #[cfg(test)]

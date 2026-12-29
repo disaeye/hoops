@@ -46,6 +46,8 @@ pub enum PublicCue {
     OffBallScreen = 5,
     /// 防守方队友语音呼喊换防（全向声学传播，不限于视野锥）
     SwitchCall = 6,
+    /// 掩护人上提为持球人设挡拆的公开语音/肢体信号（全向声学传播）
+    BallScreen = 7,
 }
 
 impl PublicCue {
@@ -58,6 +60,7 @@ impl PublicCue {
             4 => Self::SlipOrRoll,
             5 => Self::OffBallScreen,
             6 => Self::SwitchCall,
+            7 => Self::BallScreen,
             _ => Self::None,
         }
     }
@@ -65,7 +68,7 @@ impl PublicCue {
     /// 是否为场上全向语音呼叫信号（队友在听觉半径内即使背对也能听到）
     #[inline]
     pub const fn is_vocal_call(self) -> bool {
-        matches!(self, Self::CallScreen | Self::SwitchCall)
+        matches!(self, Self::CallScreen | Self::SwitchCall | Self::BallScreen)
     }
 }
 
@@ -1138,7 +1141,8 @@ mod tests {
         assert_eq!(PublicCue::from_u8(4), PublicCue::SlipOrRoll);
         assert_eq!(PublicCue::from_u8(5), PublicCue::OffBallScreen);
         assert_eq!(PublicCue::from_u8(6), PublicCue::SwitchCall);
-        assert_eq!(PublicCue::from_u8(7), PublicCue::None);
+        assert_eq!(PublicCue::from_u8(7), PublicCue::BallScreen);
+        assert_eq!(PublicCue::from_u8(8), PublicCue::None);
         assert_eq!(PublicCue::from_u8(0xFF), PublicCue::None);
     }
 

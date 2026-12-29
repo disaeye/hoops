@@ -62,8 +62,11 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
     let a_decel = max_decel_mps2.max(2.5);
     let rebound_box_compact = is_rebound_scramble
         || matches!(intent_kind, IntentKind::CrashBoard | IntentKind::BoxOut);
+    // 第一性原理：持球人拥有球权空间主权（无球队友通过 is_non_screen_offball_to_handler 与 Force 2 主动让道），
+    // 运动层局部避让仅作用于无球空间分离，绝不用人工势场推搡持球人
     if slot >= 10
         || !belief.actors[slot].active
+        || is_ball_handler
         || avoidance_exempt
         || holding_screen
         || intent_kind == IntentKind::Shoot
@@ -120,14 +123,11 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         // 掩护人自身仅豁免其掩护受益对象（target_slot），对其他无球队友仍保持正常空间避让
         let is_screen_beneficiary =
             intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
-        // 持球人在 Hold/CallScreen/Shoot/Pass 状态下拥有锚点主权，绝不被上提掩护或路过队友的排斥力顶着往后场退；
-        // 无球队友已通过 is_non_screen_offball_to_handler 主动让出持球人空间
-        if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8 && (is_ball_handler || intent_kind == IntentKind::Cut))
-            || (is_ball_handler
-                && matches!(
-                    intent_kind,
-                    IntentKind::Hold | IntentKind::CallScreen | IntentKind::Shoot | IntentKind::Pass
-                ))
+        if team_idx == off_idx
+            && intent_kind == IntentKind::Cut
+            && (tb.action_cue == PlayerActionState::SetScreen as u8
+                || (tb.signal_cue == PublicCue::OffBallScreen as u8
+                    && tb.signal_target_slot == slot as u8))
         {
             continue;
         }
@@ -367,12 +367,11 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             }
             let is_screen_beneficiary =
                 intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
-            if (team_idx == off_idx && tb.action_cue == PlayerActionState::SetScreen as u8 && (is_ball_handler || intent_kind == IntentKind::Cut))
-                || (is_ball_handler
-                    && matches!(
-                        intent_kind,
-                        IntentKind::Hold | IntentKind::CallScreen | IntentKind::Shoot | IntentKind::Pass
-                    ))
+            if team_idx == off_idx
+                && intent_kind == IntentKind::Cut
+                && (tb.action_cue == PlayerActionState::SetScreen as u8
+                    || (tb.signal_cue == PublicCue::OffBallScreen as u8
+                        && tb.signal_target_slot == slot as u8))
             {
                 continue;
             }
@@ -1094,8 +1093,16 @@ impl SimulationEngine {
                         }
                         IntentKind::SetScreen => {
                             let sp_ref = &self.state.players[usize::from(roster)];
+                            let sp_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
                             let cur_spd = libm::hypot(sp_ref.vx_m_s, sp_ref.vy_m_s);
-                            // 严格基于真实掩护锚点（h.intent.target_xy）与追防人实际距离判断是否落位，杜绝距目标 >1.2m 或距防守人 >1.85m 摆“空气挡拆”
+                            let a_decel = crate::world_physics::ground_accel_mps2(
+                                sp_snap.attributes[AttrIdx::Acceleration],
+                                sp_snap.physical.weight_kg,
+                            )
+                            .max(2.5);
+                            // 物理第一性原理：由球员真实减速度推导牛顿制动距离 d_brake，由 L1 掩护肩宽推导接触包络
+                            let d_brake = (cur_spd * cur_spd) / (2.0 * a_decel) + cur_spd * 0.1;
+                            let scr_half_w = sp_snap.physical.screen_half_width_m();
                             let raw_scr_dist = libm::hypot(
                                 h.intent.target_xy[0] - my_xy[0],
                                 h.intent.target_xy[1] - my_xy[1],
@@ -1110,6 +1117,7 @@ impl SimulationEngine {
                             let opp_team = 1 - team_idx;
                             let mut chase_xy = ball_xy;
                             let mut best_d = f64::INFINITY;
+                            let mut chase_half_w = 0.28_f64;
                             for d_pos in 0..5 {
                                 let ds = &h.belief.actors[opp_team * 5 + d_pos];
                                 if !ds.active {
@@ -1122,14 +1130,34 @@ impl SimulationEngine {
                                 if d < best_d {
                                     best_d = d;
                                     chase_xy = ds.pos_xy;
+                                    let dr = self.state.team_states[opp_team].active_lineup_slots[d_pos];
+                                    if dr != ROSTER_IDX_NONE {
+                                        chase_half_w = self.teams[opp_team].players
+                                            [usize::from(dr) % 15]
+                                            .physical
+                                            .shoulder_half_width_m();
+                                    }
                                 }
                             }
+                            let contact_span = scr_half_w + chase_half_w;
                             let scr_to_chase_def =
                                 libm::hypot(chase_xy[0] - my_xy[0], chase_xy[1] - my_xy[1]);
-                            let def_in_screen_reach = best_d < 6.0 && scr_to_chase_def <= 1.85;
-                            let in_plant_zone = def_in_screen_reach
-                                && (raw_scr_dist <= 0.72
-                                    || (h.motor.holding_screen && raw_scr_dist <= 1.05));
+                            let blocks_pursuit =
+                                super::affordance::screen_detour_m(
+                                    chase_xy,
+                                    tgt_xy,
+                                    my_xy,
+                                    contact_span + 0.25,
+                                ) > 0.0;
+                            // 掩护成立的物理条件：要么身体已切入追防线段产生真实绕行增量，要么已紧贴追防人 2 倍接触包络内
+                            let def_in_screen_reach = best_d.is_finite()
+                                && (blocks_pursuit || scr_to_chase_def <= contact_span * 2.15);
+                            let plant_r = if h.motor.holding_screen {
+                                scr_half_w * 2.2
+                            } else {
+                                scr_half_w * 1.5
+                            };
+                            let in_plant_zone = def_in_screen_reach && raw_scr_dist <= plant_r;
                             if in_plant_zone {
                                 // 物理约束：先急停减速至 L2 合法静立阈值（<= SCREEN_PLANTED_MAX_SPEED_M_S）再架设掩护姿态，避免移动掩护犯规
                                 let planted_stance = cur_spd
@@ -1144,8 +1172,8 @@ impl SimulationEngine {
                                     planted_stance,
                                     chase_xy,
                                 )
-                            } else if raw_scr_dist <= 1.95 {
-                                // 接近掩护点前主动降速可控进位，模拟真实内线急停站稳
+                            } else if raw_scr_dist <= d_brake + plant_r {
+                                // 进入牛顿制动距离包络后降速可控进位，保证抵达锚点时速度自然衰减至静立阈值
                                 (
                                     SpeedMode::Jog,
                                     Some(PlayerActionState::Jog),

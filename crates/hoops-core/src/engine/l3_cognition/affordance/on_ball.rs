@@ -221,7 +221,7 @@ impl SimulationEngine {
             .footwork
             .dribble_status
             == crate::enums::DribbleStatus::Gathered;
-        // 检查附近是否有队友正在设掩护或正上提接近设掩护（仅通过公开姿态与速度可见，双人联合承诺）
+        // 严格基于公开身体语言/语音信号识别掩护协同（零身高/速度硬编码猜测）
         let mut nearby_screener_xy: Option<[f64; 2]> = None;
         let mut approaching_screener = false;
         for t_pos in 0..5 {
@@ -236,23 +236,10 @@ impl SimulationEngine {
                 approaching_screener = true;
                 break;
             }
-            if !my_in_backcourt && (0.9..=5.4).contains(&td) {
-                let approach_v = ((my_xy[0] - ts.pos_xy[0]) * ts.vel_xy[0]
-                    + (my_xy[1] - ts.pos_xy[1]) * ts.vel_xy[1])
-                    / td;
-                // 既识别高速上提（approach_v > 0.65），也识别已抵达近身制动准备落位的掩护大个（td <= 3.0 && approach_v > -0.35），
-                // 防止中锋减速急停瞬间 approaching_screener 突然翻 false 导致持球人倒退躲开掩护
-                if approach_v > 0.65 || (td <= 3.0 && approach_v > -0.35) {
-                    let tr = self.state.team_states[off_idx].active_lineup_slots[t_pos];
-                    if tr != ROSTER_IDX_NONE {
-                        let t_snap = &self.teams[off_idx].players[usize::from(tr) % 15];
-                        if t_snap.physical.height_cm >= 198.0
-                            || f32::from(t_snap.attributes[AttrIdx::Strength]) >= 70.0
-                        {
-                            approaching_screener = true;
-                        }
-                    }
-                }
+            if ts.signal_cue == crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8
+                && ts.signal_target_slot == slot as u8
+            {
+                approaching_screener = true;
             }
         }
 
@@ -1877,41 +1864,8 @@ impl SimulationEngine {
             }
             let (hx, hy) = ctx.nav_bounds.clamp(init_x, init_y);
             [hx, hy]
-        } else if !ctx.is_gathered
-            && !ctx.approaching_screener
-            && self.state.players[usize::from(ctx.roster)].action_state != PlayerActionState::Catch
-        {
-            // 仍有运球权的前场控球试探：仅在距篮筐过远（> init_r）时向前推进，绝不在前场阵地里主动向后场倒退
-            let init_x = ctx.rim_xy.0 - ctx.attack_dir * init_r;
-            let fwd_delta = (init_x - ctx.my_xy[0]) * ctx.attack_dir;
-            let mut probe_x = if fwd_delta > 0.0 {
-                ctx.my_xy[0] + ctx.attack_dir * fwd_delta.min(0.75)
-            } else {
-                ctx.my_xy[0]
-            };
-            let lat_dir = if ctx.my_xy[1] > 1.0e-6 { -1.0 } else if ctx.my_xy[1] < -1.0e-6 { 1.0 } else { -ctx.attack_dir };
-            let mut probe_y = ctx.my_xy[1] + lat_dir * 0.55;
-            // 篮球空间基本原则：活球试探运球绝不主动向非掩护队友怀里压缩间距（避免自带防守人破坏空间）
-            let belief = &harness.belief;
-            for t_pos in 0..5 {
-                let t_slot = ctx.off_idx * 5 + t_pos;
-                if t_slot == ctx.slot || !belief.actors[t_slot].active {
-                    continue;
-                }
-                let ts = &belief.actors[t_slot];
-                if ts.action_cue == PlayerActionState::SetScreen as u8 {
-                    continue;
-                }
-                let d_t = libm::hypot(probe_x - ts.pos_xy[0], probe_y - ts.pos_xy[1]);
-                if d_t < 2.4 && d_t > 0.05 {
-                    let push = (2.4 - d_t) * 0.75;
-                    probe_x += ((probe_x - ts.pos_xy[0]) / d_t) * push;
-                    probe_y += ((probe_y - ts.pos_xy[1]) / d_t) * push;
-                }
-            }
-            let (hx, hy) = ctx.nav_bounds.clamp(probe_x, probe_y);
-            [hx, hy]
         } else {
+            // 前场 Hold 即纯粹的持球观察/三威胁站位，绝不自行发明伪位移或向后场倒退
             let (hx, hy) = ctx.nav_bounds.clamp(ctx.my_xy[0], ctx.my_xy[1]);
             [hx, hy]
         };

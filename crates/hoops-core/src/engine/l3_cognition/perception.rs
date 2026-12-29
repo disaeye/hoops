@@ -256,8 +256,10 @@ pub(super) fn public_cue_for_actor(engine: &SimulationEngine, actor_slot: usize)
     if h.intent.kind == IntentKind::SetScreen
         && h.intent.target_slot < 10
         && usize::from(h.intent.target_slot) / 5 == team_idx
-        && engine.state.ball.owner_slot != Some(h.intent.target_slot)
     {
+        if engine.state.ball.owner_slot == Some(h.intent.target_slot) {
+            return (PublicCue::BallScreen as u8, h.intent.target_slot);
+        }
         let d_to_scr_tgt =
             libm::hypot(p.x_m - h.intent.target_xy[0], p.y_m - h.intent.target_xy[1]);
         if h.motor.holding_screen
