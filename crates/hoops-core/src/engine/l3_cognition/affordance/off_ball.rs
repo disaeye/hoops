@@ -872,11 +872,11 @@ impl SimulationEngine {
         let is_offball_screen =
             was_screening && has_handler && harness.intent.target_slot != handler_slot as u8;
         let held_long_enough = if is_offball_screen {
-            is_holding_screen && harness.intent.elapsed_ticks >= 12
+            is_holding_screen && harness.intent.elapsed_ticks >= 22
         } else {
             is_holding_screen
-                && (self.state.screen_ready_ticks[off_idx] >= 5
-                    || harness.intent.elapsed_ticks >= 14)
+                && (self.state.screen_ready_ticks[off_idx] >= 6
+                    || harness.intent.elapsed_ticks >= 30)
         };
         let screen_contacted = self.state.play_screen_contact_ds[off_idx] >= 5
             || (is_holding_screen
@@ -1328,16 +1328,32 @@ impl SimulationEngine {
                 } else {
                     0.0_f32
                 };
-                let travel_risk = (dist_to_handler as f32 * 0.022)
+                let travel_risk = (dist_to_handler as f32 * 0.015)
                     + (clock_urgency - 0.45).max(0.0) * 0.35
                     + scr_traffic_risk;
+                let step_bs_align = if let (Some(tc), Some((h_role, scr_role, _, _, _, _))) = (
+                    self.tactical_context(off_idx, self.active_offensive_situation(off_idx)),
+                    self.active_step_ball_screen(off_idx),
+                ) {
+                    let my_t_role = tc.role_bindings[slot % 5];
+                    let h_t_role = tc.role_bindings[handler_slot % 5];
+                    if my_t_role == scr_role && h_t_role == h_role {
+                        0.22_f32
+                    } else if my_t_role == scr_role {
+                        0.14_f32
+                    } else {
+                        0.0_f32
+                    }
+                } else {
+                    0.0_f32
+                };
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
                     target_xy: [screen_x, screen_y],
                     expected_value: base_v + screen_gain,
                     spacing_value: 0.0,
-                    coach_alignment: 0.0,
+                    coach_alignment: step_bs_align,
                     risk_cost: 0.04 + travel_risk,
                     commit_ticks: 10,
                     abort_mask: abort_flags::POSSESSION_CHANGED
@@ -1484,11 +1500,25 @@ impl SimulationEngine {
                     } else {
                         raw_scr_xy
                     };
-                    let split_align = if self.active_action_has_post_seal(off_idx) {
+                    let mut split_align = if self.active_action_has_post_seal(off_idx) {
                         0.12_f32
                     } else {
                         0.0_f32
                     };
+                    if let (Some(tc), Some((scr_role, ben_role, _))) = (
+                        self.tactical_context(off_idx, self.active_offensive_situation(off_idx)),
+                        self.active_step_offball_screen(off_idx),
+                    ) {
+                        if tc.role_bindings[slot % 5] == scr_role {
+                            split_align = split_align.max(
+                                if tc.role_bindings[usize::from(sh_slot) % 5] == ben_role {
+                                    0.22_f32
+                                } else {
+                                    0.12_f32
+                                },
+                            );
+                        }
+                    }
                     let obs_path_clr = teammate_path_clearance_excluding_m(
                         belief,
                         off_idx,

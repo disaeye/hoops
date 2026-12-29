@@ -776,16 +776,15 @@ impl SimulationEngine {
                 0.0
             } else if sc_after_ds >= 25
                 && ray_uses_screen
-                && ray_hung_defs >= 1
-                && near_blockers == 0
+                && (ray_hung_defs >= 1 || near_blockers == 0)
             {
-                // Bellman 一致性：沿掩护墙成功挂住追防人并创造分离空间，兑现 CallScreen 预期的 4v3 局部优势（即使内线沉退护筐，近端已打穿即可下坡攻击沉退空间）
-                sit_reset_end * (1.10 + 0.24 * openness_end * (0.45 + 0.55 * rim_progress))
+                // Bellman 一致性：沿掩护墙成功挂住追防人或借掩护获得下坡通道，兑现 CallScreen 预期的 4v3 局部优势
+                sit_reset_end * (1.16 + 0.24 * openness_end * (0.45 + 0.55 * rim_progress))
             } else if sc_after_ds >= 25 && rim_progress > 0.20 && near_blockers == 0 {
-                // 突破近端无正面对位阻挡（如刚过掩护墙面对沉退防守或一步过人）：延续下坡冲筐/攻击中距离空间期权高于原地停球
-                sit_reset_end * (0.94 + 0.22 * openness_end * rim_progress)
+                // 突破近端无正面对位阻挡（一步过人、攻击扑防或借掩护下坡）：压缩防线创造突分/冲筐优势
+                sit_reset_end * (1.04 + 0.24 * openness_end * rim_progress)
             } else if sc_after_ds >= 25 && rim_progress > 0.20 {
-                sit_reset_end * (0.68 + 0.32 * openness_end * rim_progress)
+                sit_reset_end * (0.74 + 0.32 * openness_end * rim_progress)
             } else {
                 0.0
             };
@@ -811,13 +810,18 @@ impl SimulationEngine {
             && ctx.corridor.close_def_count.saturating_sub(hung_defs_for_drive) >= 2;
         let blitz_trap_pen = if true_blitz_trap { 0.22_f32 } else { 0.0_f32 };
         let drive_commit = if screen_active_for_drive { 7 } else { 4 };
+        let drive_screen_align = if screen_active_for_drive && ctx.nearby_screener_xy.is_some() {
+            0.14_f32
+        } else {
+            0.0_f32
+        };
         out.push(Affordance {
             kind: IntentKind::Drive,
             target_slot: ctx.corridor.nearest_def_slot,
             target_xy: best_xy,
             expected_value: drive_net_ev,
             spacing_value: 0.0,
-            coach_alignment: 0.0,
+            coach_alignment: drive_screen_align,
             risk_cost: blitz_trap_pen,
             commit_ticks: drive_commit,
             // 突破途中防守人让出通道（DEFENDER_OPENED_LANE）是利好而非中止理由，不应因此打断正在进行的突破
@@ -1264,9 +1268,17 @@ impl SimulationEngine {
                 + 0.50 * f32::from(t_snap.attributes[AttrIdx::PassVision]))
                 / 99.0;
             let v_create = if !t_in_backcourt {
-                let space_mult = 0.58 + 0.40 * space_fac;
+                // 纯横向重置传球（无直接投篮/突破/二传优势）在半场非受困态存在传接耗时与防守落位折损，
+                // 避免无意义外线倒球（hot-potato）压过呼唤掩护、持球试探与突破
+                let bailout_or_clear =
+                    ctx.my_in_backcourt || ctx.is_gathered || ctx.corridor.close_def_count >= 2;
+                let space_mult = if bailout_or_clear {
+                    0.56 + 0.36 * space_fac
+                } else {
+                    0.46 + 0.34 * space_fac
+                };
                 let creator_mult = 0.90 + 0.12 * create_skill;
-                let base_reset = sit_reset * (space_mult * creator_mult).min(1.0);
+                let base_reset = sit_reset * (space_mult * creator_mult).min(0.96);
                 // 若当前在后场，推进过半场可消除 8 秒违例风险（连续函数，无跳变阈值）
                 let clear_bc_ev = if ctx.my_in_backcourt {
                     ctx.bc_urgency * 0.35 * space_fac
@@ -1447,15 +1459,54 @@ impl SimulationEngine {
 
             let best_after_catch = cj.v_shoot.max(cj.v_drive).max(v_swing).max(cj.v_create);
             let pass_net_ev = (cj.p_complete * best_after_catch - cj.staleness_pen).max(0.0);
+            let direct_advantage = cj.v_shoot.max(cj.v_drive).max(v_swing);
+            let since_last_pass = self
+                .state
+                .sim_tick
+                .saturating_sub(self.state.ball.last_pass_completed_tick);
+            let is_recent_passer = self
+                .state
+                .ball
+                .last_passer_roster_idx
+                .is_some_and(|r| usize::from(r) % 15 == cj.roster_idx)
+                && since_last_pass <= 28;
+            let bailout_needed =
+                ctx.my_in_backcourt || ctx.is_gathered || ctx.corridor.close_def_count >= 2;
+            // 物理反乒乓倒球：刚接球 2.8s 内若无真实空位投篮/切入优势，禁止原地回传形成 A->B->A 死循环
+            let ping_pong_risk = if is_recent_passer && !bailout_needed && direct_advantage < 1.04 {
+                let decay = (1.0 - (since_last_pass as f32 / 28.0)).clamp(0.25, 1.0);
+                0.24 * decay
+            } else {
+                0.0_f32
+            };
+            // 掩护协同承诺：队友已上提接近或已落位架设掩护时，非真实空位/顺下优势的横向重置传球不应打断挡拆
+            let screen_abort_risk = if !bailout_needed
+                && (ctx.approaching_screener || ctx.nearby_screener_xy.is_some())
+                && direct_advantage < 1.04
+            {
+                0.22_f32
+            } else {
+                0.0_f32
+            };
+
             let mut tactical_pass_align = 0.0_f32;
             if let (Some(tc), Some(step), Some(my_role)) = (tactical_ctx, active_step, my_bound_role) {
                 let t_role = tc.role_bindings[usize::from(cj.slot) % 5];
                 let d_to_recv = libm::hypot(cj.lead_xy[0] - ctx.my_xy[0], cj.lead_xy[1] - ctx.my_xy[1]);
+                let t_dist_rim_now =
+                    libm::hypot(ctx.rim_xy.0 - cj.lead_xy[0], ctx.rim_xy.1 - cj.lead_xy[1]);
+                let has_offball_sep = cj.target_def_at_catch >= 1.35
+                    || cj.v_shoot >= 0.92
+                    || cj.v_drive >= 0.92;
                 for prim in step.primitives.iter().flatten() {
                     match *prim {
                         crate::tactical_ir::CompiledCoopPrimitive::PostSeal { actor_role, .. } => {
-                            if t_role == actor_role && !cj.t_in_backcourt {
-                                tactical_pass_align = tactical_pass_align.max(0.26);
+                            if t_role == actor_role
+                                && !cj.t_in_backcourt
+                                && t_dist_rim_now <= 5.4
+                                && !is_recent_passer
+                            {
+                                tactical_pass_align = tactical_pass_align.max(0.18);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::Dho {
@@ -1467,21 +1518,28 @@ impl SimulationEngine {
                                 && t_role == receiver_role
                                 && d_to_recv <= 3.8
                                 && !fake_keep
+                                && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.32);
+                                tactical_pass_align = tactical_pass_align.max(0.24);
                             } else if my_role != handler_role
+                                && my_role != receiver_role
                                 && t_role == handler_role
                                 && !cj.t_in_backcourt
+                                && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.18);
+                                tactical_pass_align = tactical_pass_align.max(0.14);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::OffBallScreen {
                             beneficiary_role,
                             ..
                         } => {
-                            if t_role == beneficiary_role && !cj.t_in_backcourt {
-                                tactical_pass_align = tactical_pass_align.max(0.22);
+                            if t_role == beneficiary_role
+                                && !cj.t_in_backcourt
+                                && has_offball_sep
+                                && !is_recent_passer
+                            {
+                                tactical_pass_align = tactical_pass_align.max(0.16);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::BallScreen {
@@ -1492,8 +1550,10 @@ impl SimulationEngine {
                             if my_role != handler_role
                                 && t_role == handler_role
                                 && !cj.t_in_backcourt
+                                && !is_recent_passer
+                                && !ctx.approaching_screener
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.22);
+                                tactical_pass_align = tactical_pass_align.max(0.14);
                             } else if my_role == handler_role
                                 && t_role == screener_role
                                 && used_screen_recently
@@ -1502,8 +1562,12 @@ impl SimulationEngine {
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::GhostSlip { actor_role, .. } => {
-                            if t_role == actor_role && !cj.t_in_backcourt {
-                                tactical_pass_align = tactical_pass_align.max(0.22);
+                            if t_role == actor_role
+                                && !cj.t_in_backcourt
+                                && has_offball_sep
+                                && !is_recent_passer
+                            {
+                                tactical_pass_align = tactical_pass_align.max(0.16);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::InboundClear { .. } => {}
@@ -1519,15 +1583,15 @@ impl SimulationEngine {
                 expected_value: pass_net_ev,
                 spacing_value: 0.0,
                 coach_alignment: tactical_pass_align,
-                risk_cost: 0.0,
+                risk_cost: ping_pong_risk + screen_abort_risk,
                 commit_ticks: 2,
                 abort_mask: abort_flags::ALL_LIVE_EVENTS,
             };
-            let score = cand.expected_value;
-            if best_passes[0].is_none_or(|b| score > b.expected_value) {
+            let score = cand.expected_value + cand.coach_alignment - cand.risk_cost;
+            if best_passes[0].is_none_or(|b| score > (b.expected_value + b.coach_alignment - b.risk_cost)) {
                 best_passes[1] = best_passes[0];
                 best_passes[0] = Some(cand);
-            } else if best_passes[1].is_none_or(|b| score > b.expected_value) {
+            } else if best_passes[1].is_none_or(|b| score > (b.expected_value + b.coach_alignment - b.risk_cost)) {
                 best_passes[1] = Some(cand);
             }
         }
@@ -1615,12 +1679,13 @@ impl SimulationEngine {
         let concept_stalled_ok = !is_non_pnr_concept
             || (ctx.no_adv_against_wall > 0.62 && owner_hold_s > 4.2)
             || ctx.sc_ds < 110;
+        let has_step_ball_screen = self.active_step_ball_screen(ctx.off_idx).is_some();
         if ctx.is_gathered
             || !above_break
-            || !concept_stalled_ok
-            || !(4.8..=10.5).contains(&ctx.dist_rim)
-            || ctx.corridor.nearest_def_d >= 2.85
-            || ctx.three_attr < 0.44
+            || (!concept_stalled_ok && !ctx.approaching_screener && !has_step_ball_screen)
+            || !(4.5..=11.5).contains(&ctx.dist_rim)
+            || (ctx.corridor.nearest_def_d >= 2.85 && !ctx.approaching_screener)
+            || (ctx.three_attr < 0.44 && !ctx.approaching_screener)
             || ctx.sc_ds < 38
             || ctx.nearby_screener_xy.is_some()
             || (harness.intent.kind == IntentKind::Drive && harness.intent.elapsed_ticks < 6)
@@ -1650,7 +1715,7 @@ impl SimulationEngine {
             ) {
                 continue;
             }
-            if td < 7.5 && (t_h >= 200.0 || t_str >= 0.72) {
+            if td < 9.5 && (t_h >= 198.0 || t_str >= 0.70) {
                 let role_scr_bonus = match t_role {
                     crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
                     | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig
@@ -1674,22 +1739,22 @@ impl SimulationEngine {
             let screen_wait_s = intent_wait_s.max((owner_hold_s - 4.5).max(0.0));
             // 物理等待成本：掩护人迟迟未落位时，期望收益随消耗时间自然衰减
             let screen_wait_cost = ((screen_wait_s - 1.0).max(0.0) * 0.32).min(1.00);
-            let sc_after_ds = ctx.sc_ds.saturating_sub(20);
+            let sc_after_ds = ctx.sc_ds.saturating_sub(12);
             let base_v = situation_reset_value(
                 sc_after_ds,
                 ctx.adv.situation,
                 self.coach_intents[ctx.off_idx].pace_bias,
                 if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
             );
-            // 挡拆分离收益：仅在防线已落位且无现成优势（非扑防错位、无明显协防空位缺口、非对手连续绕掩护下沉放投）时，呼唤掩护创造优势
+            // 挡拆分离收益：防线落位无现成优势时呼唤掩护；若掩护人已上提接近，稳住持球点等待掩护落位
             let screen_value_scale = (1.0 - ctx.closeout_blowby).clamp(0.0, 1.0)
                 * (1.0 - 0.70 * ctx.adv.help_rotation_gap).clamp(0.0, 1.0)
                 * (1.0 - harness.memory.opp_pnr_under_ema).clamp(0.0, 1.0);
-            let raw_gain = ((s_score.clamp(0.0, 0.8) * 0.08
-                + ctx.no_adv_against_wall * 0.10
-                + if ctx.approaching_screener { 0.05 } else { 0.0 })
+            let raw_gain = ((s_score.clamp(0.0, 0.8) * 0.10
+                + ctx.no_adv_against_wall * 0.12
+                + if ctx.approaching_screener { 0.16 } else { 0.0 })
                 * screen_value_scale)
-                .min(0.14);
+                .min(0.26);
             // 期望守恒：仅主控在挡拆体系下拥有完整掩护发起增益；非主控/非挡拆体系仅作次级保底，不压过交给主控或高位轴心的战术起手传球
             let role_scale = if is_primary_initiator {
                 1.0_f32
@@ -1739,7 +1804,7 @@ impl SimulationEngine {
                     ca
                 },
                 risk_cost: ctx.bc_urgency * 0.90,
-                commit_ticks: 4,
+                commit_ticks: if ctx.approaching_screener { 6 } else { 4 },
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::SCREEN_CONTACT,
