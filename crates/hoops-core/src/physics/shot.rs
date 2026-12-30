@@ -15,6 +15,10 @@ const RIM_TANGENTIAL_FRICTION: f64 = 0.28;
 const RIM_TANGENTIAL_KEEP: f64 = 1.0 - RIM_TANGENTIAL_FRICTION;
 const RIM_MISS_CLEARANCE_M: f64 = 0.55;
 const RIM_TUBE_RADIUS_M: f64 = 0.0095;
+/// Major (centerline) radius of the steel rim torus: inner radius (18 in / 2 = 0.2286 m) + tube radius.
+const RIM_TORUS_CENTER_RADIUS_M: f64 = RIM_RADIUS_M + RIM_TUBE_RADIUS_M;
+/// Exact radial clearance for a ball center to pass through the inner rim opening without iron contact.
+const RIM_INNER_CLEARANCE_M: f64 = RIM_RADIUS_M - BALL_RADIUS_M;
 const TICK_S: f64 = 0.1;
 
 #[derive(Debug, Clone, Copy)]
@@ -138,7 +142,7 @@ impl ShotBasket {
                 };
                 let edge = match outcome {
                     IntendedOutcomeClass::RimOut => {
-                        RIM_RADIUS_M - BALL_RADIUS_M - RIM_TUBE_RADIUS_M + 0.026
+                        RIM_INNER_CLEARANCE_M + 0.026
                     }
                     IntendedOutcomeClass::Airball => 0.43,
                     _ => 0.0,
@@ -163,8 +167,12 @@ impl ShotBasket {
                 }
             }
             ShotForm::Floater => {
-                // High teardrop arc clearly distinct from flat layups and standard jumpers
-                let floater_flight_s = (0.86 + 0.062 * d).clamp(0.90, 1.24);
+                // High teardrop arc (~55.4 deg entry angle, tan = 1.45), strictly steeper than jumpers/layups.
+                let floater_flight_s = Self::ballistic_flight_time_for_entry_angle(
+                    d.max(1.2),
+                    self.rim_z - from[2],
+                    1.45,
+                );
                 return self.launch_velocity_with_miss_u(
                     from,
                     outcome,
@@ -175,25 +183,20 @@ impl ShotBasket {
 
             _ => {}
         }
-        // Continuous distance-responsive ballistic hang time (smooth ramps across rim->layup->jumper, uncapped for deep 3PT/heaves)
-        let flight_s = if d <= 1.22 {
-            (0.30 + 0.02 * d).clamp(0.30, 0.33)
-        } else if d < 1.48 {
-            let t = (d - 1.22) / 0.26;
-            let a = 0.30 + 0.02 * 1.22;
-            let b = 0.52 + 0.04 * 1.48;
-            a + (b - a) * t
-        } else if d <= 2.25 {
-            0.52 + 0.04 * d
-        } else if d < 2.55 {
-            let t = (d - 2.25) / 0.30;
-            let a = 0.52 + 0.04 * 2.25;
-            let b = 0.68 + 0.082 * 2.55;
-            a + (b - a) * t
-        } else {
-            (0.68 + 0.082 * d).clamp(0.75, 1.95)
-        };
+        // Closed-form gravity ballistics: T = sqrt(2 * (d * tan(theta) + (rim_z - z0)) / g).
+        // Guarantees a physically realizable ~45 deg entry angle (> geometric min 32.05 deg) at all
+        // distances from rim layups to full-court heaves with zero piecewise cliffs or artificial caps.
+        let flight_s =
+            Self::ballistic_flight_time_for_entry_angle(d, self.rim_z - from[2], 1.0);
         self.launch_velocity_with_miss_u(from, outcome, flight_s, rim_miss_u)
+    }
+
+    /// Exact flight time for a gravity parabola arriving at the rim with descent angle `atan(tan_entry)`.
+    /// From `0.5 * g * T^2 - dz = d * tan_entry`, solved analytically with zero distance clamps.
+    #[inline]
+    fn ballistic_flight_time_for_entry_angle(d: f64, dz_to_rim: f64, tan_entry: f64) -> f64 {
+        let drop_equiv = (d * tan_entry + dz_to_rim).max(0.08);
+        libm::sqrt(2.0 * drop_equiv / GRAVITY_M_S2)
     }
 
     fn bank_launch_velocity(self, from: [f64; 3], goal: [f64; 3], time: f64) -> [f64; 3] {
@@ -233,7 +236,7 @@ impl ShotBasket {
             } else {
                 self.attack_dir
             };
-            (-(RIM_RADIUS_M + 0.045), side * 0.14)
+            (-(RIM_TORUS_CENTER_RADIUS_M + 0.045), side * 0.14)
         } else {
             (0.0, 0.0)
         };
@@ -294,7 +297,7 @@ impl ShotBasket {
         let mut target = [self.rim_xy.0, self.rim_xy.1, self.rim_z];
         match outcome {
             IntendedOutcomeClass::RimIn => {
-                let edge = RIM_RADIUS_M - BALL_RADIUS_M - RIM_TUBE_RADIUS_M - 0.01;
+                let edge = RIM_INNER_CLEARANCE_M - 0.01;
                 target[0] -= radial.0 * edge;
                 target[1] -= radial.1 * edge;
             }
@@ -305,28 +308,37 @@ impl ShotBasket {
                 // still strike the crown/outer slope of the rim tube rather than deflecting inside.
                 let u = rim_miss_u.clamp(0.0, 0.999_999);
                 if u < 0.32 {
-                    // Front-rim miss: close-to-mid-range arcs (<= 4.3 m) aim at the crown/outer
-                    // front lip (r > RIM_RADIUS_M) so steep or low-apex finishes never bank in;
-                    // perimeter jumpers graze the shooter-side lip above the rim plane.
-                    let edge = if distance <= 4.3 {
-                        RIM_RADIUS_M + 0.015
-                    } else {
-                        RIM_RADIUS_M - BALL_RADIUS_M - RIM_TUBE_RADIUS_M + 0.022
-                    };
+                    // Front-rim miss: aim at the front-rim iron crown/outer lip uniformly across
+                    // all distances (no hardcoded 4.3 m split) so 45-deg arcs strike the outer/top
+                    // slope and never drop softly in off the inner rim.
+                    let edge = RIM_TORUS_CENTER_RADIUS_M + 0.015;
                     target[0] += radial.0 * edge;
                     target[1] += radial.1 * edge;
                 } else if u < 0.64 {
-                    // Back-rim miss: aim on the outer-top back iron (r > RIM_RADIUS_M) so steep
-                    // and shallow arcs both contact with outward/upward normal and never drop in.
-                    let back_edge = RIM_RADIUS_M + 0.018;
-                    target[0] -= radial.0 * back_edge;
-                    target[1] -= radial.1 * back_edge;
+                    // Back-rim miss: aim at the 3D top-outer back-iron crown (z = rim_z + 0.120 m,
+                    // r = RIM_TORUS_CENTER_RADIUS_M + 0.020 m) offset +-45 deg around -radial,
+                    // choosing the branch farther from the backboard dead-center so glass rebounds
+                    // deflect out of the cylinder (exact 180-deg Home/Away symmetric).
+                    let back_r = RIM_TORUS_CENTER_RADIUS_M + 0.020;
+                    let sign = if u < 0.48 { 1.0 } else { -1.0 };
+                    let c = core::f64::consts::FRAC_1_SQRT_2;
+                    let mut ox = (-radial.0 * c + sign * tangent.0 * c) * back_r;
+                    let mut oy = (-radial.1 * c + sign * tangent.1 * c) * back_r;
+                    let ox2 = (-radial.0 * c - sign * tangent.0 * c) * back_r;
+                    let oy2 = (-radial.1 * c - sign * tangent.1 * c) * back_r;
+                    if ox * self.attack_dir > ox2 * self.attack_dir + 1.0e-6 {
+                        ox = ox2;
+                        oy = oy2;
+                    }
+                    target[0] += ox;
+                    target[1] += oy;
+                    target[2] = self.rim_z + 0.120;
                 } else {
                     // Left/Right side-rim miss: strike the top-outer lateral iron (r > RIM_RADIUS_M).
                     // On baseline angles where one lateral lip sits directly in front of the
                     // backboard, mirror to the court-facing lateral lip so the ball deflects off
                     // the iron instead of banking off the glass back into the cylinder.
-                    let side_edge = RIM_RADIUS_M + 0.032;
+                    let side_edge = RIM_TORUS_CENTER_RADIUS_M + 0.032;
                     let sign = if u < 0.82 { 1.0 } else { -1.0 };
                     let mut ox = sign * tangent.0 * side_edge + radial.0 * 0.035;
                     let mut oy = sign * tangent.1 * side_edge + radial.1 * 0.035;
@@ -345,7 +357,7 @@ impl ShotBasket {
                     } else {
                         self.attack_dir
                     };
-                    (-(RIM_RADIUS_M + 0.045), side * 0.14)
+                    (-(RIM_TORUS_CENTER_RADIUS_M + 0.045), side * 0.14)
                 } else {
                     (0.0, 0.0)
                 };
@@ -391,10 +403,10 @@ impl ShotBasket {
         let dy = pos[1] - self.rim_xy.1;
         let radial = libm::hypot(dx, dy);
         if radial <= 1.0e-9 {
-            return ([0.0; 3], RIM_RADIUS_M);
+            return ([0.0; 3], RIM_TORUS_CENTER_RADIUS_M);
         }
         let dz = pos[2] - self.rim_z;
-        let dr = radial - RIM_RADIUS_M;
+        let dr = radial - RIM_TORUS_CENTER_RADIUS_M;
         let distance = libm::hypot(dr, dz);
         if distance <= 1.0e-9 {
             return ([0.0, 0.0, 1.0], 0.0);
@@ -541,7 +553,7 @@ impl ShotBasket {
             let x = pos[0] + vel[0] * time;
             let y = pos[1] + vel[1] * time;
             if libm::hypot(x - self.rim_xy.0, y - self.rim_xy.1)
-                <= RIM_RADIUS_M - BALL_RADIUS_M - RIM_TUBE_RADIUS_M
+                <= RIM_INNER_CLEARANCE_M
             {
                 duration = time;
                 terminal = ShotTerminal::Made;
@@ -945,7 +957,7 @@ mod tests {
                 let to_shooter = (from[0] - basket.rim_xy.0, from[1] - basket.rim_xy.1);
                 let shooter_side = offset.0 * to_shooter.0 + offset.1 * to_shooter.1;
                 assert!(
-                    radial >= RIM_RADIUS_M - contact_radius - 0.02 && radial <= RIM_RADIUS_M + 0.03,
+                    radial >= RIM_TORUS_CENTER_RADIUS_M - contact_radius - 0.02 && radial <= RIM_TORUS_CENTER_RADIUS_M + 0.03,
                     "{name}: a rim-out must graze the rim ring (radial {radial})"
                 );
                 assert!(
@@ -1041,12 +1053,32 @@ mod tests {
                         "{name}: a short shot must produce a compact carom ({catchable_distance})"
                     );
                 }
-                // 底角三分的反弹会横穿到球场另一侧——这是“无控出界”里越边线样本的物理来源。
+                // 底角三分：前框短打铁（miss_u=0）弹回射手一侧，后框长打铁（miss_u=0.45）横穿到弱侧另一边。
                 if name == "corner_three" {
                     assert!(
-                        pos[1] * dir < 0.0,
-                        "{name}: the corner carom crosses to the far side (y={})",
+                        pos[1] * dir > 0.0,
+                        "{name}: front-rim miss caroms back toward shooter side (y={})",
                         pos[1]
+                    );
+                    let mut back_pos = from;
+                    let mut back_vel = basket.launch_field_goal_with_miss_u(
+                        from,
+                        IntendedOutcomeClass::RimOut,
+                        ShotForm::Jumper,
+                        0.45,
+                    );
+                    let mut back_rim = false;
+                    for _ in 0..80 {
+                        let step = basket.advance(&mut back_pos, &mut back_vel, back_rim);
+                        back_rim |= step.rim_touched;
+                        if step.terminal != ShotTerminal::InFlight {
+                            break;
+                        }
+                    }
+                    assert!(
+                        back_pos[1] * dir < 0.0,
+                        "{name}: back-rim long miss crosses to the far side (y={})",
+                        back_pos[1]
                     );
                 }
             }
@@ -1300,6 +1332,111 @@ mod tests {
                     board,
                     "BankMiss did not touch board! dir={dir} d={d} ang={ang} form={form:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn rim_torus_exact_clearance_layup_entry_angle_and_heave_ballistics() {
+        let geom_min_entry_deg = libm::asin(BALL_RADIUS_M / RIM_RADIUS_M).to_degrees();
+        for dir in [1.0, -1.0] {
+            let basket = ShotBasket {
+                rim_xy: (12.7 * dir, 0.0),
+                rim_z: 3.048,
+                attack_dir: dir,
+            };
+            // 1. Exact 18-inch inner opening: r = RIM_RADIUS_M - BALL_RADIUS_M - 0.002 (0.1053 m)
+            //    must drop cleanly through without touching iron (previously shrunk to 0.0978 m!).
+            let mut pos_in = [basket.rim_xy.0 + dir * (RIM_INNER_CLEARANCE_M - 0.002), 0.0, basket.rim_z + 0.35];
+            let mut vel_in = [0.0, 0.0, -2.5];
+            let mut rim_in = false;
+            let mut term_in = ShotTerminal::InFlight;
+            for _ in 0..10 {
+                let step = basket.advance(&mut pos_in, &mut vel_in, rim_in);
+                rim_in |= step.rim_touched;
+                term_in = step.terminal;
+                if term_in != ShotTerminal::InFlight {
+                    break;
+                }
+            }
+            assert_eq!(term_in, ShotTerminal::Made, "0.1053 m offset must clear 18-inch rim");
+            assert!(!rim_in, "0.1053 m offset must not touch iron");
+
+            // Outside inner clearance: r = RIM_INNER_CLEARANCE_M + 0.006 (0.1133 m) must touch iron.
+            let mut pos_out = [basket.rim_xy.0 + dir * (RIM_INNER_CLEARANCE_M + 0.006), 0.0, basket.rim_z + 0.35];
+            let mut vel_out = [0.0, 0.0, -2.5];
+            let mut rim_out = false;
+            for _ in 0..10 {
+                let step = basket.advance(&mut pos_out, &mut vel_out, rim_out);
+                rim_out |= step.rim_touched;
+                if step.terminal != ShotTerminal::InFlight {
+                    break;
+                }
+            }
+            assert!(rim_out, "0.1133 m offset must contact the rim torus");
+
+            // 2. Short-range layups (0.8-1.2 m) and full-court heaves (24 m) must have realistic
+            //    entry angle >= 40 deg (> 32.05 deg geometric minimum) and uncapped heave flight time.
+            for (d, z0, form) in [
+                (0.8_f64, 2.72_f64, ShotForm::Layup),
+                (1.0, 2.75, ShotForm::Layup),
+                (1.2, 2.72, ShotForm::Layup),
+                (7.24, 2.55, ShotForm::Jumper),
+                (24.0, 2.45, ShotForm::Jumper),
+            ] {
+                let from = [basket.rim_xy.0 - dir * d, 0.0, z0];
+                let vel = basket.launch_field_goal(from, IntendedOutcomeClass::Swish, form);
+                let v_h = libm::hypot(vel[0], vel[1]);
+                let flight_s = d / v_h;
+                let vz_in = vel[2] - GRAVITY_M_S2 * flight_s;
+                let entry_deg = libm::atan2(-vz_in, v_h).to_degrees();
+                assert!(
+                    entry_deg >= 40.0 && entry_deg > geom_min_entry_deg + 8.0,
+                    "d={d} form={form:?}: entry angle {entry_deg:.1} deg too flat (min {geom_min_entry_deg:.1} deg)"
+                );
+                if d >= 20.0 {
+                    assert!(
+                        flight_s > 2.1,
+                        "24m heave must not be clamped at 1.95s (got {flight_s:.3}s)"
+                    );
+                }
+            }
+
+            // 3. Full-grid Swish and RimIn integrity check (0.8 m to 14.0 m, all court angles).
+            for &d in &[0.8_f64, 1.2, 2.0, 4.5, 7.24, 14.0] {
+                for &ang in &[0.0_f64, 0.45, -0.45, 0.95, -0.95, 1.35, -1.35] {
+                    let from = [
+                        basket.rim_xy.0 - dir * d * libm::cos(ang),
+                        basket.rim_xy.1 + dir * d * libm::sin(ang),
+                        if d <= 2.3 { 2.72 } else { 2.60 },
+                    ];
+                    let form = if d <= 2.3 { ShotForm::Layup } else { ShotForm::Jumper };
+                    for outcome in [IntendedOutcomeClass::Swish, IntendedOutcomeClass::RimIn] {
+                        let mut pos = from;
+                        let mut vel = basket.launch_field_goal(from, outcome, form);
+                        let mut rim = false;
+                        let mut term = ShotTerminal::InFlight;
+                        for _ in 0..80 {
+                            let step = basket.advance(&mut pos, &mut vel, rim);
+                            rim |= step.rim_touched;
+                            term = step.terminal;
+                            if term != ShotTerminal::InFlight {
+                                break;
+                            }
+                        }
+                        assert_eq!(
+                            term,
+                            ShotTerminal::Made,
+                            "{outcome:?} missed! dir={dir} d={d} ang={ang} rim={rim} pos={pos:?}"
+                        );
+                        if outcome == IntendedOutcomeClass::Swish {
+                            assert!(
+                                !rim,
+                                "Swish clipped the iron! dir={dir} d={d} ang={ang}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

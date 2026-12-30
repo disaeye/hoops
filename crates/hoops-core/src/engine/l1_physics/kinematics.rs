@@ -695,10 +695,18 @@ impl SimulationEngine {
                     } else if tgt_hand != p.dribble_hand && p.dribble_switch_ticks == 0 {
                         p.dribble_hand = tgt_hand;
                         p.dribble_switch_ticks = 2;
-                        // 换手瞬间受控球属性约束的速度惯性保持（高控球几乎无损，低控球略降速）
+                        // 换手瞬间受控球属性与变向侧向分量共同约束的速度惯性保持（直线换手几乎无损，大角度变向代价更高）
                         let handle_norm =
                             (f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0).clamp(0.0, 1.0);
-                        let keep = 0.90 + 0.08 * handle_norm;
+                        let lat_frac = if cur_spd > 1.0e-6 {
+                            let fx = libm::cos(p.facing_rad);
+                            let fy = libm::sin(p.facing_rad);
+                            (libm::fabs(-p.vx_m_s * fy + p.vy_m_s * fx) / cur_spd).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let base_loss = 0.10 - 0.08 * handle_norm;
+                        let keep = 1.0 - base_loss * (0.25 + 0.75 * lat_frac);
                         p.vx_m_s *= keep;
                         p.vy_m_s *= keep;
                     }
@@ -734,7 +742,7 @@ impl SimulationEngine {
                     libm::atan2(ball_xy.1 - p.y_m, ball_xy.0 - p.x_m)
                 };
                 if !airborne && !use_skc_ground_prep {
-                    let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap);
+                    let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap, p.contact_recovery_ticks);
                     Self::turn_facing_toward(p, facing_target, turn_rate);
                 }
 
