@@ -5,7 +5,7 @@ use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
 use crate::rotation::{
     apply_deadtime_stamina_recovery, canonical_actor_id, is_mandatory_out,
     is_player_eligible_for_sub_in, player_fatigue, retain_or_restore_nba_short_handed_player,
-    update_stamina_live_tick,
+    update_stamina_live_tick, StaminaTickKinematics,
 };
 use crate::rules::{
     apply_l2m_inbound_advance, apply_q4_timeout_caps, charge_team_timeout_with_mandatory_slots,
@@ -1693,13 +1693,21 @@ impl SimulationEngine {
                     player.court_time_live_ds += 1;
                 }
                 player.rhythm_score *= 0.999;
+                let roster_idx = offset + rank;
+                let contact_impulse_ns = player.on_court_slot.map_or(0.0, |slot| {
+                    self.transient_tick_contact_impulse_ns[usize::from(slot)]
+                });
                 let speed = libm::hypot(player.vx_m_s, player.vy_m_s);
                 update_stamina_live_tick(
                     player,
                     snap,
                     on_court,
-                    speed,
-                    contact >= 2,
+                    StaminaTickKinematics {
+                        prev_vel_xyz: self.transient_tick_start_vel[roster_idx],
+                        has_prev_vel: self.transient_tick_start_vel_valid,
+                        contact_impulse_ns,
+                        high_contact_load: contact >= 2,
+                    },
                     &self.tunables,
                 );
                 match player.injury_state {

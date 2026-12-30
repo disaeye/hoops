@@ -23,6 +23,7 @@ pub struct DuelPlayerKinematics {
     pub vz_m_s: f64,
     pub max_speed_m_s: f64,
     pub max_accel_m_s2: f64,
+    pub max_decel_m_s2: f64,
     pub turn_rate_rad_s: f64,
     pub lateral_cap: f64,
     pub backward_cap: f64,
@@ -60,6 +61,10 @@ impl DuelPlayerKinematics {
             snap.attributes[AttrIdx::Acceleration],
             snap.physical.weight_kg,
         );
+        let max_decel_m_s2 = crate::world_physics::ground_decel_mps2(
+            snap.attributes[AttrIdx::Acceleration],
+            snap.physical.weight_kg,
+        );
         let lat_cap =
             (crate::world_physics::lateral_cap_ratio(agi_attr) * (lp[0] / base_lp[0])).clamp(0.45, 0.95);
         let back_cap =
@@ -85,6 +90,7 @@ impl DuelPlayerKinematics {
             vz_m_s: p.vz_m_s,
             max_speed_m_s,
             max_accel_m_s2,
+            max_decel_m_s2,
             turn_rate_rad_s: turn_rate_rad_s.max(1.5),
             lateral_cap: lat_cap,
             backward_cap: back_cap,
@@ -220,7 +226,7 @@ fn kinematic_arrival_time_s(
 
     let v_eff = (p.max_speed_m_s * cap_scale).max(1.5);
     let a_eff = (p.max_accel_m_s2 * acc_scale).max(2.0);
-    let a_brake = (p.max_accel_m_s2 * 0.78 * rec_scale).max(2.5);
+    let a_brake = (p.max_decel_m_s2 * rec_scale).max(2.5);
 
     // Turn lag when body is turned sharply away from the target travel axis.
     let face_angle = libm::acos(cos_face);
@@ -389,7 +395,7 @@ pub fn evaluate_shot_window_at_release(
     let jump_reach = if airborne {
         def.z_m + (def.vz_m_s * t_rel - 0.5 * GRAVITY_M_S2 * t_rel * t_rel).max(0.0)
     } else if face_cos > 0.2 && def.contact_recovery_ticks == 0 {
-        let max_jump = 0.38 + 0.42 * def.vertical_attr;
+        let max_jump = crate::world_physics::no_step_vert_m((def.vertical_attr * 99.0).round().clamp(0.0, 99.0) as u8);
         // Achievable vertical rise within `t_rel`.
         let react_t = (t_rel - 0.08).max(0.0);
         (max_jump * (react_t / 0.28).clamp(0.0, 1.0)).min(max_jump)

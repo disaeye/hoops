@@ -12,7 +12,7 @@ pub const HANDOFF: u8 = PassKind::Handoff as u8;
 /// 击地传球触地时刻占总飞行时间的比例（搭配水平摩擦保留 0.86 后，触地点落在约 60% 水平距离处）。
 pub const BOUNCE_TIME_FRACTION: f64 = 0.56;
 /// 击地传球触地后的水平速度保留系数（地板摩擦减速约 14%）。
-pub const BOUNCE_HORIZ_RETENTION: f64 = 0.86;
+pub const BOUNCE_HORIZ_RETENTION: f64 = crate::world_physics::BALL_GROUND_TANGENTIAL_KEEP;
 
 /// 高吊传球在真实重力下的飞行拍数（0.1s/拍）：由越过防守头顶的目标弧顶反解自由落体时间。
 pub fn lob_flight_ticks(start: [f64; 3], target: [f64; 3]) -> u16 {

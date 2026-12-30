@@ -214,6 +214,12 @@ pub struct SimulationEngine {
     /// Pre-impulse closing speed of the latest cross-team contact per slot (m/s);
     /// transient per tick, never hashed or serialized.
     transient_contact_closing_m_s: [f64; 10],
+    /// Start-of-tick player velocities `(vx, vy, vz)` captured at `ReadyForPreTick` for
+    /// checkpoint-safe intra-tick mechanical work (`|dv/dt|` and jump takeoff `mgh`) in Stage 7.
+    transient_tick_start_vel: [[f64; 3]; 30],
+    transient_tick_start_vel_valid: bool,
+    /// Symmetric internal contact impulse magnitude (N·s) accumulated per court slot during this tick.
+    transient_tick_contact_impulse_ns: [f64; 10],
     /// Bitmask of roster indices that started the current tick airborne (z > 0 or vz > 0).
     /// Prevents premature ground braking/steering on the landing tick before horizontal CCD completes.
     transient_airborne_tick_mask: u32,
@@ -1223,6 +1229,15 @@ impl SimulationEngine {
                 self.transient_epv_centi = [0; 10];
                 self.transient_debug_flags = [0; 10];
                 self.transient_def_rule_idx = 0xFFFF;
+                self.transient_tick_contact_impulse_ns = [0.0; 10];
+                for (dst, p) in self
+                    .transient_tick_start_vel
+                    .iter_mut()
+                    .zip(self.state.players.iter())
+                {
+                    *dst = [p.vx_m_s, p.vy_m_s, p.vz_m_s];
+                }
+                self.transient_tick_start_vel_valid = true;
                 self.screen_observations = [None; 5];
                 self.screen_used_this_tick = false;
             }

@@ -1,39 +1,117 @@
 use crate::{config_ir::*, enums::*, state::*, tunables::*};
 
-/// Dual-layer stamina step update on live-clock ticks (`game_clock_running` advancing) (§4.2).
+/// Intra-tick kinematic and contact inputs for biomechanical stamina accounting (0-alloc).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StaminaTickKinematics {
+    pub prev_vel_xyz: [f64; 3],
+    pub has_prev_vel: bool,
+    pub contact_impulse_ns: f64,
+    pub high_contact_load: bool,
+}
+
+/// Dual-layer biomechanical stamina update on live-clock ticks (`game_clock_running` advancing) (§4.2).
+///
+/// Continuous critical-power (W'-balance) formulation:
+/// 1. Locomotion intensity `u_move` accounts for lateral defensive-slide (`~1.42x`) and backpedal (`~1.22x`)
+///    metabolic cost plus isometric defensive stance load, so max `DefSlide` drains acute burst energy instead of recovering.
+/// 2. Horizontal acceleration & eccentric braking work (`|dv/dt| / g`) and vertical jump takeoff work (`mgh`)
+///    are scaled by body mass `(weight_kg / 98.0)^0.20`.
+/// 3. Strictly C0-continuous across critical power `u_cp = burst_drain_speed_trigger_u` (zero cliff jump),
+///    with symmetric Newton's 3rd Law contact impulse drain.
 pub fn update_stamina_live_tick(
     player: &mut PlayerRuntimeState,
     snap: &CompiledPlayerSnapshot,
     is_on_court: bool,
-    speed_m_s: f64,
-    high_contact_load: bool,
+    kin: StaminaTickKinematics,
     tunables: &EngineTunables,
 ) {
+    const DT_S: f64 = 0.1;
     let max_spd = crate::world_physics::offball_speed_mps_with_bounds(
         snap.attributes[AttrIdx::TopSpeed],
         tunables.physics.max_offball_speed_min_max_m_s,
     );
     let stamina_rating = f64::from(snap.attributes[AttrIdx::StaminaRating]);
-    let stamina_factor = tunables.stamina.stamina_factor_base
-        - tunables.stamina.stamina_factor_slope * (stamina_rating / 99.0);
+    let stamina_factor = (tunables.stamina.stamina_factor_base
+        - tunables.stamina.stamina_factor_slope * (stamina_rating / 99.0))
+        .max(0.35);
 
     if is_on_court {
-        let u = (speed_m_s / max_spd.max(1.0)).clamp(0.0, 1.2);
-        let c_load = if high_contact_load { 1.0 } else { 0.0 };
-        if u > tunables.stamina.burst_drain_speed_trigger_u || high_contact_load {
-            let drain = (tunables.stamina.burst_drain_speed_coeff
-                * (u - tunables.stamina.burst_drain_speed_offset_u).max(0.0)
-                + tunables.stamina.burst_drain_contact_coeff * c_load)
-                * stamina_factor;
-            player.burst_energy = (player.burst_energy - drain).clamp(0.0, 100.0);
+        let speed_m_s = libm::hypot(player.vx_m_s, player.vy_m_s);
+        let u_raw = (speed_m_s / max_spd.max(1.0)).clamp(0.0, 1.2);
+        let dir_mult = if speed_m_s > 0.05 {
+            let cos_f = ((player.vx_m_s * libm::cos(player.facing_rad)
+                + player.vy_m_s * libm::sin(player.facing_rad))
+                / speed_m_s)
+                .clamp(-1.0, 1.0);
+            let sin2_f = (1.0 - cos_f * cos_f).max(0.0);
+            let back_f = (-cos_f).max(0.0);
+            1.0 + 0.42 * sin2_f + 0.22 * back_f
         } else {
-            let rec = tunables.stamina.burst_recovery_rate
-                * (1.0 - u.min(1.0))
-                * (player.cumulative_stamina / 100.0);
-            player.burst_energy = (player.burst_energy + rec)
-                .min(player.cumulative_stamina)
-                .clamp(0.0, 100.0);
+            1.0
+        };
+        let stance_iso = match player.action_state {
+            PlayerActionState::DefSlide | PlayerActionState::BoxOut => 0.08,
+            _ => 0.0,
+        };
+        let u_move = u_raw * dir_mult + stance_iso;
+
+        // Mechanical acceleration / eccentric braking power |dv/dt| / g (zero when airborne or no prev vel)
+        let u_accel = if kin.has_prev_vel && player.z_m <= 0.02 && player.vz_m_s <= 0.05 {
+            let dvx = player.vx_m_s - kin.prev_vel_xyz[0];
+            let dvy = player.vy_m_s - kin.prev_vel_xyz[1];
+            let a_g = (libm::hypot(dvx, dvy) / (DT_S * crate::world_physics::GRAVITY_M_S2))
+                .clamp(0.0, 1.2);
+            let is_braking = dvx * kin.prev_vel_xyz[0] + dvy * kin.prev_vel_xyz[1] < 0.0;
+            0.30 * a_g * if is_braking { 0.65 } else { 1.0 }
+        } else {
+            0.0
+        };
+
+        let mass_kg = snap.physical.weight_kg.clamp(65.0, 150.0);
+        let mass_scale = libm::pow((mass_kg / 98.0).clamp(0.70, 1.45), 0.20);
+        let u_eff = ((u_move + u_accel) * mass_scale).clamp(0.0, 1.8);
+
+        let u_cp = tunables.stamina.burst_drain_speed_trigger_u.clamp(0.15, 1.0);
+        // Continuous W'-balance across u_cp (zero discontinuity at u_eff == u_cp)
+        let mut delta_burst = if u_eff > u_cp {
+            -tunables.stamina.burst_drain_speed_coeff * (u_eff - u_cp) * stamina_factor
+        } else {
+            tunables.stamina.burst_recovery_rate
+                * ((u_cp - u_eff) / u_cp)
+                * (player.cumulative_stamina / 100.0)
+                / stamina_factor
+        };
+
+        // Vertical jump takeoff concentric work (mgh); explosive takeoff suppresses passive recovery
+        if kin.has_prev_vel && kin.prev_vel_xyz[2] <= 0.05 && player.vz_m_s > 0.50 {
+            let jump_h =
+                (player.vz_m_s * player.vz_m_s) / (2.0 * crate::world_physics::GRAVITY_M_S2);
+            if delta_burst > 0.0 {
+                delta_burst = 0.0;
+            }
+            delta_burst -= 1.35 * (jump_h / 0.86) * mass_scale * stamina_factor;
         }
+
+        // Symmetric Newton's 3rd Law contact impulse load (single source of truth)
+        let impulse_load = (kin.contact_impulse_ns / (mass_kg * 2.5)).clamp(0.0, 2.0);
+        let c_load = if impulse_load > 0.0 {
+            impulse_load
+        } else if kin.high_contact_load {
+            1.0
+        } else {
+            0.0
+        };
+        if c_load > 0.0 {
+            // Suppress passive recovery while absorbing active physical contact
+            if delta_burst > 0.0 {
+                delta_burst = 0.0;
+            }
+            delta_burst -= tunables.stamina.burst_drain_contact_coeff * c_load * stamina_factor;
+        }
+
+        player.burst_energy = (player.burst_energy + delta_burst)
+            .min(player.cumulative_stamina)
+            .clamp(0.0, 100.0);
 
         let ratio = ((100.0 - player.burst_energy) / 100.0).clamp(0.0, 1.0);
         let cum_drain = (tunables.stamina.cum_stamina_base_drain_per_live_tick
@@ -1220,6 +1298,177 @@ mod m46_rotation_priority_tests {
         assert!(
             garb_subs.iter().any(|&(out_r, in_r, tier)| out_r < 5 && in_r >= 5 && tier == 3),
             "Garbage time must sub in bench players (rank >= 5) over rested starter 4, got {garb_subs:?}"
+        );
+    }
+
+    #[test]
+    fn biomechanical_stamina_is_continuous_taxes_def_slide_cuts_jumps_mass_and_symmetric_contact() {
+        let spec = crate::test_common::make_init_spec(42);
+        let tunables = EngineTunables::default();
+        let base_snap = spec.home_team.players[0].clone();
+        let make_snap = |weight_kg: f64, stamina: u8| {
+            let mut s = base_snap.clone();
+            s.physical.weight_kg = weight_kg;
+            s.attributes[AttrIdx::TopSpeed] = 65;
+            s.attributes[AttrIdx::StaminaRating] = stamina;
+            s
+        };
+        let snap = make_snap(98.0, 80);
+        let max_spd = crate::world_physics::offball_speed_mps_with_bounds(
+            snap.attributes[AttrIdx::TopSpeed],
+            tunables.physics.max_offball_speed_min_max_m_s,
+        );
+        let u_cp = tunables.stamina.burst_drain_speed_trigger_u;
+
+        // 1) C0 continuity across critical power u_cp (no 5.88%/s cliff)
+        let mut p_below = PlayerRuntimeState {
+            cumulative_stamina: 90.0,
+            burst_energy: 80.0,
+            vx_m_s: max_spd * (u_cp - 1e-4),
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let mut p_above = PlayerRuntimeState {
+            vx_m_s: max_spd * (u_cp + 1e-4),
+            ..p_below
+        };
+        update_stamina_live_tick(&mut p_below, &snap, true, StaminaTickKinematics::default(), &tunables);
+        update_stamina_live_tick(&mut p_above, &snap, true, StaminaTickKinematics::default(), &tunables);
+        assert!(
+            (p_below.burst_energy - p_above.burst_energy).abs() < 1e-3,
+            "W'-balance must be continuous across u_cp: below={} vs above={}",
+            p_below.burst_energy,
+            p_above.burst_energy
+        );
+
+        // 2) Max lateral DefSlide (u=0.62) drains burst_energy rather than recovering, and costs more than forward jog at same speed
+        let slide_spd = max_spd * 0.62;
+        let mut p_slide = PlayerRuntimeState {
+            cumulative_stamina: 95.0,
+            burst_energy: 85.0,
+            vx_m_s: 0.0,
+            vy_m_s: slide_spd,
+            facing_rad: 0.0, // facing perpendicular to velocity = pure lateral slide
+            action_state: PlayerActionState::DefSlide,
+            ..Default::default()
+        };
+        let mut p_jog = PlayerRuntimeState {
+            vx_m_s: slide_spd,
+            vy_m_s: 0.0,
+            facing_rad: 0.0, // forward jog at exact same speed
+            action_state: PlayerActionState::Jog,
+            ..p_slide
+        };
+        update_stamina_live_tick(&mut p_slide, &snap, true, StaminaTickKinematics::default(), &tunables);
+        update_stamina_live_tick(&mut p_jog, &snap, true, StaminaTickKinematics::default(), &tunables);
+        assert!(
+            p_slide.burst_energy < 85.0,
+            "max-effort lateral DefSlide must drain acute burst energy, got {}",
+            p_slide.burst_energy
+        );
+        assert!(
+            p_slide.burst_energy < p_jog.burst_energy,
+            "DefSlide must cost more energy than forward jog at identical speed: slide={} vs jog={}",
+            p_slide.burst_energy,
+            p_jog.burst_energy
+        );
+
+        // 3) Hard acceleration / cut work drains strictly more than steady cruising at same speed
+        let mut p_cut = PlayerRuntimeState {
+            cumulative_stamina: 95.0,
+            burst_energy: 85.0,
+            vx_m_s: 5.8,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let mut p_cruise = p_cut;
+        update_stamina_live_tick(
+            &mut p_cut,
+            &snap,
+            true,
+            StaminaTickKinematics {
+                prev_vel_xyz: [5.0, 0.0, 0.0],
+                has_prev_vel: true,
+                ..Default::default()
+            },
+            &tunables,
+        );
+        update_stamina_live_tick(
+            &mut p_cruise,
+            &snap,
+            true,
+            StaminaTickKinematics {
+                prev_vel_xyz: [5.8, 0.0, 0.0],
+                has_prev_vel: true,
+                ..Default::default()
+            },
+            &tunables,
+        );
+        assert!(
+            p_cut.burst_energy < p_cruise.burst_energy,
+            "accelerating/cutting must drain strictly more than steady cruising: cut={} vs cruise={}",
+            p_cut.burst_energy,
+            p_cruise.burst_energy
+        );
+
+        // 4) Vertical jump takeoff (mgh) drains acute burst energy even from standstill
+        let mut p_jump = PlayerRuntimeState {
+            cumulative_stamina: 95.0,
+            burst_energy: 95.0,
+            vz_m_s: 4.1,
+            ..Default::default()
+        };
+        let mut p_idle = PlayerRuntimeState {
+            vz_m_s: 0.0,
+            ..p_jump
+        };
+        update_stamina_live_tick(
+            &mut p_jump,
+            &snap,
+            true,
+            StaminaTickKinematics {
+                prev_vel_xyz: [0.0, 0.0, 0.0],
+                has_prev_vel: true,
+                ..Default::default()
+            },
+            &tunables,
+        );
+        update_stamina_live_tick(
+            &mut p_idle,
+            &snap,
+            true,
+            StaminaTickKinematics {
+                prev_vel_xyz: [0.0, 0.0, 0.0],
+                has_prev_vel: true,
+                ..Default::default()
+            },
+            &tunables,
+        );
+        assert!(
+            p_jump.burst_energy < p_idle.burst_energy - 0.8,
+            "max-vertical jump takeoff must drain real mgh energy: jump={} vs idle={}",
+            p_jump.burst_energy,
+            p_idle.burst_energy
+        );
+
+        // 5) Body mass scaling: heavier player pays more energy for identical sprint/jump
+        let snap_heavy = make_snap(118.0, 80);
+        let snap_light = make_snap(84.0, 80);
+        let mut p_heavy = PlayerRuntimeState {
+            cumulative_stamina: 95.0,
+            burst_energy: 95.0,
+            vx_m_s: 7.2,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let mut p_light = p_heavy;
+        update_stamina_live_tick(&mut p_heavy, &snap_heavy, true, StaminaTickKinematics::default(), &tunables);
+        update_stamina_live_tick(&mut p_light, &snap_light, true, StaminaTickKinematics::default(), &tunables);
+        assert!(
+            p_heavy.burst_energy < p_light.burst_energy,
+            "heavier frame must spend more energy at identical sprint speed: heavy={} vs light={}",
+            p_heavy.burst_energy,
+            p_light.burst_energy
         );
     }
 }

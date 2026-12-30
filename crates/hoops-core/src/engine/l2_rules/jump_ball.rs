@@ -264,7 +264,12 @@ impl SimulationEngine {
             p.oob_reentry_pending = false;
             let in_air = p.z_m > 0.02 || p.vz_m_s > 0.0;
             if !in_air {
-                let nav = physics::NavigationVelocity::for_player(p, nav_bounds, 8.0, &locomotion);
+                let jb_decel = crate::world_physics::ground_decel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                );
+                let nav =
+                    physics::NavigationVelocity::for_player(p, nav_bounds, jb_decel, &locomotion);
                 let speed = if jb.is_some_and(|j| !j.ball_tapped) {
                     4.5
                 } else {
@@ -276,6 +281,7 @@ impl SimulationEngine {
                     ty - p.y_m,
                     speed,
                     8.0,
+                    jb_decel,
                     &locomotion,
                     nav,
                 );

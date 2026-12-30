@@ -77,7 +77,6 @@ impl LocomotionProfile {
 pub(in crate::engine) struct NavigationVelocity {
     min: (f64, f64),
     max: (f64, f64),
-    bounds: Option<PlayableBounds>,
 }
 
 impl NavigationVelocity {
@@ -87,55 +86,32 @@ impl NavigationVelocity {
     pub(in crate::engine) const UNRESTRICTED: Self = Self {
         min: (f64::NEG_INFINITY, f64::NEG_INFINITY),
         max: (f64::INFINITY, f64::INFINITY),
-        bounds: None,
     };
-
-    /// Returns the shortest inward clearance (in meters) from `(x_m, y_m)` to the
-    /// navigation bounds, or `f64::INFINITY` when unrestricted.
-    #[inline]
-    pub(in crate::engine) fn boundary_clearance_m(&self, x_m: f64, y_m: f64) -> f64 {
-        let Some(b) = self.bounds else {
-            return f64::INFINITY;
-        };
-        (x_m - b.min_x)
-            .min(b.max_x - x_m)
-            .min(y_m - b.min_y)
-            .min(b.max_y - y_m)
-            .max(0.0)
-    }
 
     pub(in crate::engine) fn for_player(
         p: &PlayerRuntimeState,
         court: PlayableBounds,
-        max_acc: f64,
-        profile: &LocomotionProfile,
+        max_decel: f64,
+        _profile: &LocomotionProfile,
     ) -> Self {
         if p.z_m > 0.0 || p.vz_m_s > 0.0 {
             return Self::UNRESTRICTED;
         }
-        // One decision tick plus the braking distance v²/(2a). Allow for the
-        // weaker lateral plant and recovery without pretending it is a wall.
-        let a = max_acc;
-        let (sin, cos) = (libm::sin(p.facing_rad).abs(), libm::cos(p.facing_rad).abs());
-        let axis_acc = |forward: f64, lateral: f64| {
-            a * (forward + lateral * profile.lateral_acc.min(1.0)) / (forward + lateral)
+        // One decision tick plus eccentric hardwood braking distance v²/(2a_decel).
+        let a = max_decel.max(1.0e-6);
+        let max_speed = |room: f64| {
+            let one_tick = a * 0.1;
+            libm::sqrt(one_tick * one_tick + 2.0 * a * room.max(0.0)) - one_tick
         };
-        let max_speed = |room: f64, decel: f64| {
-            let one_tick = decel * 0.1;
-            libm::sqrt(one_tick * one_tick + 2.0 * decel * room.max(0.0)) - one_tick
-        };
-        let ax = axis_acc(cos, sin);
-        let ay = axis_acc(sin, cos);
         Self {
             min: (
-                -max_speed(p.x_m - court.min_x, ax),
-                -max_speed(p.y_m - court.min_y, ay),
+                -max_speed(p.x_m - court.min_x),
+                -max_speed(p.y_m - court.min_y),
             ),
             max: (
-                max_speed(court.max_x - p.x_m, ax),
-                max_speed(court.max_y - p.y_m, ay),
+                max_speed(court.max_x - p.x_m),
+                max_speed(court.max_y - p.y_m),
             ),
-            bounds: Some(court),
         }
     }
 
@@ -172,7 +148,12 @@ impl NavigationVelocity {
         )
     }
 
-    fn steer(self, current: (f64, f64), desired: (f64, f64), budget: f64) -> (f64, f64) {
+    fn apply_step(
+        self,
+        current: (f64, f64),
+        step: (f64, f64),
+        max_brake_dv: f64,
+    ) -> (f64, f64) {
         let clamp = |v: (f64, f64)| {
             (
                 v.0.clamp(self.min.0, self.max.0),
@@ -181,18 +162,20 @@ impl NavigationVelocity {
         };
         let (cx, cy) = current;
         let (safe_x, safe_y) = clamp(current);
-        let (tx, ty) = clamp(desired);
+        let target = clamp((cx + step.0, cy + step.1));
+        let step_mag = libm::hypot(step.0, step.1);
         if (cx, cy) == (safe_x, safe_y) {
-            return approach_velocity(current, (tx, ty), budget);
+            return approach_velocity(current, target, step_mag);
         }
-        // Spend the acceleration budget planting toward the court before
+        // Spend eccentric braking budget planting toward the court before
         // trying to accelerate along a new lane. Being airborne or physically
         // pushed can still carry a player out; nothing snaps them back.
+        let budget = step_mag.max(max_brake_dv);
         let braking = libm::hypot(safe_x - cx, safe_y - cy);
         if braking >= budget {
             return approach_velocity(current, (safe_x, safe_y), budget);
         }
-        approach_velocity((safe_x, safe_y), (tx, ty), budget - braking)
+        approach_velocity((safe_x, safe_y), target, budget - braking)
     }
 }
 
@@ -378,89 +361,156 @@ impl SimulationEngine {
         }
     }
 
-    /// 各向异性速度转向：期望速度相对身体朝向分解为前进 / 横移 / 后退分量，分别使用不同的速度与加速度上限；
-    /// 平衡恢复期间加速能力按 `recovery_scale` 下降；近目标按制动距离线性减速
+    /// 第一性原理木地板摩擦圆转向：
+    /// 1. 速度上限按移动方向与身体朝向的各向异性 `LocomotionProfile` 计算；
+    /// 2. 速度变化量 Δv 正交分解为「沿当前速度反方向的离心制动」与「横向/正向/反向推进」：
+    ///    - 离心制动使用真实木地板制动力 `max_decel_m_s2`（绝不误乘 `backward_acc` 或边线相关摩擦）；
+    ///    - 推进/变向分量按实际施力方向与身体朝向的各向异性 `max_accel_m_s2 * acc_scale` 约束；
+    ///    - 制动与同步横向转向共享鞋底-木地板摩擦圆，反向再加速仅在刹停至零速后用剩余时间预算执行。
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn steer_player_velocity(
         p: &mut PlayerRuntimeState,
         dx: f64,
         dy: f64,
         cap_spd: f64,
         max_accel_m_s2: f64,
+        max_decel_m_s2: f64,
         profile: &LocomotionProfile,
         navigation: NavigationVelocity,
     ) -> f64 {
-        Self::steer_player_velocity_inner(p, dx, dy, cap_spd, max_accel_m_s2, profile, navigation, false)
+        Self::steer_player_velocity_inner(
+            p,
+            dx,
+            dy,
+            cap_spd,
+            max_accel_m_s2,
+            max_decel_m_s2,
+            profile,
+            navigation,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn steer_player_velocity_inner(
         p: &mut PlayerRuntimeState,
         dx: f64,
         dy: f64,
         cap_spd: f64,
         max_accel_m_s2: f64,
+        max_decel_m_s2: f64,
         profile: &LocomotionProfile,
         navigation: NavigationVelocity,
         pass_through: bool,
     ) -> f64 {
+        const DT_S: f64 = 0.1;
         let dist = libm::hypot(dx, dy);
         if p.z_m > 0.0 || p.vz_m_s > 0.0 {
             return dist;
         }
-        let cur_spd = libm::hypot(p.vx_m_s, p.vy_m_s);
-        let (cap_spd, max_accel_m_s2) = if dist > 1.0e-6 {
-            let c = (dx / dist) * libm::cos(p.facing_rad) + (dy / dist) * libm::sin(p.facing_rad);
+        let face_x = libm::cos(p.facing_rad);
+        let face_y = libm::sin(p.facing_rad);
+        let prop_acc_along = |ux: f64, uy: f64| -> f64 {
+            let c = (ux * face_x + uy * face_y).clamp(-1.0, 1.0);
+            let w_fwd = c.max(0.0);
+            let w_back = (-c).max(0.0);
+            let w_lat = libm::sqrt((1.0 - c * c).max(0.0));
+            let w_sum = (w_fwd + w_lat + w_back).max(1.0e-9);
+            let acc_scale =
+                (w_fwd + w_lat * profile.lateral_acc + w_back * profile.backward_acc) / w_sum;
+            (max_accel_m_s2 * acc_scale).max(1.0e-6)
+        };
+
+        let a_brake = max_decel_m_s2.max(1.0e-6);
+        let (dir_x, dir_y, eff_cap_spd) = if dist > 1.0e-6 {
+            let ux = dx / dist;
+            let uy = dy / dist;
+            let c = (ux * face_x + uy * face_y).clamp(-1.0, 1.0);
             let w_fwd = c.max(0.0);
             let w_back = (-c).max(0.0);
             let w_lat = libm::sqrt((1.0 - c * c).max(0.0));
             let w_sum = (w_fwd + w_lat + w_back).max(1.0e-9);
             let cap_scale =
                 (w_fwd + w_lat * profile.lateral_cap + w_back * profile.backward_cap) / w_sum;
-            let acc_scale =
-                (w_fwd + w_lat * profile.lateral_acc + w_back * profile.backward_acc) / w_sum;
-            (cap_spd * cap_scale, max_accel_m_s2 * acc_scale)
+            (ux, uy, cap_spd * cap_scale)
         } else {
-            (cap_spd, max_accel_m_s2)
+            (0.0, 0.0, 0.0)
         };
-        // M28 第一性原理木地板运动学约束（遵循鞋底-木地板摩擦圆 μg 上限，无冰面滑行亦无超人瞬停）：
-        // 1) 精确离散到达速度包络：直接以有效加速度 a_max 计算单步无过冲到达速度，
-        //    移除人为 1.25m 伪制动区与旧速度方向 28% 混合（低速漂移根因）。
-        // 2) 低/中速受控姿态（<= 3.2 m/s，常规防守滑步与走位）享有 100% 木地板摩擦圆加速/制动能力，
-        //    干脆利落且受真实牛顿 Δv = a·Δt 约束；
-        //    仅在高速冲刺（> 3.2 m/s）时，随超速二次项 sprint_load 与转向需求 turn_demand 叠加前倾重心回正代价，
-        //    连同牛顿 v^2/(2a) 自然产生真实冲刺过冲。
-        let a_brake = max_accel_m_s2.max(1.0e-6);
+
         let dist_eff = (dist - 0.10).max(0.0);
         let desired_spd = if pass_through && dist > 1.0e-6 {
-            // Re-entry from out of bounds passes through the nearby court-line waypoint
-            // at full sprint speed instead of braking outside the boundary to stop 0.55m inside.
-            cap_spd
-        } else if dist_eff <= 0.0 {
+            eff_cap_spd
+        } else if dist_eff <= 0.0 || dist <= 1.0e-6 {
             0.0
         } else {
-            let one_tick = a_brake * 0.1;
-            let arrival_spd = libm::sqrt(one_tick * one_tick + 2.0 * a_brake * dist_eff) - one_tick;
-            cap_spd.min(arrival_spd)
+            let one_tick = a_brake * DT_S;
+            let arrival_spd =
+                libm::sqrt(one_tick * one_tick + 2.0 * a_brake * dist_eff) - one_tick;
+            eff_cap_spd.min(arrival_spd)
         };
-        let (dir_x, dir_y) = if dist > 1.0e-6 {
-            (dx / dist, dy / dist)
-        } else {
+        let (des_vx, des_vy) = (dir_x * desired_spd, dir_y * desired_spd);
+        let cur_vx = p.vx_m_s;
+        let cur_vy = p.vy_m_s;
+        let cur_spd = libm::hypot(cur_vx, cur_vy);
+        let req_x = des_vx - cur_vx;
+        let req_y = des_vy - cur_vy;
+        let req_mag = libm::hypot(req_x, req_y);
+        let max_brake_dv = a_brake * DT_S;
+
+        let step = if req_mag <= 1.0e-9 {
             (0.0, 0.0)
-        };
-        let (dvx, dvy) = (dir_x * desired_spd, dir_y * desired_spd);
-        let vel_align = if cur_spd > 1.0e-5 && desired_spd > 1.0e-5 {
-            (p.vx_m_s * dir_x + p.vy_m_s * dir_y) / cur_spd
+        } else if cur_spd <= 1.0e-5 {
+            // Pure propulsion from rest along actual requested acceleration vector.
+            let ux = req_x / req_mag;
+            let uy = req_y / req_mag;
+            let dv_cap = prop_acc_along(ux, uy) * DT_S;
+            let mag = req_mag.min(dv_cap);
+            (ux * mag, uy * mag)
         } else {
-            1.0
+            let vhx = cur_vx / cur_spd;
+            let vhy = cur_vy / cur_spd;
+            let v_along = des_vx * vhx + des_vy * vhy;
+            // 1) Pure eccentric braking along -v_hat stops at 0 (never accelerates backward).
+            let dv_brake_req = (cur_spd - v_along.max(0.0)).max(0.0);
+            // 2) Reverse propulsion along -v_hat can only begin after speed reaches 0.
+            let dv_rev_req = (-v_along).max(0.0);
+            // 3) Simultaneous lateral steering or forward propulsion component.
+            let other_x = req_x + vhx * (dv_brake_req + dv_rev_req);
+            let other_y = req_y + vhy * (dv_brake_req + dv_rev_req);
+            let other_mag = libm::hypot(other_x, other_y);
+
+            let u_brake = dv_brake_req / max_brake_dv;
+            let u_other = if other_mag > 1.0e-9 {
+                let cap_other = prop_acc_along(other_x / other_mag, other_y / other_mag) * DT_S;
+                other_mag / cap_other
+            } else {
+                0.0
+            };
+            let u_tot = libm::hypot(u_brake, u_other);
+            if u_tot >= 1.0 {
+                // Entire tick friction circle spent on braking + simultaneous steering.
+                let inv = 1.0 / u_tot;
+                (
+                    (-vhx * dv_brake_req + other_x) * inv,
+                    (-vhy * dv_brake_req + other_y) * inv,
+                )
+            } else {
+                // Finish braking & lateral/forward step, then spend remaining time on reverse propulsion.
+                let mut sx = -vhx * dv_brake_req + other_x;
+                let mut sy = -vhy * dv_brake_req + other_y;
+                if dv_rev_req > 1.0e-9 {
+                    let rem_frac = (1.0 - u_tot).max(0.0);
+                    let rev_cap = prop_acc_along(-vhx, -vhy) * DT_S * rem_frac;
+                    let dv_rev = dv_rev_req.min(rev_cap);
+                    sx -= vhx * dv_rev;
+                    sy -= vhy * dv_rev;
+                }
+                (sx, sy)
+            }
         };
-        let interior_w = (navigation.boundary_clearance_m(p.x_m, p.y_m) / 0.90).clamp(0.0, 1.0);
-        let redirect_spd_w = (desired_spd / 0.70).clamp(0.0, 1.0);
-        let turn_demand = ((1.0 - vel_align) * 0.5).clamp(0.0, 1.0);
-        let sprint_excess = ((cur_spd - 3.2).max(0.0) / 3.4).clamp(0.0, 1.0);
-        let sprint_load = sprint_excess * sprint_excess;
-        let redirect_pen = 1.0 - 0.38 * sprint_load * turn_demand * interior_w * redirect_spd_w;
-        let dv_lim = max_accel_m_s2 * redirect_pen * 0.1;
-        (p.vx_m_s, p.vy_m_s) = navigation.steer((p.vx_m_s, p.vy_m_s), (dvx, dvy), dv_lim);
+
+        (p.vx_m_s, p.vy_m_s) = navigation.apply_step((cur_vx, cur_vy), step, max_brake_dv);
         dist
     }
 
@@ -891,11 +941,17 @@ impl SimulationEngine {
                         } else {
                             0.0
                         };
-                        // Internal tangential Coulomb friction impulse.
+                        // Internal tangential Coulomb friction impulse (bounded by friction cone |jt| <= mu_t * jn).
                         let tang_keep = (0.56 + 0.34 * navigation
                             - 0.14 * setter_str * overlap_factor)
                             .clamp(0.38, 0.90);
-                        let jt = -m_eff * v_t_rel * (1.0 - tang_keep);
+                        let jt = if jn > 0.0 {
+                            let mu_t_cone = 0.40 + 0.35 * setter_str;
+                            let jt_max = mu_t_cone * jn;
+                            (-m_eff * v_t_rel * (1.0 - tang_keep)).clamp(-jt_max, jt_max)
+                        } else {
+                            0.0
+                        };
                         let jx_on_runner = n_sr_x * jn + tx * jt;
                         let jy_on_runner = n_sr_y * jn + ty * jt;
                         add_internal_pair_impulse(
@@ -908,7 +964,7 @@ impl SimulationEngine {
                         // Planted screener resists via shoe-floor ground reaction (if grounded).
                         if grounded[screen] {
                             mu_floor[screen] =
-                                mu_floor[screen].max((1.00 + 0.30 * setting).min(MAX_MU_FLOOR));
+                                mu_floor[screen].max((0.80 + 0.25 * setting).min(MAX_MU_FLOOR));
                             brace_ratio[screen] = brace_ratio[screen].max(0.95);
                             plant_brake[screen] = plant_brake[screen].max(0.55 + 0.25 * setting);
                         }
@@ -993,13 +1049,6 @@ impl SimulationEngine {
                                     .clamp(0.32, 0.90)
                             };
                             jn_on_def += m_eff * v_inward * wall_stop * overlap_factor;
-                            let burst_drain = if front_lgp {
-                                2.5 + 3.5 * eff_def_share
-                            } else {
-                                0.5 + 0.9 * eff_def_share
-                            };
-                            self.state.players[h_r].burst_energy =
-                                (self.state.players[h_r].burst_energy - burst_drain).max(0.0);
                         }
                         let bump = (0.36 + h_adv.max(0.0) * 0.62) * overlap_factor;
                         jn_on_def += m_eff * bump;
@@ -1034,7 +1083,7 @@ impl SimulationEngine {
                         // Ground-reaction support for grounded defender (bracing against handler impact).
                         if grounded[d_ia] {
                             let def_mu = if front_lgp {
-                                (1.00 + 0.25 * def_stance_brace).min(MAX_MU_FLOOR)
+                                (0.78 + 0.27 * def_stance_brace).min(MAX_MU_FLOOR)
                             } else {
                                 (0.50 + 0.45 * def_stance_brace).min(MAX_MU_FLOOR)
                             };
@@ -1048,8 +1097,6 @@ impl SimulationEngine {
                         if grounded[h_ia] && h_adv < -0.10 {
                             mu_floor[h_ia] = mu_floor[h_ia].max(0.55);
                             plant_brake[h_ia] = plant_brake[h_ia].max(0.22);
-                            self.state.players[h_r].burst_energy =
-                                (self.state.players[h_r].burst_energy - 0.9).max(0.0);
                         }
 
                         if front_lgp && h_adv <= 0.12 {
@@ -1235,7 +1282,7 @@ impl SimulationEngine {
                             let opp_mass = 1.0 / actors[opp_i].inv_mass.max(1.0e-9);
                             let box_mass = 1.0 / actors[box_i].inv_mass.max(1.0e-9);
                             let mu_box = if grounded[box_i] {
-                                (1.05 + 0.30 * box_str).min(MAX_MU_FLOOR)
+                                (0.88 + 0.17 * box_str).min(MAX_MU_FLOOR)
                             } else {
                                 0.0
                             };
@@ -1280,7 +1327,7 @@ impl SimulationEngine {
                             );
                             if grounded[box_i] {
                                 mu_floor[box_i] =
-                                    mu_floor[box_i].max((0.85 + 0.25 * box_str).min(MAX_MU_FLOOR));
+                                    mu_floor[box_i].max((0.72 + 0.28 * box_str).min(MAX_MU_FLOOR));
                                 brace_ratio[box_i] = brace_ratio[box_i].max(0.80);
                             }
                             tangential_friction_applied = true;
@@ -1337,7 +1384,7 @@ impl SimulationEngine {
                         .filter(|&ot| neither_is_owner && (((sa / 5) == ot) ^ ((sb / 5) == ot)))
                     {
                         let a_is_off = (sa / 5) == off_team;
-                        let (o_i, d_i, o_r, d_r, o_snap, d_snap, o_lev, d_lev, sign_o_to_d) =
+                        let (o_i, d_i, _o_r, d_r, o_snap, d_snap, o_lev, d_lev, sign_o_to_d) =
                             if a_is_off {
                                 (
                                     ia,
@@ -1382,9 +1429,6 @@ impl SimulationEngine {
                             };
                             jn_on_def = m_eff * v_cut_inward * chuck_wall * overlap_factor;
                             if def_braced && v_cut_inward > 1.2 {
-                                self.state.players[o_r].burst_energy =
-                                    (self.state.players[o_r].burst_energy - 0.35 * def_share)
-                                        .max(0.0);
                                 heavy_offball_contact = true;
                             }
                         }
@@ -1459,6 +1503,11 @@ impl SimulationEngine {
                 } else {
                     j_ground[i] = (des_x, des_y);
                 }
+            }
+            let slot_i = usize::from(actors[i].slot);
+            if slot_i < 10 {
+                self.transient_tick_contact_impulse_ns[slot_i] +=
+                    libm::hypot(j_int[i].0, j_int[i].1);
             }
             actors[i].vx = orig_v[i].0 + (j_int[i].0 + j_ground[i].0) * inv_m;
             actors[i].vy = orig_v[i].1 + (j_int[i].1 + j_ground[i].1) * inv_m;
@@ -1892,13 +1941,17 @@ impl SimulationEngine {
                 let turn_rate = Self::turn_rate_for(&self.tunables.physics, snap);
                 let profile =
                     LocomotionProfile::from_tunables(&self.tunables.physics).for_player(snap);
+                let inb_decel = crate::world_physics::ground_decel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                );
                 let navigation = if is_off && p_pos == inbounder_pos {
                     NavigationVelocity::UNRESTRICTED
                 } else {
                     NavigationVelocity::for_player(
                         &self.state.players[r as usize],
                         stop_bounds,
-                        9.2,
+                        inb_decel,
                         &profile,
                     )
                 };
@@ -1911,6 +1964,7 @@ impl SimulationEngine {
                         ty - py,
                         cap_spd,
                         9.2,
+                        inb_decel,
                         &profile,
                         navigation,
                     )
@@ -2039,7 +2093,7 @@ impl SimulationEngine {
             in_opposing_contact,
         );
         let standing_reach_m = snap.physical.standing_reach_cm / 100.0;
-        let t_apex = (jump_vz / GRAVITY_M_S2).clamp(0.1, 0.35);
+        let t_apex = (jump_vz / GRAVITY_M_S2).clamp(0.1, 0.60);
         let gravity_drop_apex = 0.5 * GRAVITY_M_S2 * t_apex * t_apex;
         let ball_z_apex = ball_pos[2] + ball_velocity[2] * t_apex - gravity_drop_apex;
         let jump_h_apex = jump_vz * t_apex - gravity_drop_apex;
@@ -2102,6 +2156,10 @@ impl SimulationEngine {
                     snap.attributes[AttrIdx::Acceleration],
                     snap.physical.weight_kg,
                 );
+                let max_decel = crate::world_physics::ground_decel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                );
                 let [tx, ty] = plan.target_xy;
                 let reb_spd_scale = plan.tempo.clamp(0.0, 1.0);
                 self.transient_target_xy[slot] = (tx, ty);
@@ -2115,7 +2173,7 @@ impl SimulationEngine {
                 let navigation = NavigationVelocity::for_player(
                     &self.state.players[r as usize],
                     stop_bounds,
-                    max_acc,
+                    max_decel,
                     &profile,
                 );
                 let airborne = self.is_airborne_during_tick(r as usize);
@@ -2128,6 +2186,7 @@ impl SimulationEngine {
                         ty - py,
                         max_spd * reb_spd_scale,
                         max_acc,
+                        max_decel,
                         &profile,
                         navigation,
                     )
@@ -2389,6 +2448,7 @@ mod footwork_landing_tests {
                 -side * 0.3,
                 7.5,
                 8.0,
+                8.0,
                 &profile,
                 navigation,
             );
@@ -2407,6 +2467,7 @@ mod footwork_landing_tests {
                 15.0,
                 -side * 0.3,
                 7.5,
+                8.0,
                 8.0,
                 &profile,
                 airborne,
@@ -2436,6 +2497,7 @@ mod footwork_landing_tests {
             20.0,
             8.0,
             50.0,
+            50.0,
             &slow_profile,
             NavigationVelocity::UNRESTRICTED,
         );
@@ -2446,6 +2508,7 @@ mod footwork_landing_tests {
             0.0,
             20.0,
             8.0,
+            50.0,
             50.0,
             &fast_profile,
             NavigationVelocity::UNRESTRICTED,
@@ -2465,6 +2528,7 @@ mod footwork_landing_tests {
             0.0,
             8.0,
             10.0,
+            10.0,
             &fast_profile,
             NavigationVelocity::UNRESTRICTED,
         );
@@ -2473,6 +2537,7 @@ mod footwork_landing_tests {
             20.0,
             0.0,
             8.0,
+            10.0,
             10.0,
             &fast_profile,
             NavigationVelocity::UNRESTRICTED,
@@ -2716,8 +2781,8 @@ mod wave_b_tests {
             "Away BoxOut must impede Home crasher, got inward speed {opp_v_a}"
         );
         assert!(
-            box_d_h < 0.15 && box_d_a < 0.15,
-            "braced BoxOut must hold ground"
+            box_d_h < 0.17 && box_d_a < 0.17,
+            "braced BoxOut must hold ground under Newtonian floor friction: home={box_d_h}, away={box_d_a}"
         );
         // Exact 180° Home/Away symmetry.
         assert!(
@@ -2907,7 +2972,7 @@ mod wave_b_tests {
             "continuous momentum redirection must not inject hardcoded contact_recovery_ticks"
         );
         assert!(
-            eng.state.players[def_r].vy_m_s > 2.8 && eng.state.players[def_r].vy_m_s < 3.3,
+            eng.state.players[def_r].vy_m_s > 2.50 && eng.state.players[def_r].vy_m_s < 2.95,
             "Newtonian braking from 3.6 m/s slide must carry natural momentum without ice-skating, vy={}",
             eng.state.players[def_r].vy_m_s
         );
@@ -3407,7 +3472,7 @@ mod wave_b_tests {
     }
 
     #[test]
-    fn m28_low_speed_crisp_braking_vs_sprint_com_inertia_and_symmetry() {
+    fn real_world_hardwood_eccentric_braking_friction_circle_and_symmetry() {
         let profile =
             LocomotionProfile::from_tunables(&crate::tunables::PhysicsTunables::default());
         let bounds = crate::engine::l1_physics::physics::PlayableBounds {
@@ -3416,197 +3481,163 @@ mod wave_b_tests {
             min_y: -7.5,
             max_y: 7.5,
         };
+        let p50_acc = crate::world_physics::ground_accel_mps2(65, 98.0);
+        let p50_dec = crate::world_physics::ground_decel_mps2(65, 98.0);
 
-        // 1) Controlled speed (2.0 m/s): eccentric hardwood braking is crisp (no ice-skating penalty)
-        let mut p_low_fwd = PlayerRuntimeState {
+        // 1) 6.5 m/s forward sprint full 180° reversal: uses eccentric hardwood braking (~8.02 m/s^2),
+        //    NOT backward_acc (0.58x) * redirect_pen (0.64x). Stopping time 0.7-0.9s, distance 2.1-3.0m.
+        let mut p_rev = PlayerRuntimeState {
             x_m: 0.0,
             y_m: 0.0,
-            vx_m_s: 2.0,
+            vx_m_s: 6.5,
             vy_m_s: 0.0,
             facing_rad: 0.0,
             ..Default::default()
         };
-        let mut p_low_rev = p_low_fwd;
-        let mut p_low_rev_180 = p_low_fwd;
-        p_low_rev_180.vx_m_s = -2.0;
-        p_low_rev_180.facing_rad = core::f64::consts::PI;
+        let mut p_stop = p_rev;
+        let mut p_rev_180 = p_rev;
+        p_rev_180.vx_m_s = -6.5;
+        p_rev_180.facing_rad = core::f64::consts::PI;
 
-        let nav_lf = NavigationVelocity::for_player(&p_low_fwd, bounds, 9.0, &profile);
-        let nav_lr = NavigationVelocity::for_player(&p_low_rev, bounds, 9.0, &profile);
-        let nav_lr180 = NavigationVelocity::for_player(&p_low_rev_180, bounds, 9.0, &profile);
-
-        SimulationEngine::steer_player_velocity(
-            &mut p_low_fwd,
-            5.0,
-            0.0,
-            7.0,
-            9.0,
-            &profile,
-            nav_lf,
-        );
-        SimulationEngine::steer_player_velocity(
-            &mut p_low_rev,
-            -5.0,
-            0.0,
-            7.0,
-            9.0,
-            &profile,
-            nav_lr,
-        );
-        SimulationEngine::steer_player_velocity(
-            &mut p_low_rev_180,
-            5.0,
-            0.0,
-            7.0,
-            9.0,
-            &profile,
-            nav_lr180,
-        );
-
-        let dv_low_fwd = (p_low_fwd.vx_m_s - 2.0).abs();
-        let dv_low_rev = (p_low_rev.vx_m_s - 2.0).abs();
+        let mut ticks_to_zero = 0u32;
+        let mut dist_to_zero = 0.0_f64;
+        for t in 1..=20 {
+            let nav = NavigationVelocity::for_player(&p_rev, bounds, p50_dec, &profile);
+            SimulationEngine::steer_player_velocity(
+                &mut p_rev,
+                -10.0,
+                0.0,
+                7.7,
+                p50_acc,
+                p50_dec,
+                &profile,
+                nav,
+            );
+            let nav_s = NavigationVelocity::for_player(&p_stop, bounds, p50_dec, &profile);
+            SimulationEngine::steer_player_velocity(
+                &mut p_stop,
+                0.0,
+                0.0,
+                7.7,
+                p50_acc,
+                p50_dec,
+                &profile,
+                nav_s,
+            );
+            let nav_180 = NavigationVelocity::for_player(&p_rev_180, bounds, p50_dec, &profile);
+            SimulationEngine::steer_player_velocity(
+                &mut p_rev_180,
+                10.0,
+                0.0,
+                7.7,
+                p50_acc,
+                p50_dec,
+                &profile,
+                nav_180,
+            );
+            assert!(
+                (p_rev.vx_m_s + p_rev_180.vx_m_s).abs() < 1e-12,
+                "180° mirrored braking must be exact symmetric at tick {t}: {} vs {}",
+                p_rev.vx_m_s,
+                p_rev_180.vx_m_s
+            );
+            if t == 1 {
+                // During pure deceleration, stopping at dist=0 and 180° reversal must produce identical braking Δv
+                assert!(
+                    (p_rev.vx_m_s - p_stop.vx_m_s).abs() < 1e-12,
+                    "180° reversal must not penalize braking below dist=0 stop: rev={} vs stop={}",
+                    p_rev.vx_m_s,
+                    p_stop.vx_m_s
+                );
+                let dv1 = 6.5 - p_rev.vx_m_s;
+                assert!(
+                    (dv1 - p50_dec * 0.1).abs() < 1e-9,
+                    "1-tick braking Δv ({dv1}) must equal ground_decel_mps2 * 0.1 ({})",
+                    p50_dec * 0.1
+                );
+            }
+            if p_rev.vx_m_s > 0.0 {
+                dist_to_zero += p_rev.vx_m_s * 0.1;
+            } else if ticks_to_zero == 0 {
+                ticks_to_zero = t;
+            }
+        }
         assert!(
-            dv_low_rev >= dv_low_fwd * profile.backward_acc * 0.99,
-            "controlled-speed 2.0 m/s reversal must use full friction circle without low-speed ice penalty: dv_low_rev={dv_low_rev}, dv_low_fwd={dv_low_fwd}"
+            (8..=10).contains(&ticks_to_zero),
+            "6.5 m/s hardwood stop must take 0.8-1.0s (not 1.8s ice slide), got {} ticks",
+            ticks_to_zero
         );
         assert!(
-            (p_low_rev.vx_m_s + p_low_rev_180.vx_m_s).abs() < 1e-9,
-            "low-speed 180° mirrored braking must be exact symmetric: {} vs {}",
-            p_low_rev.vx_m_s,
-            p_low_rev_180.vx_m_s
+            (2.0..=3.1).contains(&dist_to_zero),
+            "6.5 m/s hardwood stop distance must be 2.0-3.1m (not 5.9m ice slide), got {dist_to_zero:.3}m"
         );
 
-        // 2) High-speed sprint (6.4 m/s): upright sprint COM redirection incurs real inertia overshoot
-        let mut p_spr_fwd = PlayerRuntimeState {
+        // 2) Translation invariance: interior wing (x=10, y=5) and center court (0, 0) must brake identically
+        let mut p_center = PlayerRuntimeState {
             x_m: 0.0,
             y_m: 0.0,
-            vx_m_s: 6.4,
+            vx_m_s: 6.5,
             vy_m_s: 0.0,
             facing_rad: 0.0,
             ..Default::default()
         };
-        let mut p_spr_rev = p_spr_fwd;
-        let mut p_spr_rev_180 = p_spr_fwd;
-        p_spr_rev_180.vx_m_s = -6.4;
-        p_spr_rev_180.facing_rad = core::f64::consts::PI;
-
-        let nav_sf = NavigationVelocity::for_player(&p_spr_fwd, bounds, 9.0, &profile);
-        let nav_sr = NavigationVelocity::for_player(&p_spr_rev, bounds, 9.0, &profile);
-        let nav_sr180 = NavigationVelocity::for_player(&p_spr_rev_180, bounds, 9.0, &profile);
-
-        SimulationEngine::steer_player_velocity(
-            &mut p_spr_fwd,
-            8.0,
-            0.0,
-            8.0,
-            9.0,
-            &profile,
-            nav_sf,
-        );
-        SimulationEngine::steer_player_velocity(
-            &mut p_spr_rev,
-            -8.0,
-            0.0,
-            8.0,
-            9.0,
-            &profile,
-            nav_sr,
-        );
-        SimulationEngine::steer_player_velocity(
-            &mut p_spr_rev_180,
-            8.0,
-            0.0,
-            8.0,
-            9.0,
-            &profile,
-            nav_sr180,
-        );
-
-        let dv_spr_rev = (p_spr_rev.vx_m_s - 6.4).abs();
-        assert!(
-            dv_spr_rev < dv_low_rev * 0.75,
-            "sprint reversal at 6.4 m/s must incur strong sprint COM redirection cost vs controlled 2.0 m/s stop: dv_spr_rev={dv_spr_rev}, dv_low_rev={dv_low_rev}"
-        );
-        assert!(
-            p_spr_rev.vx_m_s > 5.5,
-            "full sprint reversal must carry strong physical momentum overshoot after 0.1s: vx={}",
-            p_spr_rev.vx_m_s
-        );
-        assert!(
-            (p_spr_rev.vx_m_s + p_spr_rev_180.vx_m_s).abs() < 1e-9,
-            "sprint 180° mirrored COM redirection must be exact symmetric: {} vs {}",
-            p_spr_rev.vx_m_s,
-            p_spr_rev_180.vx_m_s
-        );
-
-        // 3) Interior court coordinates (x=10.0m, y=5.0m) have full clearance (>= 0.90m);
-        //    baseline/sideline edges ramp smoothly toward full boundary-save braking, and UNRESTRICTED has infinite clearance.
         let mut p_wing = PlayerRuntimeState {
             x_m: 10.0,
             y_m: 5.0,
-            vx_m_s: 6.4,
-            vy_m_s: 0.0,
-            facing_rad: 0.0,
-            ..Default::default()
+            ..p_center
         };
-        let nav_wing = NavigationVelocity::for_player(&p_wing, bounds, 9.0, &profile);
+        let nav_c = NavigationVelocity::for_player(&p_center, bounds, p50_dec, &profile);
+        let nav_w = NavigationVelocity::for_player(&p_wing, bounds, p50_dec, &profile);
+        SimulationEngine::steer_player_velocity(&mut p_center, -8.0, 0.0, 7.7, p50_acc, p50_dec, &profile, nav_c);
+        SimulationEngine::steer_player_velocity(&mut p_wing, -8.0, 0.0, 7.7, p50_acc, p50_dec, &profile, nav_w);
         assert!(
-            nav_wing.boundary_clearance_m(p_wing.x_m, p_wing.y_m) >= 0.90,
-            "interior wing (10.0, 5.0) must have full interior clearance"
-        );
-        SimulationEngine::steer_player_velocity(
-            &mut p_wing,
-            -8.0,
-            0.0,
-            8.0,
-            9.0,
-            &profile,
-            nav_wing,
-        );
-        assert!(
-            (p_wing.vx_m_s - p_spr_rev.vx_m_s).abs() < 1e-9,
-            "interior wing sprint reversal must match center-court sprint inertia: {} vs {}",
-            p_wing.vx_m_s,
-            p_spr_rev.vx_m_s
+            (p_center.vx_m_s - p_wing.vx_m_s).abs() < 1e-12,
+            "hardwood grip must be translation invariant: center={} vs wing={}",
+            p_center.vx_m_s,
+            p_wing.vx_m_s
         );
 
-        let mut p_edge = PlayerRuntimeState {
-            x_m: 13.5,
+        // 3) 90° cut from 6.5 m/s stays strictly inside friction-circle acceleration budget
+        let mut p_cut = PlayerRuntimeState {
+            x_m: 0.0,
             y_m: 0.0,
-            vx_m_s: 6.4,
+            vx_m_s: 6.5,
             vy_m_s: 0.0,
             facing_rad: 0.0,
             ..Default::default()
         };
-        let nav_edge = NavigationVelocity::for_player(&p_edge, bounds, 9.0, &profile);
+        let nav_cut = NavigationVelocity::for_player(&p_cut, bounds, p50_dec, &profile);
+        SimulationEngine::steer_player_velocity(&mut p_cut, 0.0, 8.0, 7.7, p50_acc, p50_dec, &profile, nav_cut);
+        let dv_cut = libm::hypot(p_cut.vx_m_s - 6.5, p_cut.vy_m_s);
         assert!(
-            (nav_edge.boundary_clearance_m(p_edge.x_m, p_edge.y_m) - 0.5).abs() < 1e-9,
-            "baseline edge (13.5, 0.0) must report 0.5m clearance to 14.0m"
+            dv_cut <= p50_dec * 0.1 + 1e-9,
+            "90° cut resultant Δv ({dv_cut}) must not exceed hardwood friction circle ({})",
+            p50_dec * 0.1
         );
         assert!(
-            (nav_edge.boundary_clearance_m(0.0, 7.1) - 0.4).abs() < 1e-9,
-            "sideline edge (0.0, 7.1) must report 0.4m clearance to 7.5m"
+            p_cut.vx_m_s < 6.5 && p_cut.vy_m_s > 0.0,
+            "90° cut must simultaneously brake vx ({}) and steer vy ({})",
+            p_cut.vx_m_s,
+            p_cut.vy_m_s
         );
+
+        // 4) Reverse propulsion from rest still respects backward_acc anisotropy (0.58x)
+        let mut p_back = PlayerRuntimeState {
+            x_m: 0.0,
+            y_m: 0.0,
+            vx_m_s: 0.0,
+            vy_m_s: 0.0,
+            facing_rad: 0.0,
+            ..Default::default()
+        };
+        let nav_b = NavigationVelocity::for_player(&p_back, bounds, p50_dec, &profile);
+        SimulationEngine::steer_player_velocity(&mut p_back, -8.0, 0.0, 7.7, p50_acc, p50_dec, &profile, nav_b);
+        let expected_back = p50_acc * profile.backward_acc * 0.1;
         assert!(
-            NavigationVelocity::UNRESTRICTED
-                .boundary_clearance_m(13.9, 7.4)
-                .is_infinite(),
-            "UNRESTRICTED navigation must report infinite boundary clearance"
-        );
-        SimulationEngine::steer_player_velocity(
-            &mut p_edge,
-            -8.0,
-            0.0,
-            8.0,
-            9.0,
-            &profile,
-            nav_edge,
-        );
-        assert!(
-            p_edge.vx_m_s < p_spr_rev.vx_m_s,
-            "near-boundary sprint braking must relieve redirect penalty for sideline/baseline safety: {} vs {}",
-            p_edge.vx_m_s,
-            p_spr_rev.vx_m_s
+            (p_back.vx_m_s.abs() - expected_back).abs() < 1e-9,
+            "backward propulsion from rest must use backward_acc: got {} vs expected {}",
+            p_back.vx_m_s.abs(),
+            expected_back
         );
     }
 

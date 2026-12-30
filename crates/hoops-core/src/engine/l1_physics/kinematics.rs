@@ -581,11 +581,27 @@ impl SimulationEngine {
                         skc,
                         0.1,
                     );
-                } else if !airborne && (is_gathered_handler || faking || is_grounded_shot_prep) {
-                    Self::brake_player(p, self.tunables.physics.shot_windup_params[4]);
+                }
+                let fatigue = player_fatigue(p, &self.tunables);
+                let max_acc = crate::world_physics::ground_accel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                ) * (1.0 - 0.18 * fatigue);
+                let max_decel = crate::world_physics::ground_decel_mps2(
+                    snap.attributes[AttrIdx::Acceleration],
+                    snap.physical.weight_kg,
+                ) * (1.0 - 0.18 * fatigue);
+                if !use_skc_ground_prep
+                    && !airborne
+                    && (is_gathered_handler || faking || is_grounded_shot_prep)
+                {
+                    let gather_scale = (self.tunables.physics.shot_windup_params[4] / 9.0)
+                        .clamp(0.5, 1.5);
+                    let gather_decel = (max_decel * gather_scale)
+                        .min(crate::world_physics::MAX_MU_FLOOR * crate::world_physics::GRAVITY_M_S2);
+                    Self::brake_player(p, gather_decel);
                 }
                 let cur_v = libm::hypot(p.vx_m_s, p.vy_m_s);
-                let fatigue = player_fatigue(p, &self.tunables);
 
                 // 第一性原理 L1 地面速度上限：
                 // - 运球时（全场一致，不分前场/后场或动作标签）受拍球步频与控球几何约束；
@@ -605,21 +621,26 @@ impl SimulationEngine {
                 } else {
                     max_spd * eff_speed_scale
                 };
-                // 角色无关的统一地面推进加速度：由分位锚点加速度、体重惯性与疲劳决定
-                let max_acc = crate::world_physics::ground_accel_mps2(
-                    snap.attributes[AttrIdx::Acceleration],
-                    snap.physical.weight_kg,
-                ) * (1.0 - 0.18 * fatigue);
                 let mut profile = locomotion.for_player(snap);
                 profile.lateral_cap *= 1.0 - 0.22 * fatigue;
                 profile.lateral_acc *= 1.0 - 0.22 * fatigue;
                 // L1 仅使用球场统一物理边界；半场回线属 L2 规则与 L3 认知，绝不建立隐形中线墙
                 let navigation =
-                    physics::NavigationVelocity::for_player(p, stop_bounds, max_acc, &profile);
+                    physics::NavigationVelocity::for_player(p, stop_bounds, max_decel, &profile);
                 let dist = if airborne || is_gathered_handler || faking || is_grounded_shot_prep {
                     libm::hypot(dx, dy)
                 } else {
-                    Self::steer_player_velocity_inner(p, dx, dy, cap_spd, max_acc, &profile, navigation, reentry.is_some())
+                    Self::steer_player_velocity_inner(
+                        p,
+                        dx,
+                        dy,
+                        cap_spd,
+                        max_acc,
+                        max_decel,
+                        &profile,
+                        navigation,
+                        reentry.is_some(),
+                    )
                 };
                 #[cfg(any(test, feature = "baseline-probe"))]
                 if is_off {
