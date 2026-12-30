@@ -1514,31 +1514,30 @@ impl SimulationEngine {
                         crate::tactical_ir::CompiledCoopPrimitive::PostSeal { actor_role, .. } => {
                             if t_role == actor_role
                                 && !cj.t_in_backcourt
-                                && t_dist_rim_now <= 5.4
+                                && t_dist_rim_now <= 5.6
                                 && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.18);
+                                tactical_pass_align = tactical_pass_align.max(0.30);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::Dho {
                             handler_role,
                             receiver_role,
-                            fake_keep,
+                            ..
                         } => {
                             if my_role == handler_role
                                 && t_role == receiver_role
                                 && d_to_recv <= 3.8
-                                && !fake_keep
                                 && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.24);
+                                tactical_pass_align = tactical_pass_align.max(0.34);
                             } else if my_role != handler_role
                                 && my_role != receiver_role
                                 && t_role == handler_role
                                 && !cj.t_in_backcourt
                                 && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.14);
+                                tactical_pass_align = tactical_pass_align.max(0.22);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::OffBallScreen {
@@ -1550,7 +1549,7 @@ impl SimulationEngine {
                                 && has_offball_sep
                                 && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.16);
+                                tactical_pass_align = tactical_pass_align.max(0.28);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::BallScreen {
@@ -1564,12 +1563,12 @@ impl SimulationEngine {
                                 && !is_recent_passer
                                 && !ctx.approaching_screener
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.14);
+                                tactical_pass_align = tactical_pass_align.max(0.22);
                             } else if my_role == handler_role
                                 && t_role == screener_role
                                 && used_screen_recently
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.20);
+                                tactical_pass_align = tactical_pass_align.max(0.30);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::GhostSlip { actor_role, .. } => {
@@ -1578,7 +1577,7 @@ impl SimulationEngine {
                                 && has_offball_sep
                                 && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.16);
+                                tactical_pass_align = tactical_pass_align.max(0.28);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::InboundClear { .. } => {}

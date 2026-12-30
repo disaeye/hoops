@@ -1184,13 +1184,30 @@ impl SimulationEngine {
         else {
             return;
         };
-        // 半场阵地战术必须等球推进至前场后再开始计时与推进步骤，避免在后场运球过半场时就把 Step 0/1 超时耗尽
+        // 半场阵地战术必须等进攻方真正落入前场阵地（球进前场且至少 4 名进攻球员过半场、球进入半场发起区）后
+        // 再开始 Step 0 计时，避免后场推进阶段就把 1.8~2.2s 的 Step 0 超时耗尽
         if !is_inbound_action
-            && !self.state.ball_in_frontcourt
             && self.state.game_phase == GamePhase::LiveBall
             && self.state.possession_tick > 0
         {
-            return;
+            if !self.state.ball_in_frontcourt {
+                return;
+            }
+            if step_idx == 0 && self.state.play_phase_elapsed_ds[off_idx] == 0 {
+                let attack_dir = if off_idx == 0 { 1.0_f64 } else { -1.0_f64 };
+                let ball_depth = self.state.ball.position_m[0] * attack_dir;
+                let mut fc_players = 0u8;
+                for &r in &self.state.team_states[off_idx].active_lineup_slots {
+                    if r != ROSTER_IDX_NONE
+                        && self.state.players[usize::from(r)].x_m * attack_dir >= -0.5
+                    {
+                        fc_players += 1;
+                    }
+                }
+                if ball_depth < 1.5 || fc_players < 4 {
+                    return;
+                }
+            }
         }
         self.state.play_phase_elapsed_ds[off_idx] =
             self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
