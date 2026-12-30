@@ -609,7 +609,20 @@ export function drawFmPlayer(ctx, geom, state, dpr, scale, reduced, showTactical
  * Compute hand-anchored screen coordinates for a held / dribbled basketball,
  * reflecting dynamic dribble height z via scale and shadow offset.
  */
-export function heldBallScreenPos(ownerGeom, isAirborne, ballZ, scale, dpr, dribblePhase = 0) {
+/**
+ * Project engine-authoritative ball XY onto the handler's body-right axis to obtain a smooth
+ * `[-1, +1]` dribble-hand sign (`+1` right hand, `-1` left hand, `0` crossover centerline).
+ */
+export function resolveHeldBallHandSign(ownerGeom, ball) {
+  if (!ownerGeom || !ball || ball.state !== 1) return 1;
+  if (!Number.isFinite(ownerGeom.xm) || !Number.isFinite(ownerGeom.ym)) return 1;
+  if (!Number.isFinite(ball.x) || !Number.isFinite(ball.y)) return 1;
+  const ballRight = (ball.x - ownerGeom.xm) * Math.sin(ownerGeom.ang)
+    - (ball.y - ownerGeom.ym) * Math.cos(ownerGeom.ang);
+  return Math.max(-1, Math.min(1, ballRight / 0.24));
+}
+
+export function heldBallScreenPos(ownerGeom, isAirborne, ballZ, scale, dpr, dribblePhase = 0, handSign = 1) {
   const { px, drawY, drawRad, ang } = ownerGeom;
   const fx = Math.cos(ang);
   const fy = -Math.sin(ang);
@@ -617,7 +630,8 @@ export function heldBallScreenPos(ownerGeom, isAirborne, ballZ, scale, dpr, drib
   const ry = fx;
   const heightNorm = Math.max(0, Math.min(1, (ballZ - 0.12) / 0.98));
   const fwdDist = isAirborne ? drawRad * 0.92 : drawRad * (1.06 + 0.14 * (1 - heightNorm));
-  const sideDist = isAirborne ? 0 : drawRad * (0.58 + 0.08 * Math.sin(dribblePhase));
+  const clampedSign = Number.isFinite(handSign) ? Math.max(-1, Math.min(1, handSign)) : 1;
+  const sideDist = isAirborne ? 0 : drawRad * (0.58 + 0.08 * Math.sin(dribblePhase)) * clampedSign;
   const bxPx = px + fx * fwdDist + rx * sideDist;
   const byPx = drawY + fy * fwdDist + ry * sideDist;
   const baseRad = Math.max(0.145 * scale, 3.2 * dpr); // ~1.2x physical ball radius (0.1213m) for broadcast legibility

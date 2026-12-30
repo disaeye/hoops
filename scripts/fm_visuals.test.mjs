@@ -6,6 +6,7 @@ import {
   HIGH_SIGNAL_ACTIONS,
   extractRecentPassLinks,
   heldBallScreenPos,
+  resolveHeldBallHandSign,
   resolvePassKind,
 } from '../viewer/fm-visuals.js';
 import { passEventsByTick } from '../viewer/playback-fx.js';
@@ -108,4 +109,27 @@ test('sampleBall monotonic Hermite Z preserves dribble bounce without floor pene
     const s = sampleBall(fLow, fNext, alpha, fPrev, fAfter);
     assert.ok(s.z >= 0.14 - 1e-6 && s.z <= 0.92 + 1e-6, `dribble Z must stay bounded: ${s.z}`);
   }
+});
+
+test('resolveHeldBallHandSign and heldBallScreenPos reflect left, right, and crossover centerline symmetrically', () => {
+  // Facing +x (ang = 0): right hand is court -y (screen +y), left hand is court +y (screen -y)
+  const ownerHome = { xm: 4.0, ym: 0.0, px: 400, py: 200, drawY: 200, drawRad: 12, ang: 0 };
+  const sRight = resolveHeldBallHandSign(ownerHome, { state: 1, x: 4.35, y: -0.24 });
+  const sLeft = resolveHeldBallHandSign(ownerHome, { state: 1, x: 4.35, y: 0.24 });
+  const sCross = resolveHeldBallHandSign(ownerHome, { state: 1, x: 4.35, y: 0.0 });
+  assert.ok(sRight > 0.95, `expected +1 right hand, got ${sRight}`);
+  assert.ok(sLeft < -0.95, `expected -1 left hand, got ${sLeft}`);
+  assert.ok(Math.abs(sCross) < 1e-6, `expected 0 crossover centerline, got ${sCross}`);
+
+  const posR = heldBallScreenPos(ownerHome, false, 0.8, 30, 1, 0, sRight);
+  const posL = heldBallScreenPos(ownerHome, false, 0.8, 30, 1, 0, sLeft);
+  const posC = heldBallScreenPos(ownerHome, false, 0.8, 30, 1, 0, sCross);
+  assert.ok(posR.byPx > ownerHome.drawY + 4, 'right hand ball must draw on right (screen +y) side');
+  assert.ok(posL.byPx < ownerHome.drawY - 4, 'left hand ball must draw on left (screen -y) side');
+  assert.ok(Math.abs(posC.byPx - ownerHome.drawY) < 1e-6, 'crossover ball must draw on centerline');
+
+  // 180-degree rotated Away player (ang = PI): right hand is court +y, left hand is court -y
+  const ownerAway = { xm: -4.0, ym: 0.0, px: 200, py: 200, drawY: 200, drawRad: 12, ang: Math.PI };
+  assert.ok(resolveHeldBallHandSign(ownerAway, { state: 1, x: -4.35, y: 0.24 }) > 0.95);
+  assert.ok(resolveHeldBallHandSign(ownerAway, { state: 1, x: -4.35, y: -0.24 }) < -0.95);
 });

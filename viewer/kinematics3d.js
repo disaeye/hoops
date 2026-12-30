@@ -402,6 +402,21 @@ export function lerpAngle(a, b, t) {
 /**
  * Normalize a wire `decodePublicFrameV1` frame's ball fields into meters.
  */
+/**
+ * Project engine-authoritative 3D ball XY onto handler's body-right axis
+ * (`right = (sin(facing), -cos(facing))`) to read live dribble hand:
+ * `+1` right hand, `-1` left hand, `0` centerline crossover transit, or `null` if unavailable.
+ * Strictly invariant under 180-degree court rotation.
+ */
+export function resolveEngineDribbleHand(px, py, facing, ballX, ballY) {
+  if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(facing)) return null;
+  if (!Number.isFinite(ballX) || !Number.isFinite(ballY)) return null;
+  const ballRight = (ballX - px) * Math.sin(facing) - (ballY - py) * Math.cos(facing);
+  if (ballRight >= 0.08) return 1;
+  if (ballRight <= -0.08) return -1;
+  return 0;
+}
+
 export function extractWireBall(frame) {
   if (!frame || !Number.isFinite(frame.ball_x_mm)) return null;
   return {
@@ -513,7 +528,8 @@ export class PlayerMotionTracker {
       lastReleaseAction: ACTION_IDS.IDLE,
       latFlipCount: 0,
       latFlipDecaySec: -10,
-      dribbleHand: 1, // +1 right, -1 left
+      dribbleHand: 1, // +1 right, -1 left (last active side)
+      dribbleHandTarget: 1, // +1 right, -1 left, 0 centerline crossover transit
       dribbleHandBlend: 1, // smooth [-1, +1] hand crossover blend
       dribblePhase: 0, // continuous phase accumulator (prevents tempo-change snap)
       dribbleFreq: 1.85, // current smoothed dribble cadence (Hz)
@@ -534,7 +550,7 @@ export class PlayerMotionTracker {
   /**
    * Update slot history for the current rendered clockSec (handles seeking/discontinuity cleanly).
    */
-  updateSlot(slot, p0, p1, alpha, clockSec) {
+  updateSlot(slot, p0, p1, alpha, clockSec, engineDribbleHand = null) {
     if (this.lastClockSec >= 0 && (clockSec < this.lastClockSec - 1e-4 || clockSec - this.lastClockSec > 0.35)) {
       this.reset();
     }
@@ -568,13 +584,29 @@ export class PlayerMotionTracker {
         s.spinAccum *= 0.6;
       }
 
-      // Detect crisp lateral direction reversal (crossover / euro step signature)
-      if (Math.abs(latV) > 1.15 && Math.abs(s.prevLatV) > 0.85 && latV * s.prevLatV < 0) {
+      // Prefer engine-authoritative dribble hand from 3D ball geometry when live dribbling;
+      // fall back to lateral-reversal heuristic only when ball coordinates are absent.
+      if (engineDribbleHand === 1 || engineDribbleHand === -1) {
+        if (engineDribbleHand !== s.dribbleHand) {
+          s.latFlipCount = Math.min(3, s.latFlipCount + 1);
+          s.latFlipDecaySec = clockSec;
+        } else if (clockSec - s.latFlipDecaySec > 0.55) {
+          s.latFlipCount = 0;
+        }
+        s.dribbleHand = engineDribbleHand;
+        s.dribbleHandTarget = engineDribbleHand;
+      } else if (engineDribbleHand === 0) {
+        s.dribbleHandTarget = 0;
+        s.latFlipCount = Math.max(1, s.latFlipCount);
+        s.latFlipDecaySec = clockSec;
+      } else if (Math.abs(latV) > 1.15 && Math.abs(s.prevLatV) > 0.85 && latV * s.prevLatV < 0) {
         s.latFlipCount = Math.min(3, s.latFlipCount + 1);
         s.latFlipDecaySec = clockSec;
         s.dribbleHand = latV >= 0 ? -1 : 1;
+        s.dribbleHandTarget = s.dribbleHand;
       } else if (clockSec - s.latFlipDecaySec > 0.55) {
         s.latFlipCount = 0;
+        s.dribbleHandTarget = s.dribbleHand;
       }
 
       // Track shot/pass release follow-through
@@ -683,16 +715,16 @@ export class PlayerMotionTracker {
 
     if (s.lastDribbleClockSec < 0 || clockSec < s.lastDribbleClockSec - 1e-4 || clockSec - s.lastDribbleClockSec > 0.35) {
       s.dribbleFreq = targetFreq;
-      s.dribbleHandBlend = s.dribbleHand;
+      s.dribbleHandBlend = s.dribbleHandTarget;
       s.dribblePhase = ((clockSec * targetFreq + slot * 0.37) % 1 + 1) % 1;
       s.lastDribbleClockSec = clockSec;
     } else {
       const dt = clamp(clockSec - s.lastDribbleClockSec, 0, 0.25);
       if (dt > 1e-6) {
         const kFreq = 1 - Math.exp(-7.5 * dt);
-        const kHand = 1 - Math.exp(-12.0 * dt);
+        const kHand = 1 - Math.exp(-14.0 * dt);
         s.dribbleFreq = lerp(s.dribbleFreq, targetFreq, kFreq);
-        s.dribbleHandBlend = lerp(s.dribbleHandBlend, s.dribbleHand, kHand);
+        s.dribbleHandBlend = lerp(s.dribbleHandBlend, s.dribbleHandTarget, kHand);
         s.dribblePhase += s.dribbleFreq * dt;
         s.lastDribbleClockSec = clockSec;
       }
@@ -938,11 +970,18 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
   const fwdV = vx * cosF + vy * sinF;
   const latV = -vx * sinF + vy * cosF;
 
-  const hist = context.tracker ? context.tracker.updateSlot(slot, p0, next, t, clockSec) : null;
+  const engineDribbleHand = (isOwner && context.isDribble && !gathered)
+    ? resolveEngineDribbleHand(x, y, facing, context.ballX, context.ballY)
+    : null;
+  const hist = context.tracker
+    ? context.tracker.updateSlot(slot, p0, next, t, clockSec, engineDribbleHand)
+    : null;
   const airborneSec = hist ? hist.airborneSec : -1;
   const landDecay = hist ? hist.landDecay : 0;
   const releaseDecay = hist ? hist.releaseDecay : 0;
-  const dribbleHand = hist ? hist.dribbleHand : 1;
+  const dribbleHand = hist
+    ? hist.dribbleHand
+    : (engineDribbleHand !== null ? engineDribbleHand : 1);
   const stridePhase = hist ? hist.stridePhase : (clockSec * (3.2 + speed * 1.9) + slot * 1.7);
 
   // True engine-grounded parabolic jump elevation (never floats when airborne bit == 0!)
@@ -1266,7 +1305,7 @@ export function computePlayerPose(slot, p0, p1, alpha, context = {}) {
     case 'protect_dribble': {
       const drib = context.tracker
         ? context.tracker.advanceDribble(slot, technique, speed, clockSec)
-        : { dribblePhase: clockSec * 1.85 + slot * 0.3, dribbleFreq: 1.85, dribbleHandBlend: 1, hangBias: 0.26, apexHeight: 0.90 };
+        : { dribblePhase: clockSec * 1.85 + slot * 0.3, dribbleFreq: 1.85, dribbleHandBlend: dribbleHand, hangBias: 0.26, apexHeight: 0.90 };
       const wave = evaluateDribbleWave(drib.dribblePhase, drib.hangBias);
       const handY = lerp(0.58, drib.apexHeight + 0.16, wave.handFollow01);
       torsoElevation = 0.80;

@@ -8,6 +8,7 @@ import {
   PlayerMotionTracker,
   classifyShotArcStyle,
   computeBallKinematics,
+  resolveEngineDribbleHand,
   computePlayerPose,
   evaluateDribbleWave,
   extractWireBall,
@@ -385,4 +386,26 @@ computePlayerPose(6, pPass, pPass, 0.0, { ownerSlot: 6, phase: 1, clockSec: 5.0,
 const posePassFollow = computePlayerPose(6, pAfterPass, pAfterPass, 0.0, { ownerSlot: -1, phase: 1, clockSec: 5.1, tracker: trackerPass });
 assert.ok(posePassFollow.rightHand.x > 0.35, `Pass follow-through must hold extended arm right after release, got ${posePassFollow.rightHand.x}`);
 
-console.log('test_viewer3d_kinematics.mjs: ALL PASS (18/18 two-layer, M13/M14 hand-ball coupling, no-traveling, cadence, stride & IK groups)');
+// 19. Engine-authoritative 3D left/right dribble hand & crossover centerline tracking (180-deg symmetric)
+assert.equal(resolveEngineDribbleHand(4.0, 0.0, 0.0, 4.35, -0.24), 1, 'facing +x, ball at -y is right hand (+1)');
+assert.equal(resolveEngineDribbleHand(4.0, 0.0, 0.0, 4.35, 0.24), -1, 'facing +x, ball at +y is left hand (-1)');
+assert.equal(resolveEngineDribbleHand(4.0, 0.0, 0.0, 4.35, 0.0), 0, 'facing +x, ball at centerline is crossover transit (0)');
+assert.equal(resolveEngineDribbleHand(-4.0, 0.0, Math.PI, -4.35, 0.24), 1, '180-deg away: right hand invariant');
+assert.equal(resolveEngineDribbleHand(-4.0, 0.0, Math.PI, -4.35, -0.24), -1, '180-deg away: left hand invariant');
+
+const trackerHand = new PlayerMotionTracker();
+const pDrib = { ...pWireBase, roster_idx: 2, x_mm: 4000, y_mm: 0, vx_dm_s: 25, vy_dm_s: 0, facing_bin: 0, visible_action: ACTION_IDS.DRIVE, public_flags: PUBLIC_FLAGS.HAS_BALL };
+const poseEngineLeft = computePlayerPose(2, pDrib, pDrib, 0.0, {
+  ownerSlot: 2, isDribble: true, ballX: 4.35, ballY: 0.24, ballZ: 0.72, phase: 1, clockSec: 1.0, tracker: trackerHand,
+});
+assert.ok(poseEngineLeft.ballControl.dribbleHandBlend < -0.5, `Engine left-hand ball must drive left-hand 3D blend, got ${poseEngineLeft.ballControl.dribbleHandBlend}`);
+const poseEngineCross = computePlayerPose(2, pDrib, pDrib, 0.0, {
+  ownerSlot: 2, isDribble: true, ballX: 4.35, ballY: 0.0, ballZ: 0.50, phase: 1, clockSec: 1.1, tracker: trackerHand,
+});
+assert.ok(Math.abs(poseEngineCross.ballControl.dribbleHandBlend) < Math.abs(poseEngineLeft.ballControl.dribbleHandBlend), 'Centerline transit must sweep dribbleHandBlend toward 0');
+const poseEngineRight = computePlayerPose(2, pDrib, pDrib, 0.0, {
+  ownerSlot: 2, isDribble: true, ballX: 4.35, ballY: -0.24, ballZ: 0.72, phase: 1, clockSec: 1.2, tracker: trackerHand,
+});
+assert.ok(poseEngineRight.ballControl.dribbleHandBlend > poseEngineCross.ballControl.dribbleHandBlend, 'Engine right-hand ball must sweep dribbleHandBlend toward +1');
+
+console.log('test_viewer3d_kinematics.mjs: ALL PASS (19/19 two-layer, M13/M14 hand-ball coupling, no-traveling, cadence, stride, IK & engine dribble-hand groups)');

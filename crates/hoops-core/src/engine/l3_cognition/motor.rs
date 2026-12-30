@@ -1013,48 +1013,8 @@ impl SimulationEngine {
                                             && nearest_bc_def > 2.4
                                             && self.state.shot_clock_ds.unwrap_or(240) >= 150)))
                                     || set_halfcourt_wall);
-                            // 节奏变化（Hesitation / 慢-顿-爆）：高控球持球人在半场遭遇正面高速退防对位时，
-                            // 先以 2 tick 可控降速试探（Jog）诱导防守人视觉滞后与重心减速，随后爆发冲刺（Sprint）过人
-                            let hesi_probe = !routine_bringup
-                                && !in_backcourt
-                                && x_prog > 2.0
-                                && h.intent.elapsed_ticks < 2
-                                && my_spd_now >= 2.2
-                                && self.teams[team_idx].players[usize::from(roster) % 15]
-                                    .attributes[AttrIdx::BallHandle]
-                                    >= 65
-                                && usize::from(h.intent.target_slot) < 10
-                                && {
-                                    let db = &h.belief.actors[usize::from(h.intent.target_slot)];
-                                    if db.active {
-                                        let ddx = db.pos_xy[0] - my_xy[0];
-                                        let ddy = db.pos_xy[1] - my_xy[1];
-                                        let dd = libm::hypot(ddx, ddy);
-                                        let dspd = libm::hypot(db.vel_xy[0], db.vel_xy[1]);
-                                        let tdx = tx - my_xy[0];
-                                        let tdy = ty - my_xy[1];
-                                        let td = libm::hypot(tdx, tdy).max(1.0e-4);
-                                        let cos_align = if dd > 1.0e-4 {
-                                            (ddx * tdx + ddy * tdy) / (dd * td)
-                                        } else {
-                                            0.0
-                                        };
-                                        (1.35..=2.90).contains(&dd)
-                                            && cos_align >= 0.85
-                                            && dspd >= 2.2
-                                    } else {
-                                        false
-                                    }
-                                };
                             if routine_bringup {
                                 (SpeedMode::Jog, None, false, [tx, ty])
-                            } else if hesi_probe {
-                                (
-                                    SpeedMode::Jog,
-                                    Some(PlayerActionState::Drive),
-                                    false,
-                                    [tx, ty],
-                                )
                             } else {
                                 (
                                     SpeedMode::Sprint,

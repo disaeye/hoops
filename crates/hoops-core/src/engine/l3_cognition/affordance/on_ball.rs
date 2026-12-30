@@ -506,35 +506,13 @@ impl SimulationEngine {
         };
 
         const DRIVE_RAY_ANGLES: [f64; 5] = [-0.62, -0.31, 0.0, 0.31, 0.62];
-        let mut ray_dirs: [(f64, f64); 9] = [(0.0, 0.0); 9];
+        let mut ray_dirs: [(f64, f64); 7] = [(0.0, 0.0); 7];
         let mut ray_count = 0usize;
         for &theta in &DRIVE_RAY_ANGLES {
             let c = libm::cos(theta);
             let s = libm::sin(theta);
             ray_dirs[ray_count] = (ux * c - uy * s, ux * s + uy * c);
             ray_count += 1;
-        }
-        // 纯物理反方向变向（Counter-Crossover）：无正在靠近/架设的掩护墙时，若近身主防人横向重心已朝一侧高速滑移，
-        // 仅向其反方向补充 ±48° 变向切入射线，利用防守人惯性反向过人，绝不盲目横跑破坏掩护与空间
-        if !ctx.my_in_backcourt
-            && ctx.dist_rim < 10.5
-            && ctx.corridor.nearest_def_d < 2.2
-            && !ctx.approaching_screener
-            && ctx.nearby_screener_xy.is_none()
-            && usize::from(ctx.corridor.nearest_def_slot) < 10
-        {
-            let db = &belief.actors[usize::from(ctx.corridor.nearest_def_slot)];
-            if db.active {
-                // 垂直于篮筐方向的横向单位向量 (-uy, ux)：正值对应逆时针（+theta）侧
-                let def_lat = db.vel_xy[0] * (-uy) + db.vel_xy[1] * ux;
-                if def_lat.abs() >= 1.4 {
-                    let counter_theta = if def_lat > 0.0 { -0.84_f64 } else { 0.84_f64 };
-                    let c = libm::cos(counter_theta);
-                    let s = libm::sin(counter_theta);
-                    ray_dirs[ray_count] = (ux * c - uy * s, ux * s + uy * c);
-                    ray_count += 1;
-                }
-            }
         }
         // 当身侧已有站稳的掩护墙时，补充绕掩护外肩切出的真实几何切线方向，参与同一套 EPV 物理竞价
         if let Some(sxy) = ctx.nearby_screener_xy {
@@ -550,7 +528,7 @@ impl SimulationEngine {
                     let tx = sx + px * side_sgn * 1.05 + ux * 1.35;
                     let ty = sy + py * side_sgn * 1.05 + uy * 1.35;
                     let tl = libm::hypot(tx, ty);
-                    if tl > 0.5 && ray_count < 9 {
+                    if tl > 0.5 && ray_count < 7 {
                         ray_dirs[ray_count] = (tx / tl, ty / tl);
                         ray_count += 1;
                     }
@@ -715,7 +693,7 @@ impl SimulationEngine {
                             ctx.my_xy,
                             my_vel,
                             intercept_xy,
-                            drive_speed_mps,
+                            ray_drive_speed,
                             my_max_acc,
                         );
                         let t_def_cut = 0.16
@@ -771,8 +749,8 @@ impl SimulationEngine {
                 snap,
                 [proj_end_x, proj_end_y],
                 [
-                    eff_ux * drive_speed_mps * 0.55,
-                    eff_uy * drive_speed_mps * 0.55,
+                    eff_ux * ray_drive_speed * 0.55,
+                    eff_uy * ray_drive_speed * 0.55,
                 ],
                 libm::atan2(ctx.rim_xy.1 - cand_ty, ctx.rim_xy.0 - cand_tx),
                 ctx.attack_dir,

@@ -13,6 +13,7 @@ import {
   drawFmPlayer,
   drawPassFlight,
   heldBallScreenPos,
+  resolveHeldBallHandSign,
   resolvePassKind,
 } from './fm-visuals.js';
 
@@ -429,7 +430,7 @@ export class CourtRenderer {
         }
       }
 
-      const geom = { px, py, drawY, rad, drawRad, frontHalfPx, sideHalfPx, ang, isAirborne };
+      const geom = { xm, ym, px, py, drawY, rad, drawRad, frontHalfPx, sideHalfPx, ang, isAirborne };
       playerGeomBySlot[s] = geom;
       playerCircles.push({ x: px, y: drawY, r: drawRad });
       currentPlayerGeom.push({
@@ -801,7 +802,8 @@ export class CourtRenderer {
     // Tier 1: Basketball with 3D height-driven ground shadow, dribble ripple & spinning curved seams
     const ballSpin = ((baseFrame.tick || 0) + t) * (ball.state === 3 ? 1.85 : ball.state === 2 ? 1.35 : 0.75);
     if (isHeldOrDribble) {
-      const held = heldBallScreenPos(ownerGeom, ownerGeom.isAirborne, ball.z, scale, dpr, ((baseFrame.tick || 0) + t) * 0.9);
+      const handSign = resolveHeldBallHandSign(ownerGeom, ball);
+      const held = heldBallScreenPos(ownerGeom, ownerGeom.isAirborne, ball.z, scale, dpr, ((baseFrame.tick || 0) + t) * 0.9, handSign);
       playerCircles.push({ x: held.bxPx, y: held.byPx, r: held.radius });
       // Crisp floor-impact ripple ring at dribble low point
       if (held.floorHit && !reduced) {

@@ -148,6 +148,8 @@ pub(in crate::engine) fn begin_live_dribble(p: &mut PlayerRuntimeState) {
         p.footwork.dribble_status = DribbleStatus::Dribbling;
         p.dribbles_since_catch = p.dribbles_since_catch.saturating_add(1);
         p.dribble_cycle_ds = 0;
+        p.dribble_hand = 0;
+        p.dribble_switch_ticks = 0;
     }
 }
 
@@ -432,7 +434,6 @@ impl SimulationEngine {
             .geom
             .inbounds_nav_bounds(physics::NavigationVelocity::STOP_BUFFER_M);
         let locomotion = physics::LocomotionProfile::from_tunables(&self.tunables.physics);
-        let mut pending_crossover_hit: Option<(u8, u8)> = None;
         for team_idx in 0..2 {
             let offset = team_idx * 15;
             let is_off = team_idx == off_idx;
@@ -503,11 +504,11 @@ impl SimulationEngine {
                 let pass_age = self.state.sim_tick.saturating_sub(last_pass_tick);
                 let has_last_passer = self.state.ball.last_passer_roster_idx.is_some();
                 let is_shot_ground_prep = self.is_player_in_shot_ground_prep(r);
-                let nearest_onball_def_l1: Option<(u8, [f64; 2], [f64; 2], u8)> = if is_handler {
+                let nearest_onball_def_xy: Option<[f64; 2]> = if is_handler {
                     let opp_idx = 1 - team_idx;
                     let hx = self.state.players[r as usize].x_m;
                     let hy = self.state.players[r as usize].y_m;
-                    let mut best: Option<(u8, [f64; 2], [f64; 2], u8, f64)> = None;
+                    let mut best: Option<([f64; 2], f64)> = None;
                     for &dr in &self.state.team_states[opp_idx].active_lineup_slots {
                         if dr == ROSTER_IDX_NONE {
                             continue;
@@ -517,13 +518,11 @@ impl SimulationEngine {
                             continue;
                         }
                         let d = libm::hypot(dp.x_m - hx, dp.y_m - hy);
-                        if best.is_none_or(|b| d < b.4) {
-                            let d_agil = self.teams[opp_idx].players[usize::from(dr) % 15]
-                                .attributes[AttrIdx::LateralAgility];
-                            best = Some((dr, [dp.x_m, dp.y_m], [dp.vx_m_s, dp.vy_m_s], d_agil, d));
+                        if best.is_none_or(|b| d < b.1) {
+                            best = Some(([dp.x_m, dp.y_m], d));
                         }
                     }
-                    best.map(|(dr, xy, vel, agil, _)| (dr, xy, vel, agil))
+                    best.map(|(xy, _)| xy)
                 } else {
                     None
                 };
@@ -668,48 +667,19 @@ impl SimulationEngine {
                         p.facing_rad,
                         [p.vx_m_s, p.vy_m_s],
                         [p.x_m, p.y_m],
-                        nearest_onball_def_l1.map(|(_, xy, _, _)| xy),
+                        nearest_onball_def_xy,
                     );
                     if p.dribble_hand == 0 {
                         p.dribble_hand = tgt_hand;
                     } else if tgt_hand != p.dribble_hand && p.dribble_switch_ticks == 0 {
                         p.dribble_hand = tgt_hand;
                         p.dribble_switch_ticks = 2;
-                        // 变向换手瞬间受控球属性约束的速度惯性保持（高控球几乎无损，低控球略降速）
+                        // 换手瞬间受控球属性约束的速度惯性保持（高控球几乎无损，低控球略降速）
                         let handle_norm =
                             (f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0).clamp(0.0, 1.0);
                         let keep = 0.90 + 0.08 * handle_norm;
                         p.vx_m_s *= keep;
                         p.vy_m_s *= keep;
-                        // 纯动力学重心错位：若近身主防人正朝反方向高速横滑/扑防（重心过冲），换手变向迫使其产生 1~2 拍重心回稳代价
-                        if let Some((dr, dxy, dvel, d_agil)) = nearest_onball_def_l1 {
-                            let d_def = libm::hypot(dxy[0] - p.x_m, dxy[1] - p.y_m);
-                            if d_def < 2.25 && cur_spd >= 1.8 {
-                                let (cf, sf) = (libm::cos(p.facing_rad), libm::sin(p.facing_rad));
-                                let new_lat_sign = f64::from(tgt_hand);
-                                // 防守人在持球人横向轴上的速度分量：与新变向方向相反且高速移动代表重心被晃偏
-                                let def_right_v = dvel[0] * sf - dvel[1] * cf;
-                                let opposite_momentum = -def_right_v * new_lat_sign;
-                                let def_inbounds_safe =
-                                    libm::fabs(dxy[0]) < self.geom.half_length_m - 0.90
-                                        && libm::fabs(dxy[1]) < self.geom.half_width_m - 0.90;
-                                if def_inbounds_safe && opposite_momentum >= 2.20 {
-                                    let skill_gap =
-                                        i16::from(snap.attributes[AttrIdx::BallHandle])
-                                            - i16::from(d_agil);
-                                    let rec_ticks = if opposite_momentum >= 3.2 && skill_gap >= 12 {
-                                        2u8
-                                    } else if skill_gap >= -4 {
-                                        1u8
-                                    } else {
-                                        0u8
-                                    };
-                                    if rec_ticks > 0 {
-                                        pending_crossover_hit = Some((dr, rec_ticks));
-                                    }
-                                }
-                            }
-                        }
                     }
                 } else if !is_handler || p.footwork.dribble_status != DribbleStatus::Dribbling {
                     p.dribble_hand = 0;
@@ -845,12 +815,6 @@ impl SimulationEngine {
                     bounds,
                 };
                 actor_count += 1;
-            }
-        }
-        if let Some((dr, rec_ticks)) = pending_crossover_hit {
-            let dp = &mut self.state.players[usize::from(dr)];
-            if dp.contact_recovery_ticks < rec_ticks {
-                dp.contact_recovery_ticks = rec_ticks;
             }
         }
         CcdActorBatch {
