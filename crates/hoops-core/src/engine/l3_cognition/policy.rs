@@ -139,10 +139,25 @@ impl SimulationEngine {
                     )
                 )
             };
+            let d_me_to_h = if has_h {
+                libm::hypot(
+                    b.actors[hs].pos_xy[0] - b.actors[slot].pos_xy[0],
+                    b.actors[hs].pos_xy[1] - b.actors[slot].pos_xy[1],
+                )
+            } else {
+                99.0
+            };
+            let guarding_screen_or_roll = b.actors[my_off_slot].active
+                && (b.actors[my_off_slot].action_cue == PlayerActionState::SetScreen as u8
+                    || b.actors[my_off_slot].signal_cue == PublicCue::SlipOrRoll as u8
+                    || (has_h
+                        && b.actors[hs].signal_cue == PublicCue::CallScreen as u8
+                        && b.actors[hs].signal_target_slot == my_off_slot as u8));
             let handler_active_threat = has_h
-                && (b.actors[hs].action_cue == PlayerActionState::Drive as u8
-                    || is_shot_cue(b.actors[hs].action_cue)
-                    || b.actors[hs].signal_cue == PublicCue::CallScreen as u8);
+                && (is_shot_cue(b.actors[hs].action_cue)
+                    || guarding_screen_or_roll
+                    || (b.actors[hs].action_cue == PlayerActionState::Drive as u8
+                        && (is_help_role || d_me_to_h < 5.6)));
             let my_off_shooting = if is_zone_def {
                 let mxy = b.actors[slot].pos_xy;
                 (0..5).any(|o_pos| {

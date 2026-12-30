@@ -933,23 +933,28 @@ impl SimulationEngine {
             || (is_holding_screen
                 && held_long_enough
                 && self.state.players[usize::from(roster)].contact_recovery_ticks > 0);
-        let handler_used_or_left = !is_offball_screen
-            && held_long_enough
-            && ((handler_is_driving && dist_to_handler > 2.2)
-                || (is_holding_screen && dist_to_handler > 3.8));
+        let handler_crossed_screen = !is_offball_screen
+            && is_holding_screen
+            && self.state.screen_ready_ticks[off_idx] >= 2
+            && handler_is_driving
+            && (h_dist_rim + 0.25 < dist_rim || dist_to_handler > 2.05);
+        let handler_used_or_left = handler_crossed_screen
+            || (!is_offball_screen
+                && held_long_enough
+                && is_holding_screen
+                && dist_to_handler > 3.6);
         let offball_screen_done = is_offball_screen && held_long_enough;
         let screen_value_lost = !has_handler
             || (!is_offball_screen
                 && is_holding_screen
                 && held_long_enough
-                && (h_dist_rim < 4.2 || h_def_d > 2.75));
-        // 真实挡拆节拍：掩护人站稳后不得在持球人刚启动运球或刚轻触0.1s时提前拆走，
-        // 必须等持球人真正借掩护过肩（handler_used_or_left）、形成扎实身体挡拆（screen_contacted）
-        // 或持续站稳约0.9s仍未被利用后再顺下/外弹（slip/roll）。
+                && (h_dist_rim < 4.0 || h_def_d > 3.10));
+        // 真实挡拆节拍：掩护人站稳后给予持球人充分擦肩启动窗口（最长 1.4s），
+        // 一旦持球人借掩护过肩（handler_crossed_screen）或形成真实掩护接触（screen_contacted）即顺势拆出顺下/外弹，
+        // 杜绝站稳 0.5s 就提前弃墙拆走导致持球人扑空。
         let pnr_branch_engaged = !is_offball_screen
             && is_holding_screen
-            && ((!handler_is_driving && self.state.screen_ready_ticks[off_idx] >= 5)
-                || self.state.screen_ready_ticks[off_idx] >= 9);
+            && self.state.screen_ready_ticks[off_idx] >= 14;
         // M66.1: 掩护人拆出后（was_screening 变为 false）必须在 2.2s 内持续保留 Roll/Pop 选项，
         // 否则 0.3s 后下一次决策帧会立刻丢弃顺下切回 relocate，导致“只挡不拆”。
         let continuing_pnr_roll_or_pop = !was_screening
@@ -1186,7 +1191,7 @@ impl SimulationEngine {
                     | abort_flags::PASS_IN_FLIGHT
                     | abort_flags::SHOT_RELEASED,
             });
-        } else if has_handler && (!handler_is_driving || h_dist_rim > 6.5) {
+        } else if has_handler && (!handler_is_driving || h_dist_rim > 6.5 || is_holding_screen || (was_screening && !is_offball_screen && dist_to_handler < 3.6)) {
             let handler_belief = &belief.actors[handler_slot];
             let handler_calling_screen = handler_belief.signal_cue == PublicCue::CallScreen as u8;
             let called_me_for_screen =
@@ -1276,14 +1281,12 @@ impl SimulationEngine {
             });
             let already_bs_this_handler = harness.intent.kind == IntentKind::SetScreen
                 && harness.intent.target_slot == handler_slot as u8;
-            let max_h_def_d = if is_tactical_bs_screener {
-                3.25
+            let max_h_def_d = if already_bs_this_handler || is_tactical_bs_screener {
+                3.30
             } else if handler_calling_screen && observer_in_frontcourt {
-                2.75
-            } else if already_bs_this_handler {
-                2.40
+                2.85
             } else {
-                1.85
+                1.95
             };
             let eligible_screener = is_good_screener
                 || is_tactical_bs_screener
@@ -1340,7 +1343,8 @@ impl SimulationEngine {
                         prev_xy,
                         scr_half_w * 2.0 + 0.20,
                     ) > 0.0
-                        || prev_to_def <= scr_half_w * 3.1;
+                        || prev_to_def <= scr_half_w * 3.1
+                        || (prev_to_def <= 3.5 && libm::hypot(prev_xy[0] - my_xy[0], prev_xy[1] - my_xy[1]) < 1.35);
                     let in_bounds = prev_xy[0].is_finite()
                         && prev_xy[1].is_finite()
                         && prev_xy[0] >= nav_bounds.min_x

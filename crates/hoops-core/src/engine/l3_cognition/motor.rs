@@ -131,9 +131,15 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         }
         let is_screen_beneficiary =
             intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
+        let is_ball_screen_wall_for_handler = is_ball_handler
+            && intent_kind == IntentKind::Drive
+            && (tb.action_cue == PlayerActionState::SetScreen as u8
+                || (tb.signal_cue == PublicCue::BallScreen as u8
+                    && tb.signal_target_slot == slot as u8));
         if team_idx == off_idx
-            && ((intent_kind == IntentKind::Cut
-                && tb.action_cue == PlayerActionState::SetScreen as u8)
+            && (is_ball_screen_wall_for_handler
+                || (intent_kind == IntentKind::Cut
+                    && tb.action_cue == PlayerActionState::SetScreen as u8)
                 || (tb.signal_cue == PublicCue::OffBallScreen as u8
                     && tb.signal_target_slot == slot as u8))
         {
@@ -363,7 +369,14 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             {
                 continue;
             }
-            let block_r = if is_screen_beneficiary {
+            let is_rubbing_ball_screen = is_ball_handler
+                && intent_kind == IntentKind::Drive
+                && (tb.action_cue == PlayerActionState::SetScreen as u8
+                    || (tb.signal_cue == PublicCue::BallScreen as u8
+                        && tb.signal_target_slot == slot as u8));
+            let block_r = if is_rubbing_ball_screen {
+                0.62
+            } else if is_screen_beneficiary {
                 0.78
             } else if intent_kind == IntentKind::SetScreen {
                 0.88
@@ -1108,10 +1121,23 @@ impl SimulationEngine {
                                     my_xy,
                                     contact_span + 0.25,
                                 ) > 0.0;
-                            // 掩护成立的物理条件：要么身体已切入追防线段产生真实绕行增量，要么已紧贴追防人 2 倍接触包络内
+                            // 掩护成立的物理条件：已切入追防线段、紧贴追防人接触包络，或已在持球人掩护区（<=2.95m）内立定等待持球人将防守人引入墙面
+                            // （若追防人此刻位于掩护人背后视野外，仍允许合法立定架墙并转向篮筐/追防侧观察）
                             let reach_mult = if h.motor.holding_screen { 2.55 } else { 2.35 };
-                            let def_in_screen_reach = best_d.is_finite()
-                                && (blocks_pursuit || scr_to_chase_def <= contact_span * reach_mult);
+                            let scr_to_tgt =
+                                libm::hypot(tgt_xy[0] - my_xy[0], tgt_xy[1] - my_xy[1]);
+                            let def_in_screen_reach = if best_d.is_finite() {
+                                blocks_pursuit
+                                    || scr_to_chase_def <= contact_span * reach_mult
+                                    || (scr_to_tgt <= 2.95 && best_d <= 4.0)
+                            } else {
+                                scr_to_tgt <= 2.95
+                            };
+                            let screen_face_xy = if best_d.is_finite() {
+                                chase_xy
+                            } else {
+                                [rim_xy.0, rim_xy.1]
+                            };
                             let plant_r = if h.motor.holding_screen || blocks_pursuit {
                                 scr_half_w * 2.8
                             } else {
@@ -1134,7 +1160,7 @@ impl SimulationEngine {
                                         None
                                     },
                                     planted_stance,
-                                    chase_xy,
+                                    screen_face_xy,
                                 )
                             } else if cur_spd > v_plant
                                 && rem_to_plant <= d_brake_to_plant + cur_spd * 0.10
@@ -1144,7 +1170,7 @@ impl SimulationEngine {
                                     SpeedMode::HoldGround,
                                     None,
                                     false,
-                                    chase_xy,
+                                    screen_face_xy,
                                 )
                             } else if raw_scr_dist <= d_brake + plant_r {
                                 (

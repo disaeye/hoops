@@ -1430,4 +1430,177 @@ mod m9_m10_architecture_tests {
             "2-defender overlap too high: {swarm_2_non_blitz_ticks}/{fc_ticks} ({swarm_2_pct:.1}%)"
         );
     }
+    #[test]
+    fn pnr_ball_screen_plants_against_drop_and_handler_rubs_shoulder_symmetrically() {
+        for off_idx in [0usize, 1usize] {
+            let def_idx = 1 - off_idx;
+            let attack_dir = if off_idx == 0 { 1.0_f64 } else { -1.0_f64 };
+            let mut engine = make_live_engine(981);
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            engine.state.ball.ball_state = crate::enums::BallState::Dribble;
+            let h_slot = off_idx * 5;
+            let s_slot = off_idx * 5 + 4;
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+            engine.state.ball.position_m = [attack_dir * 5.6, attack_dir * 1.2, 0.9];
+
+            // Handler at top of key, screener planted at hip-side anchor, defender playing 2.2m Drop
+            let off_coords = [
+                (attack_dir * 5.6, attack_dir * 1.2),
+                (attack_dir * 12.2, attack_dir * 6.4),
+                (attack_dir * 12.2, -attack_dir * 6.4),
+                (attack_dir * 8.2, -attack_dir * 4.8),
+                (attack_dir * 6.9, attack_dir * 0.2),
+            ];
+            let def_coords = [
+                (attack_dir * 7.6, attack_dir * 0.8), // Drop ~2.04m off handler
+                (attack_dir * 11.4, attack_dir * 5.6),
+                (attack_dir * 11.4, -attack_dir * 5.6),
+                (attack_dir * 8.8, -attack_dir * 4.0),
+                (attack_dir * 9.3, attack_dir * 0.1), // Big dropping in paint
+            ];
+            for i in 0..5 {
+                let or = engine.state.team_states[off_idx].active_lineup_slots[i] as usize;
+                let dr = engine.state.team_states[def_idx].active_lineup_slots[i] as usize;
+                let op = &mut engine.state.players[or];
+                op.x_m = off_coords[i].0;
+                op.y_m = off_coords[i].1;
+                op.vx_m_s = 0.0;
+                op.vy_m_s = 0.0;
+                op.facing_rad = if i == 4 {
+                    libm::atan2(off_coords[0].1 - off_coords[4].1, off_coords[0].0 - off_coords[4].0)
+                } else if attack_dir > 0.0 {
+                    0.0
+                } else {
+                    std::f64::consts::PI
+                };
+                let dp = &mut engine.state.players[dr];
+                dp.x_m = def_coords[i].0;
+                dp.y_m = def_coords[i].1;
+                dp.vx_m_s = 0.0;
+                dp.vy_m_s = 0.0;
+                dp.facing_rad = if attack_dir > 0.0 { std::f64::consts::PI } else { 0.0 };
+            }
+            engine.state.sim_tick += 1;
+            engine.update_all_player_beliefs();
+            // Screener has arrived at anchor and braked to 0 m/s
+            engine.player_harnesses[s_slot].intent = crate::engine::l3_cognition::harness::ActiveIntent {
+                kind: IntentKind::SetScreen,
+                target_slot: h_slot as u8,
+                target_xy: [off_coords[4].0, off_coords[4].1],
+                commit_ticks: 14,
+                elapsed_ticks: 4,
+                abort_mask: 0,
+                start_tick: engine.state.sim_tick,
+                utility: 1.2,
+                action_engaged: false,
+            };
+            engine.translate_all_intents_to_motor(off_idx, def_idx);
+
+            assert_eq!(
+                engine.player_harnesses[s_slot].motor.action_override,
+                Some(PlayerActionState::SetScreen),
+                "off_idx={off_idx}: screener at anchor with Drop defender must legally plant SetScreen"
+            );
+            let sr = engine.state.team_states[off_idx].active_lineup_slots[4] as usize;
+            engine.state.players[sr].action_state = PlayerActionState::SetScreen;
+
+            // Refresh beliefs so handler observes planted SetScreen, then drive rubbing past screener
+            engine.state.sim_tick += 1;
+            engine.update_all_player_beliefs();
+            let h_set = engine.extract_affordances(h_slot, off_idx, def_idx);
+            let drive = h_set
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::Drive)
+                .expect("handler must have Drive affordance off planted screen");
+            assert!(
+                drive.coach_alignment > 0.0,
+                "off_idx={off_idx}: handler Drive must recognize and align with planted screen"
+            );
+            // Verify roller-tracking + weak-side LowMan Tag when screener slips/rolls
+            engine.player_harnesses[s_slot].belief.actors[s_slot].signal_cue =
+                crate::engine::l3_cognition::harness::PublicCue::SlipOrRoll as u8;
+            let big_def_slot = def_idx * 5 + 4;
+            engine.player_harnesses[big_def_slot].belief.actors[s_slot].action_cue =
+                PlayerActionState::Sprint as u8;
+            engine.player_harnesses[big_def_slot].belief.actors[s_slot].signal_cue =
+                crate::engine::l3_cognition::harness::PublicCue::SlipOrRoll as u8;
+            let big_set = engine.extract_affordances(big_def_slot, off_idx, def_idx);
+            assert!(
+                big_set
+                    .as_slice()
+                    .iter()
+                    .any(|a| a.kind == IntentKind::DenyPass && usize::from(a.target_slot) == s_slot),
+                "off_idx={off_idx}: screener's defender must track active roller with DenyPass"
+            );
+        }
+    }
+
+    #[test]
+    fn live_5v5_halfcourt_produces_planted_pnr_screens_and_rub_drives() {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            985,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        let mut planted_ticks = 0usize;
+        let mut rub_drive_ticks = 0usize;
+        for _ in 0..1200 {
+            let _ = engine.step(&mut sink);
+            if engine.state.game_phase != crate::enums::GamePhase::LiveBall
+                || !engine.state.ball_in_frontcourt
+            {
+                continue;
+            }
+            let Some(poss) = engine.state.possession_side else {
+                continue;
+            };
+            let off_idx = if poss == CommandSide::Home { 0 } else { 1 };
+            let Some(h_slot) = engine.state.ball.owner_slot.map(usize::from) else {
+                continue;
+            };
+            if h_slot / 5 != off_idx {
+                continue;
+            }
+            let h_r = engine.state.team_states[off_idx].active_lineup_slots[h_slot % 5] as usize;
+            let hx = engine.state.players[h_r].x_m;
+            let hy = engine.state.players[h_r].y_m;
+            let h_driving = engine.player_harnesses[h_slot].intent.kind == IntentKind::Drive;
+            for p_pos in 0..5 {
+                let s_slot = off_idx * 5 + p_pos;
+                if s_slot == h_slot {
+                    continue;
+                }
+                let s_r = engine.state.team_states[off_idx].active_lineup_slots[p_pos] as usize;
+                if engine.state.players[s_r].action_state == PlayerActionState::SetScreen {
+                    planted_ticks += 1;
+                    let d = libm::hypot(
+                        engine.state.players[s_r].x_m - hx,
+                        engine.state.players[s_r].y_m - hy,
+                    );
+                    if h_driving && d <= 2.1 {
+                        rub_drive_ticks += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            planted_ticks >= 15,
+            "expected real planted screens in live 5v5, got {planted_ticks}"
+        );
+        assert!(
+            rub_drive_ticks >= 1,
+            "expected handler to actually rub/drive off a planted screen in live 5v5, got {rub_drive_ticks} (planted_ticks={planted_ticks})"
+        );
+    }
+
 }

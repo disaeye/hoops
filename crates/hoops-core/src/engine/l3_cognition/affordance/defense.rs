@@ -1230,7 +1230,7 @@ impl SimulationEngine {
             spacing_value: 0.0,
             coach_alignment: 0.0,
             risk_cost: eq.risk_cost,
-            commit_ticks: 4,
+            commit_ticks: 6,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::PASS_IN_FLIGHT
@@ -1680,6 +1680,71 @@ impl SimulationEngine {
                             | abort_flags::SHOT_RELEASED
                             | abort_flags::ARRIVED_TARGET,
                     });
+                }
+            }
+        }
+
+        // 顺下延续追踪（Roller Tracking）与弱侧 LowMan 收口卡位（Tag the Roller）：
+        // 掩护人拆出顺下后，对位大个子沿“顺下人→篮筐”走廊持续护筐截断传球；若对位大个子已失位，弱侧 LowMan 主动内收 Tag 顺下路线。
+        if !guarding_active_screener && ctx.my_off_slip_or_roll && my_off_belief.active {
+            let r_to_rim_x = ctx.rim_xy.0 - ctx.my_off_xy[0];
+            let r_to_rim_y = ctx.rim_xy.1 - ctx.my_off_xy[1];
+            let r_to_rim_len = libm::hypot(r_to_rim_x, r_to_rim_y).max(0.25);
+            let (tx, ty) = ctx.nav_bounds.clamp(
+                ctx.my_off_xy[0] + (r_to_rim_x / r_to_rim_len) * 1.05,
+                ctx.my_off_xy[1] + (r_to_rim_y / r_to_rim_len) * 1.05,
+            );
+            out.push(Affordance {
+                kind: IntentKind::DenyPass,
+                target_slot: ctx.my_off_slot as u8,
+                target_xy: [tx, ty],
+                expected_value: eq.expected_value + 0.10,
+                spacing_value: 0.0,
+                coach_alignment: 0.08,
+                risk_cost: 0.04,
+                commit_ticks: 6,
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::BALL_OWNER_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED,
+            });
+        } else if !guarding_active_screener
+            && ctx.shell.role == ShellRole::LowMan
+            && ctx.any_roller_visible
+        {
+            for o_pos in 0..5 {
+                let o_slot = ctx.off_idx * 5 + o_pos;
+                if o_slot == ctx.my_off_slot
+                    || !belief.actors[o_slot].active
+                    || belief.actors[o_slot].signal_cue != PublicCue::SlipOrRoll as u8
+                {
+                    continue;
+                }
+                let rxy = belief.actors[o_slot].pos_xy;
+                let r_dist_rim = libm::hypot(ctx.rim_xy.0 - rxy[0], ctx.rim_xy.1 - rxy[1]);
+                if r_dist_rim < 6.2 {
+                    let r_to_rim_x = ctx.rim_xy.0 - rxy[0];
+                    let r_to_rim_y = ctx.rim_xy.1 - rxy[1];
+                    let r_len = r_dist_rim.max(0.25);
+                    let (tag_x, tag_y) = ctx.nav_bounds.clamp(
+                        rxy[0] + (r_to_rim_x / r_len) * 1.10,
+                        rxy[1] + (r_to_rim_y / r_len) * 1.10,
+                    );
+                    out.push(Affordance {
+                        kind: IntentKind::HelpRim,
+                        target_slot: o_slot as u8,
+                        target_xy: [tag_x, tag_y],
+                        expected_value: BASE_POSS_EPV * 0.90,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.06,
+                        risk_cost: ctx.shooter_gravity * ctx.shooter_gravity * 0.14,
+                        commit_ticks: 6,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::PASS_IN_FLIGHT
+                            | abort_flags::SHOT_RELEASED,
+                    });
+                    break;
                 }
             }
         }

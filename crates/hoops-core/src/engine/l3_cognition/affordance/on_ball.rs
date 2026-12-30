@@ -488,9 +488,8 @@ impl SimulationEngine {
         let fatigue_penalty = crate::rotation::player_fatigue(p_self, &self.tunables);
         let rhythm_score =
             p_self.rhythm_score + self.state.team_states[ctx.off_idx].team_momentum * 0.25;
-        let pnr_read_active = ctx.nearby_screener_xy.is_some()
-            && ctx.corridor.close_def_count < 2
-            && self.state.play_phase_elapsed_ds[ctx.off_idx] <= 14;
+        let pnr_read_active =
+            ctx.nearby_screener_xy.is_some() && ctx.corridor.close_def_count < 2;
 
         // 犯规罚球 Bonus 规则价值（进入 Bonus 后突破造犯规直接获得两次罚球期望得分）
         let bonus_active = crate::rules::is_team_in_bonus(
@@ -526,8 +525,10 @@ impl SimulationEngine {
                 let px = -suy;
                 let py = sux;
                 for side_sgn in [-1.0_f64, 1.0_f64] {
-                    let tx = sx + px * side_sgn * 1.05 + ux * 1.35;
-                    let ty = sy + py * side_sgn * 1.05 + uy * 1.35;
+                    // 真实擦肩几何：掩护人肩半宽(~0.34m) + 持球人肩半宽(~0.26m) + 0.18m 擦肩余量 = 0.78m，
+                    // 迫使追防人无法从持球人与掩护人缝隙中直接穿过，必须撞墙或绕行
+                    let tx = sx + px * side_sgn * 0.78 + ux * 1.45;
+                    let ty = sy + py * side_sgn * 0.78 + uy * 1.45;
                     let tl = libm::hypot(tx, ty);
                     if tl > 0.5 && ray_count < 7 {
                         ray_dirs[ray_count] = (tx / tl, ty / tl);
@@ -1980,7 +1981,13 @@ impl SimulationEngine {
                     ca
                 },
                 risk_cost: ctx.bc_urgency * 0.90,
-                commit_ticks: if ctx.approaching_screener { 6 } else { 4 },
+                commit_ticks: if ctx.approaching_screener {
+                    let s_pos = belief.actors[usize::from(s_slot)].pos_xy;
+                    let s_dist = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
+                    ((s_dist / 5.5) * 10.0).ceil().clamp(6.0, 12.0) as u8
+                } else {
+                    6
+                },
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::SCREEN_CONTACT,
