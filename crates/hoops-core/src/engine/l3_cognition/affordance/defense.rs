@@ -649,42 +649,57 @@ impl SimulationEngine {
         }
 
         let my_d_est = libm::hypot(target_xy[0] - ctx.my_xy[0], target_xy[1] - ctx.my_xy[1]);
-        // 覆盖油漆区护筐位向弱侧底角/翼侧长传（~7.0–9.5m）的飞行期提前扑防，避免收缩 LowMan 被 6m 截断而原地不动
+        // 去中心化单一主扑防者共识（0-alloc、严格全序、零距离死区、180° 主客对称）：
+        // 全部 5 名防守人按同一公开运动学 ETA（对位人含 0.12s 职责连续性优先）选出唯一 1 名扑防人，
+        // 杜绝多人同时扑向同一接球点；若更快队友替原对位人扑防，原对位人自动 X-Out 轮转补防该队友空出的进攻人。
         if my_d_est < 10.5 {
             let mut min_other_def_to_target = 99.0_f64;
-            let mut closer_closeout_mate = false;
+            let mut best_responder_pos: Option<usize> = None;
+            let mut best_responder_eta = f64::INFINITY;
             for d_pos in 0..5 {
                 let d_slot = ctx.def_idx * 5 + d_pos;
-                if d_slot == ctx.slot || !belief.actors[d_slot].active {
+                if !belief.actors[d_slot].active {
                     continue;
                 }
                 let ds = &belief.actors[d_slot];
-                let to_t_x = target_xy[0] - ds.pos_xy[0];
-                let to_t_y = target_xy[1] - ds.pos_xy[1];
-                let td_target = libm::hypot(to_t_x, to_t_y);
-                if td_target < min_other_def_to_target {
+                let td_target =
+                    libm::hypot(target_xy[0] - ds.pos_xy[0], target_xy[1] - ds.pos_xy[1]);
+                if d_slot != ctx.slot && td_target < min_other_def_to_target {
                     min_other_def_to_target = td_target;
                 }
-                let closing_v = if td_target > 0.15 {
-                    (ds.vel_xy[0] * to_t_x + ds.vel_xy[1] * to_t_y) / td_target
+                let d_r = self.state.team_states[ctx.def_idx].active_lineup_slots[d_pos];
+                let (d_spd, d_acc) = if d_r != ROSTER_IDX_NONE {
+                    let dsnap = &self.teams[ctx.def_idx].players[usize::from(d_r) % 15];
+                    (
+                        crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                            &self.tunables,
+                            dsnap,
+                        )
+                        .max(4.5),
+                        crate::world_physics::ground_decel_mps2(
+                            dsnap.attributes[AttrIdx::Acceleration],
+                            dsnap.physical.weight_kg,
+                        ),
+                    )
                 } else {
-                    0.0
+                    (6.5, 7.5)
                 };
-                if (td_target + 0.35 < my_d_est)
-                    || (closing_v > 1.8
-                        && (td_target + 0.25 < my_d_est
-                            || (libm::fabs(td_target - my_d_est) <= 0.25 && d_pos < ctx.pos_idx)))
-                    || (libm::fabs(td_target - my_d_est) <= 0.20 && d_pos < ctx.pos_idx)
-                {
-                    closer_closeout_mate = true;
+                let mut eta =
+                    kinematic_arrival_time_s(ds.pos_xy, ds.vel_xy, target_xy, d_spd, d_acc);
+                let d_matchup_slot = ctx.off_idx * 5 + usize::from(ctx.eff_matchups[d_pos]).min(4);
+                if est_recv_slot == Some(d_matchup_slot) {
+                    // 职责连续性优先：运动学耗时相近时由原对位人自己回扑，避免无谓乱换对位
+                    eta = (eta - 0.12).max(0.0);
+                }
+                // 严格全序（1e-9 容差内按 d_pos 破平），数学上保证全队最多 1 人赢得扑防权
+                if eta + 1.0e-9 < best_responder_eta {
+                    best_responder_eta = eta;
+                    best_responder_pos = Some(d_pos);
                 }
             }
 
-            let landing_unguarded = min_other_def_to_target >= 1.80;
-            let is_my_matchup_target = est_recv_slot == Some(ctx.my_off_slot);
-            let appropriate_responder = is_my_matchup_target || !closer_closeout_mate;
-
-            if landing_unguarded && appropriate_responder {
+            let landing_unguarded = min_other_def_to_target >= 1.65;
+            if landing_unguarded && best_responder_pos == Some(ctx.pos_idx) {
                 out.push(Affordance {
                     kind: IntentKind::RotateCloseout,
                     target_slot: est_recv_slot.map_or(0xFF, |s| s as u8),
@@ -700,6 +715,36 @@ impl SimulationEngine {
                         | abort_flags::SHOT_RELEASED
                         | abort_flags::ARRIVED_TARGET,
                 });
+            } else if landing_unguarded && est_recv_slot == Some(ctx.my_off_slot) {
+                if let Some(resp_pos) = best_responder_pos.filter(|&rp| rp != ctx.pos_idx) {
+                // X-Out 二线轮转：我的对位人正在接球且更快队友已替我扑防，我顺势轮转接管该队友空出的进攻人
+                let vac_off_pos = usize::from(ctx.eff_matchups[resp_pos]).min(4);
+                let vac_off_slot = ctx.off_idx * 5 + vac_off_pos;
+                if belief.actors[vac_off_slot].active && Some(vac_off_slot) != est_recv_slot {
+                    let vxy = belief.actors[vac_off_slot].pos_xy;
+                    let rx = ctx.rim_xy.0 - vxy[0];
+                    let ry = ctx.rim_xy.1 - vxy[1];
+                    let rl = libm::hypot(rx, ry).max(0.2);
+                    let (xout_x, xout_y) = ctx.nav_bounds.clamp(
+                        vxy[0] + (rx / rl) * 0.95,
+                        vxy[1] + (ry / rl) * 0.95,
+                    );
+                    out.push(Affordance {
+                        kind: IntentKind::RotateCloseout,
+                        target_slot: vac_off_slot as u8,
+                        target_xy: [xout_x, xout_y],
+                        expected_value: BASE_POSS_EPV * 0.80,
+                        spacing_value: 0.0,
+                        coach_alignment: 0.0,
+                        risk_cost: 0.05,
+                        commit_ticks: 4,
+                        abort_mask: abort_flags::POSSESSION_CHANGED
+                            | abort_flags::BALL_OWNER_CHANGED
+                            | abort_flags::SHOT_RELEASED
+                            | abort_flags::ARRIVED_TARGET,
+                    });
+                }
+                }
             }
         }
     }
@@ -1598,8 +1643,23 @@ impl SimulationEngine {
         {
             if let Some(vac_xy) = ctx.shell.vacated_low_man_off_xy {
                 let d_to_vac = libm::hypot(ctx.my_xy[0] - vac_xy[0], ctx.my_xy[1] - vac_xy[1]);
-                let xout_eligible =
-                    ctx.shell.role == ShellRole::WeakSidePerimeter || d_to_vac < 6.8;
+                let closer_xout_mate = (0..5).any(|dp| {
+                    dp != ctx.pos_idx && {
+                        let ds = ctx.def_idx * 5 + dp;
+                        belief.actors[ds].active
+                            && libm::hypot(
+                                belief.actors[ds].pos_xy[0] - vac_xy[0],
+                                belief.actors[ds].pos_xy[1] - vac_xy[1],
+                            ) + 0.25
+                                < d_to_vac
+                            && libm::hypot(
+                                belief.actors[ds].pos_xy[0] - ctx.rim_xy.0,
+                                belief.actors[ds].pos_xy[1] - ctx.rim_xy.1,
+                            ) > 3.65
+                    }
+                });
+                let xout_eligible = !closer_xout_mate
+                    && (ctx.shell.role == ShellRole::WeakSidePerimeter || d_to_vac < 6.8);
                 if xout_eligible {
                     let (rx, ry) = ctx.nav_bounds.clamp(
                         ctx.my_off_xy[0] * 0.44 + vac_xy[0] * 0.56,
@@ -1803,8 +1863,21 @@ impl SimulationEngine {
         let or_ux = off_to_rim_x / off_to_rim_len;
         let or_uy = off_to_rim_y / off_to_rim_len;
 
-        // 5v5 统一零和状态视图（0-alloc、纯 WorldBelief）：
-        // 以共享状态价值函数 V_off(s) 直接最小化对手全队期望得分（自然涌现沉退/扑防/智能夹击/拒绝放空射手/防扎堆）
+        // 锚点 12：持球人篮筐侧 1.05m（用于前瞻主防人收敛以及评估是否确实需要单人补扑/夹击）
+        let ball_anchor_xy = {
+            let (bx, by) = ctx.nav_bounds.clamp(
+                ctx.handler_xy[0] + (h_to_rim_x / h_dist_rim) * 1.05,
+                ctx.handler_xy[1] + (h_to_rim_y / h_dist_rim) * 1.05,
+            );
+            [bx, by]
+        };
+
+        // 5v5 统一零和状态视图（0-alloc、纯 WorldBelief、Stackelberg 队友运动学前瞻）：
+        // 打破“把队友钉死在静止位置导致 3 人同时扑防一个空位接球”的 Cournot 同步扎堆：
+        // - 已知有效主防人（onball_def_pos）在 MPC 时域 DEF_MPC_TAU_S 内必然向持球人收敛；
+        // - 若主防人被彻底甩开（ETA > 0.55s）且存在更快的唯一无球协防扑防者，其余队友前瞻该唯一协防者收敛向球，
+        //   从而让非主扑防者评估 ball_anchor_xy 时的边际降分收益自然跌近 0，自觉留守各自对位或执行二线轮转。
+        const DEF_MPC_TAU_S: f64 = 0.45;
         let off_lineup = &self.state.team_states[ctx.off_idx].active_lineup_slots;
         let def_lineup = &self.state.team_states[ctx.def_idx].active_lineup_slots;
         let off_players = &self.teams[ctx.off_idx].players;
@@ -1819,9 +1892,117 @@ impl SimulationEngine {
             ctx.attack_dir,
             self.state.shot_clock_ds.unwrap_or(self.state.game_clock_ds),
         );
-        // 若主防人不在近身或处于弱侧，无此防守人时的基准进攻 EPV（用于计算本防守人站位挽回的真实边际 EPV）
+        let mut pred_state = base_state;
+        if ctx.has_handler {
+            let onball_def_pos_opt = (0..5)
+                .find(|&dp| usize::from(ctx.eff_matchups[dp]).min(4) == handler_pos);
+            let mut def_ball_eta = [f64::INFINITY; 5];
+            for dp in 0..5 {
+                let ds_slot = ctx.def_idx * 5 + dp;
+                if !belief.actors[ds_slot].active {
+                    continue;
+                }
+                let dr = def_lineup[dp];
+                let (d_spd, d_acc) = if dr != ROSTER_IDX_NONE {
+                    let dsnap = &def_players[usize::from(dr) % 15];
+                    (
+                        crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                            &self.tunables,
+                            dsnap,
+                        )
+                        .max(4.5),
+                        crate::world_physics::ground_decel_mps2(
+                            dsnap.attributes[AttrIdx::Acceleration],
+                            dsnap.physical.weight_kg,
+                        ),
+                    )
+                } else {
+                    (6.4, 7.5)
+                };
+                def_ball_eta[dp] = kinematic_arrival_time_s(
+                    belief.actors[ds_slot].pos_xy,
+                    belief.actors[ds_slot].vel_xy,
+                    ball_anchor_xy,
+                    d_spd,
+                    d_acc,
+                );
+            }
+            let advance_toward_ball = |pos: [f64; 2], eta: f64, tau: f64| -> [f64; 2] {
+                if !eta.is_finite() || eta <= 1.0e-6 {
+                    return ball_anchor_xy;
+                }
+                // 使用含初速与制动转向物理的运动学 ETA 比例推进，避免忽略惯性瞬移
+                let frac = (tau / eta).clamp(0.0, 1.0);
+                let (nx, ny) = ctx.nav_bounds.clamp(
+                    pos[0] + (ball_anchor_xy[0] - pos[0]) * frac,
+                    pos[1] + (ball_anchor_xy[1] - pos[1]) * frac,
+                );
+                [nx, ny]
+            };
+            // 1) 前瞻名义/有效主防人向持球人收敛（0-alloc、180° 对称）
+            let mut onball_eta = f64::INFINITY;
+            if let Some(ob_pos) = onball_def_pos_opt {
+                if ob_pos != ctx.pos_idx && pred_state.def_active[ob_pos] {
+                    onball_eta = def_ball_eta[ob_pos];
+                    pred_state.def_xy[ob_pos] = advance_toward_ball(
+                        pred_state.def_xy[ob_pos],
+                        onball_eta,
+                        DEF_MPC_TAU_S,
+                    );
+                }
+            }
+            // 2) 若主防人被明显甩开（onball_eta > 0.55s），找出唯一最快无球协防扑防者；
+            //    其余队友前瞻该唯一协防者向球收敛，避免 2–3 名无球防守人同时扑向同一个空位持球人
+            let mut fastest_helper_pos: Option<usize> = None;
+            let mut fastest_helper_eta = f64::INFINITY;
+            for dp in 0..5 {
+                if Some(dp) == onball_def_pos_opt || !pred_state.def_active[dp] {
+                    continue;
+                }
+                if def_ball_eta[dp] + 1.0e-9 < fastest_helper_eta {
+                    fastest_helper_eta = def_ball_eta[dp];
+                    fastest_helper_pos = Some(dp);
+                }
+            }
+            if onball_eta > 0.55 {
+                if let Some(fh_pos) = fastest_helper_pos
+                    .filter(|&fp| fp != ctx.pos_idx && fastest_helper_eta + 0.15 < onball_eta)
+                {
+                    pred_state.def_xy[fh_pos] = advance_toward_ball(
+                        pred_state.def_xy[fh_pos],
+                        fastest_helper_eta,
+                        DEF_MPC_TAU_S,
+                    );
+                }
+            }
+            // 3) 任何其他已在近区明显高速冲向球的队友，沿其公开观测速度前瞻 0.35s
+            for dp in 0..5 {
+                if dp == ctx.pos_idx
+                    || Some(dp) == onball_def_pos_opt
+                    || !pred_state.def_active[dp]
+                {
+                    continue;
+                }
+                let pxy = base_state.def_xy[dp];
+                let pvel = base_state.def_vel[dp];
+                let dx = ball_anchor_xy[0] - pxy[0];
+                let dy = ball_anchor_xy[1] - pxy[1];
+                let dist = libm::hypot(dx, dy);
+                if dist > 0.3 && dist < 3.5 {
+                    let closing_v = (pvel[0] * dx + pvel[1] * dy) / dist;
+                    if closing_v > 1.5 {
+                        let (nx, ny) = ctx
+                            .nav_bounds
+                            .clamp(pxy[0] + pvel[0] * 0.35, pxy[1] + pvel[1] * 0.35);
+                        pred_state.def_xy[dp] = [nx, ny];
+                    }
+                }
+            }
+        }
+
+        // 若主防人不在近身或处于弱侧，无此防守人时的基准进攻 EPV（基于同一前瞻状态，保证边际效用一致）
         let v_absent = {
-            let mut s_abs = base_state;
+            let mut s_abs = pred_state;
             s_abs.def_active[ctx.pos_idx] = false;
             eval_offensive_state_epv(
                 &self.geom,
@@ -1834,12 +2015,45 @@ impl SimulationEngine {
             .v_total
         };
 
-        // 连续失分场 L_static(p) = V_off(s(p)) + CoachRiskPrior(p) + Geometry/RuleConstraints(p)
+        // 连续失分场 L_static(p) = V_off(pred(p)) + RoleDiscipline(p) + CoachRiskPrior(p) + Geometry/RuleConstraints(p)
+        // 真正把已算出的 1v1 对位、动态壳层角色（ShellRole）与教练防守角色（DefensiveRole）接入连续均衡求解器
         let help_agg_delta = f64::from(coach.help_aggressiveness) - 0.5;
         let perim_press_delta = f64::from(coach.perimeter_pressure) - 0.5;
         let screen_cov_delta = offball_screen_weight - 1.0;
+        let my_def_role = coach.def_roles[ctx.pos_idx];
+        let (role_man_bias, role_help_bias, role_nail_bias) = match ctx.shell.role {
+            ShellRole::StrongSideDeny => (0.16_f64, -0.06_f64, 0.0_f64),
+            ShellRole::LowMan => {
+                let man_b = if rim_threat_p > 0.35 { -0.04 } else { 0.06 };
+                (man_b, 0.14, 0.0)
+            }
+            ShellRole::NailHelper => (
+                0.08,
+                0.02,
+                if ctx.shell.handler_penetrating_perimeter {
+                    0.12
+                } else {
+                    0.0
+                },
+            ),
+            ShellRole::WeakSidePerimeter => (0.10, -0.02, 0.0),
+            ShellRole::OnBall => (0.12, 0.0, 0.0),
+        };
+        let (archetype_man_bias, archetype_help_bias) = match my_def_role {
+            crate::DefensiveRole::OffBallChaser => (0.10_f64, -0.06_f64),
+            crate::DefensiveRole::RimAnchor => (-0.04, 0.10),
+            crate::DefensiveRole::Roamer => (-0.02, 0.06),
+            crate::DefensiveRole::PoaStopper => (0.06, -0.02),
+            crate::DefensiveRole::SwitchWing => (0.04, 0.0),
+        };
+        let total_man_discipline =
+            (0.14 + role_man_bias + archetype_man_bias + perim_press_delta * 0.14 + screen_cov_delta * 0.22)
+                .clamp(0.02, 0.48);
+        let total_help_discipline = (help_agg_delta * 0.14 + role_help_bias + archetype_help_bias)
+            .clamp(-0.18, 0.28);
+
         let eval_static_loss = |pt: [f64; 2]| -> f64 {
-            let mut s = base_state;
+            let mut s = pred_state;
             s.def_xy[ctx.pos_idx] = pt;
             let ev = eval_offensive_state_epv(
                 &self.geom,
@@ -1851,7 +2065,7 @@ impl SimulationEngine {
             );
             let mut loss = ev.v_total;
 
-            // (a) 教练连续风险偏好微调（不推翻零和 EPV，仅在均衡附近体现策略倾向：激进协防 vs 沉退/紧逼外线）
+            // (a) 对位人职责 + 壳层角色/防守职能 + 教练连续风险偏好（纯连续平滑项，无硬截断）
             let d_help = libm::hypot(pt[0] - help_anchor_xy[0], pt[1] - help_anchor_xy[1]);
             let t_help = d_help / my_max_spd;
             let d_man = libm::hypot(pt[0] - off_lead_xy[0], pt[1] - off_lead_xy[1]);
@@ -1859,10 +2073,13 @@ impl SimulationEngine {
             let close_deficit = (t_close - pass_flight_t * 0.62).max(0.0);
             let open_frac = close_deficit / (close_deficit + 0.30);
 
-            loss += help_agg_delta * 0.14 * rim_threat_p * (t_help / (t_help + 0.52));
-            loss += (perim_press_delta * 0.14 + screen_cov_delta * 0.22)
-                * man_shot_epv.min(1.2)
-                * open_frac;
+            loss += total_help_discipline * rim_threat_p * (t_help / (t_help + 0.52));
+            loss += total_man_discipline * man_shot_epv.min(1.25) * open_frac;
+            if role_nail_bias > 0.0 {
+                let d_nail = libm::hypot(pt[0] - ctx.shell.nail_xy[0], pt[1] - ctx.shell.nail_xy[1]);
+                let t_nail = d_nail / my_max_spd;
+                loss += role_nail_bias * (t_nail / (t_nail + 0.55));
+            }
             // (b) 贴防内侧几何约束（平滑衰减，零 3.2m 阶跃悬崖）与球-你-人视野微偏
             let rel_x = pt[0] - off_lead_xy[0];
             let rel_y = pt[1] - off_lead_xy[1];
@@ -1910,14 +2127,6 @@ impl SimulationEngine {
             let (x, y) = ctx.nav_bounds.clamp(ctx.my_xy[0], -ad * paint_edge_y);
             [x, y]
         };
-        // 锚点 12：持球人篮筐侧 1.05m（扑防漏防射手或对篮下/停球持球人实施双人夹击）
-        let ball_anchor_xy = {
-            let (bx, by) = ctx.nav_bounds.clamp(
-                ctx.handler_xy[0] + (h_to_rim_x / h_dist_rim) * 1.05,
-                ctx.handler_xy[1] + (h_to_rim_y / h_dist_rim) * 1.05,
-            );
-            [bx, by]
-        };
         // 锚点 13：劈分持球人与对位人（虚晃协防 / 干扰出球路线）
         let stunt_split_xy = lerp_clamp(off_lead_xy, ctx.handler_xy, 0.50);
         // 锚点 14：弱侧 X-Out 一防二劈分（若低位协防已内收，同时兼顾对位人与放空底角）
@@ -1949,7 +2158,6 @@ impl SimulationEngine {
         }
 
         // 在身体坐标系 0.45s 物理可达速度盘 R(x, v, tau) 上求解 Bellman 一步失分最小化
-        const DEF_MPC_TAU_S: f64 = 0.45;
         let reachable = sample_reachable_velocity_disk(
             ctx.my_xy,
             my_vel,
@@ -2060,7 +2268,7 @@ impl SimulationEngine {
         };
         // 将最小失分映射为同货币防守效用（移除本防守人时的进攻 EPV 减去最优站位残余 V_off = 实际挽回的 EPV）
         let best_v_off = {
-            let mut s_opt = base_state;
+            let mut s_opt = pred_state;
             s_opt.def_xy[ctx.pos_idx] = best_goal_xy;
             eval_offensive_state_epv(
                 &self.geom,
@@ -2073,7 +2281,7 @@ impl SimulationEngine {
             .v_total
         };
         let help_v_off = {
-            let mut s_help = base_state;
+            let mut s_help = pred_state;
             s_help.def_xy[ctx.pos_idx] = help_anchor_xy;
             eval_offensive_state_epv(
                 &self.geom,

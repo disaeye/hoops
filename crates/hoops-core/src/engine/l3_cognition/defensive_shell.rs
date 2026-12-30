@@ -125,14 +125,16 @@ pub fn resolve_effective_matchups(
         let trailing_beaten = nom_dist_rim > handler_dist_rim + 1.35 && nom_d_ball > 3.10;
         let transition_gap = handler_dist_rim > geom.three_arc_radius_m + 1.2
             && (nom_d_ball > 4.20 || (nom_d_ball > 3.20 && nom_dist_rim > handler_dist_rim + 0.35));
-        (trailing_beaten || transition_gap, nom_d_ball)
+        // 轮转/协防失位：原主防人因收缩护筐等原因距接球人 > 3.5m 时，若已有队友近身完成 X-Out 扑防则平滑交叉接管
+        let rotated_far = nom_d_ball > 3.50;
+        (trailing_beaten || transition_gap || rotated_far, nom_d_ball)
     };
 
     if !nom_compromised {
         return (eff, Some(nom_pos), false);
     }
 
-    // 在球与篮筐之间（或与球平齐）按 0.25s 运动学 ETA 寻找最快到达停球走廊的防守人（Stop Ball）
+    // 在球与篮筐之间（或与球平齐）按 0.25s 运动学 ETA 寻找最快到达停球走廊的防守人（Stop Ball / X-Out 接管）
     let h_vel = belief.actors[handler_slot].vel_xy;
     let t_eta = 0.25_f64;
     let h_pred_x = handler_xy[0] + h_vel[0] * t_eta;
@@ -154,8 +156,20 @@ pub fn resolve_effective_matchups(
         let dvel = belief.actors[d_slot].vel_xy;
         let d_rim = libm::hypot(rim_xy.0 - dxy[0], rim_xy.1 - dxy[1]);
         let d_ball = libm::hypot(handler_xy[0] - dxy[0], handler_xy[1] - dxy[1]);
-        // 必须处于球前/球侧且比原主防人更近球（或处于合理可拦截距离内）
-        if d_rim <= handler_dist_rim + 0.45 && d_ball + 0.55 < nom_dist_ball && d_ball < 7.5 {
+        // 常规停球：处于球-筐之间且明显更近球；若是纯半场轮转接管（原主防人在内线而非落后于球后），
+        // 要求接管队友已实质贴近持球人（< 3.0m 且比原主防人近至少 1.2m），避免无谓乱换对位
+        let nom_behind_or_transition = !belief.actors[nom_slot].active
+            || libm::hypot(
+                rim_xy.0 - belief.actors[nom_slot].pos_xy[0],
+                rim_xy.1 - belief.actors[nom_slot].pos_xy[1],
+            ) > handler_dist_rim + 0.35
+            || handler_dist_rim > geom.three_arc_radius_m + 1.2;
+        let eligible = if nom_behind_or_transition {
+            d_rim <= handler_dist_rim + 0.45 && d_ball + 0.55 < nom_dist_ball && d_ball < 7.5
+        } else {
+            d_rim <= handler_dist_rim + 0.45 && d_ball + 1.20 < nom_dist_ball && d_ball < 4.8
+        };
+        if eligible {
             let d_pred_x = dxy[0] + dvel[0] * t_eta;
             let d_pred_y = dxy[1] + dvel[1] * t_eta;
             let d_ball_pred = libm::hypot(h_pred_x - d_pred_x, h_pred_y - d_pred_y);

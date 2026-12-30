@@ -2838,9 +2838,76 @@ impl SimulationEngine {
             }
             None => (fallback_regions, 14usize),
         };
+        let my_off_role = self.coach_intents[off_idx].slot_roles[slot % 5];
         let mut terminal_vals = [0.0_f32; 14];
         for i in 0..terminal_count {
-            terminal_vals[i] = eval_spot_epv(terminal_regions[i], true).0;
+            let rxy = terminal_regions[i];
+            let r_dist_rim = libm::hypot(rim_xy.0 - rxy[0], rim_xy.1 - rxy[1]);
+            let r_depth = (rim_xy.0 - rxy[0]) * attack_dir;
+            let r_abs_y = libm::fabs(rxy[1]);
+            let is_corner = r_depth < 3.0 && r_abs_y > 5.0;
+            let is_dunker_or_paint = r_dist_rim < 3.2;
+            let is_elbow_or_high = (3.2..=5.8).contains(&r_dist_rim) && r_abs_y < 3.5;
+            let is_perimeter_arc = r_dist_rim >= self.geom.three_arc_radius_m - 0.35;
+            let role_prior = match my_off_role {
+                crate::OffensiveRole::RollBig => {
+                    if is_dunker_or_paint {
+                        0.16_f32
+                    } else if is_elbow_or_high {
+                        0.06
+                    } else if is_corner {
+                        -0.12
+                    } else {
+                        -0.06
+                    }
+                }
+                crate::OffensiveRole::HighPostHub => {
+                    if is_elbow_or_high {
+                        0.16
+                    } else if is_perimeter_arc && !is_corner {
+                        0.05
+                    } else {
+                        -0.04
+                    }
+                }
+                crate::OffensiveRole::CornerSpacer => {
+                    if is_corner {
+                        0.14
+                    } else if is_perimeter_arc {
+                        0.05
+                    } else {
+                        -0.08
+                    }
+                }
+                crate::OffensiveRole::MovementShooter => {
+                    if is_perimeter_arc && !is_corner {
+                        0.12
+                    } else if is_corner {
+                        0.06
+                    } else {
+                        -0.08
+                    }
+                }
+                crate::OffensiveRole::PopStretchBig => {
+                    if is_perimeter_arc {
+                        0.10
+                    } else if is_elbow_or_high {
+                        0.06
+                    } else {
+                        -0.04
+                    }
+                }
+                crate::OffensiveRole::PrimaryInitiator | crate::OffensiveRole::SecondaryCreator => {
+                    if is_perimeter_arc && !is_corner {
+                        0.10
+                    } else if is_dunker_or_paint {
+                        -0.10
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            terminal_vals[i] = eval_spot_epv(rxy, true).0 + role_prior;
         }
 
         // 2. 在身体坐标系 0.45s 物理可达速度盘 R(x, v, tau) 上求解 Bellman 一步最优控制

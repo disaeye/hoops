@@ -1185,4 +1185,249 @@ mod m9_m10_architecture_tests {
             "corner EPV must not suffer false same-half penalty from center-axis teammate (y=+0.20 vs -0.20): {v_with_center_mate:.4} vs {v_with_neg_center_mate:.4}"
         );
     }
+
+    #[test]
+    fn open_catch_never_triggers_multi_defender_swarm_and_preserves_matchup_roles_symmetrically() {
+        for (off_idx, attack_dir) in [(0usize, 1.0_f64), (1usize, -1.0_f64)] {
+            let def_idx = 1 - off_idx;
+            let mut engine = make_live_engine(970 + off_idx as u64);
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            let h_slot = off_idx * 5; // pos 0 catches wide open in corner!
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+            let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+            let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+
+            // 5-out offense: pos 0 catches open in strong corner; pos 1..4 spaced at wing/top/weak-wing/weak-corner
+            let off_coords = [
+                (attack_dir * 11.4, attack_dir * 6.5),  // 0: open corner shooter with ball
+                (attack_dir * 7.2, attack_dir * 5.2),   // 1: strong wing
+                (attack_dir * 5.4, attack_dir * 0.2),   // 2: top of key
+                (attack_dir * 7.5, -attack_dir * 5.4),  // 3: weak wing
+                (attack_dir * 11.4, -attack_dir * 6.4), // 4: weak corner
+            ];
+            // Case A: nominal defender D0 is 2.8m away closing back; D1..D4 guard O1..O4.
+            let def_coords_a = [
+                (attack_dir * 11.2, attack_dir * 3.7),  // D0: 2.8m from O0 (closing back)
+                (attack_dir * 8.1, attack_dir * 4.5),   // D1: guarding O1 (strong wing)
+                (attack_dir * 6.6, attack_dir * 0.3),   // D2: guarding O2 (top)
+                (attack_dir * 8.5, -attack_dir * 4.4),  // D3: guarding O3 (weak wing)
+                (attack_dir * 11.2, -attack_dir * 4.6), // D4: guarding O4 (weak corner)
+            ];
+            for i in 0..5 {
+                let op = &mut engine.state.players[usize::from(off_lineup[i])];
+                op.x_m = off_coords[i].0;
+                op.y_m = off_coords[i].1;
+                op.vx_m_s = 0.0;
+                op.vy_m_s = 0.0;
+                let dp = &mut engine.state.players[usize::from(def_lineup[i])];
+                dp.x_m = def_coords_a[i].0;
+                dp.y_m = def_coords_a[i].1;
+                dp.vx_m_s = 0.0;
+                dp.vy_m_s = 0.0;
+            }
+            engine.state.sim_tick += 1;
+            engine.update_all_player_beliefs();
+
+            let mut ball_chasers_a = 0usize;
+            for d_pos in 0..5 {
+                let d_slot = def_idx * 5 + d_pos;
+                let set = engine.extract_affordances(d_slot, off_idx, def_idx);
+                let best = set
+                    .as_slice()
+                    .iter()
+                    .max_by(|a, b| {
+                        (a.expected_value - a.risk_cost)
+                            .total_cmp(&(b.expected_value - b.risk_cost))
+                    })
+                    .expect("defender affordance");
+                if best.kind == IntentKind::GuardBall && usize::from(best.target_slot) == h_slot {
+                    ball_chasers_a += 1;
+                }
+            }
+            assert_eq!(
+                ball_chasers_a, 1,
+                "Case A (off_idx={off_idx}): exactly 1 defender must close out on open catch, got {ball_chasers_a}"
+            );
+
+            // Case B: nominal defender D0 collapsed deep in paint (4.9m away from corner shooter O0),
+            // while strong-wing defender D1 is 3.2m away from O0.
+            // Cross-match must hand O0 to D1 and X-Out D0 to O1 -> STILL exactly 1 defender guards O0!
+            let d0 = &mut engine.state.players[usize::from(def_lineup[0])];
+            d0.x_m = attack_dir * 11.1;
+            d0.y_m = attack_dir * 1.6; // 4.9m from O0
+            let d1 = &mut engine.state.players[usize::from(def_lineup[1])];
+            d1.x_m = attack_dir * 9.0;
+            d1.y_m = attack_dir * 4.4; // ~3.19m from O0
+            engine.state.sim_tick += 1;
+            engine.update_all_player_beliefs();
+
+            let mut ball_chasers_b = 0usize;
+            let mut d1_guards_o0 = false;
+            for d_pos in 0..5 {
+                let d_slot = def_idx * 5 + d_pos;
+                let set = engine.extract_affordances(d_slot, off_idx, def_idx);
+                let best = set
+                    .as_slice()
+                    .iter()
+                    .max_by(|a, b| {
+                        (a.expected_value - a.risk_cost)
+                            .total_cmp(&(b.expected_value - b.risk_cost))
+                    })
+                    .expect("defender affordance");
+                if best.kind == IntentKind::GuardBall && usize::from(best.target_slot) == h_slot {
+                    ball_chasers_b += 1;
+                    if d_pos == 1 {
+                        d1_guards_o0 = true;
+                    }
+                }
+            }
+            assert_eq!(
+                ball_chasers_b, 1,
+                "Case B (off_idx={off_idx}): cross-match X-Out must still produce exactly 1 closeout defender, got {ball_chasers_b}"
+            );
+            assert!(
+                d1_guards_o0,
+                "Case B (off_idx={off_idx}): closer wing defender D1 must take the ball via cross-match"
+            );
+        }
+    }
+
+    #[test]
+    fn pass_flight_closeout_selects_unique_responder_even_in_former_deadzone_and_triggers_xout() {
+        for (off_idx, attack_dir) in [(0usize, 1.0_f64), (1usize, -1.0_f64)] {
+            let def_idx = 1 - off_idx;
+            let mut engine = make_live_engine(972 + off_idx as u64);
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            engine.state.ball.owner_slot = None;
+            engine.state.ball.ball_state = crate::enums::BallState::PassFlight;
+
+            let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+            let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+            // Skip pass flying toward open corner shooter O0 at (11.4, 6.4)
+            let off_coords = [
+                (attack_dir * 11.4, attack_dir * 6.4),  // 0: receiver (open corner)
+                (attack_dir * 7.2, attack_dir * 5.2),   // 1: strong wing
+                (attack_dir * 5.4, -attack_dir * 1.0),  // 2: passer
+                (attack_dir * 7.5, -attack_dir * 5.4),  // 3: weak wing
+                (attack_dir * 11.4, -attack_dir * 6.4), // 4: weak corner
+            ];
+            // D0 (matchup of O0) is 5.0m away in paint;
+            // D1 is 3.60m from O0, D2 is 3.88m from O0 (0.28m gap — inside old (0.20, 0.35] dead-zone!)
+            let def_coords = [
+                (attack_dir * 11.4, attack_dir * 1.4),  // D0: 5.0m from O0
+                (attack_dir * 7.80, attack_dir * 6.4),  // D1: 3.60m from O0
+                (attack_dir * 7.52, attack_dir * 6.4),  // D2: 3.88m from O0
+                (attack_dir * 8.6, -attack_dir * 4.2),  // D3
+                (attack_dir * 11.2, -attack_dir * 4.8), // D4
+            ];
+            for i in 0..5 {
+                let op = &mut engine.state.players[usize::from(off_lineup[i])];
+                op.x_m = off_coords[i].0;
+                op.y_m = off_coords[i].1;
+                op.vx_m_s = 0.0;
+                op.vy_m_s = 0.0;
+                let dp = &mut engine.state.players[usize::from(def_lineup[i])];
+                dp.x_m = def_coords[i].0;
+                dp.y_m = def_coords[i].1;
+                dp.vx_m_s = 0.0;
+                dp.vy_m_s = 0.0;
+            }
+            // Ball in flight from O2 toward O0
+            engine.state.ball.position_m = [attack_dir * 7.4, attack_dir * 1.4, 1.5];
+            let dx = off_coords[0].0 - engine.state.ball.position_m[0];
+            let dy = off_coords[0].1 - engine.state.ball.position_m[1];
+            let len = libm::hypot(dx, dy);
+            engine.state.ball.velocity_m_s = [(dx / len) * 14.0, (dy / len) * 14.0, 0.5];
+
+            engine.state.sim_tick += 1;
+            engine.update_all_player_beliefs();
+
+            let recv_slot = (off_idx * 5) as u8;
+            let mut closeout_on_recv = 0usize;
+            let mut d0_xout_to_vacated = false;
+            for d_pos in 0..5 {
+                let d_slot = def_idx * 5 + d_pos;
+                let set = engine.extract_affordances(d_slot, off_idx, def_idx);
+                for a in set.as_slice() {
+                    if a.kind == IntentKind::RotateCloseout {
+                        if a.target_slot == recv_slot {
+                            closeout_on_recv += 1;
+                        } else if d_pos == 0 && usize::from(a.target_slot) == off_idx * 5 + 1 {
+                            d0_xout_to_vacated = true;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                closeout_on_recv, 1,
+                "pass flight (off_idx={off_idx}): exactly 1 defender must emit RotateCloseout on receiver, got {closeout_on_recv}"
+            );
+            assert!(
+                d0_xout_to_vacated,
+                "pass flight (off_idx={off_idx}): displaced matchup defender D0 must X-Out rotate to D1's vacated shooter O1"
+            );
+        }
+    }
+
+    #[test]
+    fn live_5v5_halfcourt_possessions_never_swarm_three_defenders_onto_single_catch() {
+        let mut engine = make_live_engine(975);
+        let mut fc_ticks = 0usize;
+        let mut swarm_3plus_ticks = 0usize;
+        let mut swarm_2_non_blitz_ticks = 0usize;
+        let mut sink = NullSimSink;
+        for _ in 0..800 {
+            let _ = engine.step(&mut sink);
+            if engine.state.game_phase != crate::enums::GamePhase::LiveBall
+                || !engine.state.ball_in_frontcourt
+            {
+                continue;
+            }
+            let Some(poss) = engine.state.possession_side else {
+                continue;
+            };
+            let off_idx = if poss == CommandSide::Home { 0 } else { 1 };
+            let def_idx = 1 - off_idx;
+            fc_ticks += 1;
+            // Count how many defenders simultaneously target the same offensive slot with GuardBall/RotateCloseout
+            let mut target_counts = [0u8; 5];
+            for d_pos in 0..5 {
+                let d_slot = def_idx * 5 + d_pos;
+                let intent = engine.player_harnesses[d_slot].intent;
+                if matches!(intent.kind, IntentKind::GuardBall | IntentKind::RotateCloseout) {
+                    let t = usize::from(intent.target_slot);
+                    if t < 10 && t / 5 == off_idx {
+                        target_counts[t % 5] += 1;
+                    }
+                }
+            }
+            let max_on_one = target_counts.into_iter().max().unwrap_or(0);
+            if max_on_one >= 3 {
+                swarm_3plus_ticks += 1;
+            } else if max_on_one == 2 {
+                swarm_2_non_blitz_ticks += 1;
+            }
+        }
+        assert!(fc_ticks > 150, "expected sufficient frontcourt ticks, got {fc_ticks}");
+        let swarm_3_pct = (swarm_3plus_ticks as f64) * 100.0 / (fc_ticks as f64);
+        let swarm_2_pct = (swarm_2_non_blitz_ticks as f64) * 100.0 / (fc_ticks as f64);
+        assert!(
+            swarm_3plus_ticks == 0,
+            "3+ defenders swarmed a single offensive player on {swarm_3plus_ticks}/{fc_ticks} ({swarm_3_pct:.1}%) frontcourt ticks (2-def ticks={swarm_2_non_blitz_ticks}, {swarm_2_pct:.1}%)"
+        );
+        assert!(
+            swarm_2_pct < 12.0,
+            "2-defender overlap too high: {swarm_2_non_blitz_ticks}/{fc_ticks} ({swarm_2_pct:.1}%)"
+        );
+    }
 }

@@ -1507,9 +1507,13 @@ pub(super) fn eval_offensive_state_epv(
         let coast_dt = dt_flight.min(0.16);
         let closeout_dt = (dt_flight - 0.16).max(0.0);
 
-        // 传球线路拦截风险（与 L2/L3 传球通道半径一致）+ 飞行期间全部 5 名防守人的运动学扑防收敛
+        // 传球线路拦截风险（全部 5 名防守人均可在传球走廊内伸手截断）
+        // + 飞行期间单主扑防者运动学收敛（真实篮球只有最快 1 名防守人扑向接球点，其余 4 人留守各自对位，
+        //   绝不假设全员 5 人同时瞬移扑防而低估丢掉对位人的真实代价）
         let mut p_lane_steal = 0.0_f64;
         let mut catch_def_xy = state.def_xy;
+        let mut best_closeout_d: Option<usize> = None;
+        let mut best_closeout_eta = f64::INFINITY;
         for d in 0..5 {
             if !state.def_active[d] {
                 continue;
@@ -1527,14 +1531,25 @@ pub(super) fn eval_offensive_state_epv(
             }
             let coast_x = state.def_xy[d][0] + state.def_vel[d][0] * coast_dt;
             let coast_y = state.def_xy[d][1] + state.def_vel[d][1] * coast_dt;
-            let cx = j_xy[0] - coast_x;
-            let cy = j_xy[1] - coast_y;
-            let dc = libm::hypot(cx, cy);
-            if dc > 0.35 && closeout_dt > 0.0 {
-                let step = (def_speeds[d] * closeout_dt).min((dc - 0.65).max(0.0));
-                catch_def_xy[d] = [coast_x + (cx / dc) * step, coast_y + (cy / dc) * step];
-            } else {
-                catch_def_xy[d] = [coast_x, coast_y];
+            catch_def_xy[d] = [coast_x, coast_y];
+            let dc = libm::hypot(j_xy[0] - coast_x, j_xy[1] - coast_y);
+            let eta_d = (dc - 0.65).max(0.0) / def_speeds[d].max(4.5);
+            if eta_d + 1.0e-9 < best_closeout_eta {
+                best_closeout_eta = eta_d;
+                best_closeout_d = Some(d);
+            }
+        }
+        if let Some(d) = best_closeout_d {
+            if closeout_dt > 0.0 {
+                let coast_x = catch_def_xy[d][0];
+                let coast_y = catch_def_xy[d][1];
+                let cx = j_xy[0] - coast_x;
+                let cy = j_xy[1] - coast_y;
+                let dc = libm::hypot(cx, cy);
+                if dc > 0.35 {
+                    let step = (def_speeds[d] * closeout_dt).min((dc - 0.65).max(0.0));
+                    catch_def_xy[d] = [coast_x + (cx / dc) * step, coast_y + (cy / dc) * step];
+                }
             }
         }
 
