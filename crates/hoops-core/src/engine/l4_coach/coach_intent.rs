@@ -1114,11 +1114,18 @@ impl SimulationEngine {
         }
     }
 
-    /// 当当前动作图执行到终态且进攻时间充裕（>= 8.0s）时，根据公开阅读规则触发真实 `chain_action` 状态流转。
+    /// 当当前动作图执行到终态且进攻时间充裕（>= 7.0s）时，优先按公开阅读规则触发 `chain_action`，
+    /// 若规则窗口未命中则从本队战术档案的合法非自身动作池中确定性衔接下一套半场战术（0-alloc）。
     fn try_chain_next_action(&mut self, off_idx: usize, current_action_id: u16) {
-        let Some(sc_ds) = self.state.shot_clock_ds.filter(|&sc| sc >= 80) else {
+        let Some(sc_ds) = self.state.shot_clock_ds.filter(|&sc| sc >= 70) else {
             return;
         };
+        if self.state.ball.ball_state == crate::enums::BallState::PassFlight
+            || self.state.screen_ready_ticks[off_idx] > 0
+            || self.state.play_screen_contact_ds[off_idx] > 0
+        {
+            return;
+        }
         let Some(owner_slot) = self
             .state
             .ball
@@ -1128,13 +1135,51 @@ impl SimulationEngine {
         else {
             return;
         };
-        let read = self.offensive_read_context(off_idx, owner_slot, sc_ds);
-        let Some(next_id) = read.chained_action_id.filter(|&id| id != current_action_id) else {
+        let owner_r = self.state.team_states[off_idx].active_lineup_slots[owner_slot % 5];
+        if owner_r != ROSTER_IDX_NONE
+            && self.state.players[usize::from(owner_r)].action_state == PlayerActionState::Drive
+        {
             return;
-        };
-        let next_name = self.tactical_catalog.as_ref().and_then(|catalog| {
-            let next_action = catalog.action(next_id)?;
-            (sc_ds >= next_action.min_shot_clock_ds).then_some(next_action.name)
+        }
+        let read = self.offensive_read_context(off_idx, owner_slot, sc_ds);
+        let explicit_next = read
+            .chained_action_id
+            .filter(|&id| id != current_action_id)
+            .and_then(|next_id| {
+                let catalog = self.tactical_catalog.as_ref()?;
+                let next_action = catalog.action(next_id)?;
+                (sc_ds >= next_action.min_shot_clock_ds).then_some(next_action.name)
+            });
+        let next_name = explicit_next.or_else(|| {
+            let situation = self.active_offensive_situation(off_idx);
+            let mut weights = self.compute_dynamic_action_weights(off_idx, situation);
+            let catalog = self.tactical_catalog.as_ref()?;
+            for (idx, w) in weights.iter_mut().enumerate() {
+                if *w <= 0.0 || idx as u16 == current_action_id {
+                    *w = 0.0;
+                    continue;
+                }
+                let valid = catalog.action(idx as u16).is_some_and(|act| {
+                    let is_inbound = act.steps[0].as_ref().is_some_and(|s0| {
+                        s0.primitives
+                            .iter()
+                            .flatten()
+                            .any(|pr| matches!(pr, CompiledCoopPrimitive::InboundClear { .. }))
+                    });
+                    !is_inbound && sc_ds >= act.min_shot_clock_ds
+                });
+                if !valid {
+                    *w = 0.0;
+                }
+            }
+            let picked = Self::sample_action_from_weights(
+                self.seed ^ u64::from(self.state.sim_tick).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                off_idx,
+                self.state.possession_id,
+                situation,
+                &weights,
+            )?;
+            catalog.action(picked).map(|a| a.name)
         });
         if let Some(name) = next_name {
             self.state.active_play_id[off_idx] = name;
@@ -1194,7 +1239,7 @@ impl SimulationEngine {
                 return;
             }
             if step_idx == 0 && self.state.play_phase_elapsed_ds[off_idx] == 0 {
-                let attack_dir = if off_idx == 0 { 1.0_f64 } else { -1.0_f64 };
+                let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
                 let ball_depth = self.state.ball.position_m[0] * attack_dir;
                 let mut fc_players = 0u8;
                 for &r in &self.state.team_states[off_idx].active_lineup_slots {
@@ -1209,8 +1254,10 @@ impl SimulationEngine {
                 }
             }
         }
-        self.state.play_phase_elapsed_ds[off_idx] =
-            self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
+        if self.state.ball.ball_state != crate::enums::BallState::PassFlight {
+            self.state.play_phase_elapsed_ds[off_idx] =
+                self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
+        }
         let elapsed = self.state.play_phase_elapsed_ds[off_idx];
         let step_start_tick = self
             .state
@@ -1226,13 +1273,47 @@ impl SimulationEngine {
             .filter(|&owner| owner < 10 && owner / 5 == off_idx)
             .map(|owner| context.role_bindings[owner % 5])
             .unwrap_or(u16::MAX);
+        let (step_has_ball_screen, step_has_offball_screen) = self
+            .active_action_step(off_idx)
+            .map(|st| {
+                let has_bs = st.primitives.iter().flatten().any(|pr| {
+                    matches!(pr, CompiledCoopPrimitive::BallScreen { .. })
+                });
+                let has_obs = st.primitives.iter().flatten().any(|pr| {
+                    matches!(pr, CompiledCoopPrimitive::OffBallScreen { .. })
+                });
+                (has_bs, has_obs)
+            })
+            .unwrap_or((false, false));
+        let obs_offball_ready = self
+            .screen_observations
+            .iter()
+            .flatten()
+            .any(|o| !o.on_ball && o.ready);
+        let obs_offball_contact = self
+            .screen_observations
+            .iter()
+            .flatten()
+            .any(|o| !o.on_ball && o.contact);
+        let obs_any_ready = self.state.screen_ready_ticks[off_idx] > 0
+            || self.screen_observations.iter().flatten().any(|o| o.ready);
+        let obs_any_contact = self.state.play_screen_contact_ds[off_idx] > 0
+            || self.screen_observations.iter().flatten().any(|o| o.contact);
         let (primary_event, timed_out) = match advance_on {
             CompiledStepAdvanceCond::ScreenPlanted { timeout_ds } => (
-                self.state.screen_ready_ticks[off_idx] > 0,
+                if step_has_offball_screen && !step_has_ball_screen {
+                    obs_offball_ready
+                } else {
+                    obs_any_ready
+                },
                 elapsed >= timeout_ds,
             ),
             CompiledStepAdvanceCond::ScreenContact { timeout_ds } => (
-                self.state.play_screen_contact_ds[off_idx] > 0,
+                if step_has_offball_screen && !step_has_ball_screen {
+                    obs_offball_contact
+                } else {
+                    obs_any_contact
+                },
                 elapsed >= timeout_ds,
             ),
             CompiledStepAdvanceCond::PassCompleted {
@@ -1266,7 +1347,7 @@ impl SimulationEngine {
                             )
                         })
                     });
-                    close_handoff || matches_dho_receiver
+                    close_handoff && matches_dho_receiver
                 } else {
                     false
                 };
@@ -1275,9 +1356,7 @@ impl SimulationEngine {
             CompiledStepAdvanceCond::TimeoutDs { ds } => (false, elapsed >= ds),
             CompiledStepAdvanceCond::AdvantageCreated { timeout_ds } => (
                 self.state.ball_in_frontcourt
-                    && (self.state.screen_ready_ticks[off_idx] > 0
-                        || self.state.play_screen_contact_ds[off_idx] > 0
-                        || recent_pass),
+                    && (obs_any_ready || obs_any_contact || recent_pass),
                 elapsed >= timeout_ds,
             ),
         };

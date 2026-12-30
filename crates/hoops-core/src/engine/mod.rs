@@ -436,8 +436,10 @@ impl SimulationEngine {
             .unwrap_or(&[]);
         let (needed_roles, needed_len) = Self::action_role_ids(action);
         let mut assigned = [false; 5];
+        let mut role_bound = [false; 5];
         let lineup = self.state.team_states[team_idx].active_lineup_slots;
-        for &role_id in &needed_roles[..needed_len] {
+        // Pass 1: 优先将战术角色绑定给严格满足角色谓词的最佳在场球员
+        for (ri, &role_id) in needed_roles[..needed_len].iter().enumerate() {
             let mut chosen: Option<usize> = None;
             let mut chosen_hunted = false;
             let mut chosen_score = f64::NEG_INFINITY;
@@ -446,6 +448,36 @@ impl SimulationEngine {
                     continue;
                 }
                 if !self.player_matches_role(team_idx, slot, role_id) {
+                    continue;
+                }
+                let hunted = !hunt_predicates.is_empty()
+                    && self.slot_hunted_by_matchup(team_idx, slot, hunt_predicates);
+                let score = self.player_role_score(team_idx, slot, role_id);
+                let better = chosen.is_none()
+                    || (hunted && !chosen_hunted)
+                    || (hunted == chosen_hunted && score > chosen_score);
+                if better {
+                    chosen = Some(slot);
+                    chosen_hunted = hunted;
+                    chosen_score = score;
+                }
+            }
+            if let Some(slot) = chosen {
+                bindings[slot] = role_id;
+                assigned[slot] = true;
+                role_bound[ri] = true;
+            }
+        }
+        // Pass 2: 兜底最佳拟合（替补/非精英阵容不留 u16::MAX 空洞，按角色能力分最高补齐）
+        for (ri, &role_id) in needed_roles[..needed_len].iter().enumerate() {
+            if role_bound[ri] {
+                continue;
+            }
+            let mut chosen: Option<usize> = None;
+            let mut chosen_hunted = false;
+            let mut chosen_score = f64::NEG_INFINITY;
+            for slot in 0..5 {
+                if assigned[slot] || lineup[slot] == crate::enums::ROSTER_IDX_NONE {
                     continue;
                 }
                 let hunted = !hunt_predicates.is_empty()

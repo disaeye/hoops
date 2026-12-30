@@ -91,6 +91,17 @@ impl SimulationEngine {
         pre_positions: &[(f64, f64); 5],
         pre_defense: &[(f64, f64); 5],
     ) {
+        let prev_offball_contact_mask: u8 = self
+            .screen_observations
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (idx, obs)| {
+                if obs.is_some_and(|o| !o.on_ball && o.contact) {
+                    mask | (1 << idx)
+                } else {
+                    mask
+                }
+            });
         self.screen_observations = [None; 5];
         let def = 1 - off;
         let offense = self.state.team_states[off].active_lineup_slots;
@@ -99,6 +110,9 @@ impl SimulationEngine {
         let mut ball_contact = false;
         let mut ball_use = false;
         let mut ball_contact_recovery: Option<(u8, u8)> = None;
+        let mut offball_contact_rising = false;
+        let mut offball_contact_recoveries: [(u8, u8); 5] = [(ROSTER_IDX_NONE, 0); 5];
+        let mut offball_rec_len = 0usize;
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off);
         let rim_xy = self.geom.rim_xy(attack_dir);
         let assignments = ball_screen.into_iter().map(|(s, b)| (s, b, true)).chain(
@@ -196,6 +210,32 @@ impl SimulationEngine {
                         ball_contact_recovery = Some((defense[d], rec));
                     }
                 }
+            } else if contact && (prev_offball_contact_mask & (1 << s)) == 0 {
+                // 纯 L1 几何与运动学：无球掩护上升沿碰撞按相同 angle_quality 模型推导恢复时长，不被 CCD 预置遮蔽
+                let rub_sign = crate::tactics::choose_screen_rub_sign(
+                    (cutter.x_m, cutter.y_m),
+                    (setter.x_m, setter.y_m),
+                    self.geom.half_width_m,
+                );
+                let geom = crate::tactics::compute_ball_screen_geometry(
+                    (cutter.x_m, cutter.y_m),
+                    (setter.x_m, setter.y_m),
+                    setter.facing_rad,
+                    (defender.x_m, defender.y_m),
+                    rim_xy,
+                    rub_sign,
+                );
+                let to_scr_x = setter.x_m - defender.x_m;
+                let to_scr_y = setter.y_m - defender.y_m;
+                let to_scr_d = libm::hypot(to_scr_x, to_scr_y).max(1.0e-4);
+                let approach_speed =
+                    (defender.vx_m_s * to_scr_x + defender.vy_m_s * to_scr_y) / to_scr_d;
+                if approach_speed > 0.15 && geom.angle_quality >= 0.45 && offball_rec_len < 5 {
+                    let rec = (2.0 + (2.0 * geom.angle_quality).round()).clamp(2.0, 4.0) as u8;
+                    offball_contact_recoveries[offball_rec_len] = (defense[d], rec);
+                    offball_rec_len += 1;
+                    offball_contact_rising = true;
+                }
             }
         }
         let had_ball_contact_recovery = ball_contact_recovery.is_some();
@@ -205,7 +245,14 @@ impl SimulationEngine {
                 dp.contact_recovery_ticks = dp.contact_recovery_ticks.max(rec);
             }
         }
-        let rising_screen_contact = ball_contact && self.state.play_screen_contact_ds[off] == 0;
+        for &(def_r, rec) in &offball_contact_recoveries[..offball_rec_len] {
+            if def_r != ROSTER_IDX_NONE {
+                let dp = &mut self.state.players[usize::from(def_r)];
+                dp.contact_recovery_ticks = dp.contact_recovery_ticks.max(rec);
+            }
+        }
+        let rising_screen_contact =
+            (ball_contact && self.state.play_screen_contact_ds[off] == 0) || offball_contact_rising;
         self.state.screen_ready_ticks[off] = if ball_ready {
             self.state.screen_ready_ticks[off].saturating_add(1)
         } else {

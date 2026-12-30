@@ -1469,7 +1469,7 @@ impl SimulationEngine {
             }
 
             let best_after_catch = cj.v_shoot.max(cj.v_drive).max(v_swing).max(cj.v_create);
-            let pass_net_ev = (cj.p_complete * best_after_catch - cj.staleness_pen).max(0.0);
+            let mut pass_net_ev = (cj.p_complete * best_after_catch - cj.staleness_pen).max(0.0);
             let direct_advantage = cj.v_shoot.max(cj.v_drive).max(v_swing);
             let since_last_pass = self
                 .state
@@ -1481,10 +1481,33 @@ impl SimulationEngine {
                 .last_passer_roster_idx
                 .is_some_and(|r| usize::from(r) % 15 == cj.roster_idx)
                 && since_last_pass <= 28;
+            let is_active_dho_handoff = if let (Some(tc), Some(step), Some(my_role)) =
+                (tactical_ctx, active_step, my_bound_role)
+            {
+                let t_role = tc.role_bindings[usize::from(cj.slot) % 5];
+                let d_to_recv =
+                    libm::hypot(cj.lead_xy[0] - ctx.my_xy[0], cj.lead_xy[1] - ctx.my_xy[1]);
+                step.primitives.iter().flatten().any(|pr| {
+                    matches!(
+                        *pr,
+                        crate::tactical_ir::CompiledCoopPrimitive::Dho {
+                            handler_role,
+                            receiver_role,
+                            ..
+                        } if my_role == handler_role && t_role == receiver_role && d_to_recv <= 3.8
+                    )
+                })
+            } else {
+                false
+            };
             let bailout_needed =
                 ctx.my_in_backcourt || ctx.is_gathered || ctx.corridor.close_def_count >= 2;
-            // 物理反乒乓倒球：刚接球 2.8s 内若无真实空位投篮/切入优势，禁止原地回传形成 A->B->A 死循环
-            let ping_pong_risk = if is_recent_passer && !bailout_needed && direct_advantage < 1.04 {
+            // 物理反乒乓倒球：刚接球 2.8s 内若无真实空位投篮/切入优势且非当前步 DHO 手递手，禁止原地回传形成 A->B->A 死循环
+            let ping_pong_risk = if is_recent_passer
+                && !is_active_dho_handoff
+                && !bailout_needed
+                && direct_advantage < 1.04
+            {
                 let decay = (1.0 - (since_last_pass as f32 / 28.0)).clamp(0.25, 1.0);
                 0.24 * decay
             } else {
@@ -1528,7 +1551,6 @@ impl SimulationEngine {
                             if my_role == handler_role
                                 && t_role == receiver_role
                                 && d_to_recv <= 3.8
-                                && !is_recent_passer
                             {
                                 tactical_pass_align = tactical_pass_align.max(0.34);
                             } else if my_role != handler_role
@@ -1547,7 +1569,6 @@ impl SimulationEngine {
                             if t_role == beneficiary_role
                                 && !cj.t_in_backcourt
                                 && has_offball_sep
-                                && !is_recent_passer
                             {
                                 tactical_pass_align = tactical_pass_align.max(0.28);
                             }
@@ -1584,6 +1605,16 @@ impl SimulationEngine {
                     }
                 }
                 tactical_pass_align *= cj.p_complete;
+            }
+            if tactical_pass_align > 0.0 && cj.p_complete >= 0.72 {
+                let tac_base_v = situation_reset_value(
+                    ctx.sc_ds.saturating_sub(5),
+                    ctx.adv.situation,
+                    self.coach_intents[ctx.off_idx].pace_bias,
+                    if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
+                );
+                let tac_cont_ev = (tac_base_v * 0.98 * cj.p_complete - cj.staleness_pen).max(0.0);
+                pass_net_ev = pass_net_ev.max(tac_cont_ev);
             }
 
             let cand = Affordance {
@@ -1722,7 +1753,9 @@ impl SimulationEngine {
             if matches!(
                 t_role,
                 crate::engine::l4_coach::coach_intent::OffensiveRole::CornerSpacer
-            ) {
+            ) || belief.actors[t_slot].signal_cue
+                == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8
+            {
                 continue;
             }
             if td < 9.5 && (t_h >= 198.0 || t_str >= 0.70) {
@@ -1746,10 +1779,11 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let screen_wait_s = intent_wait_s.max((owner_hold_s - 4.5).max(0.0));
+            let screen_wait_s = intent_wait_s.max((owner_hold_s - 2.2).max(0.0));
             // 物理等待成本：若掩护人正上提接近，给予 2.4s 完整落位窗口，避免掩护人跑到 1.5m 时持球人提前放弃导致死锁
-            let wait_grace_s = if ctx.approaching_screener { 2.4_f32 } else { 1.2_f32 };
-            let screen_wait_cost = ((screen_wait_s - wait_grace_s).max(0.0) * 0.28).min(1.00);
+            let wait_grace_s = if ctx.approaching_screener { 2.2_f32 } else { 0.5_f32 };
+            let wait_slope = if ctx.approaching_screener { 0.28_f32 } else { 0.55_f32 };
+            let screen_wait_cost = ((screen_wait_s - wait_grace_s).max(0.0) * wait_slope).min(1.00);
             let sc_after_ds = ctx.sc_ds.saturating_sub(12);
             let base_v = situation_reset_value(
                 sc_after_ds,
@@ -1898,18 +1932,20 @@ impl SimulationEngine {
         } else {
             0.0
         };
-        // 连续停球衰减同时锚定本回合同一持球人的真实控球时长（后场推进预留 4.8s，前场非等掩护收紧至 2.6s），防止弧顶干运球 5 秒
-        let hold_grace_s = if ctx.my_in_backcourt || ctx.approaching_screener {
-            4.8_f32
+        // 连续停球衰减同时锚定本回合同一持球人的真实控球时长（后场推进 4.2s，等掩护 2.2s，前场常规 1.1s），杜绝弧顶静态呆站
+        let hold_grace_s = if ctx.my_in_backcourt {
+            4.2_f32
+        } else if ctx.approaching_screener {
+            2.2_f32
         } else {
-            2.6_f32
+            1.1_f32
         };
         let hold_elapsed_s = intent_hold_s.max((owner_hold_s - hold_grace_s).max(0.0));
         let hold_stagnation_cost = if advancing_to_init_zone {
             0.0
         } else {
-            // 阵地试探/等待二次无球掩护的物理合理窗口（1.2s 内不惩罚，超期后以 0.16/s 平滑衰减）
-            ((hold_elapsed_s - 1.2).max(0.0) * 0.16).min(0.58)
+            // 阵地试探/观察窗口（0.5s 内不惩罚，超期后以 0.22/s 平滑衰减）
+            ((hold_elapsed_s - 0.5).max(0.0) * 0.22).min(0.62)
         };
         let sc_after_ds = ctx
             .sc_ds

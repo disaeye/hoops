@@ -171,7 +171,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         let base_space = if is_screen_beneficiary {
             1.28
         } else if intent_kind == IntentKind::SetScreen {
-            2.05
+            1.45
         } else if rebound_box_compact {
             2.35
         } else if is_non_screen_offball_to_handler {
@@ -184,7 +184,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         let base_strong = if is_screen_beneficiary {
             1.10
         } else if intent_kind == IntentKind::SetScreen {
-            1.85
+            1.25
         } else if rebound_box_compact {
             1.95
         } else if is_non_screen_offball_to_handler {
@@ -395,7 +395,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             let base_block = if is_screen_beneficiary {
                 1.08
             } else if intent_kind == IntentKind::SetScreen {
-                1.85
+                1.25
             } else if !is_ball_handler && tb.has_ball {
                 HANDLER_STRONG_M
             } else {
@@ -822,7 +822,7 @@ impl SimulationEngine {
                 h.intent.target_xy[1] - my_xy[1],
             );
             let holding_screen_pre = h.intent.kind == IntentKind::SetScreen
-                && (raw_dist_to_tgt <= 1.08 || (h.motor.holding_screen && raw_dist_to_tgt <= 1.25));
+                && (raw_dist_to_tgt <= 2.00 || (h.motor.holding_screen && raw_dist_to_tgt <= 2.40));
             let is_rebound_scramble = self.state.game_phase == GamePhase::ReboundScramble;
             let team_attack_dir = if team_idx == off_idx {
                 attack_dir
@@ -1093,7 +1093,7 @@ impl SimulationEngine {
                             let sp_ref = &self.state.players[usize::from(roster)];
                             let sp_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
                             let cur_spd = libm::hypot(sp_ref.vx_m_s, sp_ref.vy_m_s);
-                            let a_decel = crate::world_physics::ground_accel_mps2(
+                            let a_decel = crate::world_physics::ground_decel_mps2(
                                 sp_snap.attributes[AttrIdx::Acceleration],
                                 sp_snap.physical.weight_kg,
                             )
@@ -1148,18 +1148,23 @@ impl SimulationEngine {
                                     contact_span + 0.25,
                                 ) > 0.0;
                             // 掩护成立的物理条件：要么身体已切入追防线段产生真实绕行增量，要么已紧贴追防人 2 倍接触包络内
+                            let reach_mult = if h.motor.holding_screen { 2.55 } else { 2.35 };
                             let def_in_screen_reach = best_d.is_finite()
-                                && (blocks_pursuit || scr_to_chase_def <= contact_span * 2.45);
+                                && (blocks_pursuit || scr_to_chase_def <= contact_span * reach_mult);
                             let plant_r = if h.motor.holding_screen || blocks_pursuit {
-                                scr_half_w * 2.4
+                                scr_half_w * 2.8
                             } else {
-                                scr_half_w * 2.0
+                                scr_half_w * 2.2
                             };
-                            let in_plant_zone = def_in_screen_reach && raw_scr_dist <= plant_r;
-                            if in_plant_zone {
-                                // 物理约束：先急停减速至 L2 合法静立阈值（<= SCREEN_PLANTED_MAX_SPEED_M_S）再架设掩护姿态，避免移动掩护犯规
-                                let planted_stance = cur_spd
-                                    <= crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S;
+                            let v_plant =
+                                crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S;
+                            let rem_to_plant = (raw_scr_dist - plant_r).max(0.0);
+                            let d_brake_to_plant =
+                                (cur_spd * cur_spd - v_plant * v_plant).max(0.0) / (2.0 * a_decel);
+                            let at_anchor = raw_scr_dist <= plant_r;
+                            if at_anchor {
+                                // 物理约束：抵达锚点立即急停立定，仅在追防人处于掩护接触包络且速度 <= SCREEN_PLANTED_MAX_SPEED_M_S 时架设掩护姿态
+                                let planted_stance = def_in_screen_reach && cur_spd <= v_plant;
                                 (
                                     SpeedMode::HoldGround,
                                     if planted_stance {
@@ -1170,8 +1175,17 @@ impl SimulationEngine {
                                     planted_stance,
                                     chase_xy,
                                 )
+                            } else if cur_spd > v_plant
+                                && rem_to_plant <= d_brake_to_plant + cur_spd * 0.10
+                            {
+                                // 精确牛顿制动包络：锚点外将速度压至 1-tick 制动可立定速度 v_entry，既不提前龟速也不高速冲过掩护点
+                                (
+                                    SpeedMode::HoldGround,
+                                    None,
+                                    false,
+                                    chase_xy,
+                                )
                             } else if raw_scr_dist <= d_brake + plant_r {
-                                // 进入牛顿制动距离包络后降速可控进位，保证抵达锚点时速度自然衰减至静立阈值
                                 (
                                     SpeedMode::Jog,
                                     Some(PlayerActionState::Jog),
@@ -1479,9 +1493,11 @@ impl SimulationEngine {
                     }
                 };
 
-            // 若无球球员在活球期间因惯性冲出界外，垂直最短路径全速回场（豁免避让以防被场边球员挡在界外）
-            let oob_live_reentry = self.state.game_phase == GamePhase::LiveBall
-                && self.state.ball.owner_slot != Some(slot as u8)
+            // 若无球球员在活球/投篮飞行/篮板争抢期间因惯性冲出界外，垂直最短路径全速回场（豁免避让以防被场边球员挡在界外）
+            let oob_live_reentry = matches!(
+                self.state.game_phase,
+                GamePhase::LiveBall | GamePhase::ShotInFlight | GamePhase::ReboundScramble
+            ) && self.state.ball.owner_slot != Some(slot as u8)
                 && !is_unplanted_catch_handler
                 && needs_oob_reentry;
             let (tx, ty, speed_mode, action_override, holding_screen, facing_target) =

@@ -326,6 +326,7 @@ impl SimulationEngine {
             let (pop_x, pop_y) =
                 nav_bounds.clamp(rim_xy.0 - to_rim_ux * pop_r, rim_xy.1 - to_rim_uy * pop_r);
             let d_pop = libm::hypot(pop_x - my_xy[0], pop_y - my_xy[1]);
+            if d_pop >= 1.15 {
             let dt_pop = (d_pop / run_speed).clamp(0.28, 0.85);
             let sc_after_ds = sc_ds.saturating_sub((dt_pop * 10.0) as u16);
             let facing_pop = libm::atan2(rim_xy.1 - pop_y, rim_xy.0 - pop_x);
@@ -393,6 +394,7 @@ impl SimulationEngine {
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::ARRIVED_TARGET,
             });
+            }
         }
 
         // 检测队友是否正在为我设无球掩护（Pin-Down / Split / Flare）
@@ -414,17 +416,36 @@ impl SimulationEngine {
         let handler_in_post_or_elbow = has_handler
             && (belief.actors[handler_slot].action_cue == PlayerActionState::PostBackdown as u8
                 || (3.0..=6.8).contains(&h_dist_rim_cut));
+        // 纯公开 WorldBelief 观测：若已有无球队友正在高速切向篮筐，则保持外线拉开而非扎堆切入
+        let mate_already_cutting = (0..5).any(|p| {
+            let s = off_idx * 5 + p;
+            if s == slot || s == handler_slot || !belief.actors[s].active {
+                return false;
+            }
+            let tb = &belief.actors[s];
+            let rx = rim_xy.0 - tb.pos_xy[0];
+            let ry = rim_xy.1 - tb.pos_xy[1];
+            let rd = libm::hypot(rx, ry);
+            if rd < 0.5 || rd > 7.0 {
+                return false;
+            }
+            let v_to_rim = (tb.vel_xy[0] * rx + tb.vel_xy[1] * ry) / rd;
+            v_to_rim > 2.2
+        });
         let split_45_cut = handler_in_post_or_elbow
+            && !mate_already_cutting
             && my_xy[0] * attack_dir > 0.5
-            && (4.2..=8.8).contains(&dist_rim)
-            && my_def_d > 1.25;
+            && libm::fabs(my_xy[1]) <= 5.2
+            && (4.2..=8.4).contains(&dist_rim)
+            && (my_def_d > 1.65 || def_turned_head || def_overplaying);
         let weak_side_drive_cut = has_handler
             && handler_is_driving
             && h_dist_rim_cut < 5.6
             && (my_xy[1] * handler_xy[1] < -0.5)
             && my_def_d > 1.85;
 
-        if dist_rim > 2.6
+        if harness.intent.kind != IntentKind::SetScreen
+            && dist_rim > 2.6
             && dist_rim < 9.5
             && (paint_crowd <= 1 || offball_screen_xy.is_some())
             && (def_turned_head
@@ -896,8 +917,13 @@ impl SimulationEngine {
             self.state.players[usize::from(roster)].action_state == PlayerActionState::SetScreen;
         let is_offball_screen =
             was_screening && has_handler && harness.intent.target_slot != handler_slot as u8;
+        let own_screen_contacted =
+            self.state.players[usize::from(roster)].contact_recovery_ticks > 0
+                || self.state.slot_contact_timer_ds[slot] > 0;
         let held_long_enough = if is_offball_screen {
-            is_holding_screen && harness.intent.elapsed_ticks >= 22
+            is_holding_screen
+                && (own_screen_contacted
+                    || harness.intent.elapsed_ticks >= harness.intent.commit_ticks.max(6))
         } else {
             is_holding_screen
                 && (self.state.screen_ready_ticks[off_idx] >= 6
@@ -934,7 +960,10 @@ impl SimulationEngine {
                 .saturating_sub(harness.last_screen_end_tick)
                 <= 22
             && dist_rim > 2.05;
+        // 只有真正站稳架设过掩护（is_holding_screen）后才触发顺下/外弹（screen_completed），
+        // 绝不在掩护人尚在奔赴途中因队友传球（!has_handler）就误判掩护完成而半路改打顺下 Cut
         let screen_completed = (was_screening
+            && is_holding_screen
             && (screen_contacted
                 || handler_used_or_left
                 || offball_screen_done
@@ -1137,6 +1166,26 @@ impl SimulationEngine {
                     | abort_flags::SHOT_RELEASED
                     | abort_flags::ARRIVED_TARGET,
             });
+        } else if !has_handler
+            && was_screening
+            && belief.ball.in_flight
+            && usize::from(harness.intent.target_slot) < 10
+            && belief.actors[usize::from(harness.intent.target_slot)].active
+        {
+            // 传球在空期间（!has_handler）保持正在奔赴/架设中的掩护意图连续性，避免 3~5 tick 飞行窗口强制将 SetScreen 打断成 Relocate
+            out.push(Affordance {
+                kind: IntentKind::SetScreen,
+                target_slot: harness.intent.target_slot,
+                target_xy: harness.intent.target_xy,
+                expected_value: base_v + 0.20,
+                spacing_value: 0.0,
+                coach_alignment: 0.16,
+                risk_cost: 0.04,
+                commit_ticks: harness.intent.commit_ticks.max(6),
+                abort_mask: abort_flags::POSSESSION_CHANGED
+                    | abort_flags::PASS_IN_FLIGHT
+                    | abort_flags::SHOT_RELEASED,
+            });
         } else if has_handler && (!handler_is_driving || h_dist_rim > 6.5) {
             let handler_belief = &belief.actors[handler_slot];
             let handler_calling_screen = handler_belief.signal_cue == PublicCue::CallScreen as u8;
@@ -1174,13 +1223,12 @@ impl SimulationEngine {
                     return false;
                 }
                 let ts = &belief.actors[s];
-                if ts.action_cue == PlayerActionState::SetScreen as u8
+                // 仅对同受益人的持球挡拆互斥，绝不让弱侧无球掩护（OffBallScreen）封杀强侧持球挡拆
+                if (ts.action_cue == PlayerActionState::SetScreen as u8
+                    && ts.signal_target_slot == handler_slot as u8)
                     || (ts.signal_cue
                         == crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8
                         && ts.signal_target_slot == handler_slot as u8)
-                    || (!called_me_for_screen
-                        && ts.signal_cue
-                            == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8)
                 {
                     return true;
                 }
@@ -1430,7 +1478,7 @@ impl SimulationEngine {
                     expected_value: base_v + screen_gain,
                     spacing_value: 0.0,
                     coach_alignment: step_bs_align,
-                    risk_cost: 0.04 + travel_risk,
+                    risk_cost: 0.04 + if already_bs_this_handler { travel_risk * 0.45 } else { travel_risk },
                     commit_ticks: scr_commit,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
@@ -1443,18 +1491,6 @@ impl SimulationEngine {
             let already_obs = harness.intent.kind == IntentKind::SetScreen
                 && harness.intent.target_slot != handler_slot as u8
                 && harness.intent.target_slot < 10;
-            let any_active_screen = (0..5).any(|p| {
-                let s = off_idx * 5 + p;
-                if s == slot || s == handler_slot || !belief.actors[s].active {
-                    return false;
-                }
-                let ts = &belief.actors[s];
-                ts.action_cue == PlayerActionState::SetScreen as u8
-                    || ts.signal_cue
-                        == crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8
-                    || ts.signal_cue
-                        == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8
-            });
             let active_obs_spec = self.active_step_offball_screen(off_idx);
             let tactical_obs_ben_role = tactical_ctx_bs
                 .zip(active_obs_spec)
@@ -1462,12 +1498,50 @@ impl SimulationEngine {
                     (tc.role_bindings[slot % 5] == scr_role).then_some(ben_role)
                 });
             let is_tactical_obs_screener = tactical_obs_ben_role.is_some();
+            // 同类无球掩护严格互斥；非战术编排的自发无球掩护也不与已激活的持球挡拆争抢空间
+            let mut any_active_obs = false;
+            let mut higher_prio_obs = false;
+            let my_d_rim_obs = libm::hypot(rim_xy.0 - my_xy[0], rim_xy.1 - my_xy[1]);
+            for p in 0..5 {
+                let s = off_idx * 5 + p;
+                if s == slot || s == handler_slot || !belief.actors[s].active {
+                    continue;
+                }
+                let ts = &belief.actors[s];
+                let valid_obs_tgt =
+                    ts.signal_target_slot < 10 && ts.signal_target_slot != handler_slot as u8;
+                let is_obs = ts.signal_cue
+                    == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8
+                    || (ts.action_cue == PlayerActionState::SetScreen as u8 && valid_obs_tgt);
+                if is_obs {
+                    any_active_obs = true;
+                    let ts_d_rim = libm::hypot(rim_xy.0 - ts.pos_xy[0], rim_xy.1 - ts.pos_xy[1]);
+                    if ts_d_rim + 0.15 < my_d_rim_obs
+                        || ((ts_d_rim - my_d_rim_obs).abs() <= 0.15 && p < (slot % 5))
+                    {
+                        higher_prio_obs = true;
+                    }
+                }
+            }
+            let any_active_bs = (0..5).any(|p| {
+                let s = off_idx * 5 + p;
+                if s == slot || s == handler_slot || !belief.actors[s].active {
+                    return false;
+                }
+                let ts = &belief.actors[s];
+                ts.signal_cue
+                    == crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8
+                    || (ts.action_cue == PlayerActionState::SetScreen as u8
+                        && ts.signal_target_slot == handler_slot as u8)
+            });
+            let screen_slot_conflict =
+                higher_prio_obs || (!already_obs && any_active_obs) || (!is_tactical_obs_screener && any_active_bs);
             if own_screen_ready
                 && screen_time_feasible
                 && (!handler_is_driving || already_obs || is_tactical_obs_screener)
                 && observer_in_frontcourt
                 && (eligible_screener || is_tactical_obs_screener)
-                && (!any_active_screen || already_obs)
+                && !screen_slot_conflict
                 && h_dist_rim < if already_obs || is_tactical_obs_screener { 11.8 } else { 10.2 }
             {
                 let mut best_offball_target: Option<(u8, [f64; 2], f32)> = None;
@@ -1580,26 +1654,27 @@ impl SimulationEngine {
                                 -attack_dir
                             };
                             let active_obs = self.active_step_offball_screen(off_idx);
+                            // 物理贴髋设掩护：直接卡在追防人肩髋外沿（~0.42m 接触包络内），避免漂离防守人 >1.5m 无法合法落位
                             let (mut raw_ax, mut raw_ay) = match active_obs.map(|(_, _, st)| st) {
                                 Some(crate::tactical_ir::OffBallScreenStyle::PinDown) => (
-                                    td_xy[0] + ux_dt * 0.28 - attack_dir * 0.65,
-                                    td_xy[1] + uy_dt * 0.28 + curl_y_sgn * 0.25,
+                                    td_xy[0] + ux_dt * 0.12 - attack_dir * 0.42,
+                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.18,
                                 ),
                                 Some(crate::tactical_ir::OffBallScreenStyle::Flare) => (
-                                    td_xy[0] + ux_dt * 0.25 - attack_dir * 0.25,
-                                    td_xy[1] + uy_dt * 0.25 + curl_y_sgn * 0.68,
+                                    td_xy[0] + ux_dt * 0.12 - attack_dir * 0.18,
+                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.44,
                                 ),
                                 Some(crate::tactical_ir::OffBallScreenStyle::BackScreen) => (
-                                    td_xy[0] + ux_dt * 0.25 + attack_dir * 0.58,
-                                    td_xy[1] + uy_dt * 0.25 + curl_y_sgn * 0.22,
+                                    td_xy[0] + ux_dt * 0.12 + attack_dir * 0.40,
+                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.18,
                                 ),
                                 Some(crate::tactical_ir::OffBallScreenStyle::CrossScreen) => (
-                                    td_xy[0] + ux_dt * 0.22,
-                                    td_xy[1] + uy_dt * 0.22 + curl_y_sgn * 0.72,
+                                    td_xy[0] + ux_dt * 0.12,
+                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.46,
                                 ),
                                 None => (
-                                    td_xy[0] + ux_dt * 0.32 - attack_dir * 0.45,
-                                    td_xy[1] + uy_dt * 0.32 + curl_y_sgn * 0.42,
+                                    td_xy[0] + ux_dt * 0.14 - attack_dir * 0.30,
+                                    td_xy[1] + uy_dt * 0.14 + curl_y_sgn * 0.30,
                                 ),
                             };
                             let dx_st = raw_ax - t_xy[0];
@@ -1688,8 +1763,8 @@ impl SimulationEngine {
                             + if already_obs && obs_travel_d <= 4.2 { 0.22 } else { 0.0 },
                         spacing_value: 0.0,
                         coach_alignment: split_align,
-                        risk_cost: 0.05
-                            + (obs_travel_d as f32) * 0.018
+                        risk_cost: 0.04
+                            + (obs_travel_d as f32) * if already_obs { 0.008 } else { 0.018 }
                             + (clock_urgency - 0.50).max(0.0) * 0.32
                             + obs_traffic_risk,
                         commit_ticks: obs_commit,
@@ -1933,6 +2008,15 @@ impl SimulationEngine {
                     } else if my_role == receiver_role {
                         if let Some(h_slot) = find_role_slot(handler_role) {
                             let h_xy = belief.actors[h_slot].pos_xy;
+                            let h_has_or_receiving = belief.ball.owner_slot == h_slot as u8
+                                || (belief.ball.in_flight
+                                    && libm::hypot(
+                                        belief.ball.pos_xy[0] - h_xy[0],
+                                        belief.ball.pos_xy[1] - h_xy[1],
+                                    ) <= 4.5);
+                            if !h_has_or_receiving {
+                                continue;
+                            }
                             let to_rim_x = rim_xy.0 - h_xy[0];
                             let to_rim_y = rim_xy.1 - h_xy[1];
                             let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.25);
@@ -1980,10 +2064,10 @@ impl SimulationEngine {
                                 scr_b.pos_xy[1] - my_xy[1],
                             );
                             let scr_active = scr_b.action_cue == PlayerActionState::SetScreen as u8
-                                || scr_b.signal_cue
+                                || (scr_b.signal_cue
                                     == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen
                                         as u8
-                                || d_scr <= 3.8;
+                                    && d_scr <= 2.4);
                             if scr_active && d_scr <= 5.2 {
                                 let arc_r = self.geom.three_arc_radius_m + 0.45;
                                 let side_y = if my_xy[1] > 0.15 {
@@ -2568,8 +2652,13 @@ impl SimulationEngine {
                             beneficiary_role,
                             ..
                         } => my_r == screener_role || my_r == beneficiary_role,
-                        crate::tactical_ir::CompiledCoopPrimitive::Dho { receiver_role, .. } => {
-                            my_r == receiver_role
+                        crate::tactical_ir::CompiledCoopPrimitive::Dho {
+                            handler_role,
+                            receiver_role,
+                            ..
+                        } => my_r == handler_role || my_r == receiver_role,
+                        crate::tactical_ir::CompiledCoopPrimitive::PostSeal { actor_role, .. } => {
+                            my_r == actor_role
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::GhostSlip { actor_role, .. } => {
                             my_r == actor_role
@@ -2577,18 +2666,26 @@ impl SimulationEngine {
                         _ => false,
                     })
                 });
-            let spacing_rescue = if !has_close_tactical_role && rescue_min_mate < 2.35 {
+            let active_screening =
+                self.player_harnesses[slot].intent.kind == IntentKind::SetScreen;
+            let spacing_rescue = if !has_close_tactical_role && !active_screening && rescue_min_mate < 2.35 {
                 let sev = ((2.35 - rescue_min_mate) / 1.15).clamp(0.0, 1.0) as f32;
                 (sev * 0.36).min(0.42)
             } else {
                 0.0
             };
 
+            // 施密特滞回死区：进入 HoldSpace 需要 <= 1.05m，保持 HoldSpace 允许至 1.95m，消除槽位边缘抖动
+            let slot_tol = if self.player_harnesses[slot].intent.kind == IntentKind::HoldSpace {
+                1.65
+            } else {
+                1.05
+            };
             let arrived_at_slot = !my_in_backcourt
                 && !my_oob
                 && !need_separate
                 && !cur_in_drive_lane
-                && dist_to_slot <= 1.35;
+                && dist_to_slot <= slot_tol;
             if !arrived_at_slot {
                 let reloc_commit = ((dist_to_slot / run_speed.max(1.0)) * 10.0)
                     .ceil()
@@ -2596,14 +2693,14 @@ impl SimulationEngine {
                 let reloc_progress_bonus = if my_in_backcourt || my_oob {
                     0.35_f32
                 } else {
-                    0.05_f32
+                    0.02_f32
                 };
                 out.push(Affordance {
                     kind: IntentKind::Relocate,
                     target_slot: 0xFF,
                     target_xy: assigned_xy,
                     expected_value: (hold_base
-                        + (slot_epv * 0.22).clamp(-0.30, 0.14)
+                        + (slot_epv * 0.12).clamp(-0.20, 0.05)
                         + reloc_progress_bonus
                         + spacing_rescue)
                         .max(0.05),
@@ -2619,8 +2716,8 @@ impl SimulationEngine {
                 });
             }
             // 未落入专属战术空间槽位（如滞留中线 Logo 或空旷无威胁区）时，原地静立存在真实空间失位代价
-            let off_slot_hold_pen = if dist_to_slot > 1.35 {
-                ((dist_to_slot - 1.35) as f32 * 0.10).min(0.42)
+            let off_slot_hold_pen = if dist_to_slot > slot_tol {
+                ((dist_to_slot - slot_tol) as f32 * 0.10).min(0.42)
             } else {
                 0.0_f32
             };
@@ -2637,7 +2734,7 @@ impl SimulationEngine {
                 kind: IntentKind::HoldSpace,
                 target_slot: 0xFF,
                 target_xy: my_xy,
-                expected_value: (hold_base + (cur_epv * 0.22).clamp(-0.30, 0.14)).max(0.05),
+                expected_value: (hold_base + (cur_epv * 0.12).clamp(-0.20, 0.05)).max(0.05),
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: hold_risk + screen_defer,

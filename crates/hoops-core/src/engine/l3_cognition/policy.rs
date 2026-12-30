@@ -59,10 +59,13 @@ impl SimulationEngine {
             || (is_offense && !is_handler && !prev_kind.is_off_ball())
             || (!is_offense && !prev_kind.is_defense());
 
-        let offball_crowded = if is_offense && !is_handler && prev_kind != IntentKind::SetScreen {
+        let offball_crowded = if is_offense
+            && !is_handler
+            && !matches!(prev_kind, IntentKind::SetScreen | IntentKind::Cut)
+        {
             let b = &self.player_harnesses[slot].belief;
             let my_xy = b.actors[slot].pos_xy;
-            let active_cut_or_pop = matches!(prev_kind, IntentKind::Cut | IntentKind::PopOut);
+            let active_cut_or_pop = prev_kind == IntentKind::PopOut;
             let mut min_m = 99.0_f64;
             for t_pos in 0..5 {
                 let ts = off_idx * 5 + t_pos;
@@ -243,9 +246,10 @@ impl SimulationEngine {
             && !oob_urgent
             && !called_for_screen_urgent
             && !(offball_crowded
-                && (prev_kind == IntentKind::HoldSpace
+                && ((prev_kind == IntentKind::HoldSpace
+                    && self.player_harnesses[slot].intent.elapsed_ticks >= 6)
                     || (prev_kind == IntentKind::Relocate
-                        && self.player_harnesses[slot].intent.elapsed_ticks >= 4)))
+                        && self.player_harnesses[slot].intent.elapsed_ticks >= 6)))
             && self.player_harnesses[slot].intent.elapsed_ticks
                 < self.player_harnesses[slot].intent.commit_ticks;
 
@@ -528,7 +532,7 @@ impl SimulationEngine {
         let h = &mut self.player_harnesses[slot];
         if prev_intent.kind == IntentKind::SetScreen
             && chosen.kind != IntentKind::SetScreen
-            && (prev_intent.action_engaged || prev_intent.elapsed_ticks >= 10)
+            && prev_intent.action_engaged
         {
             h.last_screen_end_tick = sim_tick;
         }

@@ -100,9 +100,9 @@ pub fn compute_floor_topology(
         };
         [x_fc, cy]
     };
-    let strong_sign = if handler_xy[1] > 0.15 {
+    let strong_sign = if handler_xy[1] > 0.65 {
         1.0
-    } else if handler_xy[1] < -0.15 {
+    } else if handler_xy[1] < -0.65 {
         -1.0
     } else {
         attack_dir
@@ -565,7 +565,7 @@ fn refine_tactical_spot(
         } else {
             0.0
         };
-        let stay_bias = if ci == 0 { 0.08 } else { 0.0 };
+        let stay_bias = if ci == 0 { 0.48 } else { 0.0 };
         let score =
             min_lane_clear.min(2.2) * 0.55 + min_def_dist.min(3.5) * 0.35 + three_bonus + stay_bias;
         if score > best_score {
