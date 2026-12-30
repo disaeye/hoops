@@ -1798,6 +1798,7 @@ fn persist_variant_zero_artifacts(
         header_auth: Some(header_auth),
         boxscore,
         events,
+        chain_events: Vec::new(),
         final_rolling_hash: hex::encode(variant.final_rolling_hash),
         total_ticks: frames.len() as u32,
         _quota_guard_bytes: WHATIF_PERSIST_RESERVE_BYTES,

@@ -231,6 +231,7 @@ pub struct LiveSnapshotQuery {
 pub struct LiveViewQuery {
     pub boxscore: LiveBoxScoreState,
     pub events: Vec<(GameRecordEventV1, String)>,
+    pub chain_events: Vec<hoops_core::engine::l3_cognition::ChainTransitionEvent>,
 }
 
 #[derive(Clone)]
@@ -769,6 +770,7 @@ impl LiveActor {
                             let _ = reply.send(LiveViewQuery {
                                 boxscore: self.boxscore.clone(),
                                 events,
+                                chain_events: self.engine.chain_events().to_vec(),
                             });
                         }
                         #[cfg(any(test, feature = "test-clock"))]
@@ -1893,6 +1895,7 @@ impl LiveActor {
             header_auth: Some(self.header_auth.clone()),
             boxscore: self.boxscore.clone(),
             events: self.events_with_pbp.clone(),
+            chain_events: self.engine.chain_events().to_vec(),
             final_rolling_hash: hex::encode(self.engine.last_hashes.2),
             total_ticks: self.engine.state.sim_tick,
             _quota_guard_bytes: 0,

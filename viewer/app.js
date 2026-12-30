@@ -9,7 +9,7 @@ import {
   describePrimitive,
   describeAdvanceCond,
 } from './playbook-board.js?v=20261229i';
-import { renderActionChainGraph } from './playbook-chain-graph.js';
+import { BLOCK_REASON_ZH, resolveLiveChainSnapshot, renderActionChainGraph } from './playbook-chain-graph.js';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
@@ -111,6 +111,7 @@ const state = {
   simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
   lastDrawnIdx: -1, lastRafMs: 0,
   activeChallenge: null, clientReqSeq: 0, latestEvents: [], afterEventSeq: 0, pollTimer: null,
+  chainEvents: [], lastChainRenderKey: '',
   pbpAsc: [], pbpNodes: [], pbpActiveIdx: -1, pbpUserScrolledUntilMs: 0, archiveEventsLoaded: false,
   archiveCache: null, archivePrefetch: null, atArchiveEnd: false, seekTimer: null, resumeAfterSeek: false,
   scoreEvents: new Map(),
@@ -655,6 +656,7 @@ function drawCurrent() {
       renderer.render(state.previewFrame, state.header);
     }
     updateCoachSidecar(null);
+    renderLiveChainPanel(null, null);
     return;
   }
   const sample = sampleReplay(state.frames, state.debugFrames, state.sidecarByTick, state.playhead, coachSide());
@@ -677,6 +679,7 @@ function drawCurrent() {
     updateSliderUi(idx);
     syncPbpHighlight(first.tick);
     syncSubstitutionControls(first, state.header, state.catalog, coachSide(), state.sim);
+    renderLiveChainPanel(first, debug);
   }
 }
 
@@ -983,6 +986,7 @@ async function selectSimulation(sim, launched = false) {
     buffering: false, simSamples: [], simRateTps: null, simConnectedAtMs: 0, lastTelemetryMs: 0,
     bufferTargetTicks: Number($('buffer-mode')?.value ?? 25),
     livePace: sim.pace_multiplier, latestEvents: [], afterEventSeq: 0, activeChallenge: null,
+    chainEvents: [], lastChainRenderKey: '',
     pbpAsc: [], pbpNodes: [], pbpActiveIdx: -1, pbpUserScrolledUntilMs: 0, archiveEventsLoaded: false,
     transportMode: 'idle', ready: false, framesReady: false, sessionSynced: false, coachTelemetryAvailable: false,
     atArchiveEnd: false, archiveCache: null, resumeAfterSeek: false, scoreEvents: new Map(),
@@ -1426,6 +1430,14 @@ async function refreshSimDetails(selection, first = false) {
     ]);
     if (signal.aborted) return;
     renderBoxScore(box);
+    if (Array.isArray(report?.chain_events)) {
+      state.chainEvents = report.chain_events;
+      state.lastChainRenderKey = '';
+      if (state.frames.length) {
+        const cur = sampleReplay(state.frames, state.debugFrames, state.sidecarByTick, state.playhead, coachSide());
+        if (cur) renderLiveChainPanel(cur.frame, cur.debug);
+      }
+    }
     if (needFullArchiveEvents && report) {
       state.archiveEventsLoaded = true;
       state.latestEvents = report.events ?? [];
@@ -2673,43 +2685,7 @@ function renderPlaybookSummary(action, spacing, activeBranch = null) {
   const metaText = `起手剩余进攻时间 ≥ ${((action.min_shot_clock_ds ?? 0) / 10).toFixed(1)}s · 阵型：${SPACING_LABELS_ZH[spacing?.spacing_id] || spacing?.spacing_id || '—'}`;
   legend.append(element('span', metaText, 'pb-legend-item'));
 
-  const chainHost = element('div', [], 'pb-chain-host');
-  const funnelCard = (state.analytics?.play_chain_funnels ?? []).find(
-    (f) => f.play_id === action.action_id,
-  ) || null;
-  renderActionChainGraph(chainHost, action, {
-    activeBranchIdx: pbSelectedBranchIdx,
-    activePathStep: pbSelectedStep,
-    funnelCard,
-    onSelectNode: ({ branchIdx, pathStepIdx }) => {
-      const branches = enumerateActionBranches(action);
-      if (branchIdx !== pbSelectedBranchIdx && branches[branchIdx]) {
-        pbSelectedBranchIdx = branchIdx;
-        const brHost = $('pb-branch-pills');
-        if (brHost) {
-          for (const b of brHost.querySelectorAll('.pb-branch-btn')) {
-            const act = Number(b.dataset.branchIdx) === pbSelectedBranchIdx;
-            b.classList.toggle('active', act);
-            b.setAttribute('aria-pressed', act ? 'true' : 'false');
-          }
-        }
-        rebuildPlaybookStepPills(action, branches[branchIdx]);
-      }
-      const nextStep = String(pathStepIdx);
-      pbSelectedStep = pbSelectedStep === nextStep ? 'all' : nextStep;
-      const stepHost = $('pb-step-pills');
-      if (stepHost) {
-        for (const b of stepHost.querySelectorAll('.pb-step-btn')) {
-          const act = b.dataset.step === pbSelectedStep;
-          b.classList.toggle('active', act);
-          b.setAttribute('aria-pressed', act ? 'true' : 'false');
-        }
-      }
-      syncPlaybookBoard({ autoSpacing: false });
-    },
-  });
-
-  host.replaceChildren(chainHost, grid, legend);
+  host.replaceChildren(grid, legend);
 }
 
 function rebuildPlaybookBranchPills(action) {
@@ -2765,10 +2741,6 @@ function rebuildPlaybookStepPills(action, activeBranch = null) {
         b.setAttribute('aria-pressed', act ? 'true' : 'false');
       }
       playbookBoard?.setStepFilter(pbSelectedStep === 'all' ? 'all' : Number(pbSelectedStep));
-      const spacingId = $('pb-spacing-select')?.value;
-      const spacing = state.catalog?.spacings?.find((s) => s.spacing_id === spacingId)
-        || recommendSpacingForAction(action, state.catalog?.spacings ?? []);
-      renderPlaybookSummary(action, spacing, getActiveBranchForAction(action));
     });
     return btn;
   }));
@@ -2927,4 +2899,99 @@ $('btn-data-toggle')?.addEventListener('click', () => {
 
 window.addEventListener('resize', () => {
   if (activeStageMode === 'playbook') playbookBoard?.render();
+});
+
+function renderLiveChainPanel(frame, debug) {
+  const body = $('live-chain-body');
+  const titleEl = $('live-chain-title');
+  const badgeEl = $('live-chain-badge');
+  if (!body || !titleEl) return;
+
+  if (!frame || !state.catalog) {
+    if (state.lastChainRenderKey !== 'empty') {
+      state.lastChainRenderKey = 'empty';
+      titleEl.textContent = '等待开球…';
+      if (badgeEl) badgeEl.hidden = true;
+      body.replaceChildren(element('div', '开赛后将随实时推演或录像回放同步展示当前回合战术各环节通顺/阻塞状态。', 'empty-hint'));
+    }
+    return;
+  }
+
+  const possessionSide = frame.possession_side === 0 || frame.possession_side === 1 ? frame.possession_side : null;
+  let fallbackPlayId = null;
+  if (debug && debug.active_play_idx !== undefined && debug.active_play_idx !== 0xffff && Array.isArray(state.header?.play_dict)) {
+    const entry = state.header.play_dict.find(([id]) => id === debug.active_play_idx);
+    if (entry) fallbackPlayId = entry[1];
+  }
+
+  const snap = resolveLiveChainSnapshot(state.chainEvents, frame.tick, state.catalog, {
+    fallbackPlayId,
+    possessionSide,
+  });
+  const latest = snap.latestEvent;
+  const key = latest
+    ? `${snap.possessionId}:${snap.side}:${latest.action_id}:${latest.step_idx}:${latest.status}:${latest.block_reason}:${latest.tick}:${state.chainEvents.length}`
+    : `fallback:${snap.action?.action_id || 'none'}:${possessionSide ?? -1}`;
+  if (state.lastChainRenderKey === key) return;
+  state.lastChainRenderKey = key;
+
+  const sideLabel = snap.side === 0 ? '主队' : snap.side === 1 ? '客队' : '';
+  if (!snap.action) {
+    titleEl.textContent = `${sideLabel ? `${sideLabel} · ` : ''}自由进攻 / 转换中`;
+    if (badgeEl) badgeEl.hidden = true;
+    body.replaceChildren(element('div', '当前回合未触发固定战术起手，进入自由阅读或转换进攻。', 'empty-hint'));
+    return;
+  }
+
+  const playZh = ACTION_NAMES_ZH[snap.action.action_id] || snap.action.action_id;
+  titleEl.textContent = `${sideLabel ? `${sideLabel} · ` : ''}${playZh}${snap.possessionId != null ? ` · 第 ${snap.possessionId} 回合` : ''}`;
+
+  const slotLabelFn = (slot) => {
+    const p = frame.players?.[slot];
+    if (!p || p.roster_idx >= 30) return `#${slot}`;
+    const jersey = state.header?.roster_jerseys?.[p.roster_idx];
+    const rawName = state.header?.roster_names?.[p.roster_idx];
+    const shortName = rawName ? displayPlayerName(rawName).split(' ').pop() : '';
+    return jersey != null ? `#${jersey}${shortName ? ` ${shortName}` : ''}` : (shortName || `#${slot}`);
+  };
+
+  if (badgeEl) {
+    if (latest) {
+      badgeEl.hidden = false;
+      if (latest.status === 'active') {
+        badgeEl.className = 'live-chain-badge active';
+        badgeEl.textContent = `● 第 ${latest.step_idx + 1} 环执行中`;
+      } else if (latest.status === 'succeeded') {
+        badgeEl.className = 'live-chain-badge succeeded';
+        badgeEl.textContent = `✓ 第 ${latest.step_idx + 1} 环通顺`;
+      } else if (latest.status === 'blocked') {
+        const reason = BLOCK_REASON_ZH[latest.block_reason] || latest.block_reason || '受阻';
+        const who = latest.blocker_slot != null && latest.blocker_slot < 10 ? ` (${slotLabelFn(latest.blocker_slot)})` : '';
+        badgeEl.className = 'live-chain-badge blocked';
+        badgeEl.textContent = `✕ 第 ${latest.step_idx + 1} 环受阻：${reason}${who}`;
+      } else {
+        badgeEl.hidden = true;
+      }
+    } else {
+      badgeEl.hidden = true;
+    }
+  }
+
+  renderActionChainGraph(body, snap.action, {
+    funnelCard: snap.funnelCard,
+    liveState: latest,
+    stepStates: snap.stepStates,
+    traversedEdges: snap.traversedEdges,
+    slotLabelFn,
+  });
+}
+
+$('btn-live-chain-toggle')?.addEventListener('click', () => {
+  const body = $('live-chain-body');
+  const btn = $('btn-live-chain-toggle');
+  if (!body || !btn) return;
+  const nextHidden = !body.hidden;
+  body.hidden = nextHidden;
+  btn.setAttribute('aria-expanded', String(!nextHidden));
+  btn.textContent = nextHidden ? '展开 ▾' : '收起 ▴';
 });

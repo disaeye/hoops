@@ -1568,9 +1568,9 @@ async fn events_handler(
     let mut query_err = None;
     let live_handle = { state.live_handles.read().await.get(&sim_id).cloned() };
     // Live poll hot view: only the events after the watermark are cloned by the actor.
-    let live_items = if let Some(handle) = live_handle {
+    let live_view = if let Some(handle) = live_handle {
         match handle.query_live_view(q.after_event_seq, q.limit).await {
-            Ok(view) => Some(view.events),
+            Ok(view) => Some((view.events, view.chain_events)),
             Err(err) => {
                 query_err = Some(err);
                 None
@@ -1579,12 +1579,17 @@ async fn events_handler(
     } else {
         None
     };
-    let items: Vec<(GameRecordEventV1, String)> = if let Some(items) = live_items {
+    let mut chain_events: Vec<hoops_core::engine::l3_cognition::ChainTransitionEvent> = Vec::new();
+    let items: Vec<(GameRecordEventV1, String)> = if let Some((items, ce)) = live_view {
+        chain_events = ce;
         items
-    } else if let Some(events) = {
+    } else if let Some((events, ce)) = {
         let results = state.batch_results.read().await;
-        results.get(&sim_id).map(|b| b.record.events.clone())
+        results
+            .get(&sim_id)
+            .map(|b| (b.record.events.clone(), b.record.chain_events.clone()))
     } {
+        chain_events = ce;
         events
     } else if let Some(uri) = published_frames_uri(&entry) {
         use_finished_frames(&state, uri, |decoded| {
@@ -1628,6 +1633,7 @@ async fn events_handler(
     Ok(Json(serde_json::json!({
         "sim_id": sim_id,
         "events": filtered,
+        "chain_events": chain_events,
     })))
 }
 

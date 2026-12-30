@@ -183,6 +183,7 @@ pub struct FullTraceRun {
     pub final_rolling_hash: [u8; 32],
     /// The engine reached `GameFinished` within the tick limit.
     pub finished: bool,
+    pub chain_events: Vec<hoops_core::engine::l3_cognition::ChainTransitionEvent>,
 }
 
 pub fn run_full_trace_with_index(
@@ -226,6 +227,7 @@ pub fn run_full_trace_with_index(
         final_state_hash,
         final_rolling_hash,
         finished,
+        chain_events: eng.chain_events().to_vec(),
     })
 }
 
