@@ -9,6 +9,7 @@ import {
   describePrimitive,
   describeAdvanceCond,
 } from './playbook-board.js?v=20261229i';
+import { renderActionChainGraph } from './playbook-chain-graph.js';
 import { Viewer3D } from './viewer3d.js';
 import { sampleReplay } from './replay-state.js';
 import { PlaybackEffects, passEventsByTick, scoreEventsByTick, timelineMarkersFromEvents, timelineMarkersFromPbp } from './playback-fx.js';
@@ -2672,7 +2673,43 @@ function renderPlaybookSummary(action, spacing, activeBranch = null) {
   const metaText = `起手剩余进攻时间 ≥ ${((action.min_shot_clock_ds ?? 0) / 10).toFixed(1)}s · 阵型：${SPACING_LABELS_ZH[spacing?.spacing_id] || spacing?.spacing_id || '—'}`;
   legend.append(element('span', metaText, 'pb-legend-item'));
 
-  host.replaceChildren(grid, legend);
+  const chainHost = element('div', [], 'pb-chain-host');
+  const funnelCard = (state.analytics?.play_chain_funnels ?? []).find(
+    (f) => f.play_id === action.action_id,
+  ) || null;
+  renderActionChainGraph(chainHost, action, {
+    activeBranchIdx: pbSelectedBranchIdx,
+    activePathStep: pbSelectedStep,
+    funnelCard,
+    onSelectNode: ({ branchIdx, pathStepIdx }) => {
+      const branches = enumerateActionBranches(action);
+      if (branchIdx !== pbSelectedBranchIdx && branches[branchIdx]) {
+        pbSelectedBranchIdx = branchIdx;
+        const brHost = $('pb-branch-pills');
+        if (brHost) {
+          for (const b of brHost.querySelectorAll('.pb-branch-btn')) {
+            const act = Number(b.dataset.branchIdx) === pbSelectedBranchIdx;
+            b.classList.toggle('active', act);
+            b.setAttribute('aria-pressed', act ? 'true' : 'false');
+          }
+        }
+        rebuildPlaybookStepPills(action, branches[branchIdx]);
+      }
+      const nextStep = String(pathStepIdx);
+      pbSelectedStep = pbSelectedStep === nextStep ? 'all' : nextStep;
+      const stepHost = $('pb-step-pills');
+      if (stepHost) {
+        for (const b of stepHost.querySelectorAll('.pb-step-btn')) {
+          const act = b.dataset.step === pbSelectedStep;
+          b.classList.toggle('active', act);
+          b.setAttribute('aria-pressed', act ? 'true' : 'false');
+        }
+      }
+      syncPlaybookBoard({ autoSpacing: false });
+    },
+  });
+
+  host.replaceChildren(chainHost, grid, legend);
 }
 
 function rebuildPlaybookBranchPills(action) {
@@ -2728,6 +2765,10 @@ function rebuildPlaybookStepPills(action, activeBranch = null) {
         b.setAttribute('aria-pressed', act ? 'true' : 'false');
       }
       playbookBoard?.setStepFilter(pbSelectedStep === 'all' ? 'all' : Number(pbSelectedStep));
+      const spacingId = $('pb-spacing-select')?.value;
+      const spacing = state.catalog?.spacings?.find((s) => s.spacing_id === spacingId)
+        || recommendSpacingForAction(action, state.catalog?.spacings ?? []);
+      renderPlaybookSummary(action, spacing, getActiveBranchForAction(action));
     });
     return btn;
   }));
