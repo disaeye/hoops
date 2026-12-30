@@ -944,6 +944,654 @@ pub(in crate::engine::l3_cognition) fn screen_detour_m(
     arc_extra + (body_r - perp) * 0.85
 }
 
+
+/// 5v5 共享零和状态视图（0-alloc、Copy、严格 180° 主客对称）：
+/// 仅包含 `WorldBelief` 与公开球探属性可见的信息，供进攻端（突分/传球前瞻）与防守端（协防/夹击/沉退/扑防/联防）
+/// 在同一把 EPV 标尺 $V_{\text{off}}(s)$ 上对同一局势进行零和求值。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TacticalStateView {
+    pub off_xy: [[f64; 2]; 5],
+    pub off_vel: [[f64; 2]; 5],
+    pub off_active: [bool; 5],
+    pub off_bracing_screen: [bool; 5],
+    pub def_xy: [[f64; 2]; 5],
+    pub def_vel: [[f64; 2]; 5],
+    pub def_active: [bool; 5],
+    pub has_handler: bool,
+    pub handler_pos: usize,
+    pub handler_gathered: bool,
+    pub handler_driving: bool,
+    pub rim_xy: (f64, f64),
+    pub attack_dir: f64,
+    pub sc_ds: u16,
+}
+
+/// 5v5 进攻期望得分分解（单位：分，0-alloc、Copy）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OffensiveStateEval {
+    /// 平滑最优进攻状态价值 $V_{\text{off}}(s)$（LogSumExp 聚合，连续无阶跃，单位：分）。
+    pub v_total: f64,
+    /// 持球人当前直接投篮 EPV。
+    #[allow(dead_code)]
+    pub v_ball_shoot: f64,
+    /// 持球人当前直接突破攻筐 EPV。
+    #[allow(dead_code)]
+    pub v_ball_drive: f64,
+    /// 传给各无球队友后的最优单次传球期望得分（含传球失误/压迫脱手/飞行中防守补防）。
+    pub v_pass_best: f64,
+    /// 传给每位进攻球员（0..5）的独立 EPV（持球人槽位为 0.0）。
+    #[allow(dead_code)]
+    pub v_pass_per_slot: [f64; 5],
+}
+
+/// 从 `WorldBelief` 构建 0-alloc 5v5 战术状态视图（绝不读取任何上帝视角内部字段）。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_tactical_state_view(
+    belief: &WorldBelief,
+    off_idx: usize,
+    def_idx: usize,
+    has_handler: bool,
+    handler_pos: usize,
+    rim_xy: (f64, f64),
+    attack_dir: f64,
+    sc_ds: u16,
+) -> TacticalStateView {
+    let mut off_xy = [[0.0_f64; 2]; 5];
+    let mut off_vel = [[0.0_f64; 2]; 5];
+    let mut off_active = [false; 5];
+    let mut off_bracing_screen = [false; 5];
+    let mut def_xy = [[0.0_f64; 2]; 5];
+    let mut def_vel = [[0.0_f64; 2]; 5];
+    let mut def_active = [false; 5];
+    for p in 0..5 {
+        let oa = &belief.actors[off_idx * 5 + p];
+        off_xy[p] = oa.pos_xy;
+        off_vel[p] = oa.vel_xy;
+        off_active[p] = oa.active;
+        off_bracing_screen[p] = oa.action_cue == PlayerActionState::SetScreen as u8;
+        let da = &belief.actors[def_idx * 5 + p];
+        def_xy[p] = da.pos_xy;
+        def_vel[p] = da.vel_xy;
+        def_active[p] = da.active;
+    }
+    let h_pos = handler_pos.min(4);
+    let handler_gathered = belief.actors[off_idx * 5 + h_pos].dribble_gathered;
+    let handler_driving = belief.actors[off_idx * 5 + h_pos].action_cue == PlayerActionState::Drive as u8;
+    TacticalStateView {
+        off_xy,
+        off_vel,
+        off_active,
+        off_bracing_screen,
+        def_xy,
+        def_vel,
+        def_active,
+        has_handler,
+        handler_pos: h_pos,
+        handler_gathered,
+        handler_driving,
+        rim_xy,
+        attack_dir,
+        sc_ds,
+    }
+}
+
+/// 快速连续定点投篮 EPV 评估器（0-alloc、严格 180° 主客对称）：
+/// 综合射程、球员投射/终结/造犯规属性、全部 5 名防守人的主防与协防干扰（二线夹击呈边际递减，三线几乎无额外收益）
+/// 以及前场篮板期望，输出同一货币下的期望得分（分）。
+#[inline]
+pub(super) fn eval_spot_shot_epv_fast(
+    geom: &CourtGeometry,
+    shooter: &CompiledPlayerSnapshot,
+    shooter_xy: [f64; 2],
+    def_xy: &[[f64; 2]; 5],
+    def_active: &[bool; 5],
+    def_attrs: &[f64; 5],
+    rim_xy: (f64, f64),
+    attack_dir: f64,
+    sc_ds: u16,
+    is_catch_and_shoot: bool,
+    gathered_pen: f64,
+) -> f64 {
+    let d_rim = geom.dist_to_rim(shooter_xy[0], shooter_xy[1], attack_dir);
+    if d_rim > 11.2 {
+        return 0.0;
+    }
+    let to_rim_x = rim_xy.0 - shooter_xy[0];
+    let to_rim_y = rim_xy.1 - shooter_xy[1];
+    let to_rim_len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+    let urx = to_rim_x / to_rim_len;
+    let ury = to_rim_y / to_rim_len;
+
+    // 扫描全部 5 名防守人的有效干扰强度（主防 + 二线夹击，边际递减，绝不硬编码人数阈值）
+    let mut best_c = 0.0_f64;
+    let mut second_c = 0.0_f64;
+    for d in 0..5 {
+        if !def_active[d] {
+            continue;
+        }
+        let dx = def_xy[d][0] - shooter_xy[0];
+        let dy = def_xy[d][1] - shooter_xy[1];
+        let dist = libm::hypot(dx, dy);
+        // 位于投篮人与篮筐之间时干扰最充分；完全落后在身后时干扰减弱
+        let along = dx * urx + dy * ury;
+        let behind_extra = if along < -0.15 {
+            (-0.15 - along).min(1.2) * 0.45
+        } else {
+            0.0
+        };
+        let eff_d = dist + behind_extra;
+        let raw_c = ((2.45 - eff_d) / 1.90).clamp(0.0, 1.0) * (0.76 + 0.34 * def_attrs[d]);
+        if raw_c > best_c {
+            second_c = best_c;
+            best_c = raw_c;
+        } else if raw_c > second_c {
+            second_c = raw_c;
+        }
+    }
+    // 二线夹击在近筐/强投时能显著压低命中率，但边际收益递减（第三名防守人不再叠加）
+    let rim_double_w = if d_rim < 3.4 { 0.46 } else { 0.28 };
+    let contest = (best_c + second_c * rim_double_w).clamp(0.0, 1.32);
+
+    let is_three = geom.is_three_pointer(shooter_xy[0], shooter_xy[1], attack_dir);
+    let pts = if is_three { 3.0 } else { 2.0 };
+    let skill = if is_three {
+        f64::from(shooter.attributes[AttrIdx::ThreePoint]) / 99.0
+    } else if d_rim <= 2.4 {
+        let fin = f64::from(shooter.attributes[AttrIdx::Layup])
+            .max(f64::from(shooter.attributes[AttrIdx::Dunk]))
+            .max(f64::from(shooter.attributes[AttrIdx::CloseTouch]));
+        fin / 99.0
+    } else {
+        f64::from(shooter.attributes[AttrIdx::MidRange]) / 99.0
+    };
+
+    let base_open_p = if is_three {
+        // 45 能力非射手空位 ~0.22，75 常规射手 ~0.35，92 精英射手 ~0.43
+        let range_decay = ((d_rim - 7.45).max(0.0) * 0.055).min(0.24);
+        (0.11 + 0.35 * skill - range_decay).clamp(0.06, 0.48)
+    } else if d_rim <= 2.4 {
+        // 篮下空位终结：45 ~0.50，75 ~0.64，92 ~0.72
+        (0.30 + 0.45 * skill).clamp(0.32, 0.78)
+    } else {
+        // 中距离：45 ~0.28，75 ~0.41，92 ~0.49
+        let dist_t = ((d_rim - 2.4) / 4.8).clamp(0.0, 1.0);
+        (0.16 + 0.36 * skill - 0.04 * dist_t).clamp(0.12, 0.56)
+    };
+
+    let pullup_pen = if is_catch_and_shoot {
+        0.0
+    } else if is_three {
+        0.045
+    } else if d_rim > 2.4 {
+        0.030
+    } else {
+        0.0
+    };
+    let contest_drop = if is_three {
+        0.24 * contest
+    } else if d_rim <= 2.4 {
+        0.34 * contest
+    } else {
+        0.26 * contest
+    };
+    let p_make = (base_open_p - pullup_pen - gathered_pen - contest_drop).clamp(0.03, 0.78);
+
+    // 篮下与中近距离对抗造犯规期望罚球（仅在存在近身身体对抗时成立）
+    let foul_ev = if d_rim <= 3.6 && best_c > 0.15 {
+        let draw_foul = f64::from(shooter.attributes[AttrIdx::DrawFoul]) / 99.0;
+        let ft_pct = (0.52 + 0.38 * (f64::from(shooter.attributes[AttrIdx::FreeThrow]) / 99.0))
+            .clamp(0.45, 0.94);
+        let p_foul = (0.04 + 0.11 * draw_foul) * best_c.min(1.0);
+        p_foul * 2.0 * ft_pct * (1.0 - p_make * 0.5)
+    } else {
+        0.0
+    };
+    let oreb_ev = (1.0 - p_make)
+        * f64::from(BASE_OREB_RATE)
+        * f64::from(clock_reset_value(sc_ds))
+        * 0.52;
+    (pts * p_make + foul_ev + oreb_ev).max(0.0)
+}
+
+/// 统一突破攻筐走廊 EPV 评估器（0-alloc、严格 180° 主客对称）：
+/// 供持球直接突破 `v_ball_drive` 与接球后顺下/攻击扑防 `v_catch_drive` 共享同一物理标尺：
+/// 计入全部 5 名防守人的突破走廊阻挡、反应延迟滑行后的篮下收缩、篮下终结 EPV、失误风险以及被阻停后的活球重置底价。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_drive_corridor_epv_fast(
+    geom: &CourtGeometry,
+    driver: &CompiledPlayerSnapshot,
+    driver_xy: [f64; 2],
+    def_xy: &[[f64; 2]; 5],
+    def_vel: &[[f64; 2]; 5],
+    def_active: &[bool; 5],
+    def_attrs: &[f64; 5],
+    def_speeds: &[f64; 5],
+    def_reach_bonus: &[f64; 5],
+    rim_xy: (f64, f64),
+    attack_dir: f64,
+    sc_ds: u16,
+    already_driving: bool,
+    reset_floor: f64,
+) -> f64 {
+    let d_rim = geom.dist_to_rim(driver_xy[0], driver_xy[1], attack_dir);
+    if d_rim <= 1.35 || d_rim >= 11.2 || sc_ds < 15 {
+        return 0.0;
+    }
+    let to_rim_x = rim_xy.0 - driver_xy[0];
+    let to_rim_y = rim_xy.1 - driver_xy[1];
+    let d_len = libm::hypot(to_rim_x, to_rim_y).max(0.2);
+    let ux = to_rim_x / d_len;
+    let uy = to_rim_y / d_len;
+    let drive_dist = (d_len - 1.25).max(0.5);
+    let h_spd = 5.2
+        + 2.2
+            * ((0.50 * f64::from(driver.attributes[AttrIdx::TopSpeed])
+                + 0.50 * f64::from(driver.attributes[AttrIdx::BallHandle]))
+                / 99.0);
+    let drive_dt = (drive_dist / h_spd).clamp(0.25, 1.30);
+    let finish_xy = [rim_xy.0 - ux * 1.25, rim_xy.1 - uy * 1.25];
+
+    let mut blockers = 0.0_f64;
+    let mut proj_def_xy = *def_xy;
+    let coast_dt = drive_dt.min(0.22);
+    let react_dt = (drive_dt - 0.22).max(0.0);
+    for d in 0..5 {
+        if !def_active[d] {
+            continue;
+        }
+        let rx = def_xy[d][0] - driver_xy[0];
+        let ry = def_xy[d][1] - driver_xy[1];
+        let proj = rx * ux + ry * uy;
+        let perp = libm::fabs(rx * uy - ry * ux);
+        if proj > -0.35 && proj < drive_dist + 0.55 {
+            let eff_w = 1.05 + def_reach_bonus[d];
+            if perp < eff_w {
+                blockers += 1.0;
+            } else if perp < eff_w + 0.65 {
+                blockers += ((eff_w + 0.65 - perp) / 0.65) * 0.55;
+            }
+        }
+        let coast_x = def_xy[d][0] + def_vel[d][0] * coast_dt;
+        let coast_y = def_xy[d][1] + def_vel[d][1] * coast_dt;
+        let fx = finish_xy[0] - coast_x;
+        let fy = finish_xy[1] - coast_y;
+        let df = libm::hypot(fx, fy);
+        if df > 0.25 && react_dt > 0.0 {
+            let collapse_frac = if df < 4.8 { 0.85 } else { 0.35 };
+            let step = (def_speeds[d] * react_dt * collapse_frac).min((df - 0.65).max(0.0));
+            proj_def_xy[d] = [coast_x + (fx / df) * step, coast_y + (fy / df) * step];
+        } else {
+            proj_def_xy[d] = [coast_x, coast_y];
+        }
+    }
+
+    let finish_epv = eval_spot_shot_epv_fast(
+        geom,
+        driver,
+        finish_xy,
+        &proj_def_xy,
+        def_active,
+        def_attrs,
+        rim_xy,
+        attack_dir,
+        sc_ds.saturating_sub((drive_dt * 10.0) as u16),
+        false,
+        0.0,
+    );
+    let handle_skill = (0.55 * f64::from(driver.attributes[AttrIdx::BallHandle])
+        + 0.45 * f64::from(driver.attributes[AttrIdx::TopSpeed]))
+        / 99.0;
+    let corridor_open = (1.0 - blockers * 0.34).clamp(0.10, 1.0);
+    let p_tov = (0.045 + (1.0 - handle_skill) * 0.075 + blockers * 0.065).clamp(0.04, 0.48);
+    let dist_fac = (1.0 - ((drive_dist - 2.2).max(0.0) / 9.0) * 0.32).clamp(0.48, 1.0);
+    let drive_mom_boost = if already_driving { 0.12 } else { 0.0 };
+    // 长距离持球推进对运球与速度要求更高，短距离顺下/近筐一步启动则主要看通道是否开阔
+    let long_drive_w = ((drive_dist - 2.2) / 4.5).clamp(0.0, 1.0);
+    let skill_fac = (1.0 - 0.55 * long_drive_w) + (0.55 * long_drive_w) * handle_skill;
+    let p_reach = ((0.30 + 0.65 * corridor_open + drive_mom_boost) * skill_fac * dist_fac)
+        .clamp(0.05, 0.96);
+    // 突破受阻但未失误的 (1 - p_reach) 分支保持活球重置价值 reset_floor（不错误折算为 0 分）
+    ((1.0 - p_tov) * (p_reach * finish_epv + (1.0 - p_reach) * reset_floor)).max(0.0)
+}
+
+/// 5v5 统一零和状态价值函数 $V_{\text{off}}(s)$（0-alloc、确定性、严格 180° 主客对称）：
+/// 联合评估持球人当前所有真实物理动作分支：
+/// 1. 持球直接投篮 `v_ball_shoot`；
+/// 2. 持球直接突破攻筐 `v_ball_drive`（若未停球，计入全部 5 名防守人的突破走廊阻挡与护筐干扰，沉退护筐大个子天然压低此项）；
+/// 3. 传球给任意活跃无球队友 `v_pass_per_slot[j]`（复用 `physics::pass` L2/L3 单一真源压迫失误/脱手率 + 传球线路拦截 + 飞行期间全部 5 名防守人的运动学扑防收敛 + 接球后投篮/突破威胁）；
+/// 当 `!state.has_handler`（传球飞行或争抢活球期）时，绝不构造幽灵持球人，直接对全部 5 名进攻人的即时接球/空位威胁求 Smooth-Max；
+/// 最后以温度 `tau = 0.14` 的 Smooth-Max (LogSumExp) 聚合为连续可微、无阶跃的进攻期望得分 $V_{\text{off}}(s)$。
+pub(super) fn eval_offensive_state_epv(
+    geom: &CourtGeometry,
+    state: &TacticalStateView,
+    off_lineup: &[u8; 5],
+    off_players: &[CompiledPlayerSnapshot],
+    def_lineup: &[u8; 5],
+    def_players: &[CompiledPlayerSnapshot],
+) -> OffensiveStateEval {
+    let mut off_snaps: [Option<&CompiledPlayerSnapshot>; 5] = [None; 5];
+    let mut def_attrs = [0.65_f64; 5];
+    let mut def_speeds = [6.4_f64; 5];
+    let mut def_reach_bonus = [0.0_f64; 5];
+
+    for p in 0..5 {
+        let or = off_lineup[p];
+        if or != ROSTER_IDX_NONE && usize::from(or) < off_players.len() {
+            off_snaps[p] = Some(&off_players[usize::from(or)]);
+        }
+        let dr = def_lineup[p];
+        if dr != ROSTER_IDX_NONE && usize::from(dr) < def_players.len() {
+            let ds = &def_players[usize::from(dr)];
+            def_attrs[p] = (0.55 * f64::from(ds.attributes[AttrIdx::PerimeterDefense])
+                + 0.45 * f64::from(ds.attributes[AttrIdx::Strength]))
+                / 99.0;
+            def_speeds[p] = 5.4
+                + 2.3
+                    * ((0.60 * f64::from(ds.attributes[AttrIdx::TopSpeed])
+                        + 0.40 * f64::from(ds.attributes[AttrIdx::LateralAgility]))
+                        / 99.0);
+            def_reach_bonus[p] = crate::physics::pass::defender_reach_bonus_m(
+                ds.physical.reach_radius_m(),
+                ds.physical.shoulder_half_width_m(),
+            );
+        }
+    }
+
+    const TAU: f64 = 0.14;
+    let reset_floor = f64::from(clock_reset_value(state.sc_ds)) * 0.42;
+
+    // 传球飞行或无明确持球人时：绝不构造幽灵持球人，直接聚合全部 5 名活跃进攻球员的潜在接球投篮/冲筐威胁
+    if !state.has_handler {
+        let mut v_slots = [0.0_f64; 5];
+        let mut v_best = 0.0_f64;
+        let mut m = reset_floor;
+        for j in 0..5 {
+            if !state.off_active[j] {
+                continue;
+            }
+            let Some(j_snap) = off_snaps[j] else {
+                continue;
+            };
+            let v_s = eval_spot_shot_epv_fast(
+                geom,
+                j_snap,
+                state.off_xy[j],
+                &state.def_xy,
+                &state.def_active,
+                &def_attrs,
+                state.rim_xy,
+                state.attack_dir,
+                state.sc_ds,
+                true,
+                0.0,
+            );
+            let v_d = if !state.off_bracing_screen[j] {
+                eval_drive_corridor_epv_fast(
+                    geom,
+                    j_snap,
+                    state.off_xy[j],
+                    &state.def_xy,
+                    &state.def_vel,
+                    &state.def_active,
+                    &def_attrs,
+                    &def_speeds,
+                    &def_reach_bonus,
+                    state.rim_xy,
+                    state.attack_dir,
+                    state.sc_ds,
+                    false,
+                    reset_floor,
+                )
+            } else {
+                0.0
+            };
+            let vj = v_s.max(v_d);
+            v_slots[j] = vj;
+            if vj > v_best {
+                v_best = vj;
+            }
+            if vj > m {
+                m = vj;
+            }
+        }
+        let mut sum_exp = libm::exp((reset_floor - m) / TAU);
+        for j in 0..5 {
+            if state.off_active[j] && v_slots[j] > 0.0 {
+                sum_exp += libm::exp((v_slots[j] - m) / TAU);
+            }
+        }
+        let v_total = m + TAU * libm::log(sum_exp.max(1.0));
+        return OffensiveStateEval {
+            v_total,
+            v_ball_shoot: 0.0,
+            v_ball_drive: 0.0,
+            v_pass_best: v_best,
+            v_pass_per_slot: v_slots,
+        };
+    }
+
+    let h = state.handler_pos.min(4);
+    let Some(h_snap) = off_snaps[h] else {
+        return OffensiveStateEval {
+            v_total: 0.0,
+            v_ball_shoot: 0.0,
+            v_ball_drive: 0.0,
+            v_pass_best: 0.0,
+            v_pass_per_slot: [0.0; 5],
+        };
+    };
+    let h_xy = state.off_xy[h];
+    let h_dist_rim = geom.dist_to_rim(h_xy[0], h_xy[1], state.attack_dir);
+
+    // 1. 持球直接投篮 EPV
+    let gathered_pen = if state.handler_gathered && h_dist_rim > 2.8 {
+        0.04
+    } else {
+        0.0
+    };
+    let v_ball_shoot = eval_spot_shot_epv_fast(
+        geom,
+        h_snap,
+        h_xy,
+        &state.def_xy,
+        &state.def_active,
+        &def_attrs,
+        state.rim_xy,
+        state.attack_dir,
+        state.sc_ds,
+        false,
+        gathered_pen,
+    );
+
+    // 2. 持球直接突破攻筐 EPV（共享统一走廊评估器，未停球时有效；沉退护筐大个子天然压低此项）
+    let v_ball_drive = if !state.handler_gathered {
+        eval_drive_corridor_epv_fast(
+            geom,
+            h_snap,
+            h_xy,
+            &state.def_xy,
+            &state.def_vel,
+            &state.def_active,
+            &def_attrs,
+            &def_speeds,
+            &def_reach_bonus,
+            state.rim_xy,
+            state.attack_dir,
+            state.sc_ds,
+            state.handler_driving,
+            reset_floor,
+        )
+    } else {
+        0.0
+    };
+
+    // 3. 传球给任意活跃无球队友 EPV（纯 L2/L3 SSOT 压迫模型 + 线路拦截 + 飞行中运动学扑防收敛）
+    let mut nearest_onball_def_m = f64::INFINITY;
+    let mut close_def_count = 0u8;
+    for d in 0..5 {
+        if !state.def_active[d] {
+            continue;
+        }
+        let d_h = libm::hypot(state.def_xy[d][0] - h_xy[0], state.def_xy[d][1] - h_xy[1]);
+        if d_h < nearest_onball_def_m {
+            nearest_onball_def_m = d_h;
+        }
+        if d_h < crate::physics::pass::close_defender_radius_m(def_reach_bonus[d]) {
+            close_def_count = close_def_count.saturating_add(1);
+        }
+    }
+    let passer_acc = h_snap.attributes[AttrIdx::PassAccuracy];
+    let passer_vis = h_snap.attributes[AttrIdx::PassVision];
+
+    let mut v_pass_per_slot = [0.0_f64; 5];
+    let mut v_pass_best = 0.0_f64;
+    for j in 0..5 {
+        if j == h || !state.off_active[j] {
+            continue;
+        }
+        let Some(j_snap) = off_snaps[j] else {
+            continue;
+        };
+        let j_xy = state.off_xy[j];
+        let j_dist_rim = geom.dist_to_rim(j_xy[0], j_xy[1], state.attack_dir);
+        if j_dist_rim > 11.5 {
+            continue;
+        }
+        let px = j_xy[0] - h_xy[0];
+        let py = j_xy[1] - h_xy[1];
+        let d_pass = libm::hypot(px, py);
+        if d_pass < 0.6 {
+            continue;
+        }
+        let pux = px / d_pass;
+        let puy = py / d_pass;
+        let dt_flight = (d_pass / 15.5).clamp(0.14, 0.85);
+        let coast_dt = dt_flight.min(0.16);
+        let closeout_dt = (dt_flight - 0.16).max(0.0);
+
+        // 传球线路拦截风险（与 L2/L3 传球通道半径一致）+ 飞行期间全部 5 名防守人的运动学扑防收敛
+        let mut p_lane_steal = 0.0_f64;
+        let mut catch_def_xy = state.def_xy;
+        for d in 0..5 {
+            if !state.def_active[d] {
+                continue;
+            }
+            let rx = state.def_xy[d][0] - h_xy[0];
+            let ry = state.def_xy[d][1] - h_xy[1];
+            let proj = rx * pux + ry * puy;
+            let perp = libm::fabs(rx * puy - ry * pux);
+            if proj > 1.10 && proj < d_pass - 0.30 {
+                let lane_r = 1.05 + def_reach_bonus[d];
+                if perp < lane_r {
+                    let s_d = ((lane_r - perp) / lane_r) * 0.44;
+                    p_lane_steal = 1.0 - (1.0 - p_lane_steal) * (1.0 - s_d);
+                }
+            }
+            let coast_x = state.def_xy[d][0] + state.def_vel[d][0] * coast_dt;
+            let coast_y = state.def_xy[d][1] + state.def_vel[d][1] * coast_dt;
+            let cx = j_xy[0] - coast_x;
+            let cy = j_xy[1] - coast_y;
+            let dc = libm::hypot(cx, cy);
+            if dc > 0.35 && closeout_dt > 0.0 {
+                let step = (def_speeds[d] * closeout_dt).min((dc - 0.65).max(0.0));
+                catch_def_xy[d] = [coast_x + (cx / dc) * step, coast_y + (cy / dc) * step];
+            } else {
+                catch_def_xy[d] = [coast_x, coast_y];
+            }
+        }
+
+        let j_hands = j_snap.attributes[AttrIdx::HandsCatch];
+        let (_, press_loss) = crate::physics::pass::passer_pressure_bobble_prob_and_loss(
+            passer_acc,
+            passer_vis,
+            j_hands,
+            nearest_onball_def_m,
+            close_def_count,
+        );
+        let j_spd = libm::hypot(state.off_vel[j][0], state.off_vel[j][1]);
+        let long_loss = crate::physics::pass::long_pass_catch_loss_extra(
+            d_pass,
+            passer_acc,
+            j_hands,
+            j_spd,
+            false,
+        );
+        let screen_loss =
+            crate::physics::pass::screen_bracing_catch_loss(state.off_bracing_screen[j]);
+        let p_tov_j = (p_lane_steal + press_loss + long_loss + screen_loss).clamp(0.0, 0.78);
+
+        let sc_after = state.sc_ds.saturating_sub((dt_flight * 10.0) as u16);
+        let v_catch_shoot = eval_spot_shot_epv_fast(
+            geom,
+            j_snap,
+            j_xy,
+            &catch_def_xy,
+            &state.def_active,
+            &def_attrs,
+            state.rim_xy,
+            state.attack_dir,
+            sc_after,
+            true,
+            0.0,
+        );
+        // 接球后顺下/攻击扑防与持球突破共享完全一致的走廊 EPV 评估器（同标尺、计入护筐与失误）
+        let v_catch_drive = if !state.off_bracing_screen[j] && j_dist_rim > 1.4 && j_dist_rim < 8.5
+        {
+            eval_drive_corridor_epv_fast(
+                geom,
+                j_snap,
+                j_xy,
+                &catch_def_xy,
+                &state.def_vel,
+                &state.def_active,
+                &def_attrs,
+                &def_speeds,
+                &def_reach_bonus,
+                state.rim_xy,
+                state.attack_dir,
+                sc_after,
+                false,
+                reset_floor,
+            )
+        } else {
+            0.0
+        };
+        let v_after_catch = v_catch_shoot.max(v_catch_drive);
+        let v_pass_j = ((1.0 - p_tov_j) * v_after_catch - p_tov_j * 0.22).max(0.0);
+        v_pass_per_slot[j] = v_pass_j;
+        if v_pass_j > v_pass_best {
+            v_pass_best = v_pass_j;
+        }
+    }
+
+    // 4. Smooth-Max (LogSumExp, tau = 0.14) 聚合全部真实进攻分支
+    let mut m = v_ball_shoot.max(v_ball_drive).max(reset_floor);
+    for &vp in &v_pass_per_slot {
+        if vp > m {
+            m = vp;
+        }
+    }
+    let mut sum_exp = libm::exp((v_ball_shoot - m) / TAU)
+        + libm::exp((v_ball_drive - m) / TAU)
+        + libm::exp((reset_floor - m) / TAU);
+    for j in 0..5 {
+        if j != h && state.off_active[j] && v_pass_per_slot[j] > 0.0 {
+            sum_exp += libm::exp((v_pass_per_slot[j] - m) / TAU);
+        }
+    }
+    let v_total = m + TAU * libm::log(sum_exp.max(1.0));
+
+    OffensiveStateEval {
+        v_total,
+        v_ball_shoot,
+        v_ball_drive,
+        v_pass_best,
+        v_pass_per_slot,
+    }
+}
+
 #[cfg(test)]
 mod pass_lane_tests {
     use super::*;
@@ -1055,4 +1703,255 @@ mod pass_lane_tests {
             "screen_detour_m must be exact 180-deg symmetric"
         );
     }
+
+    fn make_test_player(three_pt: u8, layup: u8, perim_def: u8, handle: u8) -> CompiledPlayerSnapshot {
+        let mut attributes = hoops_spec::PlayerAttributes38::default();
+        attributes[AttrIdx::ThreePoint] = three_pt;
+        attributes[AttrIdx::MidRange] = three_pt.saturating_sub(5);
+        attributes[AttrIdx::Layup] = layup;
+        attributes[AttrIdx::Dunk] = layup;
+        attributes[AttrIdx::CloseTouch] = layup;
+        attributes[AttrIdx::BallHandle] = handle;
+        attributes[AttrIdx::PassAccuracy] = 80;
+        attributes[AttrIdx::PassVision] = 80;
+        attributes[AttrIdx::HandsCatch] = 82;
+        attributes[AttrIdx::TopSpeed] = 80;
+        attributes[AttrIdx::LateralAgility] = 80;
+        attributes[AttrIdx::PerimeterDefense] = perim_def;
+        attributes[AttrIdx::Strength] = perim_def;
+        attributes[AttrIdx::DrawFoul] = 75;
+        attributes[AttrIdx::FreeThrow] = 80;
+        CompiledPlayerSnapshot {
+            player_id: String::new(),
+            display_name: String::new(),
+            jersey_number_code: 0,
+            physical: hoops_spec::PhysicalProfile {
+                height_cm: 198.0,
+                wingspan_cm: 206.0,
+                standing_reach_cm: 261.0,
+                weight_kg: 96.0,
+                age: 26,
+                dominant_hand: 0,
+                display_position: 2,
+            },
+            attributes,
+            tendencies: hoops_spec::PlayerTendencies {
+                zone_weights: [0.25, 0.15, 0.15, 0.15, 0.30],
+                drive_vs_pullup: 0.5,
+                pass_vs_shoot: 0.5,
+                pnr_roll_vs_pop: 0.5,
+                crash_orb: 0.25,
+                gamble_steal: 0.25,
+            },
+            functional: hoops_spec::PlayerFunctionalProfile {
+                scores: [70.0; 9],
+                guard_tiers: [true; 5],
+            },
+            badge_indices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zero_sum_epv_is_exact_180_degree_symmetric() {
+        let geom = CourtGeometry::from_rules(&hoops_spec::RuleSet::nba_default().court);
+        let off_players = vec![
+            make_test_player(88, 84, 75, 88),
+            make_test_player(92, 72, 70, 75),
+            make_test_player(85, 78, 75, 74),
+            make_test_player(50, 86, 80, 62),
+            make_test_player(45, 92, 85, 55),
+        ];
+        let def_players = vec![
+            make_test_player(75, 75, 84, 75),
+            make_test_player(75, 75, 80, 75),
+            make_test_player(75, 75, 82, 75),
+            make_test_player(75, 75, 84, 75),
+            make_test_player(75, 75, 88, 75),
+        ];
+        let lineup = [0u8, 1, 2, 3, 4];
+
+        let state_home = TacticalStateView {
+            off_xy: [[5.8, 0.4], [12.4, 6.8], [7.5, -5.2], [11.0, -3.0], [10.8, 1.5]],
+            off_vel: [[1.2, -0.4], [0.0, 0.0], [0.5, 0.2], [0.0, 0.0], [1.8, -0.3]],
+            off_active: [true; 5],
+            off_bracing_screen: [false; 5],
+            def_xy: [[7.2, 0.2], [12.1, 5.4], [8.8, -4.1], [11.4, -1.9], [11.6, 0.5]],
+            def_vel: [[0.5, 0.1], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+            def_active: [true; 5],
+            has_handler: true,
+            handler_pos: 0,
+            handler_gathered: false,
+            handler_driving: false,
+            rim_xy: geom.rim_xy(1.0),
+            attack_dir: 1.0,
+            sc_ds: 160,
+        };
+        let mut state_away = state_home;
+        for i in 0..5 {
+            state_away.off_xy[i] = [-state_home.off_xy[i][0], -state_home.off_xy[i][1]];
+            state_away.off_vel[i] = [-state_home.off_vel[i][0], -state_home.off_vel[i][1]];
+            state_away.def_xy[i] = [-state_home.def_xy[i][0], -state_home.def_xy[i][1]];
+            state_away.def_vel[i] = [-state_home.def_vel[i][0], -state_home.def_vel[i][1]];
+        }
+        state_away.rim_xy = geom.rim_xy(-1.0);
+        state_away.attack_dir = -1.0;
+
+        let ev_h = eval_offensive_state_epv(&geom, &state_home, &lineup, &off_players, &lineup, &def_players);
+        let ev_a = eval_offensive_state_epv(&geom, &state_away, &lineup, &off_players, &lineup, &def_players);
+        assert!(
+            (ev_h.v_total - ev_a.v_total).abs() < 1e-12,
+            "v_total must be exact 180-deg symmetric: {} vs {}",
+            ev_h.v_total,
+            ev_a.v_total
+        );
+        assert!((ev_h.v_ball_shoot - ev_a.v_ball_shoot).abs() < 1e-12);
+        assert!((ev_h.v_ball_drive - ev_a.v_ball_drive).abs() < 1e-12);
+        assert!((ev_h.v_pass_best - ev_a.v_pass_best).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_sum_epv_emerges_drop_closeout_double_team_and_anti_swarm() {
+        let geom = CourtGeometry::from_rules(&hoops_spec::RuleSet::nba_default().court);
+        let rim_x = geom.rim_xy(1.0).0;
+        let lineup = [0u8, 1, 2, 3, 4];
+        let def_players = vec![make_test_player(75, 75, 84, 75); 5];
+
+        // 场景 A（沉退涌现，0人贴防持球人也不必上扑）：
+        // 持球人是非射手（ThreePoint=42, Layup=86）在三分线外，队友4是顺下大个子；
+        // 即使当前 0 名防守人贴身持球人，中锋（def 4）守沉退篮下比扑出三分线更显著压低 V_off！
+        let off_non_shooter = vec![
+            make_test_player(42, 86, 75, 85),
+            make_test_player(82, 72, 70, 72),
+            make_test_player(82, 72, 70, 72),
+            make_test_player(78, 76, 75, 70),
+            make_test_player(40, 92, 85, 55),
+        ];
+        let mut s_drop = TacticalStateView {
+            off_xy: [
+                [rim_x - 7.8, 0.0],
+                [rim_x - 1.2, 6.9],
+                [rim_x - 1.2, -6.9],
+                [rim_x - 6.8, 5.0],
+                [rim_x - 2.4, 0.5],
+            ],
+            off_vel: [[0.0; 2]; 5],
+            off_active: [true; 5],
+            off_bracing_screen: [false; 5],
+            // 0 名防守人贴防持球人（主防被掩护挂在身后）
+            def_xy: [
+                [rim_x - 9.4, 1.5],
+                [rim_x - 1.8, 6.2],
+                [rim_x - 1.8, -6.2],
+                [rim_x - 6.2, 4.4],
+                [rim_x - 1.7, 0.1], // 中锋守沉退保护篮下与顺下
+            ],
+            def_vel: [[0.0; 2]; 5],
+            def_active: [true; 5],
+            has_handler: true,
+            handler_pos: 0,
+            handler_gathered: false,
+            handler_driving: false,
+            rim_xy: (rim_x, 0.0),
+            attack_dir: 1.0,
+            sc_ds: 160,
+        };
+        let mut s_rush = s_drop;
+        s_rush.def_xy[4] = [rim_x - 6.9, 0.0]; // 中锋弃筐扑出三分线防非射手
+        let ev_drop = eval_offensive_state_epv(&geom, &s_drop, &lineup, &off_non_shooter, &lineup, &def_players);
+        let ev_rush = eval_offensive_state_epv(&geom, &s_rush, &lineup, &off_non_shooter, &lineup, &def_players);
+        assert!(
+            ev_drop.v_total < ev_rush.v_total,
+            "Drop coverage vs non-shooter+roller must beat rushing out even with 0 defenders on ball: drop={:.3} vs rush={:.3}",
+            ev_drop.v_total,
+            ev_rush.v_total
+        );
+
+        // 场景 B（外线精英射手无人防 -> 扑防自然涌现）：
+        // 把持球人换成 94 精英三分射手，且顺下无近筐空位时，扑防持球人显著降低 V_off！
+        let mut off_sniper_handler = off_non_shooter.clone();
+        off_sniper_handler[0] = make_test_player(94, 78, 70, 86);
+        s_drop.off_xy[4] = [rim_x - 6.5, -4.8]; // 队友4不在篮下
+        s_rush.off_xy[4] = [rim_x - 6.5, -4.8];
+        let ev_leave_sniper = eval_offensive_state_epv(&geom, &s_drop, &lineup, &off_sniper_handler, &lineup, &def_players);
+        let ev_close_sniper = eval_offensive_state_epv(&geom, &s_rush, &lineup, &off_sniper_handler, &lineup, &def_players);
+        assert!(
+            ev_close_sniper.v_total < ev_leave_sniper.v_total - 0.12,
+            "Closing out on unguarded elite 3PT handler must sharply lower V_off: close={:.3} vs leave={:.3}",
+            ev_close_sniper.v_total,
+            ev_leave_sniper.v_total
+        );
+
+        // 场景 C（智能夹击 vs 禁止弃防底角射手）：
+        // 持球人在篮下背打（Layup=95），已有 1 名主防贴身；
+        // 情况 C1：防守人3对位的是 40 非射手 -> 放空去夹击篮下，V_off 下降（智能夹击涌现）！
+        // 情况 C2：防守人3对位的是 95 底角射手 -> 放空去夹击篮下，V_off 上升（拒绝放空射手）！
+        let make_post_state = |def3_doubles: bool| TacticalStateView {
+            off_xy: [
+                [rim_x - 1.7, 0.3], // 篮下强攻持球人
+                [rim_x - 1.0, 6.9],
+                [rim_x - 7.5, 4.2],
+                [rim_x - 1.1, -6.9], // 底角队友3
+                [rim_x - 7.5, -4.2],
+            ],
+            off_vel: [[0.0; 2]; 5],
+            off_active: [true; 5],
+            off_bracing_screen: [false; 5],
+            def_xy: [
+                [rim_x - 1.1, 0.1], // 已有主防贴身
+                [rim_x - 1.5, 6.2],
+                [rim_x - 6.8, 3.8],
+                if def3_doubles {
+                    [rim_x - 1.9, -0.5] // 夹击篮下
+                } else {
+                    [rim_x - 1.5, -6.1] // 守住底角队友3
+                },
+                [rim_x - 6.8, -3.8],
+            ],
+            def_vel: [[0.0; 2]; 5],
+            def_active: [true; 5],
+            has_handler: true,
+            handler_pos: 0,
+            handler_gathered: true,
+            handler_driving: false,
+            rim_xy: (rim_x, 0.0),
+            attack_dir: 1.0,
+            sc_ds: 140,
+        };
+        let mut off_c1 = vec![make_test_player(82, 76, 75, 75); 5];
+        off_c1[0] = make_test_player(50, 95, 80, 72);
+        off_c1[3] = make_test_player(38, 65, 75, 55); // 底角非射手
+        let ev_c1_stay = eval_offensive_state_epv(&geom, &make_post_state(false), &lineup, &off_c1, &lineup, &def_players);
+        let ev_c1_dbl = eval_offensive_state_epv(&geom, &make_post_state(true), &lineup, &off_c1, &lineup, &def_players);
+        assert!(
+            ev_c1_dbl.v_total < ev_c1_stay.v_total,
+            "Doubling dominant paint scorer off a 38-3PT non-shooter must lower V_off: dbl={:.3} vs stay={:.3}",
+            ev_c1_dbl.v_total,
+            ev_c1_stay.v_total
+        );
+
+        let mut off_c2 = off_c1.clone();
+        off_c2[3] = make_test_player(95, 72, 70, 75); // 底角精英射手
+        let ev_c2_stay = eval_offensive_state_epv(&geom, &make_post_state(false), &lineup, &off_c2, &lineup, &def_players);
+        let ev_c2_dbl = eval_offensive_state_epv(&geom, &make_post_state(true), &lineup, &off_c2, &lineup, &def_players);
+        assert!(
+            ev_c2_stay.v_total < ev_c2_dbl.v_total,
+            "Leaving a 95-3PT corner sniper to double must increase V_off: stay={:.3} vs dbl={:.3}",
+            ev_c2_stay.v_total,
+            ev_c2_dbl.v_total
+        );
+
+        // 场景 D（反三人扎堆）：已有 2 人夹击持球人时，第 3 人再放空射手扑向持球人必导致 V_off 恶化！
+        let s_two_def = make_post_state(true);
+        let mut s_three_def = s_two_def;
+        s_three_def.def_xy[1] = [rim_x - 2.2, 0.9]; // 第 3 人弃防队友1去三夹持球人
+        let ev_2def = eval_offensive_state_epv(&geom, &s_two_def, &lineup, &off_c1, &lineup, &def_players);
+        let ev_3def = eval_offensive_state_epv(&geom, &s_three_def, &lineup, &off_c1, &lineup, &def_players);
+        assert!(
+            ev_2def.v_total < ev_3def.v_total,
+            "Third defender swarming an already double-teamed handler must worsen V_off: 2def={:.3} vs 3def={:.3}",
+            ev_2def.v_total,
+            ev_3def.v_total
+        );
+    }
+
 }

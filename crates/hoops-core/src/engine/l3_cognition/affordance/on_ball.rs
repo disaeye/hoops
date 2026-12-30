@@ -1,9 +1,9 @@
 //! L3 持球进攻可供性生成（Shoot / Drive / Pass / PostUp / CallScreen / Hold）。
 
 use super::shared::{
-    clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv, kinematic_arrival_time_s,
-    pass_lead_factor, scan_pass_lane, scan_rim_corridor, situation_reset_value, OnBallCtx,
-    BASE_OREB_RATE,
+    build_tactical_state_view, clock_reset_value, compute_paint_tap_out_xy, eval_belief_shot_epv,
+    eval_offensive_state_epv, kinematic_arrival_time_s, pass_lead_factor, scan_pass_lane,
+    scan_rim_corridor, situation_reset_value, OnBallCtx, BASE_OREB_RATE,
 };
 use super::{Affordance, AffordanceSet};
 use crate::engine::l1_physics::feasibility;
@@ -536,6 +536,32 @@ impl SimulationEngine {
                 }
             }
         }
+        let off_lineup = &self.state.team_states[ctx.off_idx].active_lineup_slots;
+        let def_lineup = &self.state.team_states[ctx.def_idx].active_lineup_slots;
+        let off_players = &self.teams[ctx.off_idx].players;
+        let def_players = &self.teams[ctx.def_idx].players;
+        let base_drive_state = build_tactical_state_view(
+            belief,
+            ctx.off_idx,
+            ctx.def_idx,
+            true,
+            ctx.slot % 5,
+            ctx.rim_xy,
+            ctx.attack_dir,
+            ctx.sc_ds,
+        );
+        let mut def_collapse_speeds = [6.4_f64; 5];
+        for d_pos in 0..5 {
+            let dr = def_lineup[d_pos];
+            if dr != ROSTER_IDX_NONE && usize::from(dr) < def_players.len() {
+                let ds = &def_players[usize::from(dr)];
+                def_collapse_speeds[d_pos] = 5.4
+                    + 2.3
+                        * ((0.60 * f64::from(ds.attributes[AttrIdx::TopSpeed])
+                            + 0.40 * f64::from(ds.attributes[AttrIdx::LateralAgility]))
+                            / 99.0);
+            }
+        }
         let mut best_ray: Option<([f64; 2], f32, bool, u8, u8)> = None;
 
         for &(rx, ry) in &ray_dirs[..ray_count] {
@@ -800,27 +826,78 @@ impl SimulationEngine {
                 self.coach_intents[ctx.off_idx].pace_bias,
                 if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
             );
-            // 进攻三秒规则约束：已在三秒区停留 >= 1.5s 时，不可继续在禁区内“运球延续”（v_continue=0），只能立刻终结、传球或运出禁区
-            let stays_in_paint_3s = p_self.paint_timer_ds >= 15
-                && self.geom.is_in_paint(proj_end_x, proj_end_y, ctx.attack_dir, 0.0);
-            let v_continue = if stays_in_paint_3s {
-                0.0
-            } else if sc_after_ds >= 25
-                && ray_uses_screen
-                && (ray_hung_defs >= 1 || near_blockers == 0)
-            {
-                // Bellman 一致性：沿掩护墙成功挂住追防人或借掩护获得下坡通道，兑现 CallScreen 预期的 4v3 局部优势
-                sit_reset_end * (1.16 + 0.24 * openness_end * (0.45 + 0.55 * rim_progress))
-            } else if sc_after_ds >= 25 && rim_progress > 0.20 && near_blockers == 0 {
-                // 突破近端无正面对位阻挡（一步过人、攻击扑防或借掩护下坡）：压缩防线创造突分/冲筐优势
-                sit_reset_end * (1.04 + 0.24 * openness_end * rim_progress)
-            } else if sc_after_ds >= 25 {
-                sit_reset_end * (0.80 + 0.25 * openness_end * rim_progress)
+            // 5v5 零和突分前瞻（Drive & Kick EPV）：
+            // 将持球人推演至 proj_end，同时按物理反应延迟与最大速度推演近端协防收缩，
+            // 用共享零和状态价值函数 eval_offensive_state_epv 计算真实突分传球期权 v_kick（0-alloc、无魔数跳变）
+            let mut post_drive_state = base_drive_state;
+            let h_pos = ctx.slot % 5;
+            post_drive_state.off_xy[h_pos] = [proj_end_x, proj_end_y];
+            post_drive_state.off_vel[h_pos] = [
+                eff_ux * ray_drive_speed * 0.55,
+                eff_uy * ray_drive_speed * 0.55,
+            ];
+            post_drive_state.handler_gathered = false;
+            post_drive_state.handler_driving = false;
+            post_drive_state.sc_ds = sc_after_ds;
+            let coast_dt = dt_drive.min(0.22);
+            let collapse_dt = (dt_drive - 0.22).max(0.0);
+            for d_pos in 0..5 {
+                if !post_drive_state.def_active[d_pos] {
+                    continue;
+                }
+                let dxy = post_drive_state.def_xy[d_pos];
+                let dvel = post_drive_state.def_vel[d_pos];
+                let cx = dxy[0] + dvel[0] * coast_dt;
+                let cy = dxy[1] + dvel[1] * coast_dt;
+                let fx = proj_end_x - cx;
+                let fy = proj_end_y - cy;
+                let df = libm::hypot(fx, fy);
+                if collapse_dt > 0.0 && df > 0.75 && df < 5.6 {
+                    // 反应延迟惯性滑行后，近端协防人随突破深度连续向落点收缩，自然拉空其原对位外线射手供突分评估
+                    let collapse_w = ((5.6 - df) / 4.4).clamp(0.15, 0.80);
+                    let step =
+                        (def_collapse_speeds[d_pos] * collapse_dt * collapse_w).min(df - 0.75);
+                    post_drive_state.def_xy[d_pos] =
+                        [cx + (fx / df) * step, cy + (fy / df) * step];
+                } else {
+                    post_drive_state.def_xy[d_pos] = [cx, cy];
+                }
+            }
+            let post_drive_eval = eval_offensive_state_epv(
+                &self.geom,
+                &post_drive_state,
+                off_lineup,
+                off_players,
+                def_lineup,
+                def_players,
+            );
+            // 单分支真实突分 EPV（无 LogSumExp 多分支叠加通胀，与 Shoot / Pass / Hold 严格同货币）
+            let v_kick = if sc_after_ds >= 15 {
+                post_drive_eval.v_pass_best as f32
             } else {
                 0.0
             };
-            // bonus_ft_ev 为突破途中在犯满加罚下造非投篮犯规的期望罚球收益，对终结与延续路径均成立
-            let v_state = v_finish.max(v_continue) + bonus_ft_ev;
+
+            // 进攻三秒规则约束：已在三秒区停留 >= 1.5s 时，不可继续在禁区内“运球延续”（v_continue_floor=0），只能终结或突分出球
+            let stays_in_paint_3s = p_self.paint_timer_ds >= 15
+                && self.geom.is_in_paint(proj_end_x, proj_end_y, ctx.attack_dir, 0.0);
+            let v_continue_floor = if stays_in_paint_3s || sc_after_ds < 25 {
+                0.0
+            } else {
+                // 平滑连续活球延续底价（双曲线平滑衰减，零阶跃魔数；开阔下坡与挂住追防平滑提升延续期权）
+                let lane_clear_w = 1.0_f32 / (1.0_f32 + f32::from(near_blockers) * 1.15);
+                let screen_bonus = if ray_uses_screen {
+                    (f32::from(ray_hung_defs) * 0.10).min(0.14)
+                } else {
+                    0.0_f32
+                };
+                sit_reset_end
+                    * (0.94
+                        + 0.24 * lane_clear_w * openness_end * (0.30 + 0.70 * rim_progress)
+                        + screen_bonus)
+            };
+            // Bellman 最优值：落点处拥有 max(直接终结, 真实突分传球 v_kick, 活球延续) 期权 + Bonus 造犯规期望罚球
+            let v_state = v_finish.max(v_kick).max(v_continue_floor) + bonus_ft_ev;
             // 动力学变向/制动额外耗时代价：仅惩罚偏离当前速度惯性的折返启动，不对直线推进距离征税
             let dt_straight = actual_step / ray_drive_speed.max(1.0);
             let kin_time_pen = ((dt_kin - dt_straight).max(0.0) as f32) * 0.14;
@@ -1203,11 +1280,6 @@ impl SimulationEngine {
                 let ux = (ctx.rim_xy.0 - lead_xy[0]) / t_dist_rim;
                 let uy = (ctx.rim_xy.1 - lead_xy[1]) / t_dist_rim;
                 let drive_dist = (t_dist_rim - 1.25).max(0.0);
-                let t_top_speed =
-                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
-                        &self.tunables,
-                        t_snap,
-                    );
                 let t_drive_speed =
                     crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(
                         &self.tunables,
@@ -1267,7 +1339,7 @@ impl SimulationEngine {
                             ctx.def_idx,
                             t_snap,
                             [finish_x, finish_y],
-                            [ux * t_top_speed * 0.55, uy * t_top_speed * 0.55],
+                            [ux * t_drive_speed * 0.55, uy * t_drive_speed * 0.55],
                             libm::atan2(ctx.rim_xy.1 - finish_y, ctx.rim_xy.0 - finish_x),
                             ctx.attack_dir,
                             false,
@@ -1291,7 +1363,7 @@ impl SimulationEngine {
                             + (1.0 - f32::from(t_snap.attributes[AttrIdx::BallHandle]) / 99.0)
                                 * 0.075
                             + (blockers as f32) * 0.065)
-                            .clamp(0.04, 0.35);
+                            .clamp(0.04, 0.48);
                         (1.0 - t_drive_tov) * p_reach_rim * (f_eval.epv_pts + f_oreb)
                     } else {
                         0.0_f32
