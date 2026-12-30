@@ -524,11 +524,38 @@ impl SimulationEngine {
                 let suy = sy / sd;
                 let px = -suy;
                 let py = sux;
+                let my_half_w = self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15]
+                    .physical
+                    .shoulder_half_width_m();
+                let scr_half_w = (0..5)
+                    .filter_map(|p| {
+                        let ts = ctx.off_idx * 5 + p;
+                        if ts == ctx.slot || !belief.actors[ts].active {
+                            return None;
+                        }
+                        let d = libm::hypot(
+                            belief.actors[ts].pos_xy[0] - sxy[0],
+                            belief.actors[ts].pos_xy[1] - sxy[1],
+                        );
+                        if d < 0.25 {
+                            let tr = self.state.team_states[ctx.off_idx].active_lineup_slots[p];
+                            if tr != ROSTER_IDX_NONE {
+                                return Some(
+                                    self.teams[ctx.off_idx].players[usize::from(tr) % 15]
+                                        .physical
+                                        .screen_half_width_m(),
+                                );
+                            }
+                        }
+                        None
+                    })
+                    .next()
+                    .unwrap_or(my_half_w);
+                let rub_offset =
+                    super::super::chain_physics::shoulder_rub_offset_m(my_half_w, scr_half_w);
                 for side_sgn in [-1.0_f64, 1.0_f64] {
-                    // 真实擦肩几何：掩护人肩半宽(~0.34m) + 持球人肩半宽(~0.26m) + 0.18m 擦肩余量 = 0.78m，
-                    // 迫使追防人无法从持球人与掩护人缝隙中直接穿过，必须撞墙或绕行
-                    let tx = sx + px * side_sgn * 0.78 + ux * 1.45;
-                    let ty = sy + py * side_sgn * 0.78 + uy * 1.45;
+                    let tx = sx + px * side_sgn * rub_offset + ux * (rub_offset * 1.85);
+                    let ty = sy + py * side_sgn * rub_offset + uy * (rub_offset * 1.85);
                     let tl = libm::hypot(tx, ty);
                     if tl > 0.5 && ray_count < 7 {
                         ray_dirs[ray_count] = (tx / tl, ty / tl);
@@ -1984,7 +2011,17 @@ impl SimulationEngine {
                 commit_ticks: if ctx.approaching_screener {
                     let s_pos = belief.actors[usize::from(s_slot)].pos_xy;
                     let s_dist = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
-                    ((s_dist / 5.5) * 10.0).ceil().clamp(6.0, 12.0) as u8
+                    let s_roster =
+                        self.state.team_states[ctx.off_idx].active_lineup_slots[usize::from(s_slot) % 5];
+                    let s_vmax = if s_roster != ROSTER_IDX_NONE {
+                        crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                            &self.tunables,
+                            &self.teams[ctx.off_idx].players[usize::from(s_roster) % 15],
+                        )
+                    } else {
+                        5.5
+                    };
+                    super::super::chain_physics::kinematic_eta_ticks(s_dist, s_vmax, 6, 12)
                 } else {
                     6
                 },

@@ -5,6 +5,7 @@
 
 pub mod advantage;
 pub mod affordance;
+pub mod chain_physics;
 pub mod defensive_shell;
 pub mod floor_spacing;
 pub mod harness;

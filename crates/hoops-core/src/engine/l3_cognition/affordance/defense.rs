@@ -1687,12 +1687,24 @@ impl SimulationEngine {
         // 顺下延续追踪（Roller Tracking）与弱侧 LowMan 收口卡位（Tag the Roller）：
         // 掩护人拆出顺下后，对位大个子沿“顺下人→篮筐”走廊持续护筐截断传球；若对位大个子已失位，弱侧 LowMan 主动内收 Tag 顺下路线。
         if !guarding_active_screener && ctx.my_off_slip_or_roll && my_off_belief.active {
+            let my_hw = self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15]
+                .physical
+                .shoulder_half_width_m();
+            let off_r = self.state.team_states[ctx.off_idx].active_lineup_slots[ctx.my_off_slot % 5];
+            let off_hw = if off_r != ROSTER_IDX_NONE {
+                self.teams[ctx.off_idx].players[usize::from(off_r) % 15]
+                    .physical
+                    .shoulder_half_width_m()
+            } else {
+                0.30
+            };
+            let seal_offset = super::super::chain_physics::roller_seal_offset_m(my_hw, off_hw);
             let r_to_rim_x = ctx.rim_xy.0 - ctx.my_off_xy[0];
             let r_to_rim_y = ctx.rim_xy.1 - ctx.my_off_xy[1];
             let r_to_rim_len = libm::hypot(r_to_rim_x, r_to_rim_y).max(0.25);
             let (tx, ty) = ctx.nav_bounds.clamp(
-                ctx.my_off_xy[0] + (r_to_rim_x / r_to_rim_len) * 1.05,
-                ctx.my_off_xy[1] + (r_to_rim_y / r_to_rim_len) * 1.05,
+                ctx.my_off_xy[0] + (r_to_rim_x / r_to_rim_len) * seal_offset,
+                ctx.my_off_xy[1] + (r_to_rim_y / r_to_rim_len) * seal_offset,
             );
             out.push(Affordance {
                 kind: IntentKind::DenyPass,
@@ -1721,14 +1733,42 @@ impl SimulationEngine {
                     continue;
                 }
                 let rxy = belief.actors[o_slot].pos_xy;
-                let r_dist_rim = libm::hypot(ctx.rim_xy.0 - rxy[0], ctx.rim_xy.1 - rxy[1]);
-                if r_dist_rim < 6.2 {
+                let my_snap = &self.teams[ctx.def_idx].players[usize::from(ctx.roster) % 15];
+                let my_v = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                    &self.tunables,
+                    my_snap,
+                );
+                let off_r = self.state.team_states[ctx.off_idx].active_lineup_slots[o_pos];
+                let (r_v, r_hw) = if off_r != ROSTER_IDX_NONE {
+                    let rs = &self.teams[ctx.off_idx].players[usize::from(off_r) % 15];
+                    (
+                        crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                            &self.tunables,
+                            rs,
+                        ),
+                        rs.physical.shoulder_half_width_m(),
+                    )
+                } else {
+                    (6.0, 0.30)
+                };
+                let tag_offset = super::super::chain_physics::roller_seal_offset_m(
+                    my_snap.physical.shoulder_half_width_m(),
+                    r_hw,
+                );
+                if super::super::chain_physics::roller_threatens_rim(
+                    rxy,
+                    r_v,
+                    ctx.rim_xy,
+                    ctx.my_xy,
+                    my_v,
+                    tag_offset,
+                ) {
                     let r_to_rim_x = ctx.rim_xy.0 - rxy[0];
                     let r_to_rim_y = ctx.rim_xy.1 - rxy[1];
-                    let r_len = r_dist_rim.max(0.25);
+                    let r_len = libm::hypot(r_to_rim_x, r_to_rim_y).max(0.25);
                     let (tag_x, tag_y) = ctx.nav_bounds.clamp(
-                        rxy[0] + (r_to_rim_x / r_len) * 1.10,
-                        rxy[1] + (r_to_rim_y / r_len) * 1.10,
+                        rxy[0] + (r_to_rim_x / r_len) * tag_offset,
+                        rxy[1] + (r_to_rim_y / r_len) * tag_offset,
                     );
                     out.push(Affordance {
                         kind: IntentKind::HelpRim,

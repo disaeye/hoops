@@ -139,13 +139,36 @@ impl SimulationEngine {
                     )
                 )
             };
-            let d_me_to_h = if has_h {
-                libm::hypot(
-                    b.actors[hs].pos_xy[0] - b.actors[slot].pos_xy[0],
-                    b.actors[hs].pos_xy[1] - b.actors[slot].pos_xy[1],
+            let can_help_on_drive = if has_h {
+                let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+                let def_rim = self.geom.rim_xy(attack_dir);
+                let my_r = self.state.team_states[def_idx].active_lineup_slots[slot % 5];
+                let h_r = self.state.team_states[off_idx].active_lineup_slots[hs % 5];
+                let my_v = if my_r != ROSTER_IDX_NONE {
+                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                        &self.tunables,
+                        &self.teams[def_idx].players[usize::from(my_r) % 15],
+                    )
+                } else {
+                    6.0
+                };
+                let h_v = if h_r != ROSTER_IDX_NONE {
+                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                        &self.tunables,
+                        &self.teams[off_idx].players[usize::from(h_r) % 15],
+                    )
+                } else {
+                    6.0
+                };
+                super::chain_physics::can_intercept_drive_before_rim(
+                    b.actors[slot].pos_xy,
+                    my_v,
+                    b.actors[hs].pos_xy,
+                    h_v,
+                    def_rim,
                 )
             } else {
-                99.0
+                false
             };
             let guarding_screen_or_roll = b.actors[my_off_slot].active
                 && (b.actors[my_off_slot].action_cue == PlayerActionState::SetScreen as u8
@@ -157,7 +180,7 @@ impl SimulationEngine {
                 && (is_shot_cue(b.actors[hs].action_cue)
                     || guarding_screen_or_roll
                     || (b.actors[hs].action_cue == PlayerActionState::Drive as u8
-                        && (is_help_role || d_me_to_h < 5.6)));
+                        && (is_help_role || can_help_on_drive)));
             let my_off_shooting = if is_zone_def {
                 let mxy = b.actors[slot].pos_xy;
                 (0..5).any(|o_pos| {

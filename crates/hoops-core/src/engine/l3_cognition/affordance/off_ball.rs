@@ -933,28 +933,75 @@ impl SimulationEngine {
             || (is_holding_screen
                 && held_long_enough
                 && self.state.players[usize::from(roster)].contact_recovery_ticks > 0);
+        let handler_v_max = if has_handler {
+            let hr = self.state.team_states[off_idx].active_lineup_slots[handler_slot % 5];
+            if hr != ROSTER_IDX_NONE {
+                crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                    &self.tunables,
+                    &self.teams[off_idx].players[usize::from(hr) % 15],
+                )
+            } else {
+                6.0
+            }
+        } else {
+            6.0
+        };
+        let my_scr_half_w = self.teams[off_idx].players[usize::from(roster) % 15]
+            .physical
+            .screen_half_width_m();
+        let handler_half_w = if has_handler {
+            let hr = self.state.team_states[off_idx].active_lineup_slots[handler_slot % 5];
+            if hr != ROSTER_IDX_NONE {
+                self.teams[off_idx].players[usize::from(hr) % 15]
+                    .physical
+                    .shoulder_half_width_m()
+            } else {
+                0.28
+            }
+        } else {
+            0.28
+        };
+        let screen_contact_span =
+            super::super::chain_physics::rigid_clearance_m(my_scr_half_w, handler_half_w);
+        let handler_step_reach = handler_v_max * 0.45;
+        let handler_vel_xy = if has_handler {
+            belief.actors[handler_slot].vel_xy
+        } else {
+            [0.0, 0.0]
+        };
         let handler_crossed_screen = !is_offball_screen
             && is_holding_screen
             && self.state.screen_ready_ticks[off_idx] >= 2
             && handler_is_driving
-            && (h_dist_rim + 0.25 < dist_rim || dist_to_handler > 2.05);
+            && super::super::chain_physics::handler_cleared_screen_plane(
+                handler_xy,
+                handler_vel_xy,
+                my_xy,
+                rim_xy,
+                screen_contact_span,
+                handler_v_max,
+            );
         let handler_used_or_left = handler_crossed_screen
             || (!is_offball_screen
                 && held_long_enough
                 && is_holding_screen
-                && dist_to_handler > 3.6);
+                && dist_to_handler > handler_step_reach * 1.25);
         let offball_screen_done = is_offball_screen && held_long_enough;
         let screen_value_lost = !has_handler
             || (!is_offball_screen
                 && is_holding_screen
                 && held_long_enough
-                && (h_dist_rim < 4.0 || h_def_d > 3.10));
-        // 真实挡拆节拍：掩护人站稳后给予持球人充分擦肩启动窗口（最长 1.4s），
-        // 一旦持球人借掩护过肩（handler_crossed_screen）或形成真实掩护接触（screen_contacted）即顺势拆出顺下/外弹，
-        // 杜绝站稳 0.5s 就提前弃墙拆走导致持球人扑空。
+                && (h_dist_rim < 4.0 || h_def_d > handler_step_reach * 1.15));
+        // 物理等待窗口：由持球人从当前位置启动并越过掩护的运动学时间推导，不再硬编码固定秒数
+        let hold_window_ticks = super::super::chain_physics::kinematic_eta_ticks(
+            dist_to_handler + screen_contact_span * 2.0,
+            handler_v_max * 0.65,
+            10,
+            16,
+        );
         let pnr_branch_engaged = !is_offball_screen
             && is_holding_screen
-            && self.state.screen_ready_ticks[off_idx] >= 14;
+            && self.state.screen_ready_ticks[off_idx] >= hold_window_ticks;
         // M66.1: 掩护人拆出后（was_screening 变为 false）必须在 2.2s 内持续保留 Roll/Pop 选项，
         // 否则 0.3s 后下一次决策帧会立刻丢弃顺下切回 relocate，导致“只挡不拆”。
         let continuing_pnr_roll_or_pop = !was_screening
@@ -1191,7 +1238,7 @@ impl SimulationEngine {
                     | abort_flags::PASS_IN_FLIGHT
                     | abort_flags::SHOT_RELEASED,
             });
-        } else if has_handler && (!handler_is_driving || h_dist_rim > 6.5 || is_holding_screen || (was_screening && !is_offball_screen && dist_to_handler < 3.6)) {
+        } else if has_handler && (!handler_is_driving || h_dist_rim > 6.5 || is_holding_screen || (was_screening && !is_offball_screen && dist_to_handler < handler_step_reach * 1.25)) {
             let handler_belief = &belief.actors[handler_slot];
             let handler_calling_screen = handler_belief.signal_cue == PublicCue::CallScreen as u8;
             let called_me_for_screen =
@@ -1282,11 +1329,11 @@ impl SimulationEngine {
             let already_bs_this_handler = harness.intent.kind == IntentKind::SetScreen
                 && harness.intent.target_slot == handler_slot as u8;
             let max_h_def_d = if already_bs_this_handler || is_tactical_bs_screener {
-                3.30
+                handler_step_reach * 1.20
             } else if handler_calling_screen && observer_in_frontcourt {
-                2.85
+                handler_step_reach * 1.05
             } else {
-                1.95
+                handler_step_reach * 0.72
             };
             let eligible_screener = is_good_screener
                 || is_tactical_bs_screener
@@ -1344,7 +1391,9 @@ impl SimulationEngine {
                         scr_half_w * 2.0 + 0.20,
                     ) > 0.0
                         || prev_to_def <= scr_half_w * 3.1
-                        || (prev_to_def <= 3.5 && libm::hypot(prev_xy[0] - my_xy[0], prev_xy[1] - my_xy[1]) < 1.35);
+                        || (prev_to_def <= handler_step_reach * 1.25
+                            && libm::hypot(prev_xy[0] - my_xy[0], prev_xy[1] - my_xy[1])
+                                < screen_contact_span * 2.2);
                     let in_bounds = prev_xy[0].is_finite()
                         && prev_xy[1].is_finite()
                         && prev_xy[0] >= nav_bounds.min_x

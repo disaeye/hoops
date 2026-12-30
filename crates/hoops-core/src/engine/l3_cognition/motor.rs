@@ -131,17 +131,16 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         }
         let is_screen_beneficiary =
             intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
-        let is_ball_screen_wall_for_handler = is_ball_handler
-            && intent_kind == IntentKind::Drive
-            && (tb.action_cue == PlayerActionState::SetScreen as u8
-                || (tb.signal_cue == PublicCue::BallScreen as u8
-                    && tb.signal_target_slot == slot as u8));
         if team_idx == off_idx
-            && (is_ball_screen_wall_for_handler
-                || (intent_kind == IntentKind::Cut
-                    && tb.action_cue == PlayerActionState::SetScreen as u8)
-                || (tb.signal_cue == PublicCue::OffBallScreen as u8
-                    && tb.signal_target_slot == slot as u8))
+            && !is_screen_beneficiary
+            && super::chain_physics::is_coop_spacing_partner(
+                intent_kind,
+                intent_target_slot,
+                slot,
+                is_ball_handler,
+                t_slot,
+                tb,
+            )
         {
             continue;
         }
@@ -369,13 +368,20 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             {
                 continue;
             }
-            let is_rubbing_ball_screen = is_ball_handler
-                && intent_kind == IntentKind::Drive
-                && (tb.action_cue == PlayerActionState::SetScreen as u8
-                    || (tb.signal_cue == PublicCue::BallScreen as u8
-                        && tb.signal_target_slot == slot as u8));
-            let block_r = if is_rubbing_ball_screen {
-                0.62
+            let is_coop_partner = super::chain_physics::is_coop_spacing_partner(
+                intent_kind,
+                intent_target_slot,
+                slot,
+                is_ball_handler,
+                t_slot,
+                tb,
+            );
+            let block_r = if is_coop_partner && !is_screen_beneficiary {
+                // 协同配对（如持球人擦肩过掩护）：仅保留双人刚体最小无穿透包络（r_a + r_b）
+                super::chain_physics::rigid_clearance_m(
+                    super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M,
+                    super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M,
+                )
             } else if is_screen_beneficiary {
                 0.78
             } else if intent_kind == IntentKind::SetScreen {
@@ -1112,27 +1118,54 @@ impl SimulationEngine {
                                 }
                             }
                             let contact_span = scr_half_w + chase_half_w;
-                            let scr_to_chase_def =
-                                libm::hypot(chase_xy[0] - my_xy[0], chase_xy[1] - my_xy[1]);
-                            let blocks_pursuit =
-                                super::affordance::screen_detour_m(
-                                    chase_xy,
-                                    tgt_xy,
-                                    my_xy,
-                                    contact_span + 0.25,
-                                ) > 0.0;
-                            // 掩护成立的物理条件：已切入追防线段、紧贴追防人接触包络，或已在持球人掩护区（<=2.95m）内立定等待持球人将防守人引入墙面
-                            // （若追防人此刻位于掩护人背后视野外，仍允许合法立定架墙并转向篮筐/追防侧观察）
-                            let reach_mult = if h.motor.holding_screen { 2.55 } else { 2.35 };
-                            let scr_to_tgt =
-                                libm::hypot(tgt_xy[0] - my_xy[0], tgt_xy[1] - my_xy[1]);
-                            let def_in_screen_reach = if best_d.is_finite() {
-                                blocks_pursuit
-                                    || scr_to_chase_def <= contact_span * reach_mult
-                                    || (scr_to_tgt <= 2.95 && best_d <= 4.0)
+                            let handler_v_max = if usize::from(h.intent.target_slot) < 10 {
+                                let tr = self.state.team_states[team_idx].active_lineup_slots
+                                    [usize::from(h.intent.target_slot) % 5];
+                                if tr != ROSTER_IDX_NONE {
+                                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                        &self.tunables,
+                                        &self.teams[team_idx].players[usize::from(tr) % 15],
+                                    )
+                                } else {
+                                    6.0
+                                }
                             } else {
-                                scr_to_tgt <= 2.95
+                                6.0
                             };
+                            let def_v_max = (0..5)
+                                .filter_map(|d_pos| {
+                                    let ds = &h.belief.actors[opp_team * 5 + d_pos];
+                                    if !ds.active {
+                                        return None;
+                                    }
+                                    let d = libm::hypot(ds.pos_xy[0] - chase_xy[0], ds.pos_xy[1] - chase_xy[1]);
+                                    if d < 1e-4 {
+                                        let dr = self.state.team_states[opp_team].active_lineup_slots[d_pos];
+                                        if dr != ROSTER_IDX_NONE {
+                                            return Some(
+                                                crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                                    &self.tunables,
+                                                    &self.teams[opp_team].players[usize::from(dr) % 15],
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    None
+                                })
+                                .next()
+                                .unwrap_or(6.0);
+                            let scr_eval = super::chain_physics::eval_screen_geometry(
+                                tgt_xy,
+                                handler_v_max,
+                                if best_d.is_finite() { Some(chase_xy) } else { None },
+                                def_v_max,
+                                my_xy,
+                                contact_span,
+                                rim_xy,
+                                h.motor.holding_screen,
+                            );
+                            let blocks_pursuit = scr_eval.time_advantage_s > 0.0;
+                            let def_in_screen_reach = scr_eval.can_plant;
                             let screen_face_xy = if best_d.is_finite() {
                                 chase_xy
                             } else {
