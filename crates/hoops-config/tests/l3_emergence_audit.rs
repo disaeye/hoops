@@ -554,3 +554,246 @@ fn audit_handler_retreat_and_air_screens() {
         if planted_screens > 0 { sum_scr_def / planted_screens as f64 } else { 0.0 },
     );
 }
+
+#[test]
+#[ignore]
+fn audit_visual_eye_test_pathologies() {
+    use std::collections::BTreeMap;
+    let cfg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let bundle = ConfigBundle::load_from_dir(&cfg_dir).expect("load config bundle");
+    let spec = bundle
+        .build_match_init_spec("nba", "bay_motion_split", "boston_five_out", 42, StateHashMode::PerTickRolling)
+        .expect("build spec");
+    let mut sink = VecSimSink::default();
+    let mut eng = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+    let mut cmds = Vec::new();
+
+    let mut prev_intent = [IntentKind::HoldSpace; 10];
+    let mut prev_elapsed = [0u8; 10];
+    let mut prev_vel = [[0.0_f64; 2]; 10];
+    let mut intent_switches_offball = 0u32;
+    let mut intent_switches_onball = 0u32;
+    let mut intent_switches_def = 0u32;
+    let mut fc_offball_player_ticks = 0u32;
+    let mut fc_onball_player_ticks = 0u32;
+    let mut fc_def_player_ticks = 0u32;
+
+    let mut offball_time: BTreeMap<String, u32> = BTreeMap::new();
+    let mut onball_time: BTreeMap<String, u32> = BTreeMap::new();
+    let mut offball_trans: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut onball_trans: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut def_trans: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+
+    let mut vel_reversals_offball = 0u32;
+    let mut vel_reversals_onball = 0u32;
+    let mut vel_reversals_def = 0u32;
+
+    let mut multi_screener_ticks = 0u32;
+    let mut any_screener_ticks = 0u32;
+    let mut ball_screen_started = 0u32;
+    let mut ball_screen_planted = 0u32;
+    let mut offball_screen_started = 0u32;
+    let mut offball_screen_planted = 0u32;
+    let mut in_screen_ep = [false; 10];
+    let mut ep_is_ball_screen = [false; 10];
+    let mut ep_planted = [false; 10];
+    let mut screen_abort_to: BTreeMap<String, u32> = BTreeMap::new();
+
+    let mut drive_episodes_started = 0u32;
+    let mut drive_episodes_gained_2m = 0u32;
+    let mut drive_start_dist_rim = [0.0_f64; 10];
+    let mut drive_min_dist_rim = [99.0_f64; 10];
+    let mut in_drive_ep = [false; 10];
+    let mut drive_end_to: BTreeMap<String, u32> = BTreeMap::new();
+    let mut drive_dur_sum = 0u32;
+    let mut drive_ep_ticks = [0u32; 10];
+
+    let mut fc_ticks = 0u32;
+
+    for _ in 0..1800u32 {
+        let st = step_with_batch_ai(&mut eng, &mut sink, &mut cmds);
+        if matches!(st, StepStatus::Finished { .. } | StepStatus::Aborted { .. }) {
+            break;
+        }
+        if eng.state.game_phase != GamePhase::LiveBall || !eng.state.ball_in_frontcourt {
+            continue;
+        }
+        let Some(off) = eng.state.possession_side.map(|s| s as usize) else { continue; };
+        let attack_dir = if off == 0 {
+            if eng.state.quarter <= 2 { 1.0 } else { -1.0 }
+        } else if eng.state.quarter <= 2 { -1.0 } else { 1.0 };
+        let rim_xy = eng.geom.rim_xy(attack_dir);
+        fc_ticks += 1;
+
+        let mut screeners_now = 0u32;
+        for slot in 0..10 {
+            let team = slot / 5;
+            let pos = slot % 5;
+            let r = eng.state.team_states[team].active_lineup_slots[pos];
+            if r == hoops_core::ROSTER_IDX_NONE { continue; }
+            let p = &eng.state.players[usize::from(r)];
+            let intent = eng.player_harnesses[slot].intent;
+            let kind = intent.kind;
+            let is_off = team == off;
+            let is_handler = eng.state.ball.owner_slot == Some(slot as u8);
+
+            let switched = kind != prev_intent[slot];
+            let spd_now = f64::hypot(p.vx_m_s, p.vy_m_s);
+            let spd_prev = f64::hypot(prev_vel[slot][0], prev_vel[slot][1]);
+            let reversed = spd_now > 1.2 && spd_prev > 1.2
+                && (p.vx_m_s * prev_vel[slot][0] + p.vy_m_s * prev_vel[slot][1]) / (spd_now * spd_prev) < -0.5;
+
+            if is_handler {
+                fc_onball_player_ticks += 1;
+                *onball_time.entry(format!("{kind:?}")).or_default() += 1;
+                if switched {
+                    intent_switches_onball += 1;
+                    let e = onball_trans.entry(format!("{:?}->{kind:?}", prev_intent[slot])).or_default();
+                    e.0 += 1;
+                    e.1 += u32::from(prev_elapsed[slot]);
+                }
+                if reversed { vel_reversals_onball += 1; }
+            } else if is_off {
+                fc_offball_player_ticks += 1;
+                *offball_time.entry(format!("{kind:?}")).or_default() += 1;
+                if switched {
+                    intent_switches_offball += 1;
+                    let e = offball_trans.entry(format!("{:?}->{kind:?}", prev_intent[slot])).or_default();
+                    e.0 += 1;
+                    e.1 += u32::from(prev_elapsed[slot]);
+                }
+                if reversed { vel_reversals_offball += 1; }
+            } else {
+                fc_def_player_ticks += 1;
+                if switched {
+                    intent_switches_def += 1;
+                    let e = def_trans.entry(format!("{:?}->{kind:?}", prev_intent[slot])).or_default();
+                    e.0 += 1;
+                    e.1 += u32::from(prev_elapsed[slot]);
+                }
+                if reversed { vel_reversals_def += 1; }
+            }
+
+            if is_off && !is_handler && kind == IntentKind::SetScreen {
+                screeners_now += 1;
+                if !in_screen_ep[slot] {
+                    in_screen_ep[slot] = true;
+                    ep_planted[slot] = false;
+                    let is_bs = eng.state.ball.owner_slot == Some(intent.target_slot);
+                    ep_is_ball_screen[slot] = is_bs;
+                    if is_bs { ball_screen_started += 1; } else { offball_screen_started += 1; }
+                }
+                if p.action_state == PlayerActionState::SetScreen {
+                    ep_planted[slot] = true;
+                }
+            } else if in_screen_ep[slot] {
+                if ep_planted[slot] {
+                    if ep_is_ball_screen[slot] { ball_screen_planted += 1; } else { offball_screen_planted += 1; }
+                } else {
+                    let tag = if ep_is_ball_screen[slot] { "BS" } else { "OBS" };
+                    *screen_abort_to.entry(format!("{tag}->{kind:?}")).or_default() += 1;
+                }
+                in_screen_ep[slot] = false;
+            }
+
+            let d_rim = f64::hypot(rim_xy.0 - p.x_m, rim_xy.1 - p.y_m);
+            if is_handler && kind == IntentKind::Drive {
+                if !in_drive_ep[slot] {
+                    in_drive_ep[slot] = true;
+                    drive_start_dist_rim[slot] = d_rim;
+                    drive_min_dist_rim[slot] = d_rim;
+                    drive_ep_ticks[slot] = 1;
+                    drive_episodes_started += 1;
+                } else {
+                    drive_min_dist_rim[slot] = drive_min_dist_rim[slot].min(d_rim);
+                    drive_ep_ticks[slot] += 1;
+                }
+            } else if in_drive_ep[slot] {
+                if drive_start_dist_rim[slot] - drive_min_dist_rim[slot] >= 2.0 {
+                    drive_episodes_gained_2m += 1;
+                }
+                drive_dur_sum += drive_ep_ticks[slot];
+                let end_tag = if !is_handler {
+                    "LostBall/Pass/Shot".to_string()
+                } else {
+                    format!("{kind:?}")
+                };
+                *drive_end_to.entry(end_tag).or_default() += 1;
+                in_drive_ep[slot] = false;
+            }
+
+            prev_intent[slot] = kind;
+            prev_elapsed[slot] = intent.elapsed_ticks;
+            prev_vel[slot] = [p.vx_m_s, p.vy_m_s];
+        }
+        if screeners_now >= 1 { any_screener_ticks += 1; }
+        if screeners_now >= 2 { multi_screener_ticks += 1; }
+    }
+
+    let screen_episodes_started = ball_screen_started + offball_screen_started;
+    let screen_episodes_planted = ball_screen_planted + offball_screen_planted;
+    println!("=== VISUAL EYE-TEST PATHOLOGY AUDIT (fc_ticks={fc_ticks}) ===");
+    println!(
+        "INTENT AVG DURATION: on_ball={:.2}s ({intent_switches_onball} sw), off_ball={:.2}s ({intent_switches_offball} sw), defense={:.2}s ({intent_switches_def} sw)",
+        (fc_onball_player_ticks as f64 * 0.1) / intent_switches_onball.max(1) as f64,
+        (fc_offball_player_ticks as f64 * 0.1) / intent_switches_offball.max(1) as f64,
+        (fc_def_player_ticks as f64 * 0.1) / intent_switches_def.max(1) as f64,
+    );
+    println!(
+        "VELOCITY REVERSALS (>120deg/tick): on_ball={vel_reversals_onball}, off_ball={vel_reversals_offball}, def={vel_reversals_def}"
+    );
+    println!(
+        "SCREENS TOTAL: started={screen_episodes_started}, planted={screen_episodes_planted} ({:.1}%), multi_screener={multi_screener_ticks}/{any_screener_ticks} ({:.1}%)",
+        100.0 * screen_episodes_planted as f64 / screen_episodes_started.max(1) as f64,
+        100.0 * multi_screener_ticks as f64 / any_screener_ticks.max(1) as f64,
+    );
+    println!(
+        "  BALL SCREENS: started={ball_screen_started}, planted={ball_screen_planted} ({:.1}%)",
+        100.0 * ball_screen_planted as f64 / ball_screen_started.max(1) as f64,
+    );
+    println!(
+        "  OFF-BALL SCREENS: started={offball_screen_started}, planted={offball_screen_planted} ({:.1}%)",
+        100.0 * offball_screen_planted as f64 / offball_screen_started.max(1) as f64,
+    );
+    println!(
+        "DRIVES: started={drive_episodes_started}, gained>=2m={drive_episodes_gained_2m} ({:.1}%), avg_dur={:.2}s",
+        100.0 * drive_episodes_gained_2m as f64 / drive_episodes_started.max(1) as f64,
+        (drive_dur_sum as f64 * 0.1) / drive_episodes_started.max(1) as f64,
+    );
+    println!("OFFBALL TIME MIX:");
+    let mut obt: Vec<_> = offball_time.into_iter().collect();
+    obt.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, v) in obt {
+        println!("  {k:16} {:5} ({:4.1}%)", v, 100.0 * v as f64 / fc_offball_player_ticks.max(1) as f64);
+    }
+    println!("ONBALL TIME MIX:");
+    let mut onbt: Vec<_> = onball_time.into_iter().collect();
+    onbt.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, v) in onbt {
+        println!("  {k:16} {:5} ({:4.1}%)", v, 100.0 * v as f64 / fc_onball_player_ticks.max(1) as f64);
+    }
+    println!("TOP 12 OFFBALL TRANSITIONS:");
+    let mut tr: Vec<_> = offball_trans.into_iter().collect();
+    tr.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for (k, (cnt, el)) in tr.into_iter().take(12) {
+        println!("  {k:32} cnt={cnt:3} avg_el={:.1}t", el as f64 / cnt.max(1) as f64);
+    }
+    println!("TOP 10 ONBALL TRANSITIONS:");
+    let mut tr2: Vec<_> = onball_trans.into_iter().collect();
+    tr2.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for (k, (cnt, el)) in tr2.into_iter().take(10) {
+        println!("  {k:32} cnt={cnt:3} avg_el={:.1}t", el as f64 / cnt.max(1) as f64);
+    }
+    println!("SCREEN ABORTS (never planted):");
+    let mut sa: Vec<_> = screen_abort_to.into_iter().collect();
+    sa.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, cnt) in sa.into_iter().take(10) {
+        println!("  {k:28} cnt={cnt:3}");
+    }
+    println!("DRIVE END TRANSITIONS:");
+    let mut de: Vec<_> = drive_end_to.into_iter().collect();
+    de.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, cnt) in de {
+        println!("  {k:28} cnt={cnt:3}");
+    }
+}

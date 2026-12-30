@@ -524,7 +524,14 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let cut_ev = base_v + 0.62 * (eval.epv_pts + oreb_ev - base_v) - cut_crowd_pen;
+            // 与 HoldSpace (p_touch=0.28) 统一货币：仅在存在真实防守失位/回头/无球掩护窗口时具备更高接球概率，避免无窗口盲切
+            let cut_p_touch = if def_turned_head || def_overplaying || offball_screen_xy.is_some() {
+                0.42_f32
+            } else {
+                0.28_f32
+            };
+            let cut_ev = base_v + cut_p_touch * (eval.epv_pts + oreb_ev - base_v) - cut_crowd_pen;
+            let cut_commit = ((dt_cut * 10.0).ceil() as u8).clamp(7, 12);
             out.push(Affordance {
                 kind: IntentKind::Cut,
                 target_slot: my_def_slot,
@@ -533,7 +540,7 @@ impl SimulationEngine {
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: 0.08 + crowd_risk + (dt_cut as f32) * 0.08,
-                commit_ticks: 7,
+                commit_ticks: cut_commit,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT
@@ -600,7 +607,7 @@ impl SimulationEngine {
                 IntentKind::Cut => read.bias.weakside_cut_bias + read.action_cut_bias,
                 IntentKind::PopOut => read.bias.pop_out_bias + read.action_pop_bias,
                 IntentKind::SetScreen => read.action_screen_bias * 0.5,
-                IntentKind::Relocate => read.bias.swing_reset_bias,
+                IntentKind::Relocate | IntentKind::HoldSpace => read.bias.swing_reset_bias,
                 _ => 0.0,
             };
         }
@@ -1137,7 +1144,14 @@ impl SimulationEngine {
                     return false;
                 }
                 let ts = &belief.actors[s];
-                if ts.action_cue == PlayerActionState::SetScreen as u8 {
+                if ts.action_cue == PlayerActionState::SetScreen as u8
+                    || (ts.signal_cue
+                        == crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8
+                        && ts.signal_target_slot == handler_slot as u8)
+                    || (!called_me_for_screen
+                        && ts.signal_cue
+                            == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8)
+                {
                     return true;
                 }
                 let td_h = libm::hypot(ts.pos_xy[0] - handler_xy[0], ts.pos_xy[1] - handler_xy[1]);
@@ -1182,8 +1196,12 @@ impl SimulationEngine {
                         && (t_scr_q > my_scr_q + 0.04
                             || (libm::fabs(f64::from(t_scr_q - my_scr_q)) <= 0.04 && s < slot)))
             });
+            let already_bs_this_handler = harness.intent.kind == IntentKind::SetScreen
+                && harness.intent.target_slot == handler_slot as u8;
             let max_h_def_d = if handler_calling_screen && observer_in_frontcourt {
                 2.75
+            } else if already_bs_this_handler {
+                2.40
             } else {
                 1.85
             };
@@ -1368,6 +1386,10 @@ impl SimulationEngine {
                 } else {
                     0.0_f32
                 };
+                // 物理到达承诺期：按真实跑动到达时间 + 站稳停留窗口推导，杜绝跑到一半承诺到期提前放弃掩护
+                let scr_travel_d = libm::hypot(screen_x - my_xy[0], screen_y - my_xy[1]);
+                let scr_eta_ticks = ((scr_travel_d / run_speed.max(1.0)) * 10.0).ceil().clamp(0.0, 20.0) as u8;
+                let scr_commit = scr_eta_ticks.saturating_add(7).clamp(10, 24);
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
                     target_slot: handler_slot as u8,
@@ -1376,7 +1398,7 @@ impl SimulationEngine {
                     spacing_value: 0.0,
                     coach_alignment: step_bs_align,
                     risk_cost: 0.04 + travel_risk,
-                    commit_ticks: 10,
+                    commit_ticks: scr_commit,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
                         | abort_flags::PASS_IN_FLIGHT
@@ -1384,22 +1406,30 @@ impl SimulationEngine {
                 });
             }
 
-            // 无球掩护（Pin-Down / Flare / Split）：仅检查场上是否已有正在进行的掩护，不被“另一大个离持球人更近”误锁
+            // 无球掩护（Pin-Down / Flare / Split）：严格单掩护协调（若已有队友在执行或奔赴持球/无球掩护，则保持拉空间而非扎堆设掩护）
+            let already_obs = harness.intent.kind == IntentKind::SetScreen
+                && harness.intent.target_slot != handler_slot as u8
+                && harness.intent.target_slot < 10;
             let any_active_screen = (0..5).any(|p| {
                 let s = off_idx * 5 + p;
-                s != slot
-                    && s != handler_slot
-                    && belief.actors[s].active
-                    && belief.actors[s].action_cue == PlayerActionState::SetScreen as u8
+                if s == slot || s == handler_slot || !belief.actors[s].active {
+                    return false;
+                }
+                let ts = &belief.actors[s];
+                ts.action_cue == PlayerActionState::SetScreen as u8
+                    || ts.signal_cue
+                        == crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8
+                    || ts.signal_cue
+                        == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8
             });
             if own_screen_ready
                 && screen_time_feasible
-                && !handler_is_driving
+                && (!handler_is_driving || already_obs)
                 && observer_in_frontcourt
                 && eligible_screener
                 && !any_active_screen
-                && h_dist_rim < 9.6
-                && h_def_d < 2.65
+                && h_dist_rim < if already_obs { 10.6 } else { 9.6 }
+                && h_def_d < if already_obs { 3.25 } else { 2.65 }
             {
                 let mut best_offball_target: Option<(u8, [f64; 2], f32)> = None;
                 for p in 0..5 {
@@ -1423,8 +1453,40 @@ impl SimulationEngine {
                         continue;
                     }
                     let d_me_t = libm::hypot(t_xy[0] - my_xy[0], t_xy[1] - my_xy[1]);
-                    if !(1.5..=6.2).contains(&d_me_t) {
+                    let same_obs_target = already_obs && harness.intent.target_slot == s as u8;
+                    let obs_min_d = if same_obs_target { 0.85 } else { 1.5 };
+                    let obs_max_d = if same_obs_target { 7.0 } else { 6.2 };
+                    if !(obs_min_d..=obs_max_d).contains(&d_me_t) {
                         continue;
+                    }
+                    // 确定性同行去重：若另一名合格掩护队友离同一受益人显著更近（且自己尚未承诺该掩护），避免同拍双人启动无球掩护
+                    if !same_obs_target {
+                        let other_closer_obs = (0..5).any(|op| {
+                            let os = off_idx * 5 + op;
+                            if os == slot || os == handler_slot || os == s || !belief.actors[os].active {
+                                return false;
+                            }
+                            let or = self.state.team_states[off_idx].active_lineup_slots[op];
+                            if or == ROSTER_IDX_NONE {
+                                return false;
+                            }
+                            let o_snap = &self.teams[off_idx].players[usize::from(or) % 15];
+                            let o_scr_q = screener_quality(o_snap);
+                            let o_good = o_scr_q >= 0.44
+                                || (o_snap.physical.height_cm as f32) >= 201.0
+                                || f32::from(o_snap.attributes[AttrIdx::Strength]) / 99.0 >= 0.72;
+                            if !o_good {
+                                return false;
+                            }
+                            let d_o_t = libm::hypot(
+                                belief.actors[os].pos_xy[0] - t_xy[0],
+                                belief.actors[os].pos_xy[1] - t_xy[1],
+                            );
+                            d_o_t + 0.35 < d_me_t || ((d_o_t - d_me_t).abs() <= 0.35 && os < slot)
+                        });
+                        if other_closer_obs {
+                            continue;
+                        }
                     }
                     let mut td_d = 99.0_f64;
                     let mut td_xy = t_xy;
@@ -1442,8 +1504,9 @@ impl SimulationEngine {
                             td_xy = belief.actors[ds_slot].pos_xy;
                         }
                     }
-                    if td_d < 2.25 {
-                        let tightness = ((2.25 - td_d) as f32 / 1.5).clamp(0.0, 1.0);
+                    let obs_td_max = if same_obs_target { 2.85 } else { 2.25 };
+                    if td_d < obs_td_max {
+                        let tightness = ((obs_td_max - td_d) as f32 / 1.5).clamp(0.0, 1.0);
                         let gain = tightness * (t_three - 0.55).max(0.05) * 0.42 + my_scr_q * 0.14
                             - (d_me_t as f32 * 0.025);
                         if best_offball_target.is_none_or(|b| gain > b.2) {
@@ -1553,17 +1616,23 @@ impl SimulationEngine {
                     } else {
                         0.0_f32
                     };
+                    let obs_travel_d = libm::hypot(scr_xy[0] - my_xy[0], scr_xy[1] - my_xy[1]);
+                    let obs_eta_ticks =
+                        ((obs_travel_d / run_speed.max(1.0)) * 10.0).ceil().clamp(0.0, 18.0) as u8;
+                    let obs_commit = obs_eta_ticks.saturating_add(7).clamp(10, 22);
+                    // 同货币校准：无球掩护的边际收益按接球概率同量纲折算，并计入跑动时间成本，避免无战术要求时全队到处乱做无球掩护
                     out.push(Affordance {
                         kind: IntentKind::SetScreen,
                         target_slot: sh_slot,
                         target_xy: scr_xy,
-                        expected_value: base_v + (obs_gain * 1.10).clamp(0.0, 0.38),
+                        expected_value: base_v + (obs_gain * 0.52).clamp(0.0, 0.18),
                         spacing_value: 0.0,
                         coach_alignment: split_align,
                         risk_cost: 0.05
+                            + (obs_travel_d as f32) * 0.018
                             + (clock_urgency - 0.50).max(0.0) * 0.32
                             + obs_traffic_risk,
-                        commit_ticks: 10,
+                        commit_ticks: obs_commit,
                         abort_mask: abort_flags::POSSESSION_CHANGED
                             | abort_flags::BALL_OWNER_CHANGED
                             | abort_flags::PASS_IN_FLIGHT
@@ -1573,8 +1642,9 @@ impl SimulationEngine {
             }
         }
 
-        // 3. 非掩护态的内线外弹接球机会（纯按外弹点 C&S EPV 竞价）
-        if !screen_completed && dist_rim < 5.5 && three_attr >= 0.70 {
+        // 3. 非掩护态的内线外弹接球机会（与 HoldSpace 同货币 p_touch=0.28 竞价，消除 5.5m 阶跃悬崖）
+        let already_pop = harness.intent.kind == IntentKind::PopOut;
+        if !screen_completed && (dist_rim < 5.5 || already_pop) && three_attr >= 0.70 {
             let pref_sign = if my_xy[1] > 1.0e-6 {
                 1.0
             } else if my_xy[1] < -1.0e-6 {
@@ -1634,7 +1704,7 @@ impl SimulationEngine {
                         .clamp(0.0, 1.0);
                 let oreb_ev =
                     p_miss * BASE_OREB_RATE * clock_reset_value(sc_after_ds) * OREB_EPV_DISCOUNT;
-                let pop_ev = base_v + 0.55 * (eval.epv_pts + oreb_ev - base_v);
+                let pop_ev = base_v + 0.28 * (eval.epv_pts + oreb_ev - base_v);
                 out.push(Affordance {
                     kind: IntentKind::PopOut,
                     target_slot: 0xFF,
@@ -2121,7 +2191,13 @@ impl SimulationEngine {
             }
             let v_now = v_now_raw - cpa_pen;
             let next_min_mate = next_min_mate_end;
-            let mut v_go = f32::NEG_INFINITY;
+            // 连续空间 Bellman 完备性：前场任意落点 x_next（dt_go = 0，终端价值 = v_now）本身就是合法终端态；
+            // 后场不可作为半场进攻终端点（必须向前场终端区推进）
+            let mut v_go = if x_next[0] * attack_dir > 0.5 {
+                v_now
+            } else {
+                f32::NEG_INFINITY
+            };
             for g in 0..terminal_count {
                 let dt_go = kinematic_arrival_time_s(
                     x_next,
@@ -2167,11 +2243,10 @@ impl SimulationEngine {
         } else {
             base_v * 0.85
         };
-        let stay_at_opt = best_idx == 0
-            && best_spd < 0.35
-            && !my_in_backcourt
-            && !need_separate
-            && !cur_in_drive_lane;
+        // 仅当物理速度盘最优解本身就是原地静立（v*=0）时省略 Relocate；否则同时输出 Relocate 与 HoldSpace，
+        // 交由统一策略层（policy.rs）的切换代价与迟滞平滑裁决，杜绝候选突然消失导致的 Relocate<->HoldSpace 高频抖动
+        let stay_at_opt =
+            !my_in_backcourt && !need_separate && !cur_in_drive_lane && best_idx == 0 && best_spd < 0.35;
         let screen_defer = if screen_completed { 0.45_f32 } else { 0.0_f32 };
 
         // 若当前正为目标队友架设有效掩护（未完成拆出），与掩护受益人贴肩是战术本意，
@@ -2214,11 +2289,11 @@ impl SimulationEngine {
                 kind: IntentKind::Relocate,
                 target_slot: 0xFF,
                 target_xy: best_spot,
-                expected_value: (hold_base + best_j.clamp(-0.18, 0.72) + spacing_rescue).max(0.05),
+                expected_value: (hold_base + (best_j * 0.40).clamp(-0.45, 0.30) + spacing_rescue).max(0.05),
                 spacing_value: 0.0,
                 coach_alignment: 0.0,
                 risk_cost: 0.02 + screen_defer,
-                commit_ticks: 4,
+                commit_ticks: 8,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
                     | abort_flags::PASS_IN_FLIGHT
@@ -2226,7 +2301,9 @@ impl SimulationEngine {
             });
         }
         // 同货币保留当前站位基准候选（零硬冻结加成，仅当当前站位本身就是连续最优点时胜出）
-        let hold_risk = if my_in_backcourt {
+        let hold_risk = if self.geom.is_out_of_bounds(my_xy[0], my_xy[1]) {
+            0.65_f32
+        } else if my_in_backcourt {
             0.45_f32
         } else if need_separate || cur_in_drive_lane {
             0.35_f32
@@ -2237,11 +2314,11 @@ impl SimulationEngine {
             kind: IntentKind::HoldSpace,
             target_slot: 0xFF,
             target_xy: my_xy,
-            expected_value: (hold_base + stop_j.clamp(-0.90, 0.65)).max(0.05),
+            expected_value: (hold_base + (stop_j * 0.40).clamp(-0.45, 0.30)).max(0.05),
             spacing_value: 0.0,
             coach_alignment: 0.0,
             risk_cost: hold_risk + screen_defer,
-            commit_ticks: 4,
+            commit_ticks: 8,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
                 | abort_flags::PASS_IN_FLIGHT

@@ -124,8 +124,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         let is_screen_beneficiary =
             intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
         if team_idx == off_idx
-            && intent_kind == IntentKind::Cut
-            && (tb.action_cue == PlayerActionState::SetScreen as u8
+            && ((intent_kind == IntentKind::Cut && tb.action_cue == PlayerActionState::SetScreen as u8)
                 || (tb.signal_cue == PublicCue::OffBallScreen as u8
                     && tb.signal_target_slot == slot as u8))
         {
@@ -368,8 +367,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             let is_screen_beneficiary =
                 intent_kind == IntentKind::SetScreen && t_slot == usize::from(intent_target_slot);
             if team_idx == off_idx
-                && intent_kind == IntentKind::Cut
-                && (tb.action_cue == PlayerActionState::SetScreen as u8
+                && ((intent_kind == IntentKind::Cut && tb.action_cue == PlayerActionState::SetScreen as u8)
                     || (tb.signal_cue == PublicCue::OffBallScreen as u8
                         && tb.signal_target_slot == slot as u8))
             {
@@ -1152,7 +1150,7 @@ impl SimulationEngine {
                             // 掩护成立的物理条件：要么身体已切入追防线段产生真实绕行增量，要么已紧贴追防人 2 倍接触包络内
                             let def_in_screen_reach = best_d.is_finite()
                                 && (blocks_pursuit || scr_to_chase_def <= contact_span * 2.15);
-                            let plant_r = if h.motor.holding_screen {
+                            let plant_r = if h.motor.holding_screen || blocks_pursuit {
                                 scr_half_w * 2.2
                             } else {
                                 scr_half_w * 1.5

@@ -787,8 +787,8 @@ impl SimulationEngine {
             } else if sc_after_ds >= 25 && rim_progress > 0.20 && near_blockers == 0 {
                 // 突破近端无正面对位阻挡（一步过人、攻击扑防或借掩护下坡）：压缩防线创造突分/冲筐优势
                 sit_reset_end * (1.04 + 0.24 * openness_end * rim_progress)
-            } else if sc_after_ds >= 25 && rim_progress > 0.20 {
-                sit_reset_end * (0.74 + 0.32 * openness_end * rim_progress)
+            } else if sc_after_ds >= 25 {
+                sit_reset_end * (0.72 + 0.32 * openness_end * rim_progress)
             } else {
                 0.0
             };
@@ -813,7 +813,7 @@ impl SimulationEngine {
         let true_blitz_trap = blockers_for_drive >= 1
             && ctx.corridor.close_def_count.saturating_sub(hung_defs_for_drive) >= 2;
         let blitz_trap_pen = if true_blitz_trap { 0.22_f32 } else { 0.0_f32 };
-        let drive_commit = if screen_active_for_drive { 7 } else { 4 };
+        let drive_commit = if screen_active_for_drive { 9 } else { 7 };
         let drive_screen_align = if screen_active_for_drive && ctx.nearby_screener_xy.is_some() {
             0.14_f32
         } else {

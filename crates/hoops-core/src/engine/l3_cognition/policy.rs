@@ -18,7 +18,9 @@ use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
 
 /// 意图切换迟滞门槛：新意图效用必须高出当前已承诺意图至少该值，才在承诺期内打断切换。
-const SWITCH_HYSTERESIS_BONUS: f32 = 0.16;
+const SWITCH_HYSTERESIS_BONUS: f32 = 0.22;
+/// 承诺期结束后切换不同动作程序的最小认知/运动切换代价，消除 0.01 噪声触发的高频抽搐切换。
+const BASE_SWITCH_COST: f32 = 0.08;
 
 #[inline]
 pub(super) fn affordance_utility(a: &Affordance) -> f32 {
@@ -187,6 +189,7 @@ impl SimulationEngine {
             };
 
         let my_xy_now = self.player_harnesses[slot].belief.actors[slot].pos_xy;
+        let oob_urgent = self.geom.is_out_of_bounds(my_xy_now[0], my_xy_now[1]);
         let txy_now = self.player_harnesses[slot].intent.target_xy;
         let dist_tgt_now = libm::hypot(txy_now[0] - my_xy_now[0], txy_now[1] - my_xy_now[1]);
 
@@ -209,6 +212,7 @@ impl SimulationEngine {
                 && !domain_changed
                 && !offball_crowded
                 && !off_3s_urgent
+                && !oob_urgent
                 && !def_urgent
                 && !called_for_screen_urgent
                 && sim_tick < self.player_harnesses[slot].next_decision_tick
@@ -236,6 +240,7 @@ impl SimulationEngine {
         let in_commit = !domain_changed
             && !def_3s_urgent
             && !off_3s_urgent
+            && !oob_urgent
             && !called_for_screen_urgent
             && !(offball_crowded
                 && (prev_kind == IntentKind::HoldSpace
@@ -248,8 +253,12 @@ impl SimulationEngine {
         let mut best_score = f32::NEG_INFINITY;
         for (idx, cand) in affordances.as_slice().iter().enumerate() {
             let mut score = affordance_utility(cand);
-            if in_commit && cand.kind == prev_kind {
-                score += SWITCH_HYSTERESIS_BONUS;
+            if !domain_changed && cand.kind == prev_kind {
+                score += if in_commit {
+                    SWITCH_HYSTERESIS_BONUS
+                } else {
+                    BASE_SWITCH_COST
+                };
             }
             if score > best_score {
                 best_score = score;
@@ -333,8 +342,12 @@ impl SimulationEngine {
             let mut legal = Vec::with_capacity(affordances.len);
             for (idx, cand) in affordances.as_slice().iter().enumerate() {
                 let mut score = affordance_utility(cand);
-                if in_commit && cand.kind == prev_kind {
-                    score += SWITCH_HYSTERESIS_BONUS;
+                if !domain_changed && cand.kind == prev_kind {
+                    score += if in_commit {
+                        SWITCH_HYSTERESIS_BONUS
+                    } else {
+                        BASE_SWITCH_COST
+                    };
                 }
                 legal.push(LegalAction {
                     id: format!("{}_{}", cand.kind.as_str(), idx),
@@ -523,10 +536,30 @@ impl SimulationEngine {
             h.drive_stall_ticks = 0;
         }
         let same_kind = !domain_changed && chosen.kind == prev_intent.kind;
-        let target_shifted = libm::hypot(
-            final_target[0] - prev_intent.target_xy[0],
-            final_target[1] - prev_intent.target_xy[1],
-        ) > 0.60;
+        let same_target_slot = chosen.target_slot == prev_intent.target_slot;
+        let is_tracking_intent = matches!(
+            chosen.kind,
+            IntentKind::Relocate
+                | IntentKind::Drive
+                | IntentKind::GuardBall
+                | IntentKind::HelpRim
+                | IntentKind::StuntRecover
+                | IntentKind::FightOverScreen
+                | IntentKind::GoUnderScreen
+                | IntentKind::DenyPass
+                | IntentKind::TransitionBack
+                | IntentKind::ContestShot
+                | IntentKind::RotateCloseout
+        );
+        let target_shifted = if is_tracking_intent {
+            !same_target_slot
+        } else {
+            !same_target_slot
+                || libm::hypot(
+                    final_target[0] - prev_intent.target_xy[0],
+                    final_target[1] - prev_intent.target_xy[1],
+                ) > 1.00
+        };
         let action_engaged = if same_kind && !target_shifted {
             prev_intent.action_engaged
         } else {
