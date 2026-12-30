@@ -395,7 +395,7 @@ pub fn catch_loss_probability(
         + 0.08 * speed_stress * speed_stress
         + 0.055 * pressure * pressure
         + if bobbled {
-            0.08 + 0.52 * lack_of_control
+            bobble_catch_loss_delta(hands)
         } else {
             0.0
         })
@@ -439,6 +439,77 @@ pub fn screen_bracing_catch_loss(is_bracing_screen: bool) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Extra catch-loss probability contributed by a bobbled pass (`will_bobble = true`).
+/// Shared SSOT between L2 release pressure sampling (`motor.rs`) and catch settlement (`catch_loss_probability`).
+#[inline]
+pub fn bobble_catch_loss_delta(hands: u8) -> f64 {
+    let lack_of_control = 1.0 - f64::from(hands.min(99)) / 99.0;
+    0.08 + 0.52 * lack_of_control
+}
+
+/// Defender reach/width bonus (m) relative to a standard perimeter frame (1.03m reach, 0.25m shoulder half-width).
+/// Shared SSOT between L2 pass release (`motor.rs`) and L3 rim-corridor scan (`on_ball.rs`).
+#[inline]
+pub fn defender_reach_bonus_m(reach_radius_m: f64, shoulder_half_width_m: f64) -> f64 {
+    ((reach_radius_m - 1.03) * 0.55 + (shoulder_half_width_m - 0.25) * 0.80).clamp(-0.12, 0.24)
+}
+
+/// Close-defender pressure radius (m) incorporating defender wingspan and shoulder width.
+/// Shared SSOT between L2 pass release (`motor.rs`) and L3 rim-corridor scan (`shared.rs`).
+#[inline]
+pub fn close_defender_radius_m(reach_bonus_m: f64) -> f64 {
+    1.85 + reach_bonus_m * 0.65
+}
+
+/// Physical extra catch-loss / deflection-bobble probability caused by on-ball defensive pressure
+/// at the passer's release point (tight closeout/chest pressure or double-team crowding narrows
+/// the release window and degrades pass accuracy).
+/// Shared SSOT between L2 pass release (`motor.rs`) and L3 pass evaluation (`on_ball.rs`).
+pub fn passer_pressure_loss_extra(
+    passer_accuracy: u8,
+    passer_vision: u8,
+    nearest_onball_def_m: f64,
+    close_def_count: u8,
+) -> f64 {
+    let proximity = ((1.10 - nearest_onball_def_m) / 0.65).clamp(0.0, 1.0);
+    let crowd = f64::from(close_def_count.saturating_sub(1)).min(2.0) * 0.45;
+    let raw_pressure = (proximity + crowd).clamp(0.0, 1.6);
+    if raw_pressure <= 0.0 {
+        return 0.0;
+    }
+    let skill = (0.55 * f64::from(passer_accuracy.min(99))
+        + 0.45 * f64::from(passer_vision.min(99)))
+        / 99.0;
+    let skill_damp = 1.15 - 0.55 * skill;
+    (raw_pressure * 0.085 * skill_damp).clamp(0.0, 0.22)
+}
+
+/// Shared SSOT coupling between L2 release-time `will_bobble` probability (`motor.rs`) and L3
+/// expected catch-loss (`on_ball.rs`). Returns `(bobble_prob, expected_catch_loss)` such that
+/// `expected_catch_loss == bobble_prob * bobble_catch_loss_delta(target_hands)` identically
+/// across all `target_hands` values (including elite `HandsCatch = 99`).
+#[inline]
+pub fn passer_pressure_bobble_prob_and_loss(
+    passer_accuracy: u8,
+    passer_vision: u8,
+    target_hands: u8,
+    nearest_onball_def_m: f64,
+    close_def_count: u8,
+) -> (f64, f64) {
+    let raw_loss = passer_pressure_loss_extra(
+        passer_accuracy,
+        passer_vision,
+        nearest_onball_def_m,
+        close_def_count,
+    );
+    if raw_loss <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let bobble_delta = bobble_catch_loss_delta(target_hands);
+    let bobble_prob = (raw_loss / bobble_delta).clamp(0.0, 1.0);
+    (bobble_prob, bobble_prob * bobble_delta)
 }
 
 #[cfg(test)]
@@ -642,5 +713,22 @@ mod tests {
         assert_eq!(screen_bracing_catch_loss(false), 0.0);
         assert!(screen_bracing_catch_loss(true) >= 0.25);
         assert!(screen_bracing_catch_loss(true) <= 0.40);
+    }
+
+    #[test]
+    fn passer_pressure_loss_scales_with_proximity_crowding_and_skill() {
+        let open = passer_pressure_loss_extra(75, 75, 2.0, 1);
+        let tight_single = passer_pressure_loss_extra(75, 75, 0.55, 1);
+        let tight_double = passer_pressure_loss_extra(75, 75, 0.55, 2);
+        let elite_tight = passer_pressure_loss_extra(95, 95, 0.55, 1);
+        let weak_tight = passer_pressure_loss_extra(55, 55, 0.55, 1);
+        assert_eq!(open, 0.0);
+        assert!(tight_single > open);
+        assert!(tight_double > tight_single);
+        assert!(weak_tight > tight_single);
+        assert!(tight_single > elite_tight);
+        let (p_bob_99, exp_99) = passer_pressure_bobble_prob_and_loss(55, 55, 99, 0.45, 3);
+        assert!((exp_99 - p_bob_99 * bobble_catch_loss_delta(99)).abs() < 1.0e-12);
+        assert!(exp_99 <= bobble_catch_loss_delta(99) + 1.0e-12);
     }
 }

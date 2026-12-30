@@ -159,10 +159,11 @@ impl SimulationEngine {
             let dr = self.state.team_states[def_idx].active_lineup_slots[d_pos];
             if dr != ROSTER_IDX_NONE {
                 let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
-                // 以标准外线臂展(~1.03m)和肩半宽(~0.25m)为基准，长臂宽肩防守者扩展真实走廊封堵宽度
-                *bonus = ((d_snap.physical.reach_radius_m() - 1.03) * 0.55
-                    + (d_snap.physical.shoulder_half_width_m() - 0.25) * 0.80)
-                    .clamp(-0.12, 0.24);
+                // 以标准外线臂展(~1.03m)和肩半宽(~0.25m)为基准，长臂宽肩防守者扩展真实走廊封堵宽度（L2/L3 SSOT）
+                *bonus = crate::physics::pass::defender_reach_bonus_m(
+                    d_snap.physical.reach_radius_m(),
+                    d_snap.physical.shoulder_half_width_m(),
+                );
             }
         }
         let corridor =
@@ -505,7 +506,7 @@ impl SimulationEngine {
             0.0
         };
 
-        const DRIVE_RAY_ANGLES: [f64; 5] = [-0.62, -0.31, 0.0, 0.31, 0.62];
+        const DRIVE_RAY_ANGLES: [f64; 5] = [-0.72, -0.36, 0.0, 0.36, 0.72];
         let mut ray_dirs: [(f64, f64); 7] = [(0.0, 0.0); 7];
         let mut ray_count = 0usize;
         for &theta in &DRIVE_RAY_ANGLES {
@@ -710,7 +711,7 @@ impl SimulationEngine {
                     };
                     if !hung_on_screen
                         && !beat_hip_kinematically
-                        && perp < 1.35
+                        && perp < 1.15
                         && !(proj < 2.4 && spd > 2.2 && ctx.closeout_blowby > 0.25)
                     {
                         ray_blockers += 1;
@@ -814,7 +815,7 @@ impl SimulationEngine {
                 // 突破近端无正面对位阻挡（一步过人、攻击扑防或借掩护下坡）：压缩防线创造突分/冲筐优势
                 sit_reset_end * (1.04 + 0.24 * openness_end * rim_progress)
             } else if sc_after_ds >= 25 {
-                sit_reset_end * (0.72 + 0.32 * openness_end * rim_progress)
+                sit_reset_end * (0.80 + 0.25 * openness_end * rim_progress)
             } else {
                 0.0
             };
@@ -1125,8 +1126,19 @@ impl SimulationEngine {
             );
             let brace_catch_loss =
                 crate::physics::pass::screen_bracing_catch_loss(target_bracing_screen);
-            let p_catch_loss =
-                (base_catch_loss + long_catch_loss + brace_catch_loss).clamp(0.0, 0.85) as f32;
+            let (_, passer_pressure_loss) =
+                crate::physics::pass::passer_pressure_bobble_prob_and_loss(
+                    snap.attributes[AttrIdx::PassAccuracy],
+                    snap.attributes[AttrIdx::PassVision],
+                    t_snap.attributes[AttrIdx::HandsCatch],
+                    ctx.corridor.nearest_def_d,
+                    ctx.corridor.close_def_count,
+                );
+            let p_catch_loss = (base_catch_loss
+                + long_catch_loss
+                + brace_catch_loss
+                + passer_pressure_loss)
+                .clamp(0.0, 0.85) as f32;
             let p_complete = ((1.0 - p_steal) * (1.0 - p_catch_loss)).clamp(0.0, 1.0);
 
             // (1) V_shoot(j)：球到达瞬间接球出手的真实 L2 期望得分 + 前场篮板延续价值
@@ -1235,11 +1247,11 @@ impl SimulationEngine {
                     let corridor_open = (1.0 - blockers * 0.42).clamp(0.0, 1.0);
                     let dist_factor =
                         (1.0 - ((drive_dist - 2.0).max(0.0) / 8.0) * 0.35).clamp(0.45, 1.0);
-                    let p_reach_rim = ((0.35 + 0.45 * sep_factor + rim_vel_bonus)
+                    let p_reach_rim = ((0.10 + 0.70 * sep_factor + rim_vel_bonus)
                         * (0.65 + 0.35 * handle_skill)
                         * corridor_open
                         * dist_factor)
-                        .clamp(0.0, 0.92) as f32;
+                        .clamp(0.0, 0.90) as f32;
                     if p_reach_rim > 0.02 {
                         let finish_x = ctx.rim_xy.0 - ux * 1.25;
                         let finish_y = ctx.rim_xy.1 - uy * 1.25;
@@ -1275,7 +1287,12 @@ impl SimulationEngine {
                         let sc_finish_ds = sc_after_ds.saturating_sub(drive_ds);
                         let f_oreb =
                             f_miss * BASE_OREB_RATE * clock_reset_value(sc_finish_ds) * 0.55;
-                        p_reach_rim * (f_eval.epv_pts + f_oreb)
+                        let t_drive_tov = (0.045
+                            + (1.0 - f32::from(t_snap.attributes[AttrIdx::BallHandle]) / 99.0)
+                                * 0.075
+                            + (blockers as f32) * 0.065)
+                            .clamp(0.04, 0.35);
+                        (1.0 - t_drive_tov) * p_reach_rim * (f_eval.epv_pts + f_oreb)
                     } else {
                         0.0_f32
                     }

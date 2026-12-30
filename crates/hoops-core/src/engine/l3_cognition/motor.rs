@@ -17,7 +17,8 @@ use crate::enums::{
 use crate::events::GameRecordEventPayload;
 use crate::model::{PnrAuditEvent, BALL_RADIUS_M};
 use crate::resolve::ShotForm;
-use crate::rng::RngBudgetExceeded;
+use crate::rng::{sample_u53_checked, RngBudgetExceeded, RngPurpose};
+use crate::rotation::canonical_actor_id;
 use crate::state::{
     CourtSlot, PassFlightContext, PendingShotRelease, ShotLifecycleState, ShotPhase,
 };
@@ -1927,7 +1928,7 @@ impl SimulationEngine {
                             target_r,
                             intent.target_xy,
                             used_screen_recently,
-                        );
+                        )?;
                     } else {
                         self.backfill_diagnostic_execution(slot, None, Some("invalid_pass_target"));
                     }
@@ -1954,8 +1955,8 @@ impl SimulationEngine {
                     self.player_harnesses[slot].drive_stall_ticks = 0;
                 }
                 let stall_t = self.player_harnesses[slot].drive_stall_ticks;
-                if stall_t >= 3 {
-                    // 突破被防守人胸口顶住停滞：立刻反馈解锁 L3 重决策（分球/呼掩护/背打/撤步），绝不由 motor 强行合球死球
+                if stall_t >= 4 {
+                    // 突破被防守人胸口持续顶住停滞（>=0.4s）：反馈解锁 L3 重决策（分球/呼掩护/背打/撤步），绝不由 motor 强行合球死球
                     self.player_harnesses[slot].intent.commit_ticks = 0;
                     self.player_harnesses[slot].next_decision_tick = self.state.sim_tick;
                     if stall_t >= 5 {
@@ -2048,7 +2049,7 @@ impl SimulationEngine {
         target_r: u8,
         lead_xy: [f64; 2],
         used_screen_recently: bool,
-    ) {
+    ) -> Result<(), RngBudgetExceeded> {
         let def_idx = 1 - off_idx;
         let (px, py) = {
             let p = &self.state.players[usize::from(passer_r)];
@@ -2106,7 +2107,7 @@ impl SimulationEngine {
                 None,
                 Some("pass_target_oob_aborted"),
             );
-            return;
+            return Ok(());
         };
         // 尊重 L3 传球意图目标 `lead_xy`：若其合法在界内且位于接球人可达包络内（<= 1.25m 偏差），直接沿用并钳制至安全接球区；否则回退至运动学截点
         let safe_catch_bounds = self.geom.inbounds_nav_bounds_xy(
@@ -2216,6 +2217,57 @@ impl SimulationEngine {
         self.state.ball.last_touched_by_slot = Some(passer_slot_u8);
         self.state.ball.position_m = [px, py, 1.35 + BALL_RADIUS_M];
         self.state.ball.velocity_m_s = init_vel;
+        let (passer_acc, passer_vis) = {
+            let attrs = &self.teams[off_idx].players[usize::from(passer_r) % 15].attributes;
+            (attrs[AttrIdx::PassAccuracy], attrs[AttrIdx::PassVision])
+        };
+        let target_hands =
+            self.teams[off_idx].players[usize::from(target_r) % 15].attributes[AttrIdx::HandsCatch];
+        let mut nearest_passer_def = f64::INFINITY;
+        let mut passer_close_defs = 0u8;
+        for &dr in &self.state.team_states[def_idx].active_lineup_slots {
+            if dr == ROSTER_IDX_NONE {
+                continue;
+            }
+            let d_player = &self.state.players[usize::from(dr)];
+            let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
+            let d = libm::hypot(d_player.x_m - px, d_player.y_m - py);
+            if d < nearest_passer_def {
+                nearest_passer_def = d;
+            }
+            let reach_bonus = crate::physics::pass::defender_reach_bonus_m(
+                d_snap.physical.reach_radius_m(),
+                d_snap.physical.shoulder_half_width_m(),
+            );
+            if d < crate::physics::pass::close_defender_radius_m(reach_bonus) {
+                passer_close_defs = passer_close_defs.saturating_add(1);
+            }
+        }
+        let (bobble_prob, _) = crate::physics::pass::passer_pressure_bobble_prob_and_loss(
+            passer_acc,
+            passer_vis,
+            target_hands,
+            nearest_passer_def,
+            passer_close_defs,
+        );
+        let will_bobble = if bobble_prob > 0.0 {
+            let p_cid = canonical_actor_id(
+                self.canonical_team_ids[off_idx],
+                usize::from(passer_r) % 15,
+            );
+            let u_press = sample_u53_checked(
+                self.philox_key,
+                self.state.possession_id,
+                self.state.possession_tick,
+                &mut self.state.rng_sample_counters.0,
+                p_cid,
+                RngPurpose::StealRoll,
+            )?;
+            u_press < bobble_prob
+        } else {
+            false
+        };
+
         self.state.ball.pass_ctx = Some(PassFlightContext {
             passer_slot: passer_court,
             target_slot: target_court,
@@ -2226,7 +2278,7 @@ impl SimulationEngine {
             start_pos_m,
             target_pos_m,
             intercepted_by: None,
-            will_bobble: false,
+            will_bobble,
         });
 
         {
@@ -2272,6 +2324,7 @@ impl SimulationEngine {
             abort_flags::PASS_IN_FLIGHT | abort_flags::BALL_OWNER_CHANGED,
         );
         self.backfill_diagnostic_execution(usize::from(passer_slot_u8), Some("pass"), None);
+        Ok(())
     }
 
     fn find_nearest_defender_physical(&self, def_idx: usize, ox: f64, oy: f64) -> (u8, u8, f64) {

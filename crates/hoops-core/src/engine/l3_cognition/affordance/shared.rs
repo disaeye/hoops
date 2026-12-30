@@ -323,7 +323,7 @@ pub(super) fn scan_rim_corridor(
             nearest_def_vel = ds.vel_xy;
         }
         // 前向有效干扰距离：落后在持球人身后的追防者不产生正面护框压迫
-        if d < 1.85 + reach_bonus * 0.65 {
+        if d < crate::physics::pass::close_defender_radius_m(reach_bonus) {
             close_def_count += 1;
         }
     }
