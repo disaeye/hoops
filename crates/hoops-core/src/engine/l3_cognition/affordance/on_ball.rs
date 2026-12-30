@@ -1774,7 +1774,23 @@ impl SimulationEngine {
             } else {
                 0.15_f32
             };
-            let concept_scale = if is_non_pnr_concept {
+            let step_is_non_bs_tactic = self.active_action_step(ctx.off_idx).is_some_and(|st| {
+                let has_bs = st.primitives.iter().flatten().any(|p| {
+                    matches!(p, crate::tactical_ir::CompiledCoopPrimitive::BallScreen { .. })
+                });
+                let has_other = st.primitives.iter().flatten().any(|p| {
+                    matches!(
+                        p,
+                        crate::tactical_ir::CompiledCoopPrimitive::PostSeal { .. }
+                            | crate::tactical_ir::CompiledCoopPrimitive::Dho { .. }
+                            | crate::tactical_ir::CompiledCoopPrimitive::OffBallScreen { .. }
+                    )
+                });
+                !has_bs && has_other
+            });
+            let concept_scale = if step_is_non_bs_tactic && !ctx.approaching_screener {
+                0.25_f32
+            } else if is_non_pnr_concept {
                 0.55_f32
             } else {
                 1.0_f32

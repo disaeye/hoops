@@ -1372,11 +1372,11 @@ impl SimulationEngine {
                 let committed_close_approach = observer_in_frontcourt
                     && harness.intent.kind == IntentKind::SetScreen
                     && harness.intent.target_slot == handler_slot as u8
-                    && dist_to_handler <= 3.6;
+                    && dist_to_handler <= 4.2;
                 let call_ev = if observer_in_frontcourt && called_me_for_screen {
-                    0.28_f32
+                    0.34_f32
                 } else if committed_close_approach {
-                    0.24_f32
+                    0.32_f32
                 } else if observer_in_frontcourt && handler_calling_screen {
                     0.18_f32
                 } else {
@@ -1683,7 +1683,9 @@ impl SimulationEngine {
                         kind: IntentKind::SetScreen,
                         target_slot: sh_slot,
                         target_xy: scr_xy,
-                        expected_value: base_v + (obs_gain * 0.62).clamp(0.0, 0.24),
+                        expected_value: base_v
+                            + (obs_gain * 0.62).clamp(0.0, 0.24)
+                            + if already_obs && obs_travel_d <= 4.2 { 0.22 } else { 0.0 },
                         spacing_value: 0.0,
                         coach_alignment: split_align,
                         risk_cost: 0.05
@@ -1890,7 +1892,45 @@ impl SimulationEngine {
                     receiver_role,
                     ..
                 } => {
-                    if my_role == receiver_role {
+                    if my_role == handler_role {
+                        // 手递手中轴无球时上提至强侧高位肘区接球发起手递手
+                        let hub_x = rim_xy.0 - attack_dir * 4.85;
+                        let hub_y = strong_sign * (self.geom.paint_width_m * 0.5 + 0.75);
+                        let (hx, hy) = nav_bounds.clamp(hub_x, hub_y);
+                        let d_hub = libm::hypot(hx - my_xy[0], hy - my_xy[1]);
+                        if d_hub > 1.05 {
+                            out.push(Affordance {
+                                kind: IntentKind::Cut,
+                                target_slot: 0xFF,
+                                target_xy: [hx, hy],
+                                expected_value: base_v + 0.15,
+                                spacing_value: 0.0,
+                                coach_alignment: 0.36,
+                                risk_cost: 0.04,
+                                commit_ticks: 12,
+                                abort_mask: abort_flags::POSSESSION_CHANGED
+                                    | abort_flags::BALL_OWNER_CHANGED
+                                    | abort_flags::PASS_IN_FLIGHT
+                                    | abort_flags::SHOT_RELEASED
+                                    | abort_flags::ARRIVED_TARGET,
+                            });
+                        } else {
+                            out.push(Affordance {
+                                kind: IntentKind::HoldSpace,
+                                target_slot: 0xFF,
+                                target_xy: my_xy,
+                                expected_value: base_v + 0.15,
+                                spacing_value: 0.0,
+                                coach_alignment: 0.36,
+                                risk_cost: 0.02,
+                                commit_ticks: 10,
+                                abort_mask: abort_flags::POSSESSION_CHANGED
+                                    | abort_flags::BALL_OWNER_CHANGED
+                                    | abort_flags::PASS_IN_FLIGHT
+                                    | abort_flags::SHOT_RELEASED,
+                            });
+                        }
+                    } else if my_role == receiver_role {
                         if let Some(h_slot) = find_role_slot(handler_role) {
                             let h_xy = belief.actors[h_slot].pos_xy;
                             let to_rim_x = rim_xy.0 - h_xy[0];
@@ -2307,8 +2347,15 @@ impl SimulationEngine {
                     } else {
                         0.0_f32
                     };
+                // 物理射程衰减：超过三分线外 1.8m（接近中线 Logo）无真实投篮威胁与牵制力，杜绝中线发呆骗取高 EPV
+                let range_decay = if c_dist_rim > self.geom.three_arc_radius_m + 1.8 {
+                    (1.0 - (c_dist_rim - (self.geom.three_arc_radius_m + 1.8)) / 2.2)
+                        .clamp(0.0, 1.0) as f32
+                } else {
+                    1.0_f32
+                };
                 let gravity_ext_epv = if pull_out >= 0.0 {
-                    (pull_out * gravity_strength * 0.62 + corner_stretch)
+                    (pull_out * gravity_strength * 0.62 * range_decay + corner_stretch)
                         * drive_mult
                         * lateral_balance_scale
                 } else {
@@ -2571,6 +2618,12 @@ impl SimulationEngine {
                         | abort_flags::ARRIVED_TARGET,
                 });
             }
+            // 未落入专属战术空间槽位（如滞留中线 Logo 或空旷无威胁区）时，原地静立存在真实空间失位代价
+            let off_slot_hold_pen = if dist_to_slot > 1.35 {
+                ((dist_to_slot - 1.35) as f32 * 0.10).min(0.42)
+            } else {
+                0.0_f32
+            };
             let hold_risk = if my_oob {
                 0.65_f32
             } else if my_in_backcourt {
@@ -2578,7 +2631,7 @@ impl SimulationEngine {
             } else if need_separate || cur_in_drive_lane {
                 0.35_f32
             } else {
-                0.02_f32
+                0.02_f32 + off_slot_hold_pen
             };
             out.push(Affordance {
                 kind: IntentKind::HoldSpace,

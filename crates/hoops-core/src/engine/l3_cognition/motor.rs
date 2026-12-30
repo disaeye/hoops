@@ -1149,11 +1149,11 @@ impl SimulationEngine {
                                 ) > 0.0;
                             // 掩护成立的物理条件：要么身体已切入追防线段产生真实绕行增量，要么已紧贴追防人 2 倍接触包络内
                             let def_in_screen_reach = best_d.is_finite()
-                                && (blocks_pursuit || scr_to_chase_def <= contact_span * 2.15);
+                                && (blocks_pursuit || scr_to_chase_def <= contact_span * 2.45);
                             let plant_r = if h.motor.holding_screen || blocks_pursuit {
-                                scr_half_w * 2.2
+                                scr_half_w * 2.4
                             } else {
-                                scr_half_w * 1.5
+                                scr_half_w * 2.0
                             };
                             let in_plant_zone = def_in_screen_reach && raw_scr_dist <= plant_r;
                             if in_plant_zone {

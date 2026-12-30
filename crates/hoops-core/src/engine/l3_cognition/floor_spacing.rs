@@ -127,20 +127,38 @@ pub fn compute_floor_topology(
                 }
             }
         };
-        let y = match anchor.side_policy {
-            crate::tactical_ir::SidePolicy::Center => dist * libm::sin(angle),
-            _ => side * dist * libm::sin(libm::fabs(angle)),
-        };
-        let x = rim_xy.0 - attack_dir * dist * libm::cos(angle);
-        let xy = clamp_fc(x, y);
         let abs_angle = libm::fabs(angle);
+        // 物理球场几何约束（兼容 NBA / FIBA，100% 主客 180° 对称）：
+        // 1) 底角锚点（abs_angle >= 1.50）按球场真实底角三分线外（corner_three_dist_m + 0.28m）与篮筐齐平落位，
+        //    避免极坐标 angle=2.45 被推到篮板后方 (13.8, ±4.47) 的长两分死角；
+        // 2) 外线弧顶/侧翼锚点（dist >= 6.8 且非底角）至少落于真实三分弧外 +0.35m，确保射手不踩线。
+        let (x, y) = if abs_angle >= 1.50 {
+            let corner_y = (geom.corner_three_dist_m + 0.28)
+                .min(geom.half_width_m - 0.45)
+                .min(nav_bounds.max_y);
+            let corner_x = rim_xy.0 + attack_dir * 0.10;
+            (corner_x, side * corner_y)
+        } else {
+            let eff_dist = if dist >= 6.8 {
+                dist.max(geom.three_arc_radius_m + 0.35)
+            } else {
+                dist
+            };
+            let yy = match anchor.side_policy {
+                crate::tactical_ir::SidePolicy::Center => eff_dist * libm::sin(angle),
+                _ => side * eff_dist * libm::sin(abs_angle),
+            };
+            let xx = rim_xy.0 - attack_dir * eff_dist * libm::cos(angle);
+            (xx, yy)
+        };
+        let xy = clamp_fc(x, y);
         let strong_side = matches!(anchor.side_policy, crate::tactical_ir::SidePolicy::Strong);
         let kind = if dist <= 2.35 {
             SlotKind::WeakDunker
         } else if abs_angle <= 0.35 && anchor.side_policy == crate::tactical_ir::SidePolicy::Center
         {
             SlotKind::Top
-        } else if abs_angle >= 1.9 {
+        } else if abs_angle >= 1.50 {
             if strong_side {
                 SlotKind::StrongCorner
             } else {
