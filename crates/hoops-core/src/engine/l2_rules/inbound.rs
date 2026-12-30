@@ -178,6 +178,8 @@ impl SimulationEngine {
             p.oob_reentry_pending = false;
             p.dribbles_since_catch = 0;
             p.dribble_cycle_ds = 0;
+            p.dribble_hand = 0;
+            p.dribble_switch_ticks = 0;
             p.caught_ball_inside_ldb = false;
             p.action_state = PlayerActionState::Idle;
             p.action_timer_ds = 0;
@@ -925,6 +927,8 @@ impl SimulationEngine {
             p.oob_reentry_pending = false;
             p.dribbles_since_catch = 0;
             p.dribble_cycle_ds = 0;
+            p.dribble_hand = 0;
+            p.dribble_switch_ticks = 0;
             p.caught_ball_inside_ldb = self.geom.is_in_ldb(p.x_m, p.y_m, attack_dir);
             p.vx_m_s = 0.0;
             p.vy_m_s = 0.0;

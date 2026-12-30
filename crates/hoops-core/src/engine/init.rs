@@ -543,6 +543,8 @@ impl SimulationEngine {
                         bp.footwork.dribble_status = DribbleStatus::LiveTripleThreat;
                         bp.dribbles_since_catch = 0;
                         bp.dribble_cycle_ds = 0;
+                        bp.dribble_hand = 0;
+                        bp.dribble_switch_ticks = 0;
                         (bp.x_m, bp.y_m)
                     };
                     engine.state.ball.owner_slot = Some(global_slot);

@@ -491,6 +491,8 @@ impl SimulationEngine {
             p.oob_reentry_pending = false;
             p.dribbles_since_catch = 0;
             p.dribble_cycle_ds = 0;
+            p.dribble_hand = 0;
+            p.dribble_switch_ticks = 0;
             p.lgp_established_tick = None;
             p.paint_timer_ds = 0;
             p.exiting_paint_grace_ticks = 0;

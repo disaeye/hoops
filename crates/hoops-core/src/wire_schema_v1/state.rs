@@ -140,6 +140,8 @@ impl PlayerRuntimeState {
             oob_reentry_pending: bool::read_canonical_le(reader)?,
             dribbles_since_catch: u8::read_canonical_le(reader)?,
             dribble_cycle_ds: 0,
+            dribble_hand: 0,
+            dribble_switch_ticks: 0,
             offball_cut_kind: u8::read_canonical_le(reader)?,
             offball_cut_timer_ds: u8::read_canonical_le(reader)?,
             offball_cut_side: i8::read_canonical_le(reader)?,
@@ -356,6 +358,17 @@ pub(crate) fn write_game_state_extensions(state: &GameState, out: &mut Vec<u8>) 
             player.dribble_cycle_ds.write_canonical_le(out);
         }
     }
+    if state
+        .players
+        .iter()
+        .any(|p| p.dribble_hand != 0 || p.dribble_switch_ticks != 0)
+    {
+        out.extend_from_slice(DRIBBLE_HAND_TAG);
+        for player in &state.players {
+            player.dribble_hand.write_canonical_le(out);
+            player.dribble_switch_ticks.write_canonical_le(out);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -374,7 +387,7 @@ impl V2TailEvidence {
         let rem = reader.remaining();
         if rem > 0 && rem < 4 {
             if let Some(bytes) = reader.peek_bytes(rem) {
-                const KNOWN: [&[u8; 4]; 13] = [
+                const KNOWN: [&[u8; 4]; 14] = [
                     TRANSITION_STATE_TAG,
                     SHOT_LIFECYCLE_TAG,
                     SHOT_LIFECYCLE_V2_TAG,
@@ -383,6 +396,7 @@ impl V2TailEvidence {
                     PLAYER_DECISION_CLOCK_TAG,
                     TIMEOUT_ANIM_TAG,
                     DRIBBLE_CYCLE_TAG,
+                    DRIBBLE_HAND_TAG,
                     INTENT_STATE_V1_TAG,
                     INTENT_STATE_TAG,
                     crate::engine::l3_cognition::harness::PLAYER_HARNESS_TAG,
@@ -456,6 +470,14 @@ impl GameState {
             reader.read_bytes(DRIBBLE_CYCLE_TAG.len())?;
             for player in &mut self.players {
                 player.dribble_cycle_ds = u8::read_canonical_le(reader)?;
+            }
+        }
+        if reader.peek_bytes(DRIBBLE_HAND_TAG.len()) == Some(DRIBBLE_HAND_TAG) {
+            ev.matched_any_v2_tag = true;
+            reader.read_bytes(DRIBBLE_HAND_TAG.len())?;
+            for player in &mut self.players {
+                player.dribble_hand = i8::read_canonical_le(reader)?;
+                player.dribble_switch_ticks = u8::read_canonical_le(reader)?;
             }
         }
         Ok(shl_presence)
@@ -1474,6 +1496,7 @@ pub const PLAYER_DECISION_CLOCK_TAG: &[u8; 4] = b"PDC1";
 /// Timeout multi-tick animation sub-stage extension (after PDC1, before INT1).
 pub const TIMEOUT_ANIM_TAG: &[u8; 4] = b"TMA1";
 pub const DRIBBLE_CYCLE_TAG: &[u8; 4] = b"DRC1";
+const DRIBBLE_HAND_TAG: &[u8; 4] = b"DRH1";
 
 impl CanonicalLeBytes for CognitiveBounds {
     fn write_canonical_le(&self, out: &mut Vec<u8>) {
@@ -2399,5 +2422,39 @@ mod checkpoint_compat_tests {
         for p in &decoded.players[1..29] {
             assert_eq!(p.dribble_cycle_ds, 0);
         }
+    }
+
+    #[test]
+    fn dribble_hand_drh1_extension_round_trips_and_omits_when_all_zero() {
+        let mut gs = crate::engine::SimulationEngine::new(
+            &crate::test_common::make_init_spec(101),
+            &mut crate::model::NullSimSink,
+        )
+        .unwrap()
+        .state;
+
+        for p in &mut gs.players {
+            p.dribble_hand = 0;
+            p.dribble_switch_ticks = 0;
+        }
+        let encoded_zero = gs.try_to_canonical_le_bytes().unwrap();
+        assert!(!encoded_zero.windows(4).any(|w| w == DRIBBLE_HAND_TAG));
+        let decoded_zero = GameState::from_canonical_le_bytes(&encoded_zero).unwrap();
+        assert!(decoded_zero
+            .players
+            .iter()
+            .all(|p| p.dribble_hand == 0 && p.dribble_switch_ticks == 0));
+
+        gs.players[0].dribble_hand = -1;
+        gs.players[0].dribble_switch_ticks = 2;
+        gs.players[29].dribble_hand = 1;
+        gs.players[29].dribble_switch_ticks = 1;
+        let encoded = gs.try_to_canonical_le_bytes().unwrap();
+        assert!(encoded.windows(4).any(|w| w == DRIBBLE_HAND_TAG));
+        let decoded = GameState::from_canonical_le_bytes(&encoded).unwrap();
+        assert_eq!(decoded.players[0].dribble_hand, -1);
+        assert_eq!(decoded.players[0].dribble_switch_ticks, 2);
+        assert_eq!(decoded.players[29].dribble_hand, 1);
+        assert_eq!(decoded.players[29].dribble_switch_ticks, 1);
     }
 }

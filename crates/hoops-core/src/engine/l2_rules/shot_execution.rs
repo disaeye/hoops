@@ -1044,7 +1044,7 @@ impl SimulationEngine {
         if self.state.ball.pending_release.is_some() {
             return Ok(false);
         }
-        let (is_gathered, is_driving_or_post) = {
+        let (is_gathered, is_driving_or_post, dribble_hand, dribble_switch_ticks) = {
             let hp = &self.state.players[usize::from(owner_r)];
             if hp.shot_windup_ticks > 0
                 || hp.z_m > 0.05
@@ -1058,10 +1058,17 @@ impl SimulationEngine {
                     hp.action_state,
                     PlayerActionState::Drive | PlayerActionState::PostBackdown
                 ),
+                hp.dribble_hand,
+                hp.dribble_switch_ticks,
             )
         };
+        let [bx, by, bz] = self.state.ball.position_m;
+        let h_torso_r = self.teams[off_idx].players[usize::from(owner_r) % 15]
+            .physical
+            .collision_radius_m();
+        let is_live_dribble_ball = self.state.ball.ball_state == BallState::Dribble && !is_gathered;
 
-        let mut best_def: Option<(u8, u8, f64, f64, f64)> = None;
+        let mut best_def: Option<(u8, u8, f64, f64, f64, bool)> = None;
         let mut close_defs: u8 = 0;
         for d_pos in 0..5 {
             let dr = self.state.team_states[def_idx].active_lineup_slots[d_pos];
@@ -1072,8 +1079,8 @@ impl SimulationEngine {
             if dp.z_m > 0.05 || dp.contact_recovery_ticks > 0 {
                 continue;
             }
-            let d = libm::hypot(dp.x_m - ox, dp.y_m - oy);
-            if d < 1.65 {
+            let d_body = libm::hypot(dp.x_m - ox, dp.y_m - oy);
+            if d_body < 1.65 {
                 close_defs = close_defs.saturating_add(1);
             }
             // 正在绕掩护挤过（NavScreen）时重心与手臂忙于摆脱掩护，无法顺手干净切球
@@ -1084,28 +1091,51 @@ impl SimulationEngine {
             // 考虑双方躯干半径与持球护球偏移，中心距超过约 0.95–1.32m 时无法直接切到护球运球
             let reach_m =
                 (1.02 + 0.25 * (d_snap.physical.wingspan_cm - 195.0) / 35.0).clamp(0.95, 1.32);
+            // 真实 3D 球位可达性：运球时球偏移在左/右手外侧，优先以球心与躯干近距衡量切球半径
+            let d_ball = libm::hypot(dp.x_m - bx, dp.y_m - by);
+            let d = if is_live_dribble_ball {
+                d_ball.min(d_body + 0.12)
+            } else {
+                d_body
+            };
             if d > reach_m {
                 continue;
             }
             // 防守人必须较正面向持球人运球平面（<= ~66°）才能发起干净切球
             let to_hx = ox - dp.x_m;
             let to_hy = oy - dp.y_m;
-            let cos_f = if d > 1.0e-4 {
-                (to_hx * libm::cos(dp.facing_rad) + to_hy * libm::sin(dp.facing_rad)) / d
+            let cos_f = if d_body > 1.0e-4 {
+                (to_hx * libm::cos(dp.facing_rad) + to_hy * libm::sin(dp.facing_rad)) / d_body
             } else {
                 1.0
             };
             if cos_f < 0.40 {
                 continue;
             }
+            // 躯干护球遮挡几何：检查持球人躯干中心是否严格位于防守人与篮球线段之间
+            let seg_x = bx - dp.x_m;
+            let seg_y = by - dp.y_m;
+            let seg_len_sq = seg_x * seg_x + seg_y * seg_y;
+            let torso_shielded = if is_live_dribble_ball && seg_len_sq > 1.0e-5 {
+                let t = ((ox - dp.x_m) * seg_x + (oy - dp.y_m) * seg_y) / seg_len_sq;
+                if t > 0.05 && t < 0.95 {
+                    let cx = dp.x_m + t * seg_x;
+                    let cy = dp.y_m + t * seg_y;
+                    libm::hypot(ox - cx, oy - cy) < h_torso_r * 0.95
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let def_spd = libm::hypot(dp.vx_m_s, dp.vy_m_s);
             let def_balance = (1.0 - (def_spd - 2.5).max(0.0) / 3.5).clamp(0.25, 1.0);
             let d_slot = (def_idx * 5 + d_pos) as u8;
-            if best_def.is_none_or(|(_, _, bd, _, _)| d < bd) {
-                best_def = Some((d_slot, dr, d, reach_m, def_balance));
+            if best_def.is_none_or(|(_, _, bd, _, _, _)| d < bd) {
+                best_def = Some((d_slot, dr, d, reach_m, def_balance, torso_shielded));
             }
         }
-        let Some((d_slot, dr, d, reach_m, def_balance)) = best_def else {
+        let Some((d_slot, dr, d, reach_m, def_balance, torso_shielded)) = best_def else {
             return Ok(false);
         };
 
@@ -1127,9 +1157,45 @@ impl SimulationEngine {
             caution,
             &self.tunables,
         );
+        let handle_norm =
+            (f64::from(h_snap.attributes[AttrIdx::BallHandle]) / 99.0).clamp(0.0, 1.0);
+        let off_hand = is_live_dribble_ball
+            && crate::engine::l1_physics::kinematics::is_off_hand_dribble(
+                h_snap.physical.dominant_hand,
+                dribble_hand,
+            );
+        let (steal_geom_mult, foul_geom_mult) = if torso_shielded {
+            // 隔着持球人躯干掏球：干净切球概率骤降，同时极易吹罚打手犯规
+            (0.32, 1.45)
+        } else if is_live_dribble_ball {
+            (1.12, 0.92)
+        } else {
+            (1.0, 1.0)
+        };
+        let hand_vuln = if off_hand {
+            1.0 + 0.35 * (1.0 - handle_norm)
+        } else {
+            1.0
+        };
+        let crossover_vuln = if is_live_dribble_ball && dribble_switch_ticks > 0 {
+            1.0 + 0.25 * (1.0 - handle_norm)
+        } else {
+            1.0
+        };
+        let bounce_vuln = if is_live_dribble_ball && bz < 0.45 {
+            1.12
+        } else {
+            1.0
+        };
         // 高速奔跑/失衡时下手切球成功率大幅下降，同时打手犯规风险上升
-        let p_steal = raw_steal * def_balance;
-        let p_foul = raw_foul * (1.0 + 0.35 * (1.0 - def_balance));
+        let p_steal = (raw_steal
+            * def_balance
+            * steal_geom_mult
+            * hand_vuln
+            * crossover_vuln
+            * bounce_vuln)
+            .clamp(0.0, 0.065);
+        let p_foul = raw_foul * foul_geom_mult * (1.0 + 0.35 * (1.0 - def_balance));
         if p_steal + p_foul <= 1.0e-9 {
             return Ok(false);
         }
@@ -1208,6 +1274,8 @@ impl SimulationEngine {
             dp.feet_set_ticks = 0;
             dp.dribbles_since_catch = 0;
             dp.dribble_cycle_ds = 0;
+            dp.dribble_hand = 0;
+            dp.dribble_switch_ticks = 0;
             dp.footwork = crate::engine::frames::footwork_for_catch(
                 dp.z_m > 0.02 || dp.vz_m_s > 0.0,
                 gather_tick,
@@ -1230,6 +1298,147 @@ impl SimulationEngine {
         self.interrupt_harnesses_on_world_event(
             crate::engine::l3_cognition::harness::abort_flags::POSSESSION_CHANGED
                 | crate::engine::l3_cognition::harness::abort_flags::BALL_OWNER_CHANGED,
+        );
+    }
+}
+
+#[cfg(test)]
+mod dribble_hand_and_steal_geometry_tests {
+    use super::*;
+    use crate::model::NullSimSink;
+    use crate::test_common::make_init_spec;
+
+    #[test]
+    fn sync_ball_with_owner_places_ball_on_left_right_and_crossover_centerline() {
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&make_init_spec(42), &mut sink).unwrap();
+        let h0 = engine.state.team_states[0].active_lineup_slots[0];
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball.owner_slot = Some(0);
+        engine.state.ball.ball_state = BallState::Dribble;
+        {
+            let hp = &mut engine.state.players[usize::from(h0)];
+            hp.x_m = 4.0;
+            hp.y_m = 0.0;
+            hp.z_m = 0.0;
+            hp.facing_rad = 0.0; // facing +x: right hand is -y, left hand is +y
+            hp.footwork.dribble_status = DribbleStatus::Dribbling;
+            hp.shot_windup_ticks = 0;
+            hp.pump_fake_ticks = 0;
+        }
+
+        // Right hand (+1) -> y < 0
+        engine.state.players[usize::from(h0)].dribble_hand = 1;
+        engine.state.players[usize::from(h0)].dribble_switch_ticks = 0;
+        engine.sync_ball_with_owner();
+        assert!(engine.state.ball.position_m[1] < -0.20);
+
+        // Left hand (-1) -> y > 0
+        engine.state.players[usize::from(h0)].dribble_hand = -1;
+        engine.state.players[usize::from(h0)].dribble_switch_ticks = 0;
+        engine.sync_ball_with_owner();
+        assert!(engine.state.ball.position_m[1] > 0.20);
+
+        // Crossover centerline transit (dribble_switch_ticks >= 2) -> y ~ 0
+        engine.state.players[usize::from(h0)].dribble_switch_ticks = 2;
+        engine.sync_ball_with_owner();
+        assert!(engine.state.ball.position_m[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn torso_shielding_reduces_live_steals_and_raises_reach_fouls() {
+        let mut exposed_steals = 0u32;
+        let mut shielded_steals = 0u32;
+        let mut exposed_fouls = 0u32;
+        let mut shielded_fouls = 0u32;
+
+        for shielded in [false, true] {
+            let mut sink = NullSimSink;
+            let mut engine = SimulationEngine::new(&make_init_spec(77), &mut sink).unwrap();
+            let h0 = engine.state.team_states[0].active_lineup_slots[0];
+            let a0 = engine.state.team_states[1].active_lineup_slots[0];
+
+            for t in 1..=600u32 {
+                engine.state.sim_tick = t;
+                engine.state.possession_id = t;
+                engine.state.possession_tick = 10;
+                engine.state.game_phase = GamePhase::LiveBall;
+                engine.state.possession_side = Some(CommandSide::Home);
+                engine.state.ball.owner_slot = Some(0);
+                engine.state.ball.ball_state = BallState::Dribble;
+                engine.clear_pending_shot();
+                engine.state.rng_sample_counters.0.fill([0; 9]);
+                engine.current_tick_events.clear();
+
+                // Handler at (4.0, 0.0) facing +x; defender at (4.0, -0.82) facing +y (on handler's right hip)
+                {
+                    let hp = &mut engine.state.players[usize::from(h0)];
+                    hp.x_m = 4.0;
+                    hp.y_m = 0.0;
+                    hp.z_m = 0.0;
+                    hp.vx_m_s = 0.0;
+                    hp.vy_m_s = 0.0;
+                    hp.facing_rad = 0.0;
+                    hp.action_state = PlayerActionState::Drive;
+                    hp.shot_windup_ticks = 0;
+                    hp.pump_fake_ticks = 0;
+                    hp.footwork.dribble_status = DribbleStatus::Dribbling;
+                    // Shielded: left hand (-1 -> y=+0.24, handler torso sits between defender at y=-0.82 and ball at y=+0.24)
+                    // Exposed: right hand (+1 -> y=-0.24, ball directly on defender's side)
+                    hp.dribble_hand = if shielded { -1 } else { 1 };
+                    hp.dribble_switch_ticks = 0;
+                }
+                {
+                    let dp = &mut engine.state.players[usize::from(a0)];
+                    dp.x_m = 4.0;
+                    dp.y_m = -0.82;
+                    dp.z_m = 0.0;
+                    dp.vx_m_s = 0.0;
+                    dp.vy_m_s = 0.0;
+                    dp.facing_rad = core::f64::consts::FRAC_PI_2;
+                    dp.action_state = PlayerActionState::DefSlide;
+                    dp.contact_recovery_ticks = 0;
+                }
+                // Move other defenders away so only a0 contests
+                for d_pos in 1..5 {
+                    let dr = engine.state.team_states[1].active_lineup_slots[d_pos];
+                    engine.state.players[usize::from(dr)].x_m = -5.0;
+                    engine.state.players[usize::from(dr)].y_m = 0.0;
+                }
+                engine.sync_ball_with_owner();
+
+                let triggered = engine
+                    .evaluate_live_onball_steal_and_reach(0, 1, h0, 4.0, 0.0)
+                    .unwrap();
+                if triggered {
+                    let was_steal = engine.current_tick_events.as_slice().iter().any(|ev| {
+                        matches!(
+                            ev.payload,
+                            GameRecordEventPayload::TurnoverCommitted { is_live_steal: 1, .. }
+                        )
+                    });
+                    if was_steal {
+                        if shielded {
+                            shielded_steals += 1;
+                        } else {
+                            exposed_steals += 1;
+                        }
+                    } else if shielded {
+                        shielded_fouls += 1;
+                    } else {
+                        exposed_fouls += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            exposed_steals > shielded_steals,
+            "shielding ball behind torso must reduce steals: exposed={exposed_steals}, shielded={shielded_steals}"
+        );
+        assert!(
+            shielded_fouls >= exposed_fouls,
+            "reaching across handler torso must draw at least as many reach-in fouls: shielded={shielded_fouls}, exposed={exposed_fouls}"
         );
     }
 }

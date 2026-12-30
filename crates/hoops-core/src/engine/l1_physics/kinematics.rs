@@ -38,6 +38,67 @@ pub(in crate::engine) fn player_max_offball_speed_mps(
     )
 }
 
+/// Canonical dribble-hand sign from `dominant_hand`: `0` (right) -> `+1`, `1` (left) -> `-1`.
+#[inline]
+pub(in crate::engine) fn dominant_dribble_hand(dominant_hand: u8) -> i8 {
+    if dominant_hand == 0 { 1 } else { -1 }
+}
+
+/// True when the player is actively dribbling with their non-dominant (off) hand.
+#[inline]
+pub(in crate::engine) fn is_off_hand_dribble(dominant_hand: u8, dribble_hand: i8) -> bool {
+    dribble_hand != 0 && dribble_hand != dominant_dribble_hand(dominant_hand)
+}
+
+/// Biomechanical off-hand dribble speed retention factor (`<= 1.0`) scaled by `BallHandle`.
+/// Elite ball-handlers (`95`) retain ~99.5%; weak ball-handlers (`35`) lose ~8% on their off hand.
+#[inline]
+pub(in crate::engine) fn off_hand_drive_speed_factor(ball_handle_attr: u8, is_off_hand: bool) -> f64 {
+    if !is_off_hand {
+        1.0
+    } else {
+        let handle_norm = (f64::from(ball_handle_attr) / 99.0).clamp(0.0, 1.0);
+        1.0 - 0.12 * (1.0 - handle_norm)
+    }
+}
+
+/// Pure geometric selection of the outside/shielded dribble hand (`-1` left, `+1` right)
+/// in the handler's body frame (`right = (sin(facing), -cos(facing))`):
+/// 1) When moving laterally (`|v_right| >= 0.85 m/s`), use the outside hand matching travel side;
+/// 2) Otherwise when a close defender (`< 2.2m`) shades one hip, shield the ball on the opposite hand;
+/// 3) Otherwise default to the player's dominant hand.
+#[inline]
+pub(in crate::engine) fn preferred_dribble_hand_for_geometry(
+    dominant_hand: u8,
+    facing_rad: f64,
+    vel_xy: [f64; 2],
+    handler_xy: [f64; 2],
+    nearest_def_xy: Option<[f64; 2]>,
+) -> i8 {
+    let (cf, sf) = (libm::cos(facing_rad), libm::sin(facing_rad));
+    let vel_right = vel_xy[0] * sf - vel_xy[1] * cf;
+    if vel_right >= 0.85 {
+        return 1;
+    }
+    if vel_right <= -0.85 {
+        return -1;
+    }
+    if let Some(dxy) = nearest_def_xy {
+        let dx = dxy[0] - handler_xy[0];
+        let dy = dxy[1] - handler_xy[1];
+        if libm::hypot(dx, dy) < 2.20 {
+            let def_right = dx * sf - dy * cf;
+            if def_right >= 0.25 {
+                return -1;
+            }
+            if def_right <= -0.25 {
+                return 1;
+            }
+        }
+    }
+    dominant_dribble_hand(dominant_hand)
+}
+
 /// L1 authoritative maximum on-ball driving speed (m/s) constrained by dribble cadence & `BallHandle`.
 #[inline]
 pub(in crate::engine) fn player_max_drive_speed_mps(
@@ -103,6 +164,8 @@ pub(in crate::engine) fn advance_dribble_cadence(
 ) {
     if p.footwork.dribble_status != DribbleStatus::Dribbling {
         p.dribble_cycle_ds = 0;
+        p.dribble_hand = 0;
+        p.dribble_switch_ticks = 0;
         return;
     }
     let counts_active_dribble = ball_state == BallState::Dribble
@@ -369,6 +432,7 @@ impl SimulationEngine {
             .geom
             .inbounds_nav_bounds(physics::NavigationVelocity::STOP_BUFFER_M);
         let locomotion = physics::LocomotionProfile::from_tunables(&self.tunables.physics);
+        let mut pending_crossover_hit: Option<(u8, u8)> = None;
         for team_idx in 0..2 {
             let offset = team_idx * 15;
             let is_off = team_idx == off_idx;
@@ -439,6 +503,30 @@ impl SimulationEngine {
                 let pass_age = self.state.sim_tick.saturating_sub(last_pass_tick);
                 let has_last_passer = self.state.ball.last_passer_roster_idx.is_some();
                 let is_shot_ground_prep = self.is_player_in_shot_ground_prep(r);
+                let nearest_onball_def_l1: Option<(u8, [f64; 2], [f64; 2], u8)> = if is_handler {
+                    let opp_idx = 1 - team_idx;
+                    let hx = self.state.players[r as usize].x_m;
+                    let hy = self.state.players[r as usize].y_m;
+                    let mut best: Option<(u8, [f64; 2], [f64; 2], u8, f64)> = None;
+                    for &dr in &self.state.team_states[opp_idx].active_lineup_slots {
+                        if dr == ROSTER_IDX_NONE {
+                            continue;
+                        }
+                        let dp = &self.state.players[usize::from(dr)];
+                        if dp.z_m > 0.05 {
+                            continue;
+                        }
+                        let d = libm::hypot(dp.x_m - hx, dp.y_m - hy);
+                        if best.is_none_or(|b| d < b.4) {
+                            let d_agil = self.teams[opp_idx].players[usize::from(dr) % 15]
+                                .attributes[AttrIdx::LateralAgility];
+                            best = Some((dr, [dp.x_m, dp.y_m], [dp.vx_m_s, dp.vy_m_s], d_agil, d));
+                        }
+                    }
+                    best.map(|(dr, xy, vel, agil, _)| (dr, xy, vel, agil))
+                } else {
+                    None
+                };
                 let p = &mut self.state.players[r as usize];
                 let p_action = p.action_state;
                 let p_timer = p.action_timer_ds;
@@ -509,7 +597,12 @@ impl SimulationEngine {
                 } else if is_gathered_handler || is_grounded_shot_prep {
                     0.0
                 } else if is_handler {
-                    player_max_drive_speed_mps(&self.tunables, snap) * eff_speed_scale
+                    let off_hand = is_off_hand_dribble(snap.physical.dominant_hand, p.dribble_hand);
+                    let hand_spd_scale =
+                        off_hand_drive_speed_factor(snap.attributes[AttrIdx::BallHandle], off_hand);
+                    player_max_drive_speed_mps(&self.tunables, snap)
+                        * hand_spd_scale
+                        * eff_speed_scale
                 } else {
                     max_spd * eff_speed_scale
                 };
@@ -560,6 +653,67 @@ impl SimulationEngine {
                     && p.footwork.dribble_status == DribbleStatus::LiveTripleThreat
                 {
                     begin_live_dribble(p);
+                }
+                if is_handler
+                    && !airborne
+                    && !faking
+                    && !is_grounded_shot_prep
+                    && p.footwork.dribble_status == DribbleStatus::Dribbling
+                {
+                    if p.dribble_switch_ticks > 0 {
+                        p.dribble_switch_ticks -= 1;
+                    }
+                    let tgt_hand = preferred_dribble_hand_for_geometry(
+                        snap.physical.dominant_hand,
+                        p.facing_rad,
+                        [p.vx_m_s, p.vy_m_s],
+                        [p.x_m, p.y_m],
+                        nearest_onball_def_l1.map(|(_, xy, _, _)| xy),
+                    );
+                    if p.dribble_hand == 0 {
+                        p.dribble_hand = tgt_hand;
+                    } else if tgt_hand != p.dribble_hand && p.dribble_switch_ticks == 0 {
+                        p.dribble_hand = tgt_hand;
+                        p.dribble_switch_ticks = 2;
+                        // 变向换手瞬间受控球属性约束的速度惯性保持（高控球几乎无损，低控球略降速）
+                        let handle_norm =
+                            (f64::from(snap.attributes[AttrIdx::BallHandle]) / 99.0).clamp(0.0, 1.0);
+                        let keep = 0.90 + 0.08 * handle_norm;
+                        p.vx_m_s *= keep;
+                        p.vy_m_s *= keep;
+                        // 纯动力学重心错位：若近身主防人正朝反方向高速横滑/扑防（重心过冲），换手变向迫使其产生 1~2 拍重心回稳代价
+                        if let Some((dr, dxy, dvel, d_agil)) = nearest_onball_def_l1 {
+                            let d_def = libm::hypot(dxy[0] - p.x_m, dxy[1] - p.y_m);
+                            if d_def < 2.25 && cur_spd >= 1.8 {
+                                let (cf, sf) = (libm::cos(p.facing_rad), libm::sin(p.facing_rad));
+                                let new_lat_sign = f64::from(tgt_hand);
+                                // 防守人在持球人横向轴上的速度分量：与新变向方向相反且高速移动代表重心被晃偏
+                                let def_right_v = dvel[0] * sf - dvel[1] * cf;
+                                let opposite_momentum = -def_right_v * new_lat_sign;
+                                let def_inbounds_safe =
+                                    libm::fabs(dxy[0]) < self.geom.half_length_m - 0.90
+                                        && libm::fabs(dxy[1]) < self.geom.half_width_m - 0.90;
+                                if def_inbounds_safe && opposite_momentum >= 2.20 {
+                                    let skill_gap =
+                                        i16::from(snap.attributes[AttrIdx::BallHandle])
+                                            - i16::from(d_agil);
+                                    let rec_ticks = if opposite_momentum >= 3.2 && skill_gap >= 12 {
+                                        2u8
+                                    } else if skill_gap >= -4 {
+                                        1u8
+                                    } else {
+                                        0u8
+                                    };
+                                    if rec_ticks > 0 {
+                                        pending_crossover_hit = Some((dr, rec_ticks));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !is_handler || p.footwork.dribble_status != DribbleStatus::Dribbling {
+                    p.dribble_hand = 0;
+                    p.dribble_switch_ticks = 0;
                 }
                 let motor_cmd = self.player_harnesses[slot_idx].motor;
                 let facing_target = if is_handler
@@ -693,6 +847,12 @@ impl SimulationEngine {
                 actor_count += 1;
             }
         }
+        if let Some((dr, rec_ticks)) = pending_crossover_hit {
+            let dp = &mut self.state.players[usize::from(dr)];
+            if dp.contact_recovery_ticks < rec_ticks {
+                dp.contact_recovery_ticks = rec_ticks;
+            }
+        }
         CcdActorBatch {
             actors,
             actor_count,
@@ -748,6 +908,58 @@ impl SimulationEngine {
 #[cfg(test)]
 mod dribble_cadence_tests {
     use super::*;
+
+    #[test]
+    fn dribble_hand_selects_outside_and_shielded_hand_symmetrically() {
+        // Right-handed player facing +x (0 rad): body-right is -y, body-left is +y.
+        // Moving toward -y (body-right) -> right hand (+1); moving toward +y (body-left) -> left hand (-1).
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(0, 0.0, [2.0, -1.5], [0.0, 0.0], None),
+            1
+        );
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(0, 0.0, [2.0, 1.5], [0.0, 0.0], None),
+            -1
+        );
+        // 180° rotated (facing -x = PI rad): body-right is +y, body-left is -y.
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(0, core::f64::consts::PI, [-2.0, 1.5], [0.0, 0.0], None),
+            1
+        );
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(0, core::f64::consts::PI, [-2.0, -1.5], [0.0, 0.0], None),
+            -1
+        );
+        // Stationary facing +x with close defender on body-right (-y) -> shields to left hand (-1).
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(0, 0.0, [0.0, 0.0], [0.0, 0.0], Some([0.8, -0.6])),
+            -1
+        );
+        // Close defender on body-left (+y) -> shields to right hand (+1).
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(0, 0.0, [0.0, 0.0], [0.0, 0.0], Some([0.8, 0.6])),
+            1
+        );
+        // No lateral drive & no close defender -> dominant hand (0=right->+1, 1=left->-1).
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(0, 0.0, [0.0, 0.0], [0.0, 0.0], None),
+            1
+        );
+        assert_eq!(
+            preferred_dribble_hand_for_geometry(1, 0.0, [0.0, 0.0], [0.0, 0.0], None),
+            -1
+        );
+    }
+
+    #[test]
+    fn off_hand_speed_factor_scales_monotonically_with_ball_handle() {
+        assert!((off_hand_drive_speed_factor(40, false) - 1.0).abs() < 1e-12);
+        let low = off_hand_drive_speed_factor(35, true);
+        let mid = off_hand_drive_speed_factor(65, true);
+        let elite = off_hand_drive_speed_factor(95, true);
+        assert!(low < mid && mid < elite && elite < 1.0);
+        assert!(low > 0.90 && elite > 0.99);
+    }
 
     #[test]
     fn one_dribble_then_gather_preserves_single_bounce_over_14_ticks() {

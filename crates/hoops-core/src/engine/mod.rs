@@ -2091,7 +2091,22 @@ impl SimulationEngine {
                     && !in_shot_motion
                     && pr.pump_fake_ticks == 0;
                 let fwd_off = if is_live_dribble { 0.30 } else { 0.28 };
-                let lat_off = if is_live_dribble { 0.24 } else { 0.0 };
+                let hand_sign = if pr.dribble_switch_ticks >= 2 {
+                    0.0
+                } else if pr.dribble_hand != 0 {
+                    f64::from(pr.dribble_hand)
+                } else {
+                    f64::from(l1_physics::kinematics::dominant_dribble_hand(
+                        self.teams[team_idx].players[usize::from(r) % 15]
+                            .physical
+                            .dominant_hand,
+                    ))
+                };
+                let lat_off = if is_live_dribble {
+                    0.24 * hand_sign
+                } else {
+                    0.0
+                };
                 let (cf, sf) = (libm::cos(pr.facing_rad), libm::sin(pr.facing_rad));
                 let (bx, by) = self.geom.inbounds_nav_bounds(0.08).clamp(
                     pr.x_m + cf * fwd_off + sf * lat_off,

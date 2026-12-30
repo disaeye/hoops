@@ -913,6 +913,8 @@ impl SimulationEngine {
                 wp.feet_set_ticks = 0;
                 wp.dribbles_since_catch = 0;
                 wp.dribble_cycle_ds = 0;
+                wp.dribble_hand = 0;
+                wp.dribble_switch_ticks = 0;
                 wp.caught_ball_inside_ldb = self.geom.is_in_ldb(wx, wy, win_attack_dir);
                 wp.footwork = footwork_for_catch(
                     wp.z_m > 0.02 || wp.vz_m_s > 0.0,

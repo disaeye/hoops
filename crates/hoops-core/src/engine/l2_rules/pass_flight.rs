@@ -541,6 +541,8 @@ impl SimulationEngine {
                             ip.feet_set_ticks = 0;
                             ip.dribbles_since_catch = 0;
                             ip.dribble_cycle_ds = 0;
+                            ip.dribble_hand = 0;
+                            ip.dribble_switch_ticks = 0;
                             ip.caught_ball_inside_ldb =
                                 self.geom.is_in_ldb(ip.x_m, ip.y_m, int_attack_dir);
                             ip.footwork = footwork_for_catch(
@@ -847,6 +849,8 @@ impl SimulationEngine {
                 let rp = &mut self.state.players[recv_r as usize];
                 rp.dribbles_since_catch = 0;
                 rp.dribble_cycle_ds = 0;
+                rp.dribble_hand = 0;
+                rp.dribble_switch_ticks = 0;
                 rp.caught_ball_inside_ldb = self.geom.is_in_ldb(rp.x_m, rp.y_m, off_attack_dir);
                 rp.action_state = PlayerActionState::Catch;
                 // A clean set catch can carry its stance into the regular

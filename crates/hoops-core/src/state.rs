@@ -752,6 +752,12 @@ pub struct PlayerRuntimeState {
     /// Deciseconds elapsed in the current physical dribble bounce cycle (0..5 at 10Hz).
     #[serde(default)]
     pub dribble_cycle_ds: u8,
+    /// Active physical dribble hand: `-1` = left hand, `+1` = right hand, `0` = unset / not dribbling.
+    #[serde(default)]
+    pub dribble_hand: i8,
+    /// Remaining ticks in a live crossover / hand-switch transit (`2` = ball crossing centerline, `1` = settling).
+    #[serde(default)]
+    pub dribble_switch_ticks: u8,
     pub offball_cut_kind: u8,
     pub offball_cut_timer_ds: u8,
     pub offball_cut_side: i8,
@@ -816,6 +822,8 @@ impl Default for PlayerRuntimeState {
             oob_reentry_pending: false,
             dribbles_since_catch: 0,
             dribble_cycle_ds: 0,
+            dribble_hand: 0,
+            dribble_switch_ticks: 0,
             offball_cut_kind: 0,
             offball_cut_timer_ds: 0,
             offball_cut_side: 1,

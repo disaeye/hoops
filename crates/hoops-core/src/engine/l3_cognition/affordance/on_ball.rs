@@ -506,13 +506,35 @@ impl SimulationEngine {
         };
 
         const DRIVE_RAY_ANGLES: [f64; 5] = [-0.62, -0.31, 0.0, 0.31, 0.62];
-        let mut ray_dirs: [(f64, f64); 7] = [(0.0, 0.0); 7];
+        let mut ray_dirs: [(f64, f64); 9] = [(0.0, 0.0); 9];
         let mut ray_count = 0usize;
         for &theta in &DRIVE_RAY_ANGLES {
             let c = libm::cos(theta);
             let s = libm::sin(theta);
             ray_dirs[ray_count] = (ux * c - uy * s, ux * s + uy * c);
             ray_count += 1;
+        }
+        // 纯物理反方向变向（Counter-Crossover）：无正在靠近/架设的掩护墙时，若近身主防人横向重心已朝一侧高速滑移，
+        // 仅向其反方向补充 ±48° 变向切入射线，利用防守人惯性反向过人，绝不盲目横跑破坏掩护与空间
+        if !ctx.my_in_backcourt
+            && ctx.dist_rim < 10.5
+            && ctx.corridor.nearest_def_d < 2.2
+            && !ctx.approaching_screener
+            && ctx.nearby_screener_xy.is_none()
+            && usize::from(ctx.corridor.nearest_def_slot) < 10
+        {
+            let db = &belief.actors[usize::from(ctx.corridor.nearest_def_slot)];
+            if db.active {
+                // 垂直于篮筐方向的横向单位向量 (-uy, ux)：正值对应逆时针（+theta）侧
+                let def_lat = db.vel_xy[0] * (-uy) + db.vel_xy[1] * ux;
+                if def_lat.abs() >= 1.4 {
+                    let counter_theta = if def_lat > 0.0 { -0.84_f64 } else { 0.84_f64 };
+                    let c = libm::cos(counter_theta);
+                    let s = libm::sin(counter_theta);
+                    ray_dirs[ray_count] = (ux * c - uy * s, ux * s + uy * c);
+                    ray_count += 1;
+                }
+            }
         }
         // 当身侧已有站稳的掩护墙时，补充绕掩护外肩切出的真实几何切线方向，参与同一套 EPV 物理竞价
         if let Some(sxy) = ctx.nearby_screener_xy {
@@ -528,7 +550,7 @@ impl SimulationEngine {
                     let tx = sx + px * side_sgn * 1.05 + ux * 1.35;
                     let ty = sy + py * side_sgn * 1.05 + uy * 1.35;
                     let tl = libm::hypot(tx, ty);
-                    if tl > 0.5 && ray_count < 7 {
+                    if tl > 0.5 && ray_count < 9 {
                         ray_dirs[ray_count] = (tx / tl, ty / tl);
                         ray_count += 1;
                     }
@@ -589,12 +611,32 @@ impl SimulationEngine {
             let eff_ux = eff_dx / actual_step;
             let eff_uy = eff_dy / actual_step;
 
+            // 左右手物理约束：沿该射线突破将自然使用外侧手护球，弱手突破受控球属性对应的 L1 速度与失误约束
+            let ray_right = eff_ux * uy - eff_uy * ux;
+            let ray_hand = if ray_right >= 0.12 {
+                1i8
+            } else if ray_right <= -0.12 {
+                -1i8
+            } else {
+                crate::engine::l1_physics::kinematics::dominant_dribble_hand(
+                    snap.physical.dominant_hand,
+                )
+            };
+            let ray_off_hand = crate::engine::l1_physics::kinematics::is_off_hand_dribble(
+                snap.physical.dominant_hand,
+                ray_hand,
+            );
+            let ray_drive_speed = drive_speed_mps
+                * crate::engine::l1_physics::kinematics::off_hand_drive_speed_factor(
+                    snap.attributes[AttrIdx::BallHandle],
+                    ray_off_hand,
+                );
             // 真实动力学到达时间（含当前速度惯性与变向制动代价）
             let dt_kin = kinematic_arrival_time_s(
                 ctx.my_xy,
                 my_vel,
                 [cand_tx, cand_ty],
-                drive_speed_mps,
+                ray_drive_speed,
                 my_max_acc,
             );
             let dt_drive = dt_kin.clamp(0.25, 1.15);
@@ -755,8 +797,14 @@ impl SimulationEngine {
             } else {
                 ctx.corridor.close_def_count.saturating_sub(ray_hung_defs)
             };
+            let off_hand_tov_pen = if ray_off_hand {
+                (1.0 - ctx.handle_attr) * 0.055
+            } else {
+                0.0
+            };
             let p_tov = (0.045
                 + (1.0 - ctx.handle_attr) * 0.075
+                + off_hand_tov_pen
                 + f32::from(near_blockers) * 0.065
                 + f32::from(eff_close_defs.saturating_sub(1)) * 0.12)
                 .clamp(0.04, 0.48);
@@ -795,7 +843,7 @@ impl SimulationEngine {
             // bonus_ft_ev 为突破途中在犯满加罚下造非投篮犯规的期望罚球收益，对终结与延续路径均成立
             let v_state = v_finish.max(v_continue) + bonus_ft_ev;
             // 动力学变向/制动额外耗时代价：仅惩罚偏离当前速度惯性的折返启动，不对直线推进距离征税
-            let dt_straight = actual_step / drive_speed_mps.max(1.0);
+            let dt_straight = actual_step / ray_drive_speed.max(1.0);
             let kin_time_pen = ((dt_kin - dt_straight).max(0.0) as f32) * 0.14;
             let ray_net_ev = ((1.0 - p_tov) * v_state - kin_time_pen - mate_lane_pen).max(0.0);
 
@@ -1884,10 +1932,12 @@ impl SimulationEngine {
             && self.state.backcourt_8s_timer_ds <= 52
             && ctx.adv.def_set_index > 0.25
             && ctx.corridor.close_def_count == 0;
+        let depth_to_rim_x = (ctx.rim_xy.0 - ctx.my_xy[0]) * ctx.attack_dir;
         let advancing_to_init_zone = backcourt_recovery_walkup
             || (!ctx.is_gathered
                 && !ctx.my_in_backcourt
                 && ctx.nearby_screener_xy.is_none()
+                && depth_to_rim_x > init_r + 0.5
                 && ctx.dist_rim > self.geom.three_arc_radius_m + 1.0
                 && ctx.adv.def_set_index > 0.55);
         let paint_3s_urgent = self.state.players[usize::from(ctx.roster)].paint_timer_ds >= 15;
