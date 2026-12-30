@@ -1083,29 +1083,8 @@ impl SimulationEngine {
                 self.intent.observed_coverage[off_idx] == 1
             }
             crate::tactical_ir::BranchCondition::DefenseBlitz => {
-                if self.intent.observed_coverage[off_idx] == 3 {
-                    return true;
-                }
-                let Some(owner_slot) = self
-                    .state
-                    .ball
-                    .owner_slot
-                    .map(usize::from)
-                    .filter(|&s| s < 10 && s / 5 == off_idx)
-                else {
-                    return false;
-                };
-                let belief = &self.player_harnesses[owner_slot].belief;
-                let hxy = belief.actors[owner_slot].pos_xy;
-                let mut close_defs = 0u8;
-                for d_pos in 0..5 {
-                    let ds = &belief.actors[def_idx * 5 + d_pos];
-                    if ds.active && libm::hypot(ds.pos_xy[0] - hxy[0], ds.pos_xy[1] - hxy[1]) < 1.85
-                    {
-                        close_defs = close_defs.saturating_add(1);
-                    }
-                }
-                close_defs >= 2
+                self.intent.observed_coverage[off_idx] == 3
+                    || self.detect_physical_blitz(off_idx).is_some()
             }
             crate::tactical_ir::BranchCondition::DefenseZone => {
                 self.coach_intents[def_idx].shell_structure.is_zone()
@@ -1208,7 +1187,7 @@ impl SimulationEngine {
             self.try_chain_next_action(off_idx, context.action_id);
             return;
         }
-        let Some((advance_on, default_next, branch_count, branches, is_inbound_action)) =
+        let Some((step_copy, advance_on, default_next, branch_count, branches, is_inbound_action)) =
             self.tactical_catalog.as_ref().and_then(|catalog| {
                 let action = catalog.action(context.action_id)?;
                 let step = action.steps.get(step_idx)?.as_ref()?;
@@ -1219,6 +1198,7 @@ impl SimulationEngine {
                         .any(|pr| matches!(pr, CompiledCoopPrimitive::InboundClear { .. }))
                 });
                 Some((
+                    step.clone(),
                     step.advance_on,
                     step.default_next,
                     step.branch_count,
@@ -1254,6 +1234,16 @@ impl SimulationEngine {
                 }
             }
         }
+        self.record_chain_transition(
+            off_idx,
+            context.action_id,
+            step_idx as u8,
+            crate::engine::l3_cognition::LinkStatus::Active,
+            crate::engine::l3_cognition::BlockReason::None,
+            0xFF,
+            step_idx as u8,
+            self.state.play_phase_elapsed_ds[off_idx],
+        );
         if self.state.ball.ball_state != crate::enums::BallState::PassFlight {
             self.state.play_phase_elapsed_ds[off_idx] =
                 self.state.play_phase_elapsed_ds[off_idx].saturating_add(1);
@@ -1363,6 +1353,7 @@ impl SimulationEngine {
         if primary_event || timed_out {
             let denied_or_stalled = !primary_event && timed_out;
             let mut next_phase = default_next;
+            let mut matched_branch_cond: Option<crate::tactical_ir::BranchCondition> = None;
             for branch in branches
                 .iter()
                 .take(usize::from(branch_count))
@@ -1370,10 +1361,59 @@ impl SimulationEngine {
             {
                 if self.branch_condition_matches(off_idx, branch.when, denied_or_stalled) {
                     next_phase = branch.next_step;
+                    matched_branch_cond = Some(branch.when);
                     break;
                 }
             }
-            if next_phase == crate::tactical_ir::ACTION_STEP_TERMINAL || next_phase >= step_count {
+            let effective_next =
+                if next_phase == crate::tactical_ir::ACTION_STEP_TERMINAL || next_phase >= step_count
+                {
+                    crate::tactical_ir::ACTION_STEP_TERMINAL
+                } else {
+                    next_phase
+                };
+            let is_blocked = denied_or_stalled || matched_branch_cond.is_some();
+            if is_blocked {
+                let (mut reason, blocker) =
+                    self.diagnose_step_block(off_idx, &step_copy, &context.role_bindings);
+                if let Some(bc) = matched_branch_cond {
+                    reason = match bc {
+                        crate::tactical_ir::BranchCondition::DefenseSwitch => {
+                            crate::engine::l3_cognition::BlockReason::Switched
+                        }
+                        crate::tactical_ir::BranchCondition::DefenseDrop => {
+                            crate::engine::l3_cognition::BlockReason::Dropped
+                        }
+                        crate::tactical_ir::BranchCondition::DefenseBlitz => {
+                            crate::engine::l3_cognition::BlockReason::Blitzed
+                        }
+                        crate::tactical_ir::BranchCondition::DefenseZone => reason,
+                        crate::tactical_ir::BranchCondition::DeniedOrStall => reason,
+                    };
+                }
+                self.record_chain_transition(
+                    off_idx,
+                    context.action_id,
+                    step_idx as u8,
+                    crate::engine::l3_cognition::LinkStatus::Blocked,
+                    reason,
+                    blocker,
+                    effective_next,
+                    elapsed,
+                );
+            } else {
+                self.record_chain_transition(
+                    off_idx,
+                    context.action_id,
+                    step_idx as u8,
+                    crate::engine::l3_cognition::LinkStatus::Succeeded,
+                    crate::engine::l3_cognition::BlockReason::None,
+                    0xFF,
+                    effective_next,
+                    elapsed,
+                );
+            }
+            if effective_next == crate::tactical_ir::ACTION_STEP_TERMINAL {
                 self.state.play_phase_idx[off_idx] = step_count;
                 self.state.play_phase_elapsed_ds[off_idx] = 0;
                 self.try_chain_next_action(off_idx, context.action_id);

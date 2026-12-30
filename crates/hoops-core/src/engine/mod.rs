@@ -246,6 +246,10 @@ pub struct SimulationEngine {
     /// CCD/screen observations. It is empty at every checkpoint boundary.
     decision_router: crate::decision::DecisionRouter,
     pub referee_profile: crate::decision::RefereeProfile,
+    /// 双方当前回合战术链路状态（0-alloc, Copy，不参与 canonical_state_hash）。
+    pub play_chain_states: [l3_cognition::PlayChainState; 2],
+    /// 本场战术链路跃迁遥测流（仅在链路状态跃迁时追加，不参与 canonical_state_hash）。
+    pub chain_events: Vec<l3_cognition::ChainTransitionEvent>,
     decision_tape: Vec<crate::decision::DecisionRecord>,
     diagnostic_probe: Option<DecisionDiagnosticProbe>,
     /// Basketball Lab: 锁定阵容并跳过死球自动换人（5v5 默认 false）。

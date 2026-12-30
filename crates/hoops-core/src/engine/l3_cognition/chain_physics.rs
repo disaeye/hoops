@@ -11,7 +11,8 @@ use super::harness::{BeliefSlot, IntentKind, PublicCue};
 use crate::engine::PlayerActionState;
 
 /// 战术链路环节的物理阻塞归因（0-alloc、`Copy`，供 Phase 2 `PlayChainState` 与遥测复用）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum BlockReason {
     #[default]

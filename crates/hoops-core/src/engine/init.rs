@@ -398,6 +398,8 @@ impl SimulationEngine {
             persistent_hold_semantics: true,
             decision_router: crate::decision::DecisionRouter::default(),
             referee_profile: crate::decision::RefereeProfile::default(),
+            play_chain_states: [crate::engine::l3_cognition::PlayChainState::default(); 2],
+            chain_events: Vec::new(),
             decision_tape: Vec::new(),
             diagnostic_probe: None,
             lock_lineups: false,

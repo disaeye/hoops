@@ -11,10 +11,13 @@ pub mod floor_spacing;
 pub mod harness;
 pub mod motor;
 pub mod perception;
+pub mod play_chain;
 pub mod policy;
 
 use crate::engine::SimulationEngine;
 
+pub use chain_physics::BlockReason;
+pub use play_chain::{ChainTransitionEvent, LinkStatus, PlayChainState};
 pub use harness::{
     abort_flags, ActiveIntent, BallBelief, BeliefSlot, GameMemory, IntentKind, MotorCommand,
     PlayerHarness, PublicCue, SpeedMode, WorldBelief, PLAYER_HARNESS_TAG,
