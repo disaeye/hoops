@@ -1,10 +1,12 @@
 //! L3 防守可供性生成（BoxOut / StuntRecover / ContestShot / IntentionalFoul / RotateCloseout / GuardBall / PnR / DenyPass / SwitchAssign / HelpRim）。
 
 use super::shared::{
-    build_tactical_state_view, compute_paint_tap_out_xy, eval_belief_shot_epv,
-    eval_offensive_state_epv, is_shooting_action_cue, kinematic_arrival_time_s,
-    sample_reachable_velocity_disk, DefenseCtx, BASE_POSS_EPV, HALFCOURT_BASE_EPV,
+    build_tactical_state_view, compute_paint_tap_out_xy, eval_action_energy_cost_pts,
+    eval_belief_shot_epv, eval_offensive_state_epv, is_shooting_action_cue,
+    kinematic_arrival_time_s, sample_reachable_velocity_disk, DefenseCtx, BASE_POSS_EPV,
+    HALFCOURT_BASE_EPV,
 };
+use crate::rotation::player_fatigue;
 use super::{Affordance, AffordanceSet};
 use crate::engine::l3_cognition::advantage::{AdvantageState, CourtSituation};
 use crate::engine::l3_cognition::defensive_shell::{
@@ -322,14 +324,11 @@ impl SimulationEngine {
         };
 
         // 对位进攻人的公开投篮能力 + 局内热手记忆（射手重力第一性原理！）
-        let (my_off_three, my_off_speed) = if my_off_r != ROSTER_IDX_NONE {
+        let my_off_three = if my_off_r != ROSTER_IDX_NONE {
             let os = &self.teams[off_idx].players[usize::from(my_off_r) % 15];
-            (
-                f32::from(os.attributes[AttrIdx::ThreePoint]) / 99.0,
-                f32::from(os.attributes[AttrIdx::TopSpeed]) / 99.0,
-            )
+            f32::from(os.attributes[AttrIdx::ThreePoint]) / 99.0
         } else {
-            (0.65, 0.70)
+            0.65
         };
         let my_off_hot = if my_off_r != ROSTER_IDX_NONE {
             mem.shooter_hot_ema[usize::from(my_off_r) % 15]
@@ -492,7 +491,6 @@ impl SimulationEngine {
             nav_bounds,
             my_off_slot,
             my_off_xy,
-            my_off_speed,
             shooter_gravity,
             handler_slot,
             has_handler,
@@ -736,13 +734,6 @@ impl SimulationEngine {
         let ux = to_rim_x / to_rim_len;
         let uy = to_rim_y / to_rim_len;
 
-        // 1v1 射手重力核心公式：
-        // 射手三分威胁越高、越靠近外线、己方外线施压越高 -> 贴防间距越紧（~0.85m）；
-        // 弱射手 -> 防守人自然退步放投防突破（~1.85m）！
-        let base_gap = 1.82
-            - f64::from(ctx.shooter_gravity) * 1.02
-            - f64::from(coach.perimeter_pressure) * 0.18
-            + f64::from(ctx.my_off_speed) * 0.12;
         let own_in_bonus = crate::rules::is_team_in_bonus(
             &self.state.team_states[ctx.def_idx],
             self.state.quarter,
@@ -751,40 +742,20 @@ impl SimulationEngine {
             1,
         );
         let handler_gathered = my_off_belief.dribble_gathered;
-        let bonus_cushion = if own_in_bonus && !handler_gathered {
-            0.08
-        } else {
-            0.0
-        };
-        let my_dist_rim_onb = libm::hypot(ctx.rim_xy.0 - ctx.my_xy[0], ctx.rim_xy.1 - ctx.my_xy[1]);
-        // 仅在已被过掉回追时沿球-筐线小幅前瞻拦截（上限 0.35m），避免主防人无故退放 2.5m 空间
-        let recovery_intercept = if !handler_gathered && my_dist_rim_onb > cur_to_rim + 0.10 {
-            ((my_dist_rim_onb - cur_to_rim) * 0.35).clamp(0.12, 0.35)
-        } else {
-            0.0
-        };
-        let late_clock_tighten = if ctx.adv.situation == CourtSituation::LateClock {
-            -0.14
-        } else {
-            0.0
-        };
-        let guard_gap = if handler_gathered {
-            base_gap.clamp(0.74, 0.82)
-        } else {
-            (base_gap + bonus_cushion + recovery_intercept + late_clock_tighten).clamp(0.78, 1.85)
-        }
-        .min(to_rim_len * 0.72);
-        // M11 持球战术卡位（Shading）：沿垂直于 (ux, uy) 的边线切向施加偏移（底角不压缩护球距，且严格满足 180° 旋转对称）
+        let my_player = &self.state.players[usize::from(ctx.roster)];
+        let my_fatigue = player_fatigue(my_player, &self.tunables);
+        let my_burst = my_player.burst_energy;
+        let foul_caution = self.player_harnesses[ctx.slot].memory.foul_trouble_caution;
+
+        // M11 持球战术卡位（Shading）：沿垂直于 (ux, uy) 的边线切向施加偏移（严格 180° 旋转对称）
         let (shade_x, shade_y) = if !handler_gathered && libm::fabs(ctx.my_off_xy[1]) > 2.2 {
             let side = if ctx.my_off_xy[1] >= 0.0 { 1.0 } else { -1.0 };
             let (tx, ty) = (ctx.attack_dir * side * -uy, ctx.attack_dir * side * ux);
             let shade_mag = if coach.pnr_blitz_bias >= 0.55
                 || (coach.perimeter_pressure >= 0.72 && coach.pnr_drop_bias < 0.52)
             {
-                // 封中路迫边（Ice）：防守人向中轴切向偏半步
                 -0.26
             } else if coach.pnr_drop_bias >= 0.52 {
-                // 封底线赶中路（Funnel to RimAnchor）：防守人向边线切向偏半步
                 0.22
             } else {
                 0.0
@@ -793,11 +764,108 @@ impl SimulationEngine {
         } else {
             (0.0, 0.0)
         };
-        let (gx, gy) = ctx.nav_bounds.clamp(
-            lead_off_x + ux * guard_gap + shade_x,
-            lead_off_y + uy * guard_gap + shade_y,
+
+        // 5v5 统一零和 EPV + 物理体能机会成本 + 犯规风险：
+        // 在 4 种物理防守站位间反事实博弈（紧逼施压 / 标准一臂防突 / 沉退放投缓冲 / 三分线外一步封路）：
+        // - 持球人远离射程（半场/Logo）时，贴身逼抢既压不低本就趋零的投篮 EPV，又放大第一步被过风险与体能消耗，
+        //   防守人自然涌现“站在三分线外一步封住突破轴线、以逸待劳”；
+        // - 面对三分线上的顶级持球射手或已停球（gathered）持球人，紧逼带来的投篮/传球压制收益自然胜出；
+        // - 面对非射手或防守人疲劳时，适度缓冲防突并节省体力自然胜出（零硬编码规则）。
+        let off_lineup = &self.state.team_states[ctx.off_idx].active_lineup_slots;
+        let def_lineup = &self.state.team_states[ctx.def_idx].active_lineup_slots;
+        let off_players = &self.teams[ctx.off_idx].players;
+        let def_players = &self.teams[ctx.def_idx].players;
+        let base_state = build_tactical_state_view(
+            belief,
+            ctx.off_idx,
+            ctx.def_idx,
+            ctx.has_handler,
+            ctx.handler_slot % 5,
+            ctx.rim_xy,
+            ctx.attack_dir,
+            self.state.shot_clock_ds.unwrap_or(self.state.game_clock_ds),
         );
-        let guard_xy = [gx, gy];
+        let mut cur_settled = base_state;
+        cur_settled.def_vel[ctx.pos_idx] = [0.0, 0.0];
+        let v_current = eval_offensive_state_epv(
+            &self.geom,
+            &cur_settled,
+            off_lineup,
+            off_players,
+            def_lineup,
+            def_players,
+        )
+        .v_total;
+
+        let arc_wall_rim_d = self.geom.three_arc_radius_m + 0.85;
+        let arc_wall_gap = if to_rim_len > arc_wall_rim_d + 0.35 {
+            (to_rim_len - arc_wall_rim_d).min(to_rim_len * 0.78)
+        } else {
+            (2.25_f64).min(to_rim_len * 0.72)
+        };
+        let stance_specs: [(f64, f64, f64, f32); 4] = [
+            // (gap_m, shade_scale, effort_intensity, pressure_sign)
+            ((0.84_f64).min(to_rim_len * 0.72), 1.0, 0.88, 1.0),
+            ((1.48_f64).min(to_rim_len * 0.72), 1.0, 0.45, 0.15),
+            ((2.28_f64).min(to_rim_len * 0.72), 0.5, 0.22, -0.55),
+            (arc_wall_gap, 0.35, 0.12, -0.85),
+        ];
+        let perim_delta = coach.perimeter_pressure - 0.5;
+        let mut guard_xy = ctx.my_xy;
+        let mut best_v_cand = v_current;
+        let mut best_stance_risk = 0.05_f32;
+        let mut best_total_loss = f64::INFINITY;
+
+        for &(gap, shade_w, intensity, press_sign) in &stance_specs {
+            let (cx, cy) = ctx.nav_bounds.clamp(
+                lead_off_x + ux * gap + shade_x * shade_w,
+                lead_off_y + uy * gap + shade_y * shade_w,
+            );
+            let cand_xy = [cx, cy];
+            let mut s = base_state;
+            s.def_xy[ctx.pos_idx] = cand_xy;
+            s.def_vel[ctx.pos_idx] = [0.0, 0.0];
+            let v_cand = eval_offensive_state_epv(
+                &self.geom,
+                &s,
+                off_lineup,
+                off_players,
+                def_lineup,
+                def_players,
+            )
+            .v_total;
+
+            let move_dist = libm::hypot(cand_xy[0] - ctx.my_xy[0], cand_xy[1] - ctx.my_xy[1]);
+            // 停球（gathered）时对手无活球变向威胁，逼抢的横向滑步耗能与犯规暴露显著下降
+            let eff_intensity = if handler_gathered {
+                intensity * 0.50
+            } else {
+                intensity
+            };
+            let energy_cost = eval_action_energy_cost_pts(
+                my_fatigue,
+                my_burst,
+                move_dist,
+                eff_intensity,
+                ctx.adv.clock_urgency,
+            );
+            let tight_press_frac = ((1.22 - gap) / 0.45).clamp(0.0, 1.0) as f32;
+            let foul_risk = if handler_gathered {
+                tight_press_frac * 0.015 * (1.0 + foul_caution)
+            } else {
+                tight_press_frac
+                    * (0.032 + if own_in_bonus { 0.025 } else { 0.0 } + foul_caution * 0.04)
+            };
+            let coach_nudge = perim_delta * press_sign * 0.07;
+            let stance_risk = 0.02 + energy_cost + foul_risk;
+            let total_loss = v_cand + f64::from(stance_risk) - f64::from(coach_nudge);
+            if total_loss + 1.0e-9 < best_total_loss {
+                best_total_loss = total_loss;
+                guard_xy = cand_xy;
+                best_v_cand = v_cand;
+                best_stance_risk = stance_risk;
+            }
+        }
         // 先检测持球人身边是否有真实掩护者（仅通过 WorldBelief 可见姿态、呼叫信号与阻挡几何）
         let mut screen_xy_opt: Option<(u8, [f64; 2])> = None;
         let to_h_x = ctx.my_off_xy[0] - ctx.my_xy[0];
@@ -847,14 +915,15 @@ impl SimulationEngine {
         } else {
             0.0
         };
+        let onball_epv_gain = ((v_current - best_v_cand) as f32 * 0.45).clamp(-0.18, 0.22);
         out.push(Affordance {
             kind: IntentKind::GuardBall,
             target_slot: ctx.my_off_slot as u8,
             target_xy: guard_xy,
-            expected_value: BASE_POSS_EPV * 0.86,
+            expected_value: (BASE_POSS_EPV * 0.86 + onball_epv_gain).max(0.10),
             spacing_value: 0.0,
             coach_alignment: 0.0,
-            risk_cost: 0.05 + screen_collision_risk,
+            risk_cost: best_stance_risk + screen_collision_risk,
             commit_ticks: 6,
             abort_mask: abort_flags::POSSESSION_CHANGED
                 | abort_flags::BALL_OWNER_CHANGED
@@ -956,7 +1025,15 @@ impl SimulationEngine {
                     + late_clock_over_bias,
                 spacing_value: 0.0,
                 coach_alignment: over_align,
-                risk_cost: 0.10 + if own_in_bonus { 0.06 } else { 0.0 },
+                risk_cost: 0.08
+                    + eval_action_energy_cost_pts(
+                        my_fatigue,
+                        my_burst,
+                        libm::hypot(over_xy[0] - ctx.my_xy[0], over_xy[1] - ctx.my_xy[1]),
+                        0.92,
+                        ctx.adv.clock_urgency,
+                    )
+                    + if own_in_bonus { 0.06 } else { 0.0 },
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -973,7 +1050,15 @@ impl SimulationEngine {
                     + screen_cue_readiness,
                 spacing_value: 0.0,
                 coach_alignment: under_align,
-                risk_cost: ctx.shooter_gravity * 0.30 + late_clock_over_bias,
+                risk_cost: ctx.shooter_gravity * 0.30
+                    + late_clock_over_bias
+                    + eval_action_energy_cost_pts(
+                        my_fatigue,
+                        my_burst,
+                        libm::hypot(under_xy[0] - ctx.my_xy[0], under_xy[1] - ctx.my_xy[1]),
+                        0.38,
+                        ctx.adv.clock_urgency,
+                    ),
                 commit_ticks: 4,
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -1030,7 +1115,14 @@ impl SimulationEngine {
                         + screen_cue_readiness,
                     spacing_value: 0.0,
                     coach_alignment: switch_cov_align,
-                    risk_cost: 0.08,
+                    risk_cost: 0.08
+                        + eval_action_energy_cost_pts(
+                            my_fatigue,
+                            my_burst,
+                            my_d_to_scr,
+                            0.45,
+                            ctx.adv.clock_urgency,
+                        ),
                     commit_ticks: 5,
                     abort_mask: abort_flags::POSSESSION_CHANGED
                         | abort_flags::BALL_OWNER_CHANGED
@@ -1871,6 +1963,9 @@ impl SimulationEngine {
         let mut best_idx = 0usize;
         let mut best_goal_idx = 0usize;
         let mut best_loss = f64::INFINITY;
+        let ob_player = &self.state.players[usize::from(ctx.roster)];
+        let ob_fatigue = player_fatigue(ob_player, &self.tunables);
+        let ob_burst = ob_player.burst_energy;
 
         for (idx, &(x_next, v_next)) in reachable.iter().enumerate() {
             let l_now = eval_static_loss(x_next);
@@ -1892,7 +1987,14 @@ impl SimulationEngine {
             }
             let dv = libm::hypot(v_next[0] - my_vel[0], v_next[1] - my_vel[1]);
             let dv_norm = dv / dv_scale;
-            let effort_pen = dv_norm * dv_norm * 0.028;
+            let step_dist = libm::hypot(x_next[0] - ctx.my_xy[0], x_next[1] - ctx.my_xy[1]);
+            let effort_pen = f64::from(eval_action_energy_cost_pts(
+                ob_fatigue,
+                ob_burst,
+                step_dist,
+                (dv_norm * dv_norm).clamp(0.0, 1.0),
+                ctx.adv.clock_urgency,
+            ));
             let j_loss = 0.35 * l_now + 0.65 * l_go + effort_pen;
             if j_loss + 1.0e-9 < best_loss {
                 best_loss = j_loss;

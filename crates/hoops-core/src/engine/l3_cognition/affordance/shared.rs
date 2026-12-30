@@ -267,7 +267,6 @@ pub(super) struct DefenseCtx {
     pub nav_bounds: PlayableBounds,
     pub my_off_slot: usize,
     pub my_off_xy: [f64; 2],
-    pub my_off_speed: f32,
     pub shooter_gravity: f32,
     pub handler_slot: usize,
     pub has_handler: bool,
@@ -1193,6 +1192,9 @@ fn eval_drive_corridor_epv_fast(
     let drive_dt = (drive_dist / h_spd).clamp(0.25, 1.30);
     let finish_xy = [rim_xy.0 - ux * 1.25, rim_xy.1 - uy * 1.25];
 
+    let handle_skill = (0.55 * f64::from(driver.attributes[AttrIdx::BallHandle])
+        + 0.45 * f64::from(driver.attributes[AttrIdx::TopSpeed]))
+        / 99.0;
     let mut blockers = 0.0_f64;
     let mut proj_def_xy = *def_xy;
     let coast_dt = drive_dt.min(0.22);
@@ -1205,22 +1207,35 @@ fn eval_drive_corridor_epv_fast(
         let ry = def_xy[d][1] - driver_xy[1];
         let proj = rx * ux + ry * uy;
         let perp = libm::fabs(rx * uy - ry * ux);
-        if proj > -0.35 && proj < drive_dist + 0.55 {
-            let eff_w = 1.05 + def_reach_bonus[d];
-            if perp < eff_w {
-                blockers += 1.0;
-            } else if perp < eff_w + 0.65 {
-                blockers += ((eff_w + 0.65 - perp) / 0.65) * 0.55;
-            }
-        }
+        let eff_w = 1.05 + def_reach_bonus[d];
+        // 第一步过人物理缓冲（Blow-by Kinematics，严格 C0 连续、带横向走廊门控）：
+        // 仅对真正处于突破走廊内的近身防守人（lat_gate > 0）生效，绝不误伤远处平齐的弱侧协防人；
+        // 且前后沿均采用光滑斜坡过渡，彻底消除 proj = -0.35 处的阶跃断层。
+        let lat_gate = ((eff_w + 0.65 - perp) / (eff_w + 0.65)).clamp(0.0, 1.0);
+        let v_adv = (h_spd - def_speeds[d] * 0.92).max(0.0);
+        let safe_cushion = (1.18 + v_adv * 0.20).clamp(1.10, 1.90);
+        let runway_scale = ((drive_dist - 2.0) / 5.0).clamp(0.25, 1.0);
+        let trail_ramp = ((proj + 0.55) / 0.55).clamp(0.0, 1.0);
+        let front_ramp = ((safe_cushion - proj) / safe_cushion.max(0.45)).clamp(0.0, 1.0);
+        let blowby_exposure = lat_gate * trail_ramp * front_ramp * runway_scale;
+        let containment_eff =
+            (1.0 - 0.56 * blowby_exposure * (0.50 + 0.50 * handle_skill)).clamp(0.32, 1.0);
+        let proj_env = ((proj + 0.35) / 0.50).clamp(0.0, 1.0)
+            * ((drive_dist + 0.55 - proj) / 0.50).clamp(0.0, 1.0);
+        let perp_env =
+            ((eff_w + 0.65 - perp) / (eff_w * 0.35 + 0.65)).clamp(0.0, 1.0);
+        blockers += proj_env * perp_env * containment_eff;
+        // 贴身过近被第一步过掉后需要翻髋回追，产生真实的翻髋启动延迟
+        let hip_flip_lag = 0.20 * blowby_exposure;
+        let eff_react_dt = (react_dt - hip_flip_lag).max(0.0);
         let coast_x = def_xy[d][0] + def_vel[d][0] * coast_dt;
         let coast_y = def_xy[d][1] + def_vel[d][1] * coast_dt;
         let fx = finish_xy[0] - coast_x;
         let fy = finish_xy[1] - coast_y;
         let df = libm::hypot(fx, fy);
-        if df > 0.25 && react_dt > 0.0 {
+        if df > 0.25 && eff_react_dt > 0.0 {
             let collapse_frac = if df < 4.8 { 0.85 } else { 0.35 };
-            let step = (def_speeds[d] * react_dt * collapse_frac).min((df - 0.65).max(0.0));
+            let step = (def_speeds[d] * eff_react_dt * collapse_frac).min((df - 0.65).max(0.0));
             proj_def_xy[d] = [coast_x + (fx / df) * step, coast_y + (fy / df) * step];
         } else {
             proj_def_xy[d] = [coast_x, coast_y];
@@ -1240,9 +1255,6 @@ fn eval_drive_corridor_epv_fast(
         false,
         0.0,
     );
-    let handle_skill = (0.55 * f64::from(driver.attributes[AttrIdx::BallHandle])
-        + 0.45 * f64::from(driver.attributes[AttrIdx::TopSpeed]))
-        / 99.0;
     let corridor_open = (1.0 - blockers * 0.34).clamp(0.10, 1.0);
     let p_tov = (0.045 + (1.0 - handle_skill) * 0.075 + blockers * 0.065).clamp(0.04, 0.48);
     let dist_fac = (1.0 - ((drive_dist - 2.2).max(0.0) / 9.0) * 0.32).clamp(0.48, 1.0);
@@ -1254,6 +1266,30 @@ fn eval_drive_corridor_epv_fast(
         .clamp(0.05, 0.96);
     // 突破受阻但未失误的 (1 - p_reach) 分支保持活球重置价值 reset_floor（不错误折算为 0 分）
     ((1.0 - p_tov) * (p_reach * finish_epv + (1.0 - p_reach) * reset_floor)).max(0.0)
+}
+
+/// 统一货币下的动作体能机会成本（单位：分 `pts`，0-alloc、确定性、严格 180° 主客对称）。
+///
+/// 物理根基：
+/// - `L1 kinematics` 中 `fatigue` 直接线性衰减极速（`-18%`）、横移（`-22%`）与投篮命中；
+/// - `fatigue = chronic(cumulative_stamina) + 0.40 * acute(cumulative_stamina - burst_energy)`；
+/// - 因此高强度动作（贴身逼抢、全速扑防、挤过掩护）的边际体能消耗会转化为本段出场后续回合的期望净胜分折损，
+///   且当球员已疲劳或爆发力偏低时边际代价呈凸性上升；在读秒/紧迫阶段（`clock_urgency -> 1`）因剩余回合少而自然衰减。
+#[inline]
+pub(super) fn eval_action_energy_cost_pts(
+    fatigue: f64,
+    burst_energy: f64,
+    move_dist_m: f64,
+    intensity: f64,
+    clock_urgency: f32,
+) -> f32 {
+    let fat = fatigue.clamp(0.0, 1.0);
+    let low_burst = ((65.0 - burst_energy.clamp(0.0, 100.0)) / 65.0).clamp(0.0, 1.0);
+    let marginal_mult = 1.0 + 1.45 * fat + 0.90 * low_burst;
+    let effort_units =
+        (move_dist_m.max(0.0) / 6.0).clamp(0.0, 1.25) * 0.45 + intensity.clamp(0.0, 1.0) * 0.55;
+    let urgency_discount = (1.0 - 0.65 * f64::from(clock_urgency.clamp(0.0, 1.0))).clamp(0.25, 1.0);
+    (0.048 * effort_units * marginal_mult * urgency_discount) as f32
 }
 
 /// 5v5 统一零和状态价值函数 $V_{\text{off}}(s)$（0-alloc、确定性、严格 180° 主客对称）：
