@@ -740,6 +740,8 @@ impl SimulationEngine {
         }
 
         // 3. 掩护环节（持球/无球掩护）：用 eval_screen_geometry 归因 Dropped / Switched 并定位对应防守人
+        let mut screen_eval_checked = false;
+        let mut any_screen_in_geometry = false;
         for prim in step.primitives.iter().flatten() {
             let screen_pair = match *prim {
                 CompiledCoopPrimitive::BallScreen {
@@ -786,6 +788,7 @@ impl SimulationEngine {
                     if best_def_slot != 0xFF {
                         if let Some((d_v, d_hw)) = self.slot_kinematics(usize::from(best_def_slot))
                         {
+                            screen_eval_checked = true;
                             let eval = eval_screen_geometry(
                                 h_xy,
                                 h_v,
@@ -796,14 +799,17 @@ impl SimulationEngine {
                                 rim_xy,
                                 false,
                             );
-                            if self.intent.observed_coverage[off_idx] == 2 {
-                                return (BlockReason::Switched, best_def_slot);
-                            }
-                            if self.intent.observed_coverage[off_idx] == 1 {
-                                return (BlockReason::Dropped, best_def_slot);
-                            }
-                            if eval.block_reason != BlockReason::None {
-                                return (eval.block_reason, best_def_slot);
+                            if eval.can_plant {
+                                any_screen_in_geometry = true;
+                                if eval.block_reason != BlockReason::None {
+                                    return (eval.block_reason, best_def_slot);
+                                }
+                                if self.intent.observed_coverage[off_idx] == 2 {
+                                    return (BlockReason::Switched, best_def_slot);
+                                }
+                                if self.intent.observed_coverage[off_idx] == 1 {
+                                    return (BlockReason::Dropped, best_def_slot);
+                                }
                             }
                         }
                     }
@@ -855,8 +861,9 @@ impl SimulationEngine {
             }
         }
 
-        // 5. 仅在掩护步骤中允许回退到公开挡拆防守观测；非掩护步骤严禁被陈旧粘性标签张冠李戴
-        if is_screen_step {
+        // 5. 仅在掩护步骤且掩护已实际进入几何落位（或未执行掩护几何校验）时允许回退到公开挡拆防守观测；
+        //    若掩护人根本未到达掩护几何（!any_screen_in_geometry），严禁用陈旧粘性标签误判为换防/沉退
+        if is_screen_step && (!screen_eval_checked || any_screen_in_geometry) {
             if self.intent.observed_coverage[off_idx] == 2 {
                 return (BlockReason::Switched, 0xFF);
             }
@@ -1747,5 +1754,189 @@ mod tests {
             branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
         };
         assert!(engine.step_physical_setup_eta_ds(0, &pass_step, &bindings) >= 2);
+    }
+
+    #[test]
+    fn diagnose_step_block_does_not_attribute_sticky_switch_when_screener_not_in_geometry() {
+        let spec = make_init_spec(94);
+        for (off_idx, sgn) in [(0usize, 1.0_f64), (1usize, -1.0_f64)] {
+            let def_idx = 1 - off_idx;
+            let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+            let bindings = [0u16, 1, 2, 3, 4];
+            let h_slot = off_idx * 5;
+            let s_slot = off_idx * 5 + 4;
+            let d_slot = def_idx * 5;
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+            // 残留陈旧换防观测标签，但掩护人远在 6m 外根本未进入掩护几何
+            engine.intent.observed_coverage[off_idx] = 2;
+            let b = &mut engine.player_harnesses[h_slot].belief;
+            b.actors[h_slot].active = true;
+            b.actors[h_slot].pos_xy = [sgn * 5.5, sgn * 1.0];
+            b.actors[s_slot].active = true;
+            b.actors[s_slot].pos_xy = [sgn * 9.5, -sgn * 4.5];
+            b.actors[d_slot].active = true;
+            b.actors[d_slot].pos_xy = [sgn * 6.6, sgn * 0.8];
+
+            let bs_step = CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::ScreenContact { timeout_ds: 20 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::BallScreen {
+                        handler_role: 0,
+                        screener_role: 4,
+                        side: ScreenDirection::TowardMiddle,
+                        roll_bias: 0.65,
+                        pop_bias: 0.35,
+                        angle_bias_rad: 0.0,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 0,
+                branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
+            };
+            let (reason, _) = engine.diagnose_step_block(off_idx, &bs_step, &bindings);
+            assert_eq!(
+                reason,
+                BlockReason::Stalled,
+                "off_idx={off_idx}: unplanted distant screener must diagnose Stalled, never sticky Switched"
+            );
+        }
+    }
+
+    #[test]
+    fn early_branch_defense_drop_requires_screen_engagement_not_bare_ready() {
+        let spec = make_init_spec(95);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let mut steps = [const { None }; MAX_ACTION_STEPS];
+        let mut branches = [None; crate::tactical_ir::MAX_STEP_BRANCHES];
+        branches[0] = Some(CompiledActionBranch {
+            when: BranchCondition::DefenseDrop,
+            next_step: 1,
+        });
+        steps[0] = Some(CompiledActionStep {
+            advance_on: CompiledStepAdvanceCond::ScreenContact { timeout_ds: 20 },
+            primitive_count: 1,
+            primitives: [
+                Some(CompiledCoopPrimitive::BallScreen {
+                    handler_role: 0,
+                    screener_role: 4,
+                    side: ScreenDirection::TowardMiddle,
+                    roll_bias: 0.65,
+                    pop_bias: 0.35,
+                    angle_bias_rad: 0.0,
+                }),
+                None,
+            ],
+            default_next: ACTION_STEP_TERMINAL,
+            branch_count: 1,
+            branches,
+        });
+        steps[1] = Some(CompiledActionStep {
+            advance_on: CompiledStepAdvanceCond::TimeoutDs { ds: 4 },
+            primitive_count: 1,
+            primitives: [
+                Some(CompiledCoopPrimitive::GhostSlip {
+                    actor_role: 4,
+                    beneficiary_role: 0,
+                    pop_bias: 0.7,
+                }),
+                None,
+            ],
+            default_next: ACTION_STEP_TERMINAL,
+            branch_count: 0,
+            branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
+        });
+        let action = CompiledActionTrigger {
+            action_id: 0,
+            name: PlayId::new("drop_branch_pnr").unwrap(),
+            min_shot_clock_ds: 40,
+            step_count: 2,
+            steps,
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 160,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let team0 = CompiledTeamGameplan {
+            team_id: 0,
+            role_defs: vec![],
+            situational_profiles: vec![profile],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![action],
+            read_rule_sets: vec![],
+            team_gameplans: vec![team0],
+            role_names: vec![],
+        });
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.active_play_id[0] = PlayId::new("drop_branch_pnr").unwrap();
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+
+        let tc = engine
+            .tactical_context(0, GameSituation::RegularHalfcourt)
+            .unwrap();
+        let h_pos = (0..5).find(|&p| tc.role_bindings[p] == 0).unwrap();
+        let s_pos = (0..5).find(|&p| tc.role_bindings[p] == 4).unwrap();
+        let h_r = engine.state.team_states[0].active_lineup_slots[h_pos];
+        let s_r = engine.state.team_states[0].active_lineup_slots[s_pos];
+        engine.state.ball.owner_slot = Some(h_pos as u8);
+        // 持球人尚在掩护墙后方、未越过掩护面且无接触
+        engine.state.players[usize::from(h_r)].x_m = 4.8;
+        engine.state.players[usize::from(h_r)].y_m = 0.5;
+        engine.state.players[usize::from(h_r)].vx_m_s = 0.0;
+        engine.state.players[usize::from(s_r)].x_m = 6.2;
+        engine.state.players[usize::from(s_r)].y_m = 0.5;
+        engine.intent.observed_coverage[0] = 1; // Observed Drop
+        engine.screen_observations[s_pos] = Some(crate::engine::l1_physics::screens::ScreenObservation {
+            screener: s_r,
+            beneficiary: h_r,
+            defender: engine.state.team_states[1].active_lineup_slots[0],
+            ready: true,
+            contact: false,
+            used: false,
+            on_ball: true,
+        });
+        engine.step_tactical_action(0);
+        assert_eq!(
+            engine.state.play_phase_idx[0], 0,
+            "DefenseDrop must NOT early-branch on bare ready before screen engagement"
+        );
+
+        // 持球人借掩护越过掩护面后，再推进即可识别沉退并切入分支
+        engine.state.players[usize::from(h_r)].x_m = 7.4;
+        engine.state.players[usize::from(h_r)].vx_m_s = 3.5;
+        engine.step_tactical_action(0);
+        assert_eq!(
+            engine.state.play_phase_idx[0], 1,
+            "DefenseDrop must branch once handler engages/clears the planted screen"
+        );
     }
 }

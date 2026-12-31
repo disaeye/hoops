@@ -14,10 +14,10 @@ primitives = [
 ]
 
 [[steps]]
-advance_on = { kind = "screen_contact", timeout_ds = 18 }
+advance_on = { kind = "advantage_created", timeout_ds = 18 }
 terminal = true
 primitives = [
-  { kind = "off_ball_screen", screener = "hub_big", beneficiary = "movement_shooter", style = "pin_down" },
+  { kind = "off_ball_screen", screener = "rim_runner", beneficiary = "movement_shooter", style = "pin_down" },
 ]
 
 [[steps]]

@@ -190,7 +190,7 @@ pub fn eval_screen_geometry(
 
     let def_rim_dist = libm::hypot(rim_xy.0 - def_xy[0], rim_xy.1 - def_xy[1]);
     let scr_rim_dist = to_rim_len;
-    let block_reason = if time_advantage_s > 0.0 {
+    let block_reason = if !can_plant || time_advantage_s > 0.0 {
         BlockReason::None
     } else if def_rim_dist + contact_span < scr_rim_dist {
         BlockReason::Dropped
@@ -406,5 +406,37 @@ mod tests {
             6.5,
             rim,
         ));
+    }
+
+    #[test]
+    fn eval_screen_geometry_returns_none_block_reason_when_screener_cannot_plant_and_is_symmetric() {
+        let rim_h = (12.75, 0.0);
+        let rim_a = (-12.75, 0.0);
+        // 掩护人远在 6m 外根本未落位，即使防守人贴身或沉退也不得误判为 Switched/Dropped
+        let eval_h = eval_screen_geometry(
+            [5.5, 1.0],
+            6.2,
+            Some([6.6, 0.8]),
+            5.8,
+            [9.5, -4.5],
+            0.62,
+            rim_h,
+            false,
+        );
+        let eval_a = eval_screen_geometry(
+            [-5.5, -1.0],
+            6.2,
+            Some([-6.6, -0.8]),
+            5.8,
+            [-9.5, 4.5],
+            0.62,
+            rim_a,
+            false,
+        );
+        assert!(!eval_h.can_plant);
+        assert_eq!(eval_h.block_reason, BlockReason::None);
+        assert_eq!(eval_a.can_plant, eval_h.can_plant);
+        assert_eq!(eval_a.block_reason, BlockReason::None);
+        assert!((eval_h.time_advantage_s - eval_a.time_advantage_s).abs() < 1e-9);
     }
 }

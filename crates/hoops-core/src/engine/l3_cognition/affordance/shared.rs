@@ -445,6 +445,10 @@ pub(super) const DEF_REACTION_LATENCY_S: f64 = 0.16;
 pub(super) const COMMITTED_SCREEN_APPROACH_ETA_S: f64 = 0.65;
 /// 持球人呼唤掩护时候选掩护人的最大可接受跑动 ETA（秒）。
 pub(super) const MAX_CALL_SCREEN_ETA_S: f64 = 2.5;
+/// 持球人与掩护人共享的防守人距离上限倍率（相对持球人一步覆盖半径 `STEP_REACH_HORIZON_S`）：
+/// 统一 `on_ball` 呼叫掩护与 `off_ball` 响应掩护的物理判据，避免“持球人叫了但掩护人因防守人略沉退拒绝上提”的失配。
+pub(super) const CALL_SCREEN_DEF_REACH_MULT: f64 = 1.05;
+pub(super) const TACTICAL_SCREEN_DEF_REACH_MULT: f64 = 1.50;
 /// 持球人呼唤掩护的等待宽限时间参数（秒）。
 pub(super) const CALL_SCREEN_IDLE_GRACE_S: f32 = 0.5;
 pub(super) const CALL_SCREEN_PLANT_BUFFER_S: f32 = 0.4;

@@ -646,7 +646,19 @@ impl SimulationEngine {
                     );
             }
         }
-        let mut best_ray: Option<([f64; 2], f32, bool, u8, u8)> = None;
+        let step_bs_desired_y_sign = if ctx.my_xy[1].abs() > my_half_w {
+            match self
+                .active_step_ball_screen(ctx.off_idx)
+                .map(|(_, _, side, _, _, _)| side)
+            {
+                Some(crate::tactical_ir::ScreenDirection::TowardMiddle) => -ctx.my_xy[1].signum(),
+                Some(crate::tactical_ir::ScreenDirection::TowardBaseline) => ctx.my_xy[1].signum(),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let mut best_ray: Option<([f64; 2], f32, f32, bool, u8, u8, f32)> = None;
 
         for &(rx, ry) in &ray_dirs[..ray_count] {
             let (mut cand_tx, mut cand_ty) = ctx.nav_bounds.clamp(
@@ -1005,13 +1017,38 @@ impl SimulationEngine {
             let dt_straight = actual_step / ray_drive_speed.max(1.0);
             let kin_time_pen = ((dt_kin - dt_straight).max(0.0) as f32) * 0.14;
             let ray_net_ev = ((1.0 - p_tov) * v_state - kin_time_pen - mate_lane_pen).max(0.0);
+            let ray_dir_align = if ray_uses_screen && step_bs_desired_y_sign != 0.0 {
+                (eff_uy * step_bs_desired_y_sign).clamp(0.0, 1.0) as f32
+            } else {
+                0.0_f32
+            };
+            // 仅用极轻战术方向偏置作为等价 EPV 射线的顺向决胜项，不污染纯物理 expected_value；
+            // 若防守冰封/超前封锁战术侧，纯 EPV 差值自然压过该偏置并涌现拒绝掩护（Reject）
+            let ray_select_score = ray_net_ev + ray_dir_align * 0.04;
 
-            if best_ray.is_none_or(|b| ray_net_ev > b.1) {
-                best_ray = Some(([cand_tx, cand_ty], ray_net_ev, ray_screen_active, ray_hung_defs, near_blockers));
+            if best_ray.is_none_or(|b| ray_select_score > b.2) {
+                best_ray = Some((
+                    [cand_tx, cand_ty],
+                    ray_net_ev,
+                    ray_select_score,
+                    ray_screen_active,
+                    ray_hung_defs,
+                    near_blockers,
+                    ray_dir_align,
+                ));
             }
         }
 
-        let Some((best_xy, drive_net_ev, screen_active_for_drive, hung_defs_for_drive, blockers_for_drive)) = best_ray else {
+        let Some((
+            best_xy,
+            drive_net_ev,
+            _best_select_score,
+            screen_active_for_drive,
+            hung_defs_for_drive,
+            blockers_for_drive,
+            dir_align_for_drive,
+        )) = best_ray
+        else {
             return;
         };
 
@@ -1022,7 +1059,7 @@ impl SimulationEngine {
         let blitz_trap_pen = if true_blitz_trap { 0.22_f32 } else { 0.0_f32 };
         let drive_commit = if screen_active_for_drive { 9 } else { 7 };
         let drive_screen_align = if screen_active_for_drive && ctx.nearby_screener_xy.is_some() {
-            0.14_f32
+            0.14_f32 + dir_align_for_drive * 0.06
         } else {
             0.0_f32
         };
@@ -1953,17 +1990,40 @@ impl SimulationEngine {
             &self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15],
         );
         let handler_drive_step_reach = handler_drive_v * super::shared::STEP_REACH_HORIZON_S;
+        let in_pnr_init_zone =
+            ctx.dist_rim <= self.geom.three_arc_radius_m + handler_drive_step_reach;
+        let max_call_def_d = if has_step_ball_screen && in_pnr_init_zone {
+            handler_drive_step_reach * super::shared::TACTICAL_SCREEN_DEF_REACH_MULT
+        } else {
+            // 非战术指定挡拆或 Logo 区域若无人一步内贴身压迫，不盲目原地叫挡拆，优先控球推进或直接攻击空间
+            handler_drive_step_reach
+        };
+        let def_too_far_for_call =
+            ctx.corridor.nearest_def_d >= max_call_def_d && !ctx.approaching_screener;
         if ctx.is_gathered
             || !above_break
             || (!concept_stalled_ok && !ctx.approaching_screener && !has_step_ball_screen)
             || !(min_bs_rim_dist..=max_bs_rim_dist).contains(&ctx.dist_rim)
-            || (ctx.corridor.nearest_def_d >= handler_drive_step_reach && !ctx.approaching_screener)
-            || (ctx.three_attr < 0.44 && !ctx.approaching_screener)
+            || def_too_far_for_call
+            || (ctx.three_attr < 0.44 && !ctx.approaching_screener && !has_step_ball_screen)
             || ctx.nearby_screener_xy.is_some()
             || (harness.intent.kind == IntentKind::Drive && harness.intent.elapsed_ticks < 6)
         {
             return;
         }
+        let tactical_screener_slot = self
+            .tactical_context(ctx.off_idx, self.active_offensive_situation(ctx.off_idx))
+            .zip(self.active_step_ball_screen(ctx.off_idx))
+            .and_then(|(tc, (h_role, scr_role, _, _, _, _))| {
+                if tc.role_bindings[ctx.slot % 5] == h_role {
+                    (0..5)
+                        .find(|&p| tc.role_bindings[p] == scr_role)
+                        .map(|p| ctx.off_idx * 5 + p)
+                } else {
+                    None
+                }
+            });
+        let mut designated_screener: Option<(u8, f32)> = None;
         let mut best_screener: Option<(u8, f32)> = None;
         for t_pos in 0..5 {
             let t_slot = ctx.off_idx * 5 + t_pos;
@@ -1979,12 +2039,14 @@ impl SimulationEngine {
             let s_pos = belief.actors[t_slot].pos_xy;
             let td = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
             let t_role = coach.slot_roles[t_pos];
-            // 严禁把底角牵制射手拖出底角去打无意义高位掩护
-            if matches!(
-                t_role,
-                crate::engine::l4_coach::coach_intent::OffensiveRole::CornerSpacer
-            ) || belief.actors[t_slot].signal_cue
-                == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8
+            let is_designated_tactical = tactical_screener_slot == Some(t_slot);
+            // 非战术指定掩护人时，严禁把底角牵制射手或正在执行无球掩护的队友拉来打持球掩护
+            if !is_designated_tactical
+                && (matches!(
+                    t_role,
+                    crate::engine::l4_coach::coach_intent::OffensiveRole::CornerSpacer
+                ) || belief.actors[t_slot].signal_cue
+                    == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8)
             {
                 continue;
             }
@@ -1996,20 +2058,25 @@ impl SimulationEngine {
             let time_feasible = f64::from(ctx.sc_ds) * 0.1
                 >= t_eta_s + super::shared::POST_SCREEN_ATTACK_WINDOW_S
                 && t_eta_s <= super::shared::MAX_CALL_SCREEN_ETA_S;
-            if time_feasible && t_scr_q >= super::shared::MIN_SCREENER_QUALITY {
-                let role_scr_bonus = match t_role {
-                    crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
-                    | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig
-                    | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub => 0.20_f32,
-                    _ => 0.0_f32,
-                };
-                let s_score = t_scr_q * 0.85 + role_scr_bonus - (t_eta_s as f32 * 0.25);
-                if best_screener.is_none_or(|b| s_score > b.1) {
-                    best_screener = Some((t_slot as u8, s_score));
-                }
+            if !time_feasible {
+                continue;
+            }
+            let role_scr_bonus = match t_role {
+                crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
+                | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig
+                | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub => 0.20_f32,
+                _ => 0.0_f32,
+            };
+            let s_score = t_scr_q * 0.85 + role_scr_bonus - (t_eta_s as f32 * 0.25);
+            if is_designated_tactical {
+                designated_screener = Some((t_slot as u8, s_score));
+            } else if t_scr_q >= super::shared::MIN_SCREENER_QUALITY
+                && best_screener.is_none_or(|b| s_score > b.1)
+            {
+                best_screener = Some((t_slot as u8, s_score));
             }
         }
-        if let Some((s_slot, s_score)) = best_screener {
+        if let Some((s_slot, s_score)) = designated_screener.or(best_screener) {
             let intent_wait_s = if harness.intent.kind == IntentKind::CallScreen {
                 f32::from(harness.intent.elapsed_ticks) * 0.1
             } else {
@@ -2051,9 +2118,18 @@ impl SimulationEngine {
                 if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
             );
             // 挡拆分离收益：防线落位无现成优势时呼唤掩护；若掩护人已上提接近，稳住持球点等待掩护落位
+            // 防守绕后（Under）对持球掩护价值的折损与持球人外线投射威胁成反比：射手可通过掩护后急停三分惩罚绕后
+            let under_factor = (1.0
+                - harness.memory.opp_pnr_under_ema
+                    * if has_step_ball_screen {
+                        1.0 - ctx.three_attr.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    })
+                .clamp(0.0, 1.0);
             let screen_value_scale = (1.0 - ctx.closeout_blowby).clamp(0.0, 1.0)
                 * (1.0 - 0.70 * ctx.adv.help_rotation_gap).clamp(0.0, 1.0)
-                * (1.0 - harness.memory.opp_pnr_under_ema).clamp(0.0, 1.0);
+                * under_factor;
             let raw_gain = ((s_score.clamp(0.0, 0.8) * 0.10
                 + ctx.no_adv_against_wall * 0.12
                 + if ctx.approaching_screener { 0.16 } else { 0.0 })

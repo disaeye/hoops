@@ -284,7 +284,7 @@ mod wave_a_tests {
             pl.vy_m_s = 0.0;
             pl.action_state = PlayerActionState::Idle;
         }
-        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.ball_state = crate::enums::BallState::Held;
         engine.state.ball.owner_slot = Some(0);
         engine.state.ball.position_m = [handler_xy.0, handler_xy.1, 1.1];
 
@@ -393,7 +393,7 @@ mod wave_a_tests {
             pl.vx_m_s = 0.0;
             pl.vy_m_s = 0.0;
         }
-        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.ball_state = crate::enums::BallState::Held;
         engine.state.ball.owner_slot = Some(0);
         engine.state.ball.position_m = [handler_xy.0, handler_xy.1, 1.1];
         engine.state.sim_tick = 15;
@@ -469,7 +469,7 @@ mod wave_a_tests {
 
         // Part B: Perimeter hold/drive at 7.5m -> StrongSideDeny (slot 6) and WeakSidePerimeter (slot 8)
         // must NOT collapse into HelpRim!
-        engine.state.ball.ball_state = BallState::Held;
+        engine.state.ball.ball_state = crate::enums::BallState::Held;
         engine.state.ball.owner_slot = Some(0);
         engine.state.ball.position_m = [off_coords[0].0, off_coords[0].1, 1.1];
         engine.state.players[usize::from(h[0])].action_state = PlayerActionState::Drive;
@@ -1603,4 +1603,339 @@ mod m9_m10_architecture_tests {
         );
     }
 
+    #[test]
+    fn tactical_ball_screen_unifies_screener_selection_and_blocks_non_designated_preemption() {
+        use crate::tactical_ir::{
+            CompiledActionStep, CompiledActionTrigger, CompiledCoopPrimitive,
+            CompiledSituationalProfile, CompiledSpacingAnchor, CompiledSpacingTopology,
+            CompiledStepAdvanceCond, CompiledTacticalCatalog, CompiledTeamGameplan, GameSituation,
+            ScreenDirection, SidePolicy, TempoProfile, ACTION_STEP_TERMINAL, MAX_ACTION_STEPS,
+            MAX_STEP_BRANCHES,
+        };
+        use hoops_spec::commands::PlayId;
+
+        for (off_idx, sgn) in [(0usize, 1.0_f64), (1usize, -1.0_f64)] {
+            let def_idx = 1 - off_idx;
+            let mut engine = make_live_engine(510 + off_idx as u64);
+            let mut steps = [const { None }; MAX_ACTION_STEPS];
+            steps[0] = Some(CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::ScreenContact { timeout_ds: 20 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::BallScreen {
+                        handler_role: 0,
+                        screener_role: 4,
+                        side: ScreenDirection::TowardMiddle,
+                        roll_bias: 0.65,
+                        pop_bias: 0.35,
+                        angle_bias_rad: 0.0,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 0,
+                branches: [None; MAX_STEP_BRANCHES],
+            });
+            let action = CompiledActionTrigger {
+                action_id: 0,
+                name: PlayId::new("high_pnr").unwrap(),
+                min_shot_clock_ds: 40,
+                step_count: 1,
+                steps,
+            };
+            let profile = CompiledSituationalProfile {
+                situation: GameSituation::RegularHalfcourt,
+                spacing_id: 0,
+                action_weights: vec![(0, 1.0)],
+                read_rule_set_id: 0,
+                matchup_hunt: None,
+                tempo_profile: TempoProfile {
+                    early_offense_threshold_ds: 160,
+                    crash_offensive_rebounders: 1,
+                },
+            };
+            let make_gp = |team_id: u16| CompiledTeamGameplan {
+                team_id,
+                role_defs: vec![],
+                situational_profiles: vec![profile.clone()],
+                defense_gameplan_id: 0,
+                defense_situational_overrides: vec![],
+                rotation_script: Default::default(),
+            };
+            let spacing = CompiledSpacingTopology {
+                topology_id: 0,
+                anchors: [CompiledSpacingAnchor {
+                    dist_rim_m: 7.2,
+                    angle_rad: 0.0,
+                    side_policy: SidePolicy::Center,
+                    float_radius_m: 0.7,
+                    role_id: 0,
+                }; 5],
+                drift_gain: 0.65,
+                lift_gain: 0.45,
+                fill_behind_gain: 0.55,
+            };
+            engine.tactical_catalog = Some(CompiledTacticalCatalog {
+                spacings: vec![spacing],
+                actions: vec![action],
+                read_rule_sets: vec![],
+                team_gameplans: vec![make_gp(0), make_gp(1)],
+                role_names: vec![],
+            });
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            engine.state.active_play_id[off_idx] = PlayId::new("high_pnr").unwrap();
+            engine.state.play_phase_idx[off_idx] = 0;
+
+            let tc = engine
+                .tactical_context(off_idx, GameSituation::RegularHalfcourt)
+                .unwrap();
+            let h_pos = (0..5).find(|&p| tc.role_bindings[p] == 0).unwrap();
+            let scr_pos = (0..5).find(|&p| tc.role_bindings[p] == 4).unwrap();
+            let other_pos = (0..5)
+                .find(|&p| p != h_pos && p != scr_pos)
+                .unwrap();
+            let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+            let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+            let rim_xy = engine.geom.rim_xy(sgn);
+            let h_xy = [rim_xy.0 - sgn * 8.0, sgn * 1.2];
+            // 故意将非指定队友摆得离持球人更近（2.2m），而战术指定掩护人摆在 4.2m 处
+            for p in 0..5 {
+                let r = usize::from(off_lineup[p]);
+                let (x, y) = if p == h_pos {
+                    (h_xy[0], h_xy[1])
+                } else if p == scr_pos {
+                    (h_xy[0] + sgn * 2.5, h_xy[1] - sgn * 3.2)
+                } else if p == other_pos {
+                    (h_xy[0] + sgn * 1.6, h_xy[1] + sgn * 1.4)
+                } else {
+                    (rim_xy.0 - sgn * 2.5, sgn * if p % 2 == 0 { 6.2 } else { -6.2 })
+                };
+                engine.state.players[r].x_m = x;
+                engine.state.players[r].y_m = y;
+                engine.state.players[r].vx_m_s = 0.0;
+                engine.state.players[r].vy_m_s = 0.0;
+                // 让两人都具备合格掩护人属性
+                let dr = usize::from(def_lineup[p]);
+                // 对位防守人处于沉退（Drop ~3.1m，超过单步覆盖半径但在战术允许倍率内）
+                let (dx, dy) = if p == h_pos {
+                    (h_xy[0] + sgn * 3.1, h_xy[1])
+                } else {
+                    (x + sgn * 1.0, y * 0.85)
+                };
+                engine.state.players[dr].x_m = dx;
+                engine.state.players[dr].y_m = dy;
+                engine.state.players[dr].vx_m_s = 0.0;
+                engine.state.players[dr].vy_m_s = 0.0;
+            }
+            let h_slot = off_idx * 5 + h_pos;
+            let scr_slot = off_idx * 5 + scr_pos;
+            let other_slot = off_idx * 5 + other_pos;
+            engine.state.ball.ball_state = crate::enums::BallState::Held;
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+            engine.state.ball.position_m = [h_xy[0], h_xy[1], 1.1];
+            engine.state.sim_tick = 40;
+            for s in 0..10 {
+                engine.player_harnesses[s].belief.last_update_tick = 0;
+            }
+            engine.update_all_player_beliefs();
+
+            // 1) 持球人在沉退防守下仍能发出 CallScreen，且必须精准点名战术指定的 scr_slot（而非更近的 other_slot）
+            let h_set = engine.extract_affordances(h_slot, off_idx, def_idx);
+            let call_aff = h_set
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::CallScreen);
+            assert!(
+                call_aff.is_some(),
+                "off_idx={off_idx}: tactical BallScreen handler must be able to CallScreen against Drop defense"
+            );
+            assert_eq!(
+                usize::from(call_aff.unwrap().target_slot),
+                scr_slot,
+                "off_idx={off_idx}: CallScreen must bind designated tactical screener slot {scr_slot}, not closer teammate {other_slot}"
+            );
+
+            // 2) 战术指定掩护人必须生成 SetScreen，不被更近的非指定队友抢占；非指定队友主动让位
+            let scr_set = engine.extract_affordances(scr_slot, off_idx, def_idx);
+            assert!(
+                scr_set
+                    .as_slice()
+                    .iter()
+                    .any(|a| a.kind == IntentKind::SetScreen && usize::from(a.target_slot) == h_slot),
+                "off_idx={off_idx}: designated tactical screener must emit SetScreen without preemption"
+            );
+            let other_set = engine.extract_affordances(other_slot, off_idx, def_idx);
+            assert!(
+                !other_set
+                    .as_slice()
+                    .iter()
+                    .any(|a| a.kind == IntentKind::SetScreen && usize::from(a.target_slot) == h_slot),
+                "off_idx={off_idx}: non-designated teammate must yield ball screen to designated tactical screener"
+            );
+        }
+    }
+
+    #[test]
+    fn handler_drive_rays_align_with_tactical_screen_direction_symmetrically() {
+        use crate::tactical_ir::{
+            CompiledActionStep, CompiledActionTrigger, CompiledCoopPrimitive,
+            CompiledSituationalProfile, CompiledSpacingAnchor, CompiledSpacingTopology,
+            CompiledStepAdvanceCond, CompiledTacticalCatalog, CompiledTeamGameplan, GameSituation,
+            ScreenDirection, SidePolicy, TempoProfile, ACTION_STEP_TERMINAL, MAX_ACTION_STEPS,
+            MAX_STEP_BRANCHES,
+        };
+        use hoops_spec::commands::PlayId;
+
+        let run_case = |off_idx: usize, sgn: f64, side: ScreenDirection| -> f64 {
+            let def_idx = 1 - off_idx;
+            let mut engine = make_live_engine(520);
+            let mut steps = [const { None }; MAX_ACTION_STEPS];
+            steps[0] = Some(CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::ScreenContact { timeout_ds: 20 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::BallScreen {
+                        handler_role: 0,
+                        screener_role: 4,
+                        side,
+                        roll_bias: 0.65,
+                        pop_bias: 0.35,
+                        angle_bias_rad: 0.0,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 0,
+                branches: [None; MAX_STEP_BRANCHES],
+            });
+            let action = CompiledActionTrigger {
+                action_id: 0,
+                name: PlayId::new("high_pnr").unwrap(),
+                min_shot_clock_ds: 40,
+                step_count: 1,
+                steps,
+            };
+            let profile = CompiledSituationalProfile {
+                situation: GameSituation::RegularHalfcourt,
+                spacing_id: 0,
+                action_weights: vec![(0, 1.0)],
+                read_rule_set_id: 0,
+                matchup_hunt: None,
+                tempo_profile: TempoProfile {
+                    early_offense_threshold_ds: 160,
+                    crash_offensive_rebounders: 1,
+                },
+            };
+            let make_gp = |team_id: u16| CompiledTeamGameplan {
+                team_id,
+                role_defs: vec![],
+                situational_profiles: vec![profile.clone()],
+                defense_gameplan_id: 0,
+                defense_situational_overrides: vec![],
+                rotation_script: Default::default(),
+            };
+            let spacing = CompiledSpacingTopology {
+                topology_id: 0,
+                anchors: [CompiledSpacingAnchor {
+                    dist_rim_m: 7.2,
+                    angle_rad: 0.0,
+                    side_policy: SidePolicy::Center,
+                    float_radius_m: 0.7,
+                    role_id: 0,
+                }; 5],
+                drift_gain: 0.65,
+                lift_gain: 0.45,
+                fill_behind_gain: 0.55,
+            };
+            engine.tactical_catalog = Some(CompiledTacticalCatalog {
+                spacings: vec![spacing],
+                actions: vec![action],
+                read_rule_sets: vec![],
+                team_gameplans: vec![make_gp(0), make_gp(1)],
+                role_names: vec![],
+            });
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            engine.state.active_play_id[off_idx] = PlayId::new("high_pnr").unwrap();
+            engine.state.play_phase_idx[off_idx] = 0;
+
+            let tc = engine
+                .tactical_context(off_idx, GameSituation::RegularHalfcourt)
+                .unwrap();
+            let h_pos = (0..5).find(|&p| tc.role_bindings[p] == 0).unwrap();
+            let scr_pos = (0..5).find(|&p| tc.role_bindings[p] == 4).unwrap();
+            let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+            let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+            let rim_xy = engine.geom.rim_xy(sgn);
+            // 翼位持球人与已立定掩护墙（左右对称）
+            let h_xy = [rim_xy.0 - sgn * 7.6, sgn * 3.0];
+            let s_xy = [h_xy[0] + sgn * 1.1, h_xy[1]];
+            for p in 0..5 {
+                let r = usize::from(off_lineup[p]);
+                let (x, y) = if p == h_pos {
+                    (h_xy[0], h_xy[1])
+                } else if p == scr_pos {
+                    (s_xy[0], s_xy[1])
+                } else {
+                    (rim_xy.0 - sgn * 2.0, -sgn * (4.0 + p as f64 * 0.6))
+                };
+                engine.state.players[r].x_m = x;
+                engine.state.players[r].y_m = y;
+                engine.state.players[r].vx_m_s = 0.0;
+                engine.state.players[r].vy_m_s = 0.0;
+                if p == scr_pos {
+                    engine.state.players[r].action_state = PlayerActionState::SetScreen;
+                }
+                let dr = usize::from(def_lineup[p]);
+                let (dx, dy) = if p == h_pos {
+                    (h_xy[0] + sgn * 2.1, h_xy[1])
+                } else {
+                    (x + sgn * 0.6, y)
+                };
+                engine.state.players[dr].x_m = dx;
+                engine.state.players[dr].y_m = dy;
+                engine.state.players[dr].vx_m_s = 0.0;
+                engine.state.players[dr].vy_m_s = 0.0;
+            }
+            let h_slot = off_idx * 5 + h_pos;
+            engine.state.ball.ball_state = crate::enums::BallState::Held;
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+            engine.state.ball.position_m = [h_xy[0], h_xy[1], 1.1];
+            engine.state.sim_tick = 40;
+            for s in 0..10 {
+                engine.player_harnesses[s].belief.last_update_tick = 0;
+            }
+            engine.update_all_player_beliefs();
+            let h_set = engine.extract_affordances(h_slot, off_idx, def_idx);
+            let drive = h_set
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::Drive)
+                .expect("expected Drive affordance off planted screen");
+            // 返回沿中路方向的横向分量（>0 表示向中路 y=0 切入，<0 表示向边线/底线切入）
+            (drive.target_xy[1] - h_xy[1]) * (-h_xy[1].signum())
+        };
+
+        let mid_h = run_case(0, 1.0, ScreenDirection::TowardMiddle);
+        let mid_a = run_case(1, -1.0, ScreenDirection::TowardMiddle);
+        let base_h = run_case(0, 1.0, ScreenDirection::TowardBaseline);
+        let base_a = run_case(1, -1.0, ScreenDirection::TowardBaseline);
+        assert!(
+            mid_h > 0.0 && mid_a > 0.0,
+            "TowardMiddle screen must steer rub drive toward middle symmetrically: mid_h={mid_h:.3}, mid_a={mid_a:.3}"
+        );
+        assert!(
+            mid_h > base_h && mid_a > base_a,
+            "TowardMiddle must steer more inward than TowardBaseline symmetrically: mid=({mid_h:.3},{mid_a:.3}) vs base=({base_h:.3},{base_a:.3})"
+        );
+    }
 }

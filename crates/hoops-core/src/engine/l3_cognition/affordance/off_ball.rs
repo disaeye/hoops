@@ -1256,13 +1256,19 @@ impl SimulationEngine {
             let step_bs_info = self.active_step_ball_screen(off_idx);
             let tactical_ctx_bs =
                 self.tactical_context(off_idx, self.active_offensive_situation(off_idx));
-            let is_tactical_bs_screener = observer_in_frontcourt
-                && tactical_ctx_bs.zip(step_bs_info).is_some_and(
-                    |(tc, (h_role, scr_role, _, _, _, _))| {
-                        tc.role_bindings[slot % 5] == scr_role
-                            && tc.role_bindings[handler_slot % 5] == h_role
-                    },
-                );
+            let designated_tactical_screener_slot = tactical_ctx_bs.zip(step_bs_info).and_then(
+                |(tc, (h_role, scr_role, _, _, _, _))| {
+                    if tc.role_bindings[handler_slot % 5] == h_role {
+                        (0..5)
+                            .find(|&p| tc.role_bindings[p] == scr_role)
+                            .map(|p| off_idx * 5 + p)
+                    } else {
+                        None
+                    }
+                },
+            );
+            let is_tactical_bs_screener =
+                observer_in_frontcourt && designated_tactical_screener_slot == Some(slot);
             // 运动学可达距离上限：由掩护人真实跑速与剩余进攻时间窗口推导，替代硬编码米数阈值
             let rem_attack_budget_s =
                 (f64::from(sc_ds) * 0.1) - (super::shared::POST_SCREEN_ATTACK_WINDOW_S + super::shared::SCREEN_HOLD_FINISH_WINDOW_S);
@@ -1290,6 +1296,22 @@ impl SimulationEngine {
                     return true;
                 }
                 let td_h = libm::hypot(ts.pos_xy[0] - handler_xy[0], ts.pos_xy[1] - handler_xy[1]);
+                // 当本人是当前战术步指定的持球掩护人时，仅在持球人明确另叫他人时让位，不被非指定队友顺路抢占
+                if is_tactical_bs_screener {
+                    return handler_calling_screen
+                        && handler_belief.signal_target_slot == s as u8
+                        && td_h < max_screen_dist;
+                }
+                // 若存在当前战术步指定、已落位前场且物理可达的掩护队友，非指定队友主动让位，保持与 L4 角色绑定一致
+                if !called_me_for_screen
+                    && designated_tactical_screener_slot == Some(s)
+                    && ts.pos_xy[0] * attack_dir > 0.0
+                    && ts.signal_cue
+                        != crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8
+                    && td_h < max_screen_dist
+                {
+                    return true;
+                }
                 let approach_v = if td_h > 1e-4 {
                     ((handler_xy[0] - ts.pos_xy[0]) * ts.vel_xy[0]
                         + (handler_xy[1] - ts.pos_xy[1]) * ts.vel_xy[1])
@@ -1334,10 +1356,12 @@ impl SimulationEngine {
             });
             let already_bs_this_handler = harness.intent.kind == IntentKind::SetScreen
                 && harness.intent.target_slot == handler_slot as u8;
-            let max_h_def_d = if already_bs_this_handler || is_tactical_bs_screener {
+            let max_h_def_d = if is_tactical_bs_screener {
+                handler_step_reach * super::shared::TACTICAL_SCREEN_DEF_REACH_MULT
+            } else if already_bs_this_handler {
                 handler_step_reach * 1.20
             } else if handler_calling_screen && observer_in_frontcourt {
-                handler_step_reach * 1.05
+                handler_step_reach * super::shared::CALL_SCREEN_DEF_REACH_MULT
             } else {
                 handler_step_reach * 0.72
             };

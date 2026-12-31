@@ -1511,10 +1511,19 @@ impl SimulationEngine {
                     crate::tactical_ir::BranchCondition::DefenseZone => {
                         elapsed >= 2 && self.observe_zone_shell_from_belief(off_idx)
                     }
-                    crate::tactical_ir::BranchCondition::DefenseSwitch
-                    | crate::tactical_ir::BranchCondition::DefenseDrop => {
+                    crate::tactical_ir::BranchCondition::DefenseSwitch => {
+                        // 换防/提前换防常在掩护立定瞬间即完成对位交接而无刚体碰撞，立定或交锋即可平滑切换错位分支
                         is_screen_step
-                            && (matched_screen_ready || matched_screen_contact)
+                            && (matched_screen_ready || matched_screen_contact || matched_screen_used)
+                            && self.branch_condition_matches(off_idx, branch.when, false, true)
+                    }
+                    crate::tactical_ir::BranchCondition::DefenseDrop => {
+                        // 沉退防守需持球人真正借掩护交锋/越过掩护面后再读沉退分支，避免仅立定尚未借掩护即提前跳步
+                        let screen_engaged = matched_screen_contact
+                            || matched_screen_used
+                            || (matched_screen_ready && matched_cleared_plane);
+                        is_screen_step
+                            && screen_engaged
                             && self.branch_condition_matches(off_idx, branch.when, false, true)
                     }
                     crate::tactical_ir::BranchCondition::DeniedOrStall => false,
