@@ -4,6 +4,26 @@ use crate::engine::{OffBallScreen, SimulationEngine};
 use crate::enums::{BallState, GamePhase, PlayerActionState, ROSTER_IDX_NONE};
 
 /// Maximum horizontal speed (m/s) for a legally planted stationary screen (L1/L2/L3 SSOT).
+/// 地面接触高度容差（米），用于判定双脚着地立定掩护。
+const GROUND_CLEARANCE_TOLERANCE_M: f64 = 0.02;
+/// 借掩护生效判定：受益人单拍最小推进位移（米）与过掩护对齐系数。
+const MIN_CUTTER_ADVANCE_M: f64 = 0.12;
+const SCREEN_PASS_ALIGNMENT_COS: f64 = 0.70;
+/// 上升沿掩护碰撞触发恢复惩罚的最小法向逼近速度（m/s）与掩护角度质量下界。
+const SCREEN_IMPACT_MIN_APPROACH_MPS: f64 = 0.15;
+const SCREEN_IMPACT_MIN_ANGLE_QUALITY: f64 = 0.45;
+
+#[inline]
+fn screen_contact_recovery_ticks(approach_speed: f64, angle_quality: f64) -> Option<u8> {
+    if approach_speed > SCREEN_IMPACT_MIN_APPROACH_MPS
+        && angle_quality >= SCREEN_IMPACT_MIN_ANGLE_QUALITY
+    {
+        Some((2.0 + (2.0 * angle_quality).round()).clamp(2.0, 4.0) as u8)
+    } else {
+        None
+    }
+}
+
 pub(in crate::engine) const SCREEN_PLANTED_MAX_SPEED_M_S: f64 = crate::world_physics::SCREEN_PLANTED_MAX_SPEED_M_S;
 
 /// Returns true iff horizontal velocity `(vx_m_s, vy_m_s)` satisfies the legal planted-screen
@@ -30,7 +50,7 @@ impl SimulationEngine {
             return false;
         }
         let p = &self.state.players[usize::from(roster)];
-        p.z_m <= 0.02
+        p.z_m <= GROUND_CLEARANCE_TOLERANCE_M
             && p.vz_m_s <= 0.0
             && p.shot_windup_ticks == 0
             && !matches!(
@@ -146,7 +166,7 @@ impl SimulationEngine {
             // 不可用碰撞后受牛顿第三定律反冲的 setter.vx_m_s/vy_m_s 覆盖，否则真实撞墙掩护会在接触当拍自我证伪。
             let ready = !self.moving_screen_attempt[usize::from(sa)]
                 && setter.action_state == PlayerActionState::SetScreen
-                && setter.z_m <= 0.02
+                && setter.z_m <= GROUND_CLEARANCE_TOLERANCE_M
                 && setter.vz_m_s <= 0.0;
             let sd = (def * 5 + d) as u8;
             let close = pairs
@@ -157,14 +177,27 @@ impl SimulationEngine {
             let (before_x, before_y) = pre_positions[b];
             let (dx, dy) = (cutter.x_m - before_x, cutter.y_m - before_y);
             let (sx, sy) = (setter.x_m - before_x, setter.y_m - before_y);
+            let setter_scr_hw = self.teams[off].players[usize::from(sr) % 15]
+                .physical
+                .screen_half_width_m();
+            let cutter_sh_hw = self.teams[off].players[usize::from(br) % 15]
+                .physical
+                .shoulder_half_width_m();
+            let def_sh_hw = self.teams[def].players[usize::from(defense[d]) % 15]
+                .physical
+                .shoulder_half_width_m();
+            let max_screen_use_dist = (setter_scr_hw + cutter_sh_hw) * 4.0;
+            let min_screen_sep_dist = setter_scr_hw + cutter_sh_hw + def_sh_hw;
             let advanced = dx * sx + dy * sy > 0.0
-                && libm::hypot(dx, dy) >= 0.12
+                && libm::hypot(dx, dy) >= MIN_CUTTER_ADVANCE_M
                 && (setter.x_m - cutter.x_m) * dx + (setter.y_m - cutter.y_m) * dy
-                    < 0.70 * libm::hypot(dx, dy)
-                && libm::hypot(cutter.x_m - setter.x_m, cutter.y_m - setter.y_m) < 2.8;
+                    < SCREEN_PASS_ALIGNMENT_COS * libm::hypot(dx, dy)
+                && libm::hypot(cutter.x_m - setter.x_m, cutter.y_m - setter.y_m)
+                    < max_screen_use_dist;
             let used = contact
                 && advanced
-                && libm::hypot(cutter.x_m - defender.x_m, cutter.y_m - defender.y_m) >= 1.05;
+                && libm::hypot(cutter.x_m - defender.x_m, cutter.y_m - defender.y_m)
+                    >= min_screen_sep_dist;
             // Debug flags are already authorized, but the current wire bits are
             // not reclaimed. Per-pair evidence is exposed by in-process inspection.
             self.screen_observations[s] = Some(ScreenObservation {
@@ -199,16 +232,19 @@ impl SimulationEngine {
                     // Pure L1 geometry & kinematics: only penalize on rising-edge contact when
                     // the defender is not already cleanly on the rim-side bypass zone and has
                     // positive normal approach velocity into the screen body.
-                    let attack_dir = if rim_xy.0 >= 0.0 { 1.0 } else { -1.0 };
-                    let def_rim_side_bypass = (defender.x_m - setter.x_m) * attack_dir >= 0.35;
+                    let def_rim_side_bypass =
+                        (defender.x_m - setter.x_m) * attack_dir >= setter_scr_hw;
                     let to_scr_x = setter.x_m - defender.x_m;
                     let to_scr_y = setter.y_m - defender.y_m;
                     let to_scr_d = libm::hypot(to_scr_x, to_scr_y).max(1.0e-4);
                     let approach_speed =
                         (defender.vx_m_s * to_scr_x + defender.vy_m_s * to_scr_y) / to_scr_d;
-                    if !def_rim_side_bypass && approach_speed > 0.15 && geom.angle_quality >= 0.45 {
-                        let rec = (2.0 + (2.0 * geom.angle_quality).round()).clamp(2.0, 4.0) as u8;
-                        ball_contact_recovery = Some((defense[d], rec));
+                    if !def_rim_side_bypass {
+                        if let Some(rec) =
+                            screen_contact_recovery_ticks(approach_speed, geom.angle_quality)
+                        {
+                            ball_contact_recovery = Some((defense[d], rec));
+                        }
                     }
                 }
             } else if contact && (prev_offball_contact_mask & (1 << s)) == 0 {
@@ -231,11 +267,14 @@ impl SimulationEngine {
                 let to_scr_d = libm::hypot(to_scr_x, to_scr_y).max(1.0e-4);
                 let approach_speed =
                     (defender.vx_m_s * to_scr_x + defender.vy_m_s * to_scr_y) / to_scr_d;
-                if approach_speed > 0.15 && geom.angle_quality >= 0.45 && offball_rec_len < 5 {
-                    let rec = (2.0 + (2.0 * geom.angle_quality).round()).clamp(2.0, 4.0) as u8;
-                    offball_contact_recoveries[offball_rec_len] = (defense[d], rec);
-                    offball_rec_len += 1;
-                    offball_contact_rising = true;
+                if offball_rec_len < 5 {
+                    if let Some(rec) =
+                        screen_contact_recovery_ticks(approach_speed, geom.angle_quality)
+                    {
+                        offball_contact_recoveries[offball_rec_len] = (defense[d], rec);
+                        offball_rec_len += 1;
+                        offball_contact_rising = true;
+                    }
                 }
             }
         }

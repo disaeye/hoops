@@ -250,6 +250,7 @@ pub(super) struct OnBallCtx {
     pub closeout_blowby: f32,
     pub is_gathered: bool,
     pub nearby_screener_xy: Option<[f64; 2]>,
+    pub nearby_screener_slot: Option<usize>,
     pub approaching_screener: bool,
     pub approaching_dho_xy: Option<[f64; 2]>,
 }
@@ -413,6 +414,8 @@ pub(super) fn in_drive_corridor(
     h_uy: f64,
     h_to_rim_len: f64,
     pt: [f64; 2],
+    body_half_w: f64,
+    corridor_half_w: f64,
 ) -> bool {
     if !handler_is_driving {
         return false;
@@ -421,8 +424,36 @@ pub(super) fn in_drive_corridor(
     let vy = pt[1] - handler_xy[1];
     let proj = vx * h_ux + vy * h_uy;
     let perp = libm::fabs(vx * h_uy - vy * h_ux);
-    proj > -0.4 && proj < h_to_rim_len + 0.6 && perp < 2.35
+    proj > -body_half_w && proj < h_to_rim_len + 2.0 * body_half_w && perp < corridor_half_w
 }
+
+/// 统一掩护人连续能力准入下界（消除各模块身高/力量硬门槛分裂）。
+pub(super) const MIN_SCREENER_QUALITY: f32 = 0.44;
+/// 持球/无球一步覆盖时间窗（秒）：所有单步可达半径均由真实速度 × 本常量推导。
+pub(super) const STEP_REACH_HORIZON_S: f64 = 0.45;
+/// 运动学 ETA 除零保护最小移动速度（m/s）。
+pub(super) const MIN_KINEMATIC_SPEED_MPS: f64 = 1.0;
+/// 同行运动学 ETA 去重滞回容差（10Hz 单拍 0.10s）。
+pub(super) const SCREEN_ETA_HYSTERESIS_S: f64 = 0.10;
+/// 掩护落位后借掩护攻击最小时间窗（秒）。
+pub(super) const POST_SCREEN_ATTACK_WINDOW_S: f64 = 1.8;
+/// 已立定架墙后完成借掩护的最小剩余进攻时间窗（秒）。
+pub(super) const SCREEN_HOLD_FINISH_WINDOW_S: f64 = 1.2;
+/// 防守人横向截断反应延迟（秒）。
+pub(super) const DEF_REACTION_LATENCY_S: f64 = 0.16;
+/// 掩护人已承诺近距奔赴掩护点的 ETA 阈值（秒）。
+pub(super) const COMMITTED_SCREEN_APPROACH_ETA_S: f64 = 0.65;
+/// 持球人呼唤掩护时候选掩护人的最大可接受跑动 ETA（秒）。
+pub(super) const MAX_CALL_SCREEN_ETA_S: f64 = 2.5;
+/// 持球人呼唤掩护的等待宽限时间参数（秒）。
+pub(super) const CALL_SCREEN_IDLE_GRACE_S: f32 = 0.5;
+pub(super) const CALL_SCREEN_PLANT_BUFFER_S: f32 = 0.4;
+pub(super) const CALL_SCREEN_MAX_GRACE_S: f32 = 2.6;
+/// 无球掩护贴髋几何相对刚体接触包络的比例系数。
+pub(super) const OBS_HIP_MAJOR_RATIO: f64 = 0.62;
+pub(super) const OBS_HIP_MINOR_RATIO: f64 = 0.28;
+pub(super) const OBS_HIP_DEPTH_RATIO: f64 = 0.18;
+pub(super) const OBS_HIP_DIAG_RATIO: f64 = 0.45;
 
 /// 纯身体与能力属性评估掩护资格质量（零位置编号特判）。
 #[inline]

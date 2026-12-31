@@ -874,8 +874,8 @@ impl SimulationEngine {
         handler_is_driving: bool,
         paint_crowd: usize,
         three_attr: f32,
-        str_attr: f32,
-        height_cm: f32,
+        _str_attr: f32,
+        _height_cm: f32,
         sc_ds: u16,
         base_v: f32,
         clock_urgency: f32,
@@ -956,14 +956,14 @@ impl SimulationEngine {
                     .physical
                     .shoulder_half_width_m()
             } else {
-                0.28
+                super::super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M
             }
         } else {
-            0.28
+            super::super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M
         };
         let screen_contact_span =
             super::super::chain_physics::rigid_clearance_m(my_scr_half_w, handler_half_w);
-        let handler_step_reach = handler_v_max * 0.45;
+        let handler_step_reach = handler_v_max * super::shared::STEP_REACH_HORIZON_S;
         let handler_vel_xy = if has_handler {
             belief.actors[handler_slot].vel_xy
         } else {
@@ -1238,7 +1238,7 @@ impl SimulationEngine {
                     | abort_flags::PASS_IN_FLIGHT
                     | abort_flags::SHOT_RELEASED,
             });
-        } else if has_handler && (!handler_is_driving || h_dist_rim > 6.5 || is_holding_screen || (was_screening && !is_offball_screen && dist_to_handler < handler_step_reach * 1.25)) {
+        } else if has_handler && (!handler_is_driving || h_dist_rim >= self.geom.three_arc_radius_m - screen_contact_span || is_holding_screen || (was_screening && !is_offball_screen && dist_to_handler < handler_step_reach * 1.25)) {
             let handler_belief = &belief.actors[handler_slot];
             let handler_calling_screen = handler_belief.signal_cue == PublicCue::CallScreen as u8;
             let called_me_for_screen =
@@ -1246,12 +1246,13 @@ impl SimulationEngine {
             let observer_in_frontcourt = my_xy[0] * attack_dir > 0.0;
 
             let my_scr_q = screener_quality(snap);
-            let is_good_screener = my_scr_q >= 0.44 || height_cm >= 201.0 || str_attr >= 0.72;
+            let is_good_screener = my_scr_q >= super::shared::MIN_SCREENER_QUALITY;
             let my_eta = dist_to_handler
                 / crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
                     &self.tunables,
                     snap,
-                );
+                )
+                .max(super::shared::MIN_KINEMATIC_SPEED_MPS);
             let step_bs_info = self.active_step_ball_screen(off_idx);
             let tactical_ctx_bs =
                 self.tactical_context(off_idx, self.active_offensive_situation(off_idx));
@@ -1263,12 +1264,14 @@ impl SimulationEngine {
                     },
                 );
             // 运动学可达距离上限：由掩护人真实跑速与剩余进攻时间窗口推导，替代硬编码米数阈值
+            let rem_attack_budget_s =
+                (f64::from(sc_ds) * 0.1) - (super::shared::POST_SCREEN_ATTACK_WINDOW_S + super::shared::SCREEN_HOLD_FINISH_WINDOW_S);
             let scr_travel_budget_s = if is_tactical_bs_screener {
-                ((f64::from(sc_ds) * 0.1) - 3.0).clamp(0.0, 2.6)
+                rem_attack_budget_s.clamp(0.0, 2.6)
             } else if handler_calling_screen && observer_in_frontcourt {
-                ((f64::from(sc_ds) * 0.1) - 3.0).clamp(0.0, 2.2)
+                rem_attack_budget_s.clamp(0.0, 2.2)
             } else {
-                ((f64::from(sc_ds) * 0.1) - 3.0).clamp(0.0, 1.5)
+                rem_attack_budget_s.clamp(0.0, 1.5)
             };
             let max_screen_dist = run_speed * scr_travel_budget_s;
             let another_screener = (0..5).any(|p| {
@@ -1287,14 +1290,18 @@ impl SimulationEngine {
                     return true;
                 }
                 let td_h = libm::hypot(ts.pos_xy[0] - handler_xy[0], ts.pos_xy[1] - handler_xy[1]);
-                let approach_v = if td_h > 0.25 {
+                let approach_v = if td_h > 1e-4 {
                     ((handler_xy[0] - ts.pos_xy[0]) * ts.vel_xy[0]
                         + (handler_xy[1] - ts.pos_xy[1]) * ts.vel_xy[1])
                         / td_h
                 } else {
                     0.0
                 };
-                if td_h < 2.6 && approach_v > 1.2 && td_h + 0.4 < dist_to_handler {
+                if td_h < handler_step_reach
+                    && approach_v > crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S
+                    && (td_h / approach_v) < my_eta
+                    && td_h < dist_to_handler
+                {
                     return true;
                 }
                 if called_me_for_screen {
@@ -1312,19 +1319,16 @@ impl SimulationEngine {
                 }
                 let t_snap = &self.teams[off_idx].players[usize::from(tr) % 15];
                 let t_scr_q = screener_quality(t_snap);
-                let t_is_good = t_scr_q >= 0.44
-                    || (t_snap.physical.height_cm as f32) >= 201.0
-                    || f32::from(t_snap.attributes[AttrIdx::Strength]) / 99.0 >= 0.72;
-                if !t_is_good {
+                if t_scr_q < super::shared::MIN_SCREENER_QUALITY {
                     return false;
                 }
                 let t_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
                     &self.tunables,
                     t_snap,
                 );
-                let t_eta = td_h / t_spd.max(1.0);
-                t_eta + 0.08 < my_eta
-                    || (libm::fabs(t_eta - my_eta) <= 0.08
+                let t_eta = td_h / t_spd.max(super::shared::MIN_KINEMATIC_SPEED_MPS);
+                t_eta + super::shared::SCREEN_ETA_HYSTERESIS_S < my_eta
+                    || (libm::fabs(t_eta - my_eta) <= super::shared::SCREEN_ETA_HYSTERESIS_S
                         && (t_scr_q > my_scr_q + 0.04
                             || (libm::fabs(f64::from(t_scr_q - my_scr_q)) <= 0.04 && s < slot)))
             });
@@ -1349,8 +1353,7 @@ impl SimulationEngine {
             } else {
                 0.50
             };
-            let break_dx_from_rim =
-                (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
+            let break_dx_from_rim = self.geom.corner_break_dx() - self.geom.rim_offset_m;
             let h_above_break = (rim_xy.0 - handler_xy[0]) * attack_dir >= break_dx_from_rim;
             let handler_screen_worthy =
                 h_three_attr >= 0.48 || (handler_calling_screen && observer_in_frontcourt);
@@ -1364,13 +1367,13 @@ impl SimulationEngine {
             };
             // 纯运动学可行性：剩余进攻时间必须覆盖掩护人跑动到达时间与借掩护发起窗口；
             // 空间下界直接取球场几何油漆区前沿（NBA/FIBA 自适应），上界为半场中线
-            let min_bs_rim_dist = (self.geom.paint_length_m - self.geom.rim_offset_m).max(3.5);
+            let min_bs_rim_dist = self.geom.paint_length_m - self.geom.rim_offset_m;
             let max_bs_rim_dist = self.geom.half_length_m - self.geom.rim_offset_m;
             let screen_time_feasible = f64::from(sc_ds) * 0.1
                 >= if is_holding_screen {
-                    1.2
+                    super::shared::SCREEN_HOLD_FINISH_WINDOW_S
                 } else {
-                    my_eta + 1.8
+                    my_eta + super::shared::POST_SCREEN_ATTACK_WINDOW_S
                 };
             if screen_time_feasible
                 && observer_in_frontcourt
@@ -1431,14 +1434,15 @@ impl SimulationEngine {
                         (my_xy[0], my_xy[1]),
                         self.geom.half_width_m,
                     );
+                    let center_deadzone = snap.physical.shoulder_half_width_m();
                     let rub_sign = match step_bs.map(|(_, _, side, _, _, _)| side) {
                         Some(crate::tactical_ir::ScreenDirection::TowardMiddle)
-                            if handler_xy[1].abs() > 0.4 =>
+                            if handler_xy[1].abs() > center_deadzone =>
                         {
                             -handler_xy[1].signum()
                         }
                         Some(crate::tactical_ir::ScreenDirection::TowardBaseline)
-                            if handler_xy[1].abs() > 0.4 =>
+                            if handler_xy[1].abs() > center_deadzone =>
                         {
                             handler_xy[1].signum()
                         }
@@ -1470,7 +1474,7 @@ impl SimulationEngine {
                     let s_to_h = libm::hypot(sx - handler_xy[0], sy - handler_xy[1]);
                     // 保持与持球人双倍刚体安全启动间距（2 * screen_contact_span），随球员真实体型自适应
                     let min_anchor_sep = 2.0 * screen_contact_span;
-                    if s_to_h < min_anchor_sep && s_to_h > 0.05 {
+                    if s_to_h < min_anchor_sep && s_to_h > 1e-4 {
                         let scale = min_anchor_sep / s_to_h;
                         (sx, sy) = nav_bounds.clamp(
                             handler_xy[0] + (sx - handler_xy[0]) * scale,
@@ -1479,11 +1483,12 @@ impl SimulationEngine {
                     }
                     (sx, sy)
                 };
-                let pressure_factor = ((max_h_def_d - h_def_d) / 1.35).clamp(0.0, 1.0) as f32;
+                let pressure_factor =
+                    ((max_h_def_d - h_def_d) / max_h_def_d.max(0.5)).clamp(0.0, 1.0) as f32;
                 let committed_close_approach = observer_in_frontcourt
                     && harness.intent.kind == IntentKind::SetScreen
                     && harness.intent.target_slot == handler_slot as u8
-                    && dist_to_handler <= 4.2;
+                    && my_eta <= super::shared::COMMITTED_SCREEN_APPROACH_ETA_S;
                 let call_ev = if observer_in_frontcourt && called_me_for_screen {
                     0.34_f32
                 } else if committed_close_approach {
@@ -1506,8 +1511,11 @@ impl SimulationEngine {
                     my_xy,
                     [screen_x, screen_y],
                 );
-                let scr_traffic_risk = if scr_path_clr < 1.75 {
-                    ((1.75 - scr_path_clr) / 1.05).clamp(0.0, 1.0) as f32 * 0.18
+                let scr_clear_band = 2.0 * screen_contact_span;
+                let scr_traffic_risk = if scr_path_clr < scr_clear_band {
+                    ((scr_clear_band - scr_path_clr) / screen_contact_span.max(0.5)).clamp(0.0, 1.0)
+                        as f32
+                        * 0.18
                 } else {
                     0.0_f32
                 };
@@ -1532,7 +1540,7 @@ impl SimulationEngine {
                 };
                 // 物理到达承诺期：按真实跑动到达时间 + 站稳停留窗口推导，杜绝跑到一半承诺到期提前放弃掩护
                 let scr_travel_d = libm::hypot(screen_x - my_xy[0], screen_y - my_xy[1]);
-                let scr_eta_ticks = ((scr_travel_d / run_speed.max(1.0)) * 10.0).ceil().clamp(0.0, 20.0) as u8;
+                let scr_eta_ticks = ((scr_travel_d / run_speed.max(super::shared::MIN_KINEMATIC_SPEED_MPS)) * 10.0).ceil().clamp(0.0, 20.0) as u8;
                 let scr_commit = scr_eta_ticks.saturating_add(7).clamp(10, 24);
                 out.push(Affordance {
                     kind: IntentKind::SetScreen,
@@ -1579,8 +1587,9 @@ impl SimulationEngine {
                 if is_obs {
                     any_active_obs = true;
                     let ts_d_rim = libm::hypot(rim_xy.0 - ts.pos_xy[0], rim_xy.1 - ts.pos_xy[1]);
-                    if ts_d_rim + 0.15 < my_d_rim_obs
-                        || ((ts_d_rim - my_d_rim_obs).abs() <= 0.15 && p < (slot % 5))
+                    let tie_eps = snap.physical.shoulder_half_width_m();
+                    if ts_d_rim + tie_eps < my_d_rim_obs
+                        || ((ts_d_rim - my_d_rim_obs).abs() <= tie_eps && p < (slot % 5))
                     {
                         higher_prio_obs = true;
                     }
@@ -1605,9 +1614,9 @@ impl SimulationEngine {
                 && observer_in_frontcourt
                 && (eligible_screener || is_tactical_obs_screener)
                 && !screen_slot_conflict
-                && h_dist_rim < if already_obs || is_tactical_obs_screener { 11.8 } else { 10.2 }
+                && h_dist_rim < if already_obs || is_tactical_obs_screener { max_bs_rim_dist } else { (self.geom.three_arc_radius_m + handler_step_reach).min(max_bs_rim_dist) }
             {
-                let mut best_offball_target: Option<(u8, [f64; 2], f32)> = None;
+                let mut best_offball_target: Option<(u8, [f64; 2], f32, f64, f64)> = None;
                 for p in 0..5 {
                     let s = off_idx * 5 + p;
                     if s == slot || s == handler_slot || !belief.actors[s].active {
@@ -1628,24 +1637,32 @@ impl SimulationEngine {
                         continue;
                     }
                     let t_xy = belief.actors[s].pos_xy;
-                    if t_xy[0] * attack_dir <= 0.5 {
+                    if t_xy[0] * attack_dir <= 0.0 {
                         continue;
                     }
+                    let t_snap_ben = &self.teams[off_idx].players[usize::from(t_r) % 15];
+                    let obs_contact_span = super::super::chain_physics::rigid_clearance_m(
+                        my_scr_half_w,
+                        t_snap_ben.physical.shoulder_half_width_m(),
+                    );
                     let d_me_t = libm::hypot(t_xy[0] - my_xy[0], t_xy[1] - my_xy[1]);
                     let same_obs_target = already_obs && harness.intent.target_slot == s as u8;
-                    let obs_min_d = if same_obs_target || is_tactical_obs_ben { 0.85 } else { 1.5 };
-                    let obs_max_d = if is_tactical_obs_ben {
-                        8.8
+                    let obs_min_d = if same_obs_target { 0.0 } else { obs_contact_span };
+                    let obs_rem_s = (f64::from(sc_ds) * 0.1) - super::shared::POST_SCREEN_ATTACK_WINDOW_S;
+                    let obs_budget_s = if is_tactical_obs_ben {
+                        obs_rem_s.clamp(0.0, 1.6)
                     } else if same_obs_target {
-                        7.0
+                        obs_rem_s.clamp(0.0, 1.3)
                     } else {
-                        6.2
+                        obs_rem_s.clamp(0.0, 1.1)
                     };
+                    let obs_max_d = run_speed * obs_budget_s;
                     if !(obs_min_d..=obs_max_d).contains(&d_me_t) {
                         continue;
                     }
-                    // 确定性同行去重：若另一名合格掩护队友离同一受益人显著更近（且自己尚未承诺该掩护），避免同拍双人启动无球掩护
+                    // 确定性同行运动学去重：按真实到达时间 ETA 比较，避免同拍双人启动无球掩护
                     if !same_obs_target && !is_tactical_obs_ben {
+                        let my_obs_eta = d_me_t / run_speed.max(super::shared::MIN_KINEMATIC_SPEED_MPS);
                         let other_closer_obs = (0..5).any(|op| {
                             let os = off_idx * 5 + op;
                             if os == slot || os == handler_slot || os == s || !belief.actors[os].active {
@@ -1656,18 +1673,21 @@ impl SimulationEngine {
                                 return false;
                             }
                             let o_snap = &self.teams[off_idx].players[usize::from(or) % 15];
-                            let o_scr_q = screener_quality(o_snap);
-                            let o_good = o_scr_q >= 0.44
-                                || (o_snap.physical.height_cm as f32) >= 201.0
-                                || f32::from(o_snap.attributes[AttrIdx::Strength]) / 99.0 >= 0.72;
-                            if !o_good {
+                            if screener_quality(o_snap) < super::shared::MIN_SCREENER_QUALITY {
                                 return false;
                             }
                             let d_o_t = libm::hypot(
                                 belief.actors[os].pos_xy[0] - t_xy[0],
                                 belief.actors[os].pos_xy[1] - t_xy[1],
                             );
-                            d_o_t + 0.35 < d_me_t || ((d_o_t - d_me_t).abs() <= 0.35 && os < slot)
+                            let o_spd = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                &self.tunables,
+                                o_snap,
+                            );
+                            let o_eta = d_o_t / o_spd.max(super::shared::MIN_KINEMATIC_SPEED_MPS);
+                            o_eta + super::shared::SCREEN_ETA_HYSTERESIS_S < my_obs_eta
+                                || ((o_eta - my_obs_eta).abs() <= super::shared::SCREEN_ETA_HYSTERESIS_S
+                                    && os < slot)
                         });
                         if other_closer_obs {
                             continue;
@@ -1675,6 +1695,7 @@ impl SimulationEngine {
                     }
                     let mut td_d = 99.0_f64;
                     let mut td_xy = t_xy;
+                    let mut td_def_half_w = super::super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M;
                     for dp in 0..5 {
                         let ds_slot = def_idx * 5 + dp;
                         if !belief.actors[ds_slot].active {
@@ -1687,17 +1708,29 @@ impl SimulationEngine {
                         if dd < td_d {
                             td_d = dd;
                             td_xy = belief.actors[ds_slot].pos_xy;
+                            let dr = self.state.team_states[def_idx].active_lineup_slots[dp];
+                            if dr != ROSTER_IDX_NONE {
+                                td_def_half_w = self.teams[def_idx].players[usize::from(dr) % 15]
+                                    .physical
+                                    .shoulder_half_width_m();
+                            }
                         }
                     }
+                    let t_step_reach =
+                        crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                            &self.tunables,
+                            t_snap_ben,
+                        ) * super::shared::STEP_REACH_HORIZON_S;
                     let obs_td_max = if is_tactical_obs_ben {
-                        3.65
+                        t_step_reach * 1.15
                     } else if same_obs_target {
-                        2.85
+                        t_step_reach * 0.90
                     } else {
-                        2.25
+                        t_step_reach * 0.72
                     };
                     if td_d < obs_td_max {
-                        let tightness = ((obs_td_max - td_d) as f32 / 1.5).clamp(0.0, 1.0);
+                        let tightness =
+                            ((obs_td_max - td_d) / obs_td_max.max(0.5)).clamp(0.0, 1.0) as f32;
                         let tactical_bonus = if is_tactical_obs_ben { 0.35_f32 } else { 0.0_f32 };
                         let gain = tightness * (t_three - 0.55).max(0.05) * 0.42
                             + my_scr_q * 0.14
@@ -1706,60 +1739,73 @@ impl SimulationEngine {
                         if best_offball_target.is_none_or(|b| gain > b.2) {
                             let dx_dt = td_xy[0] - t_xy[0];
                             let dy_dt = td_xy[1] - t_xy[1];
-                            let d_dt = libm::hypot(dx_dt, dy_dt).max(0.25);
+                            let d_dt = libm::hypot(dx_dt, dy_dt).max(1e-4);
                             let ux_dt = dx_dt / d_dt;
                             let uy_dt = dy_dt / d_dt;
-                            let curl_y_sgn = if t_xy[1] > 0.15 {
+                            let t_center_deadzone = t_snap_ben.physical.shoulder_half_width_m();
+                            let curl_y_sgn = if t_xy[1] > t_center_deadzone {
                                 -1.0
-                            } else if t_xy[1] < -0.15 {
+                            } else if t_xy[1] < -t_center_deadzone {
                                 1.0
                             } else {
                                 -attack_dir
                             };
                             let active_obs = self.active_step_offball_screen(off_idx);
-                            // 物理贴髋设掩护：直接卡在追防人肩髋外沿（~0.42m 接触包络内），避免漂离防守人 >1.5m 无法合法落位
+                            // 物理贴髋设掩护：由掩护人肩宽与追防人肩宽合成真实接触包络，确保卡在追防人髋侧
+                            let scr_hw = snap.physical.screen_half_width_m();
+                            let hip_span = scr_hw + td_def_half_w;
+                            let hip_major = hip_span * super::shared::OBS_HIP_MAJOR_RATIO;
+                            let hip_minor = hip_span * super::shared::OBS_HIP_MINOR_RATIO;
+                            let hip_depth = hip_span * super::shared::OBS_HIP_DEPTH_RATIO;
+                            let hip_diag = hip_span * super::shared::OBS_HIP_DIAG_RATIO;
                             let (mut raw_ax, mut raw_ay) = match active_obs.map(|(_, _, st)| st) {
                                 Some(crate::tactical_ir::OffBallScreenStyle::PinDown) => (
-                                    td_xy[0] + ux_dt * 0.12 - attack_dir * 0.42,
-                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.18,
+                                    td_xy[0] + ux_dt * hip_depth - attack_dir * hip_major,
+                                    td_xy[1] + uy_dt * hip_depth + curl_y_sgn * hip_minor,
                                 ),
                                 Some(crate::tactical_ir::OffBallScreenStyle::Flare) => (
-                                    td_xy[0] + ux_dt * 0.12 - attack_dir * 0.18,
-                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.44,
+                                    td_xy[0] + ux_dt * hip_depth - attack_dir * hip_minor,
+                                    td_xy[1] + uy_dt * hip_depth + curl_y_sgn * hip_major,
                                 ),
                                 Some(crate::tactical_ir::OffBallScreenStyle::BackScreen) => (
-                                    td_xy[0] + ux_dt * 0.12 + attack_dir * 0.40,
-                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.18,
+                                    td_xy[0] + ux_dt * hip_depth + attack_dir * hip_major,
+                                    td_xy[1] + uy_dt * hip_depth + curl_y_sgn * hip_minor,
                                 ),
                                 Some(crate::tactical_ir::OffBallScreenStyle::CrossScreen) => (
-                                    td_xy[0] + ux_dt * 0.12,
-                                    td_xy[1] + uy_dt * 0.12 + curl_y_sgn * 0.46,
+                                    td_xy[0] + ux_dt * hip_depth,
+                                    td_xy[1] + uy_dt * hip_depth + curl_y_sgn * hip_major,
                                 ),
                                 None => (
-                                    td_xy[0] + ux_dt * 0.14 - attack_dir * 0.30,
-                                    td_xy[1] + uy_dt * 0.14 + curl_y_sgn * 0.30,
+                                    td_xy[0] + ux_dt * hip_depth - attack_dir * hip_diag,
+                                    td_xy[1] + uy_dt * hip_depth + curl_y_sgn * hip_diag,
                                 ),
                             };
                             let dx_st = raw_ax - t_xy[0];
                             let dy_st = raw_ay - t_xy[1];
-                            // 物理肩并肩掩护包络：离无球受益人保留 1.05m 擦肩通道（而非 1.85m 推离防守人），确保真实卡在追防人髋部接触包络内
+                            // 物理擦肩通道：按受益人与掩护人真实肩宽保留最小擦肩间距
+                            let min_obs_rub = super::super::chain_physics::shoulder_rub_offset_m(
+                                t_snap_ben.physical.shoulder_half_width_m(),
+                                scr_hw,
+                            );
                             let d_st = libm::hypot(dx_st, dy_st);
-                            if d_st < 1.05 {
-                                let (pux, puy) = if d_st > 0.05 {
+                            if d_st < min_obs_rub {
+                                let (pux, puy) = if d_st > 1e-4 {
                                     (dx_st / d_st, dy_st / d_st)
                                 } else {
                                     let fb_len = libm::hypot(-attack_dir, curl_y_sgn);
                                     (-attack_dir / fb_len, curl_y_sgn / fb_len)
                                 };
-                                raw_ax = t_xy[0] + pux * 1.05;
-                                raw_ay = t_xy[1] + puy * 1.05;
+                                raw_ax = t_xy[0] + pux * min_obs_rub;
+                                raw_ay = t_xy[1] + puy * min_obs_rub;
                             }
                             let (ax, ay) = nav_bounds.clamp(raw_ax, raw_ay);
-                            best_offball_target = Some((s as u8, [ax, ay], gain));
+                            best_offball_target = Some((s as u8, [ax, ay], gain, t_step_reach, obs_contact_span));
                         }
                     }
                 }
-                if let Some((sh_slot, raw_scr_xy, obs_gain)) = best_offball_target {
+                if let Some((sh_slot, raw_scr_xy, obs_gain, sh_step_reach, sh_contact_span)) =
+                    best_offball_target
+                {
                     let scr_xy = if harness.intent.kind == IntentKind::SetScreen
                         && harness.intent.target_slot == sh_slot
                     {
@@ -1772,7 +1818,7 @@ impl SimulationEngine {
                             && prev_xy[0] <= nav_bounds.max_x
                             && prev_xy[1] >= nav_bounds.min_y
                             && prev_xy[1] <= nav_bounds.max_y;
-                        if in_bounds && (1.00..=2.25).contains(&prev_to_sh) {
+                        if in_bounds && prev_to_sh >= sh_contact_span && prev_to_sh <= sh_step_reach {
                             prev_xy
                         } else {
                             raw_scr_xy
@@ -1807,14 +1853,18 @@ impl SimulationEngine {
                         my_xy,
                         scr_xy,
                     );
-                    let obs_traffic_risk = if obs_path_clr < 1.75 {
-                        ((1.75 - obs_path_clr) / 1.05).clamp(0.0, 1.0) as f32 * 0.18
+                    let obs_clear_band = 2.0 * sh_contact_span;
+                    let obs_traffic_risk = if obs_path_clr < obs_clear_band {
+                        ((obs_clear_band - obs_path_clr) / sh_contact_span.max(0.5))
+                            .clamp(0.0, 1.0) as f32
+                            * 0.18
                     } else {
                         0.0_f32
                     };
                     let obs_travel_d = libm::hypot(scr_xy[0] - my_xy[0], scr_xy[1] - my_xy[1]);
-                    let obs_eta_ticks =
-                        ((obs_travel_d / run_speed.max(1.0)) * 10.0).ceil().clamp(0.0, 18.0) as u8;
+                    let obs_travel_eta_s =
+                        obs_travel_d / run_speed.max(super::shared::MIN_KINEMATIC_SPEED_MPS);
+                    let obs_eta_ticks = (obs_travel_eta_s * 10.0).ceil().clamp(0.0, 18.0) as u8;
                     let obs_commit = obs_eta_ticks.saturating_add(7).clamp(10, 22);
                     // 同货币校准：无球掩护的边际收益按接球概率同量纲折算，并计入跑动时间成本，避免无战术要求时全队到处乱做无球掩护
                     out.push(Affordance {
@@ -1823,7 +1873,13 @@ impl SimulationEngine {
                         target_xy: scr_xy,
                         expected_value: base_v
                             + (obs_gain * 0.62).clamp(0.0, 0.24)
-                            + if already_obs && obs_travel_d <= 4.2 { 0.22 } else { 0.0 },
+                            + if already_obs
+                                && obs_travel_eta_s <= super::shared::COMMITTED_SCREEN_APPROACH_ETA_S
+                            {
+                                0.22
+                            } else {
+                                0.0
+                            },
                         spacing_value: 0.0,
                         coach_alignment: split_align,
                         risk_cost: 0.04
@@ -2423,6 +2479,8 @@ impl SimulationEngine {
                 h_uy,
                 h_to_rim_len,
                 cand_xy,
+                snap.physical.shoulder_half_width_m(),
+                self.geom.paint_width_m * 0.5,
             ) {
                 0.95_f32
             } else {
@@ -2689,6 +2747,8 @@ impl SimulationEngine {
                 h_uy,
                 h_to_rim_len,
                 my_xy,
+                snap.physical.shoulder_half_width_m(),
+                self.geom.paint_width_m * 0.5,
             );
             let need_separate = cur_min_mate < OFF_BALL_SEPARATE_NEED_M;
             let sc_hold_feasible = sc_ds >= 20;
@@ -2857,6 +2917,8 @@ impl SimulationEngine {
             h_uy,
             h_to_rim_len,
             my_xy,
+            snap.physical.shoulder_half_width_m(),
+            self.geom.paint_width_m * 0.5,
         );
         let need_separate = cur_min_mate < OFF_BALL_SEPARATE_NEED_M;
 

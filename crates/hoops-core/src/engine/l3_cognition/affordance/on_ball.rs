@@ -222,8 +222,12 @@ impl SimulationEngine {
             .footwork
             .dribble_status
             == crate::enums::DribbleStatus::Gathered;
-        // 严格基于公开身体语言/语音信号识别掩护协同（零身高/速度硬编码猜测）
+        // 严格基于公开身体语言/语音信号与持球突破一步覆盖半径识别掩护协同（零距离魔数）
+        let my_drive_step_reach =
+            crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(&self.tunables, snap)
+                * super::shared::STEP_REACH_HORIZON_S;
         let mut nearby_screener_xy: Option<[f64; 2]> = None;
+        let mut nearby_screener_slot: Option<usize> = None;
         let mut approaching_screener = false;
         for t_pos in 0..5 {
             let t_slot = off_idx * 5 + t_pos;
@@ -232,8 +236,9 @@ impl SimulationEngine {
             }
             let ts = &belief.actors[t_slot];
             let td = libm::hypot(ts.pos_xy[0] - my_xy[0], ts.pos_xy[1] - my_xy[1]);
-            if ts.action_cue == PlayerActionState::SetScreen as u8 && td < 3.2 {
+            if ts.action_cue == PlayerActionState::SetScreen as u8 && td <= my_drive_step_reach {
                 nearby_screener_xy = Some(ts.pos_xy);
+                nearby_screener_slot = Some(t_slot);
                 approaching_screener = true;
                 break;
             }
@@ -326,6 +331,7 @@ impl SimulationEngine {
             closeout_blowby,
             is_gathered,
             nearby_screener_xy,
+            nearby_screener_slot,
             approaching_screener,
             approaching_dho_xy,
         }
@@ -533,12 +539,16 @@ impl SimulationEngine {
             snap.physical.weight_kg,
         );
         let my_vel = belief.actors[ctx.slot].vel_xy;
-        let drive_step = if ctx.dist_rim > 11.0 {
-            (ctx.dist_rim * 0.45).clamp(3.0, 6.0)
-        } else if ctx.dist_rim < 3.4 {
-            (ctx.dist_rim - 0.85).clamp(1.2, 2.8)
+        let my_half_w = snap.physical.shoulder_half_width_m();
+        let handler_drive_step_reach = drive_speed_mps * super::shared::STEP_REACH_HORIZON_S;
+        let paint_front_dist = self.geom.paint_length_m - self.geom.rim_offset_m;
+        let deep_arc_dist = self.geom.three_arc_radius_m + handler_drive_step_reach;
+        let drive_step = if ctx.dist_rim > deep_arc_dist {
+            (ctx.dist_rim * 0.45).clamp(handler_drive_step_reach, paint_front_dist + my_half_w * 4.0)
+        } else if ctx.dist_rim < paint_front_dist {
+            (ctx.dist_rim - my_half_w * 2.5).clamp(my_half_w * 3.5, handler_drive_step_reach)
         } else {
-            (ctx.dist_rim * 0.78).clamp(2.2, 5.2)
+            (ctx.dist_rim * 0.78).clamp(handler_drive_step_reach * 0.85, paint_front_dist + my_half_w * 2.5)
         };
 
         let fatigue_penalty = crate::rotation::player_fatigue(p_self, &self.tunables);
@@ -555,7 +565,7 @@ impl SimulationEngine {
             &self.ruleset.fouls,
             1,
         );
-        let bonus_ft_ev = if bonus_active && ctx.dist_rim < 9.5 {
+        let bonus_ft_ev = if bonus_active && ctx.dist_rim < deep_arc_dist {
             (0.05 + ctx.draw_foul_attr * 0.08) * (2.0 * ctx.ft_pct)
         } else {
             0.0
@@ -570,45 +580,32 @@ impl SimulationEngine {
             ray_dirs[ray_count] = (ux * c - uy * s, ux * s + uy * c);
             ray_count += 1;
         }
+        let nearby_scr_half_w = ctx
+            .nearby_screener_slot
+            .and_then(|s_slot| {
+                let tr = self.state.team_states[ctx.off_idx].active_lineup_slots[s_slot % 5];
+                (tr != ROSTER_IDX_NONE).then(|| {
+                    self.teams[ctx.off_idx].players[usize::from(tr) % 15]
+                        .physical
+                        .screen_half_width_m()
+                })
+            })
+            .unwrap_or(my_half_w);
         // 当身侧已有站稳的掩护墙时，补充绕掩护外肩切出的真实几何切线方向，参与同一套 EPV 物理竞价
         if let Some(sxy) = ctx.nearby_screener_xy {
             let sx = sxy[0] - ctx.my_xy[0];
             let sy = sxy[1] - ctx.my_xy[1];
             let sd = libm::hypot(sx, sy);
-            if sd > 0.6 {
+            let min_scr_sep = my_half_w + nearby_scr_half_w;
+            if sd > min_scr_sep * 0.85 {
                 let sux = sx / sd;
                 let suy = sy / sd;
                 let px = -suy;
                 let py = sux;
-                let my_half_w = self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15]
-                    .physical
-                    .shoulder_half_width_m();
-                let scr_half_w = (0..5)
-                    .filter_map(|p| {
-                        let ts = ctx.off_idx * 5 + p;
-                        if ts == ctx.slot || !belief.actors[ts].active {
-                            return None;
-                        }
-                        let d = libm::hypot(
-                            belief.actors[ts].pos_xy[0] - sxy[0],
-                            belief.actors[ts].pos_xy[1] - sxy[1],
-                        );
-                        if d < 0.25 {
-                            let tr = self.state.team_states[ctx.off_idx].active_lineup_slots[p];
-                            if tr != ROSTER_IDX_NONE {
-                                return Some(
-                                    self.teams[ctx.off_idx].players[usize::from(tr) % 15]
-                                        .physical
-                                        .screen_half_width_m(),
-                                );
-                            }
-                        }
-                        None
-                    })
-                    .next()
-                    .unwrap_or(my_half_w);
-                let rub_offset =
-                    super::super::chain_physics::shoulder_rub_offset_m(my_half_w, scr_half_w);
+                let rub_offset = super::super::chain_physics::shoulder_rub_offset_m(
+                    my_half_w,
+                    nearby_scr_half_w,
+                );
                 // 纯几何擦肩切线：直接瞄准掩护人外肩切点 S + p * side_sgn * rub_offset，
                 // 避免朝篮筐偏置过大导致持球人撞穿掩护人躯干把掩护人撞飞失衡
                 let tangent_off = rub_offset * 1.15;
@@ -616,7 +613,7 @@ impl SimulationEngine {
                     let tx = sx + px * side_sgn * tangent_off;
                     let ty = sy + py * side_sgn * tangent_off;
                     let tl = libm::hypot(tx, ty);
-                    if tl > 0.5 && ray_count < 7 {
+                    if tl > 1e-4 && ray_count < 7 {
                         ray_dirs[ray_count] = (tx / tl, ty / tl);
                         ray_count += 1;
                     }
@@ -637,16 +634,16 @@ impl SimulationEngine {
             ctx.attack_dir,
             ctx.sc_ds,
         );
-        let mut def_collapse_speeds = [6.4_f64; 5];
+        let mut def_collapse_speeds = [self.tunables.physics.max_offball_speed_min_max_m_s[0]; 5];
         for d_pos in 0..5 {
             let dr = def_lineup[d_pos];
             if dr != ROSTER_IDX_NONE && usize::from(dr) < def_players.len() {
                 let ds = &def_players[usize::from(dr)];
-                def_collapse_speeds[d_pos] = 5.4
-                    + 2.3
-                        * ((0.60 * f64::from(ds.attributes[AttrIdx::TopSpeed])
-                            + 0.40 * f64::from(ds.attributes[AttrIdx::LateralAgility]))
-                            / 99.0);
+                def_collapse_speeds[d_pos] =
+                    crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(
+                        &self.tunables,
+                        ds,
+                    );
             }
         }
         let mut best_ray: Option<([f64; 2], f32, bool, u8, u8)> = None;
@@ -739,15 +736,17 @@ impl SimulationEngine {
 
             // 检查该射线是否真正贴肩经过己方掩护墙（基于真实双人肩宽偏置，绝不把远离掩护墙的拒绝射线误判为借掩护）
             let rub_band_m = super::super::chain_physics::shoulder_rub_offset_m(
-                snap.physical.shoulder_half_width_m(),
-                super::super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M,
-            ) + 0.45;
+                my_half_w,
+                nearby_scr_half_w,
+            ) + my_half_w + nearby_scr_half_w;
             let ray_uses_screen = ctx.nearby_screener_xy.is_some_and(|sxy| {
                 let sx = sxy[0] - ctx.my_xy[0];
                 let sy = sxy[1] - ctx.my_xy[1];
                 let s_proj = sx * eff_ux + sy * eff_uy;
                 let s_perp = libm::fabs(sx * eff_uy - sy * eff_ux);
-                s_proj > 0.15 && s_proj < actual_step + 0.6 && s_perp <= rub_band_m
+                s_proj > my_half_w * 0.5
+                    && s_proj < actual_step + nearby_scr_half_w * 2.0
+                    && s_perp <= rub_band_m
             });
 
             // 沿该射线走廊扫描真实刚体阻挡者与真正被掩护墙阻隔追防路线的防守人（纯方向几何 screen_detour_m，
@@ -762,14 +761,24 @@ impl SimulationEngine {
                 if !ds.active {
                     continue;
                 }
+                let dr = self.state.team_states[ctx.def_idx].active_lineup_slots[d_pos];
+                let def_half_w = if dr != ROSTER_IDX_NONE {
+                    self.teams[ctx.def_idx].players[usize::from(dr) % 15]
+                        .physical
+                        .shoulder_half_width_m()
+                } else {
+                    super::super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M
+                };
+                let pair_body_span = my_half_w + def_half_w;
+                let scr_def_span = nearby_scr_half_w + def_half_w;
                 let hung_on_screen = ray_uses_screen
                     && ctx.nearby_screener_xy.is_some_and(|sxy| {
                         crate::engine::l3_cognition::affordance::shared::screen_detour_m(
                             ds.pos_xy,
                             [cand_tx, cand_ty],
                             sxy,
-                            0.95,
-                        ) > 0.08
+                            scr_def_span,
+                        ) > 0.0
                     });
                 if hung_on_screen {
                     ray_hung_defs = ray_hung_defs.saturating_add(1);
@@ -777,61 +786,65 @@ impl SimulationEngine {
                 let vx = ds.pos_xy[0] - ctx.my_xy[0];
                 let vy = ds.pos_xy[1] - ctx.my_xy[1];
                 let proj = vx * eff_ux + vy * eff_uy;
-                if proj > 0.25 && proj < actual_step + 0.8 {
+                if proj > my_half_w && proj < actual_step + pair_body_span {
                     let perp = libm::fabs(vx * eff_uy - vy * eff_ux);
                     let spd = libm::hypot(ds.vel_xy[0], ds.vel_xy[1]);
                     // 运动学绕过身位判定：斜向突破到达防守人纵深平面时间 t_off 与防守人反应+滑步截断时间 t_def_cut 对比
-                    let beat_hip_kinematically = if perp > 0.65 && drive_speed_mps > 1.0 {
-                        let dr = self.state.team_states[ctx.def_idx].active_lineup_slots[d_pos];
-                        let (def_lat_mps, def_max_acc) = if dr != ROSTER_IDX_NONE {
-                            let d_snap = &self.teams[ctx.def_idx].players[usize::from(dr) % 15];
-                            let base_close =
-                                crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(
-                                    &self.tunables,
-                                    d_snap,
+                    let beat_hip_kinematically =
+                        if perp > pair_body_span && drive_speed_mps > super::shared::MIN_KINEMATIC_SPEED_MPS {
+                            let (def_lat_mps, def_max_acc) = if dr != ROSTER_IDX_NONE {
+                                let d_snap = &self.teams[ctx.def_idx].players[usize::from(dr) % 15];
+                                let base_close =
+                                    crate::engine::l1_physics::kinematics::defender_closeout_speed_mps(
+                                        &self.tunables,
+                                        d_snap,
+                                    );
+                                let lat_ratio = 0.55
+                                    + 0.30
+                                        * (f64::from(d_snap.attributes[AttrIdx::LateralAgility]) / 99.0);
+                                let d_acc = crate::world_physics::ground_accel_mps2(
+                                    d_snap.attributes[AttrIdx::LateralAgility],
+                                    d_snap.physical.weight_kg,
                                 );
-                            let lat_ratio = 0.55
-                                + 0.30 * (f64::from(d_snap.attributes[AttrIdx::LateralAgility]) / 99.0);
-                            let d_acc = crate::world_physics::ground_accel_mps2(
-                                d_snap.attributes[AttrIdx::LateralAgility],
-                                d_snap.physical.weight_kg,
+                                ((base_close * lat_ratio).max(super::shared::MIN_KINEMATIC_SPEED_MPS), d_acc)
+                            } else {
+                                (drive_speed_mps * 0.70, my_max_acc * 0.85)
+                            };
+                            let intercept_xy = [ctx.my_xy[0] + eff_ux * proj, ctx.my_xy[1] + eff_uy * proj];
+                            let cut_ratio = (perp - pair_body_span) / perp;
+                            let def_cut_xy = [
+                                ds.pos_xy[0] + (intercept_xy[0] - ds.pos_xy[0]) * cut_ratio,
+                                ds.pos_xy[1] + (intercept_xy[1] - ds.pos_xy[1]) * cut_ratio,
+                            ];
+                            let t_off = kinematic_arrival_time_s(
+                                ctx.my_xy,
+                                my_vel,
+                                intercept_xy,
+                                ray_drive_speed,
+                                my_max_acc,
                             );
-                            ((base_close * lat_ratio).max(2.0), d_acc)
+                            let t_def_cut = super::shared::DEF_REACTION_LATENCY_S
+                                + kinematic_arrival_time_s(
+                                    ds.pos_xy,
+                                    ds.vel_xy,
+                                    def_cut_xy,
+                                    def_lat_mps,
+                                    def_max_acc,
+                                );
+                            t_off < t_def_cut
                         } else {
-                            (4.2, 4.5)
+                            false
                         };
-                        let intercept_xy = [ctx.my_xy[0] + eff_ux * proj, ctx.my_xy[1] + eff_uy * proj];
-                        let cut_ratio = (perp - 0.65) / perp;
-                        let def_cut_xy = [
-                            ds.pos_xy[0] + (intercept_xy[0] - ds.pos_xy[0]) * cut_ratio,
-                            ds.pos_xy[1] + (intercept_xy[1] - ds.pos_xy[1]) * cut_ratio,
-                        ];
-                        let t_off = kinematic_arrival_time_s(
-                            ctx.my_xy,
-                            my_vel,
-                            intercept_xy,
-                            ray_drive_speed,
-                            my_max_acc,
-                        );
-                        let t_def_cut = 0.16
-                            + kinematic_arrival_time_s(
-                                ds.pos_xy,
-                                ds.vel_xy,
-                                def_cut_xy,
-                                def_lat_mps,
-                                def_max_acc,
-                            );
-                        t_off < t_def_cut
-                    } else {
-                        false
-                    };
+                    let corridor_half_w = pair_body_span * 1.8;
                     if !hung_on_screen
                         && !beat_hip_kinematically
-                        && perp < 1.15
-                        && !(proj < 2.4 && spd > 2.2 && ctx.closeout_blowby > 0.25)
+                        && perp < corridor_half_w
+                        && !(proj < handler_drive_step_reach
+                            && spd > drive_speed_mps * 0.35
+                            && ctx.closeout_blowby > 0.25)
                     {
                         ray_blockers += 1;
-                        if proj < 2.6 {
+                        if proj < handler_drive_step_reach {
                             near_blockers += 1;
                         }
                         if proj < min_blk_proj {
@@ -1911,7 +1924,7 @@ impl SimulationEngine {
         let belief = &harness.belief;
         let coach = &self.coach_intents[ctx.off_idx];
 
-        let break_dx_from_rim = (self.geom.corner_break_dx() - self.geom.rim_offset_m).max(1.25);
+        let break_dx_from_rim = self.geom.corner_break_dx() - self.geom.rim_offset_m;
         let above_break = (ctx.rim_xy.0 - ctx.my_xy[0]) * ctx.attack_dir >= break_dx_from_rim;
         let hold_ticks = if harness.ball_acquired_tick > 0 {
             self.state
@@ -1933,13 +1946,13 @@ impl SimulationEngine {
             || (ctx.no_adv_against_wall > 0.62 && owner_hold_s > 4.2)
             || ctx.sc_ds < 110;
         let has_step_ball_screen = self.active_step_ball_screen(ctx.off_idx).is_some();
-        let min_bs_rim_dist = (self.geom.paint_length_m - self.geom.rim_offset_m).max(3.5);
+        let min_bs_rim_dist = self.geom.paint_length_m - self.geom.rim_offset_m;
         let max_bs_rim_dist = self.geom.half_length_m - self.geom.rim_offset_m;
         let handler_drive_v = crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(
             &self.tunables,
             &self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15],
         );
-        let handler_drive_step_reach = handler_drive_v * 0.45;
+        let handler_drive_step_reach = handler_drive_v * super::shared::STEP_REACH_HORIZON_S;
         if ctx.is_gathered
             || !above_break
             || (!concept_stalled_ok && !ctx.approaching_screener && !has_step_ball_screen)
@@ -1962,8 +1975,7 @@ impl SimulationEngine {
                 continue;
             }
             let t_snap = &self.teams[ctx.off_idx].players[usize::from(tr) % 15];
-            let t_str = f32::from(t_snap.attributes[AttrIdx::Strength]) / 99.0;
-            let t_h = t_snap.physical.height_cm as f32;
+            let t_scr_q = super::shared::screener_quality(t_snap);
             let s_pos = belief.actors[t_slot].pos_xy;
             let td = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
             let t_role = coach.slot_roles[t_pos];
@@ -1980,18 +1992,18 @@ impl SimulationEngine {
                 &self.tunables,
                 t_snap,
             );
-            let t_eta_s = td / t_vmax.max(1.5);
-            let time_feasible = f64::from(ctx.sc_ds) * 0.1 >= t_eta_s + 1.8 && t_eta_s <= 2.5;
-            if time_feasible && (t_h >= 198.0 || t_str >= 0.70) {
+            let t_eta_s = td / t_vmax.max(super::shared::MIN_KINEMATIC_SPEED_MPS);
+            let time_feasible = f64::from(ctx.sc_ds) * 0.1
+                >= t_eta_s + super::shared::POST_SCREEN_ATTACK_WINDOW_S
+                && t_eta_s <= super::shared::MAX_CALL_SCREEN_ETA_S;
+            if time_feasible && t_scr_q >= super::shared::MIN_SCREENER_QUALITY {
                 let role_scr_bonus = match t_role {
                     crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
                     | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig
                     | crate::engine::l4_coach::coach_intent::OffensiveRole::HighPostHub => 0.20_f32,
                     _ => 0.0_f32,
                 };
-                let s_score =
-                    t_str * 0.40 + ((t_h - 190.0) / 30.0).clamp(0.0, 0.45) + role_scr_bonus
-                        - (td as f32 * 0.04);
+                let s_score = t_scr_q * 0.85 + role_scr_bonus - (t_eta_s as f32 * 0.25);
                 if best_screener.is_none_or(|b| s_score > b.1) {
                     best_screener = Some((t_slot as u8, s_score));
                 }
@@ -2004,8 +2016,31 @@ impl SimulationEngine {
                 0.0
             };
             let screen_wait_s = intent_wait_s.max((owner_hold_s - 2.2).max(0.0));
-            // 物理等待成本：若掩护人正上提接近，给予 2.4s 完整落位窗口，避免掩护人跑到 1.5m 时持球人提前放弃导致死锁
-            let wait_grace_s = if ctx.approaching_screener { 2.2_f32 } else { 0.5_f32 };
+            // 物理等待成本：若掩护人正上提接近，按候选掩护人真实跑动 ETA + 立定窗口给予等待宽限，避免半途放弃死锁
+            let approaching_eta_s = {
+                let s_pos = belief.actors[usize::from(s_slot)].pos_xy;
+                let td = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
+                let tr = self.state.team_states[ctx.off_idx].active_lineup_slots[usize::from(s_slot) % 5];
+                let spd = if tr != ROSTER_IDX_NONE {
+                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                        &self.tunables,
+                        &self.teams[ctx.off_idx].players[usize::from(tr) % 15],
+                    )
+                } else {
+                    self.tunables.physics.max_offball_speed_min_max_m_s[0]
+                };
+                (td / spd.max(super::shared::MIN_KINEMATIC_SPEED_MPS))
+                    .clamp(
+                        f64::from(super::shared::CALL_SCREEN_IDLE_GRACE_S),
+                        super::shared::MAX_CALL_SCREEN_ETA_S,
+                    ) as f32
+            };
+            let wait_grace_s = if ctx.approaching_screener {
+                (approaching_eta_s + super::shared::CALL_SCREEN_PLANT_BUFFER_S)
+                    .min(super::shared::CALL_SCREEN_MAX_GRACE_S)
+            } else {
+                super::shared::CALL_SCREEN_IDLE_GRACE_S
+            };
             let wait_slope = if ctx.approaching_screener { 0.28_f32 } else { 0.55_f32 };
             let screen_wait_cost = ((screen_wait_s - wait_grace_s).max(0.0) * wait_slope).min(1.00);
             let sc_after_ds = ctx.sc_ds.saturating_sub(12);

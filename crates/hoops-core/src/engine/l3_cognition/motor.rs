@@ -1073,11 +1073,12 @@ impl SimulationEngine {
                             let sp_ref = &self.state.players[usize::from(roster)];
                             let sp_snap = &self.teams[team_idx].players[usize::from(roster) % 15];
                             let cur_spd = libm::hypot(sp_ref.vx_m_s, sp_ref.vy_m_s);
+                            const MIN_BRAKE_DECEL_MPS2: f64 = 2.5;
                             let a_decel = crate::world_physics::ground_decel_mps2(
                                 sp_snap.attributes[AttrIdx::Acceleration],
                                 sp_snap.physical.weight_kg,
                             )
-                            .max(2.5);
+                            .max(MIN_BRAKE_DECEL_MPS2);
                             // 物理第一性原理：由球员真实减速度推导牛顿制动距离 d_brake，由 L1 掩护肩宽推导接触包络
                             let d_brake = (cur_spd * cur_spd) / (2.0 * a_decel) + cur_spd * 0.1;
                             let scr_half_w = sp_snap.physical.screen_half_width_m();
@@ -1095,7 +1096,9 @@ impl SimulationEngine {
                             let opp_team = 1 - team_idx;
                             let mut chase_xy = ball_xy;
                             let mut best_d = f64::INFINITY;
-                            let mut chase_half_w = 0.28_f64;
+                            let mut chase_half_w =
+                                super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M;
+                            let mut chase_roster: Option<u8> = None;
                             for d_pos in 0..5 {
                                 let ds = &h.belief.actors[opp_team * 5 + d_pos];
                                 if !ds.active {
@@ -1110,6 +1113,7 @@ impl SimulationEngine {
                                     chase_xy = ds.pos_xy;
                                     let dr = self.state.team_states[opp_team].active_lineup_slots[d_pos];
                                     if dr != ROSTER_IDX_NONE {
+                                        chase_roster = Some(dr);
                                         chase_half_w = self.teams[opp_team].players
                                             [usize::from(dr) % 15]
                                             .physical
@@ -1118,42 +1122,39 @@ impl SimulationEngine {
                                 }
                             }
                             let contact_span = scr_half_w + chase_half_w;
+                            let default_speed_mps =
+                                self.tunables.physics.max_offball_speed_min_max_m_s[0];
                             let handler_v_max = if usize::from(h.intent.target_slot) < 10 {
                                 let tr = self.state.team_states[team_idx].active_lineup_slots
                                     [usize::from(h.intent.target_slot) % 5];
                                 if tr != ROSTER_IDX_NONE {
-                                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
-                                        &self.tunables,
-                                        &self.teams[team_idx].players[usize::from(tr) % 15],
-                                    )
+                                    let t_snap =
+                                        &self.teams[team_idx].players[usize::from(tr) % 15];
+                                    if self.state.ball.owner_slot == Some(h.intent.target_slot) {
+                                        crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(
+                                            &self.tunables,
+                                            t_snap,
+                                        )
+                                    } else {
+                                        crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                            &self.tunables,
+                                            t_snap,
+                                        )
+                                    }
                                 } else {
-                                    6.0
+                                    default_speed_mps
                                 }
                             } else {
-                                6.0
+                                default_speed_mps
                             };
-                            let def_v_max = (0..5)
-                                .filter_map(|d_pos| {
-                                    let ds = &h.belief.actors[opp_team * 5 + d_pos];
-                                    if !ds.active {
-                                        return None;
-                                    }
-                                    let d = libm::hypot(ds.pos_xy[0] - chase_xy[0], ds.pos_xy[1] - chase_xy[1]);
-                                    if d < 1e-4 {
-                                        let dr = self.state.team_states[opp_team].active_lineup_slots[d_pos];
-                                        if dr != ROSTER_IDX_NONE {
-                                            return Some(
-                                                crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
-                                                    &self.tunables,
-                                                    &self.teams[opp_team].players[usize::from(dr) % 15],
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    None
+                            let def_v_max = chase_roster
+                                .map(|dr| {
+                                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                        &self.tunables,
+                                        &self.teams[opp_team].players[usize::from(dr) % 15],
+                                    )
                                 })
-                                .next()
-                                .unwrap_or(6.0);
+                                .unwrap_or(default_speed_mps);
                             let scr_eval = super::chain_physics::eval_screen_geometry(
                                 tgt_xy,
                                 handler_v_max,
@@ -1178,7 +1179,7 @@ impl SimulationEngine {
                                 f64::INFINITY
                             };
                             let plant_r = if h.motor.holding_screen {
-                                scr_half_w * 2.2
+                                contact_span
                             } else {
                                 scr_half_w * 0.75
                             };
@@ -1188,11 +1189,11 @@ impl SimulationEngine {
                             let d_brake_to_plant =
                                 (cur_spd * cur_spd - v_plant * v_plant).max(0.0) / (2.0 * a_decel);
                             let at_hip_contact =
-                                def_in_screen_reach && dist_to_chase <= contact_span + 0.14;
+                                def_in_screen_reach && dist_to_chase <= contact_span + cur_spd * 0.1;
                             let at_anchor = raw_scr_dist <= plant_r || at_hip_contact;
                             if at_anchor {
                                 // 物理约束：抵达锚点立即急停立定，仅在追防人处于掩护接触包络且速度 <= SCREEN_PLANTED_MAX_SPEED_M_S 时架设掩护姿态
-                                let planted_stance = def_in_screen_reach && (h.motor.holding_screen || cur_spd <= v_plant);
+                                let planted_stance = def_in_screen_reach && ((h.motor.holding_screen && !self.moving_screen_attempt[slot]) || cur_spd <= v_plant);
                                 (
                                     SpeedMode::HoldGround,
                                     if planted_stance {
