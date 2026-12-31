@@ -150,3 +150,21 @@ test('summarizePrimitiveChips and topBlockSummary format concise Chinese labels'
   });
   assert.equal(blk, '换防×3 · 断传×2');
 });
+
+test('resolveLiveChainSnapshot counts branched reads as smooth flow and traverses branch edge', () => {
+  const catalog = { actions: [SAMPLE_ACTION] };
+  const events = [
+    { tick: 100, possession_id: 2, side: 0, action_id: 0, step_idx: 0, status: 'active', block_reason: 'none', blocker_slot: 255, next_step: 255 },
+    { tick: 112, possession_id: 2, side: 0, action_id: 0, step_idx: 0, status: 'branched', block_reason: 'switched', blocker_slot: 255, next_step: 2 },
+    { tick: 112, possession_id: 2, side: 0, action_id: 0, step_idx: 2, status: 'active', block_reason: 'none', blocker_slot: 255, next_step: 255 },
+  ];
+
+  const snap = resolveLiveChainSnapshot(events, 115, catalog, { possessionSide: 0 });
+  assert.equal(snap.stepStates.get(0)?.status, 'branched');
+  assert.equal(snap.stepStates.get(0)?.blockReason, 'switched');
+  assert.ok(snap.traversedEdges.has('branch:0->2'));
+  assert.equal(snap.funnelCard.steps[0].entered, 1);
+  assert.equal(snap.funnelCard.steps[0].succeeded, 1);
+  assert.equal(snap.funnelCard.steps[0].branched, 1);
+  assert.equal(snap.funnelCard.steps[0].blocked, 0);
+});

@@ -134,11 +134,11 @@ export function resolveLiveChainSnapshot(
       tick: ev.tick,
     });
     if (
-      (ev.status === 'succeeded' || ev.status === 'blocked') &&
+      (ev.status === 'succeeded' || ev.status === 'branched' || ev.status === 'blocked') &&
       ev.next_step !== 255 &&
       ev.next_step !== ev.step_idx
     ) {
-      const kind = ev.status === 'blocked' ? 'branch' : 'flow';
+      const kind = ev.status === 'succeeded' ? 'flow' : 'branch';
       traversedEdges.add(`${kind}:${ev.step_idx}->${ev.next_step}`);
     }
   }
@@ -153,6 +153,7 @@ export function resolveLiveChainSnapshot(
         step_idx: ev.step_idx,
         entered: 0,
         succeeded: 0,
+        branched: 0,
         blocked: 0,
         blocked_dropped: 0,
         blocked_switched: 0,
@@ -165,7 +166,10 @@ export function resolveLiveChainSnapshot(
     }
     if (ev.status === 'active') sf.entered += 1;
     else if (ev.status === 'succeeded') sf.succeeded += 1;
-    else if (ev.status === 'blocked') {
+    else if (ev.status === 'branched') {
+      sf.succeeded += 1;
+      sf.branched += 1;
+    } else if (ev.status === 'blocked') {
       sf.blocked += 1;
       switch (ev.block_reason) {
         case 'dropped': sf.blocked_dropped += 1; break;
@@ -407,6 +411,7 @@ export function renderActionChainGraph(
   };
   defs.append(
     makeMarker('pb-arrow-flow', '#34d399'),
+    makeMarker('pb-arrow-read', '#a78bfa'),
     makeMarker('pb-arrow-branch', '#f87171'),
   );
   svg.append(defs);
@@ -425,18 +430,26 @@ export function renderActionChainGraph(
     const midX = (x1 + x2) * 0.5;
     const d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
 
+    const isReadBranch = !isFlow && edge.traversed && from.liveStatus === 'branched';
+    const edgeColor = isFlow ? '#34d399' : isReadBranch ? '#a78bfa' : '#f87171';
+    const edgeMarker = isFlow
+      ? 'url(#pb-arrow-flow)'
+      : isReadBranch
+        ? 'url(#pb-arrow-read)'
+        : 'url(#pb-arrow-branch)';
+
     const edgeGroup = svgEl('g', {
-      class: `pb-chain-edge ${isFlow ? 'flow' : 'branch'}${edge.traversed ? ' active' : ''}`,
+      class: `pb-chain-edge ${isFlow ? 'flow' : isReadBranch ? 'read-branch' : 'branch'}${edge.traversed ? ' active' : ''}`,
     });
     edgeGroup.append(
       svgEl('path', {
         d,
         fill: 'none',
-        stroke: isFlow ? '#34d399' : '#f87171',
+        stroke: edgeColor,
         'stroke-width': edge.traversed ? 2.8 : 1.4,
         'stroke-dasharray': isFlow ? null : '5 4',
         'stroke-opacity': edge.traversed ? 1 : 0.36,
-        'marker-end': isFlow ? 'url(#pb-arrow-flow)' : 'url(#pb-arrow-branch)',
+        'marker-end': edgeMarker,
       }),
     );
 
@@ -451,8 +464,12 @@ export function renderActionChainGraph(
           width: pillW,
           height: 16,
           rx: 8,
-          fill: edge.traversed ? 'rgba(185, 28, 28, 0.96)' : 'rgba(127, 29, 29, 0.65)',
-          stroke: '#f87171',
+          fill: isReadBranch
+            ? 'rgba(76, 29, 149, 0.94)'
+            : edge.traversed
+              ? 'rgba(185, 28, 28, 0.96)'
+              : 'rgba(127, 29, 29, 0.65)',
+          stroke: edgeColor,
           'stroke-width': edge.traversed ? 1.3 : 0.8,
         }),
       );
@@ -472,19 +489,23 @@ export function renderActionChainGraph(
     const strokeColor =
       st === 'blocked'
         ? '#f87171'
-        : st === 'succeeded'
-          ? '#34d399'
-          : st === 'active'
-            ? '#fbbf24'
-            : 'rgba(148, 163, 184, 0.28)';
+        : st === 'branched'
+          ? '#a78bfa'
+          : st === 'succeeded'
+            ? '#34d399'
+            : st === 'active'
+              ? '#fbbf24'
+              : 'rgba(148, 163, 184, 0.28)';
     const fillColor =
       st === 'blocked'
         ? 'rgba(69, 10, 10, 0.72)'
-        : st === 'succeeded'
-          ? 'rgba(6, 78, 59, 0.55)'
-          : st === 'active'
-            ? 'rgba(30, 41, 59, 0.98)'
-            : 'rgba(15, 23, 42, 0.78)';
+        : st === 'branched'
+          ? 'rgba(49, 46, 129, 0.58)'
+          : st === 'succeeded'
+            ? 'rgba(6, 78, 59, 0.55)'
+            : st === 'active'
+              ? 'rgba(30, 41, 59, 0.98)'
+              : 'rgba(15, 23, 42, 0.78)';
 
     const g = svgEl('g', {
       class: `pb-chain-node${st ? ` live-${st}` : ''}`,
@@ -524,6 +545,19 @@ export function renderActionChainGraph(
         svgEl(
           'text',
           { x: node.w - 8, y: 16, 'text-anchor': 'end', class: 'pb-chain-node-blocked' },
+          lbl.length > 13 ? `${lbl.slice(0, 12)}…` : lbl,
+        ),
+      );
+    } else if (st === 'branched') {
+      const cue =
+        node.liveBlockReason && node.liveBlockReason !== 'none'
+          ? BLOCK_REASON_ZH[node.liveBlockReason] || node.liveBlockReason
+          : '读防';
+      const lbl = `↪ 变招·${cue}`;
+      g.append(
+        svgEl(
+          'text',
+          { x: node.w - 8, y: 16, 'text-anchor': 'end', class: 'pb-chain-node-branched' },
           lbl.length > 13 ? `${lbl.slice(0, 12)}…` : lbl,
         ),
       );
@@ -595,8 +629,9 @@ export function renderActionChainGraph(
       const blockDetail = topBlockSummary(sf);
       const pill = document.createElement('span');
       pill.className = 'pb-chain-funnel-pill';
+      const branchNote = sf.branched > 0 ? `，含变招 ${sf.branched}` : '';
       pill.textContent =
-        `步骤 ${sf.step_idx + 1}：通顺 ${sf.succeeded}/${total} (${pct}%)` +
+        `步骤 ${sf.step_idx + 1}：通顺 ${sf.succeeded}/${total} (${pct}%${branchNote})` +
         (blockDetail ? ` · 阻塞：${blockDetail}` : '');
       funnelBar.append(pill);
     }

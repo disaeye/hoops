@@ -1939,4 +1939,157 @@ mod tests {
             "DefenseDrop must branch once handler engages/clears the planted screen"
         );
     }
+
+    #[test]
+    fn advantage_created_clean_expiry_succeeds_while_shot_flight_pauses_step_and_blitz_blocks() {
+        use crate::tactical_ir::{
+            CompiledActionStep, CompiledActionTrigger, CompiledCoopPrimitive,
+            CompiledSituationalProfile, CompiledSpacingAnchor, CompiledSpacingTopology,
+            CompiledStepAdvanceCond, CompiledTacticalCatalog, CompiledTeamGameplan, GameSituation,
+            SidePolicy, TempoProfile, ACTION_STEP_TERMINAL, MAX_ACTION_STEPS, MAX_STEP_BRANCHES,
+        };
+        use hoops_spec::PlayId;
+
+        for (side, cmd_side, dir) in [
+            (0usize, CommandSide::Home, 1.0_f64),
+            (1usize, CommandSide::Away, -1.0_f64),
+        ] {
+            let spec = make_init_spec(107 + side as u64);
+            let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+            engine.state.game_phase = GamePhase::LiveBall;
+            engine.state.possession_side = Some(cmd_side);
+            engine.state.ball_in_frontcourt = true;
+            engine.state.possession_tick = 10;
+
+            let spacing = CompiledSpacingTopology {
+                topology_id: 0,
+                anchors: [CompiledSpacingAnchor {
+                    dist_rim_m: 7.2,
+                    angle_rad: 0.0,
+                    side_policy: SidePolicy::Center,
+                    float_radius_m: 0.7,
+                    role_id: 0,
+                }; 5],
+                drift_gain: 0.65,
+                lift_gain: 0.45,
+                fill_behind_gain: 0.55,
+            };
+            let mut steps: [Option<CompiledActionStep>; MAX_ACTION_STEPS] =
+                std::array::from_fn(|_| None);
+            steps[0] = Some(CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::AdvantageCreated { timeout_ds: 5 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::GhostSlip {
+                        actor_role: 4,
+                        beneficiary_role: 0,
+                        pop_bias: 0.3,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 0,
+                branches: [None; MAX_STEP_BRANCHES],
+            });
+            let action = CompiledActionTrigger {
+                action_id: 0,
+                name: PlayId::new("adv_read_window").unwrap(),
+                min_shot_clock_ds: 0,
+                step_count: 1,
+                steps,
+            };
+            let profile = CompiledSituationalProfile {
+                situation: GameSituation::RegularHalfcourt,
+                spacing_id: 0,
+                action_weights: vec![(0, 1.0)],
+                read_rule_set_id: 0,
+                matchup_hunt: None,
+                tempo_profile: TempoProfile {
+                    early_offense_threshold_ds: 160,
+                    crash_offensive_rebounders: 1,
+                },
+            };
+            let mk_team = |team_id: u16| CompiledTeamGameplan {
+                team_id,
+                role_defs: vec![],
+                situational_profiles: vec![profile.clone()],
+                defense_gameplan_id: 0,
+                defense_situational_overrides: vec![],
+                rotation_script: Default::default(),
+            };
+
+            engine.tactical_catalog = Some(CompiledTacticalCatalog {
+                spacings: vec![spacing],
+                actions: vec![action],
+                read_rule_sets: vec![],
+                team_gameplans: vec![mk_team(0), mk_team(1)],
+                role_names: vec![],
+            });
+            engine.state.active_play_id[side] = PlayId::new("adv_read_window").unwrap();
+            engine.state.play_phase_idx[side] = 0;
+            engine.state.play_phase_elapsed_ds[side] = 4;
+            let tc = engine
+                .tactical_context(side, GameSituation::RegularHalfcourt)
+                .unwrap();
+            let h_pos = (0..5).find(|&p| tc.role_bindings[p] == 0).unwrap();
+            let h_slot = side * 5 + h_pos;
+            let def_base = (1 - side) * 5;
+            for p in 0..5 {
+                let r = usize::from(engine.state.team_states[side].active_lineup_slots[p]);
+                engine.state.players[r].x_m = dir * (4.0 + p as f64 * 0.8);
+                engine.state.players[r].y_m = (p as f64 - 2.0) * 1.8;
+                let dr = usize::from(engine.state.team_states[1 - side].active_lineup_slots[p]);
+                engine.state.players[dr].x_m = dir * (8.5 + p as f64 * 0.6);
+                engine.state.players[dr].y_m = (p as f64 - 2.0) * 2.0;
+            }
+            engine.state.ball.owner_slot = Some(h_slot as u8);
+
+            // 1) ShotFlight 期间不得继续累加计时或误判阻塞
+            engine.state.ball.ball_state = crate::enums::BallState::ShotFlight;
+            engine.step_tactical_action(side);
+            assert_eq!(
+                engine.state.play_phase_elapsed_ds[side], 4,
+                "ShotFlight must pause tactical step timer (side={side})"
+            );
+            assert!(
+                engine.chain_events().is_empty(),
+                "ShotFlight must not emit timeout transition (side={side})"
+            );
+
+            // 2) 开放式 AdvantageCreated 窗到期且无物理防守破坏 -> 正常流转 Succeeded（非 Blocked(Stalled)）
+            engine.state.ball.ball_state = crate::enums::BallState::Held;
+            engine.step_tactical_action(side);
+            assert!(
+                engine.chain_events().iter().any(|e| {
+                    e.side == side as u8
+                        && e.step_idx == 0
+                        && e.status == LinkStatus::Succeeded
+                        && e.block_reason == BlockReason::None
+                }),
+                "clean AdvantageCreated window expiry without disruption must record Succeeded (side={side})"
+            );
+
+            // 3) 若 AdvantageCreated 窗到期时存在真实物理双人夹击 -> 仍准确记为 Blocked(Blitzed)
+            engine.chain_events.clear();
+            engine.state.play_phase_idx[side] = 0;
+            engine.state.play_phase_elapsed_ds[side] = 4;
+            let b = &mut engine.player_harnesses[h_slot].belief;
+            b.actors[h_slot].active = true;
+            b.actors[h_slot].pos_xy = [dir * 5.5, 0.5];
+            b.actors[def_base].active = true;
+            b.actors[def_base].pos_xy = [dir * 6.3, 0.6];
+            b.actors[def_base + 1].active = true;
+            b.actors[def_base + 1].pos_xy = [dir * 5.8, -0.3];
+            engine.step_tactical_action(side);
+            assert!(
+                engine.chain_events().iter().any(|e| {
+                    e.side == side as u8
+                        && e.step_idx == 0
+                        && e.status == LinkStatus::Blocked
+                        && e.block_reason == BlockReason::Blitzed
+                }),
+                "physically blitzed AdvantageCreated expiry must still record Blocked(Blitzed) (side={side})"
+            );
+        }
+    }
 }

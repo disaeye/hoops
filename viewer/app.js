@@ -2964,6 +2964,12 @@ function renderLiveChainPanel(frame, debug) {
       } else if (latest.status === 'succeeded') {
         badgeEl.className = 'live-chain-badge succeeded';
         badgeEl.textContent = `✓ 第 ${latest.step_idx + 1} 环通顺`;
+      } else if (latest.status === 'branched') {
+        const cue = latest.block_reason && latest.block_reason !== 'none'
+          ? `：${BLOCK_REASON_ZH[latest.block_reason] || latest.block_reason}`
+          : '';
+        badgeEl.className = 'live-chain-badge branched';
+        badgeEl.textContent = `↪ 第 ${latest.step_idx + 1} 环读防变招${cue}`;
       } else if (latest.status === 'blocked') {
         const reason = BLOCK_REASON_ZH[latest.block_reason] || latest.block_reason || '受阻';
         const who = latest.blocker_slot != null && latest.blocker_slot < 10 ? ` (${slotLabelFn(latest.blocker_slot)})` : '';

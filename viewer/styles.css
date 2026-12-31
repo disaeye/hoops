@@ -3121,6 +3121,12 @@ body.inspector-collapsed .left-col {
   fill: #34d399;
 }
 
+.pb-chain-node-branched {
+  font-size: 9.5px;
+  font-weight: 700;
+  fill: #c4b5fd;
+}
+
 .pb-chain-node-blocked {
   font-size: 9.5px;
   font-weight: 700;
@@ -3230,6 +3236,12 @@ body.inspector-collapsed .left-col {
   color: #6ee7b7;
   background: rgba(16, 185, 129, 0.16);
   border-color: rgba(52, 211, 153, 0.42);
+}
+
+.live-chain-badge.branched {
+  color: #ddd6fe;
+  background: rgba(139, 92, 246, 0.18);
+  border-color: rgba(167, 139, 250, 0.48);
 }
 
 .live-chain-badge.blocked {

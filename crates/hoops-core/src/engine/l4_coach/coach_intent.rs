@@ -1247,6 +1247,10 @@ impl SimulationEngine {
 
         // 半场阵地战术必须等进攻方真正落入前场（球进前场、至少 4 名进攻球员跨过中线 x=0），
         // 且若起手步是持球挡拆/手递手发起，在进攻时间充裕时等待指定持球发起人接球后再启动 Step 0 计时。
+        // 球已在投篮飞行途中时，战术步已进入终结结算，不再推进计时或误判超时阻塞。
+        if self.state.ball.ball_state == crate::enums::BallState::ShotFlight {
+            return;
+        }
         if !is_inbound_action
             && self.state.game_phase == GamePhase::LiveBall
             && self.state.possession_tick > 0
@@ -1491,7 +1495,7 @@ impl SimulationEngine {
                         adv.situation
                             == crate::engine::l3_cognition::advantage::CourtSituation::AdvantageLive
                     });
-                (adv_live, elapsed >= timeout_ds)
+                (adv_live, elapsed >= timeout_ds.max(setup_eta_ds))
             }
         };
 
@@ -1567,7 +1571,12 @@ impl SimulationEngine {
                 } else {
                     next_phase
                 };
-            let is_blocked = denied_or_stalled
+            let is_advantage_window = matches!(
+                advance_on,
+                CompiledStepAdvanceCond::AdvantageCreated { .. }
+            );
+            let mut diag_if_needed: Option<(crate::engine::l3_cognition::BlockReason, u8)> = None;
+            let mut is_blocked = denied_or_stalled
                 || matches!(
                     matched_branch_cond,
                     Some(
@@ -1575,9 +1584,24 @@ impl SimulationEngine {
                             | crate::tactical_ir::BranchCondition::DeniedOrStall
                     )
                 );
+            // 开放式阅读窗（AdvantageCreated）若未触发显式受阻支路，仅在物理诊断出真实防守破坏
+            // （夹击/断传/弱侧Tag/换防/沉退）时记为 Blocked；常规阵地防住第一波后平稳流转下一拍视为正常完成。
+            if denied_or_stalled && matched_branch_cond.is_none() && is_advantage_window {
+                let diag = self.diagnose_step_block(off_idx, &step_copy, &context.role_bindings);
+                if matches!(
+                    diag.0,
+                    crate::engine::l3_cognition::BlockReason::Stalled
+                        | crate::engine::l3_cognition::BlockReason::None
+                ) {
+                    is_blocked = false;
+                } else {
+                    diag_if_needed = Some(diag);
+                }
+            }
             if is_blocked {
-                let (mut reason, blocker) =
-                    self.diagnose_step_block(off_idx, &step_copy, &context.role_bindings);
+                let (mut reason, blocker) = diag_if_needed.unwrap_or_else(|| {
+                    self.diagnose_step_block(off_idx, &step_copy, &context.role_bindings)
+                });
                 if let Some(bc) = matched_branch_cond {
                     reason = match bc {
                         crate::tactical_ir::BranchCondition::DefenseSwitch => {
