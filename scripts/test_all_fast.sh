@@ -34,9 +34,9 @@ if [[ "$mode" == "quick" ]]; then
   exec cargo "${lld_args[@]}" test --locked --profile test-fast \
     -p hoops-spec -p hoops-core --lib \
     --test architecture_boundaries \
-    --test physics_axioms \
+    --test physics_and_rules \
     --test physics_budget \
-    --test rebound_allocation \
+    --test slice_and_protocol \
     --test basketball_realism_invariants \
     "$@"
 fi

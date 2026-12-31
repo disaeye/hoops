@@ -20,8 +20,7 @@ run_g0() {
   cargo test --locked --release -p hoops-core \
     --test architecture_boundaries \
     --test physics_budget \
-    --test slice_checkpoint \
-    --test slice_runner \
+    --test slice_and_protocol \
     -- --test-threads=1
 }
 
@@ -33,11 +32,7 @@ run_g1() {
 
 run_g2() {
   cargo test --locked --release -p hoops-core \
-    --test emergence_v2_counterfactuals \
-    --test phase2_1v1_duel \
-    --test phase3_2v2_pnr \
-    --test phase4_3v3_advantage_transfer \
-    --test phase5_5v5_team_identity \
+    --test emergence_counterfactuals \
     -- --test-threads=1
 }
 
