@@ -435,22 +435,29 @@ fn off_ball_def_face_target(
         if mb.staleness_ticks < 6 && m_len > 0.25 {
             return mb.pos_xy;
         }
-        // 对位人已离开旧记忆点：向背离持球方向（盲区半空间）快速扫视重捕
+        // 对位人已离开旧记忆点：先扫视侧向盲区，深失视后按 4 象限周期 360° 主动扫视（含持球侧半空间），
+        // 避免永久锁死在背对前场/球的单一方向而无法重捕已快下至前场的对位人。
         if b_len > 0.15 {
             let ubx = bx_raw / b_len;
             let uby = by_raw / b_len;
+            let mut px = -uby;
+            let mut py = ubx;
+            let ref_x = if m_len > 0.25 { mx_raw } else { -my_xy[0] };
+            let ref_y = if m_len > 0.25 { my_raw } else { -my_xy[1] };
+            if px * ref_x + py * ref_y < 0.0 {
+                px = -px;
+                py = -py;
+            }
             if mb.staleness_ticks < 9 {
-                let mut px = -uby;
-                let mut py = ubx;
-                let ref_x = if m_len > 0.25 { mx_raw } else { -my_xy[0] };
-                let ref_y = if m_len > 0.25 { my_raw } else { -my_xy[1] };
-                if px * ref_x + py * ref_y < 0.0 {
-                    px = -px;
-                    py = -py;
-                }
                 return [my_xy[0] + px * 3.0, my_xy[1] + py * 3.0];
             }
-            return [my_xy[0] - ubx * 3.0, my_xy[1] - uby * 3.0];
+            let phase = ((mb.staleness_ticks - 9) / 3) % 4;
+            return match phase {
+                0 => [my_xy[0] - ubx * 3.0, my_xy[1] - uby * 3.0],
+                1 => [my_xy[0] + ubx * 3.0, my_xy[1] + uby * 3.0],
+                2 => [my_xy[0] + px * 3.0, my_xy[1] + py * 3.0],
+                _ => [my_xy[0] - px * 3.0, my_xy[1] - py * 3.0],
+            };
         }
         return mb.pos_xy;
     }
@@ -3455,7 +3462,16 @@ mod potential_field_tests {
             + (sweep[1] - my_xy[1]) * (ball_xy[1] - my_xy[1]);
         assert!(
             dot_ball < 0.0,
-            "deep stale scan must sweep opposite the ball"
+            "deep stale scan phase 0 must sweep opposite the ball"
+        );
+
+        man.staleness_ticks = 12;
+        let sweep_ball = off_ball_def_face_target(my_xy, ball_xy, Some(&man));
+        let dot_ball_phase1 = (sweep_ball[0] - my_xy[0]) * (ball_xy[0] - my_xy[0])
+            + (sweep_ball[1] - my_xy[1]) * (ball_xy[1] - my_xy[1]);
+        assert!(
+            dot_ball_phase1 > 0.0,
+            "deep stale scan phase 1 must sweep back toward the ball/frontcourt hemisphere"
         );
     }
 
@@ -3471,7 +3487,7 @@ mod potential_field_tests {
         let mut man_a = make_actor(-man_h.pos_xy[0], -man_h.pos_xy[1], 0.0, 0.0);
         man_a.visible = true;
 
-        for stale in [0u16, 3, 7, 10] {
+        for stale in [0u16, 3, 7, 10, 12, 15, 18] {
             man_h.staleness_ticks = stale;
             man_a.staleness_ticks = stale;
             man_h.visible = stale == 0;

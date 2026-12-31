@@ -2257,8 +2257,17 @@ impl SimulationEngine {
             stunt_split_xy,
             xout_split_xy,
         ];
-        let mut terminal_loss = [0.0_f64; 15];
+        // 防守三秒踏出锚点仅在己方正处于防守三秒区且存在三秒违例紧迫度时才物理有效；
+        // 否则在后场/中场会变成零路程局部陷阱（dt_go ≈ 0），诱发退防球员滞留后场不动。
+        let allow_tap_out = def3s_urgency > 0.0
+            && self
+                .geom
+                .is_in_paint(ctx.my_xy[0], ctx.my_xy[1], ctx.attack_dir, 0.20);
+        let mut terminal_loss = [f64::INFINITY; 15];
         for g in 0..15 {
+            if !allow_tap_out && (g == 10 || g == 11) {
+                continue;
+            }
             terminal_loss[g] = eval_static_loss(terminal_anchors[g]);
         }
 
@@ -2285,6 +2294,9 @@ impl SimulationEngine {
             let mut l_go = f64::INFINITY;
             let mut g_best = 0usize;
             for g in 0..15 {
+                if !allow_tap_out && (g == 10 || g == 11) {
+                    continue;
+                }
                 let dt_go = kinematic_arrival_time_s(
                     x_next,
                     v_next,

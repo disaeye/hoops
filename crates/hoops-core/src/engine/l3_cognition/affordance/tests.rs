@@ -1552,10 +1552,15 @@ mod m9_m10_architecture_tests {
         );
         let mut sink = NullSimSink;
         let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        let mut recorded_cmds = Vec::new();
         let mut planted_ticks = 0usize;
         let mut rub_drive_ticks = 0usize;
         for _ in 0..1200 {
-            let _ = engine.step(&mut sink);
+            let _ = crate::engine::batch_driver::step_with_batch_ai(
+                &mut engine,
+                &mut sink,
+                &mut recorded_cmds,
+            );
             if engine.state.game_phase != crate::enums::GamePhase::LiveBall
                 || !engine.state.ball_in_frontcourt
             {
@@ -1937,5 +1942,64 @@ mod m9_m10_architecture_tests {
             mid_h > base_h && mid_a > base_a,
             "TowardMiddle must steer more inward than TowardBaseline symmetrically: mid=({mid_h:.3},{mid_a:.3}) vs base=({base_h:.3},{base_a:.3})"
         );
+    }
+
+    #[test]
+    fn transition_backcourt_defender_sprints_to_frontcourt_without_tapout_trap_symmetrically() {
+        for (off_idx, def_idx, sgn) in [(0usize, 1usize, 1.0_f64), (1usize, 0usize, -1.0_f64)] {
+            let mut engine = make_live_engine(141 + off_idx as u64);
+            engine.state.possession_side = Some(if off_idx == 0 {
+                CommandSide::Home
+            } else {
+                CommandSide::Away
+            });
+            engine.state.ball_in_frontcourt = true;
+            let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+            let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+            let rim_xy = engine.geom.rim_xy(sgn);
+            // 5 名进攻球员全部落入前场，4 名防守人已回防，唯独 pos=2 防守人滞留在进攻方后场
+            for p in 0..5 {
+                let r = usize::from(off_lineup[p]);
+                engine.state.players[r].x_m = rim_xy.0 - sgn * (4.5 + p as f64 * 0.9);
+                engine.state.players[r].y_m = sgn * ((p as f64 - 2.0) * 2.2);
+                engine.state.players[r].vx_m_s = 0.0;
+                engine.state.players[r].vy_m_s = 0.0;
+
+                let dr = usize::from(def_lineup[p]);
+                if p == 2 {
+                    engine.state.players[dr].x_m = -sgn * 7.6;
+                    engine.state.players[dr].y_m = -sgn * 3.1;
+                } else {
+                    engine.state.players[dr].x_m = rim_xy.0 - sgn * (3.2 + p as f64 * 0.8);
+                    engine.state.players[dr].y_m = sgn * ((p as f64 - 2.0) * 1.9);
+                }
+                engine.state.players[dr].vx_m_s = 0.0;
+                engine.state.players[dr].vy_m_s = 0.0;
+                engine.state.players[dr].facing_rad = if sgn > 0.0 {
+                    0.0
+                } else {
+                    std::f64::consts::PI
+                };
+                engine.state.players[dr].paint_timer_ds = 0;
+            }
+            engine.state.ball.owner_slot = Some((off_idx * 5) as u8);
+            engine.state.ball.ball_state = crate::enums::BallState::Held;
+            *engine.state.defense_plans[def_idx].matchups_mut() = [0, 1, 2, 3, 4];
+            engine.update_all_player_beliefs();
+
+            let def_slot = def_idx * 5 + 2;
+            let out = engine.extract_affordances(def_slot, off_idx, def_idx);
+            let best = out
+                .as_slice()
+                .iter()
+                .max_by(|a, b| (a.expected_value + a.spacing_value + a.coach_alignment - a.risk_cost).total_cmp(&(b.expected_value + b.spacing_value + b.coach_alignment - b.risk_cost)))
+                .expect("trailing backcourt defender must generate an affordance");
+            let progress_toward_frontcourt = (best.target_xy[0] - (-sgn * 7.6)) * sgn;
+            assert!(
+                progress_toward_frontcourt > 0.5,
+                "backcourt defender must sprint toward frontcourt, not freeze at tap_out trap (def_idx={def_idx}, tgt={:?}, progress={progress_toward_frontcourt:.3})",
+                best.target_xy
+            );
+        }
     }
 }
