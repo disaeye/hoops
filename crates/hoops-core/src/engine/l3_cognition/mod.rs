@@ -2290,6 +2290,9 @@ mod wave3_tests {
             role_names: vec!["handler".into(), "wing".into()],
         });
         engine.state.ball.owner_slot = Some(0);
+        let h0 = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        engine.state.players[h0].x_m = 6.0;
+        engine.state.players[h0].y_m = 0.0;
         engine.state.shot_clock_ds = Some(140);
         engine.state.active_play_id[0] = crate::PlayId::new("first_action").expect("id");
         engine.state.play_phase_idx[0] = 0;

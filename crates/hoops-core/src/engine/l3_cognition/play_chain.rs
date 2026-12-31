@@ -5,18 +5,23 @@
 //! - `Pending`：等待进攻进入前场或原语前置收敛
 //! - `Active`：原语正在球场物理展开
 //! - `Succeeded`：物理通顺达成 `advance_on`，推进下一跳
-//! - `Blocked`：被防守在物理上阻断（附精确 `BlockReason` 与 `blocker_slot`），触发分支或重选
+//! - `Branched`：顺畅阅读防守策略（如沉退、换防、联防）切入反制分支，非阻塞
+//! - `Blocked`：被防守在物理上阻断或超时停滞（附精确 `BlockReason` 与 `blocker_slot`）
 
 use serde::{Deserialize, Serialize};
 
 use super::chain_physics::{
     eval_screen_geometry, pass_lane_time_margin_s, rigid_clearance_m, roller_seal_offset_m,
-    roller_threatens_rim, BlockReason, DEFAULT_BODY_HALF_WIDTH_M,
+    roller_threatens_rim, BlockReason,
 };
 use super::harness::PublicCue;
+use crate::config_ir::AttrIdx;
 use crate::engine::SimulationEngine;
 use crate::enums::ROSTER_IDX_NONE;
-use crate::tactical_ir::{CompiledActionStep, CompiledCoopPrimitive, CompiledStepAdvanceCond};
+use crate::tactical_ir::{
+    ActiveTacticalContext, CompiledActionStep, CompiledActionTrigger, CompiledCoopPrimitive,
+    CompiledStepAdvanceCond,
+};
 
 /// 战术链路单步环节状态（0-alloc、`Copy`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -28,6 +33,7 @@ pub enum LinkStatus {
     Active = 1,
     Succeeded = 2,
     Blocked = 3,
+    Branched = 4,
 }
 
 /// 战术链路环节跃迁事件（定长 `Copy`，无堆分配，可直接序列化给回放/实时流与赛后漏斗）。
@@ -141,7 +147,7 @@ impl SimulationEngine {
     }
 
     /// 辅助：按本队战术角色编号在场上 5 人中查找对应槽位（0..10）。
-    fn find_slot_for_role(&self, off_idx: usize, role_bindings: &[u16; 5], role_id: u16) -> Option<usize> {
+    pub(crate) fn find_slot_for_role(&self, off_idx: usize, role_bindings: &[u16; 5], role_id: u16) -> Option<usize> {
         (0..5)
             .find(|&p| {
                 self.state.team_states[off_idx].active_lineup_slots[p] != ROSTER_IDX_NONE
@@ -150,23 +156,308 @@ impl SimulationEngine {
             .map(|p| off_idx * 5 + p)
     }
 
-    /// 辅助：获取指定槽位球员的最大无球速度与肩半宽。
-    fn slot_kinematics(&self, slot: usize) -> (f64, f64) {
+    /// 辅助：获取指定槽位球员的最大无球速度与肩半宽（非激活槽位返回 `None`，零硬编码兜底）。
+    pub(crate) fn slot_kinematics(&self, slot: usize) -> Option<(f64, f64)> {
         let team = slot / 5;
         let pos = slot % 5;
         let r = self.state.team_states[team].active_lineup_slots[pos];
         if r == ROSTER_IDX_NONE {
-            return (6.0, DEFAULT_BODY_HALF_WIDTH_M);
+            return None;
         }
         let snap = &self.teams[team].players[usize::from(r) % 15];
-        (
-            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap),
+        Some((
+            crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                &self.tunables,
+                snap,
+            ),
             snap.physical.shoulder_half_width_m(),
-        )
+        ))
     }
 
-    /// 由当前步骤原语与球员真实位置、速度、臂展推导物理到位所需时间（单位 ds，0-alloc）。
-    /// 避免在协同双方尚未物理跑达交汇点时就因静态短超时被误判为停滞。
+    /// 辅助：基于球员真实臂展计算单臂横向拦截半径（米）。
+    fn slot_deflect_reach_m(&self, slot: usize) -> Option<f64> {
+        let team = slot / 5;
+        let pos = slot % 5;
+        let r = self.state.team_states[team].active_lineup_slots[pos];
+        if r == ROSTER_IDX_NONE {
+            return None;
+        }
+        let snap = &self.teams[team].players[usize::from(r) % 15];
+        Some(0.5 * snap.physical.wingspan_cm / 100.0)
+    }
+
+    /// 辅助：复用 L2 物理层传球速度公式估算指定槽位球员的常规传球速度（m/s）。
+    fn slot_pass_speed_mps(&self, slot: usize) -> Option<f64> {
+        let team = slot / 5;
+        let pos = slot % 5;
+        let r = self.state.team_states[team].active_lineup_slots[pos];
+        if r == ROSTER_IDX_NONE {
+            return None;
+        }
+        let snap = &self.teams[team].players[usize::from(r) % 15];
+        Some(crate::engine::l2_rules::pass_flight::estimate_pass_speed_mps(
+            snap.attributes[AttrIdx::PassAccuracy],
+            snap.attributes[AttrIdx::Strength],
+        ))
+    }
+
+    /// 判定某位置是否处于前场外线战术发起区（纯 `CourtGeometry` 推导，NBA/FIBA 自适应、180° 对称）：
+    /// 必须位于进攻前场、在底角三分拐点之上（非底角终结点），且不在油漆区内。
+    pub(crate) fn is_in_initiation_zone(&self, off_idx: usize, pos_xy: [f64; 2]) -> bool {
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let depth = pos_xy[0] * attack_dir;
+        if depth <= 0.0 {
+            return false;
+        }
+        let dx_from_endline = self.geom.half_length_m - depth;
+        if dx_from_endline <= self.geom.corner_break_dx() {
+            return false;
+        }
+        let in_paint = dx_from_endline <= self.geom.paint_length_m
+            && libm::fabs(pos_xy[1]) <= self.geom.paint_width_m * 0.5;
+        !in_paint
+    }
+
+    /// 判定当前战术步骤是否包含掩护/手递手协作原语。
+    #[inline]
+    pub(crate) fn step_has_screen_primitive(step: &CompiledActionStep) -> bool {
+        step.primitives.iter().flatten().any(|pr| {
+            matches!(
+                pr,
+                CompiledCoopPrimitive::BallScreen { .. }
+                    | CompiledCoopPrimitive::OffBallScreen { .. }
+                    | CompiledCoopPrimitive::Dho { .. }
+            )
+        })
+    }
+
+    /// 返回步骤指定的持球发起角色（用于 Step 0 发起人门控与二次发起权判定）。
+    pub(crate) fn step_onball_initiator_role(step: &CompiledActionStep) -> Option<u16> {
+        for prim in step.primitives.iter().flatten() {
+            match *prim {
+                CompiledCoopPrimitive::BallScreen { handler_role, .. } => {
+                    return Some(handler_role);
+                }
+                CompiledCoopPrimitive::Dho { handler_role, .. } => {
+                    return Some(handler_role);
+                }
+                CompiledCoopPrimitive::GhostSlip {
+                    beneficiary_role, ..
+                } => {
+                    return Some(beneficiary_role);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// 判定当前持球槽位是否具备二次战术发起/叫号权（第一性原理，零槽位/角色硬编码）：
+    /// 1) 必须身处前场外线发起区（非油漆区/底角终结点）；
+    /// 2) 必须是本队场上组织能力最高的主控（`BallHandle + PassVision + PassAccuracy`），
+    ///    或是当前战术起手步明确指定的持球发起/策应轴心角色。
+    pub(crate) fn slot_can_initiate_play(
+        &self,
+        off_idx: usize,
+        owner_slot: usize,
+        context: &ActiveTacticalContext,
+        current_action: Option<&CompiledActionTrigger>,
+    ) -> bool {
+        let pos = owner_slot % 5;
+        let owner_r = self.state.team_states[off_idx].active_lineup_slots[pos];
+        if owner_r == ROSTER_IDX_NONE {
+            return false;
+        }
+        let op = &self.state.players[usize::from(owner_r)];
+        if !self.is_in_initiation_zone(off_idx, [op.x_m, op.y_m]) {
+            return false;
+        }
+        let owner_role = context.role_bindings[pos];
+        if let Some(action) = current_action {
+            if let Some(step0) = action.steps[0].as_ref() {
+                for prim in step0.primitives.iter().flatten() {
+                    let is_step0_hub = match *prim {
+                        CompiledCoopPrimitive::BallScreen { handler_role, .. } => {
+                            owner_role == handler_role
+                        }
+                        CompiledCoopPrimitive::Dho { handler_role, .. } => {
+                            owner_role == handler_role
+                        }
+                        CompiledCoopPrimitive::GhostSlip {
+                            beneficiary_role, ..
+                        } => owner_role == beneficiary_role,
+                        _ => false,
+                    };
+                    if is_step0_hub {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 否则仅允许本队当前在场组织能力最高的主控发起二次战术
+        let playmaking_score = |r: u8| -> u16 {
+            let snap = &self.teams[off_idx].players[usize::from(r) % 15];
+            u16::from(snap.attributes[AttrIdx::BallHandle])
+                + u16::from(snap.attributes[AttrIdx::PassVision])
+                + u16::from(snap.attributes[AttrIdx::PassAccuracy])
+        };
+        let my_score = playmaking_score(owner_r);
+        let mut max_score = my_score;
+        for &r in &self.state.team_states[off_idx].active_lineup_slots {
+            if r != ROSTER_IDX_NONE {
+                max_score = max_score.max(playmaking_score(r));
+            }
+        }
+        my_score == max_score
+    }
+
+    /// 基于纯公开 `WorldBelief` 与 `CourtGeometry` 观测对手是否落位联防（零读取对手私有 `CoachIntent`）。
+    ///
+    /// 篮球第一性原理：当至少 4 名防守人收缩在三分线内构成区域壳，且其中至少 3 名防守人
+    /// 与最近进攻人的距离超过自身一步扑防半径（即守区域而非贴人）时，进攻方公开识别为联防。
+    pub(crate) fn observe_zone_shell_from_belief(&self, off_idx: usize) -> bool {
+        let def_idx = 1 - off_idx;
+        let observer_slot = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&s| s < 10 && s / 5 == off_idx)
+            .or_else(|| {
+                (0..5)
+                    .find(|&p| {
+                        self.state.team_states[off_idx].active_lineup_slots[p] != ROSTER_IDX_NONE
+                    })
+                    .map(|p| off_idx * 5 + p)
+            });
+        let Some(obs_slot) = observer_slot else {
+            return false;
+        };
+        let belief = &self.player_harnesses[obs_slot].belief;
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let rim_xy = self.geom.rim_xy(attack_dir);
+
+        let mut fc_defenders = 0u8;
+        let mut inside_arc = 0u8;
+        let mut detached_zone_defenders = 0u8;
+        for d_pos in 0..5 {
+            let d_slot = def_idx * 5 + d_pos;
+            let ds = &belief.actors[d_slot];
+            if !ds.active || ds.pos_xy[0] * attack_dir <= 0.0 {
+                continue;
+            }
+            fc_defenders += 1;
+            let def_rim_dist = libm::hypot(ds.pos_xy[0] - rim_xy.0, ds.pos_xy[1] - rim_xy.1);
+            if def_rim_dist <= self.geom.three_arc_radius_m {
+                inside_arc += 1;
+                let mut nearest_off = f64::INFINITY;
+                for o_pos in 0..5 {
+                    let o_slot = off_idx * 5 + o_pos;
+                    let os = &belief.actors[o_slot];
+                    if !os.active {
+                        continue;
+                    }
+                    let d = libm::hypot(ds.pos_xy[0] - os.pos_xy[0], ds.pos_xy[1] - os.pos_xy[1]);
+                    if d < nearest_off {
+                        nearest_off = d;
+                    }
+                }
+                let step_reach = self
+                    .slot_kinematics(d_slot)
+                    .map(|(v, _)| v * super::chain_physics::ONE_STEP_REACTION_S)
+                    .unwrap_or(0.0);
+                if step_reach > 0.0 && nearest_off > step_reach {
+                    detached_zone_defenders += 1;
+                }
+            }
+        }
+        fc_defenders >= 4 && inside_arc >= 4 && detached_zone_defenders >= 3
+    }
+
+    /// 基于纯公开 `WorldBelief` 与球场状态观测对手是否实施全场紧逼（零读取对手私有 `CoachIntent`）。
+    pub(crate) fn observe_full_court_press_from_belief(&self, off_idx: usize) -> bool {
+        let def_idx = 1 - off_idx;
+        if self.state.full_court_press[def_idx] {
+            return true;
+        }
+        if self.state.ball_in_frontcourt {
+            return false;
+        }
+        let observer_slot = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&s| s < 10 && s / 5 == off_idx)
+            .or_else(|| {
+                (0..5)
+                    .find(|&p| {
+                        self.state.team_states[off_idx].active_lineup_slots[p] != ROSTER_IDX_NONE
+                    })
+                    .map(|p| off_idx * 5 + p)
+            });
+        let Some(obs_slot) = observer_slot else {
+            return false;
+        };
+        let belief = &self.player_harnesses[obs_slot].belief;
+        let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
+        let mut backcourt_pressers = 0u8;
+        for d_pos in 0..5 {
+            let d_slot = def_idx * 5 + d_pos;
+            let ds = &belief.actors[d_slot];
+            if ds.active && ds.pos_xy[0] * attack_dir < 0.0 {
+                backcourt_pressers += 1;
+            }
+        }
+        backcourt_pressers >= 2
+    }
+
+    /// 估算从当前持球人把球传到 `target_slot` 所需的物理传球飞行与接球稳态 tick 数（零硬编码兜底）。
+    pub(crate) fn physical_entry_pass_eta_ds(
+        &self,
+        off_idx: usize,
+        target_slot: usize,
+        cap_ds: u8,
+    ) -> u16 {
+        if self.state.ball.owner_slot == Some(target_slot as u8) {
+            return 0;
+        }
+        let target_r = self.state.team_states[off_idx].active_lineup_slots[target_slot % 5];
+        if target_r == ROSTER_IDX_NONE {
+            return 0;
+        }
+        let tp = &self.state.players[usize::from(target_r)];
+        let Some((from_xy, pass_speed)) = self
+            .state
+            .ball
+            .owner_slot
+            .map(usize::from)
+            .filter(|&s| s < 10 && s / 5 == off_idx)
+            .and_then(|owner_slot| {
+                let owner_r = self.state.team_states[off_idx].active_lineup_slots[owner_slot % 5];
+                if owner_r == ROSTER_IDX_NONE {
+                    return None;
+                }
+                let op = &self.state.players[usize::from(owner_r)];
+                let v = self.slot_pass_speed_mps(owner_slot)?;
+                Some(([op.x_m, op.y_m], v))
+            })
+            .or_else(|| {
+                let v = self.slot_pass_speed_mps(target_slot)?;
+                Some(([self.state.ball.position_m[0], self.state.ball.position_m[1]], v))
+            })
+        else {
+            return 0;
+        };
+        let dist = libm::hypot(tp.x_m - from_xy[0], tp.y_m - from_xy[1]);
+        // 至少计入 2 tick（传球出手 + 接球稳态）
+        u16::from(super::chain_physics::kinematic_eta_ticks(
+            dist, pass_speed, 2, cap_ds,
+        ))
+    }
+
+    /// 由当前步骤原语与球员真实位置、速度、臂展、传球速度推导物理到位所需时间（单位 ds，0-alloc）。
+    /// 避免在协同双方尚未物理跑达交汇点或传球尚未完成时就因静态短超时被误判为停滞。
     pub(crate) fn step_physical_setup_eta_ds(
         &self,
         off_idx: usize,
@@ -202,20 +493,18 @@ impl SimulationEngine {
                         r_snap.physical.wingspan_cm,
                     );
                     let dist = libm::hypot(hp.x_m - rp.x_m, hp.y_m - rp.y_m);
-                    let (r_speed, _) = self.slot_kinematics(r_slot);
+                    let Some((r_speed, _)) = self.slot_kinematics(r_slot) else {
+                        continue;
+                    };
                     let travel_eta = u16::from(super::chain_physics::kinematic_eta_ticks(
                         (dist - reach).max(0.0),
                         r_speed,
                         0,
                         cap_ds,
                     ));
-                    // 若球尚未交到轴心手中，额外计入一次起手传球飞行与接球稳态时间（约 1.0s）
-                    let entry_overhead = if self.state.ball.owner_slot == Some(h_slot as u8) {
-                        0
-                    } else {
-                        10
-                    };
-                    max_eta_ds = max_eta_ds.max((travel_eta + entry_overhead).min(u16::from(cap_ds)));
+                    let entry_overhead = self.physical_entry_pass_eta_ds(off_idx, h_slot, cap_ds);
+                    max_eta_ds =
+                        max_eta_ds.max((travel_eta + entry_overhead).min(u16::from(cap_ds)));
                 }
                 CompiledCoopPrimitive::BallScreen {
                     handler_role,
@@ -235,8 +524,11 @@ impl SimulationEngine {
                     }
                     let hp = &self.state.players[usize::from(hr)];
                     let sp = &self.state.players[usize::from(sr)];
-                    let (s_speed, s_hw) = self.slot_kinematics(s_slot);
-                    let (_, h_hw) = self.slot_kinematics(h_slot);
+                    let (Some((s_speed, s_hw)), Some((_, h_hw))) =
+                        (self.slot_kinematics(s_slot), self.slot_kinematics(h_slot))
+                    else {
+                        continue;
+                    };
                     let clearance = super::chain_physics::rigid_clearance_m(h_hw, s_hw);
                     let dist = libm::hypot(hp.x_m - sp.x_m, hp.y_m - sp.y_m);
                     let travel_eta = u16::from(super::chain_physics::kinematic_eta_ticks(
@@ -245,9 +537,58 @@ impl SimulationEngine {
                         0,
                         cap_ds,
                     ));
+                    let entry_overhead = self.physical_entry_pass_eta_ds(off_idx, h_slot, cap_ds);
+                    max_eta_ds =
+                        max_eta_ds.max((travel_eta + entry_overhead).min(u16::from(cap_ds)));
+                }
+                CompiledCoopPrimitive::OffBallScreen {
+                    screener_role,
+                    beneficiary_role,
+                    ..
+                } => {
+                    let (Some(b_slot), Some(s_slot)) = (
+                        self.find_slot_for_role(off_idx, role_bindings, beneficiary_role),
+                        self.find_slot_for_role(off_idx, role_bindings, screener_role),
+                    ) else {
+                        continue;
+                    };
+                    let br = self.state.team_states[off_idx].active_lineup_slots[b_slot % 5];
+                    let sr = self.state.team_states[off_idx].active_lineup_slots[s_slot % 5];
+                    if br == ROSTER_IDX_NONE || sr == ROSTER_IDX_NONE {
+                        continue;
+                    }
+                    let bp = &self.state.players[usize::from(br)];
+                    let sp = &self.state.players[usize::from(sr)];
+                    let (Some((s_speed, s_hw)), Some((_, b_hw))) =
+                        (self.slot_kinematics(s_slot), self.slot_kinematics(b_slot))
+                    else {
+                        continue;
+                    };
+                    let clearance = super::chain_physics::rigid_clearance_m(b_hw, s_hw);
+                    let dist = libm::hypot(bp.x_m - sp.x_m, bp.y_m - sp.y_m);
+                    let travel_eta = u16::from(super::chain_physics::kinematic_eta_ticks(
+                        (dist - clearance).max(0.0),
+                        s_speed,
+                        0,
+                        cap_ds,
+                    ));
                     max_eta_ds = max_eta_ds.max(travel_eta);
                 }
+                CompiledCoopPrimitive::PostSeal { actor_role, .. } => {
+                    let Some(a_slot) = self.find_slot_for_role(off_idx, role_bindings, actor_role)
+                    else {
+                        continue;
+                    };
+                    let entry_eta = self.physical_entry_pass_eta_ds(off_idx, a_slot, cap_ds);
+                    max_eta_ds = max_eta_ds.max(entry_eta);
+                }
                 _ => {}
+            }
+        }
+        if let CompiledStepAdvanceCond::PassCompleted { role_id, .. } = step.advance_on {
+            if let Some(recv_slot) = self.find_slot_for_role(off_idx, role_bindings, role_id) {
+                let pass_eta = self.physical_entry_pass_eta_ds(off_idx, recv_slot, cap_ds);
+                max_eta_ds = max_eta_ds.max(pass_eta);
             }
         }
         max_eta_ds
@@ -255,7 +596,8 @@ impl SimulationEngine {
 
     /// 基于第一性原理物理量判定当前持球人是否遭遇防守夹击（`BlockReason::Blitzed`）。
     ///
-    /// 取代硬编码 `< 1.85m`：当至少两名防守人同时位于持球人 3 倍双人刚体接触跨度内（即两步防守干扰包络内）时，
+    /// 当至少两名防守人同时位于持球人 3 倍双人刚体接触跨度内，且该防守人确实面向持球人施压
+    /// （位于 2 倍贴身包络内，或比任何其他激活进攻队友更靠近持球人，排除无球追防人路过误判）时，
     /// 判定为真实双人夹击，并返回最近协防夹击者槽位。
     pub(crate) fn detect_physical_blitz(&self, off_idx: usize) -> Option<u8> {
         let def_idx = 1 - off_idx;
@@ -267,7 +609,7 @@ impl SimulationEngine {
             .filter(|&s| s < 10 && s / 5 == off_idx)?;
         let belief = &self.player_harnesses[owner_slot].belief;
         let hxy = belief.actors[owner_slot].pos_xy;
-        let (_, h_hw) = self.slot_kinematics(owner_slot);
+        let (_, h_hw) = self.slot_kinematics(owner_slot)?;
         let mut close_count = 0u8;
         let mut closest_slot = 0xFFu8;
         let mut closest_d = f64::INFINITY;
@@ -277,10 +619,34 @@ impl SimulationEngine {
             if !ds.active {
                 continue;
             }
-            let (_, d_hw) = self.slot_kinematics(d_slot);
-            let trap_envelope = rigid_clearance_m(h_hw, d_hw) * 3.0;
+            let Some((_, d_hw)) = self.slot_kinematics(d_slot) else {
+                continue;
+            };
+            let clearance = rigid_clearance_m(h_hw, d_hw);
+            let trap_envelope = clearance * 3.0;
             let d = libm::hypot(ds.pos_xy[0] - hxy[0], ds.pos_xy[1] - hxy[1]);
-            if d <= trap_envelope {
+            if d > trap_envelope {
+                continue;
+            }
+            // 若防守人不在紧贴包络内，则要求其比任何其他进攻队友都更靠近持球人（避免追无球掩护/空切路过误判）
+            let tight_trap = d <= clearance * 2.0;
+            let guarding_handler = tight_trap || {
+                let mut closer_to_other = false;
+                for o_pos in 0..5 {
+                    let o_slot = off_idx * 5 + o_pos;
+                    if o_slot == owner_slot || !belief.actors[o_slot].active {
+                        continue;
+                    }
+                    let oxy = belief.actors[o_slot].pos_xy;
+                    let d_other = libm::hypot(ds.pos_xy[0] - oxy[0], ds.pos_xy[1] - oxy[1]);
+                    if d_other < d {
+                        closer_to_other = true;
+                        break;
+                    }
+                }
+                !closer_to_other
+            };
+            if guarding_handler {
                 close_count = close_count.saturating_add(1);
                 if d < closest_d {
                     closest_d = d;
@@ -305,74 +671,102 @@ impl SimulationEngine {
         let def_idx = 1 - off_idx;
         let attack_dir = crate::rules::attack_direction(self.state.quarter, off_idx);
         let rim_xy = self.geom.rim_xy(attack_dir);
+        let is_screen_step = Self::step_has_screen_primitive(step);
 
-        // 1. 夹击最高优先（双防守人物理封锁持球人包络）
+        // 1. 夹击最高优先（仅采信真实双人物理包夹，或在掩护步采信公开夹击观测）
         if let Some(blitzer) = self.detect_physical_blitz(off_idx) {
             return (BlockReason::Blitzed, blitzer);
         }
-        if self.intent.observed_coverage[off_idx] == 3 {
+        if is_screen_step && self.intent.observed_coverage[off_idx] == 3 {
             return (BlockReason::Blitzed, 0xFF);
         }
 
-        // 2. 传球 / 手递手环节：用物理传球拦截余量 Δt_pass 诊断是被哪名防守人切断路线
-        if let CompiledStepAdvanceCond::PassCompleted { role_id, .. } = step.advance_on {
+        // 2. 传球 / 手递手 / 低位喂球环节：用真实传球速度与真实臂展截断半径计算 Δt_pass
+        let pass_target_role = match step.advance_on {
+            CompiledStepAdvanceCond::PassCompleted { role_id, .. } => Some(role_id),
+            _ => step.primitives.iter().flatten().find_map(|pr| match *pr {
+                CompiledCoopPrimitive::Dho { receiver_role, .. } => Some(receiver_role),
+                CompiledCoopPrimitive::PostSeal { actor_role, .. } => Some(actor_role),
+                _ => None,
+            }),
+        };
+        if let Some(target_role) = pass_target_role {
             if let (Some(owner_slot), Some(recv_slot)) = (
                 self.state
                     .ball
                     .owner_slot
                     .map(usize::from)
                     .filter(|&s| s < 10 && s / 5 == off_idx),
-                self.find_slot_for_role(off_idx, role_bindings, role_id),
+                self.find_slot_for_role(off_idx, role_bindings, target_role),
             ) {
-                let belief = &self.player_harnesses[owner_slot].belief;
-                let p_xy = belief.actors[owner_slot].pos_xy;
-                let t_xy = belief.actors[recv_slot].pos_xy;
-                let mut worst_margin = f64::INFINITY;
-                let mut denier = 0xFFu8;
-                for d_pos in 0..5 {
-                    let d_slot = def_idx * 5 + d_pos;
-                    let ds = &belief.actors[d_slot];
-                    if !ds.active {
-                        continue;
+                if owner_slot != recv_slot {
+                    if let Some(pass_speed) = self.slot_pass_speed_mps(owner_slot) {
+                        let belief = &self.player_harnesses[owner_slot].belief;
+                        let p_xy = belief.actors[owner_slot].pos_xy;
+                        let t_xy = belief.actors[recv_slot].pos_xy;
+                        let mut worst_margin = f64::INFINITY;
+                        let mut denier = 0xFFu8;
+                        for d_pos in 0..5 {
+                            let d_slot = def_idx * 5 + d_pos;
+                            let ds = &belief.actors[d_slot];
+                            if !ds.active {
+                                continue;
+                            }
+                            let (Some((d_v, _)), Some(deflect_reach)) = (
+                                self.slot_kinematics(d_slot),
+                                self.slot_deflect_reach_m(d_slot),
+                            ) else {
+                                continue;
+                            };
+                            let margin = pass_lane_time_margin_s(
+                                p_xy,
+                                t_xy,
+                                pass_speed,
+                                ds.pos_xy,
+                                d_v,
+                                deflect_reach,
+                            );
+                            if margin < worst_margin {
+                                worst_margin = margin;
+                                denier = d_slot as u8;
+                            }
+                        }
+                        if worst_margin <= 0.0 && denier != 0xFF {
+                            return (BlockReason::Denied, denier);
+                        }
                     }
-                    let (d_v, d_hw) = self.slot_kinematics(d_slot);
-                    // 传球速度取常规平传速度 13.0 m/s，拦截半径取 2 倍肩半宽（横向伸臂包络）
-                    let margin = pass_lane_time_margin_s(
-                        p_xy,
-                        t_xy,
-                        13.0,
-                        ds.pos_xy,
-                        d_v,
-                        d_hw * 2.0,
-                    );
-                    if margin < worst_margin {
-                        worst_margin = margin;
-                        denier = d_slot as u8;
-                    }
-                }
-                if worst_margin <= 0.0 && denier != 0xFF {
-                    return (BlockReason::Denied, denier);
                 }
             }
         }
 
-        // 3. 掩护环节：用 eval_screen_geometry 归因 Dropped / Switched 并定位对应防守人
+        // 3. 掩护环节（持球/无球掩护）：用 eval_screen_geometry 归因 Dropped / Switched 并定位对应防守人
         for prim in step.primitives.iter().flatten() {
-            if let CompiledCoopPrimitive::BallScreen {
-                handler_role,
-                screener_role,
-                ..
-            } = *prim
-            {
+            let screen_pair = match *prim {
+                CompiledCoopPrimitive::BallScreen {
+                    handler_role,
+                    screener_role,
+                    ..
+                } => Some((handler_role, screener_role)),
+                CompiledCoopPrimitive::OffBallScreen {
+                    beneficiary_role,
+                    screener_role,
+                    ..
+                } => Some((beneficiary_role, screener_role)),
+                _ => None,
+            };
+            if let Some((b_role, s_role)) = screen_pair {
                 if let (Some(h_slot), Some(s_slot)) = (
-                    self.find_slot_for_role(off_idx, role_bindings, handler_role),
-                    self.find_slot_for_role(off_idx, role_bindings, screener_role),
+                    self.find_slot_for_role(off_idx, role_bindings, b_role),
+                    self.find_slot_for_role(off_idx, role_bindings, s_role),
                 ) {
+                    let (Some((h_v, _)), Some((_, s_hw))) =
+                        (self.slot_kinematics(h_slot), self.slot_kinematics(s_slot))
+                    else {
+                        continue;
+                    };
                     let belief = &self.player_harnesses[h_slot].belief;
                     let h_xy = belief.actors[h_slot].pos_xy;
                     let s_xy = belief.actors[s_slot].pos_xy;
-                    let (h_v, _) = self.slot_kinematics(h_slot);
-                    let (_, s_hw) = self.slot_kinematics(s_slot);
                     let mut best_d = f64::INFINITY;
                     let mut best_def_slot = 0xFFu8;
                     let mut best_def_xy = [0.0, 0.0];
@@ -390,61 +784,85 @@ impl SimulationEngine {
                         }
                     }
                     if best_def_slot != 0xFF {
-                        let (d_v, d_hw) = self.slot_kinematics(usize::from(best_def_slot));
-                        let eval = eval_screen_geometry(
-                            h_xy,
-                            h_v,
-                            Some(best_def_xy),
-                            d_v,
-                            s_xy,
-                            rigid_clearance_m(s_hw, d_hw),
-                            rim_xy,
-                            false,
-                        );
-                        if self.intent.observed_coverage[off_idx] == 2 {
-                            return (BlockReason::Switched, best_def_slot);
-                        }
-                        if self.intent.observed_coverage[off_idx] == 1 {
-                            return (BlockReason::Dropped, best_def_slot);
-                        }
-                        if eval.block_reason != BlockReason::None {
-                            return (eval.block_reason, best_def_slot);
+                        if let Some((d_v, d_hw)) = self.slot_kinematics(usize::from(best_def_slot))
+                        {
+                            let eval = eval_screen_geometry(
+                                h_xy,
+                                h_v,
+                                Some(best_def_xy),
+                                d_v,
+                                s_xy,
+                                rigid_clearance_m(s_hw, d_hw),
+                                rim_xy,
+                                false,
+                            );
+                            if self.intent.observed_coverage[off_idx] == 2 {
+                                return (BlockReason::Switched, best_def_slot);
+                            }
+                            if self.intent.observed_coverage[off_idx] == 1 {
+                                return (BlockReason::Dropped, best_def_slot);
+                            }
+                            if eval.block_reason != BlockReason::None {
+                                return (eval.block_reason, best_def_slot);
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 4. 顺下被弱侧协防 Tag 截断检查
+        // 4. 顺下被弱侧协防 Tag 截断检查（仅限当前步骤参与顺下/空切/卡位的角色，严格使用 roller_seal_offset_m）
         for o_pos in 0..5 {
+            let o_role = role_bindings[o_pos];
+            let is_step_roller = step.primitives.iter().flatten().any(|pr| {
+                matches!(
+                    *pr,
+                    CompiledCoopPrimitive::BallScreen { screener_role, .. } if screener_role == o_role
+                ) || matches!(
+                    *pr,
+                    CompiledCoopPrimitive::GhostSlip { actor_role, .. }
+                        | CompiledCoopPrimitive::PostSeal { actor_role, .. }
+                        if actor_role == o_role
+                )
+            });
+            if !is_step_roller {
+                continue;
+            }
             let o_slot = off_idx * 5 + o_pos;
             let o_belief = &self.player_harnesses[o_slot].belief;
             if o_belief.actors[o_slot].signal_cue != PublicCue::SlipOrRoll as u8 {
                 continue;
             }
             let r_xy = o_belief.actors[o_slot].pos_xy;
-            let (r_v, r_hw) = self.slot_kinematics(o_slot);
+            let Some((r_v, r_hw)) = self.slot_kinematics(o_slot) else {
+                continue;
+            };
             for d_pos in 0..5 {
                 let d_slot = def_idx * 5 + d_pos;
                 let ds = &o_belief.actors[d_slot];
                 if !ds.active {
                     continue;
                 }
-                let (d_v, d_hw) = self.slot_kinematics(d_slot);
+                let Some((d_v, d_hw)) = self.slot_kinematics(d_slot) else {
+                    continue;
+                };
                 let tag_off = roller_seal_offset_m(d_hw, r_hw);
                 if roller_threatens_rim(r_xy, r_v, rim_xy, ds.pos_xy, d_v, tag_off)
-                    && libm::hypot(ds.pos_xy[0] - r_xy[0], ds.pos_xy[1] - r_xy[1]) <= tag_off * 1.35
+                    && libm::hypot(ds.pos_xy[0] - r_xy[0], ds.pos_xy[1] - r_xy[1]) <= tag_off
                 {
                     return (BlockReason::Tagged, d_slot as u8);
                 }
             }
         }
 
-        if self.intent.observed_coverage[off_idx] == 2 {
-            return (BlockReason::Switched, 0xFF);
-        }
-        if self.intent.observed_coverage[off_idx] == 1 {
-            return (BlockReason::Dropped, 0xFF);
+        // 5. 仅在掩护步骤中允许回退到公开挡拆防守观测；非掩护步骤严禁被陈旧粘性标签张冠李戴
+        if is_screen_step {
+            if self.intent.observed_coverage[off_idx] == 2 {
+                return (BlockReason::Switched, 0xFF);
+            }
+            if self.intent.observed_coverage[off_idx] == 1 {
+                return (BlockReason::Dropped, 0xFF);
+            }
         }
         (BlockReason::Stalled, 0xFF)
     }
@@ -757,5 +1175,577 @@ mod tests {
         engine.state.ball.last_pass_completed_tick = 12;
         engine.step_tactical_action(0);
         assert_eq!(engine.state.active_play_id[0], chained_play);
+    }
+    #[test]
+    fn non_initiator_in_corner_or_paint_cannot_hijack_secondary_play() {
+        let spec = make_init_spec(77);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let make_simple = |id: u16, name: &str| {
+            let mut steps: [Option<CompiledActionStep>; MAX_ACTION_STEPS] = [const { None }; MAX_ACTION_STEPS];
+            steps[0] = Some(CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::TimeoutDs { ds: 1 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::BallScreen {
+                        handler_role: 0,
+                        screener_role: 4,
+                        side: ScreenDirection::TowardMiddle,
+                        roll_bias: 0.6,
+                        pop_bias: 0.4,
+                        angle_bias_rad: 0.0,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 0,
+                branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
+            });
+            CompiledActionTrigger {
+                action_id: id,
+                name: PlayId::new(name).unwrap(),
+                min_shot_clock_ds: 60,
+                step_count: 1,
+                steps,
+            }
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0), (1, 1.0)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 160,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let team0 = CompiledTeamGameplan {
+            team_id: 0,
+            role_defs: vec![],
+            situational_profiles: vec![profile],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![make_simple(0, "horns_a"), make_simple(1, "horns_b")],
+            read_rule_sets: vec![],
+            team_gameplans: vec![team0],
+            role_names: vec![],
+        });
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.possession_id = 5;
+        engine.state.shot_clock_ds = Some(180);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.active_play_id[0] = PlayId::new("horns_a").unwrap();
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+
+        // 1) 让非主控（槽位 4 大个）站在油漆区内持球，Step 0 完成后应记为 Succeeded，但绝不允许原地乱换战术
+        let big_r = usize::from(engine.state.team_states[0].active_lineup_slots[4]);
+        engine.state.players[big_r].x_m = engine.geom.half_length_m - 2.0;
+        engine.state.players[big_r].y_m = 0.5;
+        engine.state.ball.owner_slot = Some(4);
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.active_play_id[0].as_str(), "horns_a");
+        assert!(
+            engine
+                .chain_events()
+                .iter()
+                .any(|e| e.step_idx == 0 && e.status == LinkStatus::Succeeded),
+            "TimeoutDs completing its duration must record Succeeded, not Blocked"
+        );
+
+        // 2) 主控（槽位 0）在底角三分线外（非外线发起区）持球，也不应原地重抽战术
+        let pg_r = usize::from(engine.state.team_states[0].active_lineup_slots[0]);
+        engine.state.players[pg_r].x_m = engine.geom.half_length_m - 1.5;
+        engine.state.players[pg_r].y_m = engine.geom.corner_three_dist_m + 0.3;
+        engine.state.ball.owner_slot = Some(0);
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.active_play_id[0].as_str(), "horns_a");
+
+        // 3) 主控回到弧顶发起区持球，才合法衔接二次战术
+        engine.state.players[pg_r].x_m = 5.5;
+        engine.state.players[pg_r].y_m = 0.0;
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.active_play_id[0].as_str(), "horns_b");
+    }
+
+    #[test]
+    fn screen_contact_succeeds_on_clean_drop_plane_clear_and_ignores_unrelated_screen() {
+        let spec = make_init_spec(88);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let mut steps: [Option<CompiledActionStep>; MAX_ACTION_STEPS] = [const { None }; MAX_ACTION_STEPS];
+        steps[0] = Some(CompiledActionStep {
+            advance_on: CompiledStepAdvanceCond::ScreenContact { timeout_ds: 20 },
+            primitive_count: 1,
+            primitives: [
+                Some(CompiledCoopPrimitive::BallScreen {
+                    handler_role: 0,
+                    screener_role: 4,
+                    side: ScreenDirection::TowardMiddle,
+                    roll_bias: 0.7,
+                    pop_bias: 0.3,
+                    angle_bias_rad: 0.0,
+                }),
+                None,
+            ],
+            default_next: ACTION_STEP_TERMINAL,
+            branch_count: 0,
+            branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
+        });
+        let action = CompiledActionTrigger {
+            action_id: 0,
+            name: PlayId::new("drop_clear_pnr").unwrap(),
+            min_shot_clock_ds: 40,
+            step_count: 1,
+            steps,
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 160,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let team0 = CompiledTeamGameplan {
+            team_id: 0,
+            role_defs: vec![],
+            situational_profiles: vec![profile],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![action],
+            read_rule_sets: vec![],
+            team_gameplans: vec![team0],
+            role_names: vec![],
+        });
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.active_play_id[0] = PlayId::new("drop_clear_pnr").unwrap();
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+
+        let tc = engine
+            .tactical_context(0, GameSituation::RegularHalfcourt)
+            .unwrap();
+        let h_pos = (0..5).find(|&p| tc.role_bindings[p] == 0).unwrap();
+        let s_pos = (0..5).find(|&p| tc.role_bindings[p] == 4).unwrap();
+        let other_pos = (0..5).find(|&p| p != h_pos && p != s_pos).unwrap();
+        let h_r = engine.state.team_states[0].active_lineup_slots[h_pos];
+        let s_r = engine.state.team_states[0].active_lineup_slots[s_pos];
+        let other_r = engine.state.team_states[0].active_lineup_slots[other_pos];
+        engine.state.ball.owner_slot = Some(h_pos as u8);
+
+        // 1) 无关球员的掩护碰撞不得提前推进指定角色步骤
+        engine.screen_observations[other_pos] = Some(crate::engine::l1_physics::screens::ScreenObservation {
+            screener: other_r,
+            beneficiary: h_r,
+            defender: engine.state.team_states[1].active_lineup_slots[0],
+            ready: true,
+            contact: true,
+            used: true,
+            on_ball: true,
+        });
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.play_phase_idx[0], 0);
+
+        // 2) 指定掩护人立定（无碰撞，模拟防守沉退/绕后），持球人越过掩护平面向篮筐推进 -> 正常 Succeeded
+        engine.screen_observations[other_pos] = None;
+        engine.state.players[usize::from(s_r)].x_m = 6.5;
+        engine.state.players[usize::from(s_r)].y_m = 1.0;
+        engine.state.players[usize::from(h_r)].x_m = 7.4;
+        engine.state.players[usize::from(h_r)].y_m = 0.8;
+        engine.state.players[usize::from(h_r)].vx_m_s = 3.5;
+        engine.state.players[usize::from(h_r)].vy_m_s = -0.3;
+        engine.screen_observations[s_pos] = Some(crate::engine::l1_physics::screens::ScreenObservation {
+            screener: s_r,
+            beneficiary: h_r,
+            defender: engine.state.team_states[1].active_lineup_slots[0],
+            ready: true,
+            contact: false,
+            used: false,
+            on_ball: true,
+        });
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.play_phase_idx[0], 1);
+        assert!(
+            engine
+                .chain_events()
+                .iter()
+                .any(|e| e.step_idx == 0 && e.status == LinkStatus::Succeeded),
+            "clean under/drop screen clear must succeed rather than stall as Blocked"
+        );
+    }
+
+    #[test]
+    fn zone_branch_uses_public_belief_not_opponent_coach_intent() {
+        let spec = make_init_spec(55);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball.owner_slot = Some(0);
+        // 确认即使对手私有 CoachIntent 不是联防，只要公开 WorldBelief 中防线呈紧凑区域壳即可观测到联防
+        let belief = &mut engine.player_harnesses[0].belief;
+        let off_xy = [
+            [4.5, 0.0],
+            [6.5, 6.2],
+            [6.5, -6.2],
+            [12.5, 6.8],
+            [12.5, -6.8],
+        ];
+        for (p, &xy) in off_xy.iter().enumerate() {
+            belief.actors[p].active = true;
+            belief.actors[p].pos_xy = xy;
+        }
+        // 2-3 区域壳：5 名防守人全部收缩在三分线内且远离外线 5-out 射手
+        let zone_def_xy = [
+            [8.2, 1.8],
+            [8.2, -1.8],
+            [10.8, 3.0],
+            [11.2, 0.0],
+            [10.8, -3.0],
+        ];
+        for (p, &xy) in zone_def_xy.iter().enumerate() {
+            belief.actors[5 + p].active = true;
+            belief.actors[5 + p].pos_xy = xy;
+        }
+        assert!(engine.observe_zone_shell_from_belief(0));
+
+        // 若防守人改为人盯人紧贴各自对位，则不得误判为联防
+        for (p, &xy) in off_xy.iter().enumerate() {
+            engine.player_harnesses[0].belief.actors[5 + p].pos_xy = [xy[0] + 0.8, xy[1]];
+        }
+        assert!(!engine.observe_zone_shell_from_belief(0));
+    }
+
+    #[test]
+    fn offball_defender_glued_to_teammate_does_not_false_positive_as_blitz() {
+        let spec = make_init_spec(66);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        engine.state.ball.owner_slot = Some(0);
+        let b = &mut engine.player_harnesses[0].belief;
+        // 持球人在 (6.0, 0.0)，主防人 5 在 (7.0, 0.0)
+        b.actors[0].active = true;
+        b.actors[0].pos_xy = [6.0, 0.0];
+        b.actors[5].active = true;
+        b.actors[5].pos_xy = [7.0, 0.0];
+        // 队友 1（无球掩护/空切路过）在 (6.0, 1.65)，其追防人 6 紧贴队友 1 在 (6.0, 1.55)（距持球人 1.55m > 2*clearance 且更靠近队友 1）
+        b.actors[1].active = true;
+        b.actors[1].pos_xy = [6.0, 1.65];
+        b.actors[6].active = true;
+        b.actors[6].pos_xy = [6.0, 1.55];
+        assert!(
+            engine.detect_physical_blitz(0).is_none(),
+            "defender tightly guarding an off-ball teammate must not trigger false blitz"
+        );
+    }
+    #[test]
+    fn initiation_zone_and_zone_shell_observation_are_180_degree_symmetric() {
+        let spec = make_init_spec(91);
+        let mut eng_h = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let mut eng_a = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        eng_h.state.game_phase = GamePhase::LiveBall;
+        eng_a.state.game_phase = GamePhase::LiveBall;
+
+        // 弧顶外线发起区 / 油漆区 / 底角在 Home(0) 与 Away(1) 180° 镜像下完全一致
+        let probes = [
+            ([5.5, 0.0], true),
+            ([eng_h.geom.half_length_m - 2.0, 0.4], false),
+            (
+                [eng_h.geom.half_length_m - 1.5, eng_h.geom.corner_three_dist_m + 0.3],
+                false,
+            ),
+            ([-4.0, 0.0], false),
+        ];
+        for (xy, expected) in probes {
+            assert_eq!(eng_h.is_in_initiation_zone(0, xy), expected);
+            assert_eq!(eng_a.is_in_initiation_zone(1, [-xy[0], -xy[1]]), expected);
+        }
+
+        // 联防公开观测在 Home(0) 与 Away(1) 180° 镜像下完全一致
+        eng_h.state.ball.owner_slot = Some(0);
+        eng_a.state.ball.owner_slot = Some(5);
+        let off_xy = [
+            [4.5, 0.0],
+            [6.5, 6.2],
+            [6.5, -6.2],
+            [12.5, 6.8],
+            [12.5, -6.8],
+        ];
+        let zone_def_xy = [
+            [8.2, 1.8],
+            [8.2, -1.8],
+            [10.8, 3.0],
+            [11.2, 0.0],
+            [10.8, -3.0],
+        ];
+        for p_idx in 0..5 {
+            eng_h.player_harnesses[0].belief.actors[p_idx].active = true;
+            eng_h.player_harnesses[0].belief.actors[p_idx].pos_xy = off_xy[p_idx];
+            eng_h.player_harnesses[0].belief.actors[5 + p_idx].active = true;
+            eng_h.player_harnesses[0].belief.actors[5 + p_idx].pos_xy = zone_def_xy[p_idx];
+
+            eng_a.player_harnesses[5].belief.actors[5 + p_idx].active = true;
+            eng_a.player_harnesses[5].belief.actors[5 + p_idx].pos_xy =
+                [-off_xy[p_idx][0], -off_xy[p_idx][1]];
+            eng_a.player_harnesses[5].belief.actors[p_idx].active = true;
+            eng_a.player_harnesses[5].belief.actors[p_idx].pos_xy =
+                [-zone_def_xy[p_idx][0], -zone_def_xy[p_idx][1]];
+        }
+        assert!(eng_h.observe_zone_shell_from_belief(0));
+        assert!(eng_a.observe_zone_shell_from_belief(1));
+    }
+
+    #[test]
+    fn early_branch_distinguishes_branched_read_from_blocked_blitz() {
+        let spec = make_init_spec(92);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let make_branch_action = |branch_cond: BranchCondition| {
+            let mut branches = [None; crate::tactical_ir::MAX_STEP_BRANCHES];
+            branches[0] = Some(CompiledActionBranch {
+                when: branch_cond,
+                next_step: 1,
+            });
+            let mut steps: [Option<CompiledActionStep>; MAX_ACTION_STEPS] =
+                [const { None }; MAX_ACTION_STEPS];
+            steps[0] = Some(CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::ScreenContact { timeout_ds: 25 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::BallScreen {
+                        handler_role: 0,
+                        screener_role: 4,
+                        side: ScreenDirection::TowardMiddle,
+                        roll_bias: 0.7,
+                        pop_bias: 0.3,
+                        angle_bias_rad: 0.0,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 1,
+                branches,
+            });
+            steps[1] = Some(CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::TimeoutDs { ds: 5 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::PostSeal {
+                        actor_role: 4,
+                        target_role: 0,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 0,
+                branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
+            });
+            CompiledActionTrigger {
+                action_id: 0,
+                name: PlayId::new("early_branch_pnr").unwrap(),
+                min_shot_clock_ds: 40,
+                step_count: 2,
+                steps,
+            }
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 160,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let team0 = CompiledTeamGameplan {
+            team_id: 0,
+            role_defs: vec![],
+            situational_profiles: vec![profile],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing.clone()],
+            actions: vec![make_branch_action(BranchCondition::DefenseSwitch)],
+            read_rule_sets: vec![],
+            team_gameplans: vec![team0.clone()],
+            role_names: vec![],
+        });
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.active_play_id[0] = PlayId::new("early_branch_pnr").unwrap();
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+
+        let tc = engine
+            .tactical_context(0, GameSituation::RegularHalfcourt)
+            .unwrap();
+        let h_pos = (0..5).find(|&p| tc.role_bindings[p] == 0).unwrap();
+        let s_pos = (0..5).find(|&p| tc.role_bindings[p] == 4).unwrap();
+        let h_r = engine.state.team_states[0].active_lineup_slots[h_pos];
+        let s_r = engine.state.team_states[0].active_lineup_slots[s_pos];
+        engine.state.ball.owner_slot = Some(h_pos as u8);
+        engine.state.players[usize::from(h_r)].x_m = 5.5;
+        engine.state.players[usize::from(h_r)].y_m = 0.5;
+        engine.state.players[usize::from(s_r)].x_m = 6.2;
+        engine.state.players[usize::from(s_r)].y_m = 0.5;
+
+        // 1) 掩护就绪且识别到换防 -> 未超时即提前切分支，且记为 LinkStatus::Branched（非 Blocked）
+        engine.intent.observed_coverage[0] = 2;
+        engine.screen_observations[s_pos] = Some(crate::engine::l1_physics::screens::ScreenObservation {
+            screener: s_r,
+            beneficiary: h_r,
+            defender: engine.state.team_states[1].active_lineup_slots[0],
+            ready: true,
+            contact: false,
+            used: false,
+            on_ball: true,
+        });
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.play_phase_idx[0], 1);
+        assert!(
+            engine.chain_events().iter().any(|e| {
+                e.step_idx == 0
+                    && e.status == LinkStatus::Branched
+                    && e.block_reason == BlockReason::Switched
+                    && e.next_step == 1
+            }),
+            "smooth early switch read must record LinkStatus::Branched"
+        );
+
+        // 2) 物理双人夹击 -> 未超时即提前切分支，且记为 LinkStatus::Blocked(Blitzed)
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![make_branch_action(BranchCondition::DefenseBlitz)],
+            read_rule_sets: vec![],
+            team_gameplans: vec![team0],
+            role_names: vec![],
+        });
+        engine.chain_events.clear();
+        engine.screen_observations[s_pos] = None;
+        engine.intent.observed_coverage[0] = crate::intent_state::SELF_COACH_NONE;
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+        let b = &mut engine.player_harnesses[h_pos].belief;
+        b.actors[h_pos].active = true;
+        b.actors[h_pos].pos_xy = [5.5, 0.5];
+        b.actors[5].active = true;
+        b.actors[5].pos_xy = [6.3, 0.6];
+        b.actors[6].active = true;
+        b.actors[6].pos_xy = [5.8, -0.3];
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.play_phase_idx[0], 1);
+        assert!(
+            engine.chain_events().iter().any(|e| {
+                e.step_idx == 0
+                    && e.status == LinkStatus::Blocked
+                    && e.block_reason == BlockReason::Blitzed
+                    && e.next_step == 1
+            }),
+            "physical blitz trap must trigger early LinkStatus::Blocked(Blitzed)"
+        );
+    }
+
+    #[test]
+    fn setup_eta_covers_offball_screen_post_seal_and_pass_completed() {
+        let spec = make_init_spec(93);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let bindings = [0u16, 1, 2, 3, 4];
+        for p in 0..5 {
+            let r = usize::from(engine.state.team_states[0].active_lineup_slots[p]);
+            engine.state.players[r].x_m = 2.0 + p as f64 * 2.2;
+            engine.state.players[r].y_m = (p as f64 - 2.0) * 2.0;
+        }
+        engine.state.ball.owner_slot = Some(0);
+
+        let offball_step = CompiledActionStep {
+            advance_on: CompiledStepAdvanceCond::ScreenPlanted { timeout_ds: 5 },
+            primitive_count: 1,
+            primitives: [
+                Some(CompiledCoopPrimitive::OffBallScreen {
+                    screener_role: 4,
+                    beneficiary_role: 1,
+                    style: crate::tactical_ir::OffBallScreenStyle::PinDown,
+                }),
+                None,
+            ],
+            default_next: ACTION_STEP_TERMINAL,
+            branch_count: 0,
+            branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
+        };
+        assert!(engine.step_physical_setup_eta_ds(0, &offball_step, &bindings) > 0);
+
+        let pass_step = CompiledActionStep {
+            advance_on: CompiledStepAdvanceCond::PassCompleted {
+                role_id: 3,
+                timeout_ds: 5,
+            },
+            primitive_count: 1,
+            primitives: [
+                Some(CompiledCoopPrimitive::PostSeal {
+                    actor_role: 3,
+                    target_role: 0,
+                }),
+                None,
+            ],
+            default_next: ACTION_STEP_TERMINAL,
+            branch_count: 0,
+            branches: [None; crate::tactical_ir::MAX_STEP_BRANCHES],
+        };
+        assert!(engine.step_physical_setup_eta_ds(0, &pass_step, &bindings) >= 2);
     }
 }

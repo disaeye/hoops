@@ -1761,7 +1761,7 @@ pub fn summarize_chain_funnels(
             LinkStatus::Active => {
                 entry.entered = entry.entered.saturating_add(1);
             }
-            LinkStatus::Succeeded => {
+            LinkStatus::Succeeded | LinkStatus::Branched => {
                 entry.succeeded = entry.succeeded.saturating_add(1);
             }
             LinkStatus::Blocked => {

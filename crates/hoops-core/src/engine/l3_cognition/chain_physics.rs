@@ -47,6 +47,12 @@ pub struct ScreenGeometryEval {
 /// L1 物理层默认人体刚体半宽（米，与 `l1_physics::physics` 默认胶囊半径 `0.30m` 保持单一真理源）。
 pub const DEFAULT_BODY_HALF_WIDTH_M: f64 = 0.30;
 
+/// 单拍仿真时间步长（秒，10 Hz = 0.1s/tick，单一真理源）。
+pub const SIM_TICK_DT_S: f64 = 0.1;
+
+/// 球员一步反应与启动覆盖时间窗口（秒，用于推导一步启动半径 `v_max * ONE_STEP_REACTION_S`）。
+pub const ONE_STEP_REACTION_S: f64 = 0.45;
+
 /// 两具球员身体不穿透的最小物理中心距（米）：严格等于双方肩半宽之和。
 #[inline]
 pub fn rigid_clearance_m(half_w_a: f64, half_w_b: f64) -> f64 {
@@ -141,7 +147,7 @@ pub fn eval_screen_geometry(
     let vh = handler_v_max.max(2.0);
     let vd = def_v_max.max(2.0);
     // 持球人一步启动覆盖半径：0.45s 反应与第一步加速覆盖距离（随球员真实速度自适应）
-    let handler_step_reach_m = vh * 0.45;
+    let handler_step_reach_m = vh * ONE_STEP_REACTION_S;
     let scr_to_handler = libm::hypot(handler_xy[0] - screener_xy[0], handler_xy[1] - screener_xy[1]);
     let t_h_to_scr = scr_to_handler / vh;
 
@@ -224,9 +230,10 @@ pub fn handler_cleared_screen_plane(
     let proj_toward_rim = rel_x * ux + rel_y * uy;
     let vel_toward_rim = handler_vel[0] * ux + handler_vel[1] * uy;
     let dist_to_scr = libm::hypot(rel_x, rel_y);
-    let step_reach = handler_v_max.max(2.0) * 0.45;
+    let step_reach = handler_v_max.max(2.0) * ONE_STEP_REACTION_S;
 
-    (proj_toward_rim > contact_span * 0.5 && vel_toward_rim > 0.0) || dist_to_scr > step_reach
+    (proj_toward_rim > contact_span * 0.5 && vel_toward_rim > 0.0)
+        || (proj_toward_rim > 0.0 && dist_to_scr > step_reach)
 }
 
 /// 判定防守人在物理时间上是否有能力在持球人突破到篮筐前赶到拦截走廊。
@@ -363,6 +370,15 @@ mod tests {
         assert!(handler_cleared_screen_plane(
             [7.6, 0.9],
             [3.2, -0.4],
+            scr,
+            rim,
+            0.60,
+            6.0,
+        ));
+        // 持球人背离篮筐大幅后撤（距掩护人超过 step_reach 但 proj_toward_rim < 0），不得误判为越过掩护平面
+        assert!(!handler_cleared_screen_plane(
+            [3.0, 1.0],
+            [-2.5, 0.0],
             scr,
             rim,
             0.60,
