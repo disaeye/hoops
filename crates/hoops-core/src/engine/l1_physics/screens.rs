@@ -142,11 +142,12 @@ impl SimulationEngine {
                 continue;
             };
             let sa = (off * 5 + s) as u8;
+            // 合法立定判定必须基于碰撞前速度（run_ccd_on_actors 已写入 moving_screen_attempt），
+            // 不可用碰撞后受牛顿第三定律反冲的 setter.vx_m_s/vy_m_s 覆盖，否则真实撞墙掩护会在接触当拍自我证伪。
             let ready = !self.moving_screen_attempt[usize::from(sa)]
                 && setter.action_state == PlayerActionState::SetScreen
                 && setter.z_m <= 0.02
-                && setter.vz_m_s <= 0.0
-                && is_screen_legally_planted_speed(setter.vx_m_s, setter.vy_m_s);
+                && setter.vz_m_s <= 0.0;
             let sd = (def * 5 + d) as u8;
             let close = pairs
                 .iter()

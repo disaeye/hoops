@@ -609,9 +609,12 @@ impl SimulationEngine {
                     .unwrap_or(my_half_w);
                 let rub_offset =
                     super::super::chain_physics::shoulder_rub_offset_m(my_half_w, scr_half_w);
+                // 纯几何擦肩切线：直接瞄准掩护人外肩切点 S + p * side_sgn * rub_offset，
+                // 避免朝篮筐偏置过大导致持球人撞穿掩护人躯干把掩护人撞飞失衡
+                let tangent_off = rub_offset * 1.15;
                 for side_sgn in [-1.0_f64, 1.0_f64] {
-                    let tx = sx + px * side_sgn * rub_offset + ux * (rub_offset * 1.85);
-                    let ty = sy + py * side_sgn * rub_offset + uy * (rub_offset * 1.85);
+                    let tx = sx + px * side_sgn * tangent_off;
+                    let ty = sy + py * side_sgn * tangent_off;
                     let tl = libm::hypot(tx, ty);
                     if tl > 0.5 && ray_count < 7 {
                         ray_dirs[ray_count] = (tx / tl, ty / tl);
@@ -734,17 +737,21 @@ impl SimulationEngine {
             }
             let sc_after_ds = ctx.sc_ds.saturating_sub((dt_drive * 10.0) as u16);
 
-            // 检查该射线是否贴近己方掩护墙（自然涌现“借掩护擦肩”与“拒绝掩护反切”）
+            // 检查该射线是否真正贴肩经过己方掩护墙（基于真实双人肩宽偏置，绝不把远离掩护墙的拒绝射线误判为借掩护）
+            let rub_band_m = super::super::chain_physics::shoulder_rub_offset_m(
+                snap.physical.shoulder_half_width_m(),
+                super::super::chain_physics::DEFAULT_BODY_HALF_WIDTH_M,
+            ) + 0.45;
             let ray_uses_screen = ctx.nearby_screener_xy.is_some_and(|sxy| {
                 let sx = sxy[0] - ctx.my_xy[0];
                 let sy = sxy[1] - ctx.my_xy[1];
                 let s_proj = sx * eff_ux + sy * eff_uy;
                 let s_perp = libm::fabs(sx * eff_uy - sy * eff_ux);
-                s_proj > 0.15 && s_proj < actual_step + 0.6 && s_perp < 1.85
+                s_proj > 0.15 && s_proj < actual_step + 0.6 && s_perp <= rub_band_m
             });
 
-            // 沿该射线走廊扫描真实刚体阻挡者与真正被掩护墙阻隔追防路线的防守人（复用 screen_detour_m 几何）；
-            // 区分近端贴防阻挡（proj < 2.6m：真正阻断第一步与制造夹击抢断风险）与远端沉退护筐（proj >= 2.6m：截断落点但允许下坡攻击沉退空间）
+            // 沿该射线走廊扫描真实刚体阻挡者与真正被掩护墙阻隔追防路线的防守人（纯方向几何 screen_detour_m，
+            // 移除方向无关的近距豁免，确保只有真正把追防人挂在掩护墙上的擦肩射线才能获得掩护分离红利）
             let mut ray_blockers = 0u8;
             let mut near_blockers = 0u8;
             let mut ray_hung_defs = 0u8;
@@ -762,8 +769,7 @@ impl SimulationEngine {
                             [cand_tx, cand_ty],
                             sxy,
                             0.95,
-                        ) > 0.15
-                            || libm::hypot(ds.pos_xy[0] - sxy[0], ds.pos_xy[1] - sxy[1]) < 1.65
+                        ) > 0.08
                     });
                 if hung_on_screen {
                     ray_hung_defs = ray_hung_defs.saturating_add(1);
@@ -836,7 +842,7 @@ impl SimulationEngine {
             }
 
             // 刚体物理阻挡约束：若射线走廊存在未挂掩护的正面阻挡者，预测到达点截断在阻挡者前 0.85m
-            let ray_screen_active = ray_uses_screen || pnr_read_active;
+            let ray_screen_active = (ray_uses_screen && ray_hung_defs > 0) || pnr_read_active;
             let (proj_end_x, proj_end_y) =
                 if !ray_screen_active && ctx.closeout_blowby < 0.25 && ray_blockers >= 1 {
                     let stop_dist = (min_blk_proj - 0.85).max(0.0);
@@ -1930,7 +1936,7 @@ impl SimulationEngine {
         if ctx.is_gathered
             || !above_break
             || (!concept_stalled_ok && !ctx.approaching_screener && !has_step_ball_screen)
-            || !(4.5..=11.5).contains(&ctx.dist_rim)
+            || !(4.5..=(self.geom.half_length_m - self.geom.rim_offset_m)).contains(&ctx.dist_rim)
             || (ctx.corridor.nearest_def_d >= 2.85 && !ctx.approaching_screener)
             || (ctx.three_attr < 0.44 && !ctx.approaching_screener)
             || ctx.sc_ds < 38
@@ -1964,7 +1970,12 @@ impl SimulationEngine {
             {
                 continue;
             }
-            if td < 9.5 && (t_h >= 198.0 || t_str >= 0.70) {
+            let t_vmax = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                &self.tunables,
+                t_snap,
+            );
+            let max_call_td = t_vmax * ((f64::from(ctx.sc_ds) * 0.1 - 3.0).clamp(0.0, 2.5));
+            if td < max_call_td && (t_h >= 198.0 || t_str >= 0.70) {
                 let role_scr_bonus = match t_role {
                     crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
                     | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig

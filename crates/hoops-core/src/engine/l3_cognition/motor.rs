@@ -1164,27 +1164,35 @@ impl SimulationEngine {
                                 rim_xy,
                                 h.motor.holding_screen,
                             );
-                            let blocks_pursuit = scr_eval.time_advantage_s > 0.0;
-                            let def_in_screen_reach = scr_eval.can_plant;
+                                                        let def_in_screen_reach = scr_eval.can_plant;
                             let screen_face_xy = if best_d.is_finite() {
                                 chase_xy
                             } else {
                                 [rim_xy.0, rim_xy.1]
                             };
-                            let plant_r = if h.motor.holding_screen || blocks_pursuit {
-                                scr_half_w * 2.8
+                            // 第一性原理落位包络：尚未立定时必须真正抵达防守人髋侧锚点（一步半径）或进入刚体接触包络，
+                            // 杜绝提前 0.8~1.0m 远停下架“空气掩护”；已立定后保持较大滞回半径，防止微移触发移动掩护违例。
+                            let dist_to_chase = if best_d.is_finite() {
+                                libm::hypot(chase_xy[0] - my_xy[0], chase_xy[1] - my_xy[1])
                             } else {
+                                f64::INFINITY
+                            };
+                            let plant_r = if h.motor.holding_screen {
                                 scr_half_w * 2.2
+                            } else {
+                                scr_half_w * 0.75
                             };
                             let v_plant =
                                 crate::engine::l1_physics::screens::SCREEN_PLANTED_MAX_SPEED_M_S;
                             let rem_to_plant = (raw_scr_dist - plant_r).max(0.0);
                             let d_brake_to_plant =
                                 (cur_spd * cur_spd - v_plant * v_plant).max(0.0) / (2.0 * a_decel);
-                            let at_anchor = raw_scr_dist <= plant_r;
+                            let at_hip_contact =
+                                def_in_screen_reach && dist_to_chase <= contact_span + 0.14;
+                            let at_anchor = raw_scr_dist <= plant_r || at_hip_contact;
                             if at_anchor {
                                 // 物理约束：抵达锚点立即急停立定，仅在追防人处于掩护接触包络且速度 <= SCREEN_PLANTED_MAX_SPEED_M_S 时架设掩护姿态
-                                let planted_stance = def_in_screen_reach && cur_spd <= v_plant;
+                                let planted_stance = def_in_screen_reach && (h.motor.holding_screen || cur_spd <= v_plant);
                                 (
                                     SpeedMode::HoldGround,
                                     if planted_stance {

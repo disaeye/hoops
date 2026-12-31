@@ -1262,13 +1262,15 @@ impl SimulationEngine {
                             && tc.role_bindings[handler_slot % 5] == h_role
                     },
                 );
-            let max_screen_dist = if is_tactical_bs_screener {
-                9.8
+            // 运动学可达距离上限：由掩护人真实跑速与剩余进攻时间窗口推导，替代硬编码米数阈值
+            let scr_travel_budget_s = if is_tactical_bs_screener {
+                ((f64::from(sc_ds) * 0.1) - 3.0).clamp(0.0, 2.6)
             } else if handler_calling_screen && observer_in_frontcourt {
-                8.8
+                ((f64::from(sc_ds) * 0.1) - 3.0).clamp(0.0, 2.2)
             } else {
-                7.8
+                ((f64::from(sc_ds) * 0.1) - 3.0).clamp(0.0, 1.5)
             };
+            let max_screen_dist = run_speed * scr_travel_budget_s;
             let another_screener = (0..5).any(|p| {
                 let s = off_idx * 5 + p;
                 if s == slot || s == handler_slot || !belief.actors[s].active {
@@ -1355,15 +1357,17 @@ impl SimulationEngine {
             let screen_cd = if called_me_for_screen { 10 } else { 35 };
             let own_screen_ready = harness.last_screen_end_tick == 0
                 || self.state.sim_tick >= harness.last_screen_end_tick.saturating_add(screen_cd);
-            let min_screen_dist =
-                if called_me_for_screen || harness.intent.kind == IntentKind::SetScreen {
-                    0.78
-                } else {
-                    1.15
-                };
+            let min_screen_dist = if already_bs_this_handler || is_holding_screen {
+                0.0
+            } else if called_me_for_screen {
+                screen_contact_span
+            } else {
+                screen_contact_span * 1.65
+            };
             let screen_time_feasible = sc_ds >= 38;
             if screen_time_feasible
-                && (4.8..=11.5).contains(&h_dist_rim)
+                && observer_in_frontcourt
+                && (4.8..=(self.geom.half_length_m - self.geom.rim_offset_m)).contains(&h_dist_rim)
                 && h_above_break
                 && h_def_d < max_h_def_d
                 && handler_screen_worthy
@@ -1375,7 +1379,11 @@ impl SimulationEngine {
             {
                 // 物理掩护锚点锁定：已在为同一持球人执行 SetScreen 且旧锚点仍处于有效刚体掩护区间 (1.15..=2.60m) 内时，
                 // 锁定静态双脚落位锚点，杜绝随防守人微移逐 tick 重算锚点引发“掩护人绕持球人转圈”。
-                let locked_anchor = if harness.intent.kind == IntentKind::SetScreen
+                let locked_anchor = if is_holding_screen && already_bs_this_handler {
+                    // 物理刚体约束：双脚已合法立定架墙时，脚底钉死在当前站位，绝不因持球人贴肩借掩护而解锁锚点移动双脚
+                    let (cx, cy) = nav_bounds.clamp(my_xy[0], my_xy[1]);
+                    Some((cx, cy))
+                } else if harness.intent.kind == IntentKind::SetScreen
                     && harness.intent.target_slot == handler_slot as u8
                 {
                     let prev_xy = harness.intent.target_xy;
@@ -1400,9 +1408,9 @@ impl SimulationEngine {
                         && prev_xy[0] <= nav_bounds.max_x
                         && prev_xy[1] >= nav_bounds.min_y
                         && prev_xy[1] <= nav_bounds.max_y;
-                    // 仅当旧锚点仍物理阻挡追防人且处于不重叠持球人躯干的合法掩护半径内时才保持锁定
+                    // 奔赴落位途中：只要旧锚点仍物理阻挡追防人且在合法掩护半径内，保持锁定不抖动
                     if in_bounds
-                        && prev_to_h >= scr_half_w * 2.2
+                        && prev_to_h >= screen_contact_span
                         && prev_to_h <= 2.45
                         && still_obstructs
                     {
