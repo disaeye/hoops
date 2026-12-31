@@ -2995,3 +2995,18 @@ $('btn-live-chain-toggle')?.addEventListener('click', () => {
   btn.setAttribute('aria-expanded', String(!nextHidden));
   btn.textContent = nextHidden ? '展开 ▾' : '收起 ▴';
 });
+
+// Dynamically sync --topbar-h with actual rendered header height (eliminates hardcoded mobile drawer offsets)
+(() => {
+  const topbar = document.querySelector('.topbar');
+  if (!topbar) return;
+  const syncTopbarHeight = () => {
+    const h = Math.ceil(topbar.getBoundingClientRect().height);
+    if (h > 0) document.documentElement.style.setProperty('--topbar-h', `${h}px`);
+  };
+  syncTopbarHeight();
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(syncTopbarHeight).observe(topbar);
+  }
+  window.addEventListener('resize', syncTopbarHeight, { passive: true });
+})();
