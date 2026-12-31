@@ -108,6 +108,97 @@ pub(in crate::engine) fn charge_contact_is_legal(
     facing_toward_attacker >= 0.45 && attacker_closing_speed > 0.5 && defender_closing_speed <= 0.5
 }
 
+/// 第一性原理阻挡犯规侵占强度（严格 180° 主客场对称）：
+/// 基于合法防守位置（LGP）与圆柱体原则，防守人面对持球人正常横移/后撤滑步时的躯干接触
+/// 返回 `0.0`（归类为合法身体对抗与 L1 降速吸收）；仅当防守人未建立合法位置且非法切入/扑撞
+/// 突破路径并造成明显相对冲击位移时，返回 `(0.0, 1.0]` 连续侵占强度。
+pub(in crate::engine) fn illegal_blocking_intrusion_severity(
+    attacker: ChargeAttacker,
+    defender: ChargeDefender,
+) -> f64 {
+    let to_attacker = (attacker.xy.0 - defender.xy.0, attacker.xy.1 - defender.xy.1);
+    let distance = libm::hypot(to_attacker.0, to_attacker.1);
+    if distance <= 1.0e-6 {
+        return 0.0;
+    }
+    let ux = to_attacker.0 / distance;
+    let uy = to_attacker.1 / distance;
+    let facing_toward_attacker =
+        libm::cos(defender.facing_rad) * ux + libm::sin(defender.facing_rad) * uy;
+    let def_closing_speed = defender.velocity.0 * ux + defender.velocity.1 * uy;
+    let atk_speed = libm::hypot(attacker.velocity.0, attacker.velocity.1);
+    let rel_impact = (defender.velocity.0 - attacker.velocity.0) * ux
+        + (defender.velocity.1 - attacker.velocity.1) * uy;
+    let def_lateral_cut = if atk_speed > 0.5 {
+        let aux = attacker.velocity.0 / atk_speed;
+        let auy = attacker.velocity.1 / atk_speed;
+        libm::fabs(defender.velocity.0 * auy - defender.velocity.1 * aux)
+    } else {
+        0.0
+    };
+
+    // 1. 防守人正向面对持球人（>= 0.72）、未向前扑撞且未高速横切截断突破路径：合法滑步躯干接触（L1 降速吸收）
+    if atk_speed < 1.35 && def_closing_speed <= 0.25 {
+        return 0.0;
+    }
+    let forward_lunge = (def_closing_speed - 0.35).max(0.0) * 0.75;
+    let off_angle_bump = if facing_toward_attacker < 0.65 && atk_speed > 1.65 {
+        (0.65 - facing_toward_attacker) * 1.30 + ((atk_speed - 1.65) * 0.10).min(0.30)
+    } else {
+        0.0
+    };
+    let late_cross_cut = if def_lateral_cut > 1.15 && atk_speed > 1.80 {
+        (def_lateral_cut - 1.15) * 0.40 + rel_impact.max(0.0) * 0.16
+    } else {
+        0.0
+    };
+
+    let raw = forward_lunge + off_angle_bump + late_cross_cut;
+    if raw <= 0.04 {
+        0.0
+    } else {
+        raw.clamp(0.0, 1.0)
+    }
+}
+
+/// 第一性原理垂直起跳原则（Verticality）圆柱体侵占强度（严格 180° 主客场对称）：
+/// 防守人垂直起跳或原地正面高举双手干扰（水平闭合速度低且未侵入投篮人躯干圆柱体）返回 `0.0`，
+/// 优先体现为投篮干扰而非投篮犯规；仅当出手上升阶段发生向前扑撞或近身手臂/躯干非法侵占圆柱体时返回 `(0.0, 1.0]`。
+pub(in crate::engine) fn defender_verticality_intrusion(
+    shooter_xy: (f64, f64),
+    def_xy: (f64, f64),
+    def_vel: (f64, f64),
+    def_z_m: f64,
+    def_vz_m_s: f64,
+    def_action: PlayerActionState,
+) -> f64 {
+    let to_shooter = (shooter_xy.0 - def_xy.0, shooter_xy.1 - def_xy.1);
+    let dist = libm::hypot(to_shooter.0, to_shooter.1);
+    if dist <= 1.0e-6 {
+        return 1.0;
+    }
+    let ux = to_shooter.0 / dist;
+    let uy = to_shooter.1 / dist;
+    let def_closing_v = def_vel.0 * ux + def_vel.1 * uy;
+    let def_horiz_speed = libm::hypot(def_vel.0, def_vel.1);
+    let is_vertical_jump = def_action == PlayerActionState::ContestJump
+        || def_z_m > 0.02
+        || def_vz_m_s > 0.05;
+
+    // 垂直起跳原则：垂直腾空且水平闭合速度低、未撞入投篮人核心躯干 -> 合法垂直干扰
+    if is_vertical_jump && def_closing_v <= 0.65 && def_horiz_speed <= 1.25 && dist >= 0.68 {
+        return 0.0;
+    }
+    // 地面正面站立未扑撞且保持手臂/躯干圆柱体净空（>= 1.22m） -> 合法干扰
+    if !is_vertical_jump && def_closing_v <= 0.08 && dist >= 1.32 {
+        return 0.0;
+    }
+
+    let lunge_term = ((def_closing_v - 0.08).max(0.0) / 1.6).clamp(0.0, 1.0);
+    let body_overlap = ((1.32 - dist).max(0.0) / 0.62).clamp(0.0, 1.0);
+    (lunge_term * 0.65 + body_overlap * 0.85).clamp(0.0, 1.0)
+}
+
 pub(in crate::engine) fn player_has_foot_in_restricted_area(
     geom: &CourtGeometry,
     player_xy: (f64, f64),
@@ -791,5 +882,53 @@ mod shot_contact_tests {
             short_shooter
         )[0]
         .is_some());
+    }
+}
+
+#[cfg(test)]
+mod pr2_l2_foul_symmetry_tests {
+    use super::*;
+    use crate::enums::PlayerActionState;
+
+    #[test]
+    fn blocking_intrusion_legal_slide_vs_illegal_cut_and_180_symmetry() {
+        // 合法正面滑步跟防：面向持球人、无前扑、无高速横切 -> 0.0（合法对抗/降速吸收）
+        let legal_h = illegal_blocking_intrusion_severity(
+            ChargeAttacker { xy: (5.0, 1.0), velocity: (2.2, 0.2), jump_tick: None },
+            ChargeDefender { xy: (6.0, 1.0), velocity: (-0.1, 0.2), facing_rad: std::f64::consts::PI, lgp_established_tick: None },
+        );
+        let legal_a = illegal_blocking_intrusion_severity(
+            ChargeAttacker { xy: (-5.0, -1.0), velocity: (-2.2, -0.2), jump_tick: None },
+            ChargeDefender { xy: (-6.0, -1.0), velocity: (0.1, -0.2), facing_rad: 0.0, lgp_established_tick: None },
+        );
+        assert_eq!(legal_h, 0.0);
+        assert_eq!(legal_a, 0.0);
+
+        // 非法侧向横切截断突破路径：180° 旋转完全对称且 > 0
+        let cut_h = illegal_blocking_intrusion_severity(
+            ChargeAttacker { xy: (5.0, 1.0), velocity: (4.2, 0.0), jump_tick: None },
+            ChargeDefender { xy: (5.8, 1.4), velocity: (-0.5, -2.4), facing_rad: 2.3, lgp_established_tick: None },
+        );
+        let cut_a = illegal_blocking_intrusion_severity(
+            ChargeAttacker { xy: (-5.0, -1.0), velocity: (-4.2, 0.0), jump_tick: None },
+            ChargeDefender { xy: (-5.8, -1.4), velocity: (0.5, 2.4), facing_rad: 2.3 - std::f64::consts::PI, lgp_established_tick: None },
+        );
+        assert!(cut_h > 0.25, "illegal cross-cut must register positive intrusion, got {cut_h}");
+        assert!((cut_h - cut_a).abs() < 1e-9, "180-deg symmetry violated: {cut_h} vs {cut_a}");
+    }
+
+    #[test]
+    fn verticality_intrusion_legal_vertical_jump_vs_lunge_and_180_symmetry() {
+        // 垂直起跳原则：垂直腾空、水平闭合低、未撞入核心躯干 -> 0.0
+        let vert_h = defender_verticality_intrusion((11.0, 0.5), (11.9, 0.5), (-0.2, 0.1), 0.35, 1.2, PlayerActionState::ContestJump);
+        let vert_a = defender_verticality_intrusion((-11.0, -0.5), (-11.9, -0.5), (0.2, -0.1), 0.35, 1.2, PlayerActionState::ContestJump);
+        assert_eq!(vert_h, 0.0);
+        assert_eq!(vert_a, 0.0);
+
+        // 前扑侵占圆柱体：180° 旋转完全对称且 > 0.5
+        let lunge_h = defender_verticality_intrusion((11.0, 0.5), (11.75, 0.5), (-1.8, 0.0), 0.10, 0.5, PlayerActionState::Closeout);
+        let lunge_a = defender_verticality_intrusion((-11.0, -0.5), (-11.75, -0.5), (1.8, 0.0), 0.10, 0.5, PlayerActionState::Closeout);
+        assert!(lunge_h > 0.5, "lunge into cylinder must register high intrusion, got {lunge_h}");
+        assert!((lunge_h - lunge_a).abs() < 1e-9, "180-deg symmetry violated: {lunge_h} vs {lunge_a}");
     }
 }

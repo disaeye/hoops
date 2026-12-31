@@ -386,12 +386,25 @@ impl SimulationEngine {
             // Check shooting foul BEFORE sampling ShotOutcome (uses ContactAndFoulRoll budget = 64).
             // Use the physical probability directly without artificial multipliers; perimeter jumpers
             // only draw shooting fouls on genuine close-range physical intrusion.
-            let p_foul = (shot_probs.p_and1 + shot_probs.p_foul_miss).clamp(0.0, 0.35);
-            let foul_contact_possible = if zone <= 1 {
-                min_def_d < 1.65 && c_geom > 0.15
-            } else {
-                min_def_d < 1.20 && c_geom > 0.30
-            };
+            let nearest_def_state = &self.state.players[usize::from(nearest_def_r)];
+            let vert_intrusion = crate::engine::l2_rules::contact_rules::defender_verticality_intrusion(
+                (ox, oy),
+                (nearest_def_state.x_m, nearest_def_state.y_m),
+                (nearest_def_state.vx_m_s, nearest_def_state.vy_m_s),
+                nearest_def_state.z_m,
+                nearest_def_state.vz_m_s,
+                nearest_def_state.action_state,
+            );
+            // 垂直起跳原则：< 1.3m 近距离贴防优先体现为投篮干扰，仅在手臂/躯干非法侵占圆柱体时吹罚投篮犯规
+            let p_foul = ((shot_probs.p_and1 + shot_probs.p_foul_miss)
+                * (1.45 + 0.65 * vert_intrusion))
+                .clamp(0.0, 0.46);
+            let foul_contact_possible = vert_intrusion > 0.05
+                && if zone <= 1 {
+                    min_def_d < 1.40 && c_geom > 0.16
+                } else {
+                    min_def_d < 1.15 && c_geom > 0.30
+                };
             if foul_contact_possible && p_foul > 0.001 && windup_deferred_foul.is_none() {
                 let u_foul = sample_u53_checked(
                     self.philox_key,

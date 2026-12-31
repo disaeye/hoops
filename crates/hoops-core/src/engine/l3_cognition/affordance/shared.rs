@@ -2038,3 +2038,35 @@ mod pass_lane_tests {
     }
 
 }
+
+/// 第一性原理 1v1 攻防错位优势评估（严格 180° 对称，零球星名/槽位硬编码）：
+/// 纯粹由进攻方控运/速度/持球投/投射/体型力量与主防人横移/外防/内防/体型力量差驱动，
+/// 返回 `[-1.0, 1.0]`，正值表示持球人具备显著 1v1 单打错位优势。
+#[inline]
+pub(super) fn eval_iso_matchup_advantage(
+    off_snap: &CompiledPlayerSnapshot,
+    def_snap: &CompiledPlayerSnapshot,
+) -> f32 {
+    let off_handle = f32::from(off_snap.attributes[AttrIdx::BallHandle]) / 99.0;
+    let off_speed = f32::from(off_snap.attributes[AttrIdx::TopSpeed]) / 99.0;
+    let off_pullup = f32::from(off_snap.attributes[AttrIdx::OffDribbleShot]) / 99.0;
+    let off_shot = f32::from(
+        off_snap.attributes[AttrIdx::ThreePoint].max(off_snap.attributes[AttrIdx::MidRange]),
+    ) / 99.0;
+    let off_create = 0.30 * off_handle + 0.25 * off_speed + 0.25 * off_pullup + 0.20 * off_shot;
+    let off_size = 0.55 * (f32::from(off_snap.attributes[AttrIdx::Strength]) / 99.0)
+        + 0.45 * ((off_snap.physical.height_cm as f32 - 180.0) / 35.0).clamp(0.0, 1.0);
+
+    let def_lat = f32::from(def_snap.attributes[AttrIdx::LateralAgility]) / 99.0;
+    let def_perim = f32::from(def_snap.attributes[AttrIdx::PerimeterDefense]) / 99.0;
+    let def_int = f32::from(def_snap.attributes[AttrIdx::InteriorDefense]) / 99.0;
+    let def_str = f32::from(def_snap.attributes[AttrIdx::Strength]) / 99.0;
+    let def_contain = 0.36 * def_lat + 0.36 * def_perim + 0.14 * def_int + 0.14 * def_str;
+    let def_size = 0.55 * def_str
+        + 0.45 * ((def_snap.physical.height_cm as f32 - 180.0) / 35.0).clamp(0.0, 1.0);
+
+    let skill_diff = off_create - def_contain;
+    let size_mismatch = (off_size - def_size).max(0.0);
+    let elite_creator = (off_create - 0.74).max(0.0);
+    (skill_diff * 1.75 + size_mismatch * 0.55 + elite_creator * 1.15).clamp(-1.0, 1.0)
+}

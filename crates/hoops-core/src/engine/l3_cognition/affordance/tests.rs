@@ -2297,3 +2297,42 @@ mod pr1_local_decision_and_spacing_tests {
         assert!((sym[0].2 - sym[1].2).abs() < 1e-5);
     }
 }
+
+#[cfg(test)]
+mod pr2_iso_and_epv_symmetry_tests {
+    use super::super::off_ball::{compute_iso_clearout_shift, eval_iso_clearout_fan_repulsion};
+
+    #[test]
+    fn iso_clearout_fan_repulsion_and_shift_are_180_degree_symmetric() {
+        let h_xy = [5.5, 2.2];
+        let rim_h = (12.75, 0.0);
+        let cand_h = [8.5, 1.5];
+        let pot_h = eval_iso_clearout_fan_repulsion(cand_h, h_xy, rim_h, 0.85);
+        let pot_a = eval_iso_clearout_fan_repulsion([-cand_h[0], -cand_h[1]], [-h_xy[0], -h_xy[1]], (-rim_h.0, -rim_h.1), 0.85);
+        assert!(pot_h > 0.5, "teammate inside ISO fan must be repelled, got {pot_h}");
+        assert!((pot_h - pot_a).abs() < 1e-6, "clear-out fan potential must be 180-deg symmetric: {pot_h} vs {pot_a}");
+
+        let shift_h = compute_iso_clearout_shift(cand_h, h_xy, rim_h, 0.85, 1.0);
+        let shift_a = compute_iso_clearout_shift([-cand_h[0], -cand_h[1]], [-h_xy[0], -h_xy[1]], (-rim_h.0, -rim_h.1), 0.85, -1.0);
+        assert!(shift_h[1] < -0.2, "strong-side teammate should clear toward weak side, got {shift_h:?}");
+        assert!((shift_h[0] + shift_a[0]).abs() < 1e-6 && (shift_h[1] + shift_a[1]).abs() < 1e-6,
+            "clear-out shift must be strictly 180-deg antisymmetric: {shift_h:?} vs {shift_a:?}");
+
+        // 中路持球（|handler_y| <= 0.6）+ 偏移分支（|signed_perp| > 0.15）
+        let h_mid = [5.5, 0.0];
+        let cand_off = [8.5, 0.6];
+        let shift_mid_h = compute_iso_clearout_shift(cand_off, h_mid, rim_h, 0.85, 1.0);
+        let shift_mid_a = compute_iso_clearout_shift([-cand_off[0], -cand_off[1]], [-h_mid[0], -h_mid[1]], (-rim_h.0, -rim_h.1), 0.85, -1.0);
+        assert!(shift_mid_h[1].abs() > 0.2, "off-axis teammate must be cleared: {shift_mid_h:?}");
+        assert!((shift_mid_h[0] + shift_mid_a[0]).abs() < 1e-6 && (shift_mid_h[1] + shift_mid_a[1]).abs() < 1e-6,
+            "off-axis clear-out shift must be 180-deg antisymmetric: {shift_mid_h:?} vs {shift_mid_a:?}");
+
+        // 中路完全共线退化分支（|handler_y| <= 0.6 && |signed_perp| <= 0.15）
+        let cand_col = [8.5, 0.0];
+        let shift_col_h = compute_iso_clearout_shift(cand_col, h_mid, rim_h, 0.85, 1.0);
+        let shift_col_a = compute_iso_clearout_shift([-cand_col[0], -cand_col[1]], [-h_mid[0], -h_mid[1]], (-rim_h.0, -rim_h.1), 0.85, -1.0);
+        assert!(shift_col_h[1].abs() > 0.2, "collinear center-axis teammate must be cleared: {shift_col_h:?}");
+        assert!((shift_col_h[0] + shift_col_a[0]).abs() < 1e-6 && (shift_col_h[1] + shift_col_a[1]).abs() < 1e-6,
+            "collinear clear-out shift must be 180-deg antisymmetric: {shift_col_h:?} vs {shift_col_a:?}");
+    }
+}

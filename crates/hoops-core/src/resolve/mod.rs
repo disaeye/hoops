@@ -354,8 +354,8 @@ pub fn compute_shot_probabilities(
         1.0
     } else {
         let contact_scale = if is_rim_or_paint {
-            // 篮下/油漆区空中对抗造犯规率高（NBA 篮下约 18-24%）
-            0.42 + 0.85 * inp.c_geom.min(0.75)
+            // 垂直起跳原则：轻度垂直干扰不自动给罚球补贴，随重度身体对抗连续上升
+            (0.40 + (inp.c_geom.min(0.75) - 0.12).max(0.0) * 0.90).min(1.02)
         } else if !inp.is_three {
             // 中距离急停跳投在中重度身体侵入时造犯规（NBA 约 4-6%）
             ((inp.c_geom - 0.32).max(0.0) * 0.45).min(0.28)
@@ -367,7 +367,7 @@ pub fn compute_shot_probabilities(
             * contact_scale
             * (0.65 + 0.7 * draw_foul)
             * (1.0 - 0.15 * (def_interior_attr / 99.0)))
-            .clamp(0.0, 0.42)
+            .clamp(0.0, 0.38)
     };
 
     let p_make_foul = sigmoid(eta_clean - 0.85).clamp(0.02, 0.72);

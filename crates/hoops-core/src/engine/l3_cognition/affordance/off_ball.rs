@@ -128,10 +128,10 @@ pub(super) fn eval_non_screening_repulsion_potential(
         if d_eff < min_d {
             min_d = d_eff;
         }
-        if d_eff < OFF_BALL_CROWD_REPULSION_RADIUS_M {
-            let u = ((OFF_BALL_CROWD_REPULSION_RADIUS_M - d_eff)
-                / OFF_BALL_CROWD_REPULSION_RADIUS_M) as f32;
-            pot += u * u * 2.60;
+        let eff_r = if ts.has_ball { 2.35 } else { OFF_BALL_CROWD_REPULSION_RADIUS_M };
+        if d_eff < eff_r {
+            let u = ((eff_r - d_eff) / eff_r) as f32;
+            pot += u * u * if ts.has_ball { 3.80 } else { 3.40 };
         }
     }
     (pot.min(3.20), min_d)
@@ -164,9 +164,10 @@ pub(super) fn compute_non_screening_repulsion_shift(
         let dx = my_xy[0] - ts.pos_xy[0];
         let dy = my_xy[1] - ts.pos_xy[1];
         let d = libm::hypot(dx, dy);
-        if d < OFF_BALL_CROWD_REPULSION_RADIUS_M {
-            let u = (OFF_BALL_CROWD_REPULSION_RADIUS_M - d) / OFF_BALL_CROWD_REPULSION_RADIUS_M;
-            let mag = u * u * 2.40;
+        let eff_r = if ts.has_ball { 2.35 } else { OFF_BALL_CROWD_REPULSION_RADIUS_M };
+        if d < eff_r {
+            let u = (eff_r - d) / eff_r;
+            let mag = u * u * if ts.has_ball { 3.40 } else { 3.00 };
             let (ux, uy) = if d > 1.0e-4 {
                 (dx / d, dy / d)
             } else {
@@ -184,6 +185,84 @@ pub(super) fn compute_non_screening_repulsion_shift(
     } else {
         [rx, ry]
     }
+}
+
+
+/// 第一性原理强侧清空（Clear-out）扇形走廊排斥势能（严格 180° 主客场对称）：
+/// 当持球人具备显著 1v1 优势对位且无活跃挡拆指令时，持球人到篮筐的突破扇形走廊对无球队友产生平滑排斥，
+/// 促使无球队友自动拉开至弱侧 45° 与底角。
+#[inline]
+pub(super) fn eval_iso_clearout_fan_repulsion(
+    cand_xy: [f64; 2],
+    handler_xy: [f64; 2],
+    rim_xy: (f64, f64),
+    clearout_strength: f32,
+) -> f32 {
+    if clearout_strength <= 0.02 {
+        return 0.0;
+    }
+    let rx = rim_xy.0 - handler_xy[0];
+    let ry = rim_xy.1 - handler_xy[1];
+    let h_to_rim = libm::hypot(rx, ry);
+    if h_to_rim < 1.2 {
+        return 0.0;
+    }
+    let ux = rx / h_to_rim;
+    let uy = ry / h_to_rim;
+    let vx = cand_xy[0] - handler_xy[0];
+    let vy = cand_xy[1] - handler_xy[1];
+    let proj = vx * ux + vy * uy;
+    if proj < -1.0 || proj > h_to_rim + 1.5 {
+        return 0.0;
+    }
+    let perp = libm::fabs(vx * uy - vy * ux);
+    let frac = (proj / h_to_rim).clamp(0.0, 1.0);
+    let fan_half_w = 2.2 + 2.0 * frac;
+    if perp >= fan_half_w {
+        return 0.0;
+    }
+    let u = ((fan_half_w - perp) / fan_half_w) as f32;
+    (u * u * 2.40 * clearout_strength).min(2.80)
+}
+
+/// 计算强侧清空（Clear-out）时的弱侧拉开位移向量（严格 180° 主客场对称）。
+#[inline]
+pub(super) fn compute_iso_clearout_shift(
+    my_xy: [f64; 2],
+    handler_xy: [f64; 2],
+    rim_xy: (f64, f64),
+    clearout_strength: f32,
+    _attack_dir: f64,
+) -> [f64; 2] {
+    if clearout_strength <= 0.02 {
+        return [0.0, 0.0];
+    }
+    let pot = eval_iso_clearout_fan_repulsion(my_xy, handler_xy, rim_xy, clearout_strength);
+    if pot <= 0.01 {
+        return [0.0, 0.0];
+    }
+    let rx = rim_xy.0 - handler_xy[0];
+    let ry = rim_xy.1 - handler_xy[1];
+    let h_to_rim = libm::hypot(rx, ry).max(1.0);
+    let ux = rx / h_to_rim;
+    let uy = ry / h_to_rim;
+    // 垂直于突破轴线的法向量 (-uy, ux)，向弱侧（远离持球人一侧）或远离轴线外侧平滑推开
+    let nx = -uy;
+    let ny = ux;
+    let vx = my_xy[0] - handler_xy[0];
+    let vy = my_xy[1] - handler_xy[1];
+    let signed_perp = vx * nx + vy * ny;
+    let weak_sign = if libm::fabs(handler_xy[1]) > 0.6 {
+        // 持球人在一侧时，法向指向另一侧（弱侧 45° / 底角）
+        if (-handler_xy[1]) * ny >= 0.0 { 1.0 } else { -1.0 }
+    } else if libm::fabs(signed_perp) > 0.15 {
+        if signed_perp >= 0.0 { 1.0 } else { -1.0 }
+    } else {
+        // (nx, ny) = (-uy, ux) 已在 180° 旋转变换下自然取反，此处保持常量不变量 1.0 以维持严格 180° 反对称
+        1.0
+    };
+    let mag = (f64::from(pot) * 1.15).clamp(0.4, 2.6);
+    [nx * weak_sign * mag, ny * weak_sign * mag]
 }
 
 impl SimulationEngine {
@@ -1032,6 +1111,48 @@ impl SimulationEngine {
             if d < h_def_d {
                 h_def_d = d;
                 h_def_xy = ds.pos_xy;
+            }
+        }
+        // 球星强侧单打清空：若持球人具备显著 1v1 错位优势或进入 < 7s 残局且未呼唤掩护，
+        // 非掩护状态无球人不再主动上提设掩护，避免把协防人带到球星身边破坏单打清空空间。
+        if has_handler
+            && !was_screening
+            && self.active_step_ball_screen(off_idx).is_none()
+            && belief.actors[handler_slot].signal_cue != PublicCue::BallScreen as u8
+        {
+            let hr = self.state.team_states[off_idx].active_lineup_slots[handler_slot % 5];
+            if hr != ROSTER_IDX_NONE {
+                let mut best_d_pos = 0xFFusize;
+                let mut best_d = 99.0_f64;
+                for d_pos in 0..5 {
+                    let ds = def_idx * 5 + d_pos;
+                    if belief.actors[ds].active {
+                        let d = libm::hypot(
+                            belief.actors[ds].pos_xy[0] - handler_xy[0],
+                            belief.actors[ds].pos_xy[1] - handler_xy[1],
+                        );
+                        if d < best_d {
+                            best_d = d;
+                            best_d_pos = d_pos;
+                        }
+                    }
+                }
+                if best_d_pos < 5 {
+                    let dr = self.state.team_states[def_idx].active_lineup_slots[best_d_pos];
+                    if dr != ROSTER_IDX_NONE {
+                        let iso_adv = super::shared::eval_iso_matchup_advantage(
+                            &self.teams[off_idx].players[usize::from(hr) % 15],
+                            &self.teams[def_idx].players[usize::from(dr) % 15],
+                        );
+                        let late_w = ((70.0 - f32::from(sc_ds)) / 50.0).clamp(0.0, 1.0);
+                        let iso_clear = ((iso_adv - 0.18).max(0.0) * 1.45
+                            + late_w * (iso_adv + 0.12).max(0.0) * 0.90)
+                            .clamp(0.0, 1.0);
+                        if iso_clear > 0.45 {
+                            return false;
+                        }
+                    }
+                }
             }
         }
         let is_holding_screen =
@@ -2627,7 +2748,66 @@ impl SimulationEngine {
                 0.0
             } + repulsion_pot)
                 .min(4.80);
-            let drive_corridor_pen = if in_drive_corridor(
+            // 强侧清空（Clear-out）：持球人 1v1 优势对位且无活跃挡拆指令时，突破扇形走廊平滑排斥无球队友至弱侧 45°/底角
+            let handler_clearout_strength = if has_handler
+                && !my_is_screening
+                && belief.actors[handler_slot].signal_cue != PublicCue::BallScreen as u8
+                && (0..5).all(|t_pos| {
+                    let ts = off_idx * 5 + t_pos;
+                    !belief.actors[ts].active || !is_off_ball_actor_screening(belief, ts)
+                })
+            {
+                let hr = self.state.team_states[off_idx].active_lineup_slots[handler_slot % 5];
+                if hr != ROSTER_IDX_NONE {
+                    let h_snap = &self.teams[off_idx].players[usize::from(hr) % 15];
+                    let mut best_d_slot = 0xFFusize;
+                    let mut best_d = 99.0_f64;
+                    for d_pos in 0..5 {
+                        let ds = def_idx * 5 + d_pos;
+                        if belief.actors[ds].active {
+                            let d = libm::hypot(
+                                belief.actors[ds].pos_xy[0] - handler_xy[0],
+                                belief.actors[ds].pos_xy[1] - handler_xy[1],
+                            );
+                            if d < best_d {
+                                best_d = d;
+                                best_d_slot = d_pos;
+                            }
+                        }
+                    }
+                    if best_d_slot < 5 {
+                        let dr = self.state.team_states[def_idx].active_lineup_slots[best_d_slot];
+                        if dr != ROSTER_IDX_NONE {
+                            let d_snap = &self.teams[def_idx].players[usize::from(dr) % 15];
+                            let iso_adv = super::shared::eval_iso_matchup_advantage(h_snap, d_snap);
+                            let late_w = ((70.0 - f32::from(sc_ds)) / 50.0).clamp(0.0, 1.0);
+                            ((iso_adv - 0.18).max(0.0) * 1.45
+                                + late_w * (iso_adv + 0.10).max(0.0) * 0.85)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let c_dist_rim_pre = libm::hypot(rim_xy.0 - cand_xy[0], rim_xy.1 - cand_xy[1]);
+            let clearout_fan_pen = if c_dist_rim_pre < 2.8 {
+                0.0
+            } else {
+                eval_iso_clearout_fan_repulsion(
+                    cand_xy,
+                    handler_xy,
+                    rim_xy,
+                    handler_clearout_strength,
+                )
+            };
+            let drive_corridor_pen = (if in_drive_corridor(
                 handler_is_driving,
                 handler_xy,
                 h_ux,
@@ -2640,7 +2820,7 @@ impl SimulationEngine {
                 0.95_f32
             } else {
                 0.0
-            };
+            }) + clearout_fan_pen;
 
             let c_in_backcourt = cand_xy[0] * attack_dir <= 0.5;
             let c_dist_rim = libm::hypot(rim_xy.0 - cand_xy[0], rim_xy.1 - cand_xy[1]);
@@ -2995,10 +3175,60 @@ impl SimulationEngine {
                 my_is_screening_a,
                 attack_dir,
             );
-            let reloc_target_xy = if cur_rep_pot > 0.0 {
-                let w = ((OFF_BALL_CROWD_REPULSION_RADIUS_M - cur_non_screen_min_d) / 0.80)
-                    .clamp(0.0, 1.0);
-                let (rx, ry) = nav_bounds.clamp(my_xy[0] + rep_shift[0], my_xy[1] + rep_shift[1]);
+            let clearout_shift = if has_handler
+                && !my_is_screening_a
+                && !has_close_tactical_role
+                && belief.actors[handler_slot].signal_cue != PublicCue::BallScreen as u8
+            {
+                let hr = self.state.team_states[off_idx].active_lineup_slots[handler_slot % 5];
+                let mut best_d_slot = 0xFFusize;
+                let mut best_d = 99.0_f64;
+                for d_pos in 0..5 {
+                    let ds = def_idx * 5 + d_pos;
+                    if belief.actors[ds].active {
+                        let d = libm::hypot(
+                            belief.actors[ds].pos_xy[0] - handler_xy[0],
+                            belief.actors[ds].pos_xy[1] - handler_xy[1],
+                        );
+                        if d < best_d {
+                            best_d = d;
+                            best_d_slot = d_pos;
+                        }
+                    }
+                }
+                let cs = if hr != ROSTER_IDX_NONE && best_d_slot < 5 {
+                    let dr = self.state.team_states[def_idx].active_lineup_slots[best_d_slot];
+                    if dr != ROSTER_IDX_NONE {
+                        let iso_adv = super::shared::eval_iso_matchup_advantage(
+                            &self.teams[off_idx].players[usize::from(hr) % 15],
+                            &self.teams[def_idx].players[usize::from(dr) % 15],
+                        );
+                        let late_w = ((70.0 - f32::from(sc_ds)) / 50.0).clamp(0.0, 1.0);
+                        ((iso_adv - 0.18).max(0.0) * 1.45
+                            + late_w * (iso_adv + 0.10).max(0.0) * 0.85)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                compute_iso_clearout_shift(my_xy, handler_xy, rim_xy, cs, attack_dir)
+            } else {
+                [0.0, 0.0]
+            };
+            let clearout_active = libm::hypot(clearout_shift[0], clearout_shift[1]) > 0.25;
+            let reloc_target_xy = if cur_rep_pot > 0.0 || clearout_active {
+                let w = if cur_rep_pot > 0.0 {
+                    ((OFF_BALL_CROWD_REPULSION_RADIUS_M - cur_non_screen_min_d) / 0.55)
+                        .clamp(0.55, 1.0)
+                } else {
+                    0.65
+                };
+                let (rx, ry) = nav_bounds.clamp(
+                    my_xy[0] + rep_shift[0] + clearout_shift[0],
+                    my_xy[1] + rep_shift[1] + clearout_shift[1],
+                );
                 let (bx, by) = nav_bounds.clamp(
                     assigned_xy[0] * (1.0 - w) + rx * w,
                     assigned_xy[1] * (1.0 - w) + ry * w,
@@ -3011,6 +3241,7 @@ impl SimulationEngine {
                 && !my_oob
                 && !need_separate
                 && cur_rep_pot <= 0.0
+                && !clearout_active
                 && !cur_in_drive_lane
                 && dist_to_slot <= slot_tol;
             if !arrived_at_slot {
@@ -3030,7 +3261,9 @@ impl SimulationEngine {
                     expected_value: (hold_base
                         + (slot_epv * 0.12).clamp(-0.20, 0.05)
                         + reloc_progress_bonus
-                        + spacing_rescue)
+                        + spacing_rescue
+                        + (cur_rep_pot * 0.28).min(0.55)
+                        + if clearout_active { 0.24 } else { 0.0 })
                         .max(0.05),
                     spacing_value: 0.0,
                     coach_alignment: 0.0,
@@ -3053,6 +3286,8 @@ impl SimulationEngine {
                 0.65_f32
             } else if my_in_backcourt {
                 0.45_f32
+            } else if cur_rep_pot > 0.0 || clearout_active {
+                (0.45_f32 + cur_rep_pot * 0.35).min(1.35)
             } else if need_separate || cur_in_drive_lane {
                 0.35_f32
             } else {

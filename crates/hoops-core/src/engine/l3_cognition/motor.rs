@@ -58,8 +58,8 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
     const DEF_BODY_CORE_M: f64 = 0.80;
     const HUMAN_REACTION_S: f64 = 0.18;
     const DRIVE_CORRIDOR_LEN_M: f64 = 4.8;
-    const DRIVE_CORRIDOR_HALF_W_M: f64 = 2.25;
-    const MAX_OFFSET_M: f64 = 2.10;
+    const DRIVE_CORRIDOR_HALF_W_M: f64 = 2.65;
+    const MAX_OFFSET_M: f64 = 3.15;
     const LOCAL_HORIZON_M: f64 = 2.40;
 
     let a_decel = max_decel_mps2.max(2.5);
@@ -169,6 +169,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         } else {
             (closing_v * HUMAN_REACTION_S + (closing_v * closing_v) / (2.0 * a_decel)).min(0.85)
         };
+        let in_attack_half = !is_defense && my_xy[0] * team_attack_dir > -1.0;
         let base_soft = if is_screen_beneficiary {
             1.05
         } else if intent_kind == IntentKind::SetScreen {
@@ -176,9 +177,11 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         } else if rebound_box_compact {
             1.35
         } else if is_non_screen_offball_to_handler {
-            HANDLER_BODY_SOFT_M
+            if in_attack_half { 3.00 } else { HANDLER_BODY_SOFT_M }
         } else if is_defense {
             DEF_BODY_SOFT_M
+        } else if in_attack_half {
+            2.45
         } else {
             OFF_BODY_SOFT_M
         };
@@ -189,13 +192,15 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
         } else if rebound_box_compact {
             1.00
         } else if is_non_screen_offball_to_handler {
-            HANDLER_BODY_CORE_M
+            if in_attack_half { 2.25 } else { HANDLER_BODY_CORE_M }
         } else if is_defense {
             DEF_BODY_CORE_M
+        } else if in_attack_half {
+            1.85
         } else {
             OFF_BODY_CORE_M
         };
-        let soft_r = (base_soft + braking_dist * 0.55).min(2.35);
+        let soft_r = (base_soft + braking_dist * 0.55).min(2.75);
         let core_r = (base_core + braking_dist * 0.35).min(soft_r);
 
         let d_cpa = if !is_defense {
@@ -236,18 +241,30 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
                 } else {
                     -1.0
                 };
-                let tangent_mag = norm * 1.15 + core_norm * 1.25;
+                let tangent_mag = if in_attack_half && !is_defense {
+                    norm * 1.55 + core_norm * 1.85
+                } else {
+                    norm * 1.15 + core_norm * 1.25
+                };
                 off_x += tangent_sign * tx_l * tangent_mag;
                 off_y += tangent_sign * ty_l * tangent_mag;
-                // 仅在真正即将发生身体碰撞（d < core_r）时施加极小法向缓冲，不逆转前进方向
+                // ORCA 半空间法向防侵入：前场非掩护无球人距队友 < core_r 时消除朝队友的法向分量并向外推开
                 if core_norm > 0.0 {
-                    let radial_cushion = core_norm * 0.45;
+                    let radial_cushion = if in_attack_half && !is_defense {
+                        core_norm * 2.10 + goal_into_mate * d_raw.min(1.6) * 0.75
+                    } else {
+                        core_norm * 0.45
+                    };
                     off_x += rx * radial_cushion;
                     off_y += ry * radial_cushion;
                 }
             } else {
                 // 静止重叠或侧向过近时的温和分离
-                let radial_mag = norm * 0.75 + core_norm * 1.25 + core_norm * core_norm * 0.85;
+                let radial_mag = if in_attack_half && !is_defense {
+                    norm * 1.25 + core_norm * 1.95 + core_norm * core_norm * 1.10
+                } else {
+                    norm * 0.75 + core_norm * 1.25 + core_norm * core_norm * 0.85
+                };
                 off_x += rx * radial_mag;
                 off_y += ry * radial_mag;
             }
@@ -317,7 +334,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
                     } else {
                         -1.0
                     };
-                    let clear_mag = (0.65 + c_norm * 1.35) * along_w;
+                    let clear_mag = (1.05 + c_norm * 1.75) * along_w;
                     off_x += clear_sign * (-vh_y) * clear_mag;
                     off_y += clear_sign * vh_x * clear_mag;
                 }
@@ -356,7 +373,7 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             let dx = my_xy[0] - tb.pos_xy[0];
             let dy = my_xy[1] - tb.pos_xy[1];
             let d = libm::hypot(dx, dy);
-            if d > 2.2 || (!tb.visible && tb.staleness_ticks > 8) {
+            if d > 2.35 || (!tb.visible && tb.staleness_ticks > 8 && d > 1.85) {
                 continue;
             }
             let is_screen_beneficiary =
@@ -387,17 +404,26 @@ pub(in crate::engine::l3_cognition) fn apply_local_potential_field(
             } else if intent_kind == IntentKind::SetScreen {
                 0.88
             } else if !is_ball_handler && tb.has_ball {
-                HANDLER_BODY_CORE_M
+                if my_xy[0] * team_attack_dir > -1.0 { 2.38 } else { HANDLER_BODY_CORE_M }
+            } else if my_xy[0] * team_attack_dir > -1.0 {
+                2.10
             } else {
                 OFF_BODY_CORE_M
             };
             if d < block_r && d > 1.0e-4 {
                 let rx = dx / d;
                 let ry = dy / d;
-                let inward = -(step_x * rx + step_y * ry);
+                let tot_x = step_x + off_x;
+                let tot_y = step_y + off_y;
+                let inward = -(tot_x * rx + tot_y * ry);
                 if inward > 0.0 {
                     step_x += rx * inward;
                     step_y += ry * inward;
+                }
+                if my_xy[0] * team_attack_dir > -1.0 && !is_coop_partner && intent_kind != IntentKind::SetScreen {
+                    let push = (block_r - d) * 1.45;
+                    step_x += rx * push;
+                    step_y += ry * push;
                 }
             }
         }
@@ -992,13 +1018,17 @@ impl SimulationEngine {
                                 && def_ahead >= 4
                                 && nearest_bc_def > 2.4
                                 && self.state.shot_clock_ds.unwrap_or(240) >= 150;
-                            let routine_bringup = self.state.backcourt_8s_timer_ds < 50
-                                && ((!in_transition
-                                    && ((in_backcourt && def_ahead >= 2 && nearest_bc_def > 2.2)
-                                        || (in_bringup_approach
-                                            && def_ahead >= 3
-                                            && nearest_bc_def > 2.4
-                                            && self.state.shot_clock_ds.unwrap_or(240) >= 150)))
+                            let routine_bringup = self.state.backcourt_8s_timer_ds < 36
+                                && ((in_backcourt
+                                    && def_ahead >= 3
+                                    && nearest_bc_def > 2.2
+                                    && self.state.backcourt_8s_timer_ds < 32)
+                                    || (!in_transition
+                                        && ((in_backcourt && def_ahead >= 2 && nearest_bc_def > 2.2)
+                                            || (in_bringup_approach
+                                                && def_ahead >= 3
+                                                && nearest_bc_def > 2.4
+                                                && self.state.shot_clock_ds.unwrap_or(240) >= 150)))
                                     || set_halfcourt_wall);
                             if routine_bringup {
                                 (SpeedMode::Jog, None, false, [tx, ty])
@@ -1273,6 +1303,8 @@ impl SimulationEngine {
                             if self.geom.is_out_of_bounds(my_xy[0], my_xy[1]) {
                                 (SpeedMode::Sprint, None, false, [tx, ty])
 
+                            } else if pot_perturbed && dist_to_tgt > 0.45 {
+                                (SpeedMode::Sprint, None, false, [tx, ty])
                             } else if pot_perturbed && dist_to_tgt > 0.20 {
                                 (SpeedMode::Jog, None, false, ball_xy)
                             } else {

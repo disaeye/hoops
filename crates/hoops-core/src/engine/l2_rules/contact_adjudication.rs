@@ -1,5 +1,6 @@
 //! L2 实时身体接触与犯规裁决（投篮动作接触、移动掩护、带球撞人/阻挡灰区与假摔）。
 
+use super::contact_rules::{defender_verticality_intrusion, illegal_blocking_intrusion_severity};
 use crate::config_ir::AttrIdx;
 use crate::engine::{
     attacker_path_direct_to_rim, charge_contact_candidate, charge_contact_is_legal,
@@ -231,13 +232,22 @@ impl SimulationEngine {
                         } else {
                             0.0
                         };
-                        // Per-tick windup contact scaling: paint (<=3.6m) and close-cylinder (<0.92m)
-                        // retain reduced base rates (0.38/0.14) scaled by closing velocity; distant
-                        // perimeter contests (>=0.92m outside paint) are 0.0 and skip the RNG roll.
-                        let windup_scale = if o_dist_rim <= 3.6 {
-                            0.38 + (def_closing_v - 1.2).clamp(0.0, 2.5) * 0.14
+                        // 落实垂直起跳原则（Verticality）：合法垂直起跳/正面站立干扰不判投篮犯规，
+                        // 仅在出手上升阶段发生手臂/躯干非法侵占圆柱体时按侵占强度吹罚。
+                        let vert_intrusion = defender_verticality_intrusion(
+                            (op.x_m, op.y_m),
+                            (dp.x_m, dp.y_m),
+                            (dp.vx_m_s, dp.vy_m_s),
+                            dp.z_m,
+                            dp.vz_m_s,
+                            dp.action_state,
+                        );
+                        let windup_scale = if vert_intrusion <= 0.0 {
+                            0.0
+                        } else if o_dist_rim <= 3.6 {
+                            (0.36 + (def_closing_v - 0.7).clamp(0.0, 2.5) * 0.18) * vert_intrusion
                         } else if contact_dist < 0.92 {
-                            0.14 + (def_closing_v - 1.5).clamp(0.0, 2.5) * 0.12
+                            (0.14 + (def_closing_v - 1.2).clamp(0.0, 2.5) * 0.12) * vert_intrusion
                         } else {
                             0.0
                         };
@@ -594,6 +604,29 @@ impl SimulationEngine {
                     // is not automatically a block either.
                     continue;
                 } else if !charge_legal_position || nba_ra_forbids_charge {
+                    let has_custom_ref = self.decision_router.has_custom_referee_provider();
+                    let raw_block_intrusion = illegal_blocking_intrusion_severity(
+                        ChargeAttacker {
+                            xy: (op.x_m, op.y_m),
+                            velocity: (op.vx_m_s, op.vy_m_s),
+                            jump_tick: op.footwork.jump_tick,
+                        },
+                        ChargeDefender {
+                            xy: (dp.x_m, dp.y_m),
+                            velocity: (dp.vx_m_s, dp.vy_m_s),
+                            facing_rad: dp.facing_rad,
+                            lgp_established_tick: dp.lgp_established_tick,
+                        },
+                    );
+                    // NBA 合理冲撞区内非垂直协防切入仍构成非法阻挡，而正常横移跟防躯干接触归类为合法对抗/降速吸收
+                    let block_intrusion = if nba_ra_forbids_charge && !defender_vertical_shot_contest {
+                        raw_block_intrusion.max(0.45)
+                    } else {
+                        raw_block_intrusion
+                    };
+                    if block_intrusion <= 0.0 && !has_custom_ref {
+                        continue;
+                    }
                     let o_rank = (or_idx as usize).saturating_sub(off_idx * 15);
                     let draw_foul = self.teams[off_idx]
                         .players
@@ -601,8 +634,11 @@ impl SimulationEngine {
                         .map_or(70.0, |p| f64::from(p.attributes[AttrIdx::DrawFoul]));
                     let fatigue = player_fatigue(&dp, &self.tunables);
                     let p_block = (self.tunables.referee.charge_block_contact_scale
-                        * (0.257 + 0.171 * (draw_foul / 99.0) + 0.12 * fatigue))
-                        .clamp(0.0, 0.20);
+                        * (0.070
+                            + 0.140 * block_intrusion
+                            + 0.040 * (draw_foul / 99.0)
+                            + 0.025 * fatigue))
+                        .clamp(0.0, 0.076);
                     let u = sample_u53_checked(
                         self.philox_key,
                         self.state.possession_id,
@@ -611,7 +647,6 @@ impl SimulationEngine {
                         d_cid,
                         RngPurpose::ContactAndFoulRoll,
                     )?;
-                    let has_custom_ref = self.decision_router.has_custom_referee_provider();
                     let should_invoke_ref = self.decision_router.should_invoke(
                         Self::policy_side(def_idx),
                         crate::decision::DecisionKind::RefereeCall,
