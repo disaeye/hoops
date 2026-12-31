@@ -56,6 +56,8 @@ pub struct PlayChainState {
     pub last_block_reason: BlockReason,
     pub last_blocker_slot: u8,
     pub step_entered_tick: u32,
+    pub last_poss_id: u32,
+    pub chains_this_poss: u8,
     pub initialized: bool,
 }
 
@@ -68,6 +70,8 @@ impl Default for PlayChainState {
             last_block_reason: BlockReason::None,
             last_blocker_slot: 0xFF,
             step_entered_tick: 0,
+            last_poss_id: u32::MAX,
+            chains_this_poss: 0,
             initialized: false,
         }
     }
@@ -99,7 +103,12 @@ impl SimulationEngine {
         elapsed_ds: u16,
     ) {
         let st = &mut self.play_chain_states[off_idx];
+        if st.last_poss_id != self.state.possession_id {
+            st.last_poss_id = self.state.possession_id;
+            st.chains_this_poss = 0;
+        }
         let same_active = st.initialized
+            && st.last_poss_id == self.state.possession_id
             && st.active_action_id == action_id
             && st.step_idx == step_idx
             && st.status == status
@@ -154,6 +163,94 @@ impl SimulationEngine {
             crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(&self.tunables, snap),
             snap.physical.shoulder_half_width_m(),
         )
+    }
+
+    /// 由当前步骤原语与球员真实位置、速度、臂展推导物理到位所需时间（单位 ds，0-alloc）。
+    /// 避免在协同双方尚未物理跑达交汇点时就因静态短超时被误判为停滞。
+    pub(crate) fn step_physical_setup_eta_ds(
+        &self,
+        off_idx: usize,
+        step: &CompiledActionStep,
+        role_bindings: &[u16; 5],
+    ) -> u16 {
+        let cap_ds = (self.ruleset.clocks.full_shot_clock_ds / 6).max(20) as u8;
+        let mut max_eta_ds = 0u16;
+        for prim in step.primitives.iter().flatten() {
+            match *prim {
+                CompiledCoopPrimitive::Dho {
+                    handler_role,
+                    receiver_role,
+                    ..
+                } => {
+                    let (Some(h_slot), Some(r_slot)) = (
+                        self.find_slot_for_role(off_idx, role_bindings, handler_role),
+                        self.find_slot_for_role(off_idx, role_bindings, receiver_role),
+                    ) else {
+                        continue;
+                    };
+                    let hr = self.state.team_states[off_idx].active_lineup_slots[h_slot % 5];
+                    let rr = self.state.team_states[off_idx].active_lineup_slots[r_slot % 5];
+                    if hr == ROSTER_IDX_NONE || rr == ROSTER_IDX_NONE {
+                        continue;
+                    }
+                    let hp = &self.state.players[usize::from(hr)];
+                    let rp = &self.state.players[usize::from(rr)];
+                    let h_snap = &self.teams[off_idx].players[usize::from(hr) % 15];
+                    let r_snap = &self.teams[off_idx].players[usize::from(rr) % 15];
+                    let reach = super::chain_physics::handoff_reach_m(
+                        h_snap.physical.wingspan_cm,
+                        r_snap.physical.wingspan_cm,
+                    );
+                    let dist = libm::hypot(hp.x_m - rp.x_m, hp.y_m - rp.y_m);
+                    let (r_speed, _) = self.slot_kinematics(r_slot);
+                    let travel_eta = u16::from(super::chain_physics::kinematic_eta_ticks(
+                        (dist - reach).max(0.0),
+                        r_speed,
+                        0,
+                        cap_ds,
+                    ));
+                    // 若球尚未交到轴心手中，额外计入一次起手传球飞行与接球稳态时间（约 1.0s）
+                    let entry_overhead = if self.state.ball.owner_slot == Some(h_slot as u8) {
+                        0
+                    } else {
+                        10
+                    };
+                    max_eta_ds = max_eta_ds.max((travel_eta + entry_overhead).min(u16::from(cap_ds)));
+                }
+                CompiledCoopPrimitive::BallScreen {
+                    handler_role,
+                    screener_role,
+                    ..
+                } => {
+                    let (Some(h_slot), Some(s_slot)) = (
+                        self.find_slot_for_role(off_idx, role_bindings, handler_role),
+                        self.find_slot_for_role(off_idx, role_bindings, screener_role),
+                    ) else {
+                        continue;
+                    };
+                    let hr = self.state.team_states[off_idx].active_lineup_slots[h_slot % 5];
+                    let sr = self.state.team_states[off_idx].active_lineup_slots[s_slot % 5];
+                    if hr == ROSTER_IDX_NONE || sr == ROSTER_IDX_NONE {
+                        continue;
+                    }
+                    let hp = &self.state.players[usize::from(hr)];
+                    let sp = &self.state.players[usize::from(sr)];
+                    let (s_speed, s_hw) = self.slot_kinematics(s_slot);
+                    let (_, h_hw) = self.slot_kinematics(h_slot);
+                    let clearance = super::chain_physics::rigid_clearance_m(h_hw, s_hw);
+                    let dist = libm::hypot(hp.x_m - sp.x_m, hp.y_m - sp.y_m);
+                    let travel_eta = u16::from(super::chain_physics::kinematic_eta_ticks(
+                        (dist - clearance).max(0.0),
+                        s_speed,
+                        0,
+                        cap_ds,
+                    ));
+                    max_eta_ds = max_eta_ds.max(travel_eta);
+                }
+                _ => {}
+            }
+        }
+        max_eta_ds
     }
 
     /// 基于第一性原理物理量判定当前持球人是否遭遇防守夹击（`BlockReason::Blitzed`）。
@@ -537,5 +634,128 @@ mod tests {
         assert!(bh.is_some());
         assert!(ba.is_some());
         assert_eq!(bh.unwrap() % 5, ba.unwrap() % 5);
+    }
+
+    #[test]
+    fn dho_handoff_uses_physical_wingspan_reach_and_chains_at_most_once_per_possession() {
+        let spec = make_init_spec(99);
+        let mut engine = SimulationEngine::new(&spec, &mut NullSimSink).unwrap();
+        let make_dho_action = |id: u16, name: &str| {
+            let mut steps: [Option<CompiledActionStep>; 6] = [None, None, None, None, None, None];
+            steps[0] = Some(CompiledActionStep {
+                advance_on: CompiledStepAdvanceCond::DhoHandoff { timeout_ds: 20 },
+                primitive_count: 1,
+                primitives: [
+                    Some(CompiledCoopPrimitive::Dho {
+                        handler_role: 4,
+                        receiver_role: 0,
+                        fake_keep: false,
+                    }),
+                    None,
+                ],
+                default_next: ACTION_STEP_TERMINAL,
+                branch_count: 0,
+                branches: [None, None, None],
+            });
+            CompiledActionTrigger {
+                action_id: id,
+                name: PlayId::new(name).unwrap(),
+                min_shot_clock_ds: 60,
+                step_count: 1,
+                steps,
+            }
+        };
+        let profile = CompiledSituationalProfile {
+            situation: GameSituation::RegularHalfcourt,
+            spacing_id: 0,
+            action_weights: vec![(0, 1.0), (1, 1.0), (2, 1.0)],
+            read_rule_set_id: 0,
+            matchup_hunt: None,
+            tempo_profile: TempoProfile {
+                early_offense_threshold_ds: 160,
+                crash_offensive_rebounders: 1,
+            },
+        };
+        let team0 = CompiledTeamGameplan {
+            team_id: 0,
+            role_defs: vec![],
+            situational_profiles: vec![profile],
+            defense_gameplan_id: 0,
+            defense_situational_overrides: vec![],
+            rotation_script: Default::default(),
+        };
+        let spacing = CompiledSpacingTopology {
+            topology_id: 0,
+            anchors: [CompiledSpacingAnchor {
+                dist_rim_m: 7.2,
+                angle_rad: 0.0,
+                side_policy: SidePolicy::Center,
+                float_radius_m: 0.7,
+                role_id: 0,
+            }; 5],
+            drift_gain: 0.65,
+            lift_gain: 0.45,
+            fill_behind_gain: 0.55,
+        };
+        engine.tactical_catalog = Some(CompiledTacticalCatalog {
+            spacings: vec![spacing],
+            actions: vec![
+                make_dho_action(0, "pistol_a"),
+                make_dho_action(1, "pistol_b"),
+                make_dho_action(2, "pistol_c"),
+            ],
+            read_rule_sets: vec![],
+            team_gameplans: vec![team0],
+            role_names: vec![],
+        });
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(CommandSide::Home);
+        engine.state.possession_id = 1;
+        engine.state.shot_clock_ds = Some(180);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.ball.position_m = [6.0, 0.0, 1.0];
+        engine.state.active_play_id[0] = PlayId::new("pistol_a").unwrap();
+        engine.state.play_phase_idx[0] = 0;
+        engine.state.play_phase_elapsed_ds[0] = 0;
+
+        let tc = engine
+            .tactical_context(0, GameSituation::RegularHalfcourt)
+            .unwrap();
+        let h_pos = (0..5).find(|&p| tc.role_bindings[p] == 4).unwrap();
+        let r_pos = (0..5).find(|&p| tc.role_bindings[p] == 0).unwrap();
+        let h_r = engine.state.team_states[0].active_lineup_slots[h_pos];
+        let r_r = engine.state.team_states[0].active_lineup_slots[r_pos];
+        let reach = super::super::chain_physics::handoff_reach_m(
+            engine.teams[0].players[usize::from(h_r) % 15].physical.wingspan_cm,
+            engine.teams[0].players[usize::from(r_r) % 15].physical.wingspan_cm,
+        );
+
+        // 1) 超出双方半臂展之和（reach + 1.0m）的远距离传球不得判为手递手完成
+        engine.state.players[usize::from(h_r)].x_m = 6.0;
+        engine.state.players[usize::from(h_r)].y_m = 0.0;
+        engine.state.players[usize::from(r_r)].x_m = 6.0;
+        engine.state.players[usize::from(r_r)].y_m = reach + 1.0;
+        engine.state.sim_tick = 10;
+        engine.state.ball.owner_slot = Some(r_pos as u8);
+        engine.state.ball.last_passer_roster_idx = Some(h_r);
+        engine.state.ball.last_pass_completed_tick = 10;
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.active_play_id[0].as_str(), "pistol_a");
+        assert_eq!(engine.state.play_phase_idx[0], 0);
+
+        // 2) 进入双方臂展交接范围（reach - 0.5m）才完成手递手，并最多衔接 1 次二次动作
+        engine.state.players[usize::from(r_r)].y_m = (reach - 0.5).max(0.6);
+        engine.state.sim_tick = 11;
+        engine.state.ball.last_pass_completed_tick = 11;
+        engine.step_tactical_action(0);
+        let chained_play = engine.state.active_play_id[0];
+        assert_ne!(chained_play.as_str(), "pistol_a");
+        assert_eq!(engine.play_chain_state(0).chains_this_poss, 1);
+
+        // 3) 二次动作完成后，同一回合内不得再次切第 3 套战术
+        engine.state.sim_tick = 12;
+        engine.state.ball.last_pass_completed_tick = 12;
+        engine.step_tactical_action(0);
+        assert_eq!(engine.state.active_play_id[0], chained_play);
     }
 }

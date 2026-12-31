@@ -244,6 +244,61 @@ impl SimulationEngine {
             }
         }
 
+        // 统一协同等待状态：若本步为 DHO 且我方为持球轴心、接球人正在前场向我绕切且物理可达，记录其位置
+        let mut approaching_dho_xy: Option<[f64; 2]> = None;
+        if !my_in_backcourt {
+            if let (Some(tc), Some(step)) = (
+                self.tactical_context(off_idx, self.active_offensive_situation(off_idx)),
+                self.active_action_step(off_idx),
+            ) {
+                let my_role = tc.role_bindings[slot % 5];
+                let my_wingspan = snap.physical.wingspan_cm;
+                for pr in step.primitives.iter().flatten() {
+                    if let crate::tactical_ir::CompiledCoopPrimitive::Dho {
+                        handler_role,
+                        receiver_role,
+                        ..
+                    } = *pr
+                    {
+                        if my_role == handler_role {
+                            for p in 0..5 {
+                                let s = off_idx * 5 + p;
+                                if tc.role_bindings[p] == receiver_role && belief.actors[s].active {
+                                    let rr = self.state.team_states[off_idx].active_lineup_slots[p];
+                                    if rr == ROSTER_IDX_NONE {
+                                        continue;
+                                    }
+                                    let r_snap = &self.teams[off_idx].players[usize::from(rr) % 15];
+                                    let rxy = belief.actors[s].pos_xy;
+                                    let reach = crate::engine::l3_cognition::chain_physics::handoff_reach_m(
+                                        my_wingspan,
+                                        r_snap.physical.wingspan_cm,
+                                    );
+                                    let d = libm::hypot(rxy[0] - my_xy[0], rxy[1] - my_xy[1]);
+                                    let r_speed = crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                                        &self.tunables,
+                                        r_snap,
+                                    );
+                                    let eta_ds = u16::from(
+                                        crate::engine::l3_cognition::chain_physics::kinematic_eta_ticks(
+                                            (d - reach).max(0.0),
+                                            r_speed,
+                                            1,
+                                            40,
+                                        ),
+                                    );
+                                    if d > reach && rxy[0] * attack_dir >= 0.0 && eta_ds < sc_ds {
+                                        approaching_dho_xy = Some(rxy);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         OnBallCtx {
             slot,
             roster,
@@ -272,6 +327,7 @@ impl SimulationEngine {
             is_gathered,
             nearby_screener_xy,
             approaching_screener,
+            approaching_dho_xy,
         }
     }
 
@@ -1624,6 +1680,14 @@ impl SimulationEngine {
                 .last_passer_roster_idx
                 .is_some_and(|r| usize::from(r) % 15 == cj.roster_idx)
                 && since_last_pass <= 28;
+            let dho_reach_m = crate::engine::l3_cognition::chain_physics::handoff_reach_m(
+                self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15]
+                    .physical
+                    .wingspan_cm,
+                self.teams[ctx.off_idx].players[cj.roster_idx % 15]
+                    .physical
+                    .wingspan_cm,
+            );
             let is_active_dho_handoff = if let (Some(tc), Some(step), Some(my_role)) =
                 (tactical_ctx, active_step, my_bound_role)
             {
@@ -1637,7 +1701,7 @@ impl SimulationEngine {
                             handler_role,
                             receiver_role,
                             ..
-                        } if my_role == handler_role && t_role == receiver_role && d_to_recv <= 3.8
+                        } if my_role == handler_role && t_role == receiver_role && d_to_recv <= dho_reach_m
                     )
                 })
             } else {
@@ -1658,7 +1722,7 @@ impl SimulationEngine {
             };
             // 掩护协同承诺：队友已上提接近或已落位架设掩护时，非真实空位/顺下优势的横向重置传球不应打断挡拆
             let screen_abort_risk = if !bailout_needed
-                && (ctx.approaching_screener || ctx.nearby_screener_xy.is_some())
+                && (ctx.approaching_screener || ctx.nearby_screener_xy.is_some() || ctx.approaching_dho_xy.is_some())
                 && direct_advantage < 1.04
             {
                 0.22_f32
@@ -1693,16 +1757,15 @@ impl SimulationEngine {
                         } => {
                             if my_role == handler_role
                                 && t_role == receiver_role
-                                && d_to_recv <= 3.8
+                                && d_to_recv <= dho_reach_m
                             {
                                 tactical_pass_align = tactical_pass_align.max(0.34);
                             } else if my_role != handler_role
-                                && my_role != receiver_role
                                 && t_role == handler_role
                                 && !cj.t_in_backcourt
                                 && !is_recent_passer
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.22);
+                                tactical_pass_align = tactical_pass_align.max(0.26);
                             }
                         }
                         crate::tactical_ir::CompiledCoopPrimitive::OffBallScreen {
@@ -2074,6 +2137,24 @@ impl SimulationEngine {
             }
             let (hx, hy) = ctx.nav_bounds.clamp(init_x, init_y);
             [hx, hy]
+        } else if let Some(rxy) = ctx.approaching_dho_xy {
+            // 手递手轴心稳住护球，若仍有运球权则向绕切接球人迎合一个肩宽擦肩距
+            if !ctx.is_gathered {
+                let d = libm::hypot(rxy[0] - ctx.my_xy[0], rxy[1] - ctx.my_xy[1]).max(0.25);
+                let hw = self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15]
+                    .physical
+                    .shoulder_half_width_m();
+                let step_m = crate::engine::l3_cognition::chain_physics::shoulder_rub_offset_m(hw, hw)
+                    .min((d - hw * 2.0).max(0.0));
+                let (hx, hy) = ctx.nav_bounds.clamp(
+                    ctx.my_xy[0] + ((rxy[0] - ctx.my_xy[0]) / d) * step_m,
+                    ctx.my_xy[1] + ((rxy[1] - ctx.my_xy[1]) / d) * step_m,
+                );
+                [hx, hy]
+            } else {
+                let (hx, hy) = ctx.nav_bounds.clamp(ctx.my_xy[0], ctx.my_xy[1]);
+                [hx, hy]
+            }
         } else {
             // 前场 Hold 即纯粹的持球观察/三威胁站位，绝不自行发明伪位移或向后场倒退
             let (hx, hy) = ctx.nav_bounds.clamp(ctx.my_xy[0], ctx.my_xy[1]);
@@ -2096,7 +2177,7 @@ impl SimulationEngine {
         // 连续停球衰减同时锚定本回合同一持球人的真实控球时长（后场推进 4.2s，等掩护 2.2s，前场常规 1.1s），杜绝弧顶静态呆站
         let hold_grace_s = if ctx.my_in_backcourt {
             4.2_f32
-        } else if ctx.approaching_screener {
+        } else if ctx.approaching_screener || ctx.approaching_dho_xy.is_some() {
             2.2_f32
         } else {
             1.1_f32
@@ -2137,7 +2218,11 @@ impl SimulationEngine {
             target_xy: hold_target_xy,
             expected_value: hold_ev,
             spacing_value: 0.0,
-            coach_alignment: 0.0,
+            coach_alignment: if ctx.approaching_dho_xy.is_some() {
+                self.coach_intents[ctx.off_idx].screen_bias * 0.22
+            } else {
+                0.0
+            },
             risk_cost: if ctx.is_gathered { 0.18 } else { 0.0 }
                 + if harness.intent.kind == IntentKind::CallScreen
                     || ctx.nearby_screener_xy.is_some()

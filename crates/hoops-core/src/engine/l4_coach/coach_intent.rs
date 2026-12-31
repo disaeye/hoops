@@ -1096,7 +1096,16 @@ impl SimulationEngine {
     /// 当当前动作图执行到终态且进攻时间充裕（>= 7.0s）时，优先按公开阅读规则触发 `chain_action`，
     /// 若规则窗口未命中则从本队战术档案的合法非自身动作池中确定性衔接下一套半场战术（0-alloc）。
     fn try_chain_next_action(&mut self, off_idx: usize, current_action_id: u16) {
-        let Some(sc_ds) = self.state.shot_clock_ds.filter(|&sc| sc >= 70) else {
+        let chain_st = &mut self.play_chain_states[off_idx];
+        if chain_st.last_poss_id != self.state.possession_id {
+            chain_st.last_poss_id = self.state.possession_id;
+            chain_st.chains_this_poss = 0;
+        }
+        // 单回合最多衔接 1 次二次进攻（Secondary Action），随后自然进入自由阅读（Read & React）
+        if chain_st.chains_this_poss >= 1 {
+            return;
+        }
+        let Some(sc_ds) = self.state.shot_clock_ds else {
             return;
         };
         if self.state.ball.ball_state == crate::enums::BallState::PassFlight
@@ -1129,7 +1138,11 @@ impl SimulationEngine {
                 let next_action = catalog.action(next_id)?;
                 (sc_ds >= next_action.min_shot_clock_ds).then_some(next_action.name)
             });
+        let half_shot_clock_ds = self.ruleset.clocks.full_shot_clock_ds / 2;
         let next_name = explicit_next.or_else(|| {
+            if sc_ds < half_shot_clock_ds {
+                return None;
+            }
             let situation = self.active_offensive_situation(off_idx);
             let mut weights = self.compute_dynamic_action_weights(off_idx, situation);
             let catalog = self.tactical_catalog.as_ref()?;
@@ -1164,6 +1177,8 @@ impl SimulationEngine {
             self.state.active_play_id[off_idx] = name;
             self.state.play_phase_idx[off_idx] = 0;
             self.state.play_phase_elapsed_ds[off_idx] = 0;
+            self.play_chain_states[off_idx].chains_this_poss =
+                self.play_chain_states[off_idx].chains_this_poss.saturating_add(1);
         }
     }
 
@@ -1289,6 +1304,8 @@ impl SimulationEngine {
             || self.screen_observations.iter().flatten().any(|o| o.ready);
         let obs_any_contact = self.state.play_screen_contact_ds[off_idx] > 0
             || self.screen_observations.iter().flatten().any(|o| o.contact);
+        let setup_eta_ds =
+            self.step_physical_setup_eta_ds(off_idx, &step_copy, &context.role_bindings);
         let (primary_event, timed_out) = match advance_on {
             CompiledStepAdvanceCond::ScreenPlanted { timeout_ds } => (
                 if step_has_offball_screen && !step_has_ball_screen {
@@ -1296,7 +1313,7 @@ impl SimulationEngine {
                 } else {
                     obs_any_ready
                 },
-                elapsed >= timeout_ds,
+                elapsed >= timeout_ds.max(setup_eta_ds),
             ),
             CompiledStepAdvanceCond::ScreenContact { timeout_ds } => (
                 if step_has_offball_screen && !step_has_ball_screen {
@@ -1304,7 +1321,7 @@ impl SimulationEngine {
                 } else {
                     obs_any_contact
                 },
-                elapsed >= timeout_ds,
+                elapsed >= timeout_ds.max(setup_eta_ds),
             ),
             CompiledStepAdvanceCond::PassCompleted {
                 role_id,
@@ -1326,7 +1343,13 @@ impl SimulationEngine {
                             }
                             let pp = &self.state.players[usize::from(passer_r) % 30];
                             let op = &self.state.players[usize::from(owner_r) % 30];
-                            libm::hypot(pp.x_m - op.x_m, pp.y_m - op.y_m) <= 4.2
+                            let p_snap = &self.teams[off_idx].players[usize::from(passer_r) % 15];
+                            let o_snap = &self.teams[off_idx].players[usize::from(owner_r) % 15];
+                            let reach = crate::engine::l3_cognition::chain_physics::handoff_reach_m(
+                                p_snap.physical.wingspan_cm,
+                                o_snap.physical.wingspan_cm,
+                            );
+                            libm::hypot(pp.x_m - op.x_m, pp.y_m - op.y_m) <= reach
                         });
                     let matches_dho_receiver = self.active_action_step(off_idx).is_some_and(|st| {
                         st.primitives.iter().flatten().any(|pr| {
@@ -1341,7 +1364,7 @@ impl SimulationEngine {
                 } else {
                     false
                 };
-                (handoff_pass, elapsed >= timeout_ds)
+                (handoff_pass, elapsed >= timeout_ds.max(setup_eta_ds))
             }
             CompiledStepAdvanceCond::TimeoutDs { ds } => (false, elapsed >= ds),
             CompiledStepAdvanceCond::AdvantageCreated { timeout_ds } => (

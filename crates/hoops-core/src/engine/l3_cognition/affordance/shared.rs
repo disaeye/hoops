@@ -251,6 +251,7 @@ pub(super) struct OnBallCtx {
     pub is_gathered: bool,
     pub nearby_screener_xy: Option<[f64; 2]>,
     pub approaching_screener: bool,
+    pub approaching_dho_xy: Option<[f64; 2]>,
 }
 
 /// 防守可供性提取的共享只读上下文（含壳层分类 `shell`，0-alloc, `Copy`）。

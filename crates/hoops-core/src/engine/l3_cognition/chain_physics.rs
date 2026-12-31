@@ -61,6 +61,13 @@ pub fn shoulder_rub_offset_m(handler_half_w: f64, screener_half_w: f64) -> f64 {
     handler_half_w + screener_half_w + 0.5 * handler_half_w
 }
 
+/// 两名球员能够直接贴身手递手（DHO）交接的物理距离上限（米）：
+/// 严格等于双方半臂展之和（单臂水平伸展即可零飞行交接，随真实臂展自适应）。
+#[inline]
+pub fn handoff_reach_m(wingspan_a_cm: f64, wingspan_b_cm: f64) -> f64 {
+    0.5 * (wingspan_a_cm + wingspan_b_cm) / 100.0
+}
+
 /// 顺下卡位/截断传球的物理站位偏置（米）：等于双方接触包络的 2 倍，保证身体卡在顺下人与篮筐之间。
 #[inline]
 pub fn roller_seal_offset_m(defender_half_w: f64, roller_half_w: f64) -> f64 {
@@ -91,11 +98,14 @@ pub fn is_coop_spacing_partner(
                 && tb.signal_target_slot == my_slot as u8));
     let is_offball_screen_target = tb.signal_cue == PublicCue::OffBallScreen as u8
         && tb.signal_target_slot == my_slot as u8;
+    let is_handoff_curl =
+        intent_kind == IntentKind::Cut && teammate_slot == usize::from(intent_target_slot);
 
     is_screen_beneficiary
         || is_handler_rubbing_ball_screen
         || is_cutter_using_screen
         || is_offball_screen_target
+        || is_handoff_curl
 }
 
 /// 由真实距离与真实移动速度计算运动学到达 tick 数（1 tick = 0.1s）。

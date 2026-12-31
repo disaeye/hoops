@@ -2082,9 +2082,29 @@ impl SimulationEngine {
                             } else {
                                 -attack_dir
                             };
+                            let my_r = self.state.team_states[off_idx].active_lineup_slots[slot % 5];
+                            let my_hw = if my_r != ROSTER_IDX_NONE {
+                                self.teams[off_idx].players[usize::from(my_r) % 15]
+                                    .physical
+                                    .shoulder_half_width_m()
+                            } else {
+                                crate::engine::l3_cognition::chain_physics::DEFAULT_BODY_HALF_WIDTH_M
+                            };
+                            let h_r = self.state.team_states[off_idx].active_lineup_slots[h_slot % 5];
+                            let h_hw = if h_r != ROSTER_IDX_NONE {
+                                self.teams[off_idx].players[usize::from(h_r) % 15]
+                                    .physical
+                                    .shoulder_half_width_m()
+                            } else {
+                                crate::engine::l3_cognition::chain_physics::DEFAULT_BODY_HALF_WIDTH_M
+                            };
+                            let rub = crate::engine::l3_cognition::chain_physics::shoulder_rub_offset_m(
+                                my_hw,
+                                h_hw,
+                            );
                             let (cx, cy) = nav_bounds.clamp(
-                                h_xy[0] - ux * 0.75 + (-uy) * curl_side * 1.15,
-                                h_xy[1] - uy * 0.75 + ux * curl_side * 1.15,
+                                h_xy[0] - ux * (0.5 * rub) + (-uy) * curl_side * rub,
+                                h_xy[1] - uy * (0.5 * rub) + ux * curl_side * rub,
                             );
                             out.push(Affordance {
                                 kind: IntentKind::Cut,
