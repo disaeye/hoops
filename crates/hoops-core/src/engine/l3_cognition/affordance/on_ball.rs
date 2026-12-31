@@ -1933,13 +1933,19 @@ impl SimulationEngine {
             || (ctx.no_adv_against_wall > 0.62 && owner_hold_s > 4.2)
             || ctx.sc_ds < 110;
         let has_step_ball_screen = self.active_step_ball_screen(ctx.off_idx).is_some();
+        let min_bs_rim_dist = (self.geom.paint_length_m - self.geom.rim_offset_m).max(3.5);
+        let max_bs_rim_dist = self.geom.half_length_m - self.geom.rim_offset_m;
+        let handler_drive_v = crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(
+            &self.tunables,
+            &self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15],
+        );
+        let handler_drive_step_reach = handler_drive_v * 0.45;
         if ctx.is_gathered
             || !above_break
             || (!concept_stalled_ok && !ctx.approaching_screener && !has_step_ball_screen)
-            || !(4.5..=(self.geom.half_length_m - self.geom.rim_offset_m)).contains(&ctx.dist_rim)
-            || (ctx.corridor.nearest_def_d >= 2.85 && !ctx.approaching_screener)
+            || !(min_bs_rim_dist..=max_bs_rim_dist).contains(&ctx.dist_rim)
+            || (ctx.corridor.nearest_def_d >= handler_drive_step_reach && !ctx.approaching_screener)
             || (ctx.three_attr < 0.44 && !ctx.approaching_screener)
-            || ctx.sc_ds < 38
             || ctx.nearby_screener_xy.is_some()
             || (harness.intent.kind == IntentKind::Drive && harness.intent.elapsed_ticks < 6)
         {
@@ -1974,8 +1980,9 @@ impl SimulationEngine {
                 &self.tunables,
                 t_snap,
             );
-            let max_call_td = t_vmax * ((f64::from(ctx.sc_ds) * 0.1 - 3.0).clamp(0.0, 2.5));
-            if td < max_call_td && (t_h >= 198.0 || t_str >= 0.70) {
+            let t_eta_s = td / t_vmax.max(1.5);
+            let time_feasible = f64::from(ctx.sc_ds) * 0.1 >= t_eta_s + 1.8 && t_eta_s <= 2.5;
+            if time_feasible && (t_h >= 198.0 || t_str >= 0.70) {
                 let role_scr_bonus = match t_role {
                     crate::engine::l4_coach::coach_intent::OffensiveRole::RollBig
                     | crate::engine::l4_coach::coach_intent::OffensiveRole::PopStretchBig

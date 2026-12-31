@@ -1359,15 +1359,22 @@ impl SimulationEngine {
                 || self.state.sim_tick >= harness.last_screen_end_tick.saturating_add(screen_cd);
             let min_screen_dist = if already_bs_this_handler || is_holding_screen {
                 0.0
-            } else if called_me_for_screen {
-                screen_contact_span
             } else {
-                screen_contact_span * 1.65
+                screen_contact_span
             };
-            let screen_time_feasible = sc_ds >= 38;
+            // 纯运动学可行性：剩余进攻时间必须覆盖掩护人跑动到达时间与借掩护发起窗口；
+            // 空间下界直接取球场几何油漆区前沿（NBA/FIBA 自适应），上界为半场中线
+            let min_bs_rim_dist = (self.geom.paint_length_m - self.geom.rim_offset_m).max(3.5);
+            let max_bs_rim_dist = self.geom.half_length_m - self.geom.rim_offset_m;
+            let screen_time_feasible = f64::from(sc_ds) * 0.1
+                >= if is_holding_screen {
+                    1.2
+                } else {
+                    my_eta + 1.8
+                };
             if screen_time_feasible
                 && observer_in_frontcourt
-                && (4.8..=(self.geom.half_length_m - self.geom.rim_offset_m)).contains(&h_dist_rim)
+                && (min_bs_rim_dist..=max_bs_rim_dist).contains(&h_dist_rim)
                 && h_above_break
                 && h_def_d < max_h_def_d
                 && handler_screen_worthy
@@ -1377,10 +1384,9 @@ impl SimulationEngine {
                 && !another_screener
                 && eligible_screener
             {
-                // 物理掩护锚点锁定：已在为同一持球人执行 SetScreen 且旧锚点仍处于有效刚体掩护区间 (1.15..=2.60m) 内时，
-                // 锁定静态双脚落位锚点，杜绝随防守人微移逐 tick 重算锚点引发“掩护人绕持球人转圈”。
+                // 物理掩护锚点锁定：立定后脚底钉死当前站位；奔赴途中只要旧锚点仍处于持球人一步覆盖半径内
+                // 且对追防线段构成真实刚体绕行或处于双倍刚体接触包络内，即保持锁定不抖动
                 let locked_anchor = if is_holding_screen && already_bs_this_handler {
-                    // 物理刚体约束：双脚已合法立定架墙时，脚底钉死在当前站位，绝不因持球人贴肩借掩护而解锁锚点移动双脚
                     let (cx, cy) = nav_bounds.clamp(my_xy[0], my_xy[1]);
                     Some((cx, cy))
                 } else if harness.intent.kind == IntentKind::SetScreen
@@ -1391,27 +1397,22 @@ impl SimulationEngine {
                         libm::hypot(prev_xy[0] - handler_xy[0], prev_xy[1] - handler_xy[1]);
                     let prev_to_def =
                         libm::hypot(prev_xy[0] - h_def_xy[0], prev_xy[1] - h_def_xy[1]);
-                    let scr_half_w = snap.physical.screen_half_width_m();
                     let still_obstructs = screen_detour_m(
                         h_def_xy,
                         handler_xy,
                         prev_xy,
-                        scr_half_w * 2.0 + 0.20,
+                        screen_contact_span,
                     ) > 0.0
-                        || prev_to_def <= scr_half_w * 3.1
-                        || (prev_to_def <= handler_step_reach * 1.25
-                            && libm::hypot(prev_xy[0] - my_xy[0], prev_xy[1] - my_xy[1])
-                                < screen_contact_span * 2.2);
+                        || prev_to_def <= screen_contact_span * 2.0;
                     let in_bounds = prev_xy[0].is_finite()
                         && prev_xy[1].is_finite()
                         && prev_xy[0] >= nav_bounds.min_x
                         && prev_xy[0] <= nav_bounds.max_x
                         && prev_xy[1] >= nav_bounds.min_y
                         && prev_xy[1] <= nav_bounds.max_y;
-                    // 奔赴落位途中：只要旧锚点仍物理阻挡追防人且在合法掩护半径内，保持锁定不抖动
                     if in_bounds
                         && prev_to_h >= screen_contact_span
-                        && prev_to_h <= 2.45
+                        && prev_to_h <= handler_step_reach
                         && still_obstructs
                     {
                         Some((prev_xy[0], prev_xy[1]))
@@ -1467,9 +1468,10 @@ impl SimulationEngine {
                     };
                     let (mut sx, mut sy) = nav_bounds.clamp(raw_sx, raw_sy);
                     let s_to_h = libm::hypot(sx - handler_xy[0], sy - handler_xy[1]);
-                    // 保持与持球人安全启动间距（>= 1.32m），同时不把掩护点推离防守人髋侧
-                    if s_to_h < 1.32 && s_to_h > 0.05 {
-                        let scale = 1.32 / s_to_h;
+                    // 保持与持球人双倍刚体安全启动间距（2 * screen_contact_span），随球员真实体型自适应
+                    let min_anchor_sep = 2.0 * screen_contact_span;
+                    if s_to_h < min_anchor_sep && s_to_h > 0.05 {
+                        let scale = min_anchor_sep / s_to_h;
                         (sx, sy) = nav_bounds.clamp(
                             handler_xy[0] + (sx - handler_xy[0]) * scale,
                             handler_xy[1] + (sy - handler_xy[1]) * scale,
