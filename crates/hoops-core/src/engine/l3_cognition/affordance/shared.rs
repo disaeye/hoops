@@ -449,10 +449,6 @@ pub(super) const MAX_CALL_SCREEN_ETA_S: f64 = 2.5;
 /// 统一 `on_ball` 呼叫掩护与 `off_ball` 响应掩护的物理判据，避免“持球人叫了但掩护人因防守人略沉退拒绝上提”的失配。
 pub(super) const CALL_SCREEN_DEF_REACH_MULT: f64 = 1.05;
 pub(super) const TACTICAL_SCREEN_DEF_REACH_MULT: f64 = 1.50;
-/// 持球人呼唤掩护的等待宽限时间参数（秒）。
-pub(super) const CALL_SCREEN_IDLE_GRACE_S: f32 = 0.5;
-pub(super) const CALL_SCREEN_PLANT_BUFFER_S: f32 = 0.4;
-pub(super) const CALL_SCREEN_MAX_GRACE_S: f32 = 2.6;
 /// 无球掩护贴髋几何相对刚体接触包络的比例系数。
 pub(super) const OBS_HIP_MAJOR_RATIO: f64 = 0.62;
 pub(super) const OBS_HIP_MINOR_RATIO: f64 = 0.28;

@@ -2003,3 +2003,297 @@ mod m9_m10_architecture_tests {
         }
     }
 }
+
+
+mod pr1_local_decision_and_spacing_tests {
+    use super::super::off_ball::{
+        compute_non_screening_repulsion_shift, eval_non_screening_repulsion_potential,
+    };
+    use super::super::*;
+    use crate::config_ir::RuleSet;
+    use crate::enums::{CommandSide, GamePhase, PlayerActionState};
+    use crate::model::NullSimSink;
+    use crate::OffensiveRole;
+
+    fn make_symmetric_live_engine(seed: u64, off_side: CommandSide) -> SimulationEngine {
+        let spec = crate::test_common::make_init_spec_with_ruleset(
+            seed,
+            RuleSet::nba_default(),
+            "home",
+            "away",
+            12,
+        );
+        let mut sink = NullSimSink;
+        let mut engine = SimulationEngine::new(&spec, &mut sink).expect("init engine");
+        engine.state.game_phase = GamePhase::LiveBall;
+        engine.state.possession_side = Some(off_side);
+        engine.state.ball_in_frontcourt = true;
+        engine.state.shot_clock_ds = Some(180);
+        // Mirror away team roster attributes to match home team for exact 180° symmetry checks
+        for i in 0..engine.teams[0].players.len().min(engine.teams[1].players.len()) {
+            engine.teams[1].players[i].attributes = engine.teams[0].players[i].attributes;
+            engine.teams[1].players[i].physical = engine.teams[0].players[i].physical.clone();
+            engine.teams[1].players[i].tendencies = engine.teams[0].players[i].tendencies.clone();
+        }
+        engine.coach_intents[1] = engine.coach_intents[0].clone();
+        engine
+    }
+
+    fn setup_mirror_positions(
+        engine: &mut SimulationEngine,
+        off_idx: usize,
+        dir: f64,
+        off_xy: [[f64; 2]; 5],
+        def_xy: [[f64; 2]; 5],
+        handler_pos: usize,
+    ) {
+        let def_idx = 1 - off_idx;
+        let off_lineup = engine.state.team_states[off_idx].active_lineup_slots;
+        let def_lineup = engine.state.team_states[def_idx].active_lineup_slots;
+        for i in 0..5 {
+            let r = usize::from(off_lineup[i]);
+            let p = &mut engine.state.players[r];
+            p.x_m = off_xy[i][0] * dir;
+            p.y_m = off_xy[i][1] * dir;
+            p.vx_m_s = 0.0;
+            p.vy_m_s = 0.0;
+            p.facing_rad = if dir > 0.0 { 0.0 } else { std::f64::consts::PI };
+            p.action_state = PlayerActionState::Idle;
+            p.paint_timer_ds = 0;
+
+            let dr = usize::from(def_lineup[i]);
+            let dp = &mut engine.state.players[dr];
+            dp.x_m = def_xy[i][0] * dir;
+            dp.y_m = def_xy[i][1] * dir;
+            dp.vx_m_s = 0.0;
+            dp.vy_m_s = 0.0;
+            dp.facing_rad = if dir > 0.0 { std::f64::consts::PI } else { 0.0 };
+            dp.action_state = PlayerActionState::Idle;
+            dp.paint_timer_ds = 0;
+        }
+        let h_slot = (off_idx * 5 + handler_pos) as u8;
+        engine.state.ball.owner_slot = Some(h_slot);
+        engine.state.ball.position_m = [
+            off_xy[handler_pos][0] * dir,
+            off_xy[handler_pos][1] * dir,
+            1.1,
+        ];
+        engine.update_all_player_beliefs();
+    }
+
+    #[test]
+    fn pr1_off3s_violation_loss_penalizes_hold_not_rim_shoot_and_is_180_symmetric() {
+        let mut results = Vec::new();
+        for (off_side, off_idx) in [(CommandSide::Home, 0usize), (CommandSide::Away, 1usize)] {
+            let mut eng = make_symmetric_live_engine(1001, off_side);
+            let dir = crate::rules::attack_direction(eng.state.quarter, off_idx);
+            let rim = eng.geom.rim_xy(dir);
+            // Place handler 0.9m in front of the rim (deep inside paint), defenders slightly off
+            let off_xy = [
+                [rim.0 * dir - 0.9, 0.3],
+                [5.5, 5.5],
+                [5.5, -5.5],
+                [11.0, 6.8],
+                [11.0, -6.8],
+            ];
+            let def_xy = [
+                [rim.0 * dir - 2.6, -0.4],
+                [7.0, 4.5],
+                [7.0, -4.5],
+                [11.5, 5.5],
+                [11.5, -5.5],
+            ];
+            setup_mirror_positions(&mut eng, off_idx, dir, off_xy, def_xy, 0);
+            let h_roster = eng.state.team_states[off_idx].active_lineup_slots[0];
+            let h_slot = off_idx * 5;
+
+            // Low paint timer (0) vs urgent paint timer (22 = 2.2s)
+            eng.state.players[usize::from(h_roster)].paint_timer_ds = 0;
+            let aff_low = eng.extract_affordances(h_slot, off_idx, 1 - off_idx);
+            let shoot_low = aff_low
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::Shoot)
+                .expect("shoot affordance");
+            let hold_low = aff_low
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::Hold)
+                .expect("hold affordance");
+
+            eng.state.players[usize::from(h_roster)].paint_timer_ds = 22;
+            let aff_high = eng.extract_affordances(h_slot, off_idx, 1 - off_idx);
+            let shoot_high = aff_high
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::Shoot)
+                .expect("shoot affordance");
+            let hold_high = aff_high
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::Hold)
+                .expect("hold affordance");
+
+            let shoot_net = shoot_high.expected_value - shoot_high.risk_cost;
+            let hold_net = hold_high.expected_value - hold_high.risk_cost;
+            assert!(
+                shoot_net > hold_net,
+                "rim shoot ({shoot_net:.3}) must strictly beat paint hold ({hold_net:.3}) under off-3s risk"
+            );
+            assert!(
+                hold_high.risk_cost > hold_low.risk_cost + 0.15,
+                "hold risk_cost must increase with paint_timer_ds: low={:.3}, high={:.3}",
+                hold_low.risk_cost,
+                hold_high.risk_cost
+            );
+            assert!(
+                (shoot_high.risk_cost - shoot_low.risk_cost).abs() < 1e-5,
+                "shoot risk_cost must not incur off-3s hold penalty"
+            );
+            assert!(
+                !eng.geom
+                    .is_in_paint(hold_high.target_xy[0], hold_high.target_xy[1], dir, 0.0),
+                "hold target_xy must exit the paint when off-3s is urgent"
+            );
+            results.push((
+                shoot_net,
+                hold_net,
+                hold_high.risk_cost,
+                hold_high.target_xy[0] * dir,
+                hold_high.target_xy[1] * dir,
+            ));
+        }
+        let (h, a) = (results[0], results[1]);
+        assert!((h.0 - a.0).abs() < 1e-3, "180° symmetry shoot_net: {h:?} vs {a:?}");
+        assert!((h.1 - a.1).abs() < 1e-3, "180° symmetry hold_net: {h:?} vs {a:?}");
+        assert!((h.2 - a.2).abs() < 1e-3, "180° symmetry hold_risk: {h:?} vs {a:?}");
+        assert!((h.3 - a.3).abs() < 1e-3, "180° symmetry exit_x: {h:?} vs {a:?}");
+        assert!((h.4 - a.4).abs() < 1e-3, "180° symmetry exit_y: {h:?} vs {a:?}");
+    }
+
+    #[test]
+    fn pr1_call_screen_time_discount_decays_stalled_screener_and_is_180_symmetric() {
+        let mut sym_pair = Vec::new();
+        for (off_side, off_idx) in [(CommandSide::Home, 0usize), (CommandSide::Away, 1usize)] {
+            let mut eng = make_symmetric_live_engine(1002, off_side);
+            eng.coach_intents[off_idx].slot_roles[0] = OffensiveRole::PrimaryInitiator;
+            eng.coach_intents[off_idx].slot_roles[4] = OffensiveRole::RollBig;
+            let dir = crate::rules::attack_direction(eng.state.quarter, off_idx);
+            let off_xy = [
+                [5.0, 0.0],
+                [8.5, 5.5],
+                [8.5, -5.5],
+                [12.0, 6.8],
+                [9.5, 1.8],
+            ];
+            let def_xy = [
+                [6.4, 0.0],
+                [9.2, 4.8],
+                [9.2, -4.8],
+                [11.8, 5.8],
+                [10.2, 1.5],
+            ];
+            setup_mirror_positions(&mut eng, off_idx, dir, off_xy, def_xy, 0);
+            let h_slot = off_idx * 5;
+            let s_slot = off_idx * 5 + 4;
+
+            // Stalled screener (vel = 0) at elapsed_ticks = 0 vs 16 (1.6s)
+            eng.player_harnesses[h_slot].intent.kind = IntentKind::CallScreen;
+            eng.player_harnesses[h_slot].intent.elapsed_ticks = 0;
+            let cs_0 = eng
+                .extract_affordances(h_slot, off_idx, 1 - off_idx)
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::CallScreen)
+                .expect("call_screen at t=0")
+                .expected_value;
+
+            eng.player_harnesses[h_slot].intent.elapsed_ticks = 16;
+            let cs_stalled = eng
+                .extract_affordances(h_slot, off_idx, 1 - off_idx)
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::CallScreen)
+                .expect("call_screen stalled at t=1.6s")
+                .expected_value;
+
+            // Actively closing screener toward handler
+            eng.player_harnesses[h_slot].belief.actors[s_slot].signal_cue =
+                crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8;
+            eng.player_harnesses[h_slot].belief.actors[s_slot].signal_target_slot = h_slot as u8;
+            eng.player_harnesses[h_slot].belief.actors[s_slot].vel_xy = [-4.5 * dir, -1.8 * dir];
+            let cs_closing = eng
+                .extract_affordances(h_slot, off_idx, 1 - off_idx)
+                .as_slice()
+                .iter()
+                .find(|a| a.kind == IntentKind::CallScreen)
+                .expect("call_screen closing at t=1.6s")
+                .expected_value;
+
+            assert!(
+                cs_stalled < cs_0 * 0.45,
+                "stalled screener call_screen must decay sharply by 1.6s: t0={cs_0:.3}, stalled={cs_stalled:.3}"
+            );
+            assert!(
+                cs_closing > cs_stalled,
+                "actively closing screener ({cs_closing:.3}) must retain more value than stalled ({cs_stalled:.3})"
+            );
+            sym_pair.push((cs_0, cs_stalled, cs_closing));
+        }
+        let (h, a) = (sym_pair[0], sym_pair[1]);
+        assert!((h.0 - a.0).abs() < 1e-3, "180° symmetry cs_0: {h:?} vs {a:?}");
+        assert!((h.1 - a.1).abs() < 1e-3, "180° symmetry cs_stalled: {h:?} vs {a:?}");
+        assert!((h.2 - a.2).abs() < 1e-3, "180° symmetry cs_closing: {h:?} vs {a:?}");
+    }
+
+    #[test]
+    fn pr1_off_ball_non_screening_repulsion_under_180cm_is_smooth_and_180_symmetric() {
+        let mut sym = Vec::new();
+        for (off_idx, dir) in [(0usize, 1.0_f64), (1usize, -1.0_f64)] {
+            let mut belief = crate::engine::l3_cognition::harness::WorldBelief::default();
+            let s1 = off_idx * 5 + 1;
+            let s2 = off_idx * 5 + 2;
+            belief.actors[s1].active = true;
+            belief.actors[s1].pos_xy = [6.0 * dir, 1.0 * dir];
+            belief.actors[s2].active = true;
+            belief.actors[s2].pos_xy = [6.0 * dir, 2.1 * dir]; // 1.1m apart (< 1.8m)
+
+            let (pot_close, min_d) =
+                eval_non_screening_repulsion_potential(belief.actors[s1].pos_xy, s1, off_idx, &belief, false);
+            assert!(pot_close > 0.25 && (min_d - 1.1).abs() < 1e-6);
+
+            // Screening state must be exempt
+            let (pot_screen_self, _) =
+                eval_non_screening_repulsion_potential(belief.actors[s1].pos_xy, s1, off_idx, &belief, true);
+            assert_eq!(pot_screen_self, 0.0);
+
+            belief.actors[s2].action_cue = PlayerActionState::SetScreen as u8;
+            let (pot_screen_mate, _) =
+                eval_non_screening_repulsion_potential(belief.actors[s1].pos_xy, s1, off_idx, &belief, false);
+            assert_eq!(pot_screen_mate, 0.0);
+            belief.actors[s2].action_cue = PlayerActionState::Idle as u8;
+
+            // Displacement pushes s1 away from s2 (along -y*dir)
+            let shift = compute_non_screening_repulsion_shift(
+                belief.actors[s1].pos_xy,
+                s1,
+                off_idx,
+                &belief,
+                false,
+                dir,
+            );
+            assert!(shift[1] * dir < -0.1, "must push away from teammate: {shift:?}");
+
+            // Outside 1.8m radius -> zero potential
+            belief.actors[s2].pos_xy = [6.0 * dir, 3.0 * dir]; // 2.0m apart
+            let (pot_far, _) =
+                eval_non_screening_repulsion_potential(belief.actors[s1].pos_xy, s1, off_idx, &belief, false);
+            assert_eq!(pot_far, 0.0);
+
+            sym.push((pot_close, shift[0] * dir, shift[1] * dir));
+        }
+        assert!((sym[0].0 - sym[1].0).abs() < 1e-5);
+        assert!((sym[0].1 - sym[1].1).abs() < 1e-5);
+        assert!((sym[0].2 - sym[1].2).abs() < 1e-5);
+    }
+}

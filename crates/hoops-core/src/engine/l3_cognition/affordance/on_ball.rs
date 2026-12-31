@@ -51,8 +51,43 @@ impl SimulationEngine {
         let tend_cap = TENDENCY_EPV_MODULATION_PPP;
         let shoot_vs_pass_bias = (0.5 - snap.tendencies.pass_vs_shoot as f32) * 2.0 * tend_cap;
         let pullup_vs_drive_bias = (0.5 - snap.tendencies.drive_vs_pullup as f32) * 2.0 * tend_cap;
-        let in_paint_urgent = self.state.players[usize::from(roster)].paint_timer_ds >= 15
-            && self.geom.is_in_paint(ctx.my_xy[0], ctx.my_xy[1], attack_dir, 0.0);
+        let paint_ds = self.state.players[usize::from(roster)].paint_timer_ds;
+        let in_paint = self.geom.is_in_paint(ctx.my_xy[0], ctx.my_xy[1], attack_dir, 0.0);
+        // 进攻三秒违例风险：建模为延续持球状态的预期球权损失 -P(violation) * possession_value；
+        // 仅施加在不会立即离手的动作（Hold / PostUp / CallScreen / 滞留禁区 Drive）上，
+        // 立即终结（Shoot）与传球（Pass）不承受该罚项，杜绝禁区 Hold 压过篮下高把握出手。
+        let off3s_violation_loss = if in_paint && paint_ds >= 12 {
+            let possession_value = situation_reset_value(
+                ctx.sc_ds,
+                ctx.adv.situation,
+                self.coach_intents[off_idx].pace_bias,
+                if ctx.my_in_backcourt { 0.0 } else { ctx.adv.def_set_index },
+            )
+            .max(0.50);
+            let p_violation = if ctx.is_gathered {
+                ((f64::from(paint_ds) - 12.0) / 14.0).clamp(0.0, 1.0) as f32
+            } else {
+                let rem_paint_s = (3.0 - f64::from(paint_ds) * 0.1).max(0.0);
+                let exit_xy = compute_paint_tap_out_xy(
+                    &self.geom,
+                    ctx.nav_bounds,
+                    ctx.my_xy,
+                    attack_dir,
+                );
+                let exit_dist = libm::hypot(exit_xy[0] - ctx.my_xy[0], exit_xy[1] - ctx.my_xy[1]);
+                let exit_spd = (crate::engine::l1_physics::kinematics::player_max_drive_speed_mps(
+                    &self.tunables,
+                    snap,
+                ) * 0.72)
+                    .max(1.5);
+                let exit_time_s = exit_dist / exit_spd + 0.25;
+                let margin_s = rem_paint_s - exit_time_s;
+                ((1.0 - margin_s) / 1.2).clamp(0.0, 1.0) as f32
+            };
+            p_violation * possession_value
+        } else {
+            0.0
+        };
         for affordance in &mut out.items[..out.len] {
             affordance.expected_value += match affordance.kind {
                 IntentKind::Shoot => {
@@ -86,31 +121,26 @@ impl SimulationEngine {
                 }
                 IntentKind::CallScreen => read_context.action_screen_bias,
                 IntentKind::PostUp => read_context.bias.post_punish_bias,
-                IntentKind::Hold => {
-                    if in_paint_urgent && !ctx.is_gathered {
-                        // 进攻三秒临近时主动带球退出油漆区，避免被 L2 判罚进攻三秒失误
-                        let urgency = ((f32::from(
-                            self.state.players[usize::from(roster)].paint_timer_ds,
-                        ) - 14.0)
-                            / 6.0)
-                            .clamp(0.0, 1.0);
-                        0.35 + 0.55 * urgency
-                    } else {
-                        0.0
-                    }
-                }
+                IntentKind::Hold => 0.0,
                 _ => 0.0,
             };
-            if in_paint_urgent
-                && affordance.kind == IntentKind::Drive
-                && self.geom.is_in_paint(
-                    affordance.target_xy[0],
-                    affordance.target_xy[1],
-                    attack_dir,
-                    0.0,
-                )
-            {
-                affordance.risk_cost += 0.75;
+            if off3s_violation_loss > 0.0 {
+                match affordance.kind {
+                    IntentKind::Hold | IntentKind::PostUp | IntentKind::CallScreen => {
+                        affordance.risk_cost += off3s_violation_loss;
+                    }
+                    IntentKind::Drive => {
+                        if self.geom.is_in_paint(
+                            affordance.target_xy[0],
+                            affordance.target_xy[1],
+                            attack_dir,
+                            0.0,
+                        ) {
+                            affordance.risk_cost += off3s_violation_loss;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -2082,34 +2112,53 @@ impl SimulationEngine {
             } else {
                 0.0
             };
-            let screen_wait_s = intent_wait_s.max((owner_hold_s - 2.2).max(0.0));
-            // 物理等待成本：若掩护人正上提接近，按候选掩护人真实跑动 ETA + 立定窗口给予等待宽限，避免半途放弃死锁
-            let approaching_eta_s = {
-                let s_pos = belief.actors[usize::from(s_slot)].pos_xy;
-                let td = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
-                let tr = self.state.team_states[ctx.off_idx].active_lineup_slots[usize::from(s_slot) % 5];
-                let spd = if tr != ROSTER_IDX_NONE {
-                    crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
-                        &self.tunables,
-                        &self.teams[ctx.off_idx].players[usize::from(tr) % 15],
-                    )
-                } else {
-                    self.tunables.physics.max_offball_speed_min_max_m_s[0]
-                };
-                (td / spd.max(super::shared::MIN_KINEMATIC_SPEED_MPS))
-                    .clamp(
-                        f64::from(super::shared::CALL_SCREEN_IDLE_GRACE_S),
-                        super::shared::MAX_CALL_SCREEN_ETA_S,
-                    ) as f32
-            };
-            let wait_grace_s = if ctx.approaching_screener {
-                (approaching_eta_s + super::shared::CALL_SCREEN_PLANT_BUFFER_S)
-                    .min(super::shared::CALL_SCREEN_MAX_GRACE_S)
+            // 连续时间折现衰减：结合 wait_ticks、掩护人物理 ETA 以及近期是否实质缩短到掩护点的距离；
+            // 当掩护人被卡住或超时未到位（约 1.5s-2.0s）时平滑跌破 Pass/Drive/重置，消除原地站桩停滞。
+            let s_actor = &belief.actors[usize::from(s_slot)];
+            let s_dx = ctx.my_xy[0] - s_actor.pos_xy[0];
+            let s_dy = ctx.my_xy[1] - s_actor.pos_xy[1];
+            let s_dist = libm::hypot(s_dx, s_dy);
+            let tr = self.state.team_states[ctx.off_idx].active_lineup_slots[usize::from(s_slot) % 5];
+            let s_vmax = if tr != ROSTER_IDX_NONE {
+                crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
+                    &self.tunables,
+                    &self.teams[ctx.off_idx].players[usize::from(tr) % 15],
+                )
             } else {
-                super::shared::CALL_SCREEN_IDLE_GRACE_S
+                self.tunables.physics.max_offball_speed_min_max_m_s[0]
             };
-            let wait_slope = if ctx.approaching_screener { 0.28_f32 } else { 0.55_f32 };
-            let screen_wait_cost = ((screen_wait_s - wait_grace_s).max(0.0) * wait_slope).min(1.00);
+            let nominal_eta_s =
+                ((s_dist - 1.0).max(0.0) / s_vmax.max(super::shared::MIN_KINEMATIC_SPEED_MPS))
+                    .clamp(0.0, super::shared::MAX_CALL_SCREEN_ETA_S) as f32;
+            let closing_speed = if s_dist > 0.20 {
+                (s_actor.vel_xy[0] * s_dx + s_actor.vel_xy[1] * s_dy) / s_dist
+            } else {
+                0.0
+            };
+            let making_progress = if s_dist <= 1.65 {
+                1.0_f32
+            } else {
+                (closing_speed / (s_vmax * 0.45).max(1.5)).clamp(0.0, 1.0) as f32
+            };
+            // 仅统计前场真实等待掩护的 wait_ticks（绝不把后场运球推进耗时误算成等掩护超时），
+            // 仅当同一人总控球超过 4.8s（已含后场推进）时叠加防反复切换保底时长。
+            let wait_s = intent_wait_s.max((owner_hold_s - 4.5).max(0.0));
+            let active_approach = ctx.approaching_screener && making_progress >= 0.35;
+            let (eff_wait_s, tau_s, decay_k) = if active_approach {
+                (
+                    (wait_s - 0.45).max(0.0),
+                    (nominal_eta_s + 0.35).clamp(0.85, 1.55),
+                    0.75_f32,
+                )
+            } else {
+                (
+                    (wait_s - 0.15).max(0.0),
+                    0.45 + 0.30 * making_progress,
+                    0.95_f32,
+                )
+            };
+            let wait_u = (eff_wait_s / tau_s).max(0.0);
+            let wait_discount = libm::expf(-decay_k * wait_u * wait_u);
             let sc_after_ds = ctx.sc_ds.saturating_sub(12);
             let base_v = situation_reset_value(
                 sc_after_ds,
@@ -2170,7 +2219,11 @@ impl SimulationEngine {
             } else {
                 0.08_f32
             };
-            let call_ev = (base_v * (1.0 - 0.18 * ctx.closeout_blowby) + gain - non_initiator_discount - screen_wait_cost).max(0.0);
+            let call_ev = ((base_v * (1.0 - 0.18 * ctx.closeout_blowby)
+                + gain * wait_discount
+                - non_initiator_discount)
+                * wait_discount)
+                .max(0.0);
 
             out.push(Affordance {
                 kind: IntentKind::CallScreen,
@@ -2197,25 +2250,13 @@ impl SimulationEngine {
                             ca += 0.22;
                         }
                     }
-                    ca
+                    ca * wait_discount
                 },
                 risk_cost: ctx.bc_urgency * 0.90,
-                commit_ticks: if ctx.approaching_screener {
-                    let s_pos = belief.actors[usize::from(s_slot)].pos_xy;
-                    let s_dist = libm::hypot(s_pos[0] - ctx.my_xy[0], s_pos[1] - ctx.my_xy[1]);
-                    let s_roster =
-                        self.state.team_states[ctx.off_idx].active_lineup_slots[usize::from(s_slot) % 5];
-                    let s_vmax = if s_roster != ROSTER_IDX_NONE {
-                        crate::engine::l1_physics::kinematics::player_max_offball_speed_mps(
-                            &self.tunables,
-                            &self.teams[ctx.off_idx].players[usize::from(s_roster) % 15],
-                        )
-                    } else {
-                        5.5
-                    };
-                    super::super::chain_physics::kinematic_eta_ticks(s_dist, s_vmax, 6, 12)
+                commit_ticks: if ctx.approaching_screener && making_progress >= 0.35 {
+                    super::super::chain_physics::kinematic_eta_ticks(s_dist, s_vmax, 4, 6)
                 } else {
-                    6
+                    4
                 },
                 abort_mask: abort_flags::POSSESSION_CHANGED
                     | abort_flags::BALL_OWNER_CHANGED
@@ -2243,7 +2284,8 @@ impl SimulationEngine {
                 && depth_to_rim_x > init_r + 0.5
                 && ctx.dist_rim > self.geom.three_arc_radius_m + 1.0
                 && ctx.adv.def_set_index > 0.55);
-        let paint_3s_urgent = self.state.players[usize::from(ctx.roster)].paint_timer_ds >= 15;
+        let paint_3s_urgent = self.state.players[usize::from(ctx.roster)].paint_timer_ds >= 12
+            && self.geom.is_in_paint(ctx.my_xy[0], ctx.my_xy[1], ctx.attack_dir, 0.0);
         let hold_target_xy = if paint_3s_urgent && !ctx.is_gathered {
             // 持球人进攻三秒临近且仍有运球权：主动运出三秒区避免 L2 判罚进攻三秒失误
             compute_paint_tap_out_xy(&self.geom, ctx.nav_bounds, ctx.my_xy, ctx.attack_dir)
@@ -2307,16 +2349,16 @@ impl SimulationEngine {
         let hold_grace_s = if ctx.my_in_backcourt {
             4.2_f32
         } else if ctx.approaching_screener || ctx.approaching_dho_xy.is_some() {
-            2.2_f32
+            0.9_f32
         } else {
-            1.1_f32
+            0.7_f32
         };
         let hold_elapsed_s = intent_hold_s.max((owner_hold_s - hold_grace_s).max(0.0));
         let hold_stagnation_cost = if advancing_to_init_zone {
             0.0
         } else {
-            // 阵地试探/观察窗口（0.5s 内不惩罚，超期后以 0.22/s 平滑衰减）
-            ((hold_elapsed_s - 0.5).max(0.0) * 0.22).min(0.62)
+            // 阵地试探/观察窗口（0.4s 内不惩罚，超期后以 0.30/s 平滑衰减）
+            ((hold_elapsed_s - 0.4).max(0.0) * 0.30).min(0.75)
         };
         let sc_after_ds = ctx
             .sc_ds
@@ -2365,11 +2407,6 @@ impl SimulationEngine {
                     0.0
                 } else {
                     ctx.bc_urgency * 0.95
-                }
-                + if paint_3s_urgent && ctx.is_gathered {
-                    0.85
-                } else {
-                    0.0
                 },
             commit_ticks: if ctx.nearby_screener_xy.is_some() { 2 } else { 4 },
             abort_mask: abort_flags::ALL_LIVE_EVENTS,

@@ -82,6 +82,110 @@ fn teammate_path_clearance_excluding_m(
     min_perp
 }
 
+
+/// 非掩护态无球进攻队友排斥势能作用半径（米），严格 180° 主客场对称。
+pub(super) const OFF_BALL_CROWD_REPULSION_RADIUS_M: f64 = 1.8;
+
+/// 判断某无球进攻球员是否处于掩护态（正在设掩护或发出掩护协同信号）。
+#[inline]
+pub(super) fn is_off_ball_actor_screening(
+    belief: &crate::engine::l3_cognition::harness::WorldBelief,
+    slot: usize,
+) -> bool {
+    let a = &belief.actors[slot];
+    a.action_cue == PlayerActionState::SetScreen as u8
+        || a.signal_cue == crate::engine::l3_cognition::harness::PublicCue::BallScreen as u8
+        || a.signal_cue == crate::engine::l3_cognition::harness::PublicCue::OffBallScreen as u8
+}
+
+/// 计算候选坐标相对非掩护态进攻队友（间距 `< 1.8m`）的平滑二次排斥势能（严格 180° 对称，0-alloc）。
+#[inline]
+pub(super) fn eval_non_screening_repulsion_potential(
+    cand_xy: [f64; 2],
+    my_slot: usize,
+    off_idx: usize,
+    belief: &crate::engine::l3_cognition::harness::WorldBelief,
+    my_is_screening: bool,
+) -> (f32, f64) {
+    if my_is_screening {
+        return (0.0, 99.0);
+    }
+    let mut pot = 0.0_f32;
+    let mut min_d = 99.0_f64;
+    for t_pos in 0..5 {
+        let t_slot = off_idx * 5 + t_pos;
+        if t_slot == my_slot || !belief.actors[t_slot].active {
+            continue;
+        }
+        if is_off_ball_actor_screening(belief, t_slot) {
+            continue;
+        }
+        let ts = &belief.actors[t_slot];
+        let d_now = libm::hypot(cand_xy[0] - ts.pos_xy[0], cand_xy[1] - ts.pos_xy[1]);
+        let fut_x = ts.pos_xy[0] + ts.vel_xy[0] * 0.35;
+        let fut_y = ts.pos_xy[1] + ts.vel_xy[1] * 0.35;
+        let d_eff = d_now.min(libm::hypot(cand_xy[0] - fut_x, cand_xy[1] - fut_y));
+        if d_eff < min_d {
+            min_d = d_eff;
+        }
+        if d_eff < OFF_BALL_CROWD_REPULSION_RADIUS_M {
+            let u = ((OFF_BALL_CROWD_REPULSION_RADIUS_M - d_eff)
+                / OFF_BALL_CROWD_REPULSION_RADIUS_M) as f32;
+            pot += u * u * 2.60;
+        }
+    }
+    (pot.min(3.20), min_d)
+}
+
+/// 计算当前位置受非掩护态进攻队友（间距 `< 1.8m`）排斥势能负梯度驱动的平滑解围位移向量（严格 180° 对称）。
+#[inline]
+pub(super) fn compute_non_screening_repulsion_shift(
+    my_xy: [f64; 2],
+    my_slot: usize,
+    off_idx: usize,
+    belief: &crate::engine::l3_cognition::harness::WorldBelief,
+    my_is_screening: bool,
+    attack_dir: f64,
+) -> [f64; 2] {
+    if my_is_screening {
+        return [0.0, 0.0];
+    }
+    let mut rx = 0.0_f64;
+    let mut ry = 0.0_f64;
+    for t_pos in 0..5 {
+        let t_slot = off_idx * 5 + t_pos;
+        if t_slot == my_slot || !belief.actors[t_slot].active {
+            continue;
+        }
+        if is_off_ball_actor_screening(belief, t_slot) {
+            continue;
+        }
+        let ts = &belief.actors[t_slot];
+        let dx = my_xy[0] - ts.pos_xy[0];
+        let dy = my_xy[1] - ts.pos_xy[1];
+        let d = libm::hypot(dx, dy);
+        if d < OFF_BALL_CROWD_REPULSION_RADIUS_M {
+            let u = (OFF_BALL_CROWD_REPULSION_RADIUS_M - d) / OFF_BALL_CROWD_REPULSION_RADIUS_M;
+            let mag = u * u * 2.40;
+            let (ux, uy) = if d > 1.0e-4 {
+                (dx / d, dy / d)
+            } else {
+                let sign = if (my_slot % 5) < (t_slot % 5) { 1.0 } else { -1.0 };
+                (attack_dir * 0.70710678 * sign, attack_dir * 0.70710678 * sign)
+            };
+            rx += ux * mag;
+            ry += uy * mag;
+        }
+    }
+    let norm = libm::hypot(rx, ry);
+    if norm > 2.2 {
+        let s = 2.2 / norm;
+        [rx * s, ry * s]
+    } else {
+        [rx, ry]
+    }
+}
+
 impl SimulationEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn extract_off_ball_affordances(
@@ -124,7 +228,7 @@ impl SimulationEngine {
 
         // 进攻 3 秒规则意识（严格归属 L3 认知而非 L1 强行劫持）：
         // 在禁区停留接近 3 秒时，主动以高球权保全价值切出禁区避免 L2 判罚进攻三秒失误。
-        if self.state.players[usize::from(roster)].paint_timer_ds >= 15 {
+        if self.state.players[usize::from(roster)].paint_timer_ds >= 12 {
             let exit_xy = compute_paint_tap_out_xy(&self.geom, nav_bounds, my_xy, attack_dir);
             out.push(Affordance {
                 kind: IntentKind::Relocate,
@@ -640,8 +744,25 @@ impl SimulationEngine {
             out,
         );
 
+        let my_is_screening = self.player_harnesses[slot].intent.kind == IntentKind::SetScreen
+            || is_off_ball_actor_screening(&self.player_harnesses[slot].belief, slot);
         let read = self.offensive_read_context(off_idx, slot, sc_ds);
         for affordance in &mut out.items[..out.len] {
+            if !my_is_screening && affordance.kind != IntentKind::SetScreen {
+                let eval_pt = if affordance.kind == IntentKind::HoldSpace {
+                    my_xy
+                } else {
+                    affordance.target_xy
+                };
+                let (rep_pot, _) = eval_non_screening_repulsion_potential(
+                    eval_pt,
+                    slot,
+                    off_idx,
+                    &self.player_harnesses[slot].belief,
+                    false,
+                );
+                affordance.risk_cost += rep_pot * 0.65;
+            }
             affordance.expected_value += match affordance.kind {
                 IntentKind::Cut => read.bias.weakside_cut_bias + read.action_cut_bias,
                 IntentKind::PopOut => read.bias.pop_out_bias + read.action_pop_bias,
@@ -2489,13 +2610,23 @@ impl SimulationEngine {
                 }
             }
 
-            let crowd_pen = if min_m < 3.8 {
+            let my_is_screening = self.player_harnesses[slot].intent.kind == IntentKind::SetScreen
+                || is_off_ball_actor_screening(belief, slot);
+            let (repulsion_pot, _) = eval_non_screening_repulsion_potential(
+                cand_xy,
+                slot,
+                off_idx,
+                belief,
+                my_is_screening,
+            );
+            let crowd_pen = (if min_m < 3.8 {
                 let x = ((3.8 - min_m) / 1.8) as f32;
                 let close = ((2.65 - min_m).max(0.0) / 1.0) as f32;
                 (x * x * 1.25 + close * close * 1.80).min(3.50)
             } else {
                 0.0
-            };
+            } + repulsion_pot)
+                .min(4.80);
             let drive_corridor_pen = if in_drive_corridor(
                 handler_is_driving,
                 handler_xy,
@@ -2848,15 +2979,45 @@ impl SimulationEngine {
             } else {
                 1.05
             };
+            let my_is_screening_a = active_screen_intent || is_off_ball_actor_screening(belief, slot);
+            let (cur_rep_pot, cur_non_screen_min_d) = eval_non_screening_repulsion_potential(
+                my_xy,
+                slot,
+                off_idx,
+                belief,
+                my_is_screening_a,
+            );
+            let rep_shift = compute_non_screening_repulsion_shift(
+                my_xy,
+                slot,
+                off_idx,
+                belief,
+                my_is_screening_a,
+                attack_dir,
+            );
+            let reloc_target_xy = if cur_rep_pot > 0.0 {
+                let w = ((OFF_BALL_CROWD_REPULSION_RADIUS_M - cur_non_screen_min_d) / 0.80)
+                    .clamp(0.0, 1.0);
+                let (rx, ry) = nav_bounds.clamp(my_xy[0] + rep_shift[0], my_xy[1] + rep_shift[1]);
+                let (bx, by) = nav_bounds.clamp(
+                    assigned_xy[0] * (1.0 - w) + rx * w,
+                    assigned_xy[1] * (1.0 - w) + ry * w,
+                );
+                [bx, by]
+            } else {
+                assigned_xy
+            };
             let arrived_at_slot = !my_in_backcourt
                 && !my_oob
                 && !need_separate
+                && cur_rep_pot <= 0.0
                 && !cur_in_drive_lane
                 && dist_to_slot <= slot_tol;
             if !arrived_at_slot {
-                let reloc_commit = ((dist_to_slot / run_speed.max(1.0)) * 10.0)
+                let reloc_dist = libm::hypot(reloc_target_xy[0] - my_xy[0], reloc_target_xy[1] - my_xy[1]);
+                let reloc_commit = ((reloc_dist / run_speed.max(1.0)) * 10.0)
                     .ceil()
-                    .clamp(6.0, 16.0) as u8;
+                    .clamp(4.0, 14.0) as u8;
                 let reloc_progress_bonus = if my_in_backcourt || my_oob {
                     0.35_f32
                 } else {
@@ -2865,7 +3026,7 @@ impl SimulationEngine {
                 out.push(Affordance {
                     kind: IntentKind::Relocate,
                     target_slot: 0xFF,
-                    target_xy: assigned_xy,
+                    target_xy: reloc_target_xy,
                     expected_value: (hold_base
                         + (slot_epv * 0.12).clamp(-0.20, 0.05)
                         + reloc_progress_bonus

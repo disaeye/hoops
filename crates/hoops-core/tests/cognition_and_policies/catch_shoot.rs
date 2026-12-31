@@ -123,6 +123,8 @@ fn residual_movement_does_not_start_dribbling() {
 
 #[test]
 fn a_pass_catcher_with_an_expiring_paint_count_can_exit() {
+    // 1. Clean planted catch in the paint with expiring 3s: must either immediately finish/pass
+    // (releasing the ball with zero 3s violation risk) or actively exit the paint.
     let (mut e, mut sink) = pass_fixture(42, RuleSet::nba_default(), 0.0, false, false);
     receive(&mut e, &mut sink).expect("controlled catch");
     let p = &mut e.state.players[RECEIVER];
@@ -137,14 +139,51 @@ fn a_pass_catcher_with_an_expiring_paint_count_can_exit() {
         StepStatus::TickCompleted { .. }
     ));
     let t = e.last_debug_frame.player_debug[1];
+    let immediate_release = matches!(
+        e.state.players[RECEIVER].action_state,
+        PlayerActionState::ShootJumper
+            | PlayerActionState::Layup
+            | PlayerActionState::Dunk
+            | PlayerActionState::Pass
+    ) || matches!(
+        e.state.ball.ball_state,
+        BallState::ShotFlight | BallState::PassFlight
+    );
+    let exits_paint = !e.geom.is_in_paint(
+        f64::from(t.target_x_cm) / 100.0,
+        f64::from(t.target_y_cm) / 100.0,
+        1.0,
+        0.0,
+    );
     assert!(
-        !e.geom.is_in_paint(
-            f64::from(t.target_x_cm) / 100.0,
-            f64::from(t.target_y_cm) / 100.0,
+        immediate_release || exits_paint,
+        "planted catcher with expiring paint timer must either finish/pass immediately or exit paint: {t:?}, state={:?}",
+        e.state.players[RECEIVER].action_state
+    );
+
+    // 2. Unplanted catch stabilization (bobble=true, immediate shot illegal): Hold must exit paint.
+    let (mut e2, mut sink2) = pass_fixture(42, RuleSet::nba_default(), 2.3, false, false);
+    receive(&mut e2, &mut sink2).expect("controlled catch");
+    let p2 = &mut e2.state.players[RECEIVER];
+    p2.x_m = 10.8;
+    p2.y_m = 1.5;
+    p2.vx_m_s = 0.0;
+    p2.vy_m_s = 0.0;
+    p2.paint_timer_ds = 18;
+    e2.state.ball.position_m = [10.8, 1.5, 1.22];
+    assert!(matches!(
+        e2.step(&mut sink2),
+        StepStatus::TickCompleted { .. }
+    ));
+    let t2 = e2.last_debug_frame.player_debug[1];
+    assert!(
+        !e2.geom.is_in_paint(
+            f64::from(t2.target_x_cm) / 100.0,
+            f64::from(t2.target_y_cm) / 100.0,
             1.0,
             0.0
         ),
-        "paint exit must outrank catch stabilization: {t:?}"
+        "paint exit must outrank catch stabilization: {t2:?}"
     );
 }
 
