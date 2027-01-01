@@ -138,7 +138,9 @@ impl CheckpointIndex {
             .snapshots
             .iter()
             .map(|(t, s)| {
-                let raw = s.to_canonical_le_bytes();
+                let raw = s
+                    .try_to_canonical_le_bytes()
+                    .expect("encode checkpoint snapshot");
                 (
                     *t,
                     raw.len(),

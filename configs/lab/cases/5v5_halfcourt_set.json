@@ -1,0 +1,106 @@
+{
+  "id": "5v5_halfcourt_set",
+  "description": "5v5 半场阵地沙箱：完整 5 人空间落位，验证零分叉沙箱与标准 5v5 一致性",
+  "rule": "nba",
+  "home_team": "boston_five_out",
+  "away_team": "mile_high_hub",
+  "seed": 42,
+  "duration_ticks": 300,
+  "active_mask": [31, 31],
+  "lock_lineups": true,
+  "possession_side": "home",
+  "shot_clock_ds": 180,
+  "phase": "live_play",
+  "players": [
+    {
+      "side": "home",
+      "slot": 0,
+      "x": 4.8,
+      "y": 0.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": true
+    },
+    {
+      "side": "home",
+      "slot": 1,
+      "x": 7.4,
+      "y": -5.6,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "home",
+      "slot": 2,
+      "x": 7.4,
+      "y": 5.6,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "home",
+      "slot": 3,
+      "x": 11.8,
+      "y": -6.7,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "home",
+      "slot": 4,
+      "x": 9.2,
+      "y": 1.8,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 0,
+      "x": 6.4,
+      "y": 0.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 1,
+      "x": 8.5,
+      "y": -4.4,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 2,
+      "x": 8.5,
+      "y": 4.4,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 3,
+      "x": 11.4,
+      "y": -5.0,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    },
+    {
+      "side": "away",
+      "slot": 4,
+      "x": 10.5,
+      "y": 0.8,
+      "vx": 0.0,
+      "vy": 0.0,
+      "has_ball": false
+    }
+  ]
+}

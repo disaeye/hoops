@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "description": "Frozen reproducible baseline and regression scenarios for Hoops R&D slice-export, diagnose, and A/B film comparison.",
+  "scenarios": [
+    {
+      "id": "dev_bos_den_s42",
+      "split": "dev",
+      "rule": "nba",
+      "home": "boston_five_out",
+      "away": "mile_high_hub",
+      "seed": 42,
+      "tick_window": {
+        "from_tick": 80,
+        "to_tick": 260
+      },
+      "focus": "Five-out spacing vs high-post hub half-court initiation and early PnR reads",
+      "commands": {
+        "diagnose": "cargo run --release -p hoops-cli -- diagnose --rule nba --home boston_five_out --away mile_high_hub --seed 42 --from-tick 80 --to-tick 260",
+        "slice_export": "cargo run --release -p hoops-cli -- slice-export --rule nba --home boston_five_out --away mile_high_hub --seed 42 --out /tmp/dev_bos_den_s42.hpsx"
+      }
+    },
+    {
+      "id": "reg_bos_gsw_s101",
+      "split": "regression",
+      "rule": "nba",
+      "home": "boston_five_out",
+      "away": "bay_motion_split",
+      "seed": 101,
+      "tick_window": {
+        "from_tick": 120,
+        "to_tick": 360
+      },
+      "focus": "Off-ball motion split screens, perimeter closeouts, and catch-and-shoot windowing",
+      "commands": {
+        "diagnose": "cargo run --release -p hoops-cli -- diagnose --rule nba --home boston_five_out --away bay_motion_split --seed 101 --from-tick 120 --to-tick 360",
+        "slice_export": "cargo run --release -p hoops-cli -- slice-export --rule nba --home boston_five_out --away bay_motion_split --seed 101 --out /tmp/reg_bos_gsw_s101.hpsx"
+      }
+    },
+    {
+      "id": "val_twin_towers_s7",
+      "split": "validation",
+      "rule": "nba",
+      "home": "twin_towers_grit",
+      "away": "mile_high_hub",
+      "seed": 7,
+      "tick_window": {
+        "from_tick": 100,
+        "to_tick": 320
+      },
+      "focus": "Interior rim protection, paint help/low-man rotation, and post-entry passing pressure",
+      "commands": {
+        "diagnose": "cargo run --release -p hoops-cli -- diagnose --rule nba --home twin_towers_grit --away mile_high_hub --seed 7 --from-tick 100 --to-tick 320",
+        "slice_export": "cargo run --release -p hoops-cli -- slice-export --rule nba --home twin_towers_grit --away mile_high_hub --seed 7 --out /tmp/val_twin_towers_s7.hpsx"
+      }
+    },
+    {
+      "id": "holdout_gsw_den_s9004",
+      "split": "holdout",
+      "rule": "nba",
+      "home": "bay_motion_split",
+      "away": "mile_high_hub",
+      "seed": 9004,
+      "tick_window": {
+        "from_tick": 150,
+        "to_tick": 400
+      },
+      "focus": "Unseen holdout split for release-candidate blind film review and generalization audit",
+      "commands": {
+        "diagnose": "cargo run --release -p hoops-cli -- diagnose --rule nba --home bay_motion_split --away mile_high_hub --seed 9004 --from-tick 150 --to-tick 400",
+        "slice_export": "cargo run --release -p hoops-cli -- slice-export --rule nba --home bay_motion_split --away mile_high_hub --seed 9004 --out /tmp/holdout_gsw_den_s9004.hpsx"
+      }
+    }
+  ]
+}

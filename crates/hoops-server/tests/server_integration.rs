@@ -60,6 +60,7 @@ fn test_config(name: &str) -> (ServerConfig, TempTestDir) {
         jwt_secret: "test-secret-key".to_owned(),
         allow_demo_auth: false,
         dev_reload: false,
+        ..Default::default()
     };
     (cfg, tmp)
 }
@@ -73,7 +74,9 @@ async fn dev_reload_is_validated_and_only_changes_future_matches() {
         "rules",
         "tunables",
         "badges",
-        "playbooks",
+        "actions",
+        "spacings",
+        "offense_reads",
         "defenses",
         "teams",
     ] {
@@ -1221,6 +1224,7 @@ async fn reap_window_dead_live_handle_falls_back_to_promoted_batch_results() {
             header_auth,
             ctrl_tx,
             sealing_rx,
+            decision_tape: Arc::new(std::sync::RwLock::new(Vec::new())),
         },
     );
     let ev = GameRecordEventV1 {
@@ -2192,7 +2196,7 @@ async fn test_whatif_crn_deltas_negatives_analytics_visibility_and_backpressure(
         "branch_tick": 1000,
         "seed_variants": 1,
         "override_commands": [
-            { "apply_at_tick": 1100, "cmd": "set_offensive_play", "play_id": "horns_flare", "force_immediate": true }
+            { "apply_at_tick": 1100, "cmd": "set_offensive_play", "play_id": "zoom_dho", "force_immediate": true }
         ],
     });
     let (st, raw) = http_req(

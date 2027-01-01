@@ -1,0 +1,8 @@
+read_rule_set_id = "modern_read_and_react"
+
+[[rules]]
+predicates = [
+  { kind = "Cmp", subject = 4, metric_key = "shot_clock_ds", op = 1, val = 90.0 },
+]
+utility_biases = { pullup_3_bias = 0.10, downhill_drive_bias = 0.18, short_roll_pass_bias = 0.12, pop_out_bias = 0.08, post_punish_bias = 0.05, weakside_cut_bias = 0.14, swing_reset_bias = 0.10 }
+chain_action = "zoom_dho"

@@ -2,25 +2,30 @@
 // (approved and activated).
 //
 // Every change runs at least one gate, and anything that is not explicitly
-// recognised runs all four. Reducing a gate set is only allowed for paths whose
-// entire effect is covered by the remaining gates:
+// recognised runs all six blocking gates. Reducing a gate set is only allowed
+// for paths whose entire effect is covered by the remaining gates:
 //   - documentation edits are checked by `lint` (which runs verify_docs);
 //   - viewer sources are exercised by `browser` plus `lint` (viewer unit tests);
+//   - `configs/tunables/**` edits affect param governance (`lint`), core engine
+//     invariants (`g0`), rules/physics (`g1`), counterfactuals (`g2`) and WASM
+//     parity (`wasm`), without requiring Chromium viewer regression (`browser`);
 //   - the WASM verification scripts only affect `wasm` (+ `lint`);
 //   - the Chromium/dev scripts only affect `browser` (+ `lint`).
 // Shared infrastructure (`scripts/check.sh`, `target_guard.sh`, docs verifier,
-// `package.json`, `.node-version`, `.github/**`, toolchain, lockfile, configs,
-// crates) always routes to all four gates. A script is routed by everything that
-// executes it: `dev_local.sh`/`cargo_dev.sh` are run by the browser gate's
-// `test_dev_local.mjs`, and `wasm_step.mjs` is imported by the wasm gate's
-// `verify_wasm.mjs`. `ci_routed_workflow.test.mjs` walks every gate's commands in
-// `scripts/check.sh` transitively and fails if a reached script is not routed to
-// that gate. The merge queue and any event other than `pull_request` always run
-// all four gates; the `required` aggregate job is untouched by routing, so a
-// skipped gate cannot turn a run green.
+// `package.json`, `.node-version`, `.github/**`, toolchain, lockfile, other
+// configs, crates) always routes to all six blocking gates. A script is routed
+// by everything that executes it: `dev_local.sh`/`cargo_dev.sh` are run by the
+// browser gate's `test_dev_local.mjs`, and `wasm_step.mjs` is imported by the
+// wasm gate's `verify_wasm.mjs`. `ci_routed_workflow.test.mjs` walks every
+// gate's commands in `scripts/check.sh` transitively and fails if a reached
+// script is not routed to that gate. The merge queue and any event other than
+// `pull_request` always run all blocking gates; the `required` aggregate job is
+// untouched by routing, so a skipped gate cannot turn a run green.
 export const GATE_NAMES = Object.freeze({
   lint: 'Format, Clippy and JS',
-  rust: 'Rust workspace tests',
+  g0: 'G0 invariants (determinism, 0-alloc, boundaries)',
+  g1: 'G1 rules, physics and workspace tests',
+  g2: 'G2 emergence counterfactuals',
   wasm: 'NBA and FIBA native/WASM parity',
   browser: 'Chromium viewer regression',
 });
@@ -35,6 +40,7 @@ function matrixForGates(gates) {
 }
 
 const VIEWER_SOURCES = /^viewer\/.*\.(?:js|mjs|css|html)$/;
+const TUNABLES_CONFIGS = /^configs\/tunables\//;
 const ALWAYS_ALL = [
   /^scripts\/check\.sh$/,
   /^scripts\/target_guard\.sh$/,
@@ -56,6 +62,7 @@ const BROWSER_SCRIPTS = /^scripts\/(?:test_viewer_browser\.mjs|verify_viewer_(?:
 
 function forPath(path) {
   if (ALWAYS_ALL.some((re) => re.test(path))) return ALL_GATES;
+  if (TUNABLES_CONFIGS.test(path)) return ['lint', 'g0', 'g1', 'g2', 'wasm'];
   if (WASM_SCRIPTS.test(path)) return ['lint', 'wasm'];
   if (BROWSER_SCRIPTS.test(path) || VIEWER_SOURCES.test(path)) return ['lint', 'browser'];
   if (LINT_ONLY.some((re) => re.test(path))) return ['lint'];

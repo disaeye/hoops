@@ -3,6 +3,9 @@ name = "hoops-config"
 version.workspace = true
 edition.workspace = true
 
+[features]
+baseline-probe = ["hoops-core/baseline-probe"]
+
 [dependencies]
 hoops-core = { path = "../hoops-core" }
 serde = { workspace = true }

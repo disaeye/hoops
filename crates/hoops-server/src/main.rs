@@ -12,9 +12,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cfg = ServerConfig::parse();
+    let mut cfg = ServerConfig::parse();
+    cfg.apply_env_overrides();
     let addr: SocketAddr = cfg.bind.parse()?;
     let state = build_state(cfg.clone()).await?;
+    {
+        let prune_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                hoops_server::config::ARCHIVE_PRUNE_INTERVAL_SECS,
+            ));
+            interval.tick().await; // startup already ran prune_storage()
+            loop {
+                interval.tick().await;
+                prune_state.prune_storage().await;
+            }
+        });
+    }
     #[cfg(unix)]
     if cfg.dev_reload {
         use tokio::signal::unix::{signal, SignalKind};

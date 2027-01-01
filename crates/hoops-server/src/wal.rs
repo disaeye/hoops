@@ -31,28 +31,12 @@ pub struct WalCompactionStats {
     pub pruned_checkpoint_files: u64,
 }
 
-/// File name for the revision 2 match init spec.
-pub const INIT_SPEC_FILENAME_V2: &str = "init_spec_v2.bin";
-/// File name for the revision 1 match init spec, kept for archives written before V2.
-pub const INIT_SPEC_FILENAME_V1: &str = "init_spec_v1.bin";
+/// Persisted initialization payload for the current tactical schema.
+const INIT_SPEC_FILENAME: &str = "init_spec_v3.bin";
 
-/// Read the persisted match init spec, accepting either revision's file name.
-///
-/// Revision 2 is preferred; a revision 1 file from an archive written before V2
-/// is still accepted so a takeover can resume an older live session.
-fn read_init_spec_bytes(sim_dir: &std::path::Path) -> Result<Vec<u8>, WalError> {
-    let v2 = sim_dir.join(INIT_SPEC_FILENAME_V2);
-    if v2.exists() {
-        return fs::read(&v2).map_err(|e| WalError::Io(e.to_string()));
-    }
-    let v1 = sim_dir.join(INIT_SPEC_FILENAME_V1);
-    if v1.exists() {
-        return fs::read(&v1).map_err(|e| WalError::Io(e.to_string()));
-    }
-    Err(WalError::Io(format!(
-        "no init spec found in {}",
-        sim_dir.display()
-    )))
+fn read_init_spec_bytes(sim_dir: &Path) -> Result<Vec<u8>, WalError> {
+    let path = sim_dir.join(INIT_SPEC_FILENAME);
+    fs::read(&path).map_err(|error| WalError::Io(format!("{}: {error}", path.display())))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,26 +98,33 @@ pub struct SealedCmdSegMetaV1 {
 }
 
 mod canonical_checkpoint_serde {
-    use hoops_core::{CanonicalLeBytes, EngineCheckpointSnapshotV2};
-    use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+    use hoops_core::EngineCheckpointSnapshotV2;
+    use serde::{
+        de::Error as _, ser::Error as _, Deserialize, Deserializer, Serialize, Serializer,
+    };
 
     pub fn serialize<S: Serializer>(
         cp: &EngineCheckpointSnapshotV2,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        cp.to_canonical_le_bytes().serialize(serializer)
+        cp.try_to_canonical_le_bytes()
+            .map_err(|e| S::Error::custom(format!("{e:?}")))?
+            .serialize(serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<EngineCheckpointSnapshotV2, D::Error> {
+    ) -> Result<Box<EngineCheckpointSnapshotV2>, D::Error> {
         let val = serde_json::Value::deserialize(deserializer)?;
         if val.is_array() {
             let bytes: Vec<u8> = serde_json::from_value(val).map_err(D::Error::custom)?;
             EngineCheckpointSnapshotV2::decode_compat(&bytes)
+                .map(Box::new)
                 .map_err(|e| D::Error::custom(format!("{e:?}")))
         } else {
-            serde_json::from_value(val).map_err(D::Error::custom)
+            serde_json::from_value(val)
+                .map(Box::new)
+                .map_err(D::Error::custom)
         }
     }
 }
@@ -148,7 +139,7 @@ pub struct LiveServiceCheckpointV1 {
     pub sim_wal_applied_seq: u64,
     pub service_timer: ServiceTimerState,
     #[serde(with = "canonical_checkpoint_serde")]
-    pub engine_checkpoint: EngineCheckpointSnapshotV2,
+    pub engine_checkpoint: Box<EngineCheckpointSnapshotV2>,
     pub boxscore_state: LiveBoxScoreState,
     pub unsealed_tail_frames: Vec<PublicFrameV1>,
     pub unsealed_debug_frames: Vec<DebugOverlayFrameV1>,
@@ -335,10 +326,21 @@ type PendingCompactAck = (
 pub type RecoveredWalSimulation = (
     MatchInitSpecV2,
     LiveSessionConfigV1,
-    LiveServiceCheckpointV1,
-    SimulationEngine,
+    Box<LiveServiceCheckpointV1>,
+    Box<SimulationEngine>,
     Vec<(u64, u64, WalRecord)>,
 );
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalLatencyBreakdown {
+    pub last_total_us: u64,
+    pub last_batch_wait_us: u64,
+    pub last_wal_write_sync_us: u64,
+    pub last_manifest_persist_us: u64,
+    pub last_compaction_us: u64,
+    pub max_wal_write_sync_us: u64,
+    pub max_manifest_persist_us: u64,
+}
 
 struct WalSharedState {
     base_dir: PathBuf,
@@ -349,6 +351,12 @@ struct WalSharedState {
     poisoned: AtomicBool,
     wal_batches_total: AtomicU64,
     last_commit_latency_us: AtomicU64,
+    last_batch_wait_us: AtomicU64,
+    last_wal_write_sync_us: AtomicU64,
+    last_manifest_persist_us: AtomicU64,
+    last_compaction_us: AtomicU64,
+    max_wal_write_sync_us: AtomicU64,
+    max_manifest_persist_us: AtomicU64,
     /// Test-only fault injection: the next batch's frame write is failed without
     /// touching the file, to exercise the manifest rollback path.
     fail_next_wal_write: AtomicBool,
@@ -496,6 +504,12 @@ impl SharedDurableWalStore {
             poisoned: AtomicBool::new(false),
             wal_batches_total: AtomicU64::new(0),
             last_commit_latency_us: AtomicU64::new(0),
+            last_batch_wait_us: AtomicU64::new(0),
+            last_wal_write_sync_us: AtomicU64::new(0),
+            last_manifest_persist_us: AtomicU64::new(0),
+            last_compaction_us: AtomicU64::new(0),
+            max_wal_write_sync_us: AtomicU64::new(0),
+            max_manifest_persist_us: AtomicU64::new(0),
             fail_next_wal_write: AtomicBool::new(false),
         });
 
@@ -529,6 +543,8 @@ impl SharedDurableWalStore {
                             Err(_) => break,
                         }
                     }
+                    let batch_wait_us = batch_start.elapsed().as_micros() as u64;
+                    let batch_records = batch.len();
 
                     let fd = *worker_shared.lock_fault_domain();
                     let mut manifest = worker_shared.lock_manifest();
@@ -656,6 +672,7 @@ impl SharedDurableWalStore {
                     }
 
                     let mut io_err: Option<String> = None;
+                    let wal_sync_start = Instant::now();
                     if !raw_buf.is_empty() {
                         if worker_shared
                             .fail_next_wal_write
@@ -668,15 +685,28 @@ impl SharedDurableWalStore {
                             io_err = Some(e.to_string());
                         }
                     }
+                    let wal_write_sync_us = if !raw_buf.is_empty() {
+                        wal_sync_start.elapsed().as_micros() as u64
+                    } else {
+                        0
+                    };
+                    let manifest_start = Instant::now();
+                    let mut manifest_persisted = false;
                     if io_err.is_none()
                         && !poisoned
                         && fd != StorageFaultDomain::WalWriteStalled
                         && (!pending_acks.is_empty() || !cp_acks.is_empty())
                     {
+                        manifest_persisted = true;
                         if let Err(e) = worker_shared.persist_manifest_locked(&mut pending) {
                             io_err = Some(e.to_string());
                         }
                     }
+                    let manifest_persist_us = if manifest_persisted {
+                        manifest_start.elapsed().as_micros() as u64
+                    } else {
+                        0
+                    };
                     if io_err.is_some() {
                         worker_shared.poisoned.store(true, Ordering::Release);
                     }
@@ -698,6 +728,8 @@ impl SharedDurableWalStore {
                         let _ = tx_ack.send(ack_with_io_err(&io_err, res));
                     }
 
+                    let compact_start = Instant::now();
+                    let mut ran_compaction = false;
                     let mut compact_results: Vec<PendingCompactAck> =
                         Vec::with_capacity(compact_acks.len());
                     if !compact_acks.is_empty() {
@@ -713,6 +745,7 @@ impl SharedDurableWalStore {
                                 compact_results.push((ack, Err(WalError::Io(e.clone()))));
                             }
                         } else {
+                            ran_compaction = true;
                             let res = compact_wal_locked(
                                 &worker_shared,
                                 &mut wal_file,
@@ -745,6 +778,7 @@ impl SharedDurableWalStore {
                         // failed compaction must not affect them. `compact_wal_locked` only
                         // swaps `wal_file` after a successful rename, so an error here never
                         // leaves the committer holding a stale handle.
+                        ran_compaction = true;
                         let _ = compact_wal_locked(
                             &worker_shared,
                             &mut wal_file,
@@ -754,12 +788,48 @@ impl SharedDurableWalStore {
                     }
                     drop(manifest);
 
+                    let compaction_us = if ran_compaction {
+                        compact_start.elapsed().as_micros() as u64
+                    } else {
+                        0
+                    };
+                    let total_us = batch_start.elapsed().as_micros() as u64;
                     worker_shared
                         .wal_batches_total
                         .fetch_add(1, Ordering::Relaxed);
                     worker_shared
                         .last_commit_latency_us
-                        .store(batch_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        .store(total_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_batch_wait_us
+                        .store(batch_wait_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_wal_write_sync_us
+                        .store(wal_write_sync_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_manifest_persist_us
+                        .store(manifest_persist_us, Ordering::Relaxed);
+                    worker_shared
+                        .last_compaction_us
+                        .store(compaction_us, Ordering::Relaxed);
+                    worker_shared
+                        .max_wal_write_sync_us
+                        .fetch_max(wal_write_sync_us, Ordering::Relaxed);
+                    worker_shared
+                        .max_manifest_persist_us
+                        .fetch_max(manifest_persist_us, Ordering::Relaxed);
+                    if wal_write_sync_us.saturating_add(manifest_persist_us) >= 50_000 {
+                        eprintln!(
+                            "[wal.slow_commit] records={} bytes={} batch_wait_us={} wal_sync_us={} manifest_us={} compact_us={} total_us={}",
+                            batch_records,
+                            raw_buf.len(),
+                            batch_wait_us,
+                            wal_write_sync_us,
+                            manifest_persist_us,
+                            compaction_us,
+                            total_us,
+                        );
+                    }
 
                     for (tx_ack, res) in compact_results {
                         let _ = tx_ack.send(res);
@@ -807,6 +877,18 @@ impl SharedDurableWalStore {
         )
     }
 
+    pub fn latency_breakdown(&self) -> WalLatencyBreakdown {
+        WalLatencyBreakdown {
+            last_total_us: self.shared.last_commit_latency_us.load(Ordering::Relaxed),
+            last_batch_wait_us: self.shared.last_batch_wait_us.load(Ordering::Relaxed),
+            last_wal_write_sync_us: self.shared.last_wal_write_sync_us.load(Ordering::Relaxed),
+            last_manifest_persist_us: self.shared.last_manifest_persist_us.load(Ordering::Relaxed),
+            last_compaction_us: self.shared.last_compaction_us.load(Ordering::Relaxed),
+            max_wal_write_sync_us: self.shared.max_wal_write_sync_us.load(Ordering::Relaxed),
+            max_manifest_persist_us: self.shared.max_manifest_persist_us.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn register_live_simulation(
         &self,
         sim_id: &str,
@@ -821,8 +903,8 @@ impl SharedDurableWalStore {
 
         let spec_bytes = init_spec.to_canonical_le_bytes();
         let spec_sha = sha256_bytes(&spec_bytes);
-        let mut spec_file = File::create(sdir.join(INIT_SPEC_FILENAME_V2))
-            .map_err(|e| WalError::Io(e.to_string()))?;
+        let mut spec_file =
+            File::create(sdir.join(INIT_SPEC_FILENAME)).map_err(|e| WalError::Io(e.to_string()))?;
         spec_file
             .write_all(&spec_bytes)
             .and_then(|_| spec_file.sync_all())
@@ -884,7 +966,7 @@ impl SharedDurableWalStore {
         lease_epoch: u64,
         init_spec: Arc<MatchInitSpecV2>,
         session_cfg: LiveSessionConfigV1,
-        baseline_cp: LiveServiceCheckpointV1,
+        baseline_cp: Box<LiveServiceCheckpointV1>,
     ) -> Result<([u8; 32], [u8; 32]), WalError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -1063,7 +1145,7 @@ impl SharedDurableWalStore {
         if sha256_bytes(&spec_bytes) != slot.init_spec_sha256 {
             return Err(WalError::Corrupted("init_spec sha256 mismatch".to_owned()));
         }
-        let init_spec = MatchInitSpecV2::decode_compat(&spec_bytes)
+        let init_spec = MatchInitSpecV2::from_canonical_le_bytes(&spec_bytes)
             .map_err(|e| WalError::Corrupted(format!("{e:?}")))?;
 
         let cfg_bytes = fs::read(sdir.join("live_session_config_v1.json"))
@@ -1081,8 +1163,9 @@ impl SharedDurableWalStore {
             slot.durable_checkpoint_writer_epoch, slot.durable_checkpoint_gen
         ));
         let cp_bytes = fs::read(&cp_path).map_err(|e| WalError::Io(e.to_string()))?;
-        let cp: LiveServiceCheckpointV1 =
-            serde_json::from_slice(&cp_bytes).map_err(|e| WalError::Corrupted(e.to_string()))?;
+        let cp: Box<LiveServiceCheckpointV1> = Box::new(
+            serde_json::from_slice(&cp_bytes).map_err(|e| WalError::Corrupted(e.to_string()))?,
+        );
         if cp.sim_id != sim_id
             || cp.cp_gen != slot.durable_checkpoint_gen
             || cp.writer_lease_epoch != slot.durable_checkpoint_writer_epoch
@@ -1095,12 +1178,14 @@ impl SharedDurableWalStore {
         }
 
         let mut null_sink = VecSimSink::default();
-        let mut engine = SimulationEngine::from_checkpoint_snapshot(
-            &init_spec,
-            cp.engine_checkpoint.clone(),
-            &mut null_sink,
-        )
-        .map_err(|e| WalError::Corrupted(format!("checkpoint engine init: {e:?}")))?;
+        let mut engine = Box::new(
+            SimulationEngine::from_checkpoint_snapshot(
+                &init_spec,
+                (*cp.engine_checkpoint).clone(),
+                &mut null_sink,
+            )
+            .map_err(|e| WalError::Corrupted(format!("checkpoint engine init: {e:?}")))?,
+        );
 
         // Scan wal_log.bin bounded by authoritative_committed_wal_seq and > cp.wal_applied_seq
         let wal_path = self.shared.base_dir.join("wal_log.bin");
@@ -1605,20 +1690,16 @@ mod tests {
         dir
     }
 
-    /// A takeover prefers the revision 2 spec file, still accepts the
-    /// revision 1 file name of an archive written before V2, and fails
-    /// loudly when neither exists.
     #[test]
-    fn read_init_spec_bytes_prefers_v2_then_accepts_v1_archive_name() {
-        let dir = temp_sim_dir("v1only");
-        std::fs::write(dir.join(INIT_SPEC_FILENAME_V1), b"legacy").unwrap();
-        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"legacy".to_vec());
-        std::fs::write(dir.join(INIT_SPEC_FILENAME_V2), b"current").unwrap();
-        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"current".to_vec());
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        let dir = temp_sim_dir("none");
+    fn read_init_spec_bytes_requires_current_schema_filename() {
+        let dir = temp_sim_dir("old_init_specs");
         assert!(matches!(read_init_spec_bytes(&dir), Err(WalError::Io(_))));
+        for old_file in ["init_spec_v1.bin", "init_spec_v2.bin"] {
+            std::fs::write(dir.join(old_file), b"legacy").unwrap();
+            assert!(matches!(read_init_spec_bytes(&dir), Err(WalError::Io(_))));
+        }
+        std::fs::write(dir.join(INIT_SPEC_FILENAME), b"current").unwrap();
+        assert_eq!(read_init_spec_bytes(&dir).unwrap(), b"current");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1654,8 +1735,8 @@ mod tests {
         cp_gen: u64,
         wal_applied_seq: u64,
         engine: &SimulationEngine,
-    ) -> LiveServiceCheckpointV1 {
-        LiveServiceCheckpointV1 {
+    ) -> Box<LiveServiceCheckpointV1> {
+        Box::new(LiveServiceCheckpointV1 {
             schema_version: 1,
             sim_id: sim_id.to_owned(),
             cp_gen,
@@ -1663,7 +1744,7 @@ mod tests {
             wal_applied_seq,
             sim_wal_applied_seq: wal_applied_seq,
             service_timer: ServiceTimerState::default(),
-            engine_checkpoint: engine.capture_checkpoint_snapshot(),
+            engine_checkpoint: Box::new(engine.capture_checkpoint_snapshot()),
             boxscore_state: LiveBoxScoreState::default(),
             unsealed_tail_frames: Vec::new(),
             unsealed_debug_frames: Vec::new(),
@@ -1677,7 +1758,7 @@ mod tests {
             events_snapshot: Vec::new(),
             state_hash_checkpoints: Vec::new(),
             missing_frame_ranges: Vec::new(),
-        }
+        })
     }
 
     #[tokio::test]
@@ -1695,7 +1776,7 @@ mod tests {
             )
             .unwrap();
         let mut null_sink = hoops_core::NullSimSink;
-        let mut ref_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
+        let mut ref_engine = Box::new(SimulationEngine::new(&spec, &mut null_sink).unwrap());
 
         let store = SharedDurableWalStore::open(&dir).unwrap();
         let session_cfg = LiveSessionConfigV1 {
@@ -1799,8 +1880,8 @@ mod tests {
         // `wal_engine` is the actor's engine: it steps and commits. `durable_engine`
         // only steps after a commit is acknowledged, so it always equals what the WAL
         // can recover — the invariant an actor upholds by aborting on a failed append.
-        let mut wal_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
-        let mut durable_engine = SimulationEngine::new(&spec, &mut null_sink).unwrap();
+        let mut wal_engine = Box::new(SimulationEngine::new(&spec, &mut null_sink).unwrap());
+        let mut durable_engine = Box::new(SimulationEngine::new(&spec, &mut null_sink).unwrap());
 
         let store = SharedDurableWalStore::open(&dir).unwrap();
         let session_cfg = LiveSessionConfigV1 {
@@ -1869,7 +1950,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn recovery_fixture(tag: &str) -> (PathBuf, SharedDurableWalStore, SimulationEngine) {
+    fn recovery_fixture(tag: &str) -> (PathBuf, SharedDurableWalStore, Box<SimulationEngine>) {
         let dir = temp_sim_dir(tag);
         let cfg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../configs");
         let bundle = hoops_config::ConfigBundle::load_from_dir(&cfg_dir).unwrap();
@@ -1882,7 +1963,7 @@ mod tests {
                 hoops_core::StateHashMode::PerTickRolling,
             )
             .unwrap();
-        let engine = SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap();
+        let engine = Box::new(SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap());
         let store = SharedDurableWalStore::open(&dir).unwrap();
         let session = LiveSessionConfigV1 {
             schema_version: 1,
@@ -2026,7 +2107,8 @@ mod tests {
             hoops_core::StateHashMode::PerTickRolling,
         )
         .unwrap();
-        let mut second = SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap();
+        let mut second =
+            Box::new(SimulationEngine::new(&spec, &mut hoops_core::NullSimSink).unwrap());
         let cfg = LiveSessionConfigV1 {
             schema_version: 1,
             sim_id: "sim-2".to_owned(),
@@ -2126,15 +2208,20 @@ mod tests {
         assert_eq!(
             restored_second
                 .capture_checkpoint_snapshot()
-                .to_canonical_le_bytes(),
-            second.capture_checkpoint_snapshot().to_canonical_le_bytes(),
+                .try_to_canonical_le_bytes()
+                .expect("encode checkpoint"),
+            second
+                .capture_checkpoint_snapshot()
+                .try_to_canonical_le_bytes()
+                .expect("encode checkpoint"),
             "checkpoint-only recovery must restore the canonical engine snapshot"
         );
         let cp_path = reopened
             .sim_dir("sim-2")
             .join("epoch_1_checkpoint_gen_1.bin");
         let cp_bytes = fs::read(&cp_path).unwrap();
-        let mut altered: LiveServiceCheckpointV1 = serde_json::from_slice(&cp_bytes).unwrap();
+        let mut altered: Box<LiveServiceCheckpointV1> =
+            Box::new(serde_json::from_slice(&cp_bytes).unwrap());
         altered.sim_wal_applied_seq = 0;
         fs::write(&cp_path, serde_json::to_vec(&altered).unwrap()).unwrap();
         assert!(matches!(
@@ -2254,5 +2341,27 @@ mod tests {
         reopened.deregister_terminal_sim("sim-1", 1).unwrap();
         drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_latency_breakdown_tracks_segmented_stages() {
+        let (dir, store, mut engine) = recovery_fixture("latency-breakdown");
+        store
+            .append_record(
+                "sim-1",
+                1,
+                WalWriteClass::NormalWrite,
+                make_step_commit(&mut engine),
+            )
+            .await
+            .unwrap();
+        // Allow committer loop to publish post-ack metrics
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let b = store.latency_breakdown();
+        assert!(b.last_total_us >= b.last_wal_write_sync_us);
+        assert!(b.last_total_us >= b.last_manifest_persist_us);
+        assert!(b.max_wal_write_sync_us >= b.last_wal_write_sync_us);
+        assert!(b.max_manifest_persist_us >= b.last_manifest_persist_us);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -279,7 +279,17 @@ fn test_hps1_public_only_rejects_private_dicts_and_raw_roundtrip() {
     ));
 
     let hdr_auth = Hps1Header::from_init_spec(&spec, StreamVisibility::AuthoritativeFull);
-    assert_eq!(hdr_auth.play_dict.len(), 8);
+    let catalog = spec
+        .tactical_catalog
+        .as_ref()
+        .expect("production action catalog");
+    let expected_actions: Vec<_> = catalog
+        .actions
+        .iter()
+        .map(|action| (action.action_id, action.name.as_str().to_owned()))
+        .collect();
+    assert!(!expected_actions.is_empty());
+    assert_eq!(hdr_auth.play_dict, expected_actions);
     let expected_rules: Vec<_> = spec
         .defenses
         .iter()

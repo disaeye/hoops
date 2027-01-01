@@ -20,6 +20,36 @@ export function validateNativeTrace(trace, spec) {
   return count;
 }
 
+/** Decode the batch journal and bind it to HTR1's canonical command-vector digest. */
+export function validateCommandJournal(entries, trace, tickCount) {
+  assert(Array.isArray(entries), 'expected a command journal array');
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(entries.length);
+  const digest = createHash('sha256').update(count);
+  let previousTick = 0;
+  const journal = entries.map((entry, index) => {
+    assert(typeof entry === 'string' && /^(?:[0-9a-f]{2})+$/.test(entry), 'invalid command hex');
+    const bytes = Buffer.from(entry, 'hex');
+    // AnchoredCommand: u64 client request, u32 enqueue tick, phase, optional tick.
+    assert(bytes.length >= 29, 'truncated anchored command');
+    const tick = bytes.readUInt32LE(8);
+    assert(tick >= 1 && tick >= previousTick && tick < tickCount, 'invalid command tick');
+    const phase = bytes[12];
+    assert.equal(phase, 1, 'batch trace must contain only post-whistle inputs');
+    const requestedTickTag = bytes[13];
+    assert(requestedTickTag <= 1, 'invalid requested tick tag');
+    const resolved = 14 + 4 * requestedTickTag;
+    assert.equal(bytes.readUInt32LE(resolved), tick, 'invalid resolved tick');
+    assert.equal(bytes[resolved + 4], phase, 'invalid resolved phase');
+    assert.equal(bytes.readBigUInt64LE(resolved + 5), BigInt(index + 1), 'non-contiguous ingress sequence');
+    previousTick = tick;
+    digest.update(bytes);
+    return { tick, bytes };
+  });
+  assert.deepEqual(digest.digest(), trace.subarray(48, 80), 'HTR1 command journal digest mismatch');
+  return journal;
+}
+
 export function assertStepStatus(status, tick, lastTick, requireFinished) {
   if (tick === lastTick && requireFinished) {
     assert.equal(status, 3, `expected WASM finished at tick ${tick}, got status ${status}`);

@@ -3,9 +3,11 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-const script = path.join(import.meta.dirname, 'sim_reference.sh');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const script = path.join(__dirname, 'sim_reference.sh');
 
 function fakeRun(fail = '', code = '2', nonempty = false) {
   const dir = mkdtempSync(path.join(tmpdir(), 'hoops-sim-reference-test-'));

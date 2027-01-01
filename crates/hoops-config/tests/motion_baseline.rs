@@ -101,20 +101,20 @@ fn boston_motion_baseline() {
                         && engine.state.players[usize::from(r)].action_state
                             == PlayerActionState::SetScreen
                 });
-            for slot in 0..10 {
+            for (slot, was_driving) in last_drive.iter_mut().enumerate() {
                 let team = slot / 5;
                 let roster = engine.state.team_states[team].active_lineup_slots[slot % 5];
                 let driving = engine.state.ball.owner_slot == Some(slot as u8)
                     && roster != ROSTER_IDX_NONE
                     && engine.state.players[usize::from(roster)].action_state
                         == PlayerActionState::Drive;
-                if driving && !last_drive[slot] && team == side && has_set_screen {
+                if driving && !*was_driving && team == side && has_set_screen {
                     game_drives += 1;
                     if ready < 2 {
                         game_unready += 1;
                     }
                 }
-                last_drive[slot] = driving;
+                *was_driving = driving;
             }
 
             if engine.state.shot_lifecycle.phase == ShotPhase::GroundPrep {

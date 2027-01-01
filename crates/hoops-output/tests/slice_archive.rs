@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use hoops_config::ConfigBundle;
-use hoops_core::decision::MatchPolicies;
+use hoops_core::execution_hooks::MatchPolicies;
 use hoops_core::slice::{run_slice, start_slice_match, SliceRunInput, SliceStopReason};
 use hoops_core::*;
 use hoops_output::slice_archive::*;

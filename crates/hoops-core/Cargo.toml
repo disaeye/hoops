@@ -11,6 +11,8 @@ crate-type = ["rlib", "cdylib"]
 # It adds `hoops_engine_from_checkpoint`; the production artifact never enables it,
 # so its frozen 15-export ABI is unchanged.
 wasm-verify = []
+# Opt-in read-only causal probe hooks (default off; zero runtime cost when disabled).
+baseline-probe = []
 
 [dependencies]
 hoops-spec = { path = "../hoops-spec" }

@@ -3,232 +3,330 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1017" />
-  <title>HOOPS 篮球战术模拟与复盘控制台</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>HOOPS 篮球比赛与战术板</title>
+  <link rel="stylesheet" href="/styles.css?v=20261230d" />
 </head>
-<body>
+<body class="inspector-collapsed data-collapsed">
   <header class="topbar">
-    <div class="topbar-meta">
+    <div class="topbar-left">
       <div class="brand">
-        <span class="badge-live">10Hz 确定性引擎</span>
-        <h1>HOOPS 篮球战术模拟</h1>
-      </div>
-      <div class="server-pill">
-        <select id="role-select" aria-label="当前操作身份" title="选择当前操作身份" disabled>
-          <option value="home">主队教练</option>
-          <option value="away">客队教练</option>
-          <option value="spectator">观战视角</option>
-        </select>
-        <span id="conn-status" class="status-dot">初始化中</span>
+        <span class="badge-live">10Hz</span>
+        <h1>HOOPS</h1>
       </div>
     </div>
 
-    <div class="scorebug" id="scorebug">
+    <div class="scorebug" id="scorebug" aria-label="实时比分与计时">
       <div class="team-pill home">
+        <span class="team-accent home" aria-hidden="true"></span>
         <span class="team-tag">主</span>
         <span id="sb-home-name" class="team-name">主队</span>
+        <span id="sb-poss-home" class="poss-dot" aria-hidden="true"></span>
         <strong id="sb-home-score">0</strong>
       </div>
       <div class="clock-center">
         <div class="clock-row">
-          <span id="sb-quarter">第1节</span>
-          <span id="sb-game-clock">12:00.0</span>
+          <span id="sb-quarter" class="sb-quarter">第1节</span>
+          <span id="sb-game-clock" class="sb-clock">12:00.0</span>
           <span class="sc-pill" id="sb-shot-clock" title="24秒进攻计时">24.0</span>
         </div>
         <div class="phase-row">
           <span id="sb-phase">中圈跳球</span>
-          <span>帧号 <b id="sb-tick">0</b></span>
+          <span class="meta-sep">·</span>
+          <span>帧 <b id="sb-tick">0</b></span>
+          <span class="meta-sep">·</span>
           <span id="sb-poss">球权：争球中</span>
         </div>
       </div>
       <div class="team-pill away">
         <strong id="sb-away-score">0</strong>
+        <span id="sb-poss-away" class="poss-dot" aria-hidden="true"></span>
         <span id="sb-away-name" class="team-name">客队</span>
         <span class="team-tag">客</span>
+        <span class="team-accent away" aria-hidden="true"></span>
       </div>
+    </div>
+
+    <div class="server-pill">
+      <span id="conn-status" class="status-dot">初始化中</span>
+      <button id="btn-inspector-toggle" class="chip-btn" type="button" aria-pressed="false" title="展开或收起对局与执教设置">对局设置</button>
     </div>
   </header>
 
   <main class="layout">
-    <nav class="mobile-nav" aria-label="功能面板切换">
-      <button class="mnav-btn active" data-panel="launch" aria-pressed="true" aria-controls="launch-panel">新建对局</button>
-      <button class="mnav-btn" data-panel="sims" aria-pressed="false" aria-controls="sims-panel">对局列表</button>
-      <button class="mnav-btn" data-panel="coach" aria-pressed="false" aria-controls="coach-panel">临场执教</button>
-      <button class="mnav-btn" data-panel="pbp" aria-pressed="false" aria-controls="tab-pbp">文字战报</button>
-      <button class="mnav-btn" data-panel="box" aria-pressed="false" aria-controls="tab-box">技术统计</button>
-      <button class="mnav-btn" data-panel="diag" aria-pressed="false" aria-controls="tab-diag">系统状态</button>
-    </nav>
     <p id="action-status" class="action-status" role="status" hidden></p>
+
     <section class="center-col">
       <div class="card court-card" id="court-panel">
-        <div class="court-heading">
-          <h2 id="court-title">比赛球场</h2>
-          <span id="court-status">等待开始模拟</span>
+        <div class="court-topbar">
+          <div class="court-heading">
+            <div class="stage-mode-pills" role="tablist" aria-label="球场视图模式">
+              <button class="stage-mode-btn active" type="button" data-stage-mode="match" role="tab" aria-selected="true">比赛画面</button>
+              <button class="stage-mode-btn" type="button" data-stage-mode="playbook" role="tab" aria-selected="false">战术板</button>
+            </div>
+            <h2 id="court-title">比赛球场</h2>
+            <span id="court-status">等待开始模拟</span>
+          </div>
+          <div class="sim-engine-bar match-only-bar" id="sim-engine-bar">
+            <div id="view-mode-pills" class="view-mode-pills" role="group" aria-label="画面视角" hidden>
+              <button class="view-chip active" type="button" data-view-mode="tactical2d" aria-pressed="true">2D 球场</button>
+              <button class="view-chip" type="button" data-view-mode="broadcast3d" aria-pressed="false">3D 转播</button>
+            </div>
+            <button id="btn-quick-launch" class="btn-primary btn-compact" type="button" title="按当前配置一键开始实时模拟">快速开赛</button>
+          </div>
         </div>
-        <canvas id="court-canvas" aria-label="篮球场与球员位置"></canvas>
-        <div class="scrubber-bar">
+
+        <div id="playbook-toolbar" class="playbook-toolbar" hidden aria-label="战术板控制栏">
+          <div class="pb-controls-left">
+            <label class="pb-field">
+              <span>战术</span>
+              <select id="pb-action-select" aria-label="选择展示战术"></select>
+            </label>
+            <label class="pb-field">
+              <span>空间阵型</span>
+              <select id="pb-spacing-select" aria-label="选择进攻空间阵型"></select>
+            </label>
+            <label class="pb-field">
+              <span>防守</span>
+              <select id="pb-defense-select" aria-label="选择防守阵型">
+                <option value="man" selected>盯人防守 (Man)</option>
+                <option value="zone">2-3 联防 (Zone)</option>
+                <option value="off">隐藏防守</option>
+              </select>
+            </label>
+            <div id="pb-branch-pills" class="pb-branch-pills" role="group" aria-label="防守阅读分支" hidden></div>
+            <div id="pb-step-pills" class="pb-step-pills" role="group" aria-label="战术步骤筛选"></div>
+          </div>
+          <div class="pb-controls-right">
+            <button id="pb-halfcourt-btn" class="chip-btn active" type="button" aria-pressed="true" title="切换半场放大或全场视角">半场放大</button>
+            <button id="pb-animate-btn" class="btn-accent btn-compact" type="button" aria-pressed="false" title="沿曲线路径动态演示战术跑位">▶ 动态演示</button>
+          </div>
+        </div>
+
+        <div class="court-stage match-only-bar">
+          <canvas id="court-canvas" aria-label="篮球场与球员位置"></canvas>
+          <canvas id="court-canvas-3d" class="hidden" aria-label="3D 比赛转播画面"></canvas>
+        </div>
+
+        <div id="playbook-workspace" class="playbook-workspace" hidden>
+          <div class="playbook-stage">
+            <canvas id="playbook-canvas" class="pb-portrait" aria-label="篮球战术板路线与动作图"></canvas>
+          </div>
+          <div id="playbook-summary" class="playbook-summary" aria-label="战术步骤与动作说明"></div>
+        </div>
+
+        <div id="match-scrubber-bar" class="scrubber-bar match-only-bar" hidden>
+          <div class="slider-wrap">
+            <div class="timeline-track">
+              <div id="timeline-markers" class="timeline-markers" aria-hidden="true"></div>
+              <input id="tick-slider" type="range" min="0" max="0" value="0" aria-label="时间轴进度" disabled />
+            </div>
+            <span id="slider-label">0 / 0 帧</span>
+          </div>
+
           <div class="scrubber-actions">
-            <button id="btn-play-pause" class="btn-secondary" disabled>播放</button>
-            <button id="btn-live-tail" class="btn-accent hidden">回到实时</button>
-            <label class="inline-select">回放倍率
-              <select id="replay-speed" disabled>
-                <option value="0.5">0.5x 慢放</option>
-                <option value="1" selected>1x 正常</option>
+            <div class="playback-left">
+              <button id="btn-play-pause" class="btn-secondary" type="button" title="播放/暂停 (Space)" disabled>播放画面</button>
+              <div class="step-pills" role="group" aria-label="单帧与回合跳转">
+                <button id="btn-poss-prev" class="icon-chip" type="button" title="上一回合 (Shift+←)">⟪</button>
+                <button id="btn-step-prev" class="icon-chip" type="button" title="后退 1 帧 / 0.1s (←)">‹</button>
+                <button id="btn-step-next" class="icon-chip" type="button" title="前进 1 帧 / 0.1s (→)">›</button>
+                <button id="btn-poss-next" class="icon-chip" type="button" title="下一回合 (Shift+→)">⟫</button>
+              </div>
+              <button id="btn-live-tail" class="btn-accent hidden" type="button">回到实时</button>
+              <div class="speed-pills" role="group" aria-label="播放速度">
+                <button class="speed-chip" type="button" data-speed="0.5" aria-pressed="false" title="0.5x (键1)">0.5x</button>
+                <button class="speed-chip active" type="button" data-speed="1" aria-pressed="true" title="1x (键2)">1x</button>
+                <button class="speed-chip" type="button" data-speed="2" aria-pressed="false" title="2x (键3)">2x</button>
+                <button class="speed-chip" type="button" data-speed="4" aria-pressed="false" title="4x (键4)">4x</button>
+              </div>
+              <select id="replay-speed" class="sr-only-select" aria-label="展示倍率" disabled>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
                 <option value="2">2x</option>
                 <option value="4">4x</option>
               </select>
-            </label>
-          </div>
-          <div class="slider-wrap">
-            <input id="tick-slider" type="range" min="0" max="0" value="0" aria-label="时间轴进度" disabled />
-            <span id="slider-label">0 / 0 帧</span>
-          </div>
-          <div class="scrubber-extra">
-            <label class="inline-check">
-              <input id="chk-debug" type="checkbox" disabled /> 战术复盘叠加层（完赛可用）
-            </label>
-            <div class="layer-toggles" role="group" aria-label="战术图层">
-              <label class="inline-check"><input id="lyr-cone" type="checkbox" checked /> 朝向/封堵锥</label>
-              <label class="inline-check"><input id="lyr-screen" type="checkbox" checked /> 掩护质量</label>
-              <label class="inline-check"><input id="lyr-matchup" type="checkbox" checked /> 对位/多米诺</label>
-              <label class="inline-check"><input id="lyr-trail" type="checkbox" checked /> 1.5 s 轨迹</label>
-              <label class="inline-check"><input id="lyr-gravity" type="checkbox" checked /> 射手引力/EPV</label>
-              <label class="inline-check"><input id="lyr-pass" type="checkbox" checked /> Top-2 传球候选</label>
             </div>
-            <div class="dl-links">
-              <a id="dl-replay" class="btn-link hidden" target="_blank">下载录像 .hreplay</a>
-              <a id="dl-frames" class="btn-link hidden" target="_blank">下载帧流 .hframes.zst</a>
+
+            <div class="playback-right">
+              <button id="btn-tactical-overlays" class="chip-btn" type="button" aria-pressed="false" title="场上战术叠加层 (O)">战术叠加</button>
+            </div>
+          </div>
+
+          <div id="tactical-layers-strip" class="scrubber-extra" hidden>
+            <div class="layer-toggles" role="group" aria-label="战术图层">
+              <label class="inline-check"><input id="lyr-cone" type="checkbox" /> 朝向/封堵锥</label>
+              <label class="inline-check"><input id="lyr-screen" type="checkbox" /> 掩护质量</label>
+              <label class="inline-check"><input id="lyr-matchup" type="checkbox" /> 对位/多米诺</label>
+              <label class="inline-check"><input id="lyr-trail" type="checkbox" /> 1.5s 轨迹</label>
+              <label class="inline-check"><input id="lyr-gravity" type="checkbox" /> 射手引力/EPV</label>
+              <label class="inline-check"><input id="lyr-pass" type="checkbox" /> Top-2 传球候选</label>
             </div>
           </div>
         </div>
       </div>
 
-      <div class="card data-tabs">
-        <div class="tab-bar">
-          <button class="tab active" data-tab="tab-pbp" aria-pressed="true" aria-controls="tab-pbp">实时文字战报</button>
-          <button class="tab" data-tab="tab-box" aria-pressed="false" aria-controls="tab-box">技术统计表</button>
-          <button class="tab" data-tab="tab-diag" aria-pressed="false" aria-controls="tab-diag">节点状态与诊断</button>
-        </div>
-        <div id="tab-pbp" class="tab-pane active">
-          <div id="pbp-list" class="pbp-list">
-            <div class="empty-hint">暂无比赛事件，点击“开始模拟”开启实时推演。</div>
+      <div class="card live-chain-card match-only-bar" id="live-chain-card">
+        <div class="live-chain-header">
+          <div class="live-chain-head-left">
+            <span class="live-chain-kicker">实时战术链路</span>
+            <span id="live-chain-title" class="live-chain-title">等待开球…</span>
+            <span id="live-chain-badge" class="live-chain-badge" hidden></span>
           </div>
-          <div class="narrative-tools">
-            <label>复盘筛选
-              <select id="narr-filter">
-                <option value="all">全部段落</option>
-                <option value="home">主队回合</option>
-                <option value="away">客队回合</option>
-                <option value="deadball">死球</option>
-                <option value="screen">掩护就位（己方，已载入窗口）</option>
-                <option value="epv">EPV ≥ 1.00（己方，已载入窗口）</option>
-              </select>
-            </label>
-            <button id="btn-bookmark" class="btn-secondary" type="button">收藏本拍</button>
-          </div>
-          <h3>叙述复盘（30 ds 段落，点击跳转）</h3>
-          <div id="narrative-list" class="pbp-list"><div class="empty-hint">暂无叙述复盘。</div></div>
-          <h3>书签</h3>
-          <div id="bookmark-list" class="pbp-list"><div class="empty-hint">尚无书签。</div></div>
+          <button id="btn-live-chain-toggle" class="chip-btn" type="button" aria-expanded="true">收起 ▴</button>
         </div>
-        <div id="tab-box" class="tab-pane">
-          <div id="box-container" class="box-container">
-            <div class="empty-hint">比赛开始后将实时汇总双方球员数据。</div>
-          </div>
+        <div id="live-chain-body" class="live-chain-body">
+          <div class="empty-hint">开赛后将随实时推演或录像回放同步展示当前回合战术各环节通顺/阻塞状态。</div>
         </div>
-        <div id="tab-diag" class="tab-pane">
-          <div id="diag-summary" class="diag-summary"></div>
-          <details class="diag-details">
-            <summary>查看原始健康检查数据（JSON）</summary>
-            <pre id="diag-json" class="diag-pre"></pre>
-          </details>
+      </div>
+
+      <div class="card data-tabs match-only-bar">
+        <div class="data-collapse-bar">
+          <button id="btn-data-toggle" class="data-toggle-btn" type="button" aria-expanded="false">
+            <span class="data-toggle-title">文字战报 · 技术统计</span>
+            <span id="data-toggle-caret" class="data-toggle-caret">展开 ▾</span>
+          </button>
+        </div>
+        <div class="data-tabs-body">
+          <div class="tab-bar">
+            <button class="tab active" data-tab="tab-pbp" aria-pressed="true" aria-controls="tab-pbp">文字战报</button>
+            <button class="tab" data-tab="tab-box" aria-pressed="false" aria-controls="tab-box">技术统计</button>
+          </div>
+          <div id="tab-pbp" class="tab-pane active">
+            <div id="pbp-list" class="pbp-list">
+              <div class="empty-hint">暂无比赛事件，点击“快速开赛”开启实时推演。</div>
+            </div>
+          </div>
+          <div id="tab-box" class="tab-pane">
+            <div id="box-container" class="box-container">
+              <div class="empty-hint">比赛开始后将实时汇总双方球员数据。</div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <section class="left-col">
-      <div class="card launcher mobile-active" id="launch-panel" data-mobile-card="launch">
-        <h2>启动对局</h2>
-        <form id="launch-form">
-          <fieldset id="launch-fields" disabled>
-            <div class="form-grid">
-              <label>模拟模式
-                <select id="cfg-mode">
-                  <option value="live">实时直播</option>
-                  <option value="full_trace">完整批量录像</option>
-                  <option value="fast_batch">极速批量统计</option>
-                </select>
-              </label>
-              <label>联赛规则
-                <select id="cfg-rule" required></select>
-              </label>
-              <label>主队
-                <select id="cfg-home" required></select>
-              </label>
-              <label>客队
-                <select id="cfg-away" required></select>
-              </label>
-              <label id="cfg-pace-field">直播推演倍速
-                <select id="cfg-pace">
-                  <option value="1" selected>1× 实时</option>
-                  <option value="2">2×</option>
-                  <option value="4">4×</option>
-                  <option value="5">5×</option>
-                </select>
-              </label>
-              <label>随机种子
-                <input id="cfg-seed" type="number" value="42" min="1" max="9007199254740991" required />
-              </label>
-              <label id="cfg-max-ticks-field" hidden>批量模拟最大帧数
-                <input id="cfg-max-ticks" type="number" value="1200" min="50" max="200000" required disabled />
-              </label>
+    <section class="left-col inspector-shell" id="inspector-drawer" aria-label="对局与执教设置">
+      <div class="drawer-tabs" role="tablist" aria-label="设置分区">
+        <button class="drawer-tab active" type="button" data-drawer-tab="match" aria-selected="true">对局</button>
+        <button class="drawer-tab" type="button" data-drawer-tab="tactics" aria-selected="false">执教</button>
+      </div>
+
+      <!-- TAB 1: 对局（新建 + 历史列表） -->
+      <div class="drawer-pane active" data-drawer-pane="match">
+        <div class="card launcher mobile-active" id="launch-panel" data-mobile-card="launch">
+          <h2>启动对局</h2>
+          <form id="launch-form">
+            <fieldset id="launch-fields" disabled>
+              <div class="form-grid">
+                <label>模拟模式
+                  <select id="cfg-mode">
+                    <option value="live">实时直播</option>
+                    <option value="full_trace">完整录像</option>
+                    <option value="fast_batch">极速统计</option>
+                  </select>
+                </label>
+                <label>联赛规则
+                  <select id="cfg-rule" required></select>
+                </label>
+                <label>主队
+                  <select id="cfg-home" required></select>
+                </label>
+                <label>客队
+                  <select id="cfg-away" required></select>
+                </label>
+                <label>随机种子
+                  <input id="cfg-seed" type="number" value="42" min="1" max="9007199254740991" required />
+                </label>
+                <label id="cfg-max-ticks-field" hidden>批量最大帧数
+                  <input id="cfg-max-ticks" type="number" value="1200" min="50" max="200000" required disabled />
+                </label>
+              </div>
+              <p id="tac-custom-badge" class="tac-custom-badge" hidden></p>
+              <button id="btn-launch" type="submit" class="btn-primary">开始模拟</button>
+            </fieldset>
+          </form>
+        </div>
+
+        <div class="card sims-list" id="sims-panel" data-mobile-card="sims">
+          <div class="panel-heading">
+            <h2>对局记录</h2>
+            <button id="btn-refresh-sims" class="btn-secondary btn-xs" disabled>刷新</button>
+          </div>
+          <div id="sims-container" class="sims-container"></div>
+        </div>
+      </div>
+
+      <!-- TAB 2: 执教（临场执教 + 赛前战术配置） -->
+      <div class="drawer-pane" data-drawer-pane="tactics">
+        <div class="card coach-panel" id="coach-panel" data-mobile-card="coach">
+          <h2>临场执教</h2>
+          <p id="coach-status" class="panel-note">开启实时直播后可下达临场指令。</p>
+          <div id="coach-sidecar" class="coach-sidecar" aria-live="polite">
+            <span class="panel-note">己方战术读数：暂无数据。</span>
+          </div>
+          <fieldset class="coach-controls" id="coach-fields" disabled>
+            <div class="ctrl-row">
+              <select id="coach-play" aria-label="进攻动作"></select>
+              <button id="btn-set-play" class="btn-secondary" type="button">执行动作</button>
             </div>
-            <button id="btn-launch" type="submit" class="btn-primary">开始模拟</button>
+            <div class="ctrl-row">
+              <select id="coach-def" aria-label="防守方案"></select>
+              <button id="btn-set-def" class="btn-secondary" type="button">切换防守</button>
+            </div>
+            <div class="ctrl-row pace-row">
+              <label class="inline-check">节奏 <input id="coach-pace" type="range" min="10" max="100" value="60" /><span id="coach-pace-val">60</span></label>
+              <label class="inline-check"><input id="coach-press" type="checkbox" /> 紧逼</label>
+              <button id="btn-set-pace" class="btn-secondary" type="button">应用</button>
+            </div>
+            <div class="ctrl-row sub-row">
+              <select id="coach-sub-out" aria-label="换下球员" title="选择换下球员"></select>
+              <span class="sub-arrow" aria-hidden="true">⇄</span>
+              <select id="coach-sub-in" aria-label="换上球员" title="选择换上球员"></select>
+              <button id="btn-sub" class="btn-secondary" type="button">换人</button>
+            </div>
+            <div class="btn-row coach-btns">
+              <button id="btn-timeout" class="btn-accent" type="button">叫暂停</button>
+            </div>
           </fieldset>
-        </form>
-      </div>
-
-      <div class="card coach-panel" id="coach-panel" data-mobile-card="coach">
-        <h2>临场执教控制台</h2>
-        <div id="challenge-banner" class="challenge-banner hidden"></div>
-        <p id="coach-status" class="panel-note">选择进行中的直播后可执教。</p>
-        <div id="coach-sidecar" class="coach-sidecar" aria-live="polite">
-          <span class="panel-note">己方 Sidecar：暂无数据。</span>
         </div>
-        <fieldset class="coach-controls" id="coach-fields" disabled>
-          <div class="btn-row coach-btns">
-            <button id="btn-timeout" class="btn-accent">叫暂停</button>
-            <button id="btn-challenge" class="btn-warn">发起挑战</button>
-            <button id="btn-withdraw" class="btn-secondary">撤回挑战</button>
-            <button id="btn-forfeit" class="btn-danger">认输弃权</button>
-          </div>
-          <div class="ctrl-row">
-            <select id="coach-play" aria-label="进攻战术"></select>
-            <button id="btn-set-play" class="btn-secondary">切换战术</button>
-          </div>
-          <div class="ctrl-row">
-            <select id="coach-def" aria-label="防守方案"></select>
-            <button id="btn-set-def" class="btn-secondary">切换防守</button>
-          </div>
-          <div class="ctrl-row pace-row">
-            <label class="inline-check">节奏 <input id="coach-pace" type="range" min="10" max="100" value="60" /><span id="coach-pace-val">60</span></label>
-            <label class="inline-check"><input id="coach-press" type="checkbox" /> 全场紧逼</label>
-            <button id="btn-set-pace" class="btn-secondary">应用设置</button>
-          </div>
-        </fieldset>
-      </div>
 
-      <div class="card sims-list" id="sims-panel" data-mobile-card="sims">
-        <div class="panel-heading">
-          <h2>对局记录</h2>
-          <button id="btn-refresh-sims" class="btn-secondary" disabled>刷新列表</button>
+        <div class="card tactics-config-panel" id="tactics-config-panel">
+          <div class="panel-heading">
+            <h2>赛前战术配置</h2>
+            <div class="tac-side-toggle" role="group" aria-label="配置哪支球队">
+              <button class="tac-side-btn active" type="button" data-side="home" aria-pressed="true">主队</button>
+              <button class="tac-side-btn" type="button" data-side="away" aria-pressed="false">客队</button>
+            </div>
+          </div>
+          <p class="panel-note">修改后点击“对局 → 开始模拟”即按自定义战术开赛。</p>
+          <div class="form-grid">
+            <label class="span-2">站位拓扑 (Spacing)
+              <select id="tac-spacing"></select>
+            </label>
+            <label class="span-2">进攻阅读规则 (Offense Reads)
+              <select id="tac-reads"></select>
+            </label>
+            <label class="span-2">基础防守方案 (Defense)
+              <select id="tac-defense"></select>
+            </label>
+          </div>
+          <div class="ctrl-row pace-row tac-pace-row">
+            <label class="inline-check">进攻节奏 <input id="tac-pace" type="range" min="10" max="100" value="60" /><span id="tac-pace-val">60</span></label>
+            <label class="inline-check"><input id="tac-fcp" type="checkbox" /> 关键时刻紧逼</label>
+          </div>
+          <div class="tac-actions-block">
+            <div class="tac-actions-head">
+              <span>主打进攻动作池（点击启停）</span>
+              <button id="btn-tac-reset" class="btn-secondary btn-xs" type="button">恢复默认</button>
+            </div>
+            <div id="tac-actions-chips" class="tac-actions-chips"></div>
+          </div>
         </div>
-        <div id="sims-container" class="sims-container"></div>
       </div>
     </section>
   </main>
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=20261230b"></script>
 </body>
 </html>

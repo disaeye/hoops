@@ -7,26 +7,27 @@
 // same native HTR1 the production `verify_wasm.mjs` checks continuously. The
 // production full-match gate stays authoritative; this is an opt-in, faster check.
 //
-//   node scripts/verify_wasm_shards.mjs SPEC HTR --wasm VERIFIER.wasm --anchors DIR [--workers N]
+//   node scripts/verify_wasm_shards.mjs SPEC HTR --wasm VERIFIER.wasm --anchors DIR --commands journal.json [--workers N]
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { parseArgs } from 'node:util';
-import { validateNativeTrace } from './wasm_trace.mjs';
+import { validateCommandJournal, validateNativeTrace } from './wasm_trace.mjs';
 
 const { values, positionals } = parseArgs({
-  options: { wasm: { type: 'string' }, anchors: { type: 'string' }, workers: { type: 'string', default: '4' }, debug: { type: 'boolean', default: false }, 'dump-dir': { type: 'string' } },
+  options: { commands: { type: 'string' }, wasm: { type: 'string' }, anchors: { type: 'string' }, workers: { type: 'string', default: '4' }, debug: { type: 'boolean', default: false }, 'dump-dir': { type: 'string' } },
   allowPositionals: true,
 });
-assert(positionals.length === 2 && values.wasm && values.anchors, 'usage: verify_wasm_shards.mjs SPEC HTR --wasm VERIFIER.wasm --anchors DIR [--workers N]');
+assert(positionals.length === 2 && values.wasm && values.anchors && values.commands, 'usage: verify_wasm_shards.mjs SPEC HTR --wasm VERIFIER.wasm --anchors DIR --commands journal.json [--workers N]');
 const workers = Number(values.workers);
 assert(Number.isInteger(workers) && workers > 0, '--workers must be a positive integer');
 
 const specBytes = fs.readFileSync(positionals[0]);
 const htrBytes = fs.readFileSync(positionals[1]);
 const tickCount = validateNativeTrace(htrBytes, specBytes);
+const journal = validateCommandJournal(JSON.parse(fs.readFileSync(values.commands, 'utf8')), htrBytes, tickCount);
 const manifest = JSON.parse(fs.readFileSync(path.join(values.anchors, 'anchors.json'), 'utf8'));
 assert.equal(manifest.format, 'hoops-trace-anchors-v1');
 assert.equal(manifest.tick_count, tickCount, 'anchors were produced for a different trace');
@@ -47,11 +48,12 @@ const segments = anchors.map((a, i) => ({
   anchor: a.tick,
   end: (i + 1 < anchors.length ? anchors[i + 1].tick : tickCount) - 1,
   checkpointBytes: fs.readFileSync(path.join(values.anchors, a.file)),
-  nextIngressSeq: BigInt(a.next_ingress_seq),
+  nextIngressSeq: a.next_ingress_seq,
   sha256: a.sha256,
   bytes: a.bytes,
 }));
 for (const s of segments) {
+  assert.equal(s.nextIngressSeq, 1 + journal.filter(({ tick }) => tick < s.anchor).length, `anchor ${s.anchor}: command sequence mismatch`);
   assert.equal(s.checkpointBytes.length, s.bytes, `anchor ${s.anchor}: checkpoint length changed`);
   assert.equal(createHash('sha256').update(s.checkpointBytes).digest('hex'), s.sha256, `anchor ${s.anchor}: checkpoint digest mismatch`);
 }
@@ -61,7 +63,7 @@ const results = [];
 let next = 0;
 const runSegment = (segment) => new Promise((resolve, reject) => {
   const worker = new Worker(new URL('./wasm_shard_worker.mjs', import.meta.url), {
-    workerData: { module, specBytes, htrBytes: htrBytes.slice(), checkpointBytes: segment.checkpointBytes, anchor: segment.anchor, end: segment.end, nextIngressSeq: segment.nextIngressSeq, debug: values.debug },
+    workerData: { module, specBytes, htrBytes: htrBytes.slice(), checkpointBytes: segment.checkpointBytes, anchor: segment.anchor, end: segment.end, journal: journal.filter(({ tick }) => tick >= segment.anchor && tick <= segment.end), debug: values.debug },
   });
   worker.once('message', (message) => { worker.terminate(); resolve({ segment, message }); });
   worker.once('error', reject);
@@ -87,7 +89,7 @@ for (const { segment, message } of results.sort((a, b) => a.segment.anchor - b.s
   // A shard that is not the last one must stop on a Finished tick only at the last trace tick.
   if (segment.end < lastTick) assert.notEqual(message.lastStatus, 3, `anchor ${segment.anchor}: match finished before the segment end`);
   assert.equal(message.firstTick, segment.anchor, `anchor ${segment.anchor}: the first step must complete tick ${segment.anchor}`);
-  console.log(`shard (${segment.anchor}, ${segment.end}]: ${message.compared} ticks match; pages after restore ${message.pagesAfterRestore}, end ${message.finalPages}; system commands ${BigInt(segment.nextIngressSeq)}..${message.finalIngressSeq - 1n}`);
+  console.log(`shard (${segment.anchor}, ${segment.end}]: ${message.compared} ticks match; pages after restore ${message.pagesAfterRestore}, end ${message.finalPages}`);
 }
 const compared = results.reduce((n, r) => n + r.message.compared, 0);
 assert.equal(compared, lastTick, 'every trace tick after an anchor is checked exactly once');

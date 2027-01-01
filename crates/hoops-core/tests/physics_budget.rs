@@ -115,13 +115,14 @@ fn engine_rejects_unsafe_revision_two_physics_tunables() {
 fn representative_engine_steps_allocation_probe() {
     // Preserve the original timed slice and add a second, fixed audit-covering slice.
     let primary = measure_engine_steps(0xB0D6E7);
-    let additional = measure_engine_steps(210);
+    let additional = measure_engine_steps(217);
+    let pnr_slice = measure_engine_steps(7);
     assert!(
-        primary.shot_records + additional.shot_records > 0,
+        primary.shot_records + additional.shot_records + pnr_slice.shot_records > 0,
         "probe must exercise shot audit growth"
     );
     assert!(
-        primary.pnr_records + additional.pnr_records > 0,
+        primary.pnr_records + additional.pnr_records + pnr_slice.pnr_records > 0,
         "probe must exercise PnR audit growth"
     );
 }
@@ -133,9 +134,9 @@ fn measure_engine_steps(seed: u64) -> AuditCountingSink {
     // Scope the allocator probe to this test thread and to engine stepping only.
     let mut completed = 0usize;
     let mut allocations = 0usize;
-    let mut step_times = [Duration::ZERO; 1024];
+    let mut step_times = [Duration::ZERO; 1536];
     let mut step_samples = 0usize;
-    while completed < 500 {
+    while completed < 1200 {
         let started = Instant::now();
         begin_allocation_tracking();
         let status = engine.step(&mut sink);
@@ -170,7 +171,7 @@ fn measure_engine_steps(seed: u64) -> AuditCountingSink {
         p99_step.as_secs_f64() * 1.0e6,
         max_step.as_secs_f64() * 1.0e6,
     );
-    assert_eq!(completed, 500, "fixed-tick probe must not terminate early");
+    assert_eq!(completed, 1200, "fixed-tick probe must not terminate early");
     if enforce_wall_time() {
         assert!(
             max_step < Duration::from_millis(100),
@@ -223,6 +224,10 @@ fn normal_ten_actor_ccd_tick_has_no_heap_allocations() {
             vx: 8.4,
             vy: 0.0,
             radius,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: radius,
+            side_half_m: radius,
             inv_mass: 1.0 / 95.0,
             bounds,
         };
@@ -234,6 +239,10 @@ fn normal_ten_actor_ccd_tick_has_no_heap_allocations() {
             vx: -8.4,
             vy: 0.0,
             radius,
+            facing_x: 1.0,
+            facing_y: 0.0,
+            front_half_m: radius,
+            side_half_m: radius,
             inv_mass: 1.0 / 95.0,
             bounds,
         };

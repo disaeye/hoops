@@ -18,18 +18,18 @@ mkdir -p -- "$out"
 
 run_match() {
   local rule=$1 seed=$2 status
-  local spec="$out/$rule.spec.bin" htr="$out/$rule.native.htr"
+  local spec="$out/$rule.spec.bin" htr="$out/$rule.native.htr" journal="$out/$rule.commands.json"
   # A failure must not leave previous-run spec/HTR files looking current.
-  command rm -f -- "$spec" "$htr" || return "$?"
+  command rm -f -- "$spec" "$htr" "$journal" || return "$?"
   printf '%s\n' "[$rule:$seed] Generate full native reference"
   "$target/release/hoops-cli" trace-hashes --rule "$rule" --seed "$seed" \
-    --ticks 200000 --require-finished --out-spec "$spec" --out-htr "$htr" || {
+    --ticks 200000 --require-finished --out-spec "$spec" --out-htr "$htr" --out-commands "$journal" || {
       status=$?
       printf '[%s:%s] Native trace failed (exit %s)\n' "$rule" "$seed" "$status" >&2
       return "$status"
     }
   printf '%s\n' "[$rule:$seed] Verify full match against production WASM"
-  node scripts/verify_wasm.mjs "$spec" "$htr" --require-finished --wasm "$wasm" || {
+  node scripts/verify_wasm.mjs "$spec" "$htr" --require-finished --wasm "$wasm" --commands "$journal" || {
     status=$?
     printf '[%s:%s] WASM verification failed (exit %s)\n' "$rule" "$seed" "$status" >&2
     return "$status"

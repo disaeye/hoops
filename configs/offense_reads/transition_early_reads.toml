@@ -1,0 +1,8 @@
+read_rule_set_id = "transition_early_reads"
+
+[[rules]]
+predicates = [
+  { kind = "Cmp", subject = 4, metric_key = "shot_clock_ds", op = 2, val = 150.0 },
+]
+utility_biases = { pullup_3_bias = 0.06, downhill_drive_bias = 0.20, short_roll_pass_bias = 0.10, pop_out_bias = 0.08, post_punish_bias = 0.04, weakside_cut_bias = 0.14, swing_reset_bias = 0.08 }
+chain_action = "high_pnr"

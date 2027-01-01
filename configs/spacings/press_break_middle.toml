@@ -1,0 +1,12 @@
+topology_id = "press_break_middle"
+anchors = [
+  { dist_rim_m = 10.5, angle_rad = 0.0, side_policy = "center", float_radius_m = 0.8 },
+  { dist_rim_m = 9.2, angle_rad = 1.65, side_policy = "strong", float_radius_m = 0.8 },
+  { dist_rim_m = 9.2, angle_rad = -1.65, side_policy = "weak", float_radius_m = 0.8 },
+  { dist_rim_m = 7.0, angle_rad = 2.45, side_policy = "strong", float_radius_m = 0.65 },
+  { dist_rim_m = 7.0, angle_rad = -2.45, side_policy = "weak", float_radius_m = 0.65 },
+]
+slot_role_prefs = ["primary_creator", "secondary_handler", "secondary_handler", "shooter", "shooter"]
+drift_gain = 0.65
+lift_gain = 0.45
+fill_behind_gain = 0.55

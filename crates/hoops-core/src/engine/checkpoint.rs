@@ -1,7 +1,15 @@
 //! Native, phase-boundary checkpoint; independent of the legacy checkpoint and wire hash.
 
+use super::l3_cognition::{
+    harness::{
+        read_ael1_tlv_opt, read_coi1_tlv_opt, read_plh1_tlv_opt, write_ael1_tlv, write_coi1_tlv,
+        write_plh1_tlv,
+    },
+    PlayerHarness,
+};
+use super::l4_coach::coach_intent::{ActionEfficiencyLedger, CoachIntent};
 use super::{RefereeOverride, SimulationEngine, SwitchIsoState};
-use crate::decision::{
+use crate::execution_hooks::{
     DecisionPointId, MatchPolicies, PersonalScope, PolicyBindingSnapshot, PolicySwitchError,
     SetPieceRoles, SwitchPolicyBinding, TeamSide,
 };
@@ -19,8 +27,10 @@ use crate::{
 };
 
 const MAGIC: &[u8; 4] = b"HSC3";
-/// v5: the intent block rides in the body with the single intent codec (`DEC-075`).
-const VERSION: u16 = 5;
+/// v6: adds Phase 1 `PlayStatus`, `PreCatchScan`, and Hold-acceptance baselines to the intent block.
+const VERSION: u16 = 6;
+/// v5: the pre-Phase-1 intent block rides in the body with the `INT1` intent codec (`DEC-075`).
+const V5: u16 = 5;
 /// v4 added the persistent Hold commitment and FollowPlay carry as scattered fields.
 const V4: u16 = 4;
 const LEGACY_VERSION: u16 = 3;
@@ -68,6 +78,9 @@ pub struct SliceCheckpointV3 {
     policies: PolicyControlSnapshot,
     ccd_hooks: (bool, bool),
     referee: Option<RefereeOverride>,
+    player_harnesses: [PlayerHarness; 10],
+    coach_intents: Option<[CoachIntent; 2]>,
+    action_ledgers: Option<[ActionEfficiencyLedger; 2]>,
 }
 
 impl SliceCheckpointV3 {
@@ -96,6 +109,9 @@ impl SimulationEngine {
             // snapshot must not repeat it.
             core: EngineCheckpointSnapshotV2 {
                 intent: None,
+                player_harnesses: None,
+                coach_intents: None,
+                action_ledgers: None,
                 ..self.capture_checkpoint_snapshot()
             },
             last_hashes: self.last_hashes,
@@ -115,6 +131,9 @@ impl SimulationEngine {
                 self.debug_ccd_hooks.capture_sub_segments,
             ),
             referee: self.debug_referee_override,
+            player_harnesses: self.player_harnesses,
+            coach_intents: Some(self.coach_intents),
+            action_ledgers: Some(self.action_ledgers),
         };
         c.validate()?;
         Ok(c)
@@ -157,6 +176,15 @@ impl SimulationEngine {
         engine.debug_ccd_hooks.force_dykstra_early_exit = checkpoint.ccd_hooks.0;
         engine.debug_ccd_hooks.capture_sub_segments = checkpoint.ccd_hooks.1;
         engine.debug_referee_override = checkpoint.referee;
+        engine.player_harnesses = checkpoint.player_harnesses;
+        if let Some(pl) = checkpoint.action_ledgers {
+            engine.action_ledgers = pl;
+        }
+        if let Some(ci) = checkpoint.coach_intents {
+            engine.coach_intents = ci;
+        } else {
+            engine.refresh_coach_intents();
+        }
         engine.policies = policies;
         engine.restore_policy_control(&checkpoint.policies)?;
         Ok(engine)
@@ -175,11 +203,13 @@ impl SliceCheckpointV3 {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn hold_commitments_for_test(&self) -> [Option<super::HoldCommitment>; 2] {
         self.intent.hold_commitments
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn persistent_hold_semantics_for_test(&self) -> bool {
         self.persistent_hold_semantics
     }
@@ -201,7 +231,7 @@ impl SliceCheckpointV3 {
     }
     /// Versioned digest of the whole boundary (including continuity and policy parameters).
     pub fn boundary_hash(&self) -> Hash {
-        sha256_bytes(&self.payload())
+        sha256_bytes(&self.payload_unchecked())
     }
 
     fn validate(&self) -> Result<(), SliceCheckpointError> {
@@ -298,6 +328,12 @@ impl SliceCheckpointV3 {
                             .into_iter()
                             .any(|r| r >= 30 && r != crate::ROSTER_IDX_NONE)
                 })
+            || self
+                .intent
+                .pre_catch_scan
+                .iter()
+                .flatten()
+                .any(|scan| scan.receiver_roster >= 30)
         {
             return Err(SliceCheckpointError::Invalid("continuity slots"));
         }
@@ -306,18 +342,24 @@ impl SliceCheckpointV3 {
 
     pub fn encode(&self) -> Result<Vec<u8>, SliceCheckpointError> {
         self.validate()?;
-        let mut bytes = self.payload();
+        let mut bytes = self.try_payload()?;
         let checksum = sha256_bytes(&bytes);
         bytes.extend_from_slice(&checksum);
         check_size(bytes.len())?;
         Ok(bytes)
     }
 
-    fn payload(&self) -> Vec<u8> {
-        self.payload_version(VERSION)
+    fn try_payload(&self) -> Result<Vec<u8>, DecodeError> {
+        let core_bytes = self.core.try_to_canonical_le_bytes()?;
+        Ok(self.payload_version_with_core_bytes(VERSION, &core_bytes))
     }
 
-    fn payload_version(&self, version: u16) -> Vec<u8> {
+    fn payload_unchecked(&self) -> Vec<u8> {
+        let core_bytes = self.core.to_canonical_le_bytes_unchecked();
+        self.payload_version_with_core_bytes(VERSION, &core_bytes)
+    }
+
+    fn payload_version_with_core_bytes(&self, version: u16, core_bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         version.write_canonical_le(&mut out);
@@ -335,9 +377,7 @@ impl SliceCheckpointV3 {
                 reason.write_canonical_le(&mut out);
             }
         }
-        self.core
-            .to_canonical_le_bytes()
-            .write_canonical_le(&mut out);
+        core_bytes.to_vec().write_canonical_le(&mut out);
         self.last_hashes.write_canonical_le(&mut out);
         self.public_frame.write_le(&mut out);
         self.debug_frame.write_le(&mut out);
@@ -348,6 +388,9 @@ impl SliceCheckpointV3 {
         if version >= VERSION {
             self.persistent_hold_semantics.write_canonical_le(&mut out);
             self.intent.write_canonical_le(&mut out);
+        } else if version == V5 {
+            self.persistent_hold_semantics.write_canonical_le(&mut out);
+            self.intent.write_v1_canonical_le(&mut out);
         } else {
             // Frozen v3/v4 body: the intent fields are scattered here.
             for iso in self.intent.switch_iso {
@@ -388,18 +431,41 @@ impl SliceCheckpointV3 {
                 RefereeOverride::MovingScreen => 3,
             })
             .write_canonical_le(&mut out);
-        if version < VERSION {
+        if version < V5 {
             if let Some(state) = &self.intent.strict_policy {
                 write_strict_policy(state, &mut out);
+            }
+        }
+        if version >= VERSION {
+            write_plh1_tlv(&self.player_harnesses, &mut out);
+            if let Some(ci) = &self.coach_intents {
+                write_coi1_tlv(ci, &mut out);
+            }
+            if let Some(pl) = &self.action_ledgers {
+                write_ael1_tlv(pl, &mut out);
             }
         }
         out
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn encode_legacy_v3(&self) -> Result<Vec<u8>, SliceCheckpointError> {
         self.validate()?;
-        let mut bytes = self.payload_version(LEGACY_VERSION);
+        let core_bytes = self.core.try_to_canonical_le_bytes()?;
+        let mut bytes = self.payload_version_with_core_bytes(LEGACY_VERSION, &core_bytes);
+        let checksum = sha256_bytes(&bytes);
+        bytes.extend_from_slice(&checksum);
+        check_size(bytes.len())?;
+        Ok(bytes)
+    }
+
+    /// Encode in the frozen `HSC3 v5` (`INT1`) format for backward-compatibility tests.
+    #[doc(hidden)]
+    pub fn encode_legacy_v5(&self) -> Result<Vec<u8>, SliceCheckpointError> {
+        self.validate()?;
+        let core_bytes = self.core.try_to_canonical_le_bytes()?;
+        let mut bytes = self.payload_version_with_core_bytes(V5, &core_bytes);
         let checksum = sha256_bytes(&bytes);
         bytes.extend_from_slice(&checksum);
         check_size(bytes.len())?;
@@ -416,7 +482,7 @@ impl SliceCheckpointV3 {
             return Err(DecodeError::InvalidMagic.into());
         }
         let version = u16::read_canonical_le(&mut r)?;
-        if version != VERSION && version != V4 && version != LEGACY_VERSION {
+        if version != VERSION && version != V5 && version != V4 && version != LEGACY_VERSION {
             return Err(DecodeError::UnsupportedVersion { version }.into());
         }
         if sha256_bytes(payload).as_slice() != checksum {
@@ -449,6 +515,10 @@ impl SliceCheckpointV3 {
         let (persistent_hold_semantics, intent) = if version >= VERSION {
             let persistent_hold_semantics = bool::read_canonical_le(&mut r)?;
             let intent = EngineIntentState::read_canonical_le(&mut r)?;
+            (persistent_hold_semantics, intent)
+        } else if version == V5 {
+            let persistent_hold_semantics = bool::read_canonical_le(&mut r)?;
+            let intent = EngineIntentState::read_v1_canonical_le(&mut r)?;
             (persistent_hold_semantics, intent)
         } else {
             // Frozen v3/v4 body: read the scattered fields, then normalise.
@@ -511,6 +581,10 @@ impl SliceCheckpointV3 {
                 observed_coverage,
                 inbound_roles,
                 strict_policy: None,
+                play_status: [crate::intent_state::PlayStatus::Forming; 2],
+                pre_catch_scan: [None; 2],
+                hold_accepted_min_def_cm: [0; 2],
+                hold_accepted_open_outlet: [false; 2],
             };
             (persistent_hold_semantics, pre_strict)
         };
@@ -525,9 +599,17 @@ impl SliceCheckpointV3 {
             _ => return Err(SliceCheckpointError::Invalid("referee tag")),
         };
         let mut intent = intent;
-        if version < VERSION {
+        if version < V5 {
             intent.strict_policy = read_strict_policy(&mut r)?;
         }
+        let (player_harnesses, coach_intents, action_ledgers) = if version >= VERSION {
+            let ph = read_plh1_tlv_opt(&mut r)?.unwrap_or([PlayerHarness::default(); 10]);
+            let ci = read_coi1_tlv_opt(&mut r)?;
+            let pl = read_ael1_tlv_opt(&mut r)?;
+            (ph, ci, pl)
+        } else {
+            ([PlayerHarness::default(); 10], None, None)
+        };
         r.ensure_eof()?;
         let checkpoint = Self {
             anchor,
@@ -545,9 +627,12 @@ impl SliceCheckpointV3 {
             policies,
             ccd_hooks,
             referee,
+            player_harnesses,
+            coach_intents,
+            action_ledgers,
         };
         checkpoint.validate()?;
-        if version == VERSION && checkpoint.payload() != payload {
+        if version == VERSION && checkpoint.try_payload()? != payload {
             return Err(SliceCheckpointError::Invalid("noncanonical encoding"));
         }
         Ok(checkpoint)

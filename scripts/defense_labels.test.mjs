@@ -11,14 +11,14 @@ function header(id) {
 
 test('every compiled defense rule has a distinct Chinese HUD label, not a plan ID', () => {
   const dir = new URL('../configs/defenses/', import.meta.url);
-  const ids = readdirSync(dir).filter(p => p.endsWith('.toml')).flatMap(path => {
+  const ids = [...new Set(readdirSync(dir).filter(p => p.endsWith('.toml')).flatMap(path => {
     const text = readFileSync(new URL(path, dir), 'utf8');
     return [...text.matchAll(/^rule_id = "([^"]+)"$/gm)].map(m => m[1]);
-  });
-  assert.equal(ids.length, 9);
-  assert.deepEqual(Object.keys(DEFENSE_RULE_LABELS).sort(), ids.sort());
+  }))].sort();
+  // The same rule ID can be reused by multiple plans; the HUD is keyed by ID.
+  assert.deepEqual(Object.keys(DEFENSE_RULE_LABELS).sort(), ids);
   const zh = ids.map(id => activeDefenseLabel(frame, debug, header(id), true).label);
-  assert.equal(new Set(zh).size, 9);
+  assert.equal(new Set(zh).size, ids.length);
   assert(zh.every(v => /\p{Script=Han}/u.test(v) && !v.includes('_')));
 });
 

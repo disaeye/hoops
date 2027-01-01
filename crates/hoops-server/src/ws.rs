@@ -116,6 +116,42 @@ impl BoundedWsQueue {
     }
 }
 
+fn redacted_ws_upgrade_diag(
+    headers: &HeaderMap,
+) -> (&'static str, &'static str, &'static str, bool, bool, bool) {
+    let upgrade = headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            if s.eq_ignore_ascii_case("websocket") {
+                "websocket"
+            } else {
+                "other"
+            }
+        })
+        .unwrap_or("missing");
+    let conn = headers
+        .get(axum::http::header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            if s.to_ascii_lowercase().contains("upgrade") {
+                "upgrade"
+            } else {
+                "other"
+            }
+        })
+        .unwrap_or("missing");
+    let version = headers
+        .get(axum::http::header::SEC_WEBSOCKET_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| if s == "13" { "13" } else { "other" })
+        .unwrap_or("missing");
+    let has_key = headers.contains_key(axum::http::header::SEC_WEBSOCKET_KEY);
+    let has_ext = headers.contains_key("sec-websocket-extensions");
+    let has_origin = headers.contains_key(axum::http::header::ORIGIN);
+    (upgrade, conn, version, has_key, has_ext, has_origin)
+}
+
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(sim_id): Path<String>,
@@ -123,9 +159,27 @@ pub async fn ws_handler(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
-    let claims = state
+    let (hdr_upgrade, hdr_conn, hdr_ws_ver, has_ws_key, has_ws_ext, has_origin) =
+        redacted_ws_upgrade_diag(&headers);
+    let claims = match state
         .auth
-        .extract_from_headers_or_query(&headers, q.token.as_deref())?;
+        .extract_from_headers_or_query(&headers, q.token.as_deref())
+    {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(
+                sim_id = %sim_id,
+                hdr_upgrade,
+                hdr_conn,
+                hdr_ws_ver,
+                has_ws_key,
+                has_ws_ext,
+                has_origin,
+                "ws_upgrade_rejected_auth"
+            );
+            return Err(err);
+        }
+    };
     if let Some(ref bound_sim) = claims.sim_id {
         if bound_sim != &sim_id {
             return Err(ApiError::forbidden(
@@ -166,11 +220,27 @@ pub async fn ws_handler(
         ));
     }
 
+    tracing::info!(
+        sim_id = %sim_id,
+        role = ?claims.role,
+        from_tick = q.from_tick,
+        after_event_seq = q.after_event_seq,
+        hdr_upgrade,
+        hdr_conn,
+        hdr_ws_ver,
+        has_ws_key,
+        has_ws_ext,
+        has_origin,
+        "ws_upgrade_accepted"
+    );
+
     let quotas = state.quotas.clone();
     let archive_store = state.archive_store.clone();
+    let sim_id_log = sim_id.clone();
     Ok(ws.on_upgrade(move |socket| async move {
         let _conn_guard = WsConnGuard(quotas);
         run_ws_session(socket, handle, archive_store, claims, q).await;
+        tracing::info!(sim_id = %sim_id_log, "ws_session_closed");
     }))
 }
 

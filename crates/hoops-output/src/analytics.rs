@@ -60,6 +60,30 @@ pub struct PlaybookReportCard {
     pub turnovers: u16,
 }
 
+/// 单个战术步骤的逐环通顺/阻塞转化统计。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlayChainStepFunnel {
+    pub step_idx: u8,
+    pub entered: u16,
+    pub succeeded: u16,
+    pub blocked: u16,
+    pub blocked_dropped: u16,
+    pub blocked_switched: u16,
+    pub blocked_blitzed: u16,
+    pub blocked_denied: u16,
+    pub blocked_tagged: u16,
+    pub blocked_stalled: u16,
+}
+
+/// 单套战术的逐环转化漏斗报表卡片。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlayChainFunnelCard {
+    pub side: u8,
+    pub action_id: u16,
+    pub play_id: String,
+    pub steps: Vec<PlayChainStepFunnel>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DefenseCoverageCard {
     pub side: u8,
@@ -107,6 +131,9 @@ pub struct MatchAnalyticsSummary {
     /// Structured, traceable coach findings (post-game full access only).
     #[serde(default)]
     pub findings: Vec<CoachFinding>,
+    /// Per-play step-by-step tactical chain funnel (entered / succeeded / blocked breakdown).
+    #[serde(default)]
+    pub play_chain_funnels: Vec<PlayChainFunnelCard>,
 }
 
 /// One explainable coaching finding: `value` is the metric it is derived from.
@@ -505,9 +532,10 @@ fn resolve_play_id(init_spec: &MatchInitSpecV2, idx: u16) -> Option<String> {
         return None;
     }
     init_spec
-        .playbooks
-        .get(idx as usize)
-        .map(|p| p.play_id.as_str().to_owned())
+        .tactical_catalog
+        .as_ref()?
+        .action(idx)
+        .map(|action| action.name.as_str().to_owned())
 }
 
 fn resolve_gameplan_id(init_spec: &MatchInitSpecV2, idx: u16) -> Option<String> {
@@ -694,33 +722,10 @@ impl<'a> AnalyticsProjector<'a> {
             off_live_frames: [0u32; 2],
             def_3s_count: [0u16; 2],
             poss_open: None,
-            active_play_id: [
-                init_spec
-                    .home_team
-                    .tactics
-                    .play_weights
-                    .first()
-                    .map(|(id, _)| id.clone()),
-                init_spec
-                    .away_team
-                    .tactics
-                    .play_weights
-                    .first()
-                    .map(|(id, _)| id.clone()),
-            ],
+            active_play_id: [None, None],
             active_def_id: [
-                init_spec
-                    .home_team
-                    .tactics
-                    .defensive_gameplan_id
-                    .as_str()
-                    .to_owned(),
-                init_spec
-                    .away_team
-                    .tactics
-                    .defensive_gameplan_id
-                    .as_str()
-                    .to_owned(),
+                init_spec.team_defense_gameplan_id(0).as_str().to_owned(),
+                init_spec.team_defense_gameplan_id(1).as_str().to_owned(),
             ],
             open_poss_play: None,
             open_poss_def: None,
@@ -1493,6 +1498,7 @@ impl<'a> AnalyticsProjector<'a> {
                 screen_assists: cards.screen_assists,
                 rim_protection: cards.rim_protection,
                 findings: Vec::new(),
+                play_chain_funnels: Vec::new(),
             };
         }
 
@@ -1585,6 +1591,7 @@ impl<'a> AnalyticsProjector<'a> {
             screen_assists: cards.screen_assists,
             rim_protection: cards.rim_protection,
             findings,
+            play_chain_funnels: Vec::new(),
         }
     }
 }
@@ -1733,5 +1740,144 @@ pub fn compute_whatif_causal_delta(
         delta_tov_pct: cf_self.tov_pct - base_self.tov_pct,
         delta_orb_pct: cf_self.orb_pct - base_self.orb_pct,
         delta_crowding_ratio: cf_self.crowding_ratio - base_self.crowding_ratio,
+    }
+}
+
+
+/// 将引擎产出的战术链路跃迁事件流聚合为确定性的逐环转化漏斗报表。
+pub fn summarize_chain_funnels(
+    init_spec: Option<&MatchInitSpecV2>,
+    events: &[hoops_core::engine::l3_cognition::ChainTransitionEvent],
+) -> Vec<PlayChainFunnelCard> {
+    use hoops_core::engine::l3_cognition::{BlockReason, LinkStatus};
+    let mut by_play: BTreeMap<(u8, u16), BTreeMap<u8, PlayChainStepFunnel>> = BTreeMap::new();
+    for ev in events {
+        let step_map = by_play.entry((ev.side, ev.action_id)).or_default();
+        let entry = step_map.entry(ev.step_idx).or_insert_with(|| PlayChainStepFunnel {
+            step_idx: ev.step_idx,
+            ..PlayChainStepFunnel::default()
+        });
+        match ev.status {
+            LinkStatus::Active => {
+                entry.entered = entry.entered.saturating_add(1);
+            }
+            LinkStatus::Succeeded | LinkStatus::Branched => {
+                entry.succeeded = entry.succeeded.saturating_add(1);
+            }
+            LinkStatus::Blocked => {
+                entry.blocked = entry.blocked.saturating_add(1);
+                match ev.block_reason {
+                    BlockReason::Dropped => {
+                        entry.blocked_dropped = entry.blocked_dropped.saturating_add(1);
+                    }
+                    BlockReason::Switched => {
+                        entry.blocked_switched = entry.blocked_switched.saturating_add(1);
+                    }
+                    BlockReason::Blitzed => {
+                        entry.blocked_blitzed = entry.blocked_blitzed.saturating_add(1);
+                    }
+                    BlockReason::Denied => {
+                        entry.blocked_denied = entry.blocked_denied.saturating_add(1);
+                    }
+                    BlockReason::Tagged => {
+                        entry.blocked_tagged = entry.blocked_tagged.saturating_add(1);
+                    }
+                    BlockReason::Stalled | BlockReason::None => {
+                        entry.blocked_stalled = entry.blocked_stalled.saturating_add(1);
+                    }
+                }
+            }
+            LinkStatus::Pending => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_play.len());
+    for ((side, action_id), step_map) in by_play {
+        let play_id = init_spec.and_then(|spec| resolve_play_id(spec, action_id))
+            .unwrap_or_else(|| format!("action_{action_id}"));
+        let steps = step_map.into_values().collect();
+        out.push(PlayChainFunnelCard {
+            side,
+            action_id,
+            play_id,
+            steps,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.side
+            .cmp(&b.side)
+            .then_with(|| a.action_id.cmp(&b.action_id))
+    });
+    out
+}
+
+#[cfg(test)]
+mod chain_funnel_tests {
+    use super::*;
+    use hoops_core::engine::l3_cognition::{BlockReason, ChainTransitionEvent, LinkStatus};
+
+    #[test]
+    fn summarize_chain_funnels_aggregates_succeeded_and_blocked_reasons() {
+        let events = vec![
+            ChainTransitionEvent {
+                tick: 10,
+                possession_id: 1,
+                side: 0,
+                action_id: 0,
+                step_idx: 0,
+                status: LinkStatus::Active,
+                block_reason: BlockReason::None,
+                blocker_slot: 0xFF,
+                next_step: 0,
+                elapsed_ds: 0,
+            },
+            ChainTransitionEvent {
+                tick: 18,
+                possession_id: 1,
+                side: 0,
+                action_id: 0,
+                step_idx: 0,
+                status: LinkStatus::Succeeded,
+                block_reason: BlockReason::None,
+                blocker_slot: 0xFF,
+                next_step: 1,
+                elapsed_ds: 8,
+            },
+            ChainTransitionEvent {
+                tick: 30,
+                possession_id: 2,
+                side: 0,
+                action_id: 0,
+                step_idx: 0,
+                status: LinkStatus::Active,
+                block_reason: BlockReason::None,
+                blocker_slot: 0xFF,
+                next_step: 0,
+                elapsed_ds: 0,
+            },
+            ChainTransitionEvent {
+                tick: 42,
+                possession_id: 2,
+                side: 0,
+                action_id: 0,
+                step_idx: 0,
+                status: LinkStatus::Blocked,
+                block_reason: BlockReason::Switched,
+                blocker_slot: 6,
+                next_step: 2,
+                elapsed_ds: 12,
+            },
+        ];
+        let funnels = summarize_chain_funnels(None, &events);
+        assert_eq!(funnels.len(), 1);
+        let card = &funnels[0];
+        assert_eq!(card.side, 0);
+        assert_eq!(card.action_id, 0);
+        assert_eq!(card.steps.len(), 1);
+        let s0 = &card.steps[0];
+        assert_eq!(s0.entered, 2);
+        assert_eq!(s0.succeeded, 1);
+        assert_eq!(s0.blocked, 1);
+        assert_eq!(s0.blocked_switched, 1);
     }
 }

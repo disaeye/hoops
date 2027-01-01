@@ -32,12 +32,12 @@ else
         echo 'TEST_TARGET must be a test target name, not a path' >&2
         exit 2
       fi
-      if [[ ! -f crates/$package/tests/$target.rs ]]; then
+      if [[ ! -f crates/$package/tests/$target.rs && ! -f crates/$package/tests/$target/main.rs ]]; then
         echo "TEST_TARGET must exist under crates/$package/tests/: $target" >&2
         exit 2
       fi
       for selected in hoops-core hoops-audit hoops-server; do
-        if [[ $selected != "$package" && -f crates/$selected/tests/$target.rs ]]; then
+        if [[ $selected != "$package" && ( -f crates/$selected/tests/$target.rs || -f crates/$selected/tests/$target/main.rs ) ]]; then
           echo "ambiguous TEST_TARGET also exists in crates/$selected/tests/: $target" >&2
           exit 2
         fi

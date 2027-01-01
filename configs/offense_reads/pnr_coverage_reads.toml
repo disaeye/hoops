@@ -1,0 +1,22 @@
+read_rule_set_id = "pnr_coverage_reads"
+
+[[rules]]
+predicates = [
+  { kind = "Cmp", subject = 4, metric_key = "defense_is_zone", op = 2, val = 0.5 },
+]
+utility_biases = { pullup_3_bias = 0.08, downhill_drive_bias = 0.06, short_roll_pass_bias = 0.12, pop_out_bias = 0.08, post_punish_bias = 0.10, weakside_cut_bias = 0.18, swing_reset_bias = 0.15 }
+chain_action = "zone_overload"
+
+[[rules]]
+predicates = [
+  { kind = "Cmp", subject = 4, metric_key = "defense_is_pressing", op = 2, val = 0.5 },
+]
+utility_biases = { pullup_3_bias = 0.04, downhill_drive_bias = 0.20, short_roll_pass_bias = 0.15, pop_out_bias = 0.06, post_punish_bias = 0.04, weakside_cut_bias = 0.12, swing_reset_bias = 0.08 }
+chain_action = "press_break"
+
+[[rules]]
+predicates = [
+  { kind = "Cmp", subject = 4, metric_key = "shot_clock_ds", op = 1, val = 90.0 },
+]
+utility_biases = { pullup_3_bias = 0.10, downhill_drive_bias = 0.18, short_roll_pass_bias = 0.12, pop_out_bias = 0.08, post_punish_bias = 0.05, weakside_cut_bias = 0.14, swing_reset_bias = 0.10 }
+chain_action = "zoom_dho"

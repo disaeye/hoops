@@ -19,10 +19,16 @@ try {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const loc = (selector) => page.locator(selector);
-  // Mobile nav buttons only exist below 1024px; on desktop every card is already on screen.
+  // Mobile nav buttons only exist below 1024px; on desktop the inspector drawer auto-collapses during full-trace playback.
   const panel = async (name) => {
     const button = loc(`[data-panel="${name}"]`);
-    if (await button.isVisible()) await button.click();
+    if (await button.isVisible()) {
+      await button.click();
+      return;
+    }
+    if (['launch', 'coach', 'sims', 'models'].includes(name) && await loc('#inspector-drawer').isHidden()) {
+      await loc('#btn-inspector-toggle').click();
+    }
   };
   const waitEnabled = (id) => page.waitForFunction((id) => !document.querySelector(id).matches(':disabled'), id);
   const waitText = async (id, text) => {
@@ -104,9 +110,12 @@ try {
   const handlerText = await loc('#coach-sidecar').textContent();
   assert(/拦截 \d+%/.test(handlerText), handlerText);
 
-  // Layer screenshots: all on, all off, then each layer alone.
+  // Layer screenshots: open tactical overlay strip first (default OFF in clean broadcast mode), then all on, all off, and each layer alone.
   const layers = ['cone', 'screen', 'matchup', 'trail', 'gravity', 'pass'];
   const files = [];
+  if (await loc('#tactical-layers-strip').isHidden()) {
+    await loc('#btn-tactical-overlays').click();
+  }
   files.push(await shot('p22-layers-all.png'));
   for (const layer of layers) await loc(`#lyr-${layer}`).uncheck();
   files.push(await shot('p22-layers-off.png'));
