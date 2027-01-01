@@ -74,6 +74,40 @@ pub fn handoff_reach_m(wingspan_a_cm: f64, wingspan_b_cm: f64) -> f64 {
     0.5 * (wingspan_a_cm + wingspan_b_cm) / 100.0
 }
 
+/// 判定持球人与接球人当前是否处于真实物理贴身手递手（DHO）交接窗口（严格 180° 对称）：
+/// - 必须基于两人当前真实距离（而非远端提前量落点），位于 `[0.30m, handoff_reach_m]` 贴身臂展包络内；
+/// - 仅当双方处于当前战术 DHO 配对或刚借掩护擦肩绕切时才触发贴身手递手球路。
+#[inline]
+pub fn is_dho_handoff_geometry(
+    passer_xy: [f64; 2],
+    receiver_xy: [f64; 2],
+    wingspan_a_cm: f64,
+    wingspan_b_cm: f64,
+    is_tactical_dho_pair: bool,
+    used_screen_recently: bool,
+    receiver_bracing_screen: bool,
+) -> bool {
+    if receiver_bracing_screen {
+        return false;
+    }
+    let d_now = libm::hypot(receiver_xy[0] - passer_xy[0], receiver_xy[1] - passer_xy[1]);
+    let reach = handoff_reach_m(wingspan_a_cm, wingspan_b_cm);
+    if is_tactical_dho_pair {
+        (0.30..=reach).contains(&d_now)
+    } else {
+        used_screen_recently && (1.15..=reach).contains(&d_now)
+    }
+}
+
+/// 手递手贴身交接目标点（1 拍内递至接球人胸前怀中，避免大提前量抛传，严格 180° 反对称）。
+#[inline]
+pub fn handoff_transfer_target_xy(receiver_xy: [f64; 2], receiver_vel_xy: [f64; 2]) -> [f64; 2] {
+    [
+        receiver_xy[0] + receiver_vel_xy[0] * 0.08,
+        receiver_xy[1] + receiver_vel_xy[1] * 0.08,
+    ]
+}
+
 /// 顺下卡位/截断传球的物理站位偏置（米）：等于双方接触包络的 2 倍，保证身体卡在顺下人与篮筐之间。
 #[inline]
 pub fn roller_seal_offset_m(defender_half_w: f64, roller_half_w: f64) -> f64 {
@@ -318,6 +352,45 @@ pub fn roller_threatens_rim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dho_handoff_geometry_and_transfer_target_are_strictly_180_symmetric() {
+        let p_h = [5.4, 2.6];
+        let r_close_h = [6.3, 2.2]; // ~0.98m < 1.15m shoulder-to-shoulder handoff!
+        let r_far_h = [8.6, 2.2];   // ~3.22m > reach, must NOT be handoff
+        let r_vel_h = [2.5, -1.8];
+        let w_a = 216.0;
+        let w_b = 198.0;
+
+        assert!(is_dho_handoff_geometry(p_h, r_close_h, w_a, w_b, true, false, false));
+        assert!(is_dho_handoff_geometry(
+            [-p_h[0], -p_h[1]],
+            [-r_close_h[0], -r_close_h[1]],
+            w_a,
+            w_b,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_dho_handoff_geometry(p_h, r_far_h, w_a, w_b, true, false, false));
+        assert!(!is_dho_handoff_geometry(
+            [-p_h[0], -p_h[1]],
+            [-r_far_h[0], -r_far_h[1]],
+            w_a,
+            w_b,
+            true,
+            false,
+            false
+        ));
+        // Non-DHO pair without recent screen must not be classified as handoff
+        assert!(!is_dho_handoff_geometry(p_h, r_close_h, w_a, w_b, false, false, false));
+        // Bracing screener must NEVER be treated as a DHO handoff receiver
+        assert!(!is_dho_handoff_geometry(p_h, r_close_h, w_a, w_b, true, true, true));
+
+        let t_h = handoff_transfer_target_xy(r_close_h, r_vel_h);
+        let t_a = handoff_transfer_target_xy([-r_close_h[0], -r_close_h[1]], [-r_vel_h[0], -r_vel_h[1]]);
+        assert!((t_h[0] + t_a[0]).abs() < 1e-12 && (t_h[1] + t_a[1]).abs() < 1e-12);
+    }
 
     #[test]
     fn screen_geometry_and_pass_lane_are_strictly_180_symmetric() {

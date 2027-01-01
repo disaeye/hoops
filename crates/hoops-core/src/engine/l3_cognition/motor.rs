@@ -2217,52 +2217,80 @@ impl SimulationEngine {
             est_direct_dt,
         );
         let lane_risk = ((1.85 - min_lane_d) / 1.85).clamp(0.0, 1.0);
-        let is_dho = used_screen_recently && dist <= 2.4;
+        let target_wingspan =
+            self.teams[off_idx].players[usize::from(target_r) % 15].physical.wingspan_cm;
+        let is_tactical_dho_pair = self.is_active_dho_pair(
+            off_idx,
+            usize::from(passer_slot_u8),
+            usize::from(target_slot_u8),
+        );
+        let target_bracing_screen =
+            self.state.players[usize::from(target_r)].action_state == PlayerActionState::SetScreen;
+        let is_dho = super::chain_physics::is_dho_handoff_geometry(
+            [px, py],
+            [rx, ry],
+            passer_snap.physical.wingspan_cm,
+            target_wingspan,
+            is_tactical_dho_pair,
+            used_screen_recently,
+            target_bracing_screen,
+        );
         let is_outlet = passer_rim_dist_m > self.geom.half_length_m && dist >= 9.0;
         let pass_kind = crate::engine::select_pass_kind(
             is_dho,
             false,
             lane_risk,
-            dist,
+            if is_dho { raw_pass_dist } else { dist },
             target_rim_dist_m,
             is_outlet,
             passer_rim_dist_m,
         );
 
-        // 以最终判定的 pass_kind 与 lane_risk 重算提前量，保证 lead_xy 与飞行时长严格一致
-        let actual_pass_speed_mps = crate::physics::pass::dynamic_pass_speed_mps(
-            pass_kind,
-            dist,
-            pass_skill,
-            lane_risk,
-            sc_urg,
-            self.tunables.physics.pass_speed_min_max,
-        );
-        let lead_xy = feasibility::solve_intercept_xy(
-            &self.geom,
-            [px, py],
-            [rx, ry],
-            [rvx, rvy],
-            actual_pass_speed_mps,
-            lead_factor,
-        )
-        .filter(|xy| {
-            safe_catch_bounds.violation(xy[0], xy[1]) <= 0.0
-                && !(self.state.ball_in_frontcourt && xy[0] * attack_dir <= 0.35)
-        })
-        .unwrap_or(lead_xy);
+        // 贴身手递手（HANDOFF）采用 1 拍零大提前量怀中交接；常规传球按最终 pass_kind 与 lane_risk 重算截点与飞行拍数
+        let (lead_xy, flight_ticks) = if pass_kind == crate::physics::pass::HANDOFF {
+            let raw_t = super::chain_physics::handoff_transfer_target_xy([rx, ry], [rvx, rvy]);
+            let (cx, cy) = safe_catch_bounds.clamp(raw_t[0], raw_t[1]);
+            let h_xy = if self.state.ball_in_frontcourt && cx * attack_dir <= 0.35 {
+                lead_xy
+            } else {
+                [cx, cy]
+            };
+            (h_xy, 1u16)
+        } else {
+            let actual_pass_speed_mps = crate::physics::pass::dynamic_pass_speed_mps(
+                pass_kind,
+                dist,
+                pass_skill,
+                lane_risk,
+                sc_urg,
+                self.tunables.physics.pass_speed_min_max,
+            );
+            let refined_xy = feasibility::solve_intercept_xy(
+                &self.geom,
+                [px, py],
+                [rx, ry],
+                [rvx, rvy],
+                actual_pass_speed_mps,
+                lead_factor,
+            )
+            .filter(|xy| {
+                safe_catch_bounds.violation(xy[0], xy[1]) <= 0.0
+                    && !(self.state.ball_in_frontcourt && xy[0] * attack_dir <= 0.35)
+            })
+            .unwrap_or(lead_xy);
+            let dyn_dur = crate::physics::pass::dynamic_duration_s(
+                pass_kind,
+                [px, py, 1.35],
+                [refined_xy[0], refined_xy[1], 1.30],
+                pass_skill,
+                lane_risk,
+                sc_urg,
+                self.tunables.physics.pass_speed_min_max,
+            );
+            (refined_xy, (dyn_dur * 10.0).round().clamp(2.0, 22.0) as u16)
+        };
         let start_pos_m = [px, py, 1.35];
         let target_pos_m = [lead_xy[0], lead_xy[1], 1.30];
-        let dyn_dur = crate::physics::pass::dynamic_duration_s(
-            pass_kind,
-            start_pos_m,
-            target_pos_m,
-            pass_skill,
-            lane_risk,
-            sc_urg,
-            self.tunables.physics.pass_speed_min_max,
-        );
-        let flight_ticks = (dyn_dur * 10.0).round().clamp(2.0, 22.0) as u16;
         let dur_s = f64::from(flight_ticks) * 0.1;
         let init_vel =
             crate::physics::pass::velocity(pass_kind, start_pos_m, target_pos_m, 0.0, dur_s);
@@ -2309,13 +2337,19 @@ impl SimulationEngine {
                 passer_close_defs = passer_close_defs.saturating_add(1);
             }
         }
-        let (bobble_prob, _) = crate::physics::pass::passer_pressure_bobble_prob_and_loss(
+        let (raw_bobble_prob, _) = crate::physics::pass::passer_pressure_bobble_prob_and_loss(
             passer_acc,
             passer_vis,
             target_hands,
             nearest_passer_def,
             passer_close_defs,
         );
+        // 贴身手递手在躯干屏蔽下交接更稳健，除非防守人紧贴掏球（< 0.75m）
+        let bobble_prob = if pass_kind == crate::physics::pass::HANDOFF && nearest_passer_def >= 0.75 {
+            raw_bobble_prob * 0.25
+        } else {
+            raw_bobble_prob
+        };
         let will_bobble = if bobble_prob > 0.0 {
             let p_cid = canonical_actor_id(
                 self.canonical_team_ids[off_idx],

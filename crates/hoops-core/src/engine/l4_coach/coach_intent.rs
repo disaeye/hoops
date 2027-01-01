@@ -2511,7 +2511,7 @@ pub fn select_pass_kind(
     is_outlet: bool,
     _passer_rim_dist_m: f64,
 ) -> u8 {
-    if is_dho && !is_fake_dho_keep && dist_m <= 2.4 {
+    if is_dho && !is_fake_dho_keep && dist_m <= 2.6 {
         return crate::physics::pass::HANDOFF;
     }
     if is_outlet && dist_m >= 9.0 {

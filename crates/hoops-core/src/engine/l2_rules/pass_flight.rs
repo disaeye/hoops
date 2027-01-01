@@ -481,15 +481,22 @@ impl SimulationEngine {
                         reach_m,
                         &self.tunables,
                     );
-                    // 物理暴露时间：防守人仅在球穿越其臂展窗口的 2..6 拍内可触球，不因长传总飞行拍数长而反比例稀释断球率
+                    // 物理暴露时间：防守人仅在球穿越其臂展窗口的 2..6 拍内可触球，不因长传总飞行拍数长而反比例稀释断球率；
+                    // 贴身手递手（HANDOFF）在持球人躯干护球屏蔽下完成，仅允许实质挤入交接中缝（d_seg < 0.55 * reach_m）的防守人产生有限干扰。
+                    let is_handoff = pass.pass_kind == crate::physics::pass::HANDOFF;
+                    let handoff_penetrated = !is_handoff || d_seg < 0.55 * reach_m;
                     let scale = 1.0 / (pass.total_flight_ticks.clamp(2, 6) as f64);
-                    let (clean_mult, clean_cap, defl_mult, defl_cap) = (14.0, 0.42, 16.0, 0.44);
-                    let pt_clean = if can_reach {
+                    let (clean_mult, clean_cap, defl_mult, defl_cap) = if is_handoff {
+                        (14.0 * 0.35, 0.14, 16.0 * 0.35, 0.18)
+                    } else {
+                        (14.0, 0.42, 16.0, 0.44)
+                    };
+                    let pt_clean = if can_reach && handoff_penetrated {
                         (p_clean * scale * clean_mult).min(clean_cap)
                     } else {
                         0.0
                     };
-                    let pt_defl = if can_reach {
+                    let pt_defl = if can_reach && handoff_penetrated {
                         (p_defl * scale * defl_mult).min(defl_cap)
                     } else {
                         0.0

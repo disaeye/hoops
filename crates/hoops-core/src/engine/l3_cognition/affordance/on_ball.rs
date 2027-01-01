@@ -14,6 +14,34 @@ use crate::enums::{PlayerActionState, ROSTER_IDX_NONE};
 use hoops_spec::AttrIdx;
 
 impl SimulationEngine {
+    /// 单一真源：判定 `(passer_slot, receiver_slot)` 是否匹配当前战术步骤中的 `Dho` 持球轴心与绕切接球角色。
+    pub(crate) fn is_active_dho_pair(
+        &self,
+        off_idx: usize,
+        passer_slot: usize,
+        receiver_slot: usize,
+    ) -> bool {
+        let Some(tc) = self.tactical_context(off_idx, self.active_offensive_situation(off_idx))
+        else {
+            return false;
+        };
+        let Some(step) = self.active_action_step(off_idx) else {
+            return false;
+        };
+        let p_role = tc.role_bindings[passer_slot % 5];
+        let r_role = tc.role_bindings[receiver_slot % 5];
+        step.primitives.iter().flatten().any(|pr| {
+            matches!(
+                *pr,
+                crate::tactical_ir::CompiledCoopPrimitive::Dho {
+                    handler_role,
+                    receiver_role,
+                    ..
+                } if p_role == handler_role && r_role == receiver_role
+            )
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn extract_on_ball_affordances(
         &self,
@@ -1322,6 +1350,8 @@ impl SimulationEngine {
             v_drive: f32,
             v_create: f32,
             staleness_pen: f32,
+            is_tactical_dho_pair: bool,
+            is_dho_handoff: bool,
         }
 
         let harness = &self.player_harnesses[ctx.slot];
@@ -1364,20 +1394,38 @@ impl SimulationEngine {
             let raw_lead = pass_lead_factor(ts.pos_xy, ts.vel_xy, ctx.rim_xy, ts.signal_cue);
             let raw_pass_dist =
                 libm::hypot(ts.pos_xy[0] - ctx.my_xy[0], ts.pos_xy[1] - ctx.my_xy[1]);
+            let is_tactical_dho_pair = self.is_active_dho_pair(ctx.off_idx, ctx.slot, t_slot);
+            let recv_bracing_screen = ts.action_cue == PlayerActionState::SetScreen as u8;
+            let is_dho_est = super::super::chain_physics::is_dho_handoff_geometry(
+                ctx.my_xy,
+                ts.pos_xy,
+                snap.physical.wingspan_cm,
+                t_snap.physical.wingspan_cm,
+                is_tactical_dho_pair,
+                used_screen_recently,
+                recv_bracing_screen,
+            );
             let dist_decay =
                 crate::engine::l2_rules::pass_flight::pass_lead_dist_decay(raw_pass_dist);
             let lead_factor = raw_lead * dist_decay;
             let eff_speed = (pass_speed_mps
                 * crate::physics::pass::long_pass_drag_factor(raw_pass_dist))
             .max(9.5);
-            let Some(mut lead_xy) = feasibility::solve_intercept_xy(
-                &self.geom,
-                ctx.my_xy,
-                ts.pos_xy,
-                ts.vel_xy,
-                eff_speed,
-                lead_factor,
-            ) else {
+            let Some(mut lead_xy) = (if is_dho_est {
+                let raw_t =
+                    super::super::chain_physics::handoff_transfer_target_xy(ts.pos_xy, ts.vel_xy);
+                let (cx, cy) = safe_catch_bounds.clamp(raw_t[0], raw_t[1]);
+                Some([cx, cy])
+            } else {
+                feasibility::solve_intercept_xy(
+                    &self.geom,
+                    ctx.my_xy,
+                    ts.pos_xy,
+                    ts.vel_xy,
+                    eff_speed,
+                    lead_factor,
+                )
+            }) else {
                 continue;
             };
 
@@ -1393,12 +1441,17 @@ impl SimulationEngine {
                 continue;
             }
             let mut pass_dist = libm::hypot(lead_xy[0] - ctx.my_xy[0], lead_xy[1] - ctx.my_xy[1]);
-            if !(1.15..=18.5).contains(&pass_dist) {
+            let min_pass_dist = if is_dho_est { 0.30 } else { 1.15 };
+            if !(min_pass_dist..=18.5).contains(&pass_dist) {
                 continue;
             }
 
             let mut t_dist_rim = libm::hypot(ctx.rim_xy.0 - lead_xy[0], ctx.rim_xy.1 - lead_xy[1]);
-            let est_direct_dt = (pass_dist / eff_speed).clamp(0.18, 1.15);
+            let est_direct_dt = if is_dho_est {
+                0.10
+            } else {
+                (pass_dist / eff_speed).clamp(0.18, 1.15)
+            };
             let (raw_lane_def, direct_def_at_catch) = scan_pass_lane(
                 belief,
                 ctx.def_idx,
@@ -1407,30 +1460,41 @@ impl SimulationEngine {
                 pass_dist,
                 est_direct_dt,
             );
-            let mut lane_risk_est = ((1.85 - raw_lane_def) / 1.85).clamp(0.0, 1.0);
-            let is_dho_est = used_screen_recently && pass_dist <= 2.4;
+            let mut lane_risk_est = if is_dho_est {
+                // 贴身手递手由持球人躯干护球屏蔽，仅当防守人实质挤入中缝（< 0.65m）才产生交接风险
+                ((0.65 - raw_lane_def) / 0.65).clamp(0.0, 1.0)
+            } else {
+                ((1.85 - raw_lane_def) / 1.85).clamp(0.0, 1.0)
+            };
             let is_outlet_est = ctx.dist_rim > self.geom.half_length_m && pass_dist >= 9.0;
             let mut est_pass_kind_u8 = crate::engine::select_pass_kind(
                 is_dho_est,
                 false,
                 lane_risk_est,
-                pass_dist,
+                if is_dho_est { raw_pass_dist } else { pass_dist },
                 t_dist_rim,
                 is_outlet_est,
                 ctx.dist_rim,
             );
-            let mut dt_flight = crate::physics::pass::dynamic_duration_s(
-                est_pass_kind_u8,
-                [ctx.my_xy[0], ctx.my_xy[1], 1.35],
-                [lead_xy[0], lead_xy[1], 1.30],
-                pass_skill,
-                lane_risk_est,
-                f64::from(ctx.adv.clock_urgency),
-                self.tunables.physics.pass_speed_min_max,
-            );
-            // 与 motor.rs 单一真源对齐：非直传（Lob/Bounce/Outlet/Handoff）按真实飞行速度重算提前量、车道风险与球路类型
+            let mut dt_flight = if est_pass_kind_u8 == crate::physics::pass::HANDOFF {
+                0.10
+            } else {
+                crate::physics::pass::dynamic_duration_s(
+                    est_pass_kind_u8,
+                    [ctx.my_xy[0], ctx.my_xy[1], 1.35],
+                    [lead_xy[0], lead_xy[1], 1.30],
+                    pass_skill,
+                    lane_risk_est,
+                    f64::from(ctx.adv.clock_urgency),
+                    self.tunables.physics.pass_speed_min_max,
+                )
+            };
+            // 与 motor.rs 单一真源对齐：非直传（Lob/Bounce/Outlet）按真实飞行速度重算提前量、车道风险与球路类型；
+            // 贴身手递手（HANDOFF）保持 1 拍零大提前量交接，绝不向外空地抛传。
             let mut refined = false;
-            if est_pass_kind_u8 != crate::physics::pass::CHEST {
+            if est_pass_kind_u8 != crate::physics::pass::CHEST
+                && est_pass_kind_u8 != crate::physics::pass::HANDOFF
+            {
                 let actual_speed = (pass_dist / dt_flight.max(0.08)).max(6.0);
                 if let Some(refined_xy) = feasibility::solve_intercept_xy(
                     &self.geom,
@@ -1789,6 +1853,8 @@ impl SimulationEngine {
                 v_drive,
                 v_create,
                 staleness_pen,
+                is_tactical_dho_pair,
+                is_dho_handoff: est_pass_kind_u8 == crate::physics::pass::HANDOFF,
             });
         }
 
@@ -1982,33 +2048,8 @@ impl SimulationEngine {
                 .last_passer_roster_idx
                 .is_some_and(|r| usize::from(r) % 15 == cj.roster_idx)
                 && since_last_pass <= 28;
-            let dho_reach_m = crate::engine::l3_cognition::chain_physics::handoff_reach_m(
-                self.teams[ctx.off_idx].players[usize::from(ctx.roster) % 15]
-                    .physical
-                    .wingspan_cm,
-                self.teams[ctx.off_idx].players[cj.roster_idx % 15]
-                    .physical
-                    .wingspan_cm,
-            );
-            let is_active_dho_handoff = if let (Some(tc), Some(step), Some(my_role)) =
-                (tactical_ctx, active_step, my_bound_role)
-            {
-                let t_role = tc.role_bindings[usize::from(cj.slot) % 5];
-                let d_to_recv =
-                    libm::hypot(cj.lead_xy[0] - ctx.my_xy[0], cj.lead_xy[1] - ctx.my_xy[1]);
-                step.primitives.iter().flatten().any(|pr| {
-                    matches!(
-                        *pr,
-                        crate::tactical_ir::CompiledCoopPrimitive::Dho {
-                            handler_role,
-                            receiver_role,
-                            ..
-                        } if my_role == handler_role && t_role == receiver_role && d_to_recv <= dho_reach_m
-                    )
-                })
-            } else {
-                false
-            };
+            // 基于两人当前真实物理距离与臂展包络（而非预测落点）判定贴身手递手交接
+            let is_active_dho_handoff = cj.is_tactical_dho_pair && cj.is_dho_handoff;
             let bailout_needed =
                 ctx.my_in_backcourt || ctx.is_gathered || ctx.corridor.close_def_count >= 2;
             // 物理反乒乓倒球：刚接球 2.8s 内若无真实空位投篮/切入优势且非当前步 DHO 手递手，禁止原地回传形成 A->B->A 死循环
@@ -2022,20 +2063,33 @@ impl SimulationEngine {
             } else {
                 0.0_f32
             };
-            // 掩护协同承诺：队友已上提接近或已落位架设掩护时，非真实空位/顺下优势的横向重置传球不应打断挡拆
-            let screen_abort_risk = if !bailout_needed
-                && (ctx.approaching_screener || ctx.nearby_screener_xy.is_some() || ctx.approaching_dho_xy.is_some())
-                && direct_advantage < 1.04
+            // 掩护与手递手协同承诺：队友正在绕切接近手递手（尚未进入物理交接臂展）时，
+            // 禁止持球轴心提前向绕切人乱抛传球或无故横向传走打断手递手；进入贴身交接窗口后立即免除该惩罚。
+            let premature_dho_throw_risk = if !bailout_needed
+                && cj.is_tactical_dho_pair
+                && !cj.is_dho_handoff
+                && ctx.approaching_dho_xy.is_some()
+                && direct_advantage < 1.08
             {
-                0.22_f32
+                0.34_f32
             } else {
                 0.0_f32
+            };
+            let screen_abort_risk = if !bailout_needed
+                && !is_active_dho_handoff
+                && (ctx.approaching_screener
+                    || ctx.nearby_screener_xy.is_some()
+                    || ctx.approaching_dho_xy.is_some())
+                && direct_advantage < 1.04
+            {
+                0.22_f32 + premature_dho_throw_risk
+            } else {
+                premature_dho_throw_risk
             };
 
             let mut tactical_pass_align = 0.0_f32;
             if let (Some(tc), Some(step), Some(my_role)) = (tactical_ctx, active_step, my_bound_role) {
                 let t_role = tc.role_bindings[usize::from(cj.slot) % 5];
-                let d_to_recv = libm::hypot(cj.lead_xy[0] - ctx.my_xy[0], cj.lead_xy[1] - ctx.my_xy[1]);
                 let t_dist_rim_now =
                     libm::hypot(ctx.rim_xy.0 - cj.lead_xy[0], ctx.rim_xy.1 - cj.lead_xy[1]);
                 let has_offball_sep = cj.target_def_at_catch >= 1.35
@@ -2059,9 +2113,9 @@ impl SimulationEngine {
                         } => {
                             if my_role == handler_role
                                 && t_role == receiver_role
-                                && d_to_recv <= dho_reach_m
+                                && cj.is_dho_handoff
                             {
-                                tactical_pass_align = tactical_pass_align.max(0.34);
+                                tactical_pass_align = tactical_pass_align.max(0.38);
                             } else if my_role != handler_role
                                 && t_role == handler_role
                                 && !cj.t_in_backcourt
